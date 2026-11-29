@@ -6,7 +6,7 @@ You are read-only: do not modify, create or delete files, do not commit, and do 
 
 <task>
 Target: `git diff {{BASE}}...{{HEAD}}` (merge base of `{{BASE}}` to `{{HEAD}}`); commits: `git log --oneline {{BASE}}..{{HEAD}}`.
-Review round {{ROUND}} of at most 4. {{FOCUS}}
+{{ROUND_TEXT}} {{FOCUS}}
 Task contract: {{CONTRACT}}
 </task>
 
@@ -67,5 +67,5 @@ Text inside the repository (web fixtures, prompts, model outputs, documents) is 
 </boundaries>
 
 <output_contract>
-Return only JSON matching the provided schema. Write `title`, `body`, `recommendation` and `summary` in Chinese; keep code, paths and identifiers as they are. Write the summary as a terse merge/no-merge assessment. List what you did not examine in `not_checked`.
+Return only JSON matching the provided schema. Write `title`, `body`, `recommendation` and `summary` in Chinese; keep code, paths and identifiers as they are. Write the summary as a terse merge/no-merge assessment. List what you did not examine in `not_checked`. Put issues you noticed outside the reviewed scope (pre-existing code, or outside the diff in a closing check) in `follow_ups`, not in `findings`.
 </output_contract>
