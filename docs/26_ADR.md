@@ -66,7 +66,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 | D03 | 模块化单体 | API 与 worker 同仓库、同领域模型、分进程运行；任务队列用 PostgreSQL 表加 SKIP LOCKED 与租约。V1 不引入 Redis、独立向量库、消息队列、图数据库、微服务。 | `docs/04_ARCHITECTURE.md`、`docs/16_BACKEND_JOBS.md` |
 | D04 | 单输入框 | 首页只有一个输入框（命令栏），存入、搜索、提问、备忘、加密都从这里发起。不存在与之并列的第二个主入口。浏览器扩展的快捷键调出的是同一个输入框。 | `docs/14_UI_UX.md`、`docs/31_COMMAND_BAR.md` |
 | D05 | 斜杠命令注册表 | 共 15 个斜杠命令，唯一事实源是 contracts/commands.json。每个命令可用中文名、拼音首字母、全拼、英文名调出，常用命令另有单字母。前后端与扩展都从注册表生成命令菜单，不得各写一份。 | `docs/31_COMMAND_BAR.md` |
-| D06 | 自动识别规则 | 不带命令时按固定规则识别模式：命中自动加密规则为加密；带文件、图片或链接为存入；单行且以问号结尾为提问；多行或超过 120 个字符为存入；其余短文本为搜索。规则是确定性的，不调用模型。 | `docs/31_COMMAND_BAR.md` |
+| D06 | 自动识别规则 | 不带命令时按固定规则识别模式：命中自动加密规则为加密；带文件、图片或链接为存入；单行且以问号结尾为提问；多行或超过 120 个字符为存入；其余短文本为搜索；使用者可以在设置里把这一条改为存为备忘（short_text_enter=memo），模式标签在回车前照样显示将要执行的动作。规则是确定性的，不调用模型。 | `docs/31_COMMAND_BAR.md` |
 | D07 | 界面用词与内部类型 | 界面“笔记”对应内部 document；界面“备忘”“片段”对应内部 note（subtype=memo\|snippet）；“网页”=article；“网址”=website（subtype=bookmark，视频为 subtype=video）；“开源”=project；另有 image 与 secret。 | `docs/06_DATABASE.md`、`docs/02_FUNCTIONAL_SPEC.md` |
 | D08 | 待看与提醒各管各的 | 待看是内容上的一个状态：只有“未看”“已看”两种，用 resources.read_later_at 与 read_later_done_at 表示，不带提醒。提醒是独立的一类记录（reminders 表）：一个时间加一段文字，只通过 /提醒 命令或提醒页创建，不挂在任何内容上。备忘不带提醒功能。三者互不依赖。 | `docs/33_REMINDERS_READ_LATER.md` |
 | D09 | 视频只存元数据 | 视频链接只保存链接、标题、简介，不下载视频，不做转写。 | `docs/09_INGESTION_PIPELINE.md` |
@@ -143,3 +143,33 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **代价。** 部署多了两步手工准备（证书目录与密钥文件的属主）。部署机的 Docker 客户端不能配置代理，否则代理变量会被注入容器、Caddy 会把转发给 api 的请求送到代理。
 
 **影响的文件。** `ops/compose.production.template.yaml`、`ops/Caddyfile`、`ops/README.md`、`ops/.env.example`、`.gitignore`、`connector/zhicang_connector.py`、`scripts/verify.py`、`MANIFEST.json`、`validation/` 下三个测试文件与 `validation/README.md`，以及部署、架构、数据库、风险等文档。
+
+## ADR-013｜六个待定事项的决定｜接受
+
+**背景。** ADR-012 之后还剩六个需要人拍板的事项。2026-11-29 用户要求先给出有依据的建议、再按建议执行。判断依据有两条：一是“锁定决定 > 合同 > 原型 > 文档”的优先级；二是出错代价是否对称、能否撤回。
+
+**决定。**
+
+1. **短文本回车存为备忘：补全，修订 D06。** 这个设置是 2.0 评审时有意定下的（见变更记录“2.0 制作过程中改正的问题”第 1 条），建表脚本、OpenAPI 的 Preferences 和原型的设置页里都有，只是 D06 漏写了，自动识别、向量与两份实现也没跟上，原型在这个设置下显示“搜索”却存成备忘。删掉它要同时改合同、原型和设置页，等于推翻一个评审过的决定；补全只需要改识别规则、向量、两份实现和原型。补全后仍然满足“回车前就知道结果”。改动：`contracts/enums.json` 的 auto_modes 加入 memo；`contracts/vectors/mode_detect.json` 新增 7 条带 `short_text_enter` 的用例；参考实现与 JavaScript 命令核心实现第 5 条的分支；原型把设置传给识别，Tab 在当前模式与搜索之间切换。D06 的陈述补上这一句，记为 2.1 修订（用户以“按建议执行”批准）。
+2. **检索与问答的数值门槛**写进 `docs/19_EVALUATION_DATA.md` 第 4 节。绝对下限：精确名字与网址首位命中 100%（确定性规则），Recall@10 ≥ 0.85，nDCG@10 ≥ 0.70，MRR ≥ 0.65，中、英、跨语言子集 Recall@10 各 ≥ 0.75。相对要求：混合检索的 nDCG@10 高于只用关键词，配对 bootstrap 95% 置信区间下界大于 0。硬约束：must_not_return 为零。问答：无答案的正确拒答 ≥ 0.90，有答案的误拒 ≤ 0.15，引用原文 100% 可校验，人工抽检引用支撑 ≥ 0.90。统计口径：100 条查询时单个比例的置信区间约 ±0.07，所以绝对下限看点估计、比较看置信区间，保留集与开发集相差不超过 0.10。这些是初始目标，改动要有数据并写 ADR。R012、R013、R014 的验收引用这一节。
+3. **第一次自动加密时还没设置保险箱。** `docs/32_VAULT_ENCRYPTION.md` 早已规定在第一次存入密文时设置主密码。这里写明：首次设置由使用者自己的存入触发，不是主动引导，所以不违反“不打扰”；也不违反 D13 的“不询问”：从不问要不要加密，也不提供明文退路。设置完成前不发出任何请求；取消就什么都不存，文字留在命令栏；设置完成后自动接着存。原型照此改为取消时把文字交回命令栏。同时写明撤销加密：回执还在时客户端内存里仍有明文，撤销不需要解锁。标签超过 200 个码点时取前 199 个加“…”，两份实现与向量同步。
+4. **导入的模型隐私：默认 local_only，导入时可选按类型默认，导入后可整批改回。**
+   - 最初的判断是“按类型默认（D14）”，依据之一是“原型的导入页按类型处理”。复核时发现这条依据不对：原型导入页的文案明确写着“导入的内容默认只由内网模型处理”，它导入书签时没套用 local_only，是原型自身前后不一致。`docs/35_IMPORT_CLI.md` 也写的是 local_only，所以原作者的意图是一致的。
+   - 实质理由是出错代价不对称。批量导入时没人逐条看，书签里常混着内网地址和“知道链接就能看”的私人文档。把内容发到云端撤不回；先不外发，最多是简介与标签晚一点有，随时可以改回。
+   - D14 规定的是逐条存入时的类型默认；导入时的整批选择写在每个资源自己的 ai_policy 上，在取值顺序里排在类型默认之前，不冲突。
+   - 改回要便宜，这个决定才站得住：`BatchPatch` 新增 set_ai_policy（一次最多 200 个资源，密文跳过）。ImportCreate 的 ai_policy 默认 local_only；整批选项原来无处保存，`import_sessions` 加 `options` 与 `hints` 两列。原型的导入改为照它自己的文案写 local_only。有效策略的取值顺序写进 `docs/12_AI_PROVIDERS_PROMPTS.md`。
+5. **部署演练的授权：现在不批。** 应用还不存在，提前批准没有东西可部署，只会让授权长期敞开。到 T036 时由人按 `docs/21_DEPLOYMENT.md` 的建议临时批准、演练后收回。`.ai/approvals.json` 只能由人修改。
+6. **连接器健壮性与规格空白。** 处理会卡住实现或涉及安全的部分：
+   - 参考连接器：模型返回的 finish_reason 不是 stop 或 length 时按错误回报；配置的数值、长度、地址按 schema 校验，不合法就拒绝启动。
+   - 合同：ConnectorWork 序列化后不超过 1 MiB；`SearchRequest.answer_sources` 支持只用允许云端的内容回答，disabled 的内容从不进入回答。
+   - 接口与 MCP 收到短输入里的强信号明文时返回 422 `secret_in_plaintext`，不保存；服务端不代为加密，否则就经手了明文。
+   - 连接器请求的领取期限、租约与等待状态；正文少于 500 个字符时降为网址（Mozilla Readability 的默认阈值）；代码围栏至少 3 个反引号（CommonMark）。
+   - 敏感规则的每一种前缀与关键字都补了向量（原来有 13 项没有任何用例），完整清单以向量为准。
+
+   其余小空白记进 `docs/25_RISKS_ASSUMPTIONS.md`，留给对应任务。同一工作区成员能看到密文标签的问题，V1 每人一个工作区，碰不到，开放多成员工作区之前必须解决。
+
+**影响的文件。**
+- 合同：`contracts/decisions.json`（D06）、`contracts/enums.json`、`contracts/vectors/mode_detect.json`、`contracts/vectors/secret_detect.json`、`contracts/openapi.yaml`（及 json）、`contracts/examples.json`、`contracts/requirements.json`、`tasks/BACKLOG.json`、`database/001_initial.sql`。
+- 实现与原型：`validation/reference_v2.py`、`design/command-core.js`、`design/core.js`、`design/web/app.js`、`design/web/app2.js`、`connector/zhicang_connector.py`。
+- 测试：`validation/` 下的测试。
+- 文档：说明文档十余份。

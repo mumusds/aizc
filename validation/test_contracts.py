@@ -141,6 +141,12 @@ def test_enums_match_between_contracts():
     assert S['TokenInfo']['properties']['scopes']['items']['enum'] == S['TokenRequest']['properties']['scopes']['items']['enum']
     assert S['ContentDocument']['properties']['source']['properties']['kind']['enum'] == E['source_kinds']
     assert load('contracts/content.schema.json')['properties']['source']['properties']['kind']['enum'] == E['source_kinds']
+    # ADR-013：问答可以只用允许云端的内容；导入默认按类型；短文本回车可以设为备忘
+    assert S['SearchRequest']['properties']['answer_sources'] == {**S['SearchRequest']['properties']['answer_sources'], 'enum': ['all', 'remote_allowed_only'], 'default': 'all'}
+    assert S['ImportCreate']['properties']['options']['properties']['ai_policy']['default'] == 'local_only'
+    assert 'set_ai_policy' in S['BatchPatch']['properties']['action']['enum'] and S['BatchPatch']['properties']['ai_policy']['enum'] == E['ai_policies']
+    assert 'memo' in E['auto_modes'] and set(E['auto_modes']) <= set(E['input_modes'])
+    assert S['Preferences']['properties']['short_text_enter']['enum'] == ['search', 'memo']
     assert set(E['default_ai_policy_by_type']) == set(E['resource_types']) and E['default_ai_policy_by_type']['secret'] == 'disabled'
     for target in E['ui_type_map'].values():
         t, _, sub = target.partition(':')

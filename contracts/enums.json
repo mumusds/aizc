@@ -108,7 +108,8 @@
     "save",
     "search",
     "ask",
-    "secret"
+    "secret",
+    "memo"
   ],
   "auto_encrypt_weak_modes": [
     "encrypt",

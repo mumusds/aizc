@@ -16,7 +16,7 @@ title、用户标签、用户备注、heading 权重高于正文；AI 标签较�
 
 ## 3. 搜索流程
 
-权限过滤 → 精确查询 → FTS/向量并行 → 去重/资源聚合 → RRF → 可选 rerank → 证据选择 → 可选回答。回答的状态是 answered、no_evidence 或 vault_only，后两种不带引用，不硬凑出处。候选、缓存、reranker 与 answer 的输入均必须经过相同权限过滤。查询超时只降级慢分支，不让一个 provider 挂掉整个列表。
+权限过滤 → 精确查询 → FTS/向量并行 → 去重/资源聚合 → RRF → 可选 rerank → 证据选择 → 可选回答。回答的状态是 answered、no_evidence 或 vault_only，后两种不带引用，不硬凑出处。候选、缓存、reranker 与 answer 的输入均必须经过相同权限过滤。ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。`SearchRequest.answer_sources` 取 `all`（默认）或 `remote_allowed_only`（只用公开内容（remote_allowed）回答）。连接器离线、而回答需要 local_only 内容时，先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”（界面文案；公开内容指 ai_policy=remote_allowed 的内容），用 `answer_sources=remote_allowed_only` 重问。查询超时只降级慢分支，不让一个 provider 挂掉整个列表。
 
 库状态默认 saved；discovered/archived 由用户显式开启。deleted 永不召回。排序“星标数”只对 project 有效，其他类型禁用或明确放末尾。相关性排序和排行视图是两个不同用户任务。
 
@@ -36,7 +36,7 @@ AnswerContext 仅含实际命中、经权限过滤的 resource/version/block；�
 
 测试集含命名项目、中文长问句、记不清项目名、代码符号、标签/备注意图、时间过滤、文章→项目反查、低相关负例、跨工作区诱导、同源 AI 衍生内容。标注者先确定真实正确资源，避免用被测 LLM 自己出标准答案。
 
-至少 100 条去标识真实/人工查询做发布评测，20% 固定保留集；报告 Recall@10、nDCG@10、MRR、无答案准确率、引用正确率、p50/p95、模型成本。样本量不足或只跑合成样本必须如实标注。
+至少 100 条去标识真实/人工查询做发布评测，20% 固定保留集；报告 Recall@10、nDCG@10、MRR、无答案准确率、引用正确率、p50/p95、模型成本。各项门槛见 [评测数据](19_EVALUATION_DATA.md) 第 4.1 节。样本量不足或只跑合成样本必须如实标注。
 
 ## 7. 反复索引与缓存
 

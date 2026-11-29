@@ -57,6 +57,10 @@ job dedupe_key = stage + item_id + input_hash + pipeline_version。默认租约 
 
 存入的链接先过 `classify_url`（向量：`contracts/vectors/url_kind.json`）：代码仓库 → project；视频站的视频页 → website（video）；其余按 `options.fetch_content` 决定是抓取成 article 还是只存为 website（bookmark）。
 
+**正文过短降为网址。** 抓取并清洗后正文少于 500 个字符时，按网址（website，bookmark）保存，不当文章。这个阈值与 Mozilla Readability 的默认值 charThreshold=500 一致（[S12](30_SOURCES.md#s12)）。
+
+**非 GitHub 的代码托管。** gitee、gitlab 的仓库链接按开源项目（project）保存，元数据取页面标题与简介，没有星标、趋势，不参加排行。V1 只有 GitHub 有接口元数据。
+
 **视频只存元数据**（决定 D09）：链接、标题、简介。管线里没有下载视频文件、抽取音轨、转写的步骤，也不得添加。
 
 ### 发现与收藏分离

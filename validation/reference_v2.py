@@ -83,6 +83,7 @@ _KEY_RES = [
     re.compile(r'(?i)(?:api[_-]?key|access[_-]?key|secret[_-]?key|token|密钥|令牌)\s*[:=：]\s*[!-~]{8,}'),
 ]
 _FALLBACK_ORDER = ['private_key', 'api_key', 'connection', 'credential', 'ip', 'email']
+LABEL_MAX_CHARS = 200
 _LABEL_NOISE = re.compile(rf'(?i)(?:密码|口令|账号|帐号|用户名|{_B}(?:password|passwd|pwd|pass|username){_E})\s*[:：=]?')
 
 
@@ -185,6 +186,8 @@ def detect_secret(text: str) -> dict:
         chars[a:b] = list(' ' + keep + ' ')
     label = _LABEL_NOISE.sub(' ', ''.join(chars))
     label = re.sub(r'\s+', ' ', label).strip(' ,，;；:：-—|/')
+    if len(label) > LABEL_MAX_CHARS:  # 按码点计，与 OpenAPI VaultItemWrite.label 的 maxLength 一致
+        label = label[:LABEL_MAX_CHARS - 1] + '…'
     fallback = next(k for k in _FALLBACK_ORDER if k in kinds)
     return {'short': True, 'kinds': kinds, 'strength': strength, 'label': label, 'fallback_kind': fallback}
 
@@ -209,8 +212,9 @@ def has_link(text: str) -> bool:
     return bool(URL_RE.search(text) or GIT_SCP_RE.search(text))
 
 
-def detect_mode(text: str, has_files: bool = False, auto_encrypt_weak: str = 'encrypt') -> dict:
-    """不带命令时的自动识别（D06）。返回模式，以及弱信号在“只提示”设置下是否需要询问。"""
+def detect_mode(text: str, has_files: bool = False, auto_encrypt_weak: str = 'encrypt', short_text_enter: str = 'search') -> dict:
+    """不带命令时的自动识别（D06）。返回模式，以及弱信号在“只提示”设置下是否需要询问。
+    short_text_enter 是使用者的设置，只改第 5 条：search（默认）或 memo。"""
     parsed = parse_command(text)
     if parsed['command']:
         cmd = next(c for c in COMMANDS if c['id'] == parsed['command'])
@@ -231,7 +235,7 @@ def detect_mode(text: str, has_files: bool = False, auto_encrypt_weak: str = 'en
     elif len(lines) > 1 or len(stripped) > LIMITS['short_text_max_chars']:
         mode = 'save'
     else:
-        mode = 'search'
+        mode = 'memo' if short_text_enter == 'memo' else 'search'
     return {'mode': mode, 'command': None, 'prompt_encrypt': prompt}
 
 

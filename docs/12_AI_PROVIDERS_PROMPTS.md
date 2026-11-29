@@ -37,7 +37,11 @@
 | disabled | 不给任何生成模型；仍然做本机嵌入以便检索（密文除外） |
 | inherit | 按下面的顺序取默认值 |
 
-有效策略的解析顺序：资源自己的值 → 使用者在偏好里按类型设的默认 → 类型的出厂默认。出厂默认：
+有效策略按下面的顺序取，前面的压过后面的：
+
+全局总开关（禁止外发时一律不外发）＞ secret 恒为 disabled ＞ 资源自己的 ai_policy（包括导入时整批写入的，见 [导入与命令行](35_IMPORT_CLI.md) 第 6 节）＞ 使用者在偏好里按类型设的默认 ＞ 类型的出厂默认。
+
+出厂默认：
 
 | 类型 | 默认 | 理由 |
 |---|---|---|
@@ -45,7 +49,7 @@
 | 笔记、备忘与片段、图片 | local_only | 是使用者自己的东西 |
 | 密文 | disabled（不可更改） | 任何模型都不该看到，也不做嵌入 |
 
-另有两个总开关，任何一个关闭都压过资源自己的设置：工作区的 `remote_content_policy=disabled`；实例的 `allow_remote_providers=false`。资源的设置只能更严，不能绕过总开关。
+全局总开关有两个，任何一个关闭都压过资源自己的设置：工作区的 `remote_content_policy=disabled`；实例的 `allow_remote_providers=false`。资源的设置只能更严，不能绕过总开关。
 
 策略在**内容第一次被任何模型读取之前**就生效：存入请求可以直接带 `options.ai_policy`。
 
@@ -64,7 +68,8 @@
 
 - **所有模型调用只经过一个出口模块。** 出口在发送前重新计算有效策略并核对目标条目的位置，不符就拒绝，并写入 `ai_runs`。业务代码不得直接调用模型客户端。
 - **local_only 的内容，连接器离线时排队等待，绝不改发云端。**（决定 D16）
-- 一次问答如果检索到的片段里有 local_only 的内容，整个回答走 generation_private；没有可用的私有模型时，告知使用者并提供“只用公开内容回答”的选项。
+- 一次问答如果检索到的片段里有 local_only 的内容，整个回答走 generation_private。连接器离线、而回答需要 local_only 内容时：先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”（界面文案；公开内容指 ai_policy=remote_allowed 的内容），用 `SearchRequest.answer_sources=remote_allowed_only` 重问（默认是 `all`）。
+- ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。
 - 发给模型的只有完成任务所需的文字，不带使用者身份、不带其他资源。
 
 ## 5. 预算与用量

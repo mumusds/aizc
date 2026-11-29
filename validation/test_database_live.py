@@ -536,3 +536,16 @@ def test_admin_path_with_non_superuser_owner(db):
             su.execute(f'DROP DATABASE IF EXISTS {name} WITH (FORCE)')
             su.execute(f'DROP ROLE IF EXISTS {app}')
             su.execute(f'DROP ROLE IF EXISTS {owner}')
+
+
+def test_import_session_keeps_create_options(db):
+    """ImportCreate 的 options 与 hints 在创建时保存，提交（另一次调用）时生效（ADR-013）。"""
+    a = db['ids']['a']
+    c = db['conn']
+    row = c.execute("""INSERT INTO import_sessions(workspace_id,source_type,created_by,options,hints) VALUES (%s,'bookmarks_html',%s,%s,%s)
+        RETURNING options, hints""", (a['ws'], a['u1'], '{"ai_policy":"local_only","skip_duplicates":true}', '{"tags":["旧书签"]}')).fetchone()
+    assert row == ({'ai_policy': 'local_only', 'skip_duplicates': True}, {'tags': ['旧书签']})
+    assert c.execute("INSERT INTO import_sessions(workspace_id,source_type,created_by) VALUES (%s,'folder',%s) RETURNING options, hints",
+                     (a['ws'], a['u1'])).fetchone() == ({}, {})
+    with pytest.raises(psycopg.errors.CheckViolation):
+        c.execute("INSERT INTO import_sessions(workspace_id,source_type,created_by,options) VALUES (%s,'folder',%s,'[]')", (a['ws'], a['u1']))

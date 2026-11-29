@@ -64,7 +64,7 @@ AST 里的 code 块（`contracts/content.schema.json`）必须有 `raw_code`。c
 - 清洗步骤不得修改冻结块。
 - 模型的结构操作里，只有 `set_code_language` 可以指向 code 块，而且只改语言标注（`contracts/structure_ops.schema.json`）。
 - 生成每个新版本时校验器比对全部冻结块的哈希，不一致则拒绝该版本。
-- 导出 Markdown 时代码块用围栏原样输出；围栏长度按内容里最长的反引号串加一。
+- 导出 Markdown 时代码块用围栏原样输出；围栏长度取 3 与“内容里最长的反引号串加一”中的较大者（CommonMark 规范要求围栏至少 3 个字符）。
 
 ## 5. 阅读器里的显示
 

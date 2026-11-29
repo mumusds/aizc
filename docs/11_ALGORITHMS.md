@@ -34,6 +34,8 @@ Markdown 解析树链接、HTML anchor、纯文本 URL 合并；过滤代码示�
 
 项目确认主要依赖 GitHub API，不让 LLM判断“链接一定有效”。401/403/404 可能涉及权限或改名，保留候选状态与原因，不立即删除历史项目。[S07](30_SOURCES.md#s07)
 
+非 GitHub 的代码托管（gitee、gitlab）链接也按开源项目保存，但元数据只取页面标题与简介，没有星标、趋势，不参加排行；V1 只有 GitHub 有接口元数据。普通网页抓取并清洗后正文少于 500 个字符时（与 Mozilla Readability 的默认阈值 charThreshold=500 一致），按网址（website，bookmark）保存，不当文章。见 [存入管线](09_INGESTION_PIPELINE.md) 的 2.0 增补。
+
 ## A05 — 分块
 
 按 heading/list/code/table 的语义边界分块，目标 500–800 tokens、最大 1,200、重叠约 80（可配置）。代码/表格优先完整；超过上限按行/行组切分并保留 parent_block_id、行范围/表头，不能截半个代码 token。中文通过模型 tokenizer 计数，不用“一个中文字=一个词”的粗略比例当硬限制。

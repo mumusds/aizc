@@ -8,5 +8,5 @@
   "iteration": 0,
   "completed_tasks": [],
   "blockers": [],
-  "next_action": "ADR-011、ADR-012 勘误已在分支 agent/adr-011-contract-erratum 完成，docs、reference、design、db、prototype、manifest 六档通过；下一步执行 T000。"
+  "next_action": "ADR-011、ADR-012、ADR-013 已在分支 agent/adr-011-contract-erratum 完成（ADR-013：D06 增加 short_text_enter=memo、检索目标、导入默认 local_only 与 set_ai_policy、连接器健壮性）；docs、reference、design、db、prototype、manifest 六档通过；部署授权（G8）仍待人在 .ai/approvals.json 里给出；下一步执行 T000。"
 }

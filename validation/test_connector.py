@@ -65,6 +65,8 @@ class Fake:
                         return self._json(302, {}, {'Location': f'http://127.0.0.1:{fake.other_port}/v1/chat/completions'})
                     if fake.model_mode == 'broken':
                         return self._json(200, {'unexpected': True})
+                    if fake.model_mode == 'filtered':
+                        return self._json(200, {'choices': [{'message': {'role': 'assistant', 'content': ''}, 'finish_reason': 'content_filter'}]})
                     if fake.model_mode == 'error':
                         return self._json(500, {'error': 'boom'})
                     return self._json(200, {'choices': [{'message': {'role': 'assistant', 'content': '{"summary":"好"}'}, 'finish_reason': 'stop'}],
@@ -139,7 +141,7 @@ def test_no_work_means_no_model_call(fake):
     assert fake.model_calls == [] and fake.results == []
 
 
-@pytest.mark.parametrize('mode,code', [('error', 'model_error'), ('broken', 'model_error')])
+@pytest.mark.parametrize('mode,code', [('error', 'model_error'), ('broken', 'model_error'), ('filtered', 'model_error')])
 def test_model_failures_are_reported_not_hidden(fake, mode, code):
     fake.work()
     fake.model_mode = mode
@@ -167,7 +169,7 @@ def test_redirect_from_model_is_not_followed(fake):
 
 
 def test_revoked_token_stops_the_connector(fake):
-    c = fake.connector(ZHICANG_CONNECTOR_TOKEN='tok_wrong')
+    c = fake.connector(ZHICANG_CONNECTOR_TOKEN='tok_wrong_' + 'x' * 40)  # 格式合法、服务器不认的令牌
     with pytest.raises(zc.Fatal):
         c.run(once=True)
     assert fake.model_calls == []
@@ -201,6 +203,12 @@ def test_unknown_capability_is_rejected_without_calling_the_model(fake):
     ({'ZHICANG_SERVER_URL': 'https://user:pw@zhicang.example.com'}, '用户名'),
     ({'ZHICANG_MODEL_URL': 'file:///etc/passwd'}, 'model_url'),
     ({'ZHICANG_CONNECTOR_TOKEN': ''}, 'connector_token'),
+    ({'ZHICANG_CONNECTOR_TOKEN': 't' * 39}, 'connector_token'),
+    ({'ZHICANG_SERVER_URL': 'https://zhicang.example.com/sub'}, '路径'),
+    ({'ZHICANG_SERVER_URL': 'http://[::1]:8080'}, 'https'),
+    ({'ZHICANG_MODEL_TIMEOUT_SECONDS': '3601'}, 'model_timeout_seconds'),
+    ({'ZHICANG_CONTEXT_WINDOW': '512'}, 'context_window'),
+    ({'ZHICANG_WAIT_SECONDS': '31'}, 'wait_seconds'),
 ])
 def test_unsafe_or_incomplete_config_is_refused(env, message):
     base = {'ZHICANG_SERVER_URL': 'https://zhicang.example.com', 'ZHICANG_CONNECTOR_TOKEN': 't' * 40,

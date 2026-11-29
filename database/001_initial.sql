@@ -2,7 +2,7 @@
 -- 2.0 在制作环境中已在 PostgreSQL 16.15 + pgvector 0.8.7 上实际执行并做了隔离测试（见 docs/28_VERIFICATION_REPORT.md）；
 -- 目标版本 PostgreSQL 17 上的执行与并发测试仍是 M0/G3 的任务，不能以此替代。
 -- 2.1 勘误（docs/26_ADR.md 的 ADR-011）：通知去重、管理员元数据视图与任务操作函数、令牌权限、连接器令牌查找、
--- 检索块定位列、三个创建接口的幂等列。勘误后的脚本在 PostgreSQL 17.12 + pgvector 0.8.7 上通过 db 档验证。
+-- 检索块定位列、三个创建接口的幂等列。ADR-013：导入会话保存创建时的 options 与 hints。勘误后的脚本在 PostgreSQL 17.12 + pgvector 0.8.7 上通过 db 档验证。
 -- 迁移角色与应用运行角色必须分离；运行角色不得是 owner、superuser 或 BYPASSRLS，见 database/roles.example.sql。
 BEGIN;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -492,6 +492,8 @@ source_type text NOT NULL CHECK(source_type IN ('folder','obsidian','evernote_en
 state text NOT NULL DEFAULT 'created' CHECK(state IN ('created','uploading','committed','processing','completed','partial','failed','cancelled')),
 root_label text NOT NULL DEFAULT '', file_count integer NOT NULL DEFAULT 0 CHECK(file_count>=0),
 report jsonb NOT NULL DEFAULT '{}'::jsonb, created_by uuid NOT NULL,
+options jsonb NOT NULL DEFAULT '{}'::jsonb CHECK(jsonb_typeof(options)='object'), -- ImportCreate.options：创建时保存，提交时生效（ADR-013）
+hints jsonb NOT NULL DEFAULT '{}'::jsonb CHECK(jsonb_typeof(hints)='object'),
 idempotency_key varchar(128) CHECK(length(idempotency_key)>0), payload_hash char(64), -- 创建接口的 Idempotency-Key 与规范化请求体哈希
 CHECK((idempotency_key IS NULL) = (payload_hash IS NULL)),
 created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),

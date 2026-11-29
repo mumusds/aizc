@@ -27,7 +27,7 @@ for (const c of cm.parse) {
 }
 
 for (const c of load('contracts/vectors/mode_detect.json').cases) {
-  const g = core.detectMode(c.input, { hasFiles: !!c.has_files, autoEncryptWeak: c.auto_encrypt_weak || 'encrypt' });
+  const g = core.detectMode(c.input, { hasFiles: !!c.has_files, autoEncryptWeak: c.auto_encrypt_weak || 'encrypt', shortTextEnter: c.short_text_enter || 'search' });
   check('mode_detect', c.input, [g.mode, g.command, g.prompt_encrypt], [c.mode, c.command ?? null, c.prompt_encrypt ?? false]);
 }
 

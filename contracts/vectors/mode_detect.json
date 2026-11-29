@@ -103,6 +103,51 @@
       "input": "/usr/local/bin 是什么目录？",
       "mode": "ask",
       "why": "未知命令按普通文本识别"
+    },
+    {
+      "input": "周会想到的点子",
+      "short_text_enter": "memo",
+      "mode": "memo",
+      "why": "设置为存为备忘时，第 5 条的结果是备忘"
+    },
+    {
+      "input": "pgvector 怎么建索引？",
+      "short_text_enter": "memo",
+      "mode": "ask",
+      "why": "设置只改第 5 条，问句仍是提问"
+    },
+    {
+      "input": "看看这个 https://example.com/post",
+      "short_text_enter": "memo",
+      "mode": "save",
+      "why": "带链接仍按第 2 条存入"
+    },
+    {
+      "input": "第一行\n第二行",
+      "short_text_enter": "memo",
+      "mode": "save",
+      "why": "多行仍按第 4 条存入"
+    },
+    {
+      "input": "sk-abcdefghijklmnopqrstuvwxyz123456",
+      "short_text_enter": "memo",
+      "mode": "secret",
+      "why": "加密优先于一切自动识别"
+    },
+    {
+      "input": "/s 向量数据库",
+      "short_text_enter": "memo",
+      "mode": "search",
+      "command": "search",
+      "why": "显式命令优先于设置"
+    },
+    {
+      "input": "8.8.8.8 是公共 DNS",
+      "auto_encrypt_weak": "prompt",
+      "short_text_enter": "memo",
+      "mode": "memo",
+      "prompt_encrypt": true,
+      "why": "弱信号只提示时按 2–5 继续判断，第 5 条受设置影响"
     }
   ]
 }

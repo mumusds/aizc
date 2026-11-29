@@ -181,7 +181,7 @@
     const input = $('.cmd__input', bar), chip = $('.cmd__mode', bar), goLabel = $('.cmd__go span', bar), hint = $('.cmd__hint', bar), menu = $('.menu', bar), list = $('.menu__list', bar), filesBox = $('.cmd__files', bar);
     let matches = [], active = 0, forced = null, touched = !!o.pinMenu, files = [], liveTimer = null;
     const token = () => { const m = /^\/(\S*)$/.exec(input.value); return m ? m[1] : null; };
-    const detect = () => c.detectMode(input.value, { hasFiles: files.length > 0, autoEncryptWeak: (o.weak && o.weak()) || 'encrypt' });
+    const detect = () => c.detectMode(input.value, { hasFiles: files.length > 0, autoEncryptWeak: (o.weak && o.weak()) || 'encrypt', shortTextEnter: (o.shortEnter && o.shortEnter()) || 'search' });
     function renderMenu() {
       const t = token();
       if (t === null || !touched) { menu.hidden = true; return; }
@@ -201,7 +201,7 @@
     function update() {
       const found = detect();
       let mode = found.mode;
-      if (forced && !found.command && (mode === 'save' || mode === 'search')) mode = forced; else forced = null;
+      if (forced && !found.command && (mode === 'save' || mode === 'search' || mode === 'memo')) mode = forced; else forced = null;
       const empty = input.value.trim() === '' && !files.length;
       if (empty) mode = o.idle || 'search';
       bar.dataset.mode = mode;
@@ -246,7 +246,7 @@
         }
       }
       else if (e.key === 'Escape') { if (open) menu.hidden = true; else if (input.value) { input.value = ''; update(); } else if (o.onEscape) o.onEscape(); }
-      else if (e.key === 'Tab' && !open && !e.shiftKey && input.value.trim()) { const m = bar.dataset.mode; if (m === 'save' || m === 'search') { e.preventDefault(); forced = m === 'save' ? 'search' : 'save'; update(); } }
+      else if (e.key === 'Tab' && !open && !e.shiftKey && input.value.trim()) { const m = bar.dataset.mode; if (m === 'save' || m === 'search' || m === 'memo') { e.preventDefault(); const auto = detect().mode; forced = m === 'search' ? (auto === 'memo' ? 'memo' : 'save') : 'search'; update(); } }
       else if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
     });
     list.addEventListener('mousedown', (e) => { const li = e.target.closest('[data-id]'); if (li) { e.preventDefault(); pick(li.dataset.id); } });

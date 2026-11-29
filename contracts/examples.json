@@ -932,5 +932,61 @@
       "expires_at": "2027-06-01T00:00:00Z",
       "revoked": false
     }
+  },
+  {
+    "name": "search_answer_public_only",
+    "schema": "SearchRequest",
+    "valid": true,
+    "value": {
+      "query": "pgvector 的 HNSW 参数怎么选？",
+      "answer": true,
+      "answer_sources": "remote_allowed_only"
+    }
+  },
+  {
+    "name": "search_answer_sources_unknown",
+    "schema": "SearchRequest",
+    "valid": false,
+    "value": {
+      "query": "x",
+      "answer": true,
+      "answer_sources": "everything"
+    }
+  },
+  {
+    "name": "import_bookmarks_private",
+    "schema": "ImportCreate",
+    "valid": true,
+    "value": {
+      "source_type": "bookmarks_html",
+      "root_label": "浏览器书签",
+      "options": {
+        "ai_policy": "local_only",
+        "skip_duplicates": true
+      }
+    }
+  },
+  {
+    "name": "batch_set_ai_policy",
+    "schema": "BatchPatch",
+    "valid": true,
+    "value": {
+      "resource_ids": [
+        "44444444-4444-4444-8444-444444444444"
+      ],
+      "action": "set_ai_policy",
+      "ai_policy": "inherit"
+    }
+  },
+  {
+    "name": "batch_set_ai_policy_without_value",
+    "schema": "BatchPatch",
+    "valid": false,
+    "value": {
+      "resource_ids": [
+        "44444444-4444-4444-8444-444444444444"
+      ],
+      "action": "set_ai_policy"
+    }
   }
 ]

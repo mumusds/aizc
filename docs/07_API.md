@@ -10,6 +10,8 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 错误统一：`{"error":{"code":"...","message":"中文安全提示","retryable":false,"trace_id":"...","details":{}}}`。401 未登录；403 无 scope；404 不存在或跨工作区；409 幂等冲突；412 revision 不匹配；413 超限；415 类型不支持；422 格式/业务校验失败；429 配额；503 暂不可用。不得将错误包装成 200。
 
+`createIngestion` 的 input_text（含 MCP 的 save_knowledge）是短输入（不超过 5 行且不超过 300 个字符）且命中强敏感规则时，返回 422，错误码 `secret_in_plaintext`：不保存、不入队、不在任何日志里留正文，提示调用方改在知藏的命令栏或扩展里存。弱信号（单独的 IP、邮箱）不拒绝。服务端不替调用方加密，见 [保险箱与加密](32_VAULT_ENCRYPTION.md) 第 5 节。
+
 ## 2. 收藏写入
 
 `POST /ingestions`，要求 `ingest:write` 与 `Idempotency-Key`。一个统一入口承载自然语言、链接、文章与已上传文件。
@@ -61,6 +63,8 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 ```
 
 显式 filters 优先，AI 不得扩展到调用者没授权的范围。mode=`keyword|hybrid`；answer=true 时仍先返回检索结果，回答可作为可选字段。回答带 `status`：`answered` 至少一条引用，`no_evidence`（收藏里没有依据）与 `vault_only`（问的是保险箱里的内容）不带引用；无 provider 返回 degraded_reasons，不让搜索完全失败。
+
+`answer_sources` 取 `all`（默认）或 `remote_allowed_only`，后者只用允许云端（remote_allowed）的内容回答，界面文案是“只用公开内容回答”。连接器离线、而回答需要 local_only 内容时，先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”，用 `answer_sources=remote_allowed_only` 重问。ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。
 
 SearchHit 至少含 resource_id、title、resource_type、original_url、snippet、content_version_id、block_ids、rank_score、match_reasons。rank_score 不展示为概率百分比。回答 citation 包含 resource_id、version_id、block_id、quote、display_label；服务端验证 quote 确为指定版本的子串。
 

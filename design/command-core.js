@@ -143,6 +143,8 @@
         .forEach(([[a, b], keep]) => chars.splice(a, b - a, ...(' ' + keep + ' ')));
       let label = chars.join('').replace(LABEL_NOISE, ' ');
       label = stripChars(label.replace(/\s+/gu, ' '), ' ,，;；:：-—|/');
+      const cp = Array.from(label);  // 按码点截断，与 VaultItemWrite.label 的 maxLength 一致
+      if (cp.length > 200) label = cp.slice(0, 199).join('') + '…';
       return { short: true, kinds, strength, label, fallback_kind: FALLBACK_ORDER.find((k) => kinds.includes(k)) };
     }
 
@@ -155,7 +157,7 @@
     const hasLink = (text) => re(URL_SRC, 'u').test(text) || re(GIT_SCP_SRC, 'u').test(text);
 
     function detectMode(text, opts) {
-      const o = Object.assign({ hasFiles: false, autoEncryptWeak: 'encrypt' }, opts);
+      const o = Object.assign({ hasFiles: false, autoEncryptWeak: 'encrypt', shortTextEnter: 'search' }, opts);
       const parsed = parseCommand(text);
       if (parsed.command) {
         const cmd = COMMANDS.find((c) => c.id === parsed.command);
@@ -172,7 +174,7 @@
       if (o.hasFiles || hasLink(stripped)) mode = 'save';
       else if (n <= 1 && /[?？]$/.test(stripped)) mode = 'ask';
       else if (n > 1 || Array.from(stripped).length > limits.short_text_max_chars) mode = 'save';
-      else mode = 'search';
+      else mode = o.shortTextEnter === 'memo' ? 'memo' : 'search';  // 使用者的设置只改第 5 条（D06）
       return { mode, command: null, prompt_encrypt: prompt };
     }
 

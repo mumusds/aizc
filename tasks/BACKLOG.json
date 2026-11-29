@@ -402,7 +402,7 @@
       "R012"
     ],
     "status": "planned",
-    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；评测集上的指标达到 docs/19 的目标。",
+    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；评测集上的指标达到 docs/19 第 4 节的检索门槛（Recall@10、nDCG@10、MRR 与分语言下限，must_not_return 为零）。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -436,7 +436,7 @@
       "R013"
     ],
     "status": "planned",
-    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回。",
+    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回；评测集上混合检索的 nDCG@10 显著高于只用关键词（配对 bootstrap 95% 置信区间下界大于 0，见 docs/19 第 4 节）。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/11_ALGORITHMS.md"
@@ -469,7 +469,7 @@
       "R014"
     ],
     "status": "planned",
-    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型。",
+    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型；连接器离线时可以选只用允许云端的内容回答（answer_sources=remote_allowed_only），disabled 的内容从不进入回答；拒答与引用达到 docs/19 第 4 节的门槛。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -764,7 +764,7 @@
       "R024"
     ],
     "status": "planned",
-    "acceptance": "可多选后批量加标签、归档、标记待看、删除；选中数量显示准确；破坏性操作要确认并可撤销。",
+    "acceptance": "可多选后批量加标签、归档、标记待看、删除、改模型隐私；选中数量显示准确；破坏性操作要确认并可撤销。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md"
     ],
@@ -1165,7 +1165,7 @@
       "R037"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/mode_detect.json 的全部用例在两份实现上通过；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在存入与搜索之间切换；首页没有第二个主输入框。",
+    "acceptance": "contracts/vectors/mode_detect.json 的全部用例在两份实现上通过；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在当前模式与搜索之间切换；设置为短文本回车存为备忘时，标签在回车前显示“备忘”（D06）；首页没有第二个主输入框。",
     "reads": [
       "docs/31_COMMAND_BAR.md",
       "docs/14_UI_UX.md"
@@ -1440,7 +1440,7 @@
       "R045"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/secret_detect.json 全部通过；短输入命中规则时模式标签变为“加密”，回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；命中敏感规则的输入不会被边输边搜发到服务器。",
+    "acceptance": "contracts/vectors/secret_detect.json 全部通过；短输入命中规则时模式标签变为“加密”，回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；命中敏感规则的输入不会被边输边搜发到服务器；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏；接口与 MCP 收到短输入里的强信号明文时返回 422 secret_in_plaintext 且不保存。",
     "reads": [
       "docs/32_VAULT_ENCRYPTION.md"
     ],
@@ -1609,7 +1609,7 @@
       "R050"
     ],
     "status": "planned",
-    "acceptance": "网页端可选择文件夹导入；命令行工具可导入上万文件的 Obsidian 仓库与印象笔记导出目录，中断后继续不重传；Markdown 引用的本地图片随文档入库并正确显示；contracts/vectors/obsidian.json 全部通过；导入报告列出成功、跳过、不支持、失败。",
+    "acceptance": "网页端可选择文件夹导入；命令行工具可导入上万文件的 Obsidian 仓库与印象笔记导出目录，中断后继续不重传；Markdown 引用的本地图片随文档入库并正确显示；contracts/vectors/obsidian.json 全部通过；导入报告列出成功、跳过、不支持、失败；导入时选的模型隐私保存在导入会话上，提交后写到每个资源（默认 local_only，可选按类型默认）。",
     "reads": [
       "docs/35_IMPORT_CLI.md"
     ],

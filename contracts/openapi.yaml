@@ -8120,6 +8120,13 @@ components:
         answer:
           type: boolean
           default: false
+        answer_sources:
+          type: string
+          enum:
+          - all
+          - remote_allowed_only
+          default: all
+          description: 回答能用哪些内容。remote_allowed_only 只用 ai_policy=remote_allowed 的内容，用于连接器离线时“只用可以发往云端的内容回答”。ai_policy=disabled 的内容（含全部密文）无论取值都不进入回答。见 ADR-013。
         limit:
           type: integer
           minimum: 1
@@ -9030,6 +9037,7 @@ components:
           - add_tags
           - read_later
           - read_later_done
+          - set_ai_policy
         tags:
           type: array
           items:
@@ -9037,10 +9045,25 @@ components:
             minLength: 1
             maxLength: 80
           maxItems: 20
+        ai_policy:
+          type: string
+          enum:
+          - inherit
+          - disabled
+          - local_only
+          - remote_allowed
       required:
       - resource_ids
       - action
       additionalProperties: false
+      description: set_ai_policy 整批改模型隐私（例如把导入时默认的 local_only 改回按类型默认），必须带 ai_policy；密文资源恒为 disabled，会被跳过并计入失败。见 ADR-013。
+      if:
+        properties:
+          action:
+            const: set_ai_policy
+      then:
+        required:
+        - ai_policy
     BatchDelete:
       type: object
       properties:
@@ -9899,6 +9922,7 @@ components:
       additionalProperties: false
     ConnectorChatRequest:
       type: object
+      description: 服务端保证整条 ConnectorWork 序列化后不超过 1 MiB（超出就分段或少选上下文）；参考连接器的接收上限是 2 MiB。见 docs/34_MODEL_CONNECTOR.md。
       properties:
         messages:
           type: array
@@ -10303,7 +10327,15 @@ components:
         options:
           type: object
           properties:
-            ai_policy: *id037
+            ai_policy:
+              type: string
+              enum:
+              - inherit
+              - disabled
+              - local_only
+              - remote_allowed
+              default: local_only
+              description: 这一批的模型隐私，默认 local_only：批量导入时逐条看不过来，先不外发；先不外发可以撤回，外发撤不回。inherit 表示按类型默认（D14）。保存在 import_sessions.options，提交时写到这一批每个资源自己的 ai_policy；不能放宽工作区的外发总开关。导入后可用 BatchPatch 的 set_ai_policy 整批改。见 docs/35_IMPORT_CLI.md 与 ADR-013。
             read_later: *id008
             skip_duplicates:
               type: boolean
