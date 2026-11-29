@@ -24,7 +24,8 @@
             "api",
             "import",
             "ai_generated",
-            "discovered"
+            "discovered",
+            "feed"
           ]
         },
         "url": {

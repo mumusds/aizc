@@ -38,7 +38,7 @@ import urllib.request
 VERSION = '2.0.0'
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_CONTENT_CHARS = 400_000
-LOCAL_HOSTS = {'localhost', '127.0.0.1', '::1'}
+LOCAL_HOSTS = {'localhost', '127.0.0.1'}  # 与 contracts/connector-config.schema.json 的 server_url 一致
 log = logging.getLogger('zhicang-connector')
 
 
@@ -76,12 +76,25 @@ def load_config(path: str | None, env=os.environ) -> dict:
             raise Fatal(f'缺少配置 {key}（环境变量 ZHICANG_{key.upper()}）')
     cfg['server_url'] = cfg['server_url'].rstrip('/')
     cfg['model_url'] = cfg['model_url'].rstrip('/')
-    cfg['context_window'] = int(cfg.get('context_window') or 8192)
-    cfg['wait_seconds'] = max(0, min(30, int(cfg.get('wait_seconds', 25))))
-    cfg['model_timeout_seconds'] = max(5, int(cfg.get('model_timeout_seconds') or 600))
+    # 数值与长度按 contracts/connector-config.schema.json 校验；不合法就拒绝启动，不悄悄改成别的值
+    def bounded(key, default, low, high=None):
+        try:
+            value = int(cfg.get(key) if cfg.get(key) not in (None, '') else default)
+        except (TypeError, ValueError):
+            raise Fatal(f'{key} 必须是整数') from None
+        if value < low or (high is not None and value > high):
+            raise Fatal(f'{key} 超出范围：{low}–{high if high is not None else "∞"}')
+        return value
+    cfg['context_window'] = bounded('context_window', 8192, 1024)
+    cfg['wait_seconds'] = bounded('wait_seconds', 25, 0, 30)
+    cfg['model_timeout_seconds'] = bounded('model_timeout_seconds', 600, 5, 3600)
+    if not 40 <= len(cfg['connector_token']) <= 200:
+        raise Fatal('connector_token 长度应在 40 到 200 之间')
     server = urllib.parse.urlsplit(cfg['server_url'])
     if server.scheme != 'https' and not (server.scheme == 'http' and server.hostname in LOCAL_HOSTS):
         raise Fatal('server_url 必须是 https（只有本机调试地址允许 http）')
+    if server.path or server.query or server.fragment:
+        raise Fatal('server_url 只写协议、主机与端口，不带路径')
     model = urllib.parse.urlsplit(cfg['model_url'])
     if model.scheme not in ('http', 'https') or not model.hostname:
         raise Fatal('model_url 必须是 http 或 https 地址')
@@ -109,6 +122,10 @@ def _post(url: str, body: dict, headers: dict, timeout: float, opener=None) -> t
         return status, (json.loads(raw) if raw else {})
     except ValueError:
         return status, {}
+
+
+CHECK_MODEL_OK = '模型：可用'
+CHECK_SERVER_OK = '服务器：可连接，令牌有效'
 
 
 class Connector:
@@ -174,8 +191,11 @@ class Connector:
             return {'status': 'error', 'error_code': 'model_error'}
         if len(content) > MAX_CONTENT_CHARS:
             return {'status': 'error', 'error_code': 'too_large'}
-        finish = choice.get('finish_reason')
-        result = {'status': 'ok', 'content': content, 'finish_reason': finish if finish in ('stop', 'length') else 'stop'}
+        finish = choice.get('finish_reason') or 'stop'  # 有的服务不回这个字段，按正常结束处理
+        if finish not in ('stop', 'length'):
+            # content_filter、tool_calls 等异常结束：不能当作正常结果交回去
+            return {'status': 'error', 'error_code': 'model_error'}
+        result = {'status': 'ok', 'content': content, 'finish_reason': finish}
         usage = data.get('usage') or {}
         if isinstance(usage.get('prompt_tokens'), int) and isinstance(usage.get('completion_tokens'), int):
             result['usage'] = {'prompt_tokens': usage['prompt_tokens'], 'completion_tokens': usage['completion_tokens']}
@@ -230,11 +250,11 @@ class Connector:
         report = []
         probe = {'messages': [{'role': 'user', 'content': 'ping'}], 'max_tokens': 8}
         result = self.call_model(probe)
-        report.append('模型：可用' if result['status'] == 'ok' else f"模型：不可用（{result['error_code']}）")
+        report.append(CHECK_MODEL_OK if result['status'] == 'ok' else f"模型：不可用（{result['error_code']}）")
         try:
             old, self.cfg['wait_seconds'] = self.cfg['wait_seconds'], 0
             self.poll()
-            report.append('服务器：可连接，令牌有效')
+            report.append(CHECK_SERVER_OK)
         except Fatal as e:
             report.append(f'服务器：{e}')
         except Exception as e:
@@ -256,7 +276,8 @@ def main(argv=None) -> int:
         if args.check:
             report = connector.check()
             print('\n'.join(report))
-            return 0 if all('可用' in line or '有效' in line for line in report) else 1
+            # 按整行比对：子串判断会把“模型：不可用”也算成“可用”
+            return 0 if report == [CHECK_MODEL_OK, CHECK_SERVER_OK] else 1
         log.info('连接器已启动：模型 %s，服务器 %s', connector.cfg['model_name'], urllib.parse.urlsplit(connector.cfg['server_url']).hostname)
         connector.run(once=args.once)
         return 0

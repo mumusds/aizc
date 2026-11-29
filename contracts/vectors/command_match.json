@@ -161,6 +161,18 @@
       ]
     },
     {
+      "token": "links",
+      "expect": [
+        "urls"
+      ]
+    },
+    {
+      "token": "link",
+      "expect": [
+        "urls"
+      ]
+    },
+    {
       "token": "i",
       "expect": [
         "import"
@@ -248,6 +260,12 @@
       "unknown": false,
       "rest": "路径是 /s 开头",
       "why": "命令必须在开头"
+    },
+    {
+      "input": "/links github",
+      "command": "urls",
+      "unknown": false,
+      "rest": "github"
     }
   ]
 }

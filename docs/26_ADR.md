@@ -66,7 +66,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 | D03 | 模块化单体 | API 与 worker 同仓库、同领域模型、分进程运行；任务队列用 PostgreSQL 表加 SKIP LOCKED 与租约。V1 不引入 Redis、独立向量库、消息队列、图数据库、微服务。 | `docs/04_ARCHITECTURE.md`、`docs/16_BACKEND_JOBS.md` |
 | D04 | 单输入框 | 首页只有一个输入框（命令栏），存入、搜索、提问、备忘、加密都从这里发起。不存在与之并列的第二个主入口。浏览器扩展的快捷键调出的是同一个输入框。 | `docs/14_UI_UX.md`、`docs/31_COMMAND_BAR.md` |
 | D05 | 斜杠命令注册表 | 共 15 个斜杠命令，唯一事实源是 contracts/commands.json。每个命令可用中文名、拼音首字母、全拼、英文名调出，常用命令另有单字母。前后端与扩展都从注册表生成命令菜单，不得各写一份。 | `docs/31_COMMAND_BAR.md` |
-| D06 | 自动识别规则 | 不带命令时按固定规则识别模式：命中自动加密规则为加密；带文件、图片或链接为存入；单行且以问号结尾为提问；多行或超过 120 个字符为存入；其余短文本为搜索。规则是确定性的，不调用模型。 | `docs/31_COMMAND_BAR.md` |
+| D06 | 自动识别规则 | 不带命令时按固定规则识别模式：命中自动加密规则为加密；带文件、图片或链接为存入；单行且以问号结尾为提问；多行或超过 120 个字符为存入；其余短文本为搜索；使用者可以在设置里把这一条改为存为备忘（short_text_enter=memo），模式标签在回车前照样显示将要执行的动作。规则是确定性的，不调用模型。 | `docs/31_COMMAND_BAR.md` |
 | D07 | 界面用词与内部类型 | 界面“笔记”对应内部 document；界面“备忘”“片段”对应内部 note（subtype=memo\|snippet）；“网页”=article；“网址”=website（subtype=bookmark，视频为 subtype=video）；“开源”=project；另有 image 与 secret。 | `docs/06_DATABASE.md`、`docs/02_FUNCTIONAL_SPEC.md` |
 | D08 | 待看与提醒各管各的 | 待看是内容上的一个状态：只有“未看”“已看”两种，用 resources.read_later_at 与 read_later_done_at 表示，不带提醒。提醒是独立的一类记录（reminders 表）：一个时间加一段文字，只通过 /提醒 命令或提醒页创建，不挂在任何内容上。备忘不带提醒功能。三者互不依赖。 | `docs/33_REMINDERS_READ_LATER.md` |
 | D09 | 视频只存元数据 | 视频链接只保存链接、标题、简介，不下载视频，不做转写。 | `docs/09_INGESTION_PIPELINE.md` |
@@ -92,3 +92,84 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 <!-- END:decisions -->
 
 以后新增决定：在本文件追加一条 ADR（背景、选项、决定、代价、迁移方式、测试、影响的文件），再改合同。28 条锁定决定的修改需要人批准。
+
+## ADR-011｜2.1 合同勘误｜接受
+
+**背景。** 开工前通读规格（2026-11-29），发现机器合同之间、合同与锁定决定之间有十二处会直接卡住实现的矛盾。这次只让合同符合决定与文档的原意，不改 28 条锁定决定；规格版本仍是 2.1。
+
+**决定。**
+
+1. **提醒通知按轮去重。** `notifications` 加 `reminder_revision`，去重改为部分唯一索引 `notifications_dispatch_once`：同一提醒的同一轮（revision）在同一通道只发一次。原来的唯一约束让“稍后提醒”之后发不出第二次，还让每个工作区只能存一条导入或系统通知。通道被删除时它的投递记录一并删除；原来是置空，置空后会被当成应用内通知。
+2. **管理员的边界落到列上（D26）。** 八条 `instance_admin_read` 策略改为只对表的 owner（迁移角色）生效；应用经由八个只列元数据的 `admin_*` 视图读，视图上的触发器拒绝写入。原来整行可读，管理员读得到 `ingestions.raw_payload`、`connector_requests.request`、`ai_runs.result`、`jobs.payload`。重试与取消只经由 `admin_job_action(job_id, action)`：SECURITY DEFINER 函数，只允许 failed → queued 与 queued、retry_wait、running、blocked → cancelled，只改状态类字段，不对 PUBLIC 开放。原来管理员对任务只读，`adminRetryJob`、`adminCancelJob` 无法实现。`AdminJob.stage` 取 `jobs.payload` 里的 `stage`，没有时用 `type`。
+3. **令牌不能带 `instance:admin`。** `api_tokens` 加检查约束；`TokenInfo.scopes` 与 `TokenRequest` 一致。原来 `TokenInfo` 只列了 8 种权限，带保险箱权限的令牌列出时不符合合同。
+4. **命令注册表。** `links` 加入网址命令的别名（D05：英文名要能调出命令）。每个存入类命令写明不带内容时做什么（`empty_action`，取值见新增的 `empty_actions`），与原型的行为一致；`/备忘` 的方向改为存、取；`/网页` 的说明与 `accepts_files` 一致（txt、md）。命令向量新增三条。
+5. **正文来源加 `feed`。** `contracts/content.schema.json` 与 OpenAPI 的 `ContentDocument` 与枚举、建表脚本一致，订阅源抓来的文章能通过校验。
+6. **保险箱明文按字节限长。** 真正的上限是序列化后不超过 1,048,560 字节，密文因此不超过 1 MiB；`text` 的字符上限从 700,000 降到 262,144，只作粗筛。原来 70 万个汉字符合格式却存不进去。
+7. **R044、T044 的验收引用**改为实际存在的 `contracts/vectors/vault_envelope.json`。
+8. **检索块的定位字段。** `search_chunks` 加 `heading_path`、`parent_block_id`、`spans`（每个块内的字符区间，代码块另带行范围）；`chunker_version` 定义为分块器、tokenizer、词法分词 pipeline 的复合版本。原来 A05 要求的定位字段无处存放。
+9. **三个创建接口的幂等键。** `vault_items`、`reminders`、`import_sessions` 加 `idempotency_key` 与 `payload_hash`，保险箱按所有者唯一。原来这三个接口要求 Idempotency-Key，却没有地方记录。
+10. **回答的状态。** `SearchAnswer` 加 `status`：answered 至少带一条引用；no_evidence（收藏里没有依据）与 vault_only（问的是保险箱里的内容）不带引用。取值放进 `contracts/enums.json` 的 `answer_statuses`。原来至少一条引用是硬性的，提示词要求的“无答案”表达不出来。
+11. **冻结哈希不含代码块的语言标注。** `set_code_language` 是模型唯一能做的代码块改动；原来的哈希包含 `language`，改一次语言整个版本就会作废。参考实现新增 `frozen_hash`。
+12. **连接器凭令牌找到自己。** `model_connectors` 加 `connector_token_lookup` 策略：认证中间件把令牌哈希写进 `app.connector_token_hash`，只能查到对应的那一行，再按常规设置工作区。原来连接器请求没有工作区上下文，在强制行级安全下查不到自己。
+
+**考虑过的另一个做法。** 管理员边界可以保留整表只读，靠接口代码只取元数据列，同时改掉“数据库策略不放行”的说法。没有采用：D26 写死了管理员看不到内容，管理后台文档也承诺由数据库保证。
+
+**代价。** 建表脚本多了八个视图、两个函数、八个触发器。生产里迁移角色必须是表与视图的 owner；`vector` 不是受信任扩展，由数据库管理员预先建好两个扩展（见 `database/roles.example.sql`）。
+
+**迁移方式。** 还没有任何部署过的数据库，直接改 `database/001_initial.sql`，与 2.1 去掉 `reminders.resource_id` 的做法相同。第一次部署之后，表结构的修改一律追加新的迁移文件。
+
+**测试。** `validation/test_database_live.py` 从 20 个用例增加到 27 个，其中一个按生产的角色关系（owner 没有 BYPASSRLS）另建一个库重跑管理员路径；`validation/test_contracts.py` 新增枚举一致、英文名可调出、`empty_action` 必填、管理员视图与函数的静态检查；`validation/test_reference.py` 新增两个；`contracts/examples.json` 新增 7 个示例。
+
+**影响的文件。** 合同：`database/001_initial.sql`、`database/roles.example.sql`、`contracts/openapi.yaml`（及 `contracts/openapi.json`）、`contracts/commands.json`（及 `design/commands.js`）、`contracts/enums.json`、`contracts/content.schema.json`、`contracts/vault-plaintext.schema.json`、`contracts/vectors/command_match.json`、`contracts/examples.json`、`contracts/requirements.json`、`tasks/BACKLOG.json`。文档：06、07、11、13、16、26、29、31、32、33、34、36、38、04 号文档，`database/README.md`，`prompts/answer.md`。验证：`validation/reference.py` 与三个测试文件，`scripts/gen_docs.py` 的表头。
+
+**这次没有处理的。** 通读报告里其余问题（部署模板里 api 能直接上网、caddy 与 db 没有加固、首页 HTML 拿不到 CSP，`Error.user_action` 与错误信封不一致，若干文档措辞）留待相关任务时按同一流程处理。
+
+## ADR-012｜部署模板加固与发布前的剩余勘误｜接受
+
+**背景。** ADR-011 留下的问题，2026-11-29 经用户授权一并处理。部署模板第一次用真实容器启动验证，又暴露出两个原有的错误。
+
+**决定。**
+
+1. **网络。** 新增 internal 网络 web，只连接 caddy 与 api；api 离开能出网的 edge。api 加入 models 网络，检索时调用本机的嵌入与重排（D15：搜索不依赖用户家里的机器）；生成类模型调用仍然只在 worker。能出网的只剩 caddy（申请证书）与出口代理。
+2. **容器全部非 root。** caddy 以 10001 用户运行，用容器内的 sysctl 放开低端口，不需要任何 capability；证书目录 ops/state/caddy 由部署者建好并交给 10001。db 直接以镜像里的 postgres 用户启动，根文件系统只读。Compose 在非 swarm 模式下不支持改密钥文件的属主，密钥文件按容器用户设属主、权限 0400（`docs/21_DEPLOYMENT.md` 第 4 节）。
+3. **迁移凭据分开。** 新增一次性的 migrate 服务（ops profile），只拿迁移角色的 `migrator_config`；运行中的 api 与 worker 拿不到它。
+4. **Caddyfile。** 原来 `try_files` 在指令顺序里排在 `reverse_proxy` 之前，所有 `/api/*` 请求都被改写成 `/index.html`，改用互斥的 `handle` 分流。前端静态页的内容安全策略由 Caddy 设置（它们不经过 api），接口响应不带这条。请求体上限改为 26 MiB：单个请求最多一个文件（25 MiB）加表单开销，原来的 100MB 既不是上传接口的真实上限，单位也与 MiB 不符。
+5. **tmpfs 写法。** 原模板五个服务的 `tmpfs: [/tmp:size=…,mode=1777]` 没加引号，YAML 在逗号处把它拆成两项，容器无法启动。全部加引号，静态测试检查每一项都是绝对路径。
+6. **工具。** 参考连接器的 `--check` 原来用子串判断成功，“模型：不可用”也含“可用”，模型不可用时仍返回 0，改为整行比对。db 档加版本检查，不是 PostgreSQL 17 直接判失败（G3 的要求）。`scripts/verify.py` 的结果改写到 `reports/runtime/<run_id>/`，与 `goal.md` 的证据目录一致；文件清单跳过本机编程代理的 `.claude/` 配置，并按勘误后的内容重新生成 `MANIFEST.json`。
+7. **错误信封与文档措辞。** 模块合同里的错误字段对齐 OpenAPI 的 `Error`；二十余处文档措辞按“决定 > 合同 > 原型 > 文档”对齐，清单见变更记录。
+
+**验证。** caddy 与 db 用真实容器启动（caddy 2.11.9，pgvector/pgvector:pg17）：两个容器的进程都不是 root，有效 capabilities 为零，NoNewPrivs 为 1，根文件系统只读；静态页带内容安全策略，`/api/*` 与 `/health/*` 到达 api 且不带这条；正好 26 MiB 的请求放行，28 MB 返回 413；按 api 配置启动的替身服务访问外网报网络不可达。应用与本机模型的镜像还不存在，整套拓扑没有完整启动过。
+
+**代价。** 部署多了两步手工准备（证书目录与密钥文件的属主）。部署机的 Docker 客户端不能配置代理，否则代理变量会被注入容器、Caddy 会把转发给 api 的请求送到代理。
+
+**影响的文件。** `ops/compose.production.template.yaml`、`ops/Caddyfile`、`ops/README.md`、`ops/.env.example`、`.gitignore`、`connector/zhicang_connector.py`、`scripts/verify.py`、`MANIFEST.json`、`validation/` 下三个测试文件与 `validation/README.md`，以及部署、架构、数据库、风险等文档。
+
+## ADR-013｜六个待定事项的决定｜接受
+
+**背景。** ADR-012 之后还剩六个需要人拍板的事项。2026-11-29 用户要求先给出有依据的建议、再按建议执行。判断依据有两条：一是“锁定决定 > 合同 > 原型 > 文档”的优先级；二是出错代价是否对称、能否撤回。
+
+**决定。**
+
+1. **短文本回车存为备忘：补全，修订 D06。** 这个设置是 2.0 评审时有意定下的（见变更记录“2.0 制作过程中改正的问题”第 1 条），建表脚本、OpenAPI 的 Preferences 和原型的设置页里都有，只是 D06 漏写了，自动识别、向量与两份实现也没跟上，原型在这个设置下显示“搜索”却存成备忘。删掉它要同时改合同、原型和设置页，等于推翻一个评审过的决定；补全只需要改识别规则、向量、两份实现和原型。补全后仍然满足“回车前就知道结果”。改动：`contracts/enums.json` 的 auto_modes 加入 memo；`contracts/vectors/mode_detect.json` 新增 7 条带 `short_text_enter` 的用例；参考实现与 JavaScript 命令核心实现第 5 条的分支；原型把设置传给识别，Tab 在当前模式与搜索之间切换。D06 的陈述补上这一句，记为 2.1 修订（用户以“按建议执行”批准）。
+2. **检索与问答的数值门槛**写进 `docs/19_EVALUATION_DATA.md` 第 4 节。绝对下限：精确名字与网址首位命中 100%（确定性规则），Recall@10 ≥ 0.85，nDCG@10 ≥ 0.70，MRR ≥ 0.65，中、英、跨语言子集 Recall@10 各 ≥ 0.75。相对要求：混合检索的 nDCG@10 高于只用关键词，配对 bootstrap 95% 置信区间下界大于 0。硬约束：must_not_return 为零。问答：无答案的正确拒答 ≥ 0.90，有答案的误拒 ≤ 0.15，引用原文 100% 可校验，人工抽检引用支撑 ≥ 0.90。统计口径：100 条查询时单个比例的置信区间约 ±0.07，所以绝对下限看点估计、比较看置信区间，保留集与开发集相差不超过 0.10。这些是初始目标，改动要有数据并写 ADR。R012、R013、R014 的验收引用这一节。
+3. **第一次自动加密时还没设置保险箱。** `docs/32_VAULT_ENCRYPTION.md` 早已规定在第一次存入密文时设置主密码。这里写明：首次设置由使用者自己的存入触发，不是主动引导，所以不违反“不打扰”；也不违反 D13 的“不询问”：从不问要不要加密，也不提供明文退路。设置完成前不发出任何请求；取消就什么都不存，文字留在命令栏；设置完成后自动接着存。原型照此改为取消时把文字交回命令栏。同时写明撤销加密：回执还在时客户端内存里仍有明文，撤销不需要解锁。标签超过 200 个码点时取前 199 个加“…”，两份实现与向量同步。
+4. **导入的模型隐私：默认 local_only，导入时可选按类型默认，导入后可整批改回。**
+   - 最初的判断是“按类型默认（D14）”，依据之一是“原型的导入页按类型处理”。复核时发现这条依据不对：原型导入页的文案明确写着“导入的内容默认只由内网模型处理”，它导入书签时没套用 local_only，是原型自身前后不一致。`docs/35_IMPORT_CLI.md` 也写的是 local_only，所以原作者的意图是一致的。
+   - 实质理由是出错代价不对称。批量导入时没人逐条看，书签里常混着内网地址和“知道链接就能看”的私人文档。把内容发到云端撤不回；先不外发，最多是简介与标签晚一点有，随时可以改回。
+   - D14 规定的是逐条存入时的类型默认；导入时的整批选择写在每个资源自己的 ai_policy 上，在取值顺序里排在类型默认之前，不冲突。
+   - 改回要便宜，这个决定才站得住：`BatchPatch` 新增 set_ai_policy（一次最多 200 个资源，密文跳过）。ImportCreate 的 ai_policy 默认 local_only；整批选项原来无处保存，`import_sessions` 加 `options` 与 `hints` 两列。原型的导入改为照它自己的文案写 local_only。有效策略的取值顺序写进 `docs/12_AI_PROVIDERS_PROMPTS.md`。
+5. **部署演练的授权：现在不批。** 应用还不存在，提前批准没有东西可部署，只会让授权长期敞开。到 T036 时由人按 `docs/21_DEPLOYMENT.md` 的建议临时批准、演练后收回。`.ai/approvals.json` 只能由人修改。
+6. **连接器健壮性与规格空白。** 处理会卡住实现或涉及安全的部分：
+   - 参考连接器：模型返回的 finish_reason 不是 stop 或 length 时按错误回报；配置的数值、长度、地址按 schema 校验，不合法就拒绝启动。
+   - 合同：ConnectorWork 序列化后不超过 1 MiB；`SearchRequest.answer_sources` 支持只用允许云端的内容回答，disabled 的内容从不进入回答。
+   - 接口与 MCP 收到短输入里的强信号明文时返回 422 `secret_in_plaintext`，不保存；服务端不代为加密，否则就经手了明文。
+   - 连接器请求的领取期限、租约与等待状态；正文少于 500 个字符时降为网址（Mozilla Readability 的默认阈值）；代码围栏至少 3 个反引号（CommonMark）。
+   - 敏感规则的每一种前缀与关键字都补了向量（原来有 13 项没有任何用例），完整清单以向量为准。
+
+   其余小空白记进 `docs/25_RISKS_ASSUMPTIONS.md`，留给对应任务。同一工作区成员能看到密文标签的问题，V1 每人一个工作区，碰不到，开放多成员工作区之前必须解决。
+
+**影响的文件。**
+- 合同：`contracts/decisions.json`（D06）、`contracts/enums.json`、`contracts/vectors/mode_detect.json`、`contracts/vectors/secret_detect.json`、`contracts/openapi.yaml`（及 json）、`contracts/examples.json`、`contracts/requirements.json`、`tasks/BACKLOG.json`、`database/001_initial.sql`。
+- 实现与原型：`validation/reference_v2.py`、`design/command-core.js`、`design/core.js`、`design/web/app.js`、`design/web/app2.js`、`connector/zhicang_connector.py`。
+- 测试：`validation/` 下的测试。
+- 文档：说明文档十余份。

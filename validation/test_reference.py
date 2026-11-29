@@ -85,6 +85,19 @@ def test_code_indentation_protected():
 def test_hash_deterministic():
     b=blocks()[0];assert block_hash(b)==block_hash(dict(reversed(list(b.items()))))
 
+def test_code_language_annotation_is_not_a_content_change():
+    # set_code_language 是唯一允许模型做的代码块改动，改语言标注不能让版本作废（ADR-011）
+    a=blocks();a[1]['attrs']['language']=None
+    z=copy.deepcopy(a);z[1]['attrs']['language']='python'
+    assert validate_preservation(a,z) and frozen_hash(a[1])==frozen_hash(z[1])
+    z[1]['attrs']['raw_code']='print(2)\n'
+    assert not validate_preservation(a,z)
+
+def test_language_is_protected_outside_code_blocks():
+    a=blocks();a[3]['attrs']['language']='zh'
+    z=copy.deepcopy(a);z[3]['attrs']['language']='en'
+    assert not validate_preservation(a,z)
+
 def test_star_integer_sort_null_last_and_stable():
     xs=[{'id':'c','stars':None},{'id':'b','stars':10001},{'id':'a','stars':10001},{'id':'d','stars':9999},{'id':'e','stars':0}]
     assert [x['id'] for x in sort_stars(xs)]==['a','b','d','e','c']

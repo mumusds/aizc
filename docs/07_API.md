@@ -6,9 +6,11 @@
 
 基路径 `/api/v1`，机器契约 `contracts/openapi.yaml`，JSON Schema 2020-12 语义。中文仅用于显示，JSON 字段保持英文。所有私有接口要求会话或 Bearer；Cookie 的状态修改需 CSRF 校验与 Origin 检查。工作区从身份得出，不接受伪造 workspace_id。
 
-Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`、`search:read`、`jobs:read`、`export:write`、`settings:admin`。不使用一个万能“AI API key”。只读、收藏写入、管理令牌分别创建；密钥只创建时显示一次。
+Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`、`search:read`、`jobs:read`、`export:write`、`settings:admin`、`vault:read`、`vault:write`、`reminder:read`、`reminder:write`、`import:write`、`usage:read`；`instance:admin` 只来自管理员的浏览器会话，数据库约束也不允许把它写进令牌。不使用一个万能“AI API key”。只读、收藏写入、管理令牌分别创建；密钥只创建时显示一次。
 
 错误统一：`{"error":{"code":"...","message":"中文安全提示","retryable":false,"trace_id":"...","details":{}}}`。401 未登录；403 无 scope；404 不存在或跨工作区；409 幂等冲突；412 revision 不匹配；413 超限；415 类型不支持；422 格式/业务校验失败；429 配额；503 暂不可用。不得将错误包装成 200。
+
+`createIngestion` 的 input_text（含 MCP 的 save_knowledge）是短输入（不超过 5 行且不超过 300 个字符）且命中强敏感规则时，返回 422，错误码 `secret_in_plaintext`：不保存、不入队、不在任何日志里留正文，提示调用方改在知藏的命令栏或扩展里存。弱信号（单独的 IP、邮箱）不拒绝。服务端不替调用方加密，见 [保险箱与加密](32_VAULT_ENCRYPTION.md) 第 5 节。
 
 ## 2. 收藏写入
 
@@ -27,7 +29,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 `source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
 
-返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。202 表示保存原输入与持久任务，不是提取完成。
+返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。
 
 `GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源。
 
@@ -35,7 +37,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 `POST /assets` 用 multipart/form-data，字段 file、purpose。先检查限制和文件签名，再创建私有 artifact；返回 asset_id、size_bytes、media_type。单文件上限 25 MiB，单批最多 20 文件，批次合计 ≤ 100 MiB；JSON/文本请求 ≤ 2 MiB，超长文章改用文件上传。
 
-`GET /assets/{id}` 先鉴权后流式读取，Content-Type 服务端决定；原始 HTML 以 attachment 下载或隔离站点显示。SVG 默认作为下载附件，不以内联可执行内容显示。未被 ingestion 引用的暂存文件 24h 后回收。
+`GET /assets/{id}` 先鉴权后流式读取，Content-Type 服务端决定；原始 HTML 以 attachment 下载或隔离站点显示。SVG 默认作为下载附件，不以内联可执行内容显示。既没有被 ingestion 引用、也没有被导入会话的文件登记（`import_files.artifact_id`）引用的暂存文件 24h 后回收。
 
 ## 4. 资源与阅读
 
@@ -60,7 +62,9 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 }
 ```
 
-显式 filters 优先，AI 不得扩展到调用者没授权的范围。mode=`keyword|hybrid`；answer=true 时仍先返回检索结果，回答可作为可选字段；无 provider 返回 degraded_reasons，不让搜索完全失败。
+显式 filters 优先，AI 不得扩展到调用者没授权的范围。mode=`keyword|hybrid`；answer=true 时仍先返回检索结果，回答可作为可选字段。回答带 `status`：`answered` 至少一条引用，`no_evidence`（收藏里没有依据）与 `vault_only`（问的是保险箱里的内容）不带引用；无 provider 返回 degraded_reasons，不让搜索完全失败。
+
+`answer_sources` 取 `all`（默认）或 `remote_allowed_only`，后者只用允许云端（remote_allowed）的内容回答，界面文案是“只用公开内容回答”。连接器离线、而回答需要 local_only 内容时，先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”，用 `answer_sources=remote_allowed_only` 重问。ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。
 
 SearchHit 至少含 resource_id、title、resource_type、original_url、snippet、content_version_id、block_ids、rank_score、match_reasons。rank_score 不展示为概率百分比。回答 citation 包含 resource_id、version_id、block_id、quote、display_label；服务端验证 quote 确为指定版本的子串。
 

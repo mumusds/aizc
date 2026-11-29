@@ -13,3 +13,4 @@ pgdata/
 
 .venv-docs/
 .pi-glla/
+ops/state/

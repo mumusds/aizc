@@ -56,12 +56,13 @@
   }
   /** 存一条密文（createVaultItem）。只需要公钥，不需要先解锁。auto 表示是自动识别触发的。 */
   W.vaultSave = async (text, auto) => {
-    if (!S().vault.keys && !(await setupDialog())) return;
+    if (!S().vault.keys && !(await setupDialog())) return false;  // 设置完成前不保存、不发出；取消则交回命令栏
     const s = U.getCore().detectSecret(text);
     const v = Object.assign(await seal(text), { id: U.uid(), label: s.label || T('密文', 'Secret'), kinds: s.kinds.length ? s.kinds : ['manual'], auto: !!auto, created: Date.now() });
     S().vault.items.unshift(v); save();
     W.receipts.unshift({ kind: 'secret', title: v.label, detail: T('内容已在本机加密，只保存密文。标签不含被加密的值', 'Encrypted on this device; only ciphertext is stored. The label holds none of the secret values'), state: 'ok', vault: true, at: Date.now() });
     toast(auto ? T('看起来是敏感内容，已自动加密存入保险箱', 'Looked sensitive: encrypted and saved to the vault') : T('已加密存入保险箱', 'Encrypted and saved to the vault'));
+    return true;
   };
   W.views.vault = (r) => {
     const V = S().vault, kind = r.q.get('kind') || '', sel = r.q.get('id') || (r.q.get('demo') === 'unlock' && V.items[0] ? V.items[0].id : null);
@@ -138,7 +139,7 @@
     let i = 0;
     const timer = setInterval(() => {
       const chunk = s.ok.slice(i, i + Math.max(1, Math.ceil(s.ok.length / 12)));
-      chunk.forEach((x) => { if (x.line) W.saveText(x.line, { bookmark: x.bookmark }); else if (x.doc != null) W.addItem({ type: 'document', title: x.name, body: x.doc.split(/\n{2,}/).map((p) => ({ t: 'p', x: p })), policy: 'local_only', source: T('印象笔记', 'Evernote') }); else W.saveFiles([x.file]); });
+      chunk.forEach((x) => { if (x.line) W.saveText(x.line, { bookmark: x.bookmark, policy: 'local_only' }); else if (x.doc != null) W.addItem({ type: 'document', title: x.name, body: x.doc.split(/\n{2,}/).map((p) => ({ t: 'p', x: p })), policy: 'local_only', source: T('印象笔记', 'Evernote') }); else W.saveFiles([x.file]); });
       i += chunk.length;
       const b = $('#imp-bar'); if (b) b.style.width = Math.round(i / s.ok.length * 100) + '%';
       if (i >= s.ok.length) { clearInterval(timer); W.receipts = []; S().imports.unshift({ id: U.uid(), label: imp.files[0] ? (imp.files[0].webkitRelativePath || imp.files[0].name).split('/')[0] : T('粘贴的清单', 'Pasted list'), source: imp.source, state: 'completed', files: s.ok.length + s.bad, ok: s.ok.length, skipped: s.dup, failed: 0, at: Date.now() }); save(); imp = { step: 4, source: imp.source, files: [], text: '', scan: null, done: s.ok.length }; setTimeout(render, 300); }

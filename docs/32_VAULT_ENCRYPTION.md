@@ -33,7 +33,7 @@
 | 恢复密钥 | 32 个随机字节；显示为不带填充的大写 base32，每 4 个字符一组，共 13 组；输入时忽略大小写、空格与连字符 |
 | 内容加密 | AES-256-GCM（WebCrypto）；每条内容一个新的随机 DEK 与随机 nonce |
 | AAD | `zhicang-vault-v1|<所有者用户 ID，小写>|<密钥版本>`；把密文绑定到所有者与密钥版本 |
-| 明文格式 | `{"v":1,"text":"<原始输入>"}` 的 UTF-8 字节，无多余空白（`contracts/vault-plaintext.schema.json`） |
+| 明文格式 | `{"v":1,"text":"<原始输入>"}` 的 UTF-8 字节，无多余空白（`contracts/vault-plaintext.schema.json`）；序列化后不超过 1,048,560 字节，密文因此不超过 1 MiB。客户端加密前按字节检查，超出时提示，不截断 |
 | 数据密钥封装 | libsodium sealed box（X25519 加 XSalsa20-Poly1305），输出 80 字节 |
 
 只使用 libsodium（WebAssembly 版）与浏览器的 WebCrypto，不自己实现任何算法。
@@ -43,6 +43,13 @@
 ## 3. 流程
 
 **首次设置。** 使用者第一次存入密文或打开保险箱时：设置主密码 → 浏览器生成密钥对与恢复密钥 → 显示恢复密钥并要求使用者抄下、再输入其中两组确认 → 调用 `setVaultKeys`（mode=setup）上传公钥、两份包裹后的私钥、派生参数。
+
+第一次自动加密时可能还没有设置保险箱。这时的首次设置由使用者自己的存入动作触发（命中自动加密，或用 `/加密`），不是主动弹出的引导，所以不违反 [界面与交互](14_UI_UX.md) 第 3 节的“不打扰”；也不违反 D13 的“不询问”：从不问要不要加密，也不提供明文存入的退路。
+
+- 除设置本身的 `setVaultKeys`（只带密钥材料）外，设置完成之前不发出任何请求；明文只在本机内存里。
+- 取消设置就什么都不存：文字留在命令栏，模式标签仍是“加密”。
+- 设置完成后自动接着存，不用重输。
+- 扩展里同样如此。扩展与网页端共用 `vault-crypto` 包。
 
 **存入。** 取公钥（可缓存）→ 生成 DEK 与 nonce → 加密 → 调用 `createVaultItem`，请求体里只有密文、nonce、sealed_dek 与一个明文标签。服务器同时创建一条类型为 secret 的资源，标题就是标签。
 
@@ -63,11 +70,13 @@
 | 种类 | 规则 | 例子 |
 |---|---|---|
 | private_key | PEM 私钥块 | `-----BEGIN OPENSSH PRIVATE KEY-----` |
-| api_key | 已知前缀的密钥（`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xoxb-` 等）；或“api_key、token、密钥、令牌”后跟分隔符与不少于 8 位的值 | `token: 9f8e7d6c5b4a` |
+| api_key | 已知前缀的密钥（`sk-`、`ghp_`、`github_pat_`、`AKIA`、`xoxb-` 等，完整清单见下文）；或“api_key、token、密钥、令牌”等关键字后跟分隔符与不少于 8 位的值 | `token: 9f8e7d6c5b4a` |
 | connection | 带用户名与密码的连接串 | `postgres://app:pw@db:5432/x` |
 | credential | 密码关键字后跟值；用户名关键字加用户名后面跟着疑似密码；常见管理员用户名后跟疑似密码；链接加用户名 | `账号 zhangsan 密码 Qw7#pLz2`、`root Abc@123` |
 
 疑似密码的定义：可打印 ASCII、不少于 6 位，并且至少包含字母、数字、符号中的两类，或全为数字。
+
+上表以“等”结尾的前缀与关键字只是举例。完整清单以 `contracts/vectors/secret_detect.json` 为准，每一种前缀与关键字都有向量；参考实现 `validation/reference_v2.py` 的 `detect_secret` 是可执行版本。前端与后端两份实现不得各加各的规则。
 
 ### 4.2 弱信号：默认加密，可改为只提示
 
@@ -88,20 +97,25 @@
 
 `账号 zhangsan 密码 Qw7#pLz2 公司 VPN` → 标签“公司 VPN”，种类 credential。
 
+标签超过 200 个字符时，取前 199 个字符加“…”。字符按 Unicode 码点计，与 JSON Schema 的 maxLength 一致；JavaScript 里要按码点数，不按 UTF-16 长度。向量里有对应用例。
+
 硬性要求：**标签里不得出现任何被判定为敏感的片段**。`validation/test_reference_v2.py` 对每条向量检查这一点。
 
 ### 4.5 撤销
 
-自动加密的回执带“撤销加密”。撤销 = 在客户端解密 → 按普通内容重新走存入 → 删除密文。误判的代价只是多点一下。
+自动加密的回执带“撤销加密”。误判的代价只是多点一下。
 
-向量：`contracts/vectors/secret_detect.json`（27 条识别用例、12 条边输边搜用例）。
+回执还在的时候，客户端内存里仍留着刚加密的明文，所以撤销不需要解锁：先按普通内容重新存入，成功后再删除密文，任何一步失败都不会丢内容。回执关闭、闲置 5 分钟或页面关闭后清除这份明文；之后要转回普通内容，只能先解锁保险箱。
+
+向量：`contracts/vectors/secret_detect.json`（识别用例在 `detect` 部分，边输边搜用例在 `live_search` 部分）。
 
 ## 5. 服务器侧的规定
 
 - `vault_items` 与 `user_keys` 两张表除了按工作区隔离，还按 `owner_user_id` 隔离：同一工作区的其他成员、实例管理员都读不到。
-- 类型为 secret 的资源：`ai_policy` 恒为 disabled，没有正文版本、没有 AI 简介、不分块、不嵌入。数据库用 CHECK 约束强制。
+- 类型为 secret 的资源：`ai_policy` 恒为 disabled，没有正文版本、没有 AI 简介、不分块、不嵌入。数据库的 CHECK 约束只管到 `resources` 这一行：`ai_policy='disabled'`、`current_version_id` 与 `ai_summary` 为空；不建正文版本、不分块、不嵌入由入库路径保证，并由 G6 的安全测试覆盖。
 - 搜索只按标签（资源标题）与使用者加的标签命中，结果里 snippet 为空。问答不引用密文。MCP 没有任何保险箱工具。
 - 请求体与日志：保险箱接口的请求体不进入任何日志；错误信息不回显请求内容。
+- 接口与 MCP 收到明文密钥：服务端对 `createIngestion` 的 input_text（含 MCP 的 save_knowledge）用同一套强信号规则检查。只查短输入（不超过 5 行且不超过 300 个字符），与 D13 的范围一致。命中强信号时返回 422，错误码 `secret_in_plaintext`：不保存、不入队、不在任何日志里留正文，提示调用方改在知藏的命令栏或扩展里存，它们会在本机加密。弱信号（单独的 IP、邮箱）不拒绝。服务端不替调用方加密：服务器经手明文就违背了 D12。
 - 导出时密文以密文形式导出，附带公钥与包裹后的私钥，可以在另一个实例上导入后用主密码解开。
 - 备份包含 `user_keys` 与 `vault_items`。恢复后使用者用原主密码即可解锁。
 

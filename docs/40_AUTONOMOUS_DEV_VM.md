@@ -11,7 +11,7 @@
 | 隔离 | 独立的虚拟机或云主机，不是你日常用的电脑，不挂载主机目录 |
 | 规格 | 8 核、16 GB 内存、100 GB 磁盘起步（要跑 PostgreSQL、浏览器测试、本机嵌入模型） |
 | 系统 | Ubuntu 24.04 LTS |
-| 软件 | Python 3.12、Node 24、Docker 与 Compose、Git、Chromium 与 Firefox（Playwright 安装） |
+| 软件 | Python 3.12 与 uv（装 Python 依赖、生成 `uv.lock`，G1 要用）、Node 24、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
 | 数据库 | 容器里的 PostgreSQL 17 加 pgvector 与 pg_trgm |
 | 账户 | 代理用普通用户运行，可以用 Docker；不需要 sudo 的地方不给 |
 | 快照 | 开工前打一个快照；每个里程碑通过后再打一个 |
@@ -51,17 +51,23 @@
 
 ## 5. 四档验证
 
-代理每轮结束、每次改动合同之后都运行：
+规格验证有四档：docs、reference、design、db。prototype 是附加的一档，要用浏览器。
 
 ```bash
 python scripts/verify.py --profile docs        # 合同、文档、任务、决定之间的一致性
 python scripts/verify.py --profile reference   # 规则参考实现过全部向量；连接器与保险箱参考实现
 python scripts/verify.py --profile design      # 界面清单、截图、令牌一致、对比度、命令核心的 JavaScript 实现过向量
-python scripts/verify.py --profile prototype   # 在浏览器里操作三个原型
 python scripts/verify.py --profile db          # 在真实 PostgreSQL 上执行建表脚本并检验隔离与约束
+python scripts/verify.py --profile prototype   # 附加档：在浏览器里操作三个原型
 ```
 
-这四档验证的是**规格本身**没有被改坏。产品的质量由 `quality/gates.json` 的 G0–G9 验证，那些测试要代理自己写。
+什么时候跑哪几档：
+
+- 每轮结束：docs、reference、design 三档（与 G0、`.ai/checkpoints.json` 的退出条件一致）。
+- 改动合同之后：四档全跑。
+- 改动了 `design/` 或命令注册表：再加跑 prototype。
+
+这些档验证的是**规格本身**没有被改坏。产品的质量由 `quality/gates.json` 的 G0–G9 验证，那些测试要代理自己写。
 
 ## 6. 改合同的流程
 

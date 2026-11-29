@@ -14,9 +14,9 @@
 抓取到的 HTML
   → ① 代码块归一化：找到代码容器 → 还原成 {语言, 代码文本} → 在原位置换成占位标记
   → ② 正文抽取与清洗（看不到代码内容，只看到占位标记）
-  → ③ 生成 AST：占位标记换回 code 块，带 raw_code、language、frozen=true、内容哈希
+  → ③ 生成 AST：占位标记换回 code 块，带 raw_code、language；记下每个冻结块的冻结哈希
   → ④ 模型的结构建议（只能设置语言标注，不能碰内容）
-  → ⑤ 校验：每个冻结块的哈希与第 ① 步一致，否则整个版本作废
+  → ⑤ 校验：每个冻结块的冻结哈希与第 ③ 步一致，否则整个版本作废
 ```
 
 ## 3. 归一化规则
@@ -59,12 +59,12 @@
 
 ## 4. 冻结
 
-AST 里的 code 块（`contracts/content.schema.json`）必须有 `raw_code`。归一化产生的块标记 `frozen`，并记录内容哈希。之后：
+AST 里的 code 块（`contracts/content.schema.json`）必须有 `raw_code`。code、table、math 三种块是冻结块。冻结哈希覆盖块的类型、文字与除代码块 `language` 以外的全部属性（参考实现是 `validation/reference.py` 的 `frozen_hash`）；`language` 不在其中，因为它是唯一允许改动的地方（ADR-011）。之后：
 
 - 清洗步骤不得修改冻结块。
 - 模型的结构操作里，只有 `set_code_language` 可以指向 code 块，而且只改语言标注（`contracts/structure_ops.schema.json`）。
 - 生成每个新版本时校验器比对全部冻结块的哈希，不一致则拒绝该版本。
-- 导出 Markdown 时代码块用围栏原样输出；围栏长度按内容里最长的反引号串加一。
+- 导出 Markdown 时代码块用围栏原样输出；围栏长度取 3 与“内容里最长的反引号串加一”中的较大者（CommonMark 规范要求围栏至少 3 个字符）。
 
 ## 5. 阅读器里的显示
 

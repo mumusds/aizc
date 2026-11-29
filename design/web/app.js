@@ -52,7 +52,7 @@
     document.title = `${out.title} · ${T('知藏 — AI 智能知识收藏系统', 'Zhicang — AI Knowledge Collection System')}`;
     document.body.innerHTML = out.bare ? out.html : shell(out.html, out);
     const bar = $('.cmd');
-    if (bar && !out.bare) cmd = U.mountCmd(bar, { idle: out.idle || 'search', value: out.cmdValue, pinMenu: out.pinMenu, weak: () => S().prefs.weak, onSubmit: submit, onLive: out.hero ? liveResults : null });
+    if (bar && !out.bare) cmd = U.mountCmd(bar, { idle: out.idle || 'search', value: out.cmdValue, pinMenu: out.pinMenu, weak: () => S().prefs.weak, shortEnter: () => S().prefs.shortEnter, onSubmit: submit, onLive: out.hero ? liveResults : null });
     if (out.pinMenu) cmd.set(out.cmdValue, true);
     if (W.popOpen) W.renderPop();
     if (out.after) out.after();
@@ -167,7 +167,7 @@
         out.push(dup);
         return;
       }
-      const it = addItem(Object.assign(c, { note, tags: userTags.map((t) => ({ t })), later: o.later ? { at: Date.now(), done: null } : null, stars: c.type === 'project' ? null : undefined }), true);
+      const it = addItem(Object.assign(c, { note, tags: userTags.map((t) => ({ t })), later: o.later ? { at: Date.now(), done: null } : null, stars: c.type === 'project' ? null : undefined }, o.policy ? { policy: o.policy } : {}), true);  // 导入默认 local_only（ADR-013）
       receipt(kindOf(it), it.title, o.later ? T('已存入，并放进待看', 'Saved and added to Later') : T('已存入，正在后台整理', 'Saved; organizing in the background'), 'ok', { id: it.id });
       out.push(it);
     });
@@ -198,10 +198,8 @@
   function submit(p) {
     const c = p.command, rest = p.rest, has = rest || p.files.length;
     const home = () => { if ((U.route().parts[0] || 'home') === 'home') render(); else go('/home'); };
-    if (c === 'search' || (!c && p.mode === 'search')) {
-      if (!c && S().prefs.shortEnter === 'memo') { W.addMemo(p.text); return home(); }
-      return go('/search?q=' + encodeURIComponent(rest));
-    }
+    if (!c && p.mode === 'memo') { W.addMemo(p.text); return home(); }   // “短文本回车存为备忘”：标签已显示“备忘”（D06）
+    if (c === 'search' || (!c && p.mode === 'search')) return go('/search?q=' + encodeURIComponent(rest));
     if (c === 'ask' || (!c && p.mode === 'ask')) return go('/ask?q=' + encodeURIComponent(rest));
     if (c === 'urls') return go('/links' + (rest ? '?q=' + encodeURIComponent(rest) : ''));
     if (c === 'top') return go('/projects');
@@ -212,7 +210,7 @@
     if (c === 'memo') { if (!has) return go('/memos'); W.addMemo(rest); return home(); }
     if (c === 'later') { if (!has) return go('/later'); saveText(rest, { later: true }); if (p.files.length) saveFiles(p.files); return home(); }
     if (c === 'remind') { if (!rest) return go('/reminders'); W.addReminderFromText(rest); return home(); }
-    if (c === 'encrypt' || (!c && p.mode === 'secret')) { if (!rest) return go('/vault'); return W.vaultSave(rest, !c).then(home); }
+    if (c === 'encrypt' || (!c && p.mode === 'secret')) { if (!rest) return go('/vault'); return W.vaultSave(rest, !c).then((ok) => { if (ok === false) { if (cmd) cmd.set(p.text); return; } home(); }); }  // 取消设置主密码：什么都不存，文字留在命令栏
     if (c === 'open_source') { if (!has) return go('/projects'); if (rest) saveText(rest); if (p.files.length) saveFiles(p.files, { linkList: 'github' }); return home(); }
     if (c === 'web') { if (!has) return go('/library?type=article'); if (rest) saveText(rest); if (p.files.length) saveFiles(p.files, { linkList: 'any' }); return home(); }
     if (c === 'document') { if (!has) return go('/library?type=document'); if (rest) saveText(rest, { asDocument: true }); if (p.files.length) saveFiles(p.files); return home(); }

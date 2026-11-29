@@ -1,13 +1,28 @@
-# 生产拓扑模板（规格 2.0）。techvault 的 serve、worker、migrate 命令与各镜像要在 M0–M6 实现。
-# 这个文件通过了语法与危险默认值的静态检查，没有实际启动过；它不是开箱即用的安装器。
+# 生产拓扑模板（规格 2.1，ADR-012）。techvault 的 serve、worker、migrate 命令与各镜像要在 M0–M6 实现。
+# caddy 与 db 两个服务的加固设置在 2026-11-29 用真实容器启动验证过（见 docs/21_DEPLOYMENT.md 第 1 节）；
+# api、worker、embed、ocr、egress 的镜像还不存在，整套拓扑没有完整启动过。它不是开箱即用的安装器。
+#
+# 网络：edge 是唯一能出入互联网的网络，只有 caddy 在上面（证书申请也走它）；web 连接 caddy 与 api；
+# data 连接数据库；models 连接本机嵌入与文字识别；egress 与 outbound 只给抓取出口代理。
+# 除 edge 与 outbound 外全部是 internal 网络，api 与 worker 都不能直接访问互联网。
 services:
   caddy:
     image: ${CADDY_IMAGE:?Set a verified Caddy image digest}
     environment:
       TECHVAULT_DOMAIN: ${TECHVAULT_DOMAIN:?Set the public domain}
+    user: '10001:10001'
+    sysctls: {net.ipv4.ip_unprivileged_port_start: 0}   # 非 root 用户监听 80 与 443，不需要任何 capability
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ['/tmp:size=16m,mode=1777', '/config:size=8m,uid=10001,gid=10001,mode=0700']
     ports: ['80:80', '443:443']
-    volumes: ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'web_static:/srv/web:ro']
-    networks: [edge]
+    # 证书与 ACME 账号存在宿主机目录 ops/state/caddy，部署前建好并交给 10001 用户（见 docs/21_DEPLOYMENT.md 第 3 节）
+    volumes: ['./Caddyfile:/etc/caddy/Caddyfile:ro', './state/caddy:/data', 'web_static:/srv/web:ro']
+    networks: [edge, web]
     depends_on: [api]
     restart: unless-stopped
   db:
@@ -16,6 +31,15 @@ services:
       POSTGRES_DB: techvault
       POSTGRES_USER: techvault_bootstrap
       POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    user: postgres   # 直接以镜像里的 postgres 用户启动，入口脚本不再需要 root 与切换用户
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2.0
+    shm_size: 256m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ['/tmp:size=64m,mode=1777', '/var/run/postgresql:size=1m,mode=1777']
     secrets: [db_admin_password]
     volumes: [db_data:/var/lib/postgresql/data]
     networks: [data]
@@ -25,11 +49,31 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
+  migrate:
+    # 一次性任务：docker compose --profile ops run --rm migrate。用迁移角色（表的 owner）执行，不用运行角色。
+    image: ${TECHVAULT_IMAGE:?Build and verify the application image digest first}
+    command: [techvault, migrate]
+    profiles: [ops]
+    environment:
+      TECHVAULT_CONFIG_FILE: /run/secrets/migrator_config
+    user: '10001:10001'
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 1.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ['/tmp:size=64m,mode=1777']
+    secrets: [migrator_config]
+    networks: [data]
+    depends_on:
+      db: {condition: service_healthy}
   api:
     image: ${TECHVAULT_IMAGE:?Build and verify the application image digest first}
     command: [techvault, serve, --host, 0.0.0.0, --port, '8080']
     environment:
       TECHVAULT_CONFIG_FILE: /run/secrets/app_config
+      TECHVAULT_EMBED_URL: http://embed:8080   # 检索时计算查询向量与重排；生成类模型调用都在 worker
     user: '10001:10001'
     pids_limit: 256
     mem_limit: 2g
@@ -37,10 +81,10 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=128m,mode=1777]
+    tmpfs: ['/tmp:size=128m,mode=1777']
     secrets: [app_config]
     volumes: [objects:/var/lib/techvault/objects]
-    networks: [data, edge]
+    networks: [data, web, models]
     depends_on:
       db: {condition: service_healthy}
     restart: unless-stopped
@@ -59,7 +103,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=256m,mode=1777]
+    tmpfs: ['/tmp:size=256m,mode=1777']
     secrets: [app_config]
     volumes: [objects:/var/lib/techvault/objects]
     networks: [data, models, egress]
@@ -69,35 +113,40 @@ services:
   embed:
     image: ${EMBED_IMAGE:?Set the local embedding service image digest}
     user: '10001:10001'
+    pids_limit: 128
     mem_limit: 6g
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=256m,mode=1777]
+    tmpfs: ['/tmp:size=256m,mode=1777']
     volumes: ['models:/models:ro']
     networks: [models]
     restart: unless-stopped
   ocr:
     image: ${OCR_IMAGE:?Set the local OCR service image digest}
     user: '10001:10001'
+    pids_limit: 128
     mem_limit: 2g
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=256m,mode=1777]
+    tmpfs: ['/tmp:size=256m,mode=1777']
     networks: [models]
     restart: unless-stopped
   egress:
     image: ${EGRESS_IMAGE:?Set the egress proxy image digest}
     user: '10001:10001'
+    pids_limit: 128
+    mem_limit: 512m
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:size=64m,mode=1777]
+    tmpfs: ['/tmp:size=64m,mode=1777']
     networks: [egress, outbound]
     restart: unless-stopped
 networks:
   data: {internal: true}
+  web: {internal: true}
   models: {internal: true}
   egress: {internal: true}
   edge: {}
@@ -106,8 +155,8 @@ volumes:
   db_data:
   objects:
   models:
-  caddy_data:
   web_static:
 secrets:
   db_admin_password: {file: ./secrets/db_admin_password}
   app_config: {file: ./secrets/app_config.json}
+  migrator_config: {file: ./secrets/migrator_config.json}

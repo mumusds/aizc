@@ -22,7 +22,7 @@ Ingestion 汇总：accepted/processing/completed/partial/failed/cancelled，由 
 
 job dedupe_key = stage + item_id + input_hash + pipeline_version。默认租约 90s，心跳 20s；领取时生成随机 lease_token，写回必须同 token 且未过期。任务最长允许时间因类型设定，超过后杀掉自己的子进程并记录。
 
-网络超时分 connect/read/total；HTTP 暂时错误最多 3 次，指数退避+抖动，尊重 Retry-After。403/401/验证码不无限重试。LLM JSON 格式修复最多 1 次；可能已经计费的超时记录为 cost_unknown，在配额中保守预留。
+网络超时分 connect/read/total；HTTP 暂时错误最多 3 次，指数退避+抖动，尊重 Retry-After。403/401/验证码不无限重试。模型输出格式不合法时最多请模型重出一次，仍不合法就整体丢弃，不做宽松解析；可能已经计费的超时记录为 cost_unknown，在配额中保守预留。
 
 ## 4. 产物与幂等
 
@@ -56,6 +56,10 @@ job dedupe_key = stage + item_id + input_hash + pipeline_version。默认租约 
 ### 链接分类
 
 存入的链接先过 `classify_url`（向量：`contracts/vectors/url_kind.json`）：代码仓库 → project；视频站的视频页 → website（video）；其余按 `options.fetch_content` 决定是抓取成 article 还是只存为 website（bookmark）。
+
+**正文过短降为网址。** 抓取并清洗后正文少于 500 个字符时，按网址（website，bookmark）保存，不当文章。这个阈值与 Mozilla Readability 的默认值 charThreshold=500 一致（[S12](30_SOURCES.md#s12)）。
+
+**非 GitHub 的代码托管。** gitee、gitlab 的仓库链接按开源项目（project）保存，元数据取页面标题与简介，没有星标、趋势，不参加排行。V1 只有 GitHub 有接口元数据。
 
 **视频只存元数据**（决定 D09）：链接、标题、简介。管线里没有下载视频文件、抽取音轨、转写的步骤，也不得添加。
 

@@ -9,7 +9,8 @@ V1 是邀请制的多用户实例（决定 D17）。实例管理员负责让实�
 **管理员看不到任何人的内容**（决定 D26）：没有正文、标题、备注、标签、网址，也没有保险箱的标签与密文。这不是界面上藏起来，而是数据库策略不放行：
 
 - 管理接口在事务里设置 `app.instance_admin = on`，不设置 `app.workspace_id`。
-- 只有八张运行元数据表对这个身份开放只读：`jobs`、`ai_runs`、`usage_counters`、`audit_events`、`model_connectors`、`connector_requests`、`import_sessions`、`ingestions`。接口从这些表里只取状态、计数、时间、错误码这类字段。
+- 只有八张运行元数据表能被读到：`jobs`、`ai_runs`、`usage_counters`、`audit_events`、`model_connectors`、`connector_requests`、`import_sessions`、`ingestions`，而且只能经由对应的 `admin_*` 视图读。视图只列状态、计数、时间、错误码这类元数据列，没有请求体、模型结果、原始输入这类列；应用角色直接查这八张表是零行，经视图写入会被拒绝（ADR-011）。
+- 管理员对任务只有重试与取消两个写操作，只能调用数据库函数 `admin_job_action`，它只改状态类字段，见 [后端任务](16_BACKEND_JOBS.md)。
 - 内容表（`resources`、`content_versions`、`search_chunks`、`vault_items` 等）对这个身份返回零行。`validation/test_database_live.py` 有用例验证。
 
 `instance:admin` 权限不能授予个人访问令牌：管理接口只接受管理员的浏览器会话。

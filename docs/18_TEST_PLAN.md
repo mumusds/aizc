@@ -16,7 +16,7 @@
 
 | 层 | 内容 | 工具候选 | 发布约束 |
 |---|---|---|---|
-| 单元 | URL/意图/状态机/冻结块/排序 | pytest、Vitest | 核心规则分支覆盖 ≥ 90%，全项目合理阈值独立报告 |
+| 单元 | URL/意图/状态机/冻结块/排序 | pytest、Vitest | 核心规则分支覆盖 ≥ 90%，全项目合理阈值独立报告；Python 的覆盖率阈值配置在 G2 的 pytest 运行里，前端 Vitest 在 G1 的 `npm run check` 里运行 |
 | 契约 | OpenAPI、JSON Schema、错误/scope | schema validator、契约客户端 | 请求/响应与示例同源 |
 | 数据库 | 迁移、FK、RLS、并发/租约、vector | PostgreSQL 17 + pgvector | 不准 SQLite 替代 |
 | 集成 | 抓取/解析/对象/AI/mock限流 | 本地测试站、录制回放 | 错误/重试/取消覆盖 |
@@ -27,7 +27,9 @@
 
 ## 3. G0–G9 门禁
 
-G0 规格与追踪；G1 构建/格式/类型/静态安全；G2 核心单元与契约；G3 数据库/队列/对象集成；G4 核心 E2E；G5 内容与检索评测；G6 安全；G7 性能/可访问性；G8 部署/备份恢复；G9 独立审计与发布证据。
+G0 规格与追踪；G1 构建、格式与类型（`npm run check`）；G2 核心单元与契约；G3 数据库/队列/对象集成；G4 核心 E2E；G5 内容与检索评测；G6 安全；G7 性能/可访问性；G8 部署/备份恢复；G9 独立审计与发布证据。门禁的命令以 `quality/gates.json` 为准。
+
+依赖与镜像扫描的证据（[安全与隐私](17_SECURITY_PRIVACY.md) 第 8 节）和 SBOM（[发布清单](27_RELEASE_CHECKLIST.md)）不属于 G1，是发布清单要求的证据，由 G9 的独立审计核对。
 
 只有 G0–G9 全部通过、要求的人工项签收、P0/P1 缺陷清零才叫生产候选。文档包初始只提供 G0 部分与参考测试证据，release gate 必须故意拒绝“空应用也通过”。
 
@@ -53,13 +55,13 @@ G0 规格与追踪；G1 构建/格式/类型/静态安全；G2 核心单元与�
 
 ## 7. 2.0 增补
 
-### 规格验证六档
+### 规格验证四档
 
-`scripts/verify.py` 的 manifest、docs、reference、design、prototype、db 六档验证的是开发包本身（prototype 档在浏览器里操作 `design/` 下的三个原型），产品测试不能用它们代替。原型测试里的流程可以直接改写成产品的端到端测试：同样的操作，对着真的后端。结果见 [验证报告](28_VERIFICATION_REPORT.md)。
+`scripts/verify.py` 的规格验证有四档：docs、reference、design、db。prototype 是要用浏览器的附加档，在浏览器里操作 `design/` 下的三个原型；manifest 只核对文件哈希。它们验证的是开发包本身，产品测试不能用它们代替。每轮结束跑 docs、reference、design 三档；改动合同之后跑四档；改动了 `design/` 或命令注册表时加跑 prototype（见 [自主开发与防走偏](40_AUTONOMOUS_DEV_VM.md) 第 5 节）。原型测试里的流程可以直接改写成产品的端到端测试：同样的操作，对着真的后端。结果见 [验证报告](28_VERIFICATION_REPORT.md)。
 
 ### 向量接入
 
-每个有向量的规则，前端与后端各写一个测试直接读取 `contracts/vectors/` 下的 JSON 并逐条断言。向量文件不复制进测试目录。
+每个有向量的规则，前端与后端各写一个测试直接读取 `contracts/vectors/` 下的 JSON 并逐条断言。前端的用 Vitest，在 G1 的 `npm run check` 里运行；后端的用 pytest，在 G2 里运行。向量文件不复制进测试目录。
 
 ### 新增的测试重点
 

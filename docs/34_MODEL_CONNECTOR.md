@@ -28,7 +28,7 @@ python3 zhicang_connector.py            # 常驻运行；建议用 systemd 或�
 
 内网机器必须经代理才能访问外网时，另设 `ZHICANG_SERVER_PROXY`。这个代理只用于连接知藏服务器；访问模型永远直连，也不理会环境变量里的代理设置。
 
-配置文件的格式见 `contracts/connector-config.schema.json`。
+配置文件的格式见 `contracts/connector-config.schema.json`，启动时按它校验，不合法就拒绝启动：server_url 不能带路径，只有 localhost 与 127.0.0.1 允许 http；令牌长度 40 到 200；model_timeout_seconds 不超过 3600；context_window 不小于 1024。
 
 ## 3. 协议
 
@@ -54,6 +54,16 @@ worker 需要为一条 local_only 内容生成简介
 租约过期而没有结果 → 回到 queued，尝试次数加一；超过上限或超过过期时间 → failed 或 expired
 ```
 
+期限与大小：
+
+| 项目 | 规定 |
+|---|---|
+| 租约 | 60 秒；连接器生成期间每 20 秒续租 |
+| 领取期限 `expires_at` | 后台请求 7 天；交互式请求 30 秒 |
+| 交互式请求入队前 | 先看连接器是否在线（`last_seen_at` 在 45 秒以内）；不在线就不入队，直接按第 5 节降级 |
+| 请求体 | 服务端保证一条 ConnectorWork 序列化后不超过 1 MiB，超出就分段或少选上下文；参考连接器的接收上限是 2 MiB |
+| 模型结束原因 | finish_reason 不是 stop、length（缺省按 stop）时，连接器回报 status=error、error_code=model_error，不把被过滤或异常结束的输出当作正常结果 |
+
 ## 4. 安全规定
 
 **连接器一侧**（参考实现已做到，`validation/test_connector.py` 有对应测试）：
@@ -69,17 +79,22 @@ worker 需要为一条 local_only 内容生成简介
 **服务器一侧**（由 T052 实现并测试）：
 
 - 连接器令牌只存哈希；只能访问 connector 协议的三个操作，不能访问任何用户数据接口。
+- 请求到达时还没有工作区上下文：认证中间件把令牌的 SHA-256 写进 `app.connector_token_hash`，`connector_token_lookup` 策略只放行哈希相符的那一个连接器；取得它的工作区后再设置 `app.workspace_id`，之后的读写照常受工作区隔离（ADR-011）。
 - 连接器只能领取自己工作区的请求。
 - 发给连接器的请求体只包含完成这次生成所需的文字，不包含资源 ID 之外的元数据。
-- 请求在完成、失败、过期后清空请求体与结果（结果已经写入它该去的地方）。
+- 请求进入 succeeded、expired、cancelled 时，请求体在同一次更新里清空，由建表脚本的 CHECK 约束强制；failed 的请求允许暂留请求体，由定时的 retention 任务清理（见 [后台任务](16_BACKEND_JOBS.md) 的 2.0 增补）。结果写入它该去的地方后清空。
 - 轮换令牌后旧令牌立即失效。
 - 模型返回的内容是不可信数据：按与云端模型输出相同的方式校验（JSON 结构、白名单操作），不当作指令。
 
 ## 5. 离线时的行为
 
+工作区没有配置任何连接器时，local_only 内容的生成任务直接跳过（不排队），内容照样可以按关键词与向量检索，只是没有模型整理出的简介与标签；问答按下面连接器离线的方式处理。
+
 连接器不在线时，需要它的任务停在等待状态，界面显示“等待内网模型”。**绝不改发云端模型**——这是硬性规定，有安全测试专门验证（R053）。
 
-交互式请求（问答涉及私有内容）在连接器离线时立即告知使用者，并给出只基于公开内容回答的选项。
+等待连接器期间任务状态为 `blocked`，error_code 为 `waiting_connector`。请求过期或失败后任务为 `failed`，error_code 为 `connector_timeout`，可以由使用者或管理员重试。
+
+交互式请求（问答涉及 local_only 内容）在连接器离线时不入队：先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”（界面文案；公开内容指 ai_policy=remote_allowed 的内容），用 `SearchRequest.answer_sources=remote_allowed_only` 重问。ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。
 
 等待中的后台任务不阻塞其他流程：内容照常可读、可搜（嵌入在云主机本机完成，不依赖连接器），只是暂时没有 AI 生成的标签与简介。
 

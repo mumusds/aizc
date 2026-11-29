@@ -4,7 +4,7 @@
 
 ## A01 — 自然语言收藏意图
 
-先提取 Markdown/HTML/纯文本实际 href，再解析显式 #标签/字段；余文原样保存。LLM 输出 bounded JSON，包含资源候选、explicit_tags、suggested_tags、note、scope、置信度与 evidence spans。LLM 建议资源 URL 必须在输入实际出现或经过来源证据验证，不能凭名字编 GitHub 地址。
+先用确定性的规则处理，与决定 D06 的模式识别一样不调用模型：提取 Markdown/HTML/纯文本里实际出现的 href 作为 `resource_urls`，解析显式 #标签作为 `explicit_tags`，`raw_input`、`command`、`type_hint`、`subtype` 也由规则给出；链接之外的文字原样作为 `user_note`。模型（`prompts/intent.md`）不得改动这些字段，只补两样：`suggested_tags`（带置信度与原输入里的依据位置 evidence_start、evidence_end），以及 `scope`（备注针对全部、单条还是分不清；分不清时 `needs_confirmation=true`）。输出必须符合 `contracts/intent.schema.json`。模型不能增加链接，不能凭名字编 GitHub 地址。
 
 优先级：结构化 hints → 显式字段/标签 → 原备注 → AI 建议。歧义时不弹必填表：保留备注、添加可撤销建议；影响批量收藏/付费/删除时转 needs_action。算法评测同时计精确标签保存率、误识别率、遗漏原备注率。
 
@@ -34,11 +34,13 @@ Markdown 解析树链接、HTML anchor、纯文本 URL 合并；过滤代码示�
 
 项目确认主要依赖 GitHub API，不让 LLM判断“链接一定有效”。401/403/404 可能涉及权限或改名，保留候选状态与原因，不立即删除历史项目。[S07](30_SOURCES.md#s07)
 
+非 GitHub 的代码托管（gitee、gitlab）链接也按开源项目保存，但元数据只取页面标题与简介，没有星标、趋势，不参加排行；V1 只有 GitHub 有接口元数据。普通网页抓取并清洗后正文少于 500 个字符时（与 Mozilla Readability 的默认阈值 charThreshold=500 一致），按网址（website，bookmark）保存，不当文章。见 [存入管线](09_INGESTION_PIPELINE.md) 的 2.0 增补。
+
 ## A05 — 分块
 
 按 heading/list/code/table 的语义边界分块，目标 500–800 tokens、最大 1,200、重叠约 80（可配置）。代码/表格优先完整；超过上限按行/行组切分并保留 parent_block_id、行范围/表头，不能截半个代码 token。中文通过模型 tokenizer 计数，不用“一个中文字=一个词”的粗略比例当硬限制。
 
-每块含 resource_id、version_id、block_ids、heading_path、char spans、tokenizer_version。清洗/分块版本变化需要重建索引；引用仍指向不可变正文版本。
+每块含 resource_id、version_id、block_ids、heading_path、parent_block_id（被切开的代码或表格所属的原块）、spans（每个块内的字符区间，代码块另带行范围）、chunker_version（分块器、tokenizer、词法分词 pipeline 的复合版本），对应 `search_chunks` 的同名列。清洗/分块版本变化需要重建索引；引用仍指向不可变正文版本。
 
 ## A06 — 混合召回与重排
 

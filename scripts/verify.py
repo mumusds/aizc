@@ -11,6 +11,7 @@
     python scripts/verify.py --profile release     产品发布门禁；应用实现并通过全部门禁之前一定是 BLOCKED
 
 结果状态：PASS 全部通过；FAIL 有失败；PARTIAL 有用例被跳过（缺依赖），不算通过；NOT_RUN 一个用例都没跑成。
+结果写到 reports/runtime/<run_id>/（与 goal.md 的证据目录一致，不进版本库）。
 这些档位验证的是规格与原型本身，不代表产品完成。release 档不会因为前六档通过而放行。
 """
 from __future__ import annotations
@@ -37,7 +38,7 @@ PROFILES = {
     'db': ['validation/test_database_live.py'],
 }
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'PARTIAL': 3, 'NOT_RUN': 3}
-SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache'}
+SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude'}  # .claude 是本机编程代理的配置，不属于开发包
 
 
 def write(path: Path, obj) -> None:
@@ -115,7 +116,7 @@ def main() -> int:
     run_id = args.run_id or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-' + args.profile
     if not all(c.isalnum() or c in '-_.' for c in run_id) or run_id.startswith('.') or '..' in run_id:
         parser.error('run-id 只能包含字母、数字、连字符、下划线与点，不能以点开头')
-    out = R / 'reports' / run_id
+    out = R / 'reports' / 'runtime' / run_id
     out.mkdir(parents=True, exist_ok=True)
     report = {'run_id': run_id, 'profile': args.profile, 'started_at': datetime.now(timezone.utc).isoformat(), 'python': platform.python_version(),
               'platform': platform.platform(), 'scope': '开发包自身的验证，不是产品验收'}

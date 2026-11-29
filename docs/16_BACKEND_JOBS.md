@@ -42,7 +42,7 @@ RETURNING j.*;
 
 ## 5. 数据访问
 
-SQLAlchemy 事务单元与领域用例边界一致；Alembic 管迁移。字段赋值白名单，防 mass assignment 修改 stars/owner/scopes。列表 keyset 分页，max limit=100。错误转中文安全提示，日志保留 trace_id。
+SQLAlchemy 事务单元与领域用例边界一致；Alembic 管迁移。字段赋值白名单，防 mass assignment 修改 stars/owner/scopes。列表 keyset 分页；`limit` 默认 30、最大 100。例外以 OpenAPI 为准：adminUsage 默认 100、最大 500；adminListAudit 默认 50、最大 200；listRelatedResources 默认 8、最大 30，不分页；搜索请求体里的 limit 默认 10、最大 100。错误转中文安全提示，日志保留 trace_id。
 
 测试必须使用 PostgreSQL，而不是 SQLite 模拟 RLS、pgvector、SKIP LOCKED、复合 FK。本文 SQL 在本包中只有静态审查；真实并发验证是 release gate。
 
@@ -64,7 +64,7 @@ PDF/DOCX/HTML 解析在有资源限制的子进程，禁止网络，超时终止
 
 | 类型 | 触发 | 要点 |
 |---|---|---|
-| reminder_dispatch | 调度器每分钟扫描到期的提醒 | （提醒、通道）唯一约束保证不重发 |
+| reminder_dispatch | 调度器每分钟扫描到期的提醒 | （提醒、revision、通道）唯一索引保证同一轮不重发 |
 | notification_send | 每条通知一个 | 邮件与 webhook 发送，退避重试 |
 | ai_generate（等待连接器） | local_only 内容需要生成时 | 写 connector_requests 后任务进入等待；连接器回传后继续 |
 | import_commit | 导入会话提交 | 逐个文件生成存入项 |
@@ -73,3 +73,9 @@ PDF/DOCX/HTML 解析在有资源限制的子进程，禁止网络，超时终止
 | usage_rollup、retention | 定时 | 用量汇总、清理过期的任务记录与连接器请求 |
 
 连接器请求有自己的小队列（connector_requests），同样用租约与令牌：迟到的结果因令牌不符被拒。
+
+## 管理员的重试与取消（ADR-011）
+
+管理接口没有工作区上下文，也不直接改 `jobs`。`adminRetryJob`、`adminCancelJob` 调用数据库函数 `admin_job_action(job_id, action)`：重试只接受 failed 的任务，改回 queued、次数清零、立即可领；取消接受 queued、retry_wait、running、blocked，清空租约。找不到任务返回空（接口回 404），状态不允许时报错（接口回 409）。正在运行的任务被取消后，旧 worker 的心跳与写回因租约令牌不符而失败。
+
+worker 入队时在 `payload.stage` 写管线阶段名，管理后台的任务列表只读这一个键（`admin_jobs.stage`，没有时用任务类型）。

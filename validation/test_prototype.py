@@ -304,6 +304,47 @@ def test_memo_add_edit_delete(app):
     assert any(x['title'] == '命令栏记的一条' and x.get('subtype') == 'memo' for x in app.web()['items'])
 
 
+def test_short_text_enter_memo_is_shown_before_enter(app):
+    """设置为短文本回车存为备忘时：回车前模式标签就是“备忘”，Tab 在备忘与搜索之间切换，回车存为备忘；设置只改第 5 条（D06、R037、ADR-013）。"""
+    pg = app.open('web', '/settings/prefs')
+    pg.locator('[data-act="pref.enter"][data-v="memo"]').click()
+    assert app.web()['prefs']['shortEnter'] == 'memo'
+    app.go('/home')
+    bar = pg.locator('.cmd').first
+    box = app.cmd('周会想到的点子', enter=False)
+    assert bar.get_attribute('data-mode') == 'memo' and '备忘' in pg.locator('.cmd__mode').first.inner_text()
+    box.press('Tab')
+    assert bar.get_attribute('data-mode') == 'search'
+    box.press('Tab')
+    assert bar.get_attribute('data-mode') == 'memo'
+    box.press('Enter')
+    pg.wait_for_timeout(200)
+    assert any(x['title'] == '周会想到的点子' and x.get('subtype') == 'memo' for x in app.web()['items'])
+    app.cmd('pgvector 怎么建索引？', enter=False)
+    assert bar.get_attribute('data-mode') == 'ask'
+
+
+def test_first_secret_without_vault_saves_nothing_when_setup_is_cancelled(app):
+    """保险箱还没设置时命中自动加密：先设置主密码；取消设置就什么都不存，文字留在命令栏（ADR-013）。"""
+    pg = app.open('web', '/settings/vault')
+    pg.locator('[data-act="vault.reset"]').first.click()
+    pg.locator('.dialog .btn--danger').click()
+    pg.wait_for_timeout(200)
+    assert not app.web()['vault'].get('keys')
+    app.go('/home')
+    text = 'root Sup3r#Secret9 测试机'
+    box = app.cmd(text, enter=False)
+    box.press('Enter')
+    pg.wait_for_timeout(300)
+    assert pg.locator('.dialog').count() == 1  # 设置主密码的对话框
+    pg.locator('.dialog .dialog__foot [data-dialog=""]').click()
+    pg.wait_for_timeout(300)
+    assert pg.locator('.dialog').count() == 0
+    assert app.web()['vault']['items'] == [] and 'Sup3r#Secret9' not in pg.evaluate("localStorage.getItem('zc-web-v21')")
+    assert pg.locator('.cmd__input').first.input_value() == text
+    assert pg.locator('.cmd').first.get_attribute('data-mode') == 'secret'
+
+
 def test_later_is_only_unread_and_read(app):
     """待看只有“未看”“已看”两个状态，不带提醒。"""
     pg = app.open('web', '/home')

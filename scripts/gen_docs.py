@@ -81,7 +81,7 @@ def block_tables():
         else:
             kind = '工作区'
         rows.append([f'`{n}`', kind, '是' if n in admin else '—'])
-    return table(['表', '隔离方式', '管理员可读（仅运行元数据）'], rows) + f'\n\n共 {len(names)} 张表。'
+    return table(['表', '隔离方式', '管理员经 admin_ 视图可读（仅元数据列）'], rows) + f'\n\n共 {len(names)} 张表。'
 
 
 def operations():

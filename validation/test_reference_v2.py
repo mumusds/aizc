@@ -57,7 +57,7 @@ MD = vec('mode_detect.json')['cases']
 @pytest.mark.parametrize('case', MD, ids=ids(MD))
 def test_mode_detect(case):
     got = detect_mode(case['input'], has_files=case.get('has_files', False),
-                      auto_encrypt_weak=case.get('auto_encrypt_weak', 'encrypt'))
+                      auto_encrypt_weak=case.get('auto_encrypt_weak', 'encrypt'), short_text_enter=case.get('short_text_enter', 'search'))
     assert got['mode'] == case['mode']
     assert got['command'] == case.get('command')
     assert got['prompt_encrypt'] == case.get('prompt_encrypt', False)

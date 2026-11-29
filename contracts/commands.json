@@ -28,6 +28,16 @@
     "find": "取",
     "both": "存、取"
   },
+  "empty_actions": {
+    "list_projects": "打开开源项目列表",
+    "list_articles": "打开资料库并只看网页",
+    "list_documents": "打开资料库并只看笔记",
+    "list_memos": "列出备忘",
+    "list_reminders": "列出未到期的提醒",
+    "list_read_later": "列出待看",
+    "open_vault": "打开保险箱",
+    "open_import": "打开导入页"
+  },
   "commands": [
     {
       "id": "open_source",
@@ -44,6 +54,7 @@
       "mode": "save",
       "description_zh": "按开源项目处理；后面跟文章链接时收藏文中全部项目；可附 txt、md 文件批量入库",
       "description_en": "Save as an open-source project; with an article link, save every project it mentions; accepts a txt or md file",
+      "empty_action": "list_projects",
       "accepts_files": [
         "txt",
         "md"
@@ -68,8 +79,9 @@
       ],
       "direction": "save",
       "mode": "save",
-      "description_zh": "按文章处理，抓正文并存整页快照；可附 txt 文件批量抓取",
-      "description_en": "Save as an article with full text and a page snapshot; accepts a txt file of links",
+      "description_zh": "按文章处理，抓正文并存整页快照；可附 txt、md 文件批量抓取",
+      "description_en": "Save as an article with full text and a page snapshot; accepts a txt or md file of links",
+      "empty_action": "list_articles",
       "accepts_files": [
         "txt",
         "md"
@@ -96,6 +108,7 @@
       "mode": "save",
       "description_zh": "把文档转成统一格式入库：txt、md、html、pdf、docx、xlsx",
       "description_en": "Convert a document to the unified format: txt, md, html, pdf, docx, xlsx",
+      "empty_action": "list_documents",
       "accepts_files": [
         "txt",
         "md",
@@ -118,10 +131,11 @@
         "memo",
         "m"
       ],
-      "direction": "save",
+      "direction": "both",
       "mode": "memo",
-      "description_zh": "日常随手记；不抓取其中的链接，不带提醒",
-      "description_en": "Jot something down; links inside are not fetched and no reminder is set",
+      "description_zh": "日常随手记；不抓取其中的链接，不带提醒；不带内容时列出备忘",
+      "description_en": "Jot something down; links inside are not fetched and no reminder is set; with no text, lists memos",
+      "empty_action": "list_memos",
       "hints": {
         "type_hint": "note",
         "subtype": "memo"
@@ -177,6 +191,7 @@
       "mode": "secret",
       "description_zh": "在本机加密后存入保险箱；第一行作为可搜索的标签",
       "description_en": "Encrypt on this device and store in the vault; the first line becomes the searchable label",
+      "empty_action": "open_vault",
       "hints": {
         "type_hint": "secret"
       }
@@ -195,6 +210,7 @@
       "mode": "import",
       "description_zh": "批量导入文件或整个文件夹",
       "description_en": "Import files or a whole folder",
+      "empty_action": "open_import",
       "accepts_files": [
         "*"
       ],
@@ -238,6 +254,7 @@
         "wangzhi",
         "url",
         "link",
+        "links",
         "u"
       ],
       "direction": "find",

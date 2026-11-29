@@ -108,7 +108,8 @@
     "save",
     "search",
     "ask",
-    "secret"
+    "secret",
+    "memo"
   ],
   "auto_encrypt_weak_modes": [
     "encrypt",
@@ -183,6 +184,11 @@
   "locales": [
     "zh-CN",
     "en"
+  ],
+  "answer_statuses": [
+    "answered",
+    "no_evidence",
+    "vault_only"
   ],
   "limits": {
     "short_text_max_chars": 120,

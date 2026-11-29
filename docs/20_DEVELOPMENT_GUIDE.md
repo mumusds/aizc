@@ -6,7 +6,7 @@
 
 先读 README、START_HERE、AGENTS、goal 和 00/01/04，再按当前阶段读专项文件。文档包不是已实现应用；第一步 M0 才建立可运行代码、lockfile、迁移 runner 和 CI。不要把验证探针复制成生产服务而不重做领域/权限/持久化设计。
 
-环境候选：Node 24 LTS、Python 3.12、PostgreSQL 17.11、pgvector 0.8.6。Node/PG版本是核验日基线，不代表所有 npm/PyPI 组合已安装测试。M0 在真实 Ubuntu/Kubuntu 沙箱确认 compatibility，锁定 npm/pnpm lock、uv.lock、镜像 digest 和浏览器构建版本。不要用浮动 latest 部署。[S01](30_SOURCES.md#s01)、[S02](30_SOURCES.md#s02)
+环境候选：Node 24 LTS、Python 3.12、PostgreSQL 17 加 pgvector。2026-11-29 建表脚本已在 PostgreSQL 17.12 加 pgvector 0.8.7 上通过 db 档；这只说明建表脚本可用，不代表所有 npm/PyPI 组合已安装测试。M0 在真实 Ubuntu/Kubuntu 沙箱确认 compatibility，锁定 npm/pnpm lock、uv.lock、镜像 digest 和浏览器构建版本。不要用浮动 latest 部署。[S01](30_SOURCES.md#s01)、[S02](30_SOURCES.md#s02)
 
 ## 2. 建仓与安全
 
@@ -22,9 +22,9 @@ Python 静态检查采用 Ruff 与类型检查器；TypeScript strict；安全 l
 
 ## 4. 命令契约
 
-本包已经存在：`python scripts/verify.py --profile docs`、`python scripts/verify.py --profile reference`、`python scripts/verify.py --profile release`。release 在代码/测试缺失时故意失败。
+本包已经有 `scripts/verify.py`，档位是 manifest、docs、reference、design、prototype、db、all、release，用法如 `python scripts/verify.py --profile docs`。规格验证是 docs、reference、design、db 四档，prototype 是要用浏览器的附加档，all 依次跑 release 以外的各档。release 在代码/测试缺失时故意失败。
 
-M0 需按 quality/gates.json 建立后续产品测试目录/脚本：tests/unit、tests/integration、tests/e2e、tests/security、tests/evaluation、tests/performance、tests/operations。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。某阶段尚未完成的测试可以记录 NOT_RUN，但不能通过最终门禁。
+M0 需按 quality/gates.json 建立后续产品测试目录/脚本：tests/unit、tests/contract、tests/integration、tests/e2e、tests/security、tests/evaluation、tests/performance、tests/operations。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。某阶段尚未完成的测试可以记录 NOT_RUN，但不能通过最终门禁。
 
 ## 5. AI 协作与上下文
 
