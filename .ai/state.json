@@ -19,5 +19,5 @@
       "needs": "人在 PR #7 的 Checks 页面看原因并处理，然后重新运行这次 CI；并决定是否按审核 A7 关闭 ship-baseline 钩子。"
     }
   ],
-  "next_action": "T032 已完成（证据 reports/evidence/T032/）。T062 进行中（分支 agent/t062-guardrails，PR #7）：PR #7 正在按 codex-review 技能审核，第 1 轮的 13 条意见已逐条修复；CI 等人处理账号计费后重跑，通过后 T062 标 done。之后做 T018，再按审核报告第 7 节步骤 3、4 写任务表与安全 ADR。T025 证据在 reports/evidence/T025/；登录页仍无任务认领（审核 P-H4）。"
+  "next_action": "PR #7（分支 agent/t062-guardrails）做完四轮 Codex 审核：第 4 轮的 7 条已修复于 20abb03，四轮上限已到，是否合并或再审一轮由人决定（见 reports/evidence/T062/review.md 末尾）。CI 等人处理账号计费后重跑，通过后 T062 标 done。之后做第 3 步的任务表 ADR（人已决定：命令栏先能搜标题与原文；登录与账号并入 T061、令牌与设备并入 T015；T029、T053 前移到 M1；独立审计由 Codex 只读核对、人签名确认），再做 T018。T025 证据在 reports/evidence/T025/。"
 }
