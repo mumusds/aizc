@@ -18,8 +18,9 @@
 - --gates-result 指向的门禁执行器结果（reports/runtime/<run_id>/gates.json）：提交号必须正好是当前 HEAD，运行时工作区
   干净，用的是 HEAD 里的 quality/gates.json（路径与摘要都对上，R3-02）。它列出的门禁以它为准，当前的 FAIL、NOT_RUN
   不会被历史证据里的 PASS 盖过。
-- 硬检查点：从受测提交到人签名批准的那个提交之间也只能有证据与任务状态的改动。验收时改了产品代码，就要重跑门禁、
-  重新记证据，再批准（R3-03）。
+- 硬检查点：受测提交与人签名批准的那个提交之间也只能差证据与任务状态的改动，不论哪个在前。验收时或批准之后改了
+  产品代码，就要重跑门禁、重新记证据，再批准一次（R3-03、R4-01）。
+- 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
 退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
 """
@@ -64,10 +65,8 @@ def git_out(root: Path, *args: str) -> str | None:
     return proc.stdout.decode('utf-8', 'replace') if proc.returncode == 0 else None
 
 
-def only_closing_changes_between(root: Path, commit: str, target: str | None) -> bool:
-    """commit 与 target（None 表示工作区）之间只有证据与任务状态的改动；target 早于 commit 时不用比。"""
-    if target is not None and is_ancestor(root, target, commit):
-        return True
+def same_code(root: Path, commit: str, target: str | None) -> bool:
+    """commit 与 target（None 表示工作区）的内容只差证据与任务状态文件。比的是两份内容本身，不论谁先谁后（R4-01）。"""
     changed = git_out(root, 'diff', '--name-only', '-z', '--no-renames', commit, *([target] if target else []))
     if changed is None:
         return False
@@ -97,8 +96,17 @@ def approval_commit(root: Path, milestone: str, value: str) -> str | None:
     return found
 
 
-def recorded_results(root: Path, milestone: str, head: str | None, approved_at: str | None = None) -> dict[str, str]:
-    """入库的里程碑门禁证据；不满足模块说明里的条件就不算。approved_at 不为空时还要核对到批准的提交。"""
+def closing_points(root: Path, m: dict) -> list[str | None]:
+    """受测代码必须与之一致的提交：写入报告的提交，硬检查点已批准时再加上批准的提交。None 表示工作区。"""
+    points = [report_commit(root, m['id'])]
+    if m['checkpoint'] == 'hard' and m.get('approved_at'):
+        points.append(approval_commit(root, m['id'], m['approved_at']))
+    return points
+
+
+def recorded_results(root: Path, m: dict, head: str | None) -> dict[str, str]:
+    """入库的里程碑门禁证据；不满足模块说明里的条件就不算。"""
+    milestone = m['id']
     path = root / f'reports/evidence/milestone-{milestone}.gates.json'
     if head is None or not path.is_file():
         return {}
@@ -109,9 +117,7 @@ def recorded_results(root: Path, milestone: str, head: str | None, approved_at: 
     gates_file = subprocess.run(['git', 'show', f'{commit}:quality/gates.json'], cwd=root, capture_output=True)
     if gates_file.returncode != 0 or hashlib.sha256(gates_file.stdout).hexdigest() != evidence.get('gates_sha256'):
         return {}
-    if not only_closing_changes_between(root, commit, report_commit(root, milestone)):
-        return {}
-    if approved_at and not only_closing_changes_between(root, commit, approval_commit(root, milestone, approved_at)):
+    if not all(same_code(root, commit, point) for point in closing_points(root, m)):
         return {}
     return dict(evidence.get('results', {}))
 
@@ -126,16 +132,16 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     head_digest = hashlib.sha256(head_gates.stdout).hexdigest() if head_gates.returncode == 0 else None
     if (gates_result is not None and head is not None and gates_result.get('commit') == head and gates_result.get('clean') is True
             and gates_result.get('gates_file') == 'quality/gates.json' and head_digest is not None
-            and gates_result.get('gates_sha256') == head_digest):
+            and gates_result.get('gates_sha256') == head_digest and gates_result.get('changed_during_run') is False):
         current_results = dict(gates_result.get('results', {}))
     rows = []
     for m in milestones:
         mine = [t for t in tasks if t['milestone'] == m['id']]
-        approved_at = m.get('approved_at') if m['checkpoint'] == 'hard' else None
-        recorded = recorded_results(root, m['id'], head, approved_at)
+        recorded = recorded_results(root, m, head)
+        applies_now = bool(current_results) and all(same_code(root, head, point) for point in closing_points(root, m))
         gates = {}
         for g in m['gates']:
-            gates[g] = current_results[g] if g in current_results else recorded.get(g, 'NOT_RUN')
+            gates[g] = current_results[g] if applies_now and g in current_results else recorded.get(g, 'NOT_RUN')
         row = {
             'id': m['id'],
             'checkpoint': m['checkpoint'],

@@ -393,7 +393,11 @@ def test_gate_commands_run_in_this_repository():
             if 'pytest' in command:
                 assert command[-2:] == ['-W', 'error'], (gate['id'], command)
     g1 = next(g for g in load('quality/gates.json')['gates'] if g['id'] == 'G1')
-    assert ['npm', 'test'] in g1['commands']  # 前端那一份向量实现的测试在 npm test 里
+    # 前端那一份向量实现的测试分工作区跑：合在一起时，一个工作区一个用例都没跑也看不出来（PR #7 审核 R4-03）
+    workspaces = json.loads((R / 'package.json').read_text(encoding='utf-8'))['workspaces']
+    for ws in workspaces:
+        assert ['npm', 'test', '--workspace', ws] in g1['commands'], ws
+    assert ['npm', 'test'] not in g1['commands']
 
 
 def test_production_is_not_claimed():

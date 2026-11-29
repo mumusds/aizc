@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T23:05:01Z",
+  "created_at": "2026-11-29T23:16:55Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14062277,
+  "total_bytes": 14069880,
   "files": [
     {
       "path": ".gitignore",
@@ -709,8 +709,8 @@
     },
     {
       "path": "docs/20_DEVELOPMENT_GUIDE.md",
-      "bytes": 6274,
-      "sha256": "7aeeecf809e546e9085e84a3b595032a7e0193958410ec8c04d0ea37e99837c7"
+      "bytes": 6562,
+      "sha256": "f38dd19066b63bb35b5722072f6cd69199ce58254e34ecb528ed0a6314d2f520"
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
@@ -964,8 +964,8 @@
     },
     {
       "path": "quality/gates.json",
-      "bytes": 4443,
-      "sha256": "32ec8ca07990b6a43147518873ab16aea010014fdabb9028cc33b515e5c6afac"
+      "bytes": 4602,
+      "sha256": "756805ddaf4aac08029c1e49b64069d3cfee5374f39120aa8aef2ae767a64fd2"
     },
     {
       "path": "quality/release_readiness.json",
@@ -1299,8 +1299,8 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 11464,
-      "sha256": "f750b18f15973e32a9055399e9bd0e63a477fcfd5a72e0216ca2a87d25b2a44e"
+      "bytes": 11879,
+      "sha256": "d4c72ccf1f8cd27c5ccc345faa70c68a27e8ec5d8053e01be394a2080fbd253c"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1314,18 +1314,18 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 15589,
-      "sha256": "cff9e766f281603070a332cd2e03730e8f803822cc073374ba9cf9ed91320352"
+      "bytes": 16393,
+      "sha256": "f5e0d52ae37032d36a3cc3295b79370aa96950b58921a4bcfa8dac41b5f2cda2"
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 10265,
-      "sha256": "2d122490c011b6cba74d72e70fe7aa3025bd7760ae62053e227c00aa34adb272"
+      "bytes": 10669,
+      "sha256": "b17e9d895a58b81f337dc879b73502a5a524a4bfe993a95282014d3e4db8add9"
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 61395,
-      "sha256": "e646890dd61f1bb37f58b55cdfe2db6c776c1967fcd73aba9c38285e265634f6"
+      "bytes": 61686,
+      "sha256": "bd2bd65f3b1936bf2d9427dd3daf2a82624a830b15f7405b1fba9da4c6f71fde"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1379,8 +1379,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 30290,
-      "sha256": "75b07cce395d93c3992c55c27d48bf03b6fdef871d4e8479f146d6ffd66b3d57"
+      "bytes": 30582,
+      "sha256": "afbc67d2f7b566e55b32ab92f66722a4397ec970a19c2616f13f3b2df1f39368"
     },
     {
       "path": "validation/test_database_live.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 37124,
-      "sha256": "288e8b76a96172a3a35d74620d00d03d388523d277edda502f2fe3f5082a5d2f"
+      "bytes": 42074,
+      "sha256": "03b414c62953fafe487ed86d1b8f32a85bb35f6724cc0c31508dcda103821bf5"
     },
     {
       "path": "validation/test_http_probe.py",

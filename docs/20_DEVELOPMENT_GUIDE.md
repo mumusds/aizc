@@ -24,7 +24,7 @@ Python 静态检查采用 Ruff 与类型检查器；TypeScript strict；安全 l
 
 本包已经有 `scripts/verify.py`，档位是 manifest、docs、reference、design、prototype、db、all、release，用法如 `python scripts/verify.py --profile docs`。规格验证是 docs、reference、design、db 四档，prototype 是要用浏览器的附加档，all 依次跑 release 以外的各档。release 在代码/测试缺失时故意失败。
 
-M0 需按 quality/gates.json 建立后续产品测试目录/脚本：tests/unit、tests/contract、tests/integration、tests/e2e、tests/security、tests/evaluation、tests/performance、tests/operations。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。某阶段尚未完成的测试可以记录 NOT_RUN，但不能通过最终门禁。
+门禁由 `scripts/run_gates.py` 按 quality/gates.json 执行与判定（T032）。各门禁的测试目录与入口由负责该能力的任务建立并接入 CI（ADR-020）：tests/unit、tests/contract、tests/integration、tests/security 已有；tests/e2e 与 `npm run test:e2e`（G4）归 T061，tests/evaluation（G5）归 T029，tests/performance 与 `npm run test:quality`（G7）归 T030，tests/operations（G8）归 T021，审计脚本（G9）归 T099。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。入口建立之前对应门禁是 NOT_RUN，挡住列了它的里程碑出关，也不能通过最终门禁。
 
 ## 5. AI 协作与上下文
 

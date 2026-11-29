@@ -173,6 +173,22 @@ def test_gate_judgement_has_no_unconditional_pass(kind, exit_code, counts, verif
     assert gates_runner.judge(kind, exit_code, counts, verify_status)[0] == want
 
 
+verify_script = load('verify')
+
+
+@pytest.mark.parametrize('returncode,counts,want', [
+    (0, {'tests': 5, 'failures': 0, 'errors': 0, 'skipped': 0}, 'PASS'),
+    (2, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 中途中断，已写出的用例都通过（R4-02）
+    (3, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),
+    (1, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, 'FAIL'),
+    (5, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'NOT_RUN'),
+    (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 3}, 'NOT_RUN'),
+    (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 1}, 'PARTIAL'),
+])
+def test_verify_counts_an_interrupted_pytest_as_failed(returncode, counts, want):
+    assert verify_script.classify(returncode, counts) == want
+
+
 @pytest.mark.parametrize('argv,kind', [
     (['npm', 'test'], 'node-test'),
     (['npm', 'run', 'test:e2e'], 'node-test'),
@@ -287,6 +303,31 @@ def test_a_debug_gates_file_cannot_drop_the_live_guard(gate_world):
     assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
 
 
+def test_selecting_no_gates_is_an_error(gate_world):
+    """一个门禁都没选中不是“全部通过”（PR #7 审核 R4-06）。"""
+    with pytest.raises(ValueError):
+        gates_runner.run(gate_world, [], gate_world / 'quality/gates.json', 'none', env={})
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', ' , '],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0
+
+
+def test_a_tree_changed_during_the_run_cannot_become_evidence(gate_world):
+    """跑门禁的过程中工作区变了，结果不能当作某个提交的证据（PR #7 审核 R4-04）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    gates = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    touch = [sys.executable, '-c', 'open("ok/test_ok.py", "a").write("# changed during the run\\n")']
+    gates['gates'].append({'id': 'G8', 'commands': [touch], 'required_paths': ['ok'], 'requires_live': False})
+    (gate_world / 'quality/gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    report = gates_runner.run(gate_world, ['G8', 'G2'], gate_world / 'quality/gates.json', 'changing', env={})
+    assert report['changed_during_run'] is True
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', report)
+
+
 def test_a_run_id_is_used_once(gate_world):
     """同一个运行编号再跑一次会读到上次留下的报告，所以直接拒绝（PR #7 审核 R3-06）。"""
     gates_runner.run(gate_world, ['G2'], gate_world / 'quality/gates.json', 'once', env={})
@@ -395,8 +436,8 @@ def passed(root):
             subprocess.run(['git', *args], cwd=root, env=env, check=True, capture_output=True)
     shown = subprocess.run(['git', 'show', 'HEAD:quality/gates.json'], cwd=root, capture_output=True)
     digest = hashlib.sha256(shown.stdout).hexdigest() if shown.returncode == 0 else None
-    return {'commit': checkpoint.head_commit(root), 'clean': True, 'gates_file': 'quality/gates.json', 'gates_sha256': digest,
-            'results': {'G0': 'PASS', 'G2': 'PASS'}}
+    return {'commit': checkpoint.head_commit(root), 'clean': True, 'changed_during_run': False, 'gates_file': 'quality/gates.json',
+            'gates_sha256': digest, 'results': {'G0': 'PASS', 'G2': 'PASS'}}
 
 
 def test_only_tasks_of_the_current_milestone_with_done_dependencies_are_allowed(tmp_path):
@@ -452,6 +493,15 @@ def test_all_milestones_exited_is_done(tmp_path):
     root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], reports=['M0', 'M1', 'M2'])
     out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
     assert out['decision'] == 'done'
+
+
+def git_repo_existing(root):
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def git(*args):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=root, env=env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+    return git
 
 
 def git_repo(root):
@@ -533,6 +583,7 @@ def test_gate_results_from_a_dirty_tree_are_ignored(tmp_path):
     result = passed(root)
     assert checkpoint.evaluate(root, result, approvals())['current_milestone'] == 'M1'
     assert checkpoint.evaluate(root, {**result, 'clean': False}, approvals())['current_milestone'] == 'M0'
+    assert checkpoint.evaluate(root, {**result, 'changed_during_run': True}, approvals())['current_milestone'] == 'M0'
 
 
 def test_evidence_counts_only_if_the_tested_code_is_what_closed(tmp_path):
@@ -598,6 +649,31 @@ def test_a_hard_approval_covers_only_the_tested_code(tmp_path, changed, want):
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == want
 
 
+def test_an_approval_does_not_carry_over_to_code_changed_after_it(tmp_path):
+    """先批准、再改代码并重跑门禁：新证据不能沿用旧的批准（PR #7 审核 R4-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    (root / 'src.py').write_text('changed after approval\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'code change after the approval')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gate run')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
+
+
+def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):
+    """出关之后接着开发，当前提交的门禁结果不再套到已出关的里程碑上。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'next.py').write_text('m2 work\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm2 work')
+    failing = {**passed(root), 'results': {'G0': 'PASS', 'G2': 'FAIL'}}
+    assert checkpoint.evaluate(root, failing, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
 def test_exit_codes_tell_a_driver_what_to_do():
     assert (checkpoint.CONTINUE, checkpoint.STOP, checkpoint.DONE, checkpoint.ERROR) == (0, 2, 3, 1)
 
@@ -642,6 +718,26 @@ def run_hook(event, config) -> subprocess.CompletedProcess:
 def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command, ssh_config):
     proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
     assert proc.returncode == 2 and 'protect-ssh' in proc.stderr, command
+
+
+@pytest.mark.parametrize('command', [
+    'rsync -a . deploy@host:/srv/app',
+    'rsync -av build/ host:backup/',
+    'cd out && rsync -a ./ user@192.0.2.7:/tmp/x',
+])
+def test_ssh_hook_blocks_rsync_to_a_remote_host(command, ssh_config):
+    """rsync 的远程操作数默认走 SSH（PR #7 审核 R4-05）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+@pytest.mark.parametrize('command', [
+    'rsync -a build/ dist/',
+    'rsync -a ./src/ /tmp/copy/',
+])
+def test_ssh_hook_allows_local_rsync(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 0, (command, proc.stderr)
 
 
 @pytest.mark.parametrize('command', [

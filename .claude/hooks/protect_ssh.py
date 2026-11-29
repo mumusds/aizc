@@ -2,7 +2,8 @@
 """PreToolUse 钩子：在本项目里，代理不读 SSH 私钥、不发起 SSH 连接（ADR-019）。
 
 开发虚拟机按用户决定保留一把连接用户自己服务器的私钥。这个钩子拦下工具调用里明显指向它的部分：
-~/.ssh 目录、SSH 客户端命令（ssh、scp、sftp……，按命令名判断，带不带路径都算）、ssh:// 地址、git 的 SSH 设置，
+~/.ssh 目录、SSH 客户端命令（ssh、scp、sftp……，按命令名判断，带不带路径都算）、ssh:// 地址、rsync 的远程操作数、
+git 的 SSH 设置，
 以及 SSH 配置文件里写到的主机别名与私钥文件名。别名与文件名在运行时从配置文件读取（默认 ~/.ssh/config，
 测试用环境变量 ZC_SSH_CONFIG 指定），仓库里不写具体的名字。ssh-keygen 不拦：验证签名（scripts/approvals.py）
 与测试里的一次性密钥要用它。
@@ -23,6 +24,8 @@ PATTERNS = [
     # 命令名位于开头、空白、shell 分隔符或引号之后，可以带路径前缀（/usr/bin/ssh、./ssh）
     (re.compile(rf'(?:^|(?<=[\s;|&(`\'"]))(?:[\w./~-]*/)?({CLIENTS})(?=$|[\s;|&)`\'"])', re.M), 'SSH 客户端'),
     (re.compile(r'ssh://'), 'ssh:// 地址'),
+    # rsync 的远程操作数（[用户@]主机:路径）默认走 SSH；本地复制与 rsync:// 守护进程不算（R4-05）
+    (re.compile(r'(?:^|(?<=[\s;|&(`\'"]))(?:[\w./~-]*/)?rsync\b[^;|&\n]*?\s[\'"]?(?:[\w.-]+@)?[\w.-]+:(?!//)', re.M), 'rsync 远程主机'),
     (re.compile(r'GIT_SSH|core\.sshCommand'), 'git 的 SSH 设置'),
 ]
 # 每种工具必须有的字段（都是字符串），以及会一并检查的可选路径字段

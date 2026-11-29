@@ -44,7 +44,15 @@
         ],
         [
           "npm",
-          "test"
+          "test",
+          "--workspace",
+          "frontend/apps/web"
+        ],
+        [
+          "npm",
+          "test",
+          "--workspace",
+          "extension"
         ]
       ],
       "required_paths": [

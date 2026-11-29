@@ -1025,8 +1025,9 @@
     "design": [],
     "journeys": [],
     "steps": [
-      "建立 tests/unit、contract、integration、e2e、security、evaluation、performance、operations 目录与真实入口命令。",
-      "每个门禁的结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数。",
+      "实现门禁执行器 scripts/run_gates.py：按 quality/gates.json 执行，缺入口、没有用例、有跳过、未运行、没有签名授权的真实模型门禁都判为未通过（ADR-020）。",
+      "每个门禁的结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数；里程碑出关时写入 reports/evidence/milestone-M?.gates.json。",
+      "各门禁的测试入口由负责该能力的任务建立并接入 CI：G4 归 T061，G5 归 T029，G7 归 T030，G8 归 T021，G9 归 T099。",
       "禁止在门禁脚本里出现无条件成功的分支；为此写一个自检测试。"
     ]
   },

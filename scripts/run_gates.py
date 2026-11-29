@@ -190,6 +190,8 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         approvals_report=None) -> dict:
     config = json.loads(gates_file.read_text(encoding='utf-8'))
     by_id = {g['id']: g for g in config['gates']}
+    if not gate_ids:
+        raise ValueError('一个门禁都没有选中，不能当作通过（R4-06）')
     unknown = [g for g in gate_ids if g not in by_id]
     if unknown:
         raise ValueError(f'没有这些门禁：{unknown}')
@@ -210,9 +212,15 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
     if live & set(gate_ids):
         approvals_report = approvals_report if approvals_report is not None else load_approvals(root)
         billable = approvals_report.approvals.get('extra_billable_test_api_calls') is True
+    report['changed_during_run'] = False
     for gid in gate_ids:
         gate = {**by_id[gid], 'requires_live': gid in live}
         report['gates'][gid] = run_gate(root, gate, out, run_id, env, timeout, billable)
+        # 每个门禁结束都复核：提交号或工作区变了，这次的结果就不是某一个提交的结果（R4-04）
+        now_commit = git(root, 'rev-parse', 'HEAD') or None
+        now_clean = git(root, 'status', '--porcelain') == ''
+        if now_commit != report['commit'] or (report['clean'] and not now_clean):
+            report['changed_during_run'] = True
     report['finished_at'] = now()
     report['results'] = {gid: g['status'] for gid, g in report['gates'].items()}
     report['ok'] = all(s == 'PASS' for s in report['results'].values())
@@ -224,8 +232,10 @@ def record_milestone(root: Path, milestone: str, report: dict) -> Path:
     """里程碑的门禁证据：只在全部通过、工作区干净时写，绑定到运行时的提交。"""
     if not report['ok']:
         raise ValueError(f'{milestone} 的门禁没有全部通过：{report["results"]}')
-    if not report['clean'] or not report['commit']:
-        raise ValueError('工作区不干净或没有提交号，门禁结果不能作为里程碑证据')
+    if not report['clean'] or not report['commit'] or report.get('changed_during_run', True):
+        raise ValueError('工作区不干净、没有提交号，或运行期间提交号与工作区变了，门禁结果不能作为里程碑证据')
+    if git(root, 'rev-parse', 'HEAD') != report['commit'] or git(root, 'status', '--porcelain') != '':
+        raise ValueError('写证据时的提交号或工作区与运行时不同')
     committed = subprocess.run(['git', 'show', f"{report['commit']}:quality/gates.json"], cwd=root, capture_output=True)
     if report['gates_file'] != 'quality/gates.json' or committed.returncode != 0 or \
             hashlib.sha256(committed.stdout).hexdigest() != report['gates_sha256']:

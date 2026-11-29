@@ -87,6 +87,20 @@ def check_manifest() -> dict:
     return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed}
 
 
+def classify(returncode: int, counts: dict) -> str:
+    """一档的结果。pytest 非零退出（中断、内部错误）一律不算通过，哪怕已写出的用例都通过（PR #7 审核 R4-02）。"""
+    passed = counts['tests'] - counts['failures'] - counts['errors'] - counts['skipped']
+    if returncode == 5 or not counts['tests']:
+        return 'NOT_RUN'
+    if returncode != 0 or counts['failures'] or counts['errors']:
+        return 'FAIL'
+    if passed == 0:
+        return 'NOT_RUN'
+    if counts['skipped']:
+        return 'PARTIAL'
+    return 'PASS'
+
+
 def run_pytest(profile: str, out: Path) -> dict:
     junit = out / f'junit-{profile}.xml'
     command = [sys.executable, '-m', 'pytest', *PROFILES[profile], '-q', '-p', 'no:cacheprovider', '-W', 'ignore', f'--junitxml={junit}']
@@ -98,16 +112,10 @@ def run_pytest(profile: str, out: Path) -> dict:
         suite = suite if suite.tag == 'testsuite' else suite.find('testsuite')
         counts = {k: int(suite.get(k, 0)) for k in counts}
     passed = counts['tests'] - counts['failures'] - counts['errors'] - counts['skipped']
-    if proc.returncode != 0 and (counts['failures'] or counts['errors'] or not counts['tests']):
-        status = 'FAIL'
-    elif passed == 0:
-        status = 'NOT_RUN'
-    elif counts['skipped']:
-        status = 'PARTIAL'
-    else:
-        status = 'PASS'
+    status = classify(proc.returncode, counts)
     tail = '\n'.join(proc.stdout.strip().splitlines()[-6:])
-    return {'status': status, 'passed': passed, **counts, 'command': command, 'log': f'pytest-{profile}.log', 'tail': tail}
+    return {'status': status, 'passed': passed, **counts, 'returncode': proc.returncode, 'command': command,
+            'log': f'pytest-{profile}.log', 'tail': tail}
 
 
 def main() -> int:
