@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T20:11:02Z",
+  "created_at": "2026-11-29T21:07:34Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 337,
-  "total_bytes": 14275817,
+  "file_count": 338,
+  "total_bytes": 14300535,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -966,6 +966,11 @@
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
       "bytes": 9858,
       "sha256": "9565e97cf93c04df8e15623998cad75b84201e9ea2b0819815755a33d3573768"
+    },
+    {
+      "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
+      "bytes": 24718,
+      "sha256": "d1901fb002de502f5a076aa2fceed1542664bc637e8dca311dd02d5324708a50"
     },
     {
       "path": "eslint.config.mjs",
