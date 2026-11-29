@@ -193,19 +193,29 @@ def test_exit_codes_tell_a_driver_what_to_do():
 # ---------------------------------------------------------------- SSH 私钥护栏（ADR-019）
 
 SSH_HOOK = R / '.claude/hooks/protect_ssh.py'
+# 假的 SSH 配置：仓库里不写真实的主机别名与私钥文件名，钩子运行时从配置读取
+FAKE_SSH_CONFIG = 'Host *\n    ServerAliveInterval 30\nHost backup-box bb2\n    HostName 192.0.2.10\n    IdentityFile ~/.ssh/id_fakekey9\n'
 
 
-def run_hook(event) -> subprocess.CompletedProcess:
+@pytest.fixture(scope='module')
+def ssh_config(tmp_path_factory):
+    path = tmp_path_factory.mktemp('ssh') / 'config'
+    path.write_text(FAKE_SSH_CONFIG, encoding='utf-8')
+    return path
+
+
+def run_hook(event, config) -> subprocess.CompletedProcess:
     payload = event if isinstance(event, str) else json.dumps(event)
-    return subprocess.run([sys.executable, '-I', str(SSH_HOOK)], input=payload, capture_output=True, text=True)
+    env = {**os.environ, 'ZC_SSH_CONFIG': str(config)}
+    return subprocess.run([sys.executable, '-I', str(SSH_HOOK)], input=payload, capture_output=True, text=True, env=env)
 
 
 @pytest.mark.parametrize('command', [
-    'cat ~/.ssh/id_ed25520',
+    'cat ~/.ssh/id_fakekey9',
     'ls -la $HOME/.ssh',
     'sudo cat /home/ai/.ssh/config',
     'python3 -c "print(open(\'/home/ai/.ssh/known_hosts\').read())"',
-    'ssh vps2 uptime',
+    'ssh backup-box uptime',
     'ssh -V',
     'cd /tmp && scp file host:/tmp',
     'echo hi | sftp user@host',
@@ -214,10 +224,11 @@ def run_hook(event) -> subprocess.CompletedProcess:
     'GIT_SSH_COMMAND="ssh -i key" git fetch',
     'git -c core.sshCommand=x fetch',
     'ssh-add -l',
-    'ping vps2',
+    'ping bb2',
+    'cp /tmp/id_fakekey9 .',
 ])
-def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command):
-    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
+def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
     assert proc.returncode == 2 and 'protect-ssh' in proc.stderr, command
 
 
@@ -228,24 +239,31 @@ def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command):
     'apt-get install -y openssh-client',
     'grep -n sshd_config docs/README.md',
     'uv run --frozen python -m pytest tests/security -q',
+    'echo backup-boxes are fine',
 ])
-def test_ssh_hook_lets_ordinary_work_through(command):
-    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
+def test_ssh_hook_lets_ordinary_work_through(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
     assert proc.returncode == 0, (command, proc.stderr)
 
 
 @pytest.mark.parametrize('tool,tool_input,blocked', [
-    ('Read', {'file_path': '/home/ai/.ssh/id_ed25520'}, True),
+    ('Read', {'file_path': '/home/ai/.ssh/id_fakekey9'}, True),
     ('Edit', {'file_path': '/home/ai/.ssh/config', 'old_string': 'a', 'new_string': 'b'}, True),
     ('Grep', {'pattern': 'Host', 'path': '/home/ai/.ssh'}, True),
-    ('Glob', {'pattern': '**/id_ed25520'}, True),
+    ('Glob', {'pattern': '**/id_fakekey9'}, True),
     ('Read', {'file_path': '/home/ai/dev/aizc/goal.md'}, False),
     ('Edit', {'file_path': '/home/ai/dev/aizc/docs/40_AUTONOMOUS_DEV_VM.md', 'old_string': 'x', 'new_string': '写到 .ssh 的说明'}, False),
 ])
-def test_ssh_hook_checks_paths_of_file_tools_not_their_text(tool, tool_input, blocked):
-    proc = run_hook({'tool_name': tool, 'tool_input': tool_input})
+def test_ssh_hook_checks_paths_of_file_tools_not_their_text(tool, tool_input, blocked, ssh_config):
+    proc = run_hook({'tool_name': tool, 'tool_input': tool_input}, ssh_config)
     assert proc.returncode == (2 if blocked else 0), (tool, tool_input, proc.stderr)
 
 
-def test_ssh_hook_fails_closed_on_unreadable_input():
-    assert run_hook('不是 JSON').returncode == 2
+def test_ssh_hook_works_without_an_ssh_config(tmp_path):
+    missing = tmp_path / 'none'
+    assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'ls ~/.ssh'}}, missing).returncode == 2
+    assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, missing).returncode == 0
+
+
+def test_ssh_hook_fails_closed_on_unreadable_input(ssh_config):
+    assert run_hook('不是 JSON', ssh_config).returncode == 2

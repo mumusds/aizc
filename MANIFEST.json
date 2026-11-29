@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T22:08:00Z",
+  "created_at": "2026-11-29T22:09:58Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14005947,
+  "total_bytes": 14007171,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 46522,
-      "sha256": "e519ce425ab70509758129e33d1bb495f2a1d6c95cbac54e44222973b5500749"
+      "bytes": 46759,
+      "sha256": "4fd3595839ef2b18680104b8b1faa7115e4a13ef50b81a1cde58343a0e2d4a48"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 11024,
-      "sha256": "9e743c51cd38cfae70749eb529e4be65c7a05fc32b5764323a3b86bd51b49ac5"
+      "bytes": 12011,
+      "sha256": "256d67366ccd56d23738281fc4512c2c901d998601ba0971328f0c79a072fbdc"
     },
     {
       "path": "validation/test_http_probe.py",
