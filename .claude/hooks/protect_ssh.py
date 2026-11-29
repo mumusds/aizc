@@ -2,14 +2,14 @@
 """PreToolUse 钩子：在本项目里，代理不读 SSH 私钥、不发起 SSH 连接（ADR-019）。
 
 开发虚拟机按用户决定保留一把连接用户自己服务器的私钥。这个钩子拦下工具调用里明显指向它的部分：
-~/.ssh 目录、SSH 客户端命令（ssh、scp、sftp……）、ssh:// 地址、git 的 SSH 设置，以及 SSH 配置文件里
-写到的主机别名与私钥文件名。别名与文件名在运行时从配置文件读取（默认 ~/.ssh/config，测试用环境变量
-ZC_SSH_CONFIG 指定），仓库里不写具体的名字。ssh-keygen 不拦：验证签名（scripts/approvals.py）与测试里的
-一次性密钥要用它。
+~/.ssh 目录、SSH 客户端命令（ssh、scp、sftp……，按命令名判断，带不带路径都算）、ssh:// 地址、git 的 SSH 设置，
+以及 SSH 配置文件里写到的主机别名与私钥文件名。别名与文件名在运行时从配置文件读取（默认 ~/.ssh/config，
+测试用环境变量 ZC_SSH_CONFIG 指定），仓库里不写具体的名字。ssh-keygen 不拦：验证签名（scripts/approvals.py）
+与测试里的一次性密钥要用它。
 
-这是防误用与防提示注入的护栏，不是沙箱：拼接字符串、编码之类的刻意绕过拦不住。读不懂输入时按拒绝处理。
-对 Bash 检查命令全文；对文件工具只检查路径与匹配模式，不检查要写入的文字。
-退出码 2 表示拒绝，原因写到标准错误，Claude Code 会转告代理。
+这是防误用与防提示注入的护栏，不是沙箱：拼接字符串、编码之类的刻意绕过拦不住。
+对 Bash 检查命令全文；对文件工具只检查路径与匹配模式，不检查要写入的文字；不认识的工具检查它的全部文字参数。
+读不懂输入、缺必需字段、字段类型不对时按拒绝处理。退出码 2 表示拒绝，原因写到标准错误，Claude Code 会转告代理。
 """
 import json
 import os
@@ -17,13 +17,30 @@ import re
 import sys
 from pathlib import Path
 
+CLIENTS = r'ssh|scp|sftp|ssh-add|ssh-agent|ssh-copy-id|sshfs|autossh|mosh'
 PATTERNS = [
     (re.compile(r'(?<![\w.-])\.ssh(?![\w-])'), '~/.ssh 目录'),
-    (re.compile(r'(?<![\w./=-])(ssh|scp|sftp|ssh-add|ssh-agent|ssh-copy-id|sshfs|autossh|mosh)(?=$|[\s;|&)`])'), 'SSH 客户端'),
+    # 命令名位于开头、空白、shell 分隔符或引号之后，可以带路径前缀（/usr/bin/ssh、./ssh）
+    (re.compile(rf'(?:^|(?<=[\s;|&(`\'"]))(?:[\w./~-]*/)?({CLIENTS})(?=$|[\s;|&)`\'"])', re.M), 'SSH 客户端'),
     (re.compile(r'ssh://'), 'ssh:// 地址'),
     (re.compile(r'GIT_SSH|core\.sshCommand'), 'git 的 SSH 设置'),
 ]
-PATH_KEYS = ('file_path', 'path', 'pattern', 'notebook_path', 'glob')
+# 每种工具必须有的字段（都是字符串），以及会一并检查的可选路径字段
+REQUIRED = {
+    'Bash': ('command',),
+    'Read': ('file_path',),
+    'Edit': ('file_path',),
+    'MultiEdit': ('file_path',),
+    'Write': ('file_path',),
+    'NotebookEdit': ('notebook_path',),
+    'Grep': ('pattern',),
+    'Glob': ('pattern',),
+}
+OPTIONAL_PATHS = ('path', 'glob')
+
+
+class Unreadable(ValueError):
+    pass
 
 
 def configured_names(path: Path) -> list[tuple[re.Pattern[str], str]]:
@@ -55,19 +72,36 @@ def reasons(text: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def inspected_text(event: dict) -> str:
-    tool_input = event.get('tool_input') or {}
-    if event.get('tool_name') == 'Bash':
-        return str(tool_input.get('command', ''))
-    return ' '.join(str(tool_input[k]) for k in PATH_KEYS if k in tool_input)
+def strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in strings(v)]
+    return []
+
+
+def inspected_text(event: object) -> str:
+    if not isinstance(event, dict):
+        raise Unreadable('事件不是对象')
+    tool, tool_input = event.get('tool_name'), event.get('tool_input')
+    if not isinstance(tool, str) or not isinstance(tool_input, dict):
+        raise Unreadable('事件缺少 tool_name 或 tool_input')
+    if tool not in REQUIRED:
+        return ' '.join(strings(tool_input))
+    keys = REQUIRED[tool] + tuple(k for k in OPTIONAL_PATHS if k in tool_input and tool != 'Bash')
+    for key in keys:
+        if not isinstance(tool_input.get(key), str):
+            raise Unreadable(f'{tool} 的 {key} 缺失或不是字符串')
+    return ' '.join(tool_input[k] for k in keys)
 
 
 def main() -> int:
     try:
-        event = json.load(sys.stdin)
-        text = inspected_text(event)
-    except (ValueError, AttributeError, TypeError):
-        print('protect-ssh：读不懂钩子输入，按拒绝处理', file=sys.stderr)
+        text = inspected_text(json.load(sys.stdin))
+    except ValueError as exc:  # json 解析错误与 Unreadable 都是 ValueError
+        print(f'protect-ssh：读不懂钩子输入（{exc}），按拒绝处理', file=sys.stderr)
         return 2
     found = reasons(text)
     if found:

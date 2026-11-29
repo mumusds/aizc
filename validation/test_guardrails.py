@@ -294,3 +294,35 @@ def test_ssh_hook_works_without_an_ssh_config(tmp_path):
 
 def test_ssh_hook_fails_closed_on_unreadable_input(ssh_config):
     assert run_hook('不是 JSON', ssh_config).returncode == 2
+
+
+@pytest.mark.parametrize('command', [
+    '/usr/bin/ssh host uptime',
+    '"/usr/bin/scp" file host:/tmp',
+    'env LANG=C /usr/bin/sftp host',
+    'cd /tmp; ./ssh host',
+])
+def test_ssh_hook_blocks_clients_called_by_path(command, ssh_config):
+    """用绝对或相对路径调用 SSH 客户端也要拦（PR #7 审核 R10）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+def test_ssh_hook_still_allows_keygen_by_path(ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': '/usr/bin/ssh-keygen -lf /tmp/k.pub'}}, ssh_config)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize('event', [
+    {},
+    {'tool_name': 'Bash'},
+    {'tool_name': 'Bash', 'tool_input': {}},
+    {'tool_name': 'Bash', 'tool_input': {'command': ['ls']}},
+    {'tool_name': 'Read', 'tool_input': {}},
+    {'tool_name': 'Read', 'tool_input': {'file_path': 5}},
+    {'tool_name': 'Grep', 'tool_input': {'path': '/tmp'}},
+    {'tool_name': 'SomeNewTool', 'tool_input': {'target': '/home/ai/.ssh/config'}},
+])
+def test_ssh_hook_fails_closed_on_events_it_cannot_inspect(event, ssh_config):
+    """缺字段、字段类型不对、不认识的工具里带受保护路径，都按拒绝处理（PR #7 审核 R11）。"""
+    assert run_hook(event, ssh_config).returncode == 2, event

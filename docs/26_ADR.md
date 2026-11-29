@@ -310,6 +310,6 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 钩子与 deny 规则挡的是明显的访问，挡不住拼接字符串、编码这类刻意绕过，也挡不住经 sudo 或 docker 的越权。这把私钥仍然在虚拟机里。
 - 缓解办法（由人决定是否采用）：给这把私钥设口令（`ssh-keygen -p`），代理拿到文件也用不了；或者只在人需要时用 ssh-agent 临时加载。
 
-**测试。** `validation/test_guardrails.py` 新增 30 例，用一份假的 SSH 配置（`ZC_SSH_CONFIG`），仓库里不出现真实的主机别名与私钥文件名：15 种访问私钥或发起 SSH 连接的命令被拒，7 种日常命令（推送、生成临时密钥、签名核验、安装 openssh-client 等）放行，文件工具按路径而不是按文字内容判断，没有 SSH 配置时通用规则照样生效，读不懂输入时拒绝。主机别名与私钥文件名由钩子在运行时从 `~/.ssh/config` 读取。另在真实会话里核对过：`ssh -V` 被钩子拒绝，读取 `~/.ssh/config` 被 deny 规则拒绝。
+**测试。** `validation/test_guardrails.py` 新增 43 例，用一份假的 SSH 配置（`ZC_SSH_CONFIG`），仓库里不出现真实的主机别名与私钥文件名：19 种访问私钥或发起 SSH 连接的命令被拒（包括用绝对、相对路径调用客户端），8 种日常命令（推送、生成临时密钥、签名核验、安装 openssh-client 等）放行，文件工具按路径而不是按文字内容判断，没有 SSH 配置时通用规则照样生效；读不懂输入、缺必需字段、字段类型不对时拒绝，不认识的工具检查它的全部文字参数。主机别名与私钥文件名由钩子在运行时从 `~/.ssh/config` 读取。另在真实会话里核对过：`ssh -V` 被钩子拒绝，读取 `~/.ssh/config` 被 deny 规则拒绝。
 
 **影响的文件。** `.claude/settings.json`、`.claude/hooks/protect_ssh.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md`、`docs/reviews/2026-11-29-plan-config-autonomy-review.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值；不改锁定的决定（D25 没有涉及 sudo、出网与私钥）。
