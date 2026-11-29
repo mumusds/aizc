@@ -261,3 +261,28 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 新增两条：每个里程碑的 gates 合法、单调不减、只在 M7 要求 G5 与 G9，退出条件引用 gates 与 `reports/evidence/`；门禁命令只用 `.venv-docs/bin/python`、`uv run --frozen python`、`npm`，pytest 带 `-W error`，G1 含 `npm test`。
 
 **影响的文件。** `.ai/checkpoints.json`、`quality/gates.json`、`scripts/verify.py`、`validation/test_contracts.py`、`validation/README.md`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`tasks/BACKLOG.json`（T099 的步骤）、`.ai/state.json`、`reports/evidence/`、`MANIFEST.json`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-018｜授权内容只认人签名的提交｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A2、A3、P-H1）发现：
+
+1. `validation/test_contracts.py` 断言所有检查点的批准字段为空、除 merge_to_main 以外的授权全为否。人按 `START_HERE.md` 批准 M1 或授权真实模型之后，docs 档失败；docs 档是合并条件，之后的 PR 都合并不了。代理只剩停住，或改测试、撤回人的批准。
+2. 人与代理用同一个代码托管账号与同一个提交身份，文件也都能写，事后分不清一个批准是谁做的；免费套餐的私有仓库没有服务端保护。
+
+**选项。** 一是保留断言，人批准时临时改测试，等于每次都要人改验证工具。二是只查字段格式，不管是谁改的，代理填上批准也能通过。三是批准只认人签名的提交：签名密钥不进开发虚拟机，代理拿不到。
+
+**决定。** 取第三种。
+
+- 授权内容：`.ai/approvals.json` 与 `.ai/budget.json` 除 notes 以外的值；`.ai/checkpoints.json` 每个里程碑的 checkpoint、gates、approved_at、approved_by；`.ai/approvers` 的签名人；`contracts/decisions.json`。
+- `.ai/approvers` 用 git 的 SSH 签名人文件格式。没有签名人行时按“未配置”处理，沿用原来的规则：除 merge_to_main 以外的授权必须为否，检查点不能批准。
+- 配置签名人的提交必须由它自己列出的签名人签名，它证明当时的全部授权内容。此后改动授权内容的每个非合并提交都要由改动前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；工作区里不能有未提交的授权改动；浅克隆无法核验时判违规。有违规时所有授权按否处理。
+- 环境变量 `ZC_APPROVER_FINGERPRINTS` 可把签名人固定在仓库之外，CI 从仓库变量传入。
+- `scripts/approvals.py` 实现这些规则，`validation/test_contracts.py` 用它替换原来的两条断言；硬检查点集合改为“至少包含 M1、M4、M7”，与检查点文件“人可以把 soft 改成 hard”一致。人的操作写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
+
+**代价。** 人第一次批准之前要配置一把签名密钥。代码托管网页上的编辑不算签名。代理仍然可以改 `scripts/approvals.py` 本身；这样的改动会出现在 diff 里，服务端保护（审核报告 A2：独立的代理账号、CODEOWNERS）生效后由人审批。
+
+**迁移方式。** 仓库里还没有任何批准，现状（只有 merge_to_main 为 true）在未配置模式下照旧有效。人配置签名人的那个签名提交同时确认 merge_to_main。
+
+**测试。** `validation/test_approvals.py` 在临时仓库里用一次性 SSH 密钥演练：未配置时的旧规则；签名人签名的批准生效；未签名或用代理密钥签名去改批准、预算、硬改软、决定、签名人，都判违规且全部授权失效；授权内容以外的改动不需要签名；根提交必须自签；工作区未提交的改动；合并提交不能凭空改授权；固定指纹；字段格式。对检查器做了 7 处变异，测试都能抓到。该文件加入 docs 档。
+
+**影响的文件。** `scripts/approvals.py`、`.ai/approvers`、`validation/test_approvals.py`、`validation/test_contracts.py`、`scripts/verify.py`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/approvals.json` 与 `contracts/decisions.json`。

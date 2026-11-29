@@ -53,8 +53,8 @@ contracts/ 下的合同、database/001_initial.sql、design/ 下的设计是固�
 
 ## 第五步：你需要做的三件事
 
-1. **检查点。** M1（最小闭环）、M4（百宝箱）、M7（发布候选）结束时代理会停下。看里程碑报告，实际用一用，没问题就在 `.ai/checkpoints.json` 对应条目填上 `approved_at` 与 `approved_by`。
-2. **授权。** 需要真实模型接口做评测时，在 `.ai/approvals.json` 里授权并提供一个有额度上限的测试密钥。
+1. **检查点。** M1（最小闭环）、M4（百宝箱）、M7（发布候选）结束时代理会停下。看里程碑报告，实际用一用，没问题就在 `.ai/checkpoints.json` 对应条目填上 `approved_at` 与 `approved_by`，用你自己的签名密钥提交。第一次批准之前先配置签名人，做法见 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节“人的签名”（ADR-018）。
+2. **授权。** 需要真实模型接口做评测时，在 `.ai/approvals.json` 里授权（同样用你的签名密钥提交）并提供一个有额度上限的测试密钥。
 3. **合并与部署。** 代理只推送工作分支。你在 `.ai/approvals.json` 打开 merge_to_main 之后，代理按 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节的条件经 PR 合并自己的工作；开关关着时由你合并（ADR-015）。按 `docs/21_DEPLOYMENT.md` 部署到云服务器，由你来做。
 
 ## 目录

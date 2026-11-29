@@ -30,7 +30,7 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
 PROFILES = {
-    'docs': ['validation/test_contracts.py', 'validation/test_drift.py'],
+    'docs': ['validation/test_contracts.py', 'validation/test_drift.py', 'validation/test_approvals.py'],
     'reference': ['validation/test_reference.py', 'validation/test_reference_v2.py', 'validation/test_http_probe.py',
                   'validation/test_vault.py', 'validation/test_connector.py'],
     'design': ['validation/test_design.py'],

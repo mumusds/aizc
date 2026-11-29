@@ -1,6 +1,8 @@
 """合同、示例、需求、任务、文案目录之间的静态一致性检查。建表脚本在这里只做静态检查，真实执行见 test_database_live.py。"""
+import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,9 @@ import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 
 R = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location('approvals', R / 'scripts/approvals.py')
+APPROVALS = sys.modules.setdefault('approvals', importlib.util.module_from_spec(_spec))
+_spec.loader.exec_module(APPROVALS)
 
 
 def read(path):
@@ -332,13 +337,16 @@ def test_task_graph():
 def test_checkpoints_and_agent_state():
     cp = load('.ai/checkpoints.json')
     assert [m['id'] for m in cp['milestones']] == ['M0', 'M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7']
-    assert {m['id'] for m in cp['milestones'] if m['checkpoint'] == 'hard'} == {'M1', 'M4', 'M7'}
-    assert all(m['approved_at'] is None and m['approved_by'] is None for m in cp['milestones']), '批准只能由人填写'
+    # 人可以把 soft 改成 hard，默认的三个硬检查点不能少（改动要人签名，ADR-018）
+    assert {'M1', 'M4', 'M7'} <= {m['id'] for m in cp['milestones'] if m['checkpoint'] == 'hard'}
+    assert all(m['checkpoint'] in {'hard', 'soft'} for m in cp['milestones'])
     assert set(TASKS[t]['milestone'] for t in TASKS) == {m['id'] for m in cp['milestones']}
     approvals = load('.ai/approvals.json')
-    # merge_to_main 是人掌握的合并开关，人可以打开（ADR-015）；其余授权默认全部为否
-    assert isinstance(approvals['merge_to_main'], bool)
-    assert all(v is False for k, v in approvals.items() if k not in {'notes', 'merge_to_main'})
+    assert set(approvals) == {'production_changes', 'public_deployment', 'extra_billable_test_api_calls',
+                              'external_private_content_transfer', 'merge_to_main', 'notes'}
+    # 批准与授权只认人签名的提交；未配置签名人时，除 merge_to_main（ADR-015）外都必须为否、检查点不能批准（ADR-018）
+    report = APPROVALS.check(R)
+    assert report.violations == [], report.violations
     # 代理状态必须与任务表一致，而不是停在开发包交付时的样子（ADR-014）
     state = load('.ai/state.json')
     done = sorted(t for t in TASKS if TASKS[t]['status'] == 'done')

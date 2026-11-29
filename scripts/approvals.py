@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""人掌握的设置由谁改过：批准、授权、预算、检查点与锁定的决定（ADR-018）。
+
+    python scripts/approvals.py           输出 JSON；有违规时退出码 1
+
+“授权内容”是这几样：.ai/approvals.json 与 .ai/budget.json 除 notes 以外的值，.ai/checkpoints.json 每个里程碑的
+checkpoint、gates、approved_at、approved_by，.ai/approvers 里的签名人，以及 contracts/decisions.json。
+
+两种模式：
+
+- 未配置签名人（.ai/approvers 没有签名人行）：沿用 2.1 的规则，除 merge_to_main 以外的授权都必须为否，
+  检查点的批准字段都必须为空。这时谁也批准不了检查点，人要先配置签名人。
+- 已配置：配置签名人的那个提交（根）必须由它自己列出的签名人签名，它证明当时的全部授权内容。
+  此后每个改动了授权内容的非合并提交，都要由改动之前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；
+  工作区里不能有未提交的授权改动。签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
+
+签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
+固定在仓库之外，CI 从代码托管的仓库变量传入：设了它，签名人文件里每把公钥都必须在其中。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APPROVERS = '.ai/approvers'
+FILES = ('.ai/approvals.json', '.ai/budget.json', '.ai/checkpoints.json', APPROVERS, 'contracts/decisions.json')
+CHECKPOINT_KEYS = ('checkpoint', 'gates', 'approved_at', 'approved_by')
+TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$')
+KEY_TYPES = ('ssh-', 'ecdsa-', 'sk-')
+
+Reader = Callable[[str], 'str | None']
+
+
+@dataclass
+class Report:
+    mode: str  # unconfigured | configured
+    violations: list[str] = field(default_factory=list)
+    approvals: dict[str, bool] = field(default_factory=dict)
+    approved: dict[str, bool] = field(default_factory=dict)  # 里程碑 → 批准是否有效
+
+    def as_dict(self) -> dict:
+        return {'mode': self.mode, 'ok': not self.violations, 'violations': self.violations, 'approvals': self.approvals,
+                'approved': self.approved}
+
+
+def signer_lines(text: str | None) -> list[str]:
+    return [ln.strip() for ln in (text or '').splitlines() if ln.strip() and not ln.lstrip().startswith('#')]
+
+
+def authority(read: Reader) -> dict:
+    def js(path: str) -> dict:
+        text = read(path)
+        return json.loads(text) if text is not None else {}
+
+    decisions = read('contracts/decisions.json')
+    return {
+        'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
+        'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
+        'checkpoints': {m['id']: {k: m.get(k) for k in CHECKPOINT_KEYS} for m in js('.ai/checkpoints.json').get('milestones', [])},
+        'approvers': signer_lines(read(APPROVERS)),
+        'decisions': hashlib.sha256(json.dumps(json.loads(decisions), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        if decisions is not None else None,
+    }
+
+
+def structural_violations(auth: dict) -> list[str]:
+    out = []
+    for k, v in auth['approvals'].items():
+        if not isinstance(v, bool):
+            out.append(f'.ai/approvals.json 的 {k} 不是布尔值')
+    for mid, m in auth['checkpoints'].items():
+        at, by = m['approved_at'], m['approved_by']
+        if (at is None) != (by is None):
+            out.append(f'{mid} 的 approved_at 与 approved_by 必须同时为空或同时填写')
+        if at is not None and not (isinstance(at, str) and TIMESTAMP.match(at)):
+            out.append(f'{mid} 的 approved_at 不是 UTC 时间（如 2026-12-01T09:30:00Z）')
+        if by is not None and not (isinstance(by, str) and by.strip()):
+            out.append(f'{mid} 的 approved_by 为空字符串')
+    return out
+
+
+class Git:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._show: dict[tuple[str, str], str | None] = {}
+
+    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(['git', *args], cwd=self.root, capture_output=True, text=True)
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} 失败：{proc.stderr.strip()}")
+        return proc
+
+    def lines(self, *args: str) -> list[str]:
+        return [ln for ln in self.run(*args).stdout.splitlines() if ln]
+
+    def show(self, sha: str, path: str) -> str | None:
+        key = (sha, path)
+        if key not in self._show:
+            proc = self.run('show', f'{sha}:{path}', check=False)
+            self._show[key] = proc.stdout if proc.returncode == 0 else None
+        return self._show[key]
+
+    def reader(self, sha: str) -> Reader:
+        return lambda path: self.show(sha, path)
+
+    def parents(self, sha: str) -> list[str]:
+        return self.lines('rev-list', '--parents', '-n', '1', sha)[0].split()[1:]
+
+    def is_ancestor(self, a: str, b: str) -> bool:
+        return self.run('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
+
+    def verified(self, sha: str, approvers_text: str | None) -> bool:
+        if not signer_lines(approvers_text):
+            return False
+        with tempfile.NamedTemporaryFile('w', suffix='.allowed_signers', delete=False, encoding='utf-8') as fh:
+            fh.write('\n'.join(signer_lines(approvers_text)) + '\n')
+            allowed = fh.name
+        try:
+            return self.run('-c', 'gpg.format=ssh', '-c', f'gpg.ssh.allowedSignersFile={allowed}', 'verify-commit', sha,
+                            check=False).returncode == 0
+        finally:
+            os.unlink(allowed)
+
+
+def fingerprints(approvers_text: str | None) -> set[str]:
+    out = set()
+    for line in signer_lines(approvers_text):
+        parts = line.split()
+        i = next((n for n, p in enumerate(parts) if p.startswith(KEY_TYPES)), None)
+        if i is None or i + 1 >= len(parts):
+            out.add(f'无法解析：{line[:40]}')
+            continue
+        with tempfile.NamedTemporaryFile('w', suffix='.pub', delete=False, encoding='utf-8') as fh:
+            fh.write(f'{parts[i]} {parts[i + 1]}\n')
+            pub = fh.name
+        try:
+            proc = subprocess.run(['ssh-keygen', '-lf', pub], capture_output=True, text=True)
+            out.add(proc.stdout.split()[1] if proc.returncode == 0 else f'无法解析：{line[:40]}')
+        finally:
+            os.unlink(pub)
+    return out
+
+
+def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
+    env = dict(os.environ if env is None else env)
+
+    def disk(path: str) -> str | None:
+        p = root / path
+        return p.read_text(encoding='utf-8') if p.is_file() else None
+
+    current = authority(disk)
+    configured = bool(current['approvers'])
+    report = Report(mode='configured' if configured else 'unconfigured', violations=structural_violations(current))
+
+    if not configured:
+        report.violations += [f'未配置签名人时只有 merge_to_main 可以为 true：{k}' for k, v in current['approvals'].items()
+                              if k != 'merge_to_main' and v is not False]
+        report.violations += [f'未配置签名人时检查点不能批准：{mid}' for mid, m in current['checkpoints'].items()
+                              if m['approved_at'] is not None or m['approved_by'] is not None]
+    else:
+        report.violations += _check_history(Git(root), current, env)
+
+    ok = not report.violations
+    report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
+    report.approved = {mid: bool(ok and m['approved_at']) for mid, m in current['checkpoints'].items()}
+    return report
+
+
+def _check_history(git: Git, current: dict, env: dict[str, str]) -> list[str]:
+    if git.run('rev-parse', '--git-dir', check=False).returncode != 0:
+        return ['已配置签名人，但这里不是 git 仓库，无法核验']
+    if git.run('rev-parse', '--is-shallow-repository').stdout.strip() == 'true':
+        return ['仓库历史是浅克隆，无法核验签名（CI 用 fetch-depth: 0）']
+    out: list[str] = []
+    pinned = {f.strip() for f in env.get('ZC_APPROVER_FINGERPRINTS', '').split(',') if f.strip()}
+    if pinned:
+        unknown = fingerprints('\n'.join(current['approvers'])) - pinned
+        if unknown:
+            out.append(f'签名人文件里有不在 ZC_APPROVER_FINGERPRINTS 里的公钥：{sorted(unknown)}')
+
+    touching = git.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', 'HEAD', '--', APPROVERS)
+    root = next((sha for sha in touching if signer_lines(git.show(sha, APPROVERS))), None)
+    if root is None:
+        return out + ['工作区配置了签名人，但还没有提交：配置签名人的提交本身要签名']
+    if not git.verified(root, git.show(root, APPROVERS)):
+        out.append(f'配置签名人的提交 {root[:12]} 没有由它列出的签名人签名')
+
+    auth_of: dict[str, dict] = {}
+
+    def auth(sha: str) -> dict:
+        if sha not in auth_of:
+            auth_of[sha] = authority(git.reader(sha))
+        return auth_of[sha]
+
+    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', f'{root}..HEAD', '--', *FILES):
+        parent = git.parents(sha)[0]
+        if auth(sha) != auth(parent) and not git.verified(sha, git.show(parent, APPROVERS)):
+            out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
+    for sha in git.lines('rev-list', '--merges', f'{root}..HEAD'):
+        trusted = [p for p in git.parents(sha) if git.is_ancestor(root, p)]
+        if not any(auth(sha) == auth(p) for p in trusted):
+            out.append(f'合并提交 {sha[:12]} 的授权内容不等于任何已核验的父提交')
+    if current != auth('HEAD'):
+        out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
+    return out
+
+
+def main() -> int:
+    report = check()
+    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    return 0 if not report.violations else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

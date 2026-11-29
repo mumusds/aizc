@@ -1,0 +1,191 @@
+"""批准只认人签名的提交（ADR-018）：在临时仓库里用一次性 SSH 密钥演练 scripts/approvals.py 的每条规则。"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+R = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('approvals', R / 'scripts/approvals.py')
+approvals = importlib.util.module_from_spec(spec)
+sys.modules['approvals'] = approvals  # dataclass 需要模块已登记
+spec.loader.exec_module(approvals)
+
+pytestmark = pytest.mark.skipif(not (shutil.which('git') and shutil.which('ssh-keygen')), reason='需要 git 与 ssh-keygen')
+
+APPROVALS = {'production_changes': False, 'public_deployment': False, 'extra_billable_test_api_calls': False,
+             'external_private_content_transfer': False, 'merge_to_main': False, 'notes': '人改'}
+BUDGET = {'max_iterations_per_session': 40, 'notes': '约定'}
+DECISIONS = {'decisions': [{'id': 'D01', 'statement': '独立代码库'}]}
+
+
+def checkpoints(**approved):
+    return {'milestones': [{'id': m, 'checkpoint': 'hard' if m == 'M1' else 'soft', 'gates': ['G0'],
+                            'approved_at': approved.get(m), 'approved_by': 'owner' if approved.get(m) else None}
+                           for m in ('M0', 'M1')]}
+
+
+class Repo:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.env = {**os.environ, 'GIT_CONFIG_GLOBAL': str(path / '.gitconfig-test'), 'GIT_CONFIG_NOSYSTEM': '1'}
+        self.git('init', '-q', '-b', 'main')
+        self.git('config', 'user.name', 'agent')
+        self.git('config', 'user.email', 'agent@vm.invalid')
+        self.write('.ai/approvals.json', APPROVALS)
+        self.write('.ai/budget.json', BUDGET)
+        self.write('.ai/checkpoints.json', checkpoints())
+        self.write('contracts/decisions.json', DECISIONS)
+        (path / '.ai/approvers').write_text('# 未配置\n', encoding='utf-8')
+        self.commit('baseline')
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(['git', *args], cwd=self.path, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, rel: str, obj) -> None:
+        p = self.path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+    def commit(self, message: str, key: Path | None = None) -> str:
+        self.git('add', '-A')
+        sign = ['-c', 'gpg.format=ssh', '-c', f'user.signingkey={key}'] if key else []
+        self.git(*sign, 'commit', '-q', *(['-S'] if key else []), '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def approve(self, key: Path, signer: Path) -> str:
+        """签名人配置自己的公钥并签名这个提交。"""
+        pub = Path(f'{signer}.pub').read_text(encoding='utf-8').split()
+        (self.path / '.ai/approvers').write_text(f'# 签名人\nowner@example.com namespaces="git" {pub[0]} {pub[1]}\n', encoding='utf-8')
+        return self.commit('owner configures approvers', key)
+
+    def check(self, **env: str):
+        return approvals.check(self.path, env=env)
+
+
+@pytest.fixture
+def keys(tmp_path):
+    out = {}
+    for name in ('owner', 'agent'):
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', str(tmp_path / name)], check=True)
+        out[name] = tmp_path / name
+    return out
+
+
+@pytest.fixture
+def repo(tmp_path):
+    work = tmp_path / 'repo'
+    work.mkdir()
+    return Repo(work)
+
+
+def test_unconfigured_keeps_the_old_rule(repo):
+    assert repo.check().violations == []
+    repo.write('.ai/approvals.json', {**APPROVALS, 'merge_to_main': True})
+    repo.commit('merge switch')
+    report = repo.check()
+    assert report.mode == 'unconfigured' and report.violations == [] and report.approvals['merge_to_main'] is True
+    repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
+    repo.commit('agent approves M1')
+    report = repo.check()
+    assert any('检查点不能批准' in v for v in report.violations) and report.approved['M1'] is False
+    repo.write('.ai/checkpoints.json', checkpoints())
+    repo.write('.ai/approvals.json', {**APPROVALS, 'public_deployment': True})
+    assert any('public_deployment' in v for v in repo.check().violations)
+
+
+def test_owner_signed_approval_is_effective(repo, keys):
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
+    repo.commit('owner approves M1', keys['owner'])
+    report = repo.check()
+    assert report.mode == 'configured' and report.violations == [] and report.approved == {'M0': False, 'M1': True}
+
+
+def apply_change(repo, keys, change):
+    if change == 'approve':
+        repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
+    elif change == 'budget':
+        repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 400})
+    elif change == 'hard-to-soft':
+        cp = checkpoints()
+        cp['milestones'][1]['checkpoint'] = 'soft'
+        repo.write('.ai/checkpoints.json', cp)
+    elif change == 'decisions':
+        repo.write('contracts/decisions.json', {'decisions': [{'id': 'D01', 'statement': '改了'}]})
+    else:  # 代理把自己的公钥加进签名人
+        pub = Path(f"{keys['agent']}.pub").read_text(encoding='utf-8').split()
+        with (repo.path / '.ai/approvers').open('a', encoding='utf-8') as fh:
+            fh.write(f'agent@vm.invalid namespaces="git" {pub[0]} {pub[1]}\n')
+
+
+@pytest.mark.parametrize('signing', ['unsigned', 'agent-key'])
+@pytest.mark.parametrize('change', ['approve', 'budget', 'hard-to-soft', 'decisions', 'approvers'])
+def test_unsigned_or_agent_signed_changes_are_rejected(repo, keys, change, signing):
+    repo.approve(keys['owner'], keys['owner'])
+    apply_change(repo, keys, change)
+    repo.commit(f'{change} by agent', None if signing == 'unsigned' else keys['agent'])
+    report = repo.check()
+    assert any('没有由签名人签名' in v for v in report.violations), report.violations
+    assert report.approved['M1'] is False and report.approvals['merge_to_main'] is False  # 有违规时一律不生效
+
+
+def test_changes_outside_the_authority_content_need_no_signature(repo, keys):
+    repo.approve(keys['owner'], keys['owner'])
+    approvals_file = {**APPROVALS, 'notes': '代理补了说明'}
+    repo.write('.ai/approvals.json', approvals_file)
+    (repo.path / 'README.md').write_text('代码\n', encoding='utf-8')
+    repo.commit('agent work')
+    assert repo.check().violations == []
+
+
+def test_root_must_be_signed_by_a_key_it_lists(repo, keys):
+    repo.approve(keys['agent'], keys['owner'])  # 列的是 owner，签名用的是 agent 的私钥
+    assert any('配置签名人的提交' in v for v in repo.check().violations)
+
+
+def test_uncommitted_authority_changes_are_rejected(repo, keys):
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
+    report = repo.check()
+    assert any('未提交的授权改动' in v for v in report.violations) and report.approved['M1'] is False
+
+
+def test_merges_cannot_invent_authority(repo, keys):
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('switch', '-q', '-c', 'owner-approval')
+    repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
+    repo.commit('owner approves M1', keys['owner'])
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge owner approval', 'owner-approval')
+    assert repo.check().violations == [] and repo.check().approved['M1'] is True
+    # 合并时手工把预算改了：两个父提交都没有这个值
+    repo.git('switch', '-q', '-c', 'side')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    repo.commit('side work')
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '--no-commit', 'side')
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 400})
+    repo.git('add', '-A')
+    repo.git('commit', '-q', '-m', 'merge side')
+    assert any('合并提交' in v for v in repo.check().violations)
+
+
+def test_pinned_fingerprints_reject_other_keys(repo, keys):
+    repo.approve(keys['owner'], keys['owner'])
+    owner = subprocess.run(['ssh-keygen', '-lf', f"{keys['owner']}.pub"], check=True, capture_output=True, text=True).stdout.split()[1]
+    agent = subprocess.run(['ssh-keygen', '-lf', f"{keys['agent']}.pub"], check=True, capture_output=True, text=True).stdout.split()[1]
+    assert repo.check(ZC_APPROVER_FINGERPRINTS=owner).violations == []
+    assert any('ZC_APPROVER_FINGERPRINTS' in v for v in repo.check(ZC_APPROVER_FINGERPRINTS=agent).violations)
+
+
+def test_malformed_approval_fields_are_rejected(repo):
+    cp = checkpoints()
+    cp['milestones'][0]['approved_at'] = '明天'
+    repo.write('.ai/checkpoints.json', cp)
+    violations = repo.check().violations
+    assert any('同时为空或同时填写' in v for v in violations) and any('不是 UTC 时间' in v for v in violations)

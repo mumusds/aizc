@@ -89,7 +89,17 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 `.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理运行 `python scripts/checkpoint.py`（T062 实现）核对退出条件，写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划。
 
 - **软检查点**：写完报告继续。
-- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at` 与 `approved_by`。代理不得自己填。
+- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at` 与 `approved_by`，用自己的签名密钥提交。代理不得自己填。
+
+### 人的签名（ADR-018）
+
+`.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 每个里程碑的 checkpoint、gates 与批准字段、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它。
+
+- **未配置签名人**（`.ai/approvers` 没有签名人行，开发包交付时的状态）：除 merge_to_main 以外的授权都必须为否，检查点不能批准。所以第一次批准硬检查点之前，人要先配置签名人。
+- **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。推到一个分支，开 PR，由你合并。
+- **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。
+- **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，代理加进去的公钥会被拒绝。前提是代理的令牌没有改仓库变量的权限。
+- 用代码托管网页编辑提交不算人的签名：网页提交由平台的密钥签名，代理用令牌调接口也能得到同样的签名。
 
 M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就能看出来，这时纠偏最便宜。
 
@@ -100,7 +110,7 @@ M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就�
 1. 只经 PR 合并，用合并提交（`gh pr merge --merge`），保留任务的原子提交与提交号。不直接推送主分支，不强推，不删除或改写主分支历史。
 2. 合并前，在 PR 当前的最新提交上本轮实际跑过：manifest、docs、reference、design 四档；环境具备时加 db 与 prototype；`quality/gates.json` 里已经建起来的门禁。接上 CI（T062）以后，CI 也要通过。命令、退出码与提交号写进 PR 描述。合并时用 `--match-head-commit` 绑定验证过的那个提交。
 3. PR 以最新的主分支为基础，没有冲突。主分支在验证之后前进了，先更新再重新验证。
-4. 没有停在未批准的硬检查点上。硬检查点的里程碑报告写完后，人填上 `approved_at` 之前，不合并后续里程碑的工作。
+4. 没有停在未批准的硬检查点上。硬检查点的里程碑报告写完后，`scripts/approvals.py` 认定批准有效之前，不合并后续里程碑的工作。
 5. PR 不改 `.ai/approvals.json` 与检查点的批准字段，除非改动是人自己做的；这时在 PR 描述里写明是谁、什么时候、怎么改的。改 `contracts/decisions.json` 的 PR 要有用户对这次修改的明确批准，并写在对应的 ADR 里。
 
 合并不等于部署。部署仍由人完成。

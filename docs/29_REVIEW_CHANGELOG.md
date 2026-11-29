@@ -2,6 +2,10 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第九批：授权内容只认人签名的提交（2026-11-29）
+
+按 [ADR-018](26_ADR.md)：批准、授权、预算、检查点设置与锁定的决定，只在人用自己的密钥签名的提交里有效，由 `scripts/approvals.py` 核验，docs 档与 CI 都运行它。人批准检查点不再让 docs 档失败；代理填写的批准一律无效。配置方法见 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
+
 ## 2.1 第八批：里程碑门禁、证据入库与清单范围（2026-11-29）
 
 按 [ADR-017](26_ADR.md)，依据 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md`）：每个里程碑在 `.ai/checkpoints.json` 写明出关要过的门禁，G5 与 G9 只在发布候选要求；`quality/gates.json` 的命令改成虚拟机里能直接执行的形式，G1 加上前端测试；证据摘要写进 `reports/evidence/` 并入库，原始日志仍在 `reports/runtime/`；文件清单只收开发包，不再收产品工程与代理状态。

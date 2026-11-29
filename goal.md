@@ -76,7 +76,7 @@ python scripts/verify.py --profile db        # 需要 PostgreSQL 17 加 pgvector
 5. 有没有为了让测试通过而改测试、删断言、降阈值、加跳过？
 6. 有没有顺手做了任务没要求的功能？（有就回退，想法写进 `tasks/IDEAS.md`）
 
-**检查点。** 一个里程碑的任务全部完成后，运行 `.ai/checkpoints.json` 里它的退出条件，写里程碑报告。标为 hard 的检查点（默认 M1、M4、M7）必须停下，等人在文件里填上批准时间再继续。不得自己填。
+**检查点。** 一个里程碑的任务全部完成后，运行 `.ai/checkpoints.json` 里它的退出条件，写里程碑报告。标为 hard 的检查点（默认 M1、M4、M7）必须停下，等人在文件里填上批准时间再继续。不得自己填。批准、授权、预算与检查点设置只在人签名的提交里有效，由 `scripts/approvals.py` 核验（ADR-018）。
 
 **CI 护栏。** 流水线第一步是 docs、reference、design 三档验证；合同文件有改动而 `docs/26_ADR.md` 没有改动时流水线失败。
 

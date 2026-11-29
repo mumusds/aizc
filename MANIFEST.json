@@ -1,16 +1,21 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T21:10:16Z",
+  "created_at": "2026-11-29T21:15:14Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 282,
-  "total_bytes": 13952938,
+  "file_count": 285,
+  "total_bytes": 13979875,
   "files": [
     {
       "path": ".ai/approvals.json",
       "bytes": 290,
       "sha256": "940804bff6c36bfe6459d0ff1fbc21a8e68d7f01dcb4acd47d77e5fc5ef01636"
+    },
+    {
+      "path": ".ai/approvers",
+      "bytes": 460,
+      "sha256": "8245bcb7477f0dafacb696ea204566753095a5a9e6d7758c40f4f5573e3b0491"
     },
     {
       "path": ".ai/budget.json",
@@ -49,8 +54,8 @@
     },
     {
       "path": "START_HERE.md",
-      "bytes": 5395,
-      "sha256": "a8a3f86f4303e066d991b6a74d975b12a415997f3e05ed62ff0dca8ecdcf3166"
+      "bytes": 5596,
+      "sha256": "1707480a61c6df5615a99305cc52ba3c1e776bcd767d0e73adfafee402c40f5e"
     },
     {
       "path": "connector/zhicang_connector.py",
@@ -754,8 +759,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 39497,
-      "sha256": "cd51357096b825ac2fc17179a150af3df63b60f8ac96b51c75cad7650d4e624e"
+      "bytes": 43155,
+      "sha256": "a6a426ffe0592f908e7808990bf83c069d394da5c401e6481a5ca6d46b422119"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -769,8 +774,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 14883,
-      "sha256": "128d56344a0b8eeef9023bbc513168f430ab198e861dd22bcf57d5557517cd5f"
+      "bytes": 15308,
+      "sha256": "104caf37044cbf7cf59bfc9e8846a44c1dd96710d80a4bfa51984aad572ed070"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -824,8 +829,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 10167,
-      "sha256": "b3e46f98a187ebc75d2717be4d8cce38be7f362cab809c0dced12f6bcc20817c"
+      "bytes": 11996,
+      "sha256": "c4165331c91584f3c50a8f09bc4961cab43a2b648b735fa1b3cfe8981b913179"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -924,8 +929,8 @@
     },
     {
       "path": "goal.md",
-      "bytes": 11555,
-      "sha256": "c7e73489956d9967612b889ffa7802fa08bea471d0433b8281b5f06b9b3fcbb6"
+      "bytes": 11682,
+      "sha256": "5217eb788e4068e0a2fb15f7ebcd19cf152abad56ff09eadde4e21183b54bdfd"
     },
     {
       "path": "ops/.env.example",
@@ -1303,6 +1308,11 @@
       "sha256": "0c396a9c7859541bc6f4b51b81eccd001f1b2de88dc7486594f751414a4835c6"
     },
     {
+      "path": "scripts/approvals.py",
+      "bytes": 10595,
+      "sha256": "79ab60aa473ffdb249953ce3db74066dd4ae4488eedc0b737eff056a761ccad5"
+    },
+    {
       "path": "scripts/extract_prototype_strings.py",
       "bytes": 1769,
       "sha256": "d5a90411b4d760d63d8e66b34d678aa7b759359e4e7da3dbd7fba782b2bc32be"
@@ -1314,8 +1324,8 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 9941,
-      "sha256": "915a4688bf2fbbb2a1218b0fd87d0b4fcbdc44df3df47034061178f4720848b3"
+      "bytes": 9973,
+      "sha256": "9e18b9ada45d0c982d061b63da28683566f05fba8a1c7846389bc52d1b881b1b"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1363,14 +1373,19 @@
       "sha256": "bab686ef1c21ac046337b1c1771c377c82584ae398675e4aee54fee787621475"
     },
     {
+      "path": "validation/test_approvals.py",
+      "bytes": 9123,
+      "sha256": "6bfe5e5cc01d2cb85d36c2aeda49a32a290f75233b5fa9551db4e1d30bdf67d3"
+    },
+    {
       "path": "validation/test_connector.py",
       "bytes": 12542,
       "sha256": "7e82e413128a56887fb88371934f9b940726e9cfa961e6777e8da99ea8ff2e30"
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 29484,
-      "sha256": "1fe09e02c60ac75fab6a4675c20b3f044badd1a9f1ddc6db0ff9716dfd533cc9"
+      "bytes": 29971,
+      "sha256": "ce90c6c391a57ecaf964f4f4d86aff8cff0e85b723e20fcb44eb479bab8fc458"
     },
     {
       "path": "validation/test_database_live.py",
