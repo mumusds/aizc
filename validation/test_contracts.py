@@ -334,6 +334,12 @@ def test_task_graph():
     assert set(TASKS['T099']['requirements']) == {r['id'] for r in REQS}
 
 
+def test_task_acceptance_is_the_requirement_acceptance():
+    """需求与任务的验收逐字相同：代理拿到的完成标准就是机器合同里的那一份（ADR-020，PR #7 审核 R3-10）。"""
+    for r in REQS:
+        assert TASKS[r['task_id']]['acceptance'] == r['acceptance'], (r['id'], r['task_id'])
+
+
 def test_checkpoints_and_agent_state():
     cp = load('.ai/checkpoints.json')
     assert [m['id'] for m in cp['milestones']] == ['M0', 'M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7']

@@ -301,7 +301,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 - **sudo：保留免密。** 这是专用虚拟机，代理安装系统包方便。docker 组本来就等同 root，sudo 不是隔离边界；真正的边界是虚拟机本身。
 - **出网：不做域名白名单。** 维持现状：只能经宿主机代理出网，代理不限域名。
-- **SSH 私钥：保留，但代理不能碰。** 这把私钥用户要用。本项目的 `.claude/settings.json` 加 deny 规则（`Read(~/.ssh/**)`、`Edit(~/.ssh/**)`、`ssh`、`scp`、`sftp`、`ssh-add`），并加 PreToolUse 钩子 `.claude/hooks/protect_ssh.py`：工具调用里出现 `~/.ssh` 目录、那把私钥的文件名、那台服务器的主机别名、SSH 客户端命令、`ssh://` 地址或 git 的 SSH 设置，一律拒绝；读不懂钩子输入时也拒绝。`ssh-keygen` 不拦，ADR-018 的签名核验要用它。
+- **SSH 私钥：保留，但代理不能碰。** 这把私钥用户要用。本项目的 `.claude/settings.json` 加 deny 规则（`Read(~/.ssh/**)`、`Edit(~/.ssh/**)`、`ssh`、`scp`、`sftp`、`ssh-add`），并加 PreToolUse 钩子 `.claude/hooks/protect_ssh.py`：工具调用里出现 `~/.ssh` 目录、那把私钥的文件名、那台服务器的主机别名、SSH 客户端命令、`ssh://` 地址或 git 的 SSH 设置，一律拒绝；读不懂钩子输入时也拒绝。`ssh-keygen` 不拦，ADR-018 的签名核验要用它。钩子挂在全部工具上。项目环境另设 `GIT_ALLOW_PROTOCOL=https:file`：git 用 scp 风格或已配置的远端自己发起 SSH 时，在传输层就被拒绝（PR #7 审核 R2-08、R3-07）。
 - `docs/40_AUTONOMOUS_DEV_VM.md` 的要求保留为通用建议，并写明本仓库的开发虚拟机按本决定执行；`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md` 的相应说法同步修改。`docs/20_DEVELOPMENT_GUIDE.md` 里与 ADR-015 矛盾的“不自动推远端”顺带改为“只推送工作分支”。
 
 **代价（剩下的风险）。**
@@ -328,6 +328,6 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 照旧检查需求与任务的验收逐字相同；`validation/test_guardrails.py` 检查执行器把缺入口、没有用例、有跳过、未授权的真实模型门禁都判为未通过；在仓库上实跑，G4、G5、G7、G8、G9 为 NOT_RUN。
+**测试。** `validation/test_contracts.py` 检查每条需求与它的任务验收逐字相同（PR #7 第 3 轮审核指出原来没有这条断言，R3-10，已补上）；`validation/test_guardrails.py` 检查入口已建立的门禁都在 CI 里运行，建立入口的任务要同时把门禁加进 `.github/workflows/ci.yml`（R3-09）；`validation/test_guardrails.py` 检查执行器把缺入口、没有用例、有跳过、未授权的真实模型门禁都判为未通过；在仓库上实跑，G4、G5、G7、G8、G9 为 NOT_RUN。
 
 **影响的文件。** `contracts/requirements.json`（R032 的验收）、`tasks/BACKLOG.json`（T032 的验收）、由它们生成的 `tasks/TASKS.md` 与 `docs/24_REQUIREMENTS_TRACEABILITY.md`、`reports/evidence/T032/README.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。

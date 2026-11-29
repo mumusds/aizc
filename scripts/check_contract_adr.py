@@ -44,31 +44,39 @@ def adr_lines(root: Path, rev: str) -> list[str]:
     return GENERATED.sub(lambda m: f'{m.group(1)}{m.group(3)}', text).splitlines()
 
 
-def headings(lines: list[str]) -> list[tuple[int, int]]:
-    """Markdown 渲染出来的一、二级标题：(起始行, 级别)。代码块、HTML 注释、缩进代码里的不算（审核 R2-07）。"""
+VISIBLE = {'paragraph_open', 'bullet_list_open', 'ordered_list_open', 'fence', 'code_block', 'table_open', 'blockquote_open'}
+
+
+def sections(lines: list[str]) -> list[tuple[int, int, bool]]:
+    """Markdown 渲染出来的一、二级标题：(起始行, 级别, 到下一个一、二级标题之前有没有看得见的正文)。
+
+    代码块、HTML 注释、缩进代码里的标题不算（R2-07）；只有 HTML 注释的正文不算正文（R3-08）。
+    """
     from markdown_it import MarkdownIt  # validation/requirements.txt 里的 markdown-it-py
 
-    tokens = MarkdownIt('commonmark').parse('\n'.join(lines) + '\n')
-    return [(t.map[0], int(t.tag[1])) for t in tokens if t.type == 'heading_open' and t.tag in ('h1', 'h2') and t.map]
+    tokens = MarkdownIt('commonmark').enable('table').parse('\n'.join(lines) + '\n')
+    marks = [i for i, t in enumerate(tokens) if t.type == 'heading_open' and t.tag in ('h1', 'h2') and t.map]
+    out = []
+    for k, i in enumerate(marks):
+        body = tokens[i + 3:marks[k + 1] if k + 1 < len(marks) else len(tokens)]
+        out.append((tokens[i].map[0], int(tokens[i].tag[1]), any(t.type in VISIBLE for t in body)))
+    return out
 
 
 def new_records(after: list[str], start: int, used: set[str]) -> tuple[list[str], list[str]]:
     """after 从第 start 行起追加的部分里，合格记录的编号与不合格的原因。"""
     good, bad = [], []
-    found = headings(after)
-    for k, (n, level) in enumerate(found):
+    for n, level, has_body in sections(after):
         line = after[n]
         if n < start or level != 2 or not line.startswith('## ADR-'):
             continue
-        end = found[k + 1][0] if k + 1 < len(found) else len(after)
-        body = after[n + 1:end]
         match = RECORD.match(line)
-        if not match:
+        if not match or not match.group(2).strip():
             bad.append(f'标题格式不对：{line}')
         elif match.group(1) in used:
             bad.append(f'编号已经用过：{line}')
-        elif not any(b.strip() for b in body):
-            bad.append(f'没有正文：{line}')
+        elif not has_body:
+            bad.append(f'没有看得见的正文：{line}')
         else:
             used.add(match.group(1))
             good.append(match.group(1))

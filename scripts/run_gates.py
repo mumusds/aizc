@@ -3,6 +3,7 @@
 
     python scripts/run_gates.py --gates G0,G1          运行指定门禁
     python scripts/run_gates.py --milestone M0         运行 .ai/checkpoints.json 里 M0 的 gates
+    python scripts/run_gates.py --established         运行入口已建立、不需要真实模型的门禁（合并前用）
     python scripts/run_gates.py --milestone M0 --record
                                                        全部通过且工作区干净时，写入里程碑的门禁证据
                                                        reports/evidence/milestone-M0.gates.json（入库，scripts/checkpoint.py 读取）
@@ -11,7 +12,8 @@
 用例数、跳过数、日志路径与 SHA-256，以及 scripts/checkpoint.py --gates-result 能直接读的 {"commit", "results"}。
 
 判定（没有无条件成功的分支）：
-- 缺 required_paths 的门禁是 NOT_RUN。requires_live 的门禁（G5，真实模型、会产生费用）要同时有
+- 缺 required_paths 的门禁是 NOT_RUN。真实模型门禁以被测仓库的 quality/gates.json 为准（调试用的门禁文件漏写
+  requires_live 也照样受约束，R3-01）。requires_live 的门禁（G5，真实模型、会产生费用）要同时有
   TECHVAULT_RUN_LIVE_TESTS=1 与 scripts/approvals.py 核验有效的 extra_billable_test_api_calls，否则不启动、记 NOT_RUN（R2-01）。
 - pytest 命令必须退出码 0、至少一个用例、没有失败、错误与跳过。
 - scripts/verify.py 命令必须退出码 0，且它的 result.json 状态是 PASS（PARTIAL、NOT_RUN 都不算）。
@@ -82,6 +84,8 @@ def judge(kind: str, exit_code: int, counts: dict[str, int] | None, verify_statu
     if kind == 'node-test':
         if counts is None:
             return 'FAIL', '没有机器可读的用例报告'
+        if counts.get('failures', 0) or counts.get('errors', 0) or counts.get('fail', 0):
+            return 'FAIL', '报告里有失败或错误'
         if counts.get('tests', 0) == 0:
             return 'FAIL', '没有用例'
         if counts.get('skipped', 0) or counts.get('todo', 0) or counts.get('cancelled', 0):
@@ -166,6 +170,22 @@ def run_gate(root: Path, gate: dict, out: Path, run_id: str, env: dict[str, str]
     return {'status': status, 'reason': '；'.join(f"{c['argv'][0]}…：{c['reason']}" for c in commands), 'commands': commands}
 
 
+def live_ids(root: Path, config: dict) -> set[str]:
+    """真实模型门禁：被测仓库的 quality/gates.json 与所给门禁文件里标了 requires_live 的都算（R3-01）。"""
+    ids = {g['id'] for g in config['gates'] if g.get('requires_live')}
+    canonical = root / 'quality/gates.json'
+    if canonical.is_file():
+        ids |= {g['id'] for g in json.loads(canonical.read_text(encoding='utf-8'))['gates'] if g.get('requires_live')}
+    return ids
+
+
+def established(root: Path, gates_file: Path) -> list[str]:
+    """入口已经建立（required_paths 都在）、又不需要真实模型的门禁，按编号顺序。"""
+    config = json.loads(gates_file.read_text(encoding='utf-8'))
+    live = live_ids(root, config)
+    return [g['id'] for g in config['gates'] if g['id'] not in live and all((root / p).exists() for p in g['required_paths'])]
+
+
 def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dict[str, str], timeout: int = 2400,
         approvals_report=None) -> dict:
     config = json.loads(gates_file.read_text(encoding='utf-8'))
@@ -173,8 +193,13 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
     unknown = [g for g in gate_ids if g not in by_id]
     if unknown:
         raise ValueError(f'没有这些门禁：{unknown}')
+    live = live_ids(root, config)
     out = root / 'reports' / 'runtime' / run_id
-    out.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir()  # 运行编号只用一次：重复使用会读到上次留下的报告（R3-06）
+    except FileExistsError:
+        raise ValueError(f'运行编号 {run_id} 已经用过，换一个') from None
     report = {
         'run_id': run_id, 'started_at': now(), 'commit': git(root, 'rev-parse', 'HEAD') or None,
         'clean': git(root, 'status', '--porcelain') == '', 'python': platform.python_version(), 'platform': platform.platform(),
@@ -182,11 +207,12 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         'gates_sha256': sha256(gates_file), 'gates': {},
     }
     billable = False
-    if any(by_id[g].get('requires_live') for g in gate_ids):
+    if live & set(gate_ids):
         approvals_report = approvals_report if approvals_report is not None else load_approvals(root)
         billable = approvals_report.approvals.get('extra_billable_test_api_calls') is True
     for gid in gate_ids:
-        report['gates'][gid] = run_gate(root, by_id[gid], out, run_id, env, timeout, billable)
+        gate = {**by_id[gid], 'requires_live': gid in live}
+        report['gates'][gid] = run_gate(root, gate, out, run_id, env, timeout, billable)
     report['finished_at'] = now()
     report['results'] = {gid: g['status'] for gid, g in report['gates'].items()}
     report['ok'] = all(s == 'PASS' for s in report['results'].values())
@@ -220,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     pick = parser.add_mutually_exclusive_group(required=True)
     pick.add_argument('--gates', help='逗号分隔的门禁编号，如 G0,G1')
     pick.add_argument('--milestone', help='运行这个里程碑在 .ai/checkpoints.json 里的 gates')
+    pick.add_argument('--established', action='store_true', help='运行入口已建立、不需要真实模型的门禁')
     parser.add_argument('--record', action='store_true', help='与 --milestone 一起用：通过后写里程碑的门禁证据')
     parser.add_argument('--run-id')
     parser.add_argument('--gates-file', type=Path, help='默认是被测仓库的 quality/gates.json；自定义文件的结果不能 --record')
@@ -234,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.milestone not in milestones:
             parser.error(f'没有里程碑 {args.milestone}')
         gate_ids = milestones[args.milestone]['gates']
+    elif args.established:
+        gate_ids = established(root, gates_file)
     else:
         gate_ids = [g.strip() for g in args.gates.split(',') if g.strip()]
     run_id = args.run_id or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + '-gates'

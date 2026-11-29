@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T22:54:19Z",
+  "created_at": "2026-11-29T23:05:01Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14050157,
+  "total_bytes": 14062277,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 49690,
-      "sha256": "4894c5c57b5c0944cf94fc338c152009b1c8622118dd327f51e8bd99726d694b"
+      "bytes": 50144,
+      "sha256": "b7993b3a5543b49f2833a7eff2a1b7d2bcaf7cd08cfa36af51f3ab6953197f79"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 13593,
-      "sha256": "43de754cd3160034732667660891df7a8b2abb58dbab184cee9deac5a9b623f2"
+      "bytes": 13653,
+      "sha256": "65cb12011bf61fd32192086658f06a9eb23854503f4844044391e5784e19c6f7"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1289,18 +1289,18 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 12507,
-      "sha256": "cd310104a33c5a4132045c7deddf3a912473b6354b9a97b5a78b66150fca7474"
+      "bytes": 12758,
+      "sha256": "9a0b963927568b6399cd8f0865ab5ce6ec81744c5e323bd46b93fe9b24c10c60"
     },
     {
       "path": "scripts/check_contract_adr.py",
-      "bytes": 5184,
-      "sha256": "a174fb5ea7fc20a8b22020ab3c79a1b5f4b4cfc17bdceec2d24fdbfff72f3030"
+      "bytes": 5594,
+      "sha256": "def392f4f6f577e015f11d726862e3638a2e12495e4972136e223f313f012906"
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 9648,
-      "sha256": "3ceb3b00c4e5c2fa24a99ceb12b04dfeb049c3cd9eedceaecf67b01d41b2af13"
+      "bytes": 11464,
+      "sha256": "f750b18f15973e32a9055399e9bd0e63a477fcfd5a72e0216ca2a87d25b2a44e"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1314,8 +1314,8 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 13816,
-      "sha256": "3d1038c781a55036959d7d010eccb34517ba1e16a5bc33e4999d2951da0d5e85"
+      "bytes": 15589,
+      "sha256": "cff9e766f281603070a332cd2e03730e8f803822cc073374ba9cf9ed91320352"
     },
     {
       "path": "scripts/verify.py",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 13088,
-      "sha256": "40d401b4643d39d15c4b226b1ea37cea9984d38bb8e92e5cdfe8584c566fac28"
+      "bytes": 13769,
+      "sha256": "fac550c73d8a121d3a5c5866dc343d638c63aa95d37922236c3a02b4a55f5e37"
     },
     {
       "path": "validation/test_connector.py",
@@ -1379,8 +1379,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 29971,
-      "sha256": "ce90c6c391a57ecaf964f4f4d86aff8cff0e85b723e20fcb44eb479bab8fc458"
+      "bytes": 30290,
+      "sha256": "75b07cce395d93c3992c55c27d48bf03b6fdef871d4e8479f146d6ffd66b3d57"
     },
     {
       "path": "validation/test_database_live.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 30768,
-      "sha256": "202823bddf3becc903fec80c94c6ba5c6a2efa75b6fcb656ad1b81911bb2cb97"
+      "bytes": 37124,
+      "sha256": "288e8b76a96172a3a35d74620d00d03d388523d277edda502f2fe3f5082a5d2f"
     },
     {
       "path": "validation/test_http_probe.py",

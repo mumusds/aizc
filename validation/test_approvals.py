@@ -246,6 +246,23 @@ def test_a_trusted_openpgp_signature_is_not_an_approver_signature(repo, keys, tm
     assert any('没有由签名人签名' in v for v in report.violations) and report.approvals['public_deployment'] is False
 
 
+def test_reordering_milestones_is_an_authority_change(repo, keys):
+    """检查点按数组顺序推进，交换里程碑顺序也要人签名（PR #7 审核 R3-04）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    cp = checkpoints()
+    cp['milestones'].reverse()
+    repo.write('.ai/checkpoints.json', cp)
+    repo.commit('agent swaps M0 and M1')
+    assert any('没有由签名人签名' in v for v in repo.check().violations)
+
+
+def test_duplicate_milestone_ids_are_rejected(repo):
+    cp = checkpoints()
+    cp['milestones'].append(dict(cp['milestones'][0]))
+    repo.write('.ai/checkpoints.json', cp)
+    assert any('重复' in v for v in repo.check().violations)
+
+
 def test_malformed_approval_fields_are_rejected(repo):
     cp = checkpoints()
     cp['milestones'][0]['approved_at'] = '明天'

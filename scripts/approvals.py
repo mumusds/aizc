@@ -66,7 +66,8 @@ def authority(read: Reader) -> dict:
     return {
         'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
         'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
-        'checkpoints': {m['id']: m for m in js('.ai/checkpoints.json').get('milestones', [])},
+        # 保留数组顺序：检查点按顺序推进，交换顺序也是授权改动（R3-04）
+        'checkpoints': list(js('.ai/checkpoints.json').get('milestones', [])),
         'approvers': signer_lines(read(APPROVERS)),
         'decisions': hashlib.sha256(json.dumps(json.loads(decisions), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if decisions is not None else None,
@@ -78,7 +79,11 @@ def structural_violations(auth: dict) -> list[str]:
     for k, v in auth['approvals'].items():
         if not isinstance(v, bool):
             out.append(f'.ai/approvals.json 的 {k} 不是布尔值')
-    for mid, m in auth['checkpoints'].items():
+    ids = [m.get('id') for m in auth['checkpoints']]
+    if len(ids) != len(set(ids)):
+        out.append(f'.ai/checkpoints.json 的里程碑编号重复：{ids}')
+    for m in auth['checkpoints']:
+        mid = m.get('id')
         at, by = m.get('approved_at'), m.get('approved_by')
         if (at is None) != (by is None):
             out.append(f'{mid} 的 approved_at 与 approved_by 必须同时为空或同时填写')
@@ -199,7 +204,7 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
     elif not configured:
         report.violations += [f'未配置签名人时只有 merge_to_main 可以为 true：{k}' for k, v in current['approvals'].items()
                               if k != 'merge_to_main' and v is not False]
-        report.violations += [f'未配置签名人时检查点不能批准：{mid}' for mid, m in current['checkpoints'].items()
+        report.violations += [f"未配置签名人时检查点不能批准：{m.get('id')}" for m in current['checkpoints']
                               if m.get('approved_at') is not None or m.get('approved_by') is not None]
     elif history == 'none':
         report.violations.append('已配置签名人，但这里没有 git 历史，无法核验')
@@ -208,7 +213,7 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
-    report.approved = {mid: bool(ok and m.get('approved_at')) for mid, m in current['checkpoints'].items()}
+    report.approved = {m.get('id'): bool(ok and m.get('approved_at')) for m in current['checkpoints']}
     return report
 
 

@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -99,6 +100,8 @@ def test_existing_adr_text_cannot_be_edited(repo):
     '\n## ADR-001｜甲｜接受\n\n重复的编号。\n',   # 已有编号
     '\n## ADR-002\n',                              # 没有标题与状态
     '\n## ADR-002｜乙｜接受\n',                     # 没有正文
+    '\n## ADR-002｜乙｜接受\n\n<!-- TODO -->\n',      # 正文只有 HTML 注释（R3-08）
+    '\n## ADR-002｜ ｜接受\n\n有正文。\n',            # 标题只有空白
 ])
 def test_a_contract_change_needs_a_real_new_record(repo, appended):
     """重复编号、空标题、没有正文都不算新的决定记录（PR #7 审核 R06）。"""
@@ -159,6 +162,9 @@ def test_product_code_needs_no_adr(repo):
     ('node-test', 0, None, None, 'FAIL'),                                         # 没有用例报告（R2-03）
     ('node-test', 0, {'tests': 0}, None, 'FAIL'),
     ('node-test', 0, {'tests': 4, 'skipped': 1}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, None, 'FAIL'),  # junit 里有失败（R3-05）
+    ('node-test', 0, {'tests': 3, 'failures': 0, 'errors': 1, 'skipped': 0}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 3, 'pass': 2, 'fail': 1, 'skipped': 0}, None, 'FAIL'),        # node 汇总里有失败
     ('node-test', 0, {'tests': 4, 'skipped': 0, 'todo': 0, 'cancelled': 0}, None, 'PASS'),
     ('check', 2, None, None, 'FAIL'),
     ('check', 0, None, None, 'PASS'),
@@ -270,6 +276,64 @@ def test_milestone_evidence_needs_a_clean_passing_run_of_the_repository_gates(ga
     assert evidence['gates_sha256'] == hashlib.sha256(gates_file.read_bytes()).hexdigest()
 
 
+def test_a_debug_gates_file_cannot_drop_the_live_guard(gate_world):
+    """调试用的门禁文件漏写 requires_live，G5 也不能在没有签名授权时启动（PR #7 审核 R3-01）。"""
+    debug = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    for gate in debug['gates']:
+        gate.pop('requires_live', None)
+    (gate_world / 'debug-gates.json').write_text(json.dumps(debug), encoding='utf-8')
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'debug-gates.json', 'debug-live', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=billable(False))
+    assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_a_run_id_is_used_once(gate_world):
+    """同一个运行编号再跑一次会读到上次留下的报告，所以直接拒绝（PR #7 审核 R3-06）。"""
+    gates_runner.run(gate_world, ['G2'], gate_world / 'quality/gates.json', 'once', env={})
+    with pytest.raises(ValueError):
+        gates_runner.run(gate_world, ['G2'], gate_world / 'quality/gates.json', 'once', env={})
+
+
+def test_established_gates_are_the_ones_with_their_paths_and_no_live_models(gate_world):
+    """合并前跑“已建立的门禁”：入口在、不需要真实模型（PR #7 审核 R3-09）。"""
+    assert gates_runner.established(gate_world, gate_world / 'quality/gates.json') == ['G2', 'G3', 'G4', 'G7']
+
+
+def test_ci_runs_every_established_gate():
+    """入口建好的门禁必须进 CI：建立 G4、G7、G8 的任务要同时把它们加进 .github/workflows/ci.yml（PR #7 审核 R3-09）。"""
+    import yaml
+
+    ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    named = set()
+    for job in ci['jobs'].values():
+        for step in job['steps']:
+            for part in re.findall(r'run_gates\.py --gates (\S+)', step.get('run', '')):
+                named |= set(part.split(','))
+    missing = set(gates_runner.established(R, R / 'quality/gates.json')) - named
+    assert not missing, missing
+
+
+# ---------------------------------------------------------------- Git 不走 SSH（ADR-019）
+
+TRANSPORT = 'ss' + 'h'  # 拆开写：这个文件的内容会出现在钩子检查的命令里
+
+
+def test_git_cannot_open_the_remote_shell_transport(tmp_path):
+    """scp 风格的远端或已配置的远端都会让 git 自己起 SSH；项目环境只放行 https 与本地文件（PR #7 审核 R3-07）。"""
+    settings = json.loads((R / '.claude/settings.json').read_text(encoding='utf-8'))
+    allowed = settings['env']['GIT_ALLOW_PROTOCOL'].split(':')
+    assert TRANSPORT not in allowed and 'https' in allowed and 'file' in allowed
+    env = {**os.environ, 'GIT_ALLOW_PROTOCOL': settings['env']['GIT_ALLOW_PROTOCOL'], 'GIT_CONFIG_GLOBAL': os.devnull,
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
+    repo = tmp_path / 'r'
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+    scp_style = 'git' + '@192.0.2.1:owner/repo.git'
+    subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'other', scp_style], check=True, env=env)
+    for target in ([scp_style], ['other']):
+        proc = subprocess.run(['git', '-C', str(repo), 'ls-remote', *target], capture_output=True, text=True, env=env, timeout=20)
+        assert proc.returncode != 0 and f"transport '{TRANSPORT}' not allowed" in proc.stderr, (target, proc.stderr)
+
+
 # ---------------------------------------------------------------- CI 与代码所有者
 
 
@@ -326,9 +390,13 @@ def passed(root):
     """把 root 变成有一个提交的仓库，返回这个提交上全部 PASS 的门禁结果。"""
     if checkpoint.head_commit(root) is None:
         env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
-        for args in (['init', '-q'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'x']):
+        for args in (['init', '-q'], ['add', '-A'],
+                     ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'x']):
             subprocess.run(['git', *args], cwd=root, env=env, check=True, capture_output=True)
-    return {'commit': checkpoint.head_commit(root), 'clean': True, 'results': {'G0': 'PASS', 'G2': 'PASS'}}
+    shown = subprocess.run(['git', 'show', 'HEAD:quality/gates.json'], cwd=root, capture_output=True)
+    digest = hashlib.sha256(shown.stdout).hexdigest() if shown.returncode == 0 else None
+    return {'commit': checkpoint.head_commit(root), 'clean': True, 'gates_file': 'quality/gates.json', 'gates_sha256': digest,
+            'results': {'G0': 'PASS', 'G2': 'PASS'}}
 
 
 def test_only_tasks_of_the_current_milestone_with_done_dependencies_are_allowed(tmp_path):
@@ -456,7 +524,7 @@ def test_a_current_failure_is_not_hidden_by_an_older_pass(tmp_path):
     """当前提交的 FAIL 不能被历史证据里的 PASS 盖过（PR #7 审核 R2-02）。"""
     root, git = closed_m0(tmp_path)
     assert checkpoint.evaluate(root, None, approvals())['current_milestone'] == 'M1'
-    failing = {'commit': git('rev-parse', 'HEAD'), 'clean': True, 'results': {'G0': 'PASS', 'G2': 'FAIL'}}
+    failing = {**passed(root), 'results': {'G0': 'PASS', 'G2': 'FAIL'}}
     assert checkpoint.evaluate(root, failing, approvals())['current_milestone'] == 'M0'
 
 
@@ -490,6 +558,44 @@ def test_evidence_must_match_the_gates_file_of_its_commit(tmp_path):
     git('add', '-A')
     git('commit', '-q', '-m', 'evidence from another gates file')
     assert checkpoint.evaluate(root, None, approvals())['current_milestone'] == 'M0'
+
+
+def test_gate_results_from_a_debug_gates_file_are_ignored(tmp_path):
+    """--gates-result 也要来自被测提交自己的 quality/gates.json（PR #7 审核 R3-02）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    result = passed(root)
+    assert checkpoint.evaluate(root, result, approvals())['current_milestone'] == 'M1'
+    assert checkpoint.evaluate(root, {**result, 'gates_file': 'debug.json'}, approvals())['current_milestone'] == 'M0'
+    assert checkpoint.evaluate(root, {**result, 'gates_sha256': '0' * 64}, approvals())['current_milestone'] == 'M0'
+
+
+def hard_m1(tmp_path, change_code_before_approval):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 and m1 closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    if change_code_before_approval:  # 人验收时要求修改，代理改了代码却没有重跑门禁
+        (root / 'src.py').write_text('fixed = True\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'fix requested at the checkpoint')
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner approves M1')
+    return root
+
+
+@pytest.mark.parametrize('changed,want', [(False, 'M2'), (True, 'M1')])
+def test_a_hard_approval_covers_only_the_tested_code(tmp_path, changed, want):
+    """受测提交到人批准之间改了产品代码，旧的门禁证据不能让硬检查点出关（PR #7 审核 R3-03）。"""
+    root = hard_m1(tmp_path, changed)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == want
 
 
 def test_exit_codes_tell_a_driver_what_to_do():

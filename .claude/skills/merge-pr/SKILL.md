@@ -19,9 +19,8 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 3. **在最新提交上验证。** 记下 `SHA=$(git rev-parse HEAD)`，`git status --porcelain` 为空。在仓库根目录、带 `TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres`（容器 `tv-pg17`）运行：
    - `.venv-docs/bin/python scripts/verify.py --profile <档>`：manifest、docs、reference、design、db、prototype
    - `.venv-docs/bin/python scripts/check_contract_adr.py --base origin/main`
-   - G1：`npm run check`，再 `npm test`
-   - `quality/gates.json` 里测试目录已存在的门禁：`uv run --frozen python -m pytest <目录> -q -W error`
-   完成标志：每条命令都有对应 `SHA` 的退出码与用例数；有非零就在分支上修好，回到第 1 步。
+   - 已建立的门禁：`.venv-docs/bin/python scripts/run_gates.py --established`。它按 `quality/gates.json` 的实际入口执行（G1 的 `npm test`、建立后的 G4 `npm run test:e2e` 等），判定用例数、跳过与失败；不要自己挑目录跑 pytest（PR #7 审核 R3-09）。
+   完成标志：上面每条命令都有对应 `SHA` 的退出码，`run_gates.py` 的 `gates.json` 里所列门禁全部 PASS；有非零就在分支上修好，回到第 1 步。
 
 4. **定下这次停在哪里**（在 `SHA` 上）：
    - `.venv-docs/bin/python scripts/approvals.py`：退出码 0，且输出里 `approvals.merge_to_main` 为 true，代理才可以自己合并；有违规就停下交给人（ADR-018）。不要只看 `.ai/approvals.json` 的原始值。

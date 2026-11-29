@@ -14,7 +14,8 @@
   ],
   "env": {
     "DISABLE_SESSION_END_CHECK_HOOK": "1",
-    "DISABLE_SHIP_BASELINE_HOOK": "1"
+    "DISABLE_SHIP_BASELINE_HOOK": "1",
+    "GIT_ALLOW_PROTOCOL": "https:file"
   },
   "permissions": {
     "deny": [

@@ -15,8 +15,11 @@
   在干净的工作区写出）。它算数要同时满足：提交号 E 在当前历史里；记录的 quality/gates.json 摘要等于 E 里的那份；
   从 E 到写入里程碑报告的那个提交之间只改了证据与任务状态（reports/evidence/、.ai/state.json、.ai/checkpoints.json、
   任务表与由它生成的文档、MANIFEST.json），也就是出关的正是受测的那份代码（R2-02）。出关之后不必每次重跑。
-- --gates-result 指向的门禁执行器结果（reports/runtime/<run_id>/gates.json）：提交号必须正好是当前 HEAD，且运行时工作区
-  干净。它列出的门禁以它为准，当前的 FAIL、NOT_RUN 不会被历史证据里的 PASS 盖过。
+- --gates-result 指向的门禁执行器结果（reports/runtime/<run_id>/gates.json）：提交号必须正好是当前 HEAD，运行时工作区
+  干净，用的是 HEAD 里的 quality/gates.json（路径与摘要都对上，R3-02）。它列出的门禁以它为准，当前的 FAIL、NOT_RUN
+  不会被历史证据里的 PASS 盖过。
+- 硬检查点：从受测提交到人签名批准的那个提交之间也只能有证据与任务状态的改动。验收时改了产品代码，就要重跑门禁、
+  重新记证据，再批准（R3-03）。
 
 退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
 """
@@ -61,21 +64,41 @@ def git_out(root: Path, *args: str) -> str | None:
     return proc.stdout.decode('utf-8', 'replace') if proc.returncode == 0 else None
 
 
-def only_closing_changes(root: Path, commit: str, milestone: str) -> bool:
-    """受测提交与写入里程碑报告的提交之间只有证据与任务状态的改动。报告还没提交时与工作区比较。"""
-    report = f'reports/evidence/milestone-{milestone}.md'
-    added = (git_out(root, 'log', '--reverse', '--diff-filter=A', '--format=%H', '--', report) or '').split()
-    if added and is_ancestor(root, added[0], commit):
-        return True  # 报告先写、证据后记：出关点就是受测提交本身
-    target = [added[0]] if added else []
-    changed = git_out(root, 'diff', '--name-only', '-z', '--no-renames', commit, *target)
+def only_closing_changes_between(root: Path, commit: str, target: str | None) -> bool:
+    """commit 与 target（None 表示工作区）之间只有证据与任务状态的改动；target 早于 commit 时不用比。"""
+    if target is not None and is_ancestor(root, target, commit):
+        return True
+    changed = git_out(root, 'diff', '--name-only', '-z', '--no-renames', commit, *([target] if target else []))
     if changed is None:
         return False
     return all(p.startswith(CLOSING_PREFIXES) or p in CLOSING_FILES for p in changed.split('\0') if p)
 
 
-def recorded_results(root: Path, milestone: str, head: str | None) -> dict[str, str]:
-    """入库的里程碑门禁证据；不满足模块说明里的三个条件就不算。"""
+def report_commit(root: Path, milestone: str) -> str | None:
+    """第一次写入里程碑报告的提交；还没提交时为 None（与工作区比较）。"""
+    added = (git_out(root, 'log', '--reverse', '--diff-filter=A', '--format=%H', '--',
+                     f'reports/evidence/milestone-{milestone}.md') or '').split()
+    return added[0] if added else None
+
+
+def approval_commit(root: Path, milestone: str, value: str) -> str | None:
+    """把这个里程碑的 approved_at 设成当前值的提交；工作区里还没提交时为 None。"""
+    found = None
+    for sha in (git_out(root, 'log', '--format=%H', '--', '.ai/checkpoints.json') or '').split():
+        shown = git_out(root, 'show', f'{sha}:.ai/checkpoints.json')
+        try:
+            ms = json.loads(shown) if shown else {}
+        except ValueError:
+            break
+        at = next((m.get('approved_at') for m in ms.get('milestones', []) if m.get('id') == milestone), None)
+        if at != value:
+            break
+        found = sha
+    return found
+
+
+def recorded_results(root: Path, milestone: str, head: str | None, approved_at: str | None = None) -> dict[str, str]:
+    """入库的里程碑门禁证据；不满足模块说明里的条件就不算。approved_at 不为空时还要核对到批准的提交。"""
     path = root / f'reports/evidence/milestone-{milestone}.gates.json'
     if head is None or not path.is_file():
         return {}
@@ -86,7 +109,9 @@ def recorded_results(root: Path, milestone: str, head: str | None) -> dict[str, 
     gates_file = subprocess.run(['git', 'show', f'{commit}:quality/gates.json'], cwd=root, capture_output=True)
     if gates_file.returncode != 0 or hashlib.sha256(gates_file.stdout).hexdigest() != evidence.get('gates_sha256'):
         return {}
-    if not only_closing_changes(root, commit, milestone):
+    if not only_closing_changes_between(root, commit, report_commit(root, milestone)):
+        return {}
+    if approved_at and not only_closing_changes_between(root, commit, approval_commit(root, milestone, approved_at)):
         return {}
     return dict(evidence.get('results', {}))
 
@@ -97,12 +122,17 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     by_id = {t['id']: t for t in tasks}
     head = head_commit(root)
     current_results = {}
-    if gates_result is not None and head is not None and gates_result.get('commit') == head and gates_result.get('clean') is True:
+    head_gates = subprocess.run(['git', 'show', 'HEAD:quality/gates.json'], cwd=root, capture_output=True)
+    head_digest = hashlib.sha256(head_gates.stdout).hexdigest() if head_gates.returncode == 0 else None
+    if (gates_result is not None and head is not None and gates_result.get('commit') == head and gates_result.get('clean') is True
+            and gates_result.get('gates_file') == 'quality/gates.json' and head_digest is not None
+            and gates_result.get('gates_sha256') == head_digest):
         current_results = dict(gates_result.get('results', {}))
     rows = []
     for m in milestones:
         mine = [t for t in tasks if t['milestone'] == m['id']]
-        recorded = recorded_results(root, m['id'], head)
+        approved_at = m.get('approved_at') if m['checkpoint'] == 'hard' else None
+        recorded = recorded_results(root, m['id'], head, approved_at)
         gates = {}
         for g in m['gates']:
             gates[g] = current_results[g] if g in current_results else recorded.get(g, 'NOT_RUN')
