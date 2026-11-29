@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T17:18:29Z",
+  "created_at": "2026-11-29T17:31:35Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 281,
-  "total_bytes": 13901979,
+  "total_bytes": 13905969,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/04_ARCHITECTURE.md",
-      "bytes": 9170,
-      "sha256": "61cc02d3db5926561c07bcce04620410ef14433ab00891048f0f86b221722a15"
+      "bytes": 9314,
+      "sha256": "c435eb7bca61b6a7bbc780fab1a95a32e456c4bd850093aaa6a9a2fc1ffb195e"
     },
     {
       "path": "docs/05_MODULE_CONTRACTS.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 28574,
-      "sha256": "d2ecb5a7e8ad963c1eae981f5fbc10a88843ec72c197b1259b257494298a2dac"
+      "bytes": 30671,
+      "sha256": "0b847084d492050cf46ef2fefc0e91c0715fc62a902126833fc9a9e6135b83df"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -769,8 +769,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 12952,
-      "sha256": "a4d633f3017ee75ba38468efe88aa916bf47b6615dcf962e64542d9dd5b8885d"
+      "bytes": 13235,
+      "sha256": "1460dfdd60dc226f4cb9f8df15dca2d4b2d3dfb8cc0c808da90e209d714a25c3"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -824,8 +824,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 7355,
-      "sha256": "94e65590116f2d74bba35554b9f4eee0cfe7695cf7d396279ab242821e5a42db"
+      "bytes": 7812,
+      "sha256": "f1d804f4eafac215b852439d1f37c65550ea0e247e382aa9e6eba85bf50645c8"
     },
     {
       "path": "fixtures/bookmarks.expected.json",
@@ -1309,8 +1309,8 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 9171,
-      "sha256": "d704cc6c919d494ee8ce3246f3c60973766a93823e786a3e5ce832bec228725a"
+      "bytes": 9284,
+      "sha256": "54643090c3f776af35591cd61cda5bca8218beea658a5a3110a1b349501f87ad"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1364,8 +1364,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 26523,
-      "sha256": "c0623d9224383d71e53e6d3defa2c5f77fb23848a2198b1a4640c310b9a84590"
+      "bytes": 27419,
+      "sha256": "cc72e99c84b2bac23bf313ca27a8c05624d9f60a9806e3a38fd28e38e67478f0"
     },
     {
       "path": "validation/test_database_live.py",

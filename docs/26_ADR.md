@@ -173,3 +173,22 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 实现与原型：`validation/reference_v2.py`、`design/command-core.js`、`design/core.js`、`design/web/app.js`、`design/web/app2.js`、`connector/zhicang_connector.py`。
 - 测试：`validation/` 下的测试。
 - 文档：说明文档十余份。
+
+## ADR-014｜任务状态可以前进；文件清单不收构建产物｜接受
+
+**背景。** 开始 T000 之前核对验证工具，发现两处会挡住实现本身：
+
+1. `validation/test_contracts.py` 断言全部任务的状态都是 planned、`.ai/state.json` 的 completed_tasks 为空、current_task 固定为 T000。这是开发包交付时的快照。但 AGENTS.md 要求每完成一个任务就更新任务状态与 `.ai/state.json`，照做的第一步就会让 docs 档失败。两处规定互相矛盾。
+2. `scripts/verify.py` 的文件清单收录磁盘上的全部文件。有了应用工程以后，`dist/`、`.mypy_cache/`、`.ruff_cache/` 这类不进版本库的构建产物也会被收进清单，干净检出后清单就对不上了。
+
+另外，`docs/04_ARCHITECTURE.md` 第 10 节把 tests/ 写在 backend/ 下，`quality/gates.json` 的命令却是仓库根目录的 `tests/unit`、`tests/contract` 等。
+
+**决定。**
+
+- 任务状态取 planned、in_progress、blocked、done 四种。测试不再断言“什么都没做”，改为断言状态前后一致：进行中与已完成的任务，依赖必须全部是 done；`.ai/state.json` 的 completed_tasks 等于状态为 done 的任务；current_task 是一个依赖已满足、尚未完成的任务，全部完成时为空；同时进行的任务不超过 `.ai/budget.json` 的 max_parallel_writers。检查点未批准、`.ai/approvals.json` 全部为否这两条断言原样保留。
+- 文件清单跳过 `dist`、`.mypy_cache`、`.ruff_cache` 三类目录。
+- 产品测试放在仓库根目录的 `tests/` 下，按 `quality/gates.json` 分目录；`docs/04_ARCHITECTURE.md` 第 10 节照此改写。
+
+**代价。** 状态检查从“固定值”变成“一致性”，代理改错状态时依然会被拦住，但不再能证明“规格包从未被动过”；这一点由 Git 历史与 manifest 档承担。
+
+**影响的文件。** `validation/test_contracts.py`、`scripts/verify.py`、`docs/04_ARCHITECTURE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`。不新增接口、表、命令、类型、枚举值。

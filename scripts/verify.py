@@ -38,7 +38,8 @@ PROFILES = {
     'db': ['validation/test_database_live.py'],
 }
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'PARTIAL': 3, 'NOT_RUN': 3}
-SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude'}  # .claude 是本机编程代理的配置，不属于开发包
+SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude',  # .claude 是本机编程代理的配置，不属于开发包
+             'dist', '.mypy_cache', '.ruff_cache'}  # 构建产物与工具缓存，不进版本库（ADR-014）
 
 
 def write(path: Path, obj) -> None:

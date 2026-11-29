@@ -124,7 +124,8 @@ V1 的设计目标：单实例、数十个工作区、每个工作区十万级�
 ## 10. 目录建议
 
 ```
-backend/      FastAPI 应用与 worker（app/<模块>/，tests/）
+backend/      FastAPI 应用与 worker（app/<模块>/）
+tests/        产品测试：unit、contract、integration、e2e、security、evaluation、performance、operations，门禁命令见 quality/gates.json
 frontend/     packages/command-core、packages/vault-crypto、packages/ui、apps/web、apps/admin
 extension/    WebExtension
 cli/          命令行导入工具
