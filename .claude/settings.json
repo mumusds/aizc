@@ -1,0 +1,30 @@
+{
+  "enabledPlugins": {
+    "frontend-design@anthropic-plugin-directory": false,
+    "claude-code-setup@anthropic-plugin-directory": false,
+    "playwright@anthropic-plugin-directory": false,
+    "mattpocock-skills@claude-plugins-official": false
+  },
+  "skillOverrides": {
+    "converge": "off",
+    "context7-mcp": "off"
+  },
+  "enabledMcpjsonServers": ["playwright"],
+  "env": {
+    "DISABLE_SESSION_END_CHECK_HOOK": "1"
+  },
+  "permissions": {
+    "deny": [
+      "Skill(claudemd:claudemd-design-adopt)",
+      "Skill(claudemd:claudemd-design-adopt *)",
+      "Edit(/.ai/approvals.json)",
+      "Edit(/contracts/decisions.json)",
+      "Read(~/.config/gh/**)",
+      "Bash(gh auth switch*)",
+      "Bash(gh auth token*)",
+      "Bash(gh auth login*)",
+      "Bash(gh auth logout*)",
+      "Bash(gh auth refresh*)"
+    ]
+  }
+}
