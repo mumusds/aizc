@@ -9,9 +9,12 @@
     "converge": "off",
     "context7-mcp": "off"
   },
-  "enabledMcpjsonServers": ["playwright"],
+  "enabledMcpjsonServers": [
+    "playwright"
+  ],
   "env": {
-    "DISABLE_SESSION_END_CHECK_HOOK": "1"
+    "DISABLE_SESSION_END_CHECK_HOOK": "1",
+    "DISABLE_SHIP_BASELINE_HOOK": "1"
   },
   "permissions": {
     "deny": [
@@ -24,7 +27,10 @@
       "Bash(gh auth token*)",
       "Bash(gh auth login*)",
       "Bash(gh auth logout*)",
-      "Bash(gh auth refresh*)"
+      "Bash(gh auth refresh*)",
+      "Edit(/.ai/checkpoints.json)",
+      "Edit(/.ai/approvers)",
+      "Edit(/.ai/budget.json)"
     ]
   }
 }
