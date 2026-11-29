@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""里程碑检查点：现在该做哪个里程碑、哪些任务可以开工、是否必须停下等人（T062，docs/40 第 7 节）。
+
+    python scripts/checkpoint.py                       输出 JSON；退出码见下
+    python scripts/checkpoint.py --gates-result <文件>  用门禁执行器在当前提交上的结果核对里程碑的 gates
+    python scripts/checkpoint.py --summary             只输出，不以退出码表达停下（CI 用）
+
+里程碑按 .ai/checkpoints.json 的顺序推进。一个里程碑出关要同时满足：任务全部 done；`gates` 列出的门禁在
+当前提交上 PASS（由 --gates-result 证明，没有就是 NOT_RUN）；里程碑报告在 reports/evidence/milestone-M?.md；
+硬检查点还要人的批准有效（scripts/approvals.py，ADR-018）。当前里程碑是第一个没有出关的里程碑，
+可以开工的任务是它（及之前）里依赖全部 done、自己还没 done 的任务。
+
+--gates-result 的格式：{"commit": "<提交号>", "results": {"G0": "PASS", ...}}，由门禁执行器（T032）写出。
+
+退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CONTINUE, ERROR, STOP, DONE = 0, 1, 2, 3
+
+
+def load_approvals_module():
+    spec = importlib.util.spec_from_file_location('approvals', ROOT / 'scripts/approvals.py')
+    module = sys.modules.setdefault('approvals', importlib.util.module_from_spec(spec))
+    spec.loader.exec_module(module)
+    return module
+
+
+def head_commit(root: Path) -> str | None:
+    proc = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
+    milestones = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
+    tasks = json.loads((root / 'tasks/BACKLOG.json').read_text(encoding='utf-8'))
+    by_id = {t['id']: t for t in tasks}
+    head = head_commit(root)
+    results = {}
+    if gates_result is not None:
+        results = gates_result.get('results', {}) if head is not None and gates_result.get('commit') == head else {}
+    rows = []
+    for m in milestones:
+        mine = [t for t in tasks if t['milestone'] == m['id']]
+        gates = {g: results.get(g, 'NOT_RUN') for g in m['gates']}
+        row = {
+            'id': m['id'],
+            'checkpoint': m['checkpoint'],
+            'tasks_done': sum(t['status'] == 'done' for t in mine),
+            'tasks_total': len(mine),
+            'gates': gates,
+            'report': (root / f"reports/evidence/milestone-{m['id']}.md").is_file(),
+            'approved': bool(approvals_report.approved.get(m['id'])),
+        }
+        row['tasks_complete'] = row['tasks_done'] == row['tasks_total']
+        row['gates_passed'] = all(v == 'PASS' for v in gates.values())
+        row['ready_for_review'] = row['tasks_complete'] and row['gates_passed'] and row['report']
+        row['exited'] = row['ready_for_review'] and (m['checkpoint'] == 'soft' or row['approved'])
+        rows.append(row)
+
+    out = {'head': head, 'gates_result_commit': (gates_result or {}).get('commit'), 'approvals_mode': approvals_report.mode,
+           'approval_violations': approvals_report.violations, 'milestones': rows}
+    current = next((r for r in rows if not r['exited']), None)
+    out['current_milestone'] = current['id'] if current else None
+    if approvals_report.violations:
+        out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规', allowed_tasks=[])
+        return out
+    if current is None:
+        out.update(decision='done', reason='全部里程碑已出关', allowed_tasks=[])
+        return out
+    order = [r['id'] for r in rows]
+    open_milestones = set(order[:order.index(current['id']) + 1])
+    out['allowed_tasks'] = [t['id'] for t in tasks if t['milestone'] in open_milestones and t['status'] != 'done'
+                            and t['status'] != 'blocked' and all(by_id[d]['status'] == 'done' for d in t['depends_on'])]
+    if current['ready_for_review'] and current['checkpoint'] == 'hard':
+        out.update(decision='stop', reason=f"{current['id']} 是硬检查点：报告已写、门禁已过，等人签名批准（ADR-018）")
+        out['allowed_tasks'] = []
+    elif current['tasks_complete']:
+        missing = [k for k, v in (('门禁', current['gates_passed']), ('里程碑报告', current['report'])) if not v]
+        out.update(decision='continue', reason=f"{current['id']} 的任务已全部完成，还差：{'、'.join(missing)}")
+    elif out['allowed_tasks']:
+        out.update(decision='continue', reason=f"{current['id']} 还有可以开工的任务")
+    else:
+        out.update(decision='stop', reason=f"{current['id']} 没有依赖已满足的任务（都受阻或互相等待）：记为 BLOCKED，等人处理")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--gates-result', type=Path)
+    parser.add_argument('--summary', action='store_true', help='只输出状态；只有文件错误才以非零退出')
+    args = parser.parse_args(argv)
+    try:
+        gates_result = json.loads(args.gates_result.read_text(encoding='utf-8')) if args.gates_result else None
+        out = evaluate(ROOT, gates_result, load_approvals_module().check(ROOT))
+    except (OSError, ValueError, KeyError) as exc:
+        print(f'无法读取检查点、任务表或门禁结果：{exc}', file=sys.stderr)
+        return ERROR
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.summary:
+        return CONTINUE
+    return {'continue': CONTINUE, 'stop': STOP, 'done': DONE}[out['decision']]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

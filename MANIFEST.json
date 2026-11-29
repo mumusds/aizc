@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T21:15:14Z",
+  "created_at": "2026-11-29T21:19:41Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 285,
-  "total_bytes": 13979875,
+  "file_count": 288,
+  "total_bytes": 13997953,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -1313,6 +1313,16 @@
       "sha256": "79ab60aa473ffdb249953ce3db74066dd4ae4488eedc0b737eff056a761ccad5"
     },
     {
+      "path": "scripts/check_contract_adr.py",
+      "bytes": 3370,
+      "sha256": "6ffd27d724ed264186c2ca3034f29c4cd924cfeed403c001034f876aefdad716"
+    },
+    {
+      "path": "scripts/checkpoint.py",
+      "bytes": 6195,
+      "sha256": "6b75a8cf45e482bda9c7de5549b5d28a2a42a47842f3655dec98275ab8455636"
+    },
+    {
       "path": "scripts/extract_prototype_strings.py",
       "bytes": 1769,
       "sha256": "d5a90411b4d760d63d8e66b34d678aa7b759359e4e7da3dbd7fba782b2bc32be"
@@ -1324,13 +1334,13 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 9973,
-      "sha256": "9e18b9ada45d0c982d061b63da28683566f05fba8a1c7846389bc52d1b881b1b"
+      "bytes": 10006,
+      "sha256": "92a67a019ddf2a6a123f8a02e0cf005dfad8f64dc26028bc68acece5bf503e10"
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 61070,
-      "sha256": "b0c1989e3d0b2bafef175a27af55deb295d191fa432369fdbd529ab853cb2916"
+      "bytes": 61074,
+      "sha256": "20186b0edf278cf4c27f97fc0f8fb9238f56a80e412223f69c801a54948da75d"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1401,6 +1411,11 @@
       "path": "validation/test_drift.py",
       "bytes": 8464,
       "sha256": "5e4c1ea5fa5aaac9f5818602668f417cefca6e729934232523e36baa7599a95b"
+    },
+    {
+      "path": "validation/test_guardrails.py",
+      "bytes": 8476,
+      "sha256": "c322396c37654453a308d133842787e457fd2365c24aa25d42302c24b19b6ccb"
     },
     {
       "path": "validation/test_http_probe.py",

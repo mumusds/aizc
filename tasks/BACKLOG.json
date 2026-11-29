@@ -2011,7 +2011,7 @@
     "requirements": [
       "R062"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对 contracts/ 的修改都必须同时更新 decisions.json 或 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。",
     "reads": [
       "docs/40_AUTONOMOUS_DEV_VM.md",
