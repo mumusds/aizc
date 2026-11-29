@@ -63,6 +63,7 @@ jobs:
 
   app:
     name: G1 构建与前端测试，G2 单元与契约
+    needs: spec # 规格三档先过，失败时后面的作业不跑
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -88,6 +89,7 @@ jobs:
 
   db:
     name: G3 PostgreSQL 17 与 G6 安全
+    needs: spec
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:

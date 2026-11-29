@@ -126,6 +126,31 @@ def test_product_code_needs_no_adr(repo):
     assert repo.check() == []
 
 
+# ---------------------------------------------------------------- CI 与代码所有者
+
+
+def test_ci_runs_the_spec_profiles_before_anything_else():
+    """T062：第一步是 docs、reference、design 三档；其余作业等它通过（PR #7 审核 R05）。"""
+    import yaml
+
+    ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    jobs = ci['jobs']
+    first = [s.get('run', '') for s in jobs['spec']['steps'] if 'run' in s]
+    profiles = [cmd for cmd in first if 'scripts/verify.py --profile' in cmd]
+    assert [p.split()[-1] for p in profiles[:3]] == ['docs', 'reference', 'design']
+    for name, job in jobs.items():
+        if name != 'spec':
+            assert 'spec' in ([job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])), name
+
+
+def test_codeowners_leave_agent_state_to_the_agent():
+    """人掌握的 .ai 文件要所有者审批，代理每轮更新的 .ai/state.json 不要（PR #7 审核 R09）。"""
+    owned = [line.split()[0] for line in (R / '.github/CODEOWNERS').read_text(encoding='utf-8').splitlines()
+             if line.strip() and not line.startswith('#')]
+    assert '/.ai/' not in owned and '/.ai/state.json' not in owned
+    assert {'/.ai/approvals.json', '/.ai/approvers', '/.ai/budget.json', '/.ai/checkpoints.json'} <= set(owned)
+
+
 # ---------------------------------------------------------------- 里程碑检查点
 
 
