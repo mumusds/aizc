@@ -10,8 +10,8 @@
 |---|---|
 | 隔离 | 独立的虚拟机或云主机，不是你日常用的电脑，不挂载主机目录 |
 | 规格 | 8 核、16 GB 内存、100 GB 磁盘起步（要跑 PostgreSQL、浏览器测试、本机嵌入模型） |
-| 系统 | Ubuntu 24.04 LTS |
-| 软件 | Python 3.12 与 uv（装 Python 依赖、生成 `uv.lock`，G1 要用）、Node 24、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
+| 系统 | Ubuntu 24.04 LTS 或更新的 LTS（2026-11-29 在 26.04.1 上完成 T000，差别不影响开发） |
+| 软件 | uv（自动安装并管理项目用的 Python 3.12，系统自带的 Python 版本不影响；装依赖、生成 `uv.lock`，G1 要用）、Node 24 LTS 或更新的版本、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
 | 数据库 | 容器里的 PostgreSQL 17 加 pgvector 与 pg_trgm |
 | 账户 | 代理用普通用户运行，可以用 Docker；不需要 sudo 的地方不给 |
 | 快照 | 开工前打一个快照；每个里程碑通过后再打一个 |
