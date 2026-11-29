@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T22:09:58Z",
+  "created_at": "2026-11-29T22:21:53Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14007171,
+  "total_bytes": 14007790,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -44,8 +44,8 @@
     },
     {
       "path": "CLAUDE.md",
-      "bytes": 923,
-      "sha256": "55544e26f6eac00aaeda67e7276c5600b1296f9ff435d78722d842f944c61da4"
+      "bytes": 1490,
+      "sha256": "26a5f9b58472274337c07c1e289e081e6072e90d0451dd1213a01278a2c15e7b"
     },
     {
       "path": "README.md",
@@ -834,8 +834,8 @@
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
-      "bytes": 25352,
-      "sha256": "7c53e922497ea3a5f95bcd3ce0ffdee713d0d89411d8a5ac5dc08aaf1c27238c"
+      "bytes": 25404,
+      "sha256": "c9292138e20bf6b3c2aa44bd6db8d3c6e649acbb3a33a6090fcbdcb8f2a2d8b1"
     },
     {
       "path": "fixtures/bookmarks.expected.json",
