@@ -10,6 +10,13 @@
     "T000",
     "T025"
   ],
-  "blockers": [],
-  "next_action": "T062 进行中（分支 agent/t062-guardrails）：CI、scripts/checkpoint.py、scripts/check_contract_adr.py 已实现，等 CI 在 GitHub 上首次通过后标 done，证据写 reports/evidence/T062/。之后做 T032（门禁执行器与 tests/ 目录入口），再做 T018。审核报告 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 7 节的步骤 1 由人处理（虚拟机加固、代理专用账号、签名人配置）。T025 证据在 reports/evidence/T025/；登录页仍无任务认领（审核 P-H4，步骤 3 的任务表 ADR 处理）。"
+  "blockers": [
+    {
+      "task": "T062",
+      "since": "2026-11-29T21:22:00Z",
+      "reason": "PR #7 的 CI（run 46311734609）三个作业都没有开始：0 个步骤、没有分配 runner。原因写在检查注释里，代理的令牌没有 Checks 读权限，看不到；常见原因是私有仓库的 Actions 额度或计费。同样的步骤在全新克隆里本地全部通过。分支上有了红的 CI 之后，全局 ship-baseline 钩子拒绝再推送（审核 A7）。",
+      "needs": "人在 PR #7 的 Checks 页面看原因并处理，然后重新运行这次 CI；并决定是否按审核 A7 关闭 ship-baseline 钩子。"
+    }
+  ],
+  "next_action": "T062 进行中（分支 agent/t062-guardrails）：CI、scripts/checkpoint.py、scripts/check_contract_adr.py 已实现，等 CI 在 GitHub 上首次通过后标 done（现受阻，见 blockers），证据写 reports/evidence/T062/。之后做 T032（门禁执行器与 tests/ 目录入口），再做 T018。审核报告 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 7 节的步骤 1 由人处理（虚拟机加固、代理专用账号、签名人配置）。T025 证据在 reports/evidence/T025/；登录页仍无任务认领（审核 P-H4，步骤 3 的任务表 ADR 处理）。"
 }
