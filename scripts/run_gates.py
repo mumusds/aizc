@@ -11,10 +11,13 @@
 用例数、跳过数、日志路径与 SHA-256，以及 scripts/checkpoint.py --gates-result 能直接读的 {"commit", "results"}。
 
 判定（没有无条件成功的分支）：
-- 缺 required_paths 的门禁是 NOT_RUN；requires_live 的门禁没有 TECHVAULT_RUN_LIVE_TESTS=1 时是 NOT_RUN。
+- 缺 required_paths 的门禁是 NOT_RUN。requires_live 的门禁（G5，真实模型、会产生费用）要同时有
+  TECHVAULT_RUN_LIVE_TESTS=1 与 scripts/approvals.py 核验有效的 extra_billable_test_api_calls，否则不启动、记 NOT_RUN（R2-01）。
 - pytest 命令必须退出码 0、至少一个用例、没有失败、错误与跳过。
 - scripts/verify.py 命令必须退出码 0，且它的 result.json 状态是 PASS（PARTIAL、NOT_RUN 都不算）。
-- npm test 这类 node 测试，输出里有用例计数时，至少一个用例且没有跳过；npm run check 之类的检查只看退出码。
+- npm test、npm run test:* 是测试：要有机器可读的用例报告（ZC_JUNIT_FILE 或 PLAYWRIGHT_JUNIT_OUTPUT_NAME 指向的 junit，
+  或 node 测试运行器打印的计数），至少一个用例，没有跳过；没有报告就是 FAIL（R2-03）。npm run check 之类的检查只看退出码。
+- 里程碑门禁证据只用被测仓库自己的 quality/gates.json，记下它的 SHA-256（R2-06）。
 - 门禁的全部命令都 PASS，门禁才 PASS。
 退出码：所选门禁全部 PASS 为 0，否则为 1；用法错误为 2。
 """
@@ -55,7 +58,7 @@ def kind_of(argv: list[str]) -> str:
         return 'pytest'
     if any(a.endswith('scripts/verify.py') for a in argv):
         return 'verify'
-    if argv[:2] == ['npm', 'test']:
+    if argv[:2] == ['npm', 'test'] or (argv[:2] == ['npm', 'run'] and len(argv) > 2 and argv[2].startswith('test')):
         return 'node-test'
     return 'check'
 
@@ -76,7 +79,9 @@ def judge(kind: str, exit_code: int, counts: dict[str, int] | None, verify_statu
         if verify_status != 'PASS':
             return 'FAIL', f'verify.py 的结果是 {verify_status or "缺失"}'
         return 'PASS', 'verify.py 结果 PASS'
-    if kind == 'node-test' and counts is not None:
+    if kind == 'node-test':
+        if counts is None:
+            return 'FAIL', '没有机器可读的用例报告'
         if counts.get('tests', 0) == 0:
             return 'FAIL', '没有用例'
         if counts.get('skipped', 0) or counts.get('todo', 0) or counts.get('cancelled', 0):
@@ -110,16 +115,25 @@ def run_command(root: Path, argv: list[str], out: Path, tag: str, run_id: str, t
     elif kind == 'verify':
         actual += ['--run-id', verify_run]
     log = out / f'{tag}.log'
+    child_env = dict(os.environ)
+    if kind == 'node-test':  # 测试运行器可以把 junit 写到这里
+        child_env.update(ZC_JUNIT_FILE=str(junit), PLAYWRIGHT_JUNIT_OUTPUT_NAME=str(junit))
     start = time.monotonic()
     try:
-        proc = subprocess.run(actual, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        proc = subprocess.run(actual, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
+                              env=child_env)
         exit_code, output = proc.returncode, proc.stdout
     except FileNotFoundError as exc:
         exit_code, output = 127, f'找不到命令：{exc}'
     except subprocess.TimeoutExpired as exc:
         exit_code, output = 124, f'超时（{timeout} 秒）：{exc}'
     log.write_text(output, encoding='utf-8')
-    counts = junit_counts(junit) if kind == 'pytest' else node_counts(output) if kind == 'node-test' else None
+    if kind == 'pytest':
+        counts = junit_counts(junit)
+    elif kind == 'node-test':
+        counts = junit_counts(junit) or node_counts(output)
+    else:
+        counts = None
     verify_status = None
     if kind == 'verify':
         result = root / 'reports' / 'runtime' / verify_run / 'result.json'
@@ -130,18 +144,30 @@ def run_command(root: Path, argv: list[str], out: Path, tag: str, run_id: str, t
             'log': log.relative_to(root).as_posix(), 'log_sha256': sha256(log)}
 
 
-def run_gate(root: Path, gate: dict, out: Path, run_id: str, env: dict[str, str], timeout: int) -> dict:
+def load_approvals(root: Path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('approvals', Path(__file__).resolve().parent / 'approvals.py')
+    module = sys.modules.setdefault('approvals', importlib.util.module_from_spec(spec))
+    spec.loader.exec_module(module)
+    return module.check(root)
+
+
+def run_gate(root: Path, gate: dict, out: Path, run_id: str, env: dict[str, str], timeout: int, billable: bool) -> dict:
     missing = [p for p in gate['required_paths'] if not (root / p).exists()]
     if missing:
         return {'status': 'NOT_RUN', 'reason': f'缺少 {missing}', 'commands': []}
-    if gate.get('requires_live') and env.get('TECHVAULT_RUN_LIVE_TESTS') != '1':
-        return {'status': 'NOT_RUN', 'reason': '没有运行真实模型测试的授权（TECHVAULT_RUN_LIVE_TESTS）', 'commands': []}
+    if gate.get('requires_live'):
+        if env.get('TECHVAULT_RUN_LIVE_TESTS') != '1':
+            return {'status': 'NOT_RUN', 'reason': '没有打开真实模型测试（TECHVAULT_RUN_LIVE_TESTS）', 'commands': []}
+        if not billable:
+            return {'status': 'NOT_RUN', 'reason': '没有人签名的 extra_billable_test_api_calls 授权（ADR-018）', 'commands': []}
     commands = [run_command(root, argv, out, f"{gate['id']}-{n}", run_id, timeout) for n, argv in enumerate(gate['commands'], 1)]
     status = 'PASS' if commands and all(c['status'] == 'PASS' for c in commands) else 'FAIL'
     return {'status': status, 'reason': '；'.join(f"{c['argv'][0]}…：{c['reason']}" for c in commands), 'commands': commands}
 
 
-def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dict[str, str], timeout: int = 2400) -> dict:
+def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dict[str, str], timeout: int = 2400,
+        approvals_report=None) -> dict:
     config = json.loads(gates_file.read_text(encoding='utf-8'))
     by_id = {g['id']: g for g in config['gates']}
     unknown = [g for g in gate_ids if g not in by_id]
@@ -152,10 +178,15 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
     report = {
         'run_id': run_id, 'started_at': now(), 'commit': git(root, 'rev-parse', 'HEAD') or None,
         'clean': git(root, 'status', '--porcelain') == '', 'python': platform.python_version(), 'platform': platform.platform(),
-        'gates': {},
+        'gates_file': gates_file.resolve().relative_to(root).as_posix() if gates_file.resolve().is_relative_to(root) else str(gates_file),
+        'gates_sha256': sha256(gates_file), 'gates': {},
     }
+    billable = False
+    if any(by_id[g].get('requires_live') for g in gate_ids):
+        approvals_report = approvals_report if approvals_report is not None else load_approvals(root)
+        billable = approvals_report.approvals.get('extra_billable_test_api_calls') is True
     for gid in gate_ids:
-        report['gates'][gid] = run_gate(root, by_id[gid], out, run_id, env, timeout)
+        report['gates'][gid] = run_gate(root, by_id[gid], out, run_id, env, timeout, billable)
     report['finished_at'] = now()
     report['results'] = {gid: g['status'] for gid, g in report['gates'].items()}
     report['ok'] = all(s == 'PASS' for s in report['results'].values())
@@ -169,9 +200,13 @@ def record_milestone(root: Path, milestone: str, report: dict) -> Path:
         raise ValueError(f'{milestone} 的门禁没有全部通过：{report["results"]}')
     if not report['clean'] or not report['commit']:
         raise ValueError('工作区不干净或没有提交号，门禁结果不能作为里程碑证据')
+    committed = subprocess.run(['git', 'show', f"{report['commit']}:quality/gates.json"], cwd=root, capture_output=True)
+    if report['gates_file'] != 'quality/gates.json' or committed.returncode != 0 or \
+            hashlib.sha256(committed.stdout).hexdigest() != report['gates_sha256']:
+        raise ValueError('里程碑证据只认被测提交里的 quality/gates.json，自定义的门禁文件只用于调试')
     evidence = {
         'milestone': milestone, 'commit': report['commit'], 'run_id': report['run_id'], 'recorded_at': now(),
-        'results': report['results'],
+        'gates_sha256': report['gates_sha256'], 'results': report['results'],
         'logs': {c['log']: c['log_sha256'] for g in report['gates'].values() for c in g['commands']},
     }
     path = root / 'reports' / 'evidence' / f'milestone-{milestone}.gates.json'
@@ -187,12 +222,13 @@ def main(argv: list[str] | None = None) -> int:
     pick.add_argument('--milestone', help='运行这个里程碑在 .ai/checkpoints.json 里的 gates')
     parser.add_argument('--record', action='store_true', help='与 --milestone 一起用：通过后写里程碑的门禁证据')
     parser.add_argument('--run-id')
-    parser.add_argument('--gates-file', type=Path, default=ROOT / 'quality/gates.json')
+    parser.add_argument('--gates-file', type=Path, help='默认是被测仓库的 quality/gates.json；自定义文件的结果不能 --record')
     parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args(argv)
     if args.record and not args.milestone:
         parser.error('--record 要和 --milestone 一起用')
     root = args.root.resolve()
+    gates_file = args.gates_file or root / 'quality/gates.json'
     if args.milestone:
         milestones = {m['id']: m for m in json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']}
         if args.milestone not in milestones:
@@ -204,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     if not all(c.isalnum() or c in '-_.' for c in run_id) or run_id.startswith('.') or '..' in run_id:
         parser.error('run-id 只能包含字母、数字、连字符、下划线与点，不能以点开头')
     try:
-        report = run(root, gate_ids, args.gates_file, run_id, dict(os.environ))
+        report = run(root, gate_ids, gates_file, run_id, dict(os.environ))
     except ValueError as exc:
         parser.error(str(exc))
     for gid, gate in report['gates'].items():
