@@ -236,3 +236,28 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** db 档照旧在 PostgreSQL 17 上执行建表脚本；`tests/integration` 在按 `roles.example.sql` 建角色、由迁移角色执行 Alembic 迁移的库上重跑 `validation/test_database_live.py` 的全部用例；`tests/security` 检查设备列表的两个字段来自真实请求。
 
 **影响的文件。** `database/001_initial.sql`、`database/roles.example.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、命令、类型、枚举值。
+
+## ADR-017｜里程碑按自己的门禁出关；门禁命令可执行；证据摘要入库；清单只收开发包｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A5、A6、C1、P-H2、P-M10）发现四处让长任务按字面执行不下去：
+
+1. 每个里程碑的退出条件都写“本里程碑涉及的门禁在当前提交上真实通过”，哪些门禁算“涉及”没有定义。唯一的机器映射是需求的 gate 字段，按它推，M0 要 G9（独立审计，T099 才产出），M1 要 G5（真实模型，需要人的授权）。照字面执行，M0 要等到 M7 才能出关。
+2. `quality/gates.json` 的命令写 `python`，开发虚拟机里没有这个命令；G1 不含 `npm test`，前端那一份向量实现的测试不在任何门禁里。
+3. `.gitignore` 忽略整个 `reports/runtime/`，里程碑报告、任务证据与 G9 要求的 `independent-audit.json` 都在里面：干净检出与 CI 上 G9 永远过不了；回滚虚拟机快照时证据跟着丢；人在代码托管上看不到。
+4. `MANIFEST.json` 收录产品代码、锁文件与 `.ai/state.json`，几乎每个提交都要重写它；两个并行工作分支必然在它上面冲突。
+
+**决定。**
+
+- `.ai/checkpoints.json` 每个里程碑加 `gates`：M0 为 G0、G1、G2、G3、G6；M1–M5 加 G4；M6 再加 G7、G8；M7 为 G0–G9。退出条件改为“本里程碑 gates 列出的门禁在当前提交上真实通过”。需求的 gate 字段是发布时证明该需求的门禁，不决定里程碑何时出关；`contracts/requirements.json` 不改。
+- `quality/gates.json` 的命令用仓库约定的解释器：规格验证用 `.venv-docs/bin/python scripts/verify.py`，产品测试用 `uv run --frozen python -m pytest … -W error`；G1 加 `npm test`。测试检查这些约定。
+- 原始日志仍写 `reports/runtime/`，不进版本库。任务证据摘要写 `reports/evidence/<任务号>/README.md`，里程碑报告写 `reports/evidence/milestone-M?.md`，独立审计写 `reports/evidence/independent-audit.json`，都随提交入库，并列出所引原始日志的 SHA-256。T000、T025 的证据摘要照此补入。
+- 清单只收开发包：不再收 `backend/`、`frontend/`、`extension/`、`tests/`、`.github/`、根目录的构建与锁文件、`.ai/state.json`、`reports/evidence/`。产品工程的一致性由 G1–G8 与锁文件保证。
+- 顺带改正 `START_HERE.md` 第五步第 3 项与 ADR-015 不一致的说法。
+
+**代价。** 清单不再能发现产品代码被意外改动，这本来也不是它的用途。M0–M6 出关不再要求真实模型与独立审计，那两项全部压到发布候选，风险集中在 M7，由审核报告第 7 节的步骤 3（把需要真人与授权的验收单独列出）缓解。
+
+**迁移方式。** 不涉及数据。已有的 `reports/runtime/` 不动。
+
+**测试。** `validation/test_contracts.py` 新增两条：每个里程碑的 gates 合法、单调不减、只在 M7 要求 G5 与 G9，退出条件引用 gates 与 `reports/evidence/`；门禁命令只用 `.venv-docs/bin/python`、`uv run --frozen python`、`npm`，pytest 带 `-W error`，G1 含 `npm test`。
+
+**影响的文件。** `.ai/checkpoints.json`、`quality/gates.json`、`scripts/verify.py`、`validation/test_contracts.py`、`validation/README.md`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`tasks/BACKLOG.json`（T099 的步骤）、`.ai/state.json`、`reports/evidence/`、`MANIFEST.json`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。

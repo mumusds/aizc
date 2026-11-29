@@ -2173,8 +2173,8 @@
     "journeys": [],
     "steps": [
       "冻结候选提交。",
-      "连续三轮完整门禁，证据入 reports/runtime。",
-      "独立审计并出具 reports/runtime/independent-audit.json。",
+      "连续三轮完整门禁，证据摘要入 reports/evidence，原始日志在 reports/runtime。",
+      "独立审计并出具 reports/evidence/independent-audit.json。",
       "写发布说明与已知限制；等待人决定是否部署。"
     ]
   }

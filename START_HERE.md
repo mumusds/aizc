@@ -40,7 +40,7 @@ python scripts/verify.py --profile db
 
 ```text
 完整读取当前仓库的 AGENTS.md 与 goal.md，并严格按它们执行。把这个仓库当作待开发的项目，不是已完成的应用：
-按 tasks/BACKLOG.json 的依赖顺序实现 M0–M7，写真实的测试，运行、修复、迭代，并在 reports/runtime 下留下证据。
+按 tasks/BACKLOG.json 的依赖顺序实现 M0–M7，写真实的测试，运行、修复、迭代，原始日志留在 reports/runtime，证据摘要写进 reports/evidence 并提交。
 contracts/ 下的合同、database/001_initial.sql、design/ 下的设计是固定的，不得为了省事而修改；确需修改时走 goal.md 的改合同流程。
 每一轮结束做 goal.md 的偏航自检；到达 .ai/checkpoints.json 的硬检查点时停下并写里程碑报告。
 只有 goal.md “什么时候算完成”的十三条全部成立，才能声明发布候选完成；未运行、受阻的项目不得算作通过。
@@ -55,7 +55,7 @@ contracts/ 下的合同、database/001_initial.sql、design/ 下的设计是固�
 
 1. **检查点。** M1（最小闭环）、M4（百宝箱）、M7（发布候选）结束时代理会停下。看里程碑报告，实际用一用，没问题就在 `.ai/checkpoints.json` 对应条目填上 `approved_at` 与 `approved_by`。
 2. **授权。** 需要真实模型接口做评测时，在 `.ai/approvals.json` 里授权并提供一个有额度上限的测试密钥。
-3. **合并与部署。** 代理只推送工作分支。合并主分支、按 `docs/21_DEPLOYMENT.md` 部署到云服务器，由你来做。
+3. **合并与部署。** 代理只推送工作分支。你在 `.ai/approvals.json` 打开 merge_to_main 之后，代理按 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节的条件经 PR 合并自己的工作；开关关着时由你合并（ADR-015）。按 `docs/21_DEPLOYMENT.md` 部署到云服务器，由你来做。
 
 ## 目录
 

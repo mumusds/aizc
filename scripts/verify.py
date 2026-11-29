@@ -11,7 +11,7 @@
     python scripts/verify.py --profile release     产品发布门禁；应用实现并通过全部门禁之前一定是 BLOCKED
 
 结果状态：PASS 全部通过；FAIL 有失败；PARTIAL 有用例被跳过（缺依赖），不算通过；NOT_RUN 一个用例都没跑成。
-结果写到 reports/runtime/<run_id>/（与 goal.md 的证据目录一致，不进版本库）。
+结果写到 reports/runtime/<run_id>/（与 goal.md 的原始日志目录一致，不进版本库）；入库的证据摘要在 reports/evidence/（ADR-017）。
 这些档位验证的是规格与原型本身，不代表产品完成。release 档不会因为前六档通过而放行。
 """
 from __future__ import annotations
@@ -40,6 +40,10 @@ PROFILES = {
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'PARTIAL': 3, 'NOT_RUN': 3}
 SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude',  # .claude 是本机编程代理的配置，不属于开发包
              'dist', '.mypy_cache', '.ruff_cache'}  # 构建产物与工具缓存，不进版本库（ADR-014）
+# 产品工程、构建配置与随每轮前进的代理状态不属于开发包，不进清单（ADR-017）：否则每个任务都改清单，并行的工作分支必然冲突。
+PRODUCT_DIRS = {'backend', 'frontend', 'extension', 'tests', '.github'}
+PRODUCT_FILES = {'package.json', 'package-lock.json', 'pyproject.toml', 'uv.lock', 'eslint.config.mjs', '.prettierrc.json', '.npmrc', '.nvmrc',
+                 '.python-version', '.ai/state.json'}
 
 
 def write(path: Path, obj) -> None:
@@ -48,13 +52,15 @@ def write(path: Path, obj) -> None:
 
 
 def manifest_files() -> list[Path]:
-    """清单覆盖开发包的全部文件，不含清单自身、运行时产生的报告与缓存。"""
+    """清单覆盖开发包的全部文件，不含清单自身、运行时产生的报告与证据摘要、缓存、产品工程与代理状态。"""
     out = []
     for p in sorted(R.rglob('*')):
         rel = p.relative_to(R)
         if not p.is_file() or rel.as_posix() == 'MANIFEST.json':
             continue
         if SKIP_DIRS & set(rel.parts) or rel.parts[0].startswith('.venv'):
+            continue
+        if rel.parts[0] in PRODUCT_DIRS or rel.as_posix() in PRODUCT_FILES:
             continue
         if rel.parts[0] == 'reports' and not rel.as_posix().startswith(('reports/v1-2026-09-14/', 'reports/v2-2026-11-23/', 'reports/v2.1-2026-11-24/')):
             continue

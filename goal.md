@@ -121,6 +121,8 @@ python scripts/verify.py --profile db        # 需要 PostgreSQL 17 加 pgvector
 
 每一轮在 `reports/runtime/<run_id>/` 记录：命令、开始与结束时间（UTC）、退出码、提交号与工作区是否干净、运行环境、用例数与跳过数、日志路径与哈希、截图或跟踪（适用时）、偏航自检的答案、发现与修复。敏感内容脱敏，不写密钥。缺失的证据写 NOT_RUN，不猜。
 
+`reports/runtime/` 放原始日志，不进版本库。每个任务、里程碑报告与独立审计的摘要放在 `reports/evidence/` 并随提交入库：任务写 `reports/evidence/<任务号>/README.md`，里程碑写 `reports/evidence/milestone-M?.md`，审计写 `reports/evidence/independent-audit.json`；摘要列出它引用的原始日志的 SHA-256（ADR-017）。
+
 ## 恢复时的提示词
 
 “读取 AGENTS.md、goal.md、.ai/state.json、.ai/checkpoints.json 和最近一次真实验证报告。从第一个依赖已满足、尚未通过的任务继续；保留已有改动，不降低验收标准，不重做已通过的模块；遇到硬检查点停下。”

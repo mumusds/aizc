@@ -11,5 +11,5 @@
     "T025"
   ],
   "blockers": [],
-  "next_action": "T025 已完成（分支 agent/t025-auth-isolation，证据 reports/runtime/T025/）。下一步 T018：隐私与外发策略。M0 其余任务：T032、T062。T025 只做了接口与数据库；登录页（设计 w19-auth 的登录部分）还没有任务认领，见 T025 证据的遗留项。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
+  "next_action": "T025 已完成（分支 agent/t025-auth-isolation，证据 reports/evidence/T025/）。下一步 T018：隐私与外发策略。M0 其余任务：T032、T062。T025 只做了接口与数据库；登录页（设计 w19-auth 的登录部分）还没有任务认领，见 T025 证据的遗留项。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
 }

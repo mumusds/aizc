@@ -353,6 +353,35 @@ def test_checkpoints_and_agent_state():
         assert all(TASKS[d]['status'] == 'done' for d in TASKS[current]['depends_on']), current
 
 
+def test_each_milestone_names_the_gates_it_must_pass():
+    """里程碑出关的门禁写在检查点里，不从需求的发布门禁推导；只有发布候选要求真实模型与独立审计（ADR-017）。"""
+    milestones = load('.ai/checkpoints.json')['milestones']
+    every = [f'G{i}' for i in range(10)]
+    for m in milestones:
+        assert m['gates'] == sorted(set(m['gates']), key=every.index) and set(m['gates']) <= set(every), m['id']
+        assert {'G0', 'G1', 'G2', 'G3', 'G6'} <= set(m['gates']), m['id']
+        assert '本里程碑 gates 列出的门禁在当前提交上真实通过' in m['exit_criteria'], m['id']
+        assert f"里程碑报告写入 reports/evidence/milestone-{m['id']}.md" in m['exit_criteria'], m['id']
+    for earlier, later in zip(milestones, milestones[1:]):
+        assert set(earlier['gates']) <= set(later['gates']), later['id']
+    assert milestones[-1]['gates'] == every
+    assert all({'G5', 'G9'}.isdisjoint(m['gates']) for m in milestones[:-1])
+
+
+def test_gate_commands_run_in_this_repository():
+    """门禁命令用仓库约定的解释器（系统里不一定有 python），pytest 把警告当错误（ADR-017）。"""
+    for gate in load('quality/gates.json')['gates']:
+        assert gate['commands'], gate['id']
+        for command in gate['commands']:
+            assert command[0] in {'.venv-docs/bin/python', 'uv', 'npm'}, (gate['id'], command)
+            if command[0] == 'uv':
+                assert command[:4] == ['uv', 'run', '--frozen', 'python'], (gate['id'], command)
+            if 'pytest' in command:
+                assert command[-2:] == ['-W', 'error'], (gate['id'], command)
+    g1 = next(g for g in load('quality/gates.json')['gates'] if g['id'] == 'G1')
+    assert ['npm', 'test'] in g1['commands']  # 前端那一份向量实现的测试在 npm test 里
+
+
 def test_production_is_not_claimed():
     assert load('quality/release_readiness.json')['release_eligible'] is False
     gates = load('quality/gates.json')
@@ -459,7 +488,7 @@ def test_markdown_local_links():
 def test_paths_mentioned_in_docs_exist():
     """文档与规则文件里用反引号写出的仓库内路径都必须存在。"""
     roots = ('contracts/', 'database/', 'design/', 'docs/', 'fixtures/', 'validation/', 'connector/', 'prompts/', 'ops/', 'tasks/', 'quality/', 'scripts/', '.ai/')
-    future = {'scripts/checkpoint.py', 'scripts/audit_release.py', 'ops/secrets/', 'ops/.env', 'reports/runtime/independent-audit.json'}
+    future = {'scripts/checkpoint.py', 'scripts/audit_release.py', 'ops/secrets/', 'ops/.env', 'reports/evidence/independent-audit.json'}
     missing = []
     for p in list((R / 'docs').glob('*.md')) + [R / n for n in ('README.md', 'START_HERE.md', 'goal.md', 'AGENTS.md')] + list(R.glob('*/README.md')):
         for name in re.findall(r'`([A-Za-z0-9_./\-一-鿿 ]+)`', p.read_text(encoding='utf-8')):
