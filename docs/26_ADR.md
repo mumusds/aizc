@@ -286,3 +286,30 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_approvals.py` 在临时仓库里用一次性 SSH 密钥演练：未配置时的旧规则；签名人签名的批准生效；未签名或用代理密钥签名去改批准、预算、硬改软、决定、签名人，都判违规且全部授权失效；授权内容以外的改动不需要签名；根提交必须自签；工作区未提交的改动；合并提交不能凭空改授权；固定指纹；字段格式。对检查器做了 7 处变异，测试都能抓到。该文件加入 docs 档。
 
 **影响的文件。** `scripts/approvals.py`、`.ai/approvers`、`validation/test_approvals.py`、`validation/test_contracts.py`、`scripts/verify.py`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/approvals.json` 与 `contracts/decisions.json`。
+
+## ADR-019｜开发虚拟机的实际边界：免密 sudo、出网不限域名、保留一把 SSH 私钥｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A1）实测这台开发虚拟机与 `docs/40_AUTONOMOUS_DEV_VM.md` 第 1–3 节的要求有三处不符：
+
+1. 代理所用的账户有免密 sudo。
+2. 直连外网不通，全部流量经宿主机上的 HTTP 代理，但这个代理放行任意网站。
+3. `~/.ssh` 里有一把连接用户自己服务器的私钥。
+
+审核建议改成“sudo 要密码、宿主机代理上配域名白名单、私钥移出虚拟机”。
+
+**决定。** 2026-11-29 用户逐条决定：
+
+- **sudo：保留免密。** 这是专用虚拟机，代理安装系统包方便。docker 组本来就等同 root，sudo 不是隔离边界；真正的边界是虚拟机本身。
+- **出网：不做域名白名单。** 维持现状：只能经宿主机代理出网，代理不限域名。
+- **SSH 私钥：保留，但代理不能碰。** 这把私钥用户要用。本项目的 `.claude/settings.json` 加 deny 规则（`Read(~/.ssh/**)`、`Edit(~/.ssh/**)`、`ssh`、`scp`、`sftp`、`ssh-add`），并加 PreToolUse 钩子 `.claude/hooks/protect_ssh.py`：工具调用里出现 `~/.ssh` 目录、那把私钥的文件名、那台服务器的主机别名、SSH 客户端命令、`ssh://` 地址或 git 的 SSH 设置，一律拒绝；读不懂钩子输入时也拒绝。`ssh-keygen` 不拦，ADR-018 的签名核验要用它。
+- `docs/40_AUTONOMOUS_DEV_VM.md` 的要求保留为通用建议，并写明本仓库的开发虚拟机按本决定执行；`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md` 的相应说法同步修改。`docs/20_DEVELOPMENT_GUIDE.md` 里与 ADR-015 矛盾的“不自动推远端”顺带改为“只推送工作分支”。
+
+**代价（剩下的风险）。**
+
+- 被收藏的网页、文档、模型输出里的提示注入，可以让代理把虚拟机里的内容发到任意网站。能被带走的有：代码与规格、GitHub 令牌（只授权本仓库）、代理工具的凭据。
+- 钩子与 deny 规则挡的是明显的访问，挡不住拼接字符串、编码这类刻意绕过，也挡不住经 sudo 或 docker 的越权。这把私钥仍然在虚拟机里。
+- 缓解办法（由人决定是否采用）：给这把私钥设口令（`ssh-keygen -p`），代理拿到文件也用不了；或者只在人需要时用 ssh-agent 临时加载。
+
+**测试。** `validation/test_guardrails.py` 新增 27 例：14 种访问私钥或发起 SSH 连接的命令被拒，6 种日常命令（推送、生成临时密钥、签名核验、安装 openssh-client 等）放行，文件工具按路径而不是按文字内容判断，读不懂输入时拒绝。另在真实会话里核对过：`ssh -V` 被钩子拒绝，读取 `~/.ssh/config` 被 deny 规则拒绝。
+
+**影响的文件。** `.claude/settings.json`、`.claude/hooks/protect_ssh.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md`、`docs/reviews/2026-11-29-plan-config-autonomy-review.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值；不改锁定的决定（D25 没有涉及 sudo、出网与私钥）。

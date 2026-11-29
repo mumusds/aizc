@@ -30,7 +30,27 @@
       "Bash(gh auth refresh*)",
       "Edit(/.ai/checkpoints.json)",
       "Edit(/.ai/approvers)",
-      "Edit(/.ai/budget.json)"
+      "Edit(/.ai/budget.json)",
+      "Read(~/.ssh/**)",
+      "Edit(~/.ssh/**)",
+      "Bash(ssh *)",
+      "Bash(scp *)",
+      "Bash(sftp *)",
+      "Bash(ssh-add *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/.claude/hooks/protect_ssh.py\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

@@ -188,3 +188,64 @@ def test_all_milestones_exited_is_done(tmp_path):
 
 def test_exit_codes_tell_a_driver_what_to_do():
     assert (checkpoint.CONTINUE, checkpoint.STOP, checkpoint.DONE, checkpoint.ERROR) == (0, 2, 3, 1)
+
+
+# ---------------------------------------------------------------- SSH 私钥护栏（ADR-019）
+
+SSH_HOOK = R / '.claude/hooks/protect_ssh.py'
+
+
+def run_hook(event) -> subprocess.CompletedProcess:
+    payload = event if isinstance(event, str) else json.dumps(event)
+    return subprocess.run([sys.executable, '-I', str(SSH_HOOK)], input=payload, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize('command', [
+    'cat ~/.ssh/id_ed25520',
+    'ls -la $HOME/.ssh',
+    'sudo cat /home/ai/.ssh/config',
+    'python3 -c "print(open(\'/home/ai/.ssh/known_hosts\').read())"',
+    'ssh vps2 uptime',
+    'ssh -V',
+    'cd /tmp && scp file host:/tmp',
+    'echo hi | sftp user@host',
+    'rsync -e ssh -a . host:/srv',
+    'git clone ssh://git@example.com/repo.git',
+    'GIT_SSH_COMMAND="ssh -i key" git fetch',
+    'git -c core.sshCommand=x fetch',
+    'ssh-add -l',
+    'ping vps2',
+])
+def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
+    assert proc.returncode == 2 and 'protect-ssh' in proc.stderr, command
+
+
+@pytest.mark.parametrize('command', [
+    'git push -u origin HEAD',
+    'ssh-keygen -q -t ed25519 -N "" -f /tmp/k',
+    'git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=/tmp/a verify-commit HEAD',
+    'apt-get install -y openssh-client',
+    'grep -n sshd_config docs/README.md',
+    'uv run --frozen python -m pytest tests/security -q',
+])
+def test_ssh_hook_lets_ordinary_work_through(command):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}})
+    assert proc.returncode == 0, (command, proc.stderr)
+
+
+@pytest.mark.parametrize('tool,tool_input,blocked', [
+    ('Read', {'file_path': '/home/ai/.ssh/id_ed25520'}, True),
+    ('Edit', {'file_path': '/home/ai/.ssh/config', 'old_string': 'a', 'new_string': 'b'}, True),
+    ('Grep', {'pattern': 'Host', 'path': '/home/ai/.ssh'}, True),
+    ('Glob', {'pattern': '**/id_ed25520'}, True),
+    ('Read', {'file_path': '/home/ai/dev/aizc/goal.md'}, False),
+    ('Edit', {'file_path': '/home/ai/dev/aizc/docs/40_AUTONOMOUS_DEV_VM.md', 'old_string': 'x', 'new_string': '写到 .ssh 的说明'}, False),
+])
+def test_ssh_hook_checks_paths_of_file_tools_not_their_text(tool, tool_input, blocked):
+    proc = run_hook({'tool_name': tool, 'tool_input': tool_input})
+    assert proc.returncode == (2 if blocked else 0), (tool, tool_input, proc.stderr)
+
+
+def test_ssh_hook_fails_closed_on_unreadable_input():
+    assert run_hook('不是 JSON').returncode == 2

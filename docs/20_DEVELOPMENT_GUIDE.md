@@ -10,7 +10,7 @@
 
 ## 2. 建仓与安全
 
-在独立空目录使用 Git。已有仓库先 `git status`，保留用户未提交内容；不开全局 destructive cleanup，不 `reset --hard`、不清除 home 文件、不自动切换系统 Python。不使用 sudo、修改磁盘/网络/系统代理，不自动推远端和公开发布。
+在独立空目录使用 Git。已有仓库先 `git status`，保留用户未提交内容；不开全局 destructive cleanup，不 `reset --hard`、不清除 home 文件、不自动切换系统 Python。需要时可以用 sudo 安装系统包（ADR-019），不修改磁盘、网络与系统代理设置；只推送工作分支（ADR-015），不公开发布。
 
 所有依赖装入项目虚拟环境/沙箱。网络不可用时记录 BLOCKED，不伪造 lockfile/版本；真实模型测试默认关闭，开发先用可记录/可失败的 fake provider 验证控制流，生产门禁再要求真实 provider。
 

@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T22:01:05Z",
+  "created_at": "2026-11-29T22:08:00Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 13998296,
+  "total_bytes": 14005947,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -54,8 +54,8 @@
     },
     {
       "path": "START_HERE.md",
-      "bytes": 5596,
-      "sha256": "1707480a61c6df5615a99305cc52ba3c1e776bcd767d0e73adfafee402c40f5e"
+      "bytes": 5680,
+      "sha256": "ace730daca705ca99b9d2706602f364e93cd96dce03876a188b8d3f6879d7a29"
     },
     {
       "path": "connector/zhicang_connector.py",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
-      "bytes": 7236,
-      "sha256": "d66cf0b37fc158a7efcd8631f2078f354427c9afd9bf8750f058ca28d51bb7ca"
+      "bytes": 7341,
+      "sha256": "a0943515d8c19e1a9af9b0b16ab96bd73f0ba614b52ccd93129ee93b1c904659"
     },
     {
       "path": "docs/18_TEST_PLAN.md",
@@ -729,8 +729,8 @@
     },
     {
       "path": "docs/20_DEVELOPMENT_GUIDE.md",
-      "bytes": 6204,
-      "sha256": "7ed3970d5df72541da231a2b57395a5b2aea085b9c1a3ab90772e356aac08ed3"
+      "bytes": 6274,
+      "sha256": "7aeeecf809e546e9085e84a3b595032a7e0193958410ec8c04d0ea37e99837c7"
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 43155,
-      "sha256": "a6a426ffe0592f908e7808990bf83c069d394da5c401e6481a5ca6d46b422119"
+      "bytes": 46522,
+      "sha256": "e519ce425ab70509758129e33d1bb495f2a1d6c95cbac54e44222973b5500749"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -774,8 +774,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 15308,
-      "sha256": "104caf37044cbf7cf59bfc9e8846a44c1dd96710d80a4bfa51984aad572ed070"
+      "bytes": 15771,
+      "sha256": "18689cbbe5ff5fb8b847adc5ee32e6e02f104a2d7fb4ad71389e6cb10c90aa65"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -829,13 +829,13 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 11996,
-      "sha256": "c4165331c91584f3c50a8f09bc4961cab43a2b648b735fa1b3cfe8981b913179"
+      "bytes": 12719,
+      "sha256": "0bbbbc9833203ed18174e9bc0aa07dcbc9500dc9137efcedad0e26c038dae4d8"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
-      "bytes": 25061,
-      "sha256": "11d00be1248545d230dde6c0d88e02bdd23035137df903b59f6408bfeb060575"
+      "bytes": 25352,
+      "sha256": "7c53e922497ea3a5f95bcd3ce0ffdee713d0d89411d8a5ac5dc08aaf1c27238c"
     },
     {
       "path": "fixtures/bookmarks.expected.json",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 8476,
-      "sha256": "c322396c37654453a308d133842787e457fd2365c24aa25d42302c24b19b6ccb"
+      "bytes": 11024,
+      "sha256": "9e743c51cd38cfae70749eb529e4be65c7a05fc32b5764323a3b86bd51b49ac5"
     },
     {
       "path": "validation/test_http_probe.py",
