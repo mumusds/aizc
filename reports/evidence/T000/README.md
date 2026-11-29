@@ -58,3 +58,28 @@
 ## 补充（同日，用户确认环境版本之后）
 - Node：在默认的 Node 26.8.1 上，`npm ci`（关闭 engine-strict）、`npm run check`、`npm test`、命令核心 145 条结果与 Node 24 相同，锁文件不变。唯一的阻碍是 engines 的上限 `<25`，已改为 `>=24.11.0`；生产与 CI 仍按 `.nvmrc` 用 24 LTS，`@types/node` 固定在 24。
 - main 保护：私有仓库在免费套餐下用不了分支保护与规则集（API 返回 403）。已在本机 `.git/hooks/pre-push` 拒绝推送或删除 main，演练结果：推 main 退出码 1、删 main 退出码 1、推工作分支放行。
+
+## 原始结果
+
+原始结果在 `reports/runtime/` 下，不进版本库（ADR-017）。`scripts/verify.py` 当时的 result.json 不记提交号；这些结果对应本文开头写的分支与父提交，运行时间见各 result.json 的 started_at。各文件的 SHA-256：
+
+```
+edc33befc80ccc1636b2d85af41b9c5f17ea86f4b9eb318406850a6da5462f8e  t000-final-db/junit-db.xml
+c506394a917da2d3142b11c41ef642e39196645939b77dfe28499cd55fdc84f0  t000-final-db/pytest-db.log
+30c994bb4dee38ad5a35f6c5f173d9e4ed53a15dcc2edbd59d36a18346063eea  t000-final-db/result.json
+181ea60bc758db074b1ca987dabcc08266f64eed7ca5edbc9e8091b23b5e6b57  t000-final-design/junit-design.xml
+46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116  t000-final-design/pytest-design.log
+4146acf142158f9a29a552131bb3028b5e7fec2dd4d40b59773df2633de46755  t000-final-design/result.json
+21966be335811486c131e10e0fc4bd0e2ee5b295cb8e79a6e8713e128423406b  t000-final-docs/junit-docs.xml
+b968907e4bc24aa49d325bc289569dc33540fac5a5950d4300f75d9e32d946b9  t000-final-docs/pytest-docs.log
+1efe0d30237287dad6344e0bae1807811433d41790947ce0c0a7023351d69d2a  t000-final-docs/result.json
+dbc4ba50c0653734d9a923e45fbc2261136bbb7982d51d763a7cf67f6a50cdf3  t000-final-manifest/result.json
+4c68d12b91c3f820869cc6878c70279851e0f74406e9d5f41d8cb228df5a4b91  t000-final-prototype/junit-prototype.xml
+f0bbc0576f3536f4a9c0c0f48474f687b7cc5f2f4787279e1121fe451e09494a  t000-final-prototype/pytest-prototype.log
+285fb2ab735cf00510db2f3a588ebc0b6ef74719516014ac25ce82c2ac0e14e1  t000-final-prototype/result.json
+0f1d5871590fd81e79de7546345498c959ed6b63b5b5f8ac9c95b13b7673cda4  t000-final-reference/junit-reference.xml
+02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0  t000-final-reference/pytest-reference.log
+e111644c67b410c84eb7b85918e3ee2ade110db6379224cbf0e73226b20c11dc  t000-final-reference/result.json
+```
+
+`t000-final-*` 以外的同名前缀目录（t000-db、t000-docs 等）是修正前的中间运行，不作为通过的证据。
