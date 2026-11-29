@@ -226,6 +226,26 @@ def test_milestone_fields_beyond_approval_are_authority_content(repo, keys):
     assert any('没有由签名人签名' in v for v in repo.check().violations)
 
 
+@pytest.mark.skipif(not shutil.which('gpg'), reason='需要 gpg')
+def test_a_trusted_openpgp_signature_is_not_an_approver_signature(repo, keys, tmp_path, monkeypatch):
+    """git 按签名本身的格式选验签后端：本机信任的 OpenPGP 签名会让 verify-commit 返回 0，但它不是签名人文件里的 SSH 密钥（PR #7 审核 R2-05）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    home = tmp_path / 'gnupg'
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv('GNUPGHOME', str(home))
+    repo.env['GNUPGHOME'] = str(home)
+    subprocess.run(['gpg', '--batch', '--passphrase', '', '--quick-gen-key', 'agent <agent@vm.invalid>', 'ed25519', 'sign', 'never'],
+                   check=True, capture_output=True, env=repo.env)
+    fpr = next(ln.split(':')[9] for ln in subprocess.run(['gpg', '--list-secret-keys', '--with-colons'], check=True, capture_output=True,
+                                                          text=True, env=repo.env).stdout.splitlines() if ln.startswith('fpr'))
+    repo.write('.ai/approvals.json', {**APPROVALS, 'public_deployment': True})
+    repo.git('add', '-A')
+    repo.git('-c', 'gpg.format=openpgp', '-c', f'user.signingkey={fpr}', 'commit', '-q', '-S', '-m', 'agent approves with gpg')
+    assert subprocess.run(['git', 'verify-commit', 'HEAD'], cwd=repo.path, env=repo.env, capture_output=True).returncode == 0
+    report = repo.check()
+    assert any('没有由签名人签名' in v for v in report.violations) and report.approvals['public_deployment'] is False
+
+
 def test_malformed_approval_fields_are_rejected(repo):
     cp = checkpoints()
     cp['milestones'][0]['approved_at'] = '明天'

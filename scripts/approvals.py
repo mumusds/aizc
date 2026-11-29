@@ -131,14 +131,26 @@ class Git:
         return self.run('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
 
     def verified(self, sha: str, approvers_text: str | None) -> bool:
-        if not signer_lines(approvers_text):
+        """提交带 SSH 签名，签名有效，且签名密钥的指纹在签名人名单里。
+
+        只看 verify-commit 的退出码不够：git 按签名本身的格式选择验签后端，本机信任的 OpenPGP 签名也会通过（审核 R2-05）。
+        """
+        allowed_lines = signer_lines(approvers_text)
+        if not allowed_lines:
+            return False
+        raw = self.run('cat-file', 'commit', sha, check=False).stdout
+        header = raw.split('\n\n', 1)[0]
+        if '\ngpgsig -----BEGIN SSH SIGNATURE-----' not in '\n' + header:
             return False
         with tempfile.NamedTemporaryFile('w', suffix='.allowed_signers', delete=False, encoding='utf-8') as fh:
-            fh.write('\n'.join(signer_lines(approvers_text)) + '\n')
+            fh.write('\n'.join(allowed_lines) + '\n')
             allowed = fh.name
         try:
-            return self.run('-c', 'gpg.format=ssh', '-c', f'gpg.ssh.allowedSignersFile={allowed}', 'verify-commit', sha,
-                            check=False).returncode == 0
+            config = ['-c', 'gpg.format=ssh', '-c', f'gpg.ssh.allowedSignersFile={allowed}']
+            if self.run(*config, 'verify-commit', sha, check=False).returncode != 0:
+                return False
+            status, _, signer = self.run(*config, 'log', '-1', '--format=%G?%x00%GF', sha, check=False).stdout.strip().partition('\0')
+            return status == 'G' and signer in fingerprints('\n'.join(allowed_lines))
         finally:
             os.unlink(allowed)
 
