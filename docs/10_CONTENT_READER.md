@@ -30,9 +30,9 @@ Markdown 与安全阅读 DOM 从 Canonical 生成，渲染模板改变无需再�
 
 ## 4. AI 结构操作白名单
 
-AI 输入是有限长度 block 摘要+ID，输出 `prompts/structure.md` 指定的操作 Schema。允许：将明显标题块标为 heading 并指定层级；合并被换行误拆的相邻段落；给不确定推广块提出 exclude/fold 建议；识别列表边界。禁止：替换正文 text、修改数值/否定词/代码/链接、重排论证顺序、为原文编写新结论。
+AI 输入是有限长度 block 摘要+ID，输出 `prompts/structure.md` 指定的操作 Schema。允许的只有 `contracts/structure_ops.schema.json` 里的五种：set_heading（将明显标题块标为 heading 并指定层级）、merge_adjacent（合并被换行误拆的相邻段落）、fold 与 exclude_suggestion（对不确定的推广块提出折叠或排除建议）、set_code_language（只改代码块的语言标注）。禁止：替换正文 text、修改数值/否定词/代码/链接、重排论证顺序、为原文编写新结论。
 
-代码/表格/公式/引用先冻结。应用操作后核对：冻结块哈希不变、非排除正文文本守恒、块覆盖完整、链接映射保留、无重复/悬空引用。保真失败回退规则版本，而不是多问模型几次“保证原文准确”。
+代码、表格、公式三种块（code、table、math）先冻结，见 [代码块保真](36_CODE_BLOCK_FIDELITY.md) 第 4 节。应用操作后核对：冻结块哈希不变、非排除正文文本守恒、块覆盖完整、链接映射保留、无重复/悬空引用。保真失败回退规则版本，而不是多问模型几次“保证原文准确”。
 
 ## 5. 质量度量
 
@@ -73,6 +73,6 @@ Markdown：用真正 Markdown parser，不用 regex 全文换标题；禁用内�
 
 **表格文档**：XLSX 与 CSV 转成 AST 的表格块，每个工作表一个小节，保留表头；公式取计算结果并在块属性里标注；超过上限的表截断并在文首说明。
 
-**图片类型**：image 资源的“正文”是识别出的文字，作为一个带 `origin=ocr` 标记的段落块；阅读器同时显示原图。
+**图片类型**：image 资源的“正文”是识别出的文字。`contracts/content.schema.json` 里块的 origin 只有 locator 与 page，没有表示文字识别的标记；识别出的文字放在 image 块自己的 `text` 里，原图由同一块的 `attrs.artifact_id` 指向。阅读器同时显示原图。
 
 **密文类型**：secret 资源没有任何正文版本，阅读器不处理它。

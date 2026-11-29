@@ -111,6 +111,10 @@ def _post(url: str, body: dict, headers: dict, timeout: float, opener=None) -> t
         return status, {}
 
 
+CHECK_MODEL_OK = '模型：可用'
+CHECK_SERVER_OK = '服务器：可连接，令牌有效'
+
+
 class Connector:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -230,11 +234,11 @@ class Connector:
         report = []
         probe = {'messages': [{'role': 'user', 'content': 'ping'}], 'max_tokens': 8}
         result = self.call_model(probe)
-        report.append('模型：可用' if result['status'] == 'ok' else f"模型：不可用（{result['error_code']}）")
+        report.append(CHECK_MODEL_OK if result['status'] == 'ok' else f"模型：不可用（{result['error_code']}）")
         try:
             old, self.cfg['wait_seconds'] = self.cfg['wait_seconds'], 0
             self.poll()
-            report.append('服务器：可连接，令牌有效')
+            report.append(CHECK_SERVER_OK)
         except Fatal as e:
             report.append(f'服务器：{e}')
         except Exception as e:
@@ -256,7 +260,8 @@ def main(argv=None) -> int:
         if args.check:
             report = connector.check()
             print('\n'.join(report))
-            return 0 if all('可用' in line or '有效' in line for line in report) else 1
+            # 按整行比对：子串判断会把“模型：不可用”也算成“可用”
+            return 0 if report == [CHECK_MODEL_OK, CHECK_SERVER_OK] else 1
         log.info('连接器已启动：模型 %s，服务器 %s', connector.cfg['model_name'], urllib.parse.urlsplit(connector.cfg['server_url']).hostname)
         connector.run(once=args.once)
         return 0

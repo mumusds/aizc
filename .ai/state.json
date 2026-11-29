@@ -8,5 +8,5 @@
   "iteration": 0,
   "completed_tasks": [],
   "blockers": [],
-  "next_action": "ADR-011 合同勘误已在分支 agent/adr-011-contract-erratum 完成并通过 docs、reference、design、db 四档；下一步执行 T000。"
+  "next_action": "ADR-011、ADR-012 勘误已在分支 agent/adr-011-contract-erratum 完成，docs、reference、design、db、prototype、manifest 六档通过；下一步执行 T000。"
 }

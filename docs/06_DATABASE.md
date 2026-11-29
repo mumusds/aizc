@@ -92,7 +92,7 @@ URL物理唯一约束采用`(workspace_id,url_hash)`避免长URL超过B-tree索�
 
 `search_chunks.chunk_key`必须包含source版本或元数据/user_revision：例如`body:<version_id>:<chunker_version>:0001`、`metadata:<revision>:0001`。否则新旧正文并存重建时会撞`(workspace_id,resource_id,chunk_key)`。激活版本时同事务切换可搜索的版本/元数据revision，不能同时返回过时chunk；旧块按版本保留或回收策略处理。
 
-`version_artifacts`登记AST图片与附件引用，`resources.source_artifact_id`、`content_versions.raw_artifact_id`、ingestion_items.asset_id、exports.artifact_id均计入GC活引用。永久删除先取消相关任务/处理nullable引用并清空current_version，事务中删除资源关联，再延迟GC；禁止仅扫描正文JSON推断图片无人使用。
+`version_artifacts`登记AST图片与附件引用，`resources.source_artifact_id`、`content_versions.raw_artifact_id`、ingestion_items.asset_id、exports.artifact_id、import_files.artifact_id均计入GC活引用。永久删除先取消相关任务/处理nullable引用并清空current_version，事务中删除资源关联，再延迟GC；禁止仅扫描正文JSON推断图片无人使用。
 
 jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_id)`复合外键和item非空时ingestion必须非空的CHECK。无ingestion的刷新任务可两者皆空，不允许混入其他批次的item。
 
@@ -100,7 +100,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 
 ## 9. 2.0 增补：45 张表
 
-建表脚本 `database/001_initial.sql` 在 2.0 扩充到 45 张表。2.0 时在 PostgreSQL 16.15 加 pgvector 0.8.7 上执行通过；2.1 勘误（[ADR-011](26_ADR.md)）后在 PostgreSQL 17.12 加 pgvector 0.8.7 上执行通过，`validation/test_database_live.py` 的 27 个用例检验隔离与约束。应用层的集成测试仍属于 T000 与 G3。
+建表脚本 `database/001_initial.sql` 在 2.0 扩充到 45 张表。2.0 时在 PostgreSQL 16.15 加 pgvector 0.8.7 上执行通过；2.1 勘误（[ADR-011](26_ADR.md)）后在 PostgreSQL 17.12 加 pgvector 0.8.7 上执行通过，`validation/test_database_live.py` 的 28 个用例检验隔离与约束，其中一个检查服务器是 PostgreSQL 17。应用层的集成测试仍属于 T000 与 G3。
 
 ### 9.1 类型与子类型
 
@@ -108,7 +108,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 
 待看是 `resources.read_later_at` 与 `read_later_done_at` 两列；提醒是 `reminders` 表，不引用 `resources`（2.1 起去掉了 `resource_id`）。它们不是类型，也互不相干。
 
-类型为 secret 的资源由 CHECK 约束强制：`ai_policy='disabled'`、没有正文版本、没有 AI 简介。
+类型为 secret 的资源，CHECK 约束只管到 `resources` 这一行自己的列：`ai_policy='disabled'`、`current_version_id` 为空、`ai_summary` 为空。它挡不住别的表（如 `content_versions`、`search_chunks`）里出现属于密文资源的行；密文不产生正文版本、不分块、不嵌入，由入库路径保证，并由 G6 的安全测试覆盖。
 
 ### 9.2 向量
 

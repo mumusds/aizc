@@ -99,6 +99,12 @@ def new_resource(c, ws, type_='article', title='t', **extra):
     return c.execute(f"INSERT INTO resources({','.join(cols)}) VALUES ({','.join(['%s'] * len(vals))}) RETURNING id", vals).fetchone()[0]
 
 
+def test_server_is_the_target_postgresql_version(db):
+    """G3 与 T000 要求在 PostgreSQL 17 上运行；在别的大版本上全部通过也不算数。"""
+    num = int(db['conn'].execute('show server_version_num').fetchone()[0])
+    assert num // 10000 == 17, f'需要 PostgreSQL 17，当前 server_version_num={num}'
+
+
 def test_migration_creates_all_tables_with_forced_rls(db):
     rows = db['conn'].execute("""select c.relname, c.relrowsecurity, c.relforcerowsecurity from pg_class c
         join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind='r'""").fetchall()

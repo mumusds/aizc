@@ -42,7 +42,7 @@ RETURNING j.*;
 
 ## 5. 数据访问
 
-SQLAlchemy 事务单元与领域用例边界一致；Alembic 管迁移。字段赋值白名单，防 mass assignment 修改 stars/owner/scopes。列表 keyset 分页，max limit=100。错误转中文安全提示，日志保留 trace_id。
+SQLAlchemy 事务单元与领域用例边界一致；Alembic 管迁移。字段赋值白名单，防 mass assignment 修改 stars/owner/scopes。列表 keyset 分页；`limit` 默认 30、最大 100。例外以 OpenAPI 为准：adminUsage 默认 100、最大 500；adminListAudit 默认 50、最大 200；listRelatedResources 默认 8、最大 30，不分页；搜索请求体里的 limit 默认 10、最大 100。错误转中文安全提示，日志保留 trace_id。
 
 测试必须使用 PostgreSQL，而不是 SQLite 模拟 RLS、pgvector、SKIP LOCKED、复合 FK。本文 SQL 在本包中只有静态审查；真实并发验证是 release gate。
 

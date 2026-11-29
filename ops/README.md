@@ -3,17 +3,18 @@
 | 文件 | 用途 |
 |---|---|
 | `compose.infra.yaml` | 只起一个开发用的数据库 |
-| `compose.production.template.yaml` | 生产拓扑：caddy、api、worker、db、embed、ocr、egress |
+| `compose.production.template.yaml` | 生产拓扑：caddy、api、worker、db、embed、ocr、egress，另有一次性的 migrate 任务 |
 | `Caddyfile` | 反向代理与自动 HTTPS |
 | `.env.example` | 环境变量示例 |
 
-这些是待实现产品的拓扑合同，不是成品安装器。它们通过了 YAML 语法与危险默认值的静态检查（数据库不映射到公网、镜像必须显式指定），**没有在开发包的制作环境里启动过**。`techvault serve`、`techvault worker`、`techvault migrate` 以及 embed、ocr、egress 三个镜像都要在开发中实现。
+这些是待实现产品的拓扑合同，不是成品安装器。它们通过了静态检查（`validation/test_contracts.py`：只有 caddy 对外、全部容器非 root 与只读、api 与 worker 不在能出网的网络上）。2026-11-29 在本机用真实容器启动过 caddy 与 db，并用替身服务按 api 的配置验证了转发、内容安全策略、上传上限与 api 不能出网（ADR-012）；**整套拓扑没有完整启动过**。`techvault serve`、`techvault worker`、`techvault migrate` 以及 embed、ocr、egress 三个镜像都要在开发中实现。
 
 要点：
 
-- 对外只有 caddy 的 80 与 443。db、embed、ocr 只在内部网络；worker 没有入站端口，出站只经 egress。
+- 对外只有 caddy 的 80 与 443。能出网的只有 caddy（申请证书）与 egress；api、worker、db、embed、ocr 只在 internal 网络上，worker 的出站只经 egress。
 - 内部网络不等于抓取防护：egress 代理必须在域名解析之后校验目标地址，拒绝内网、回环、链路本地与云元数据地址，并且不信任环境变量里的代理设置。
-- 应用用运行角色连接数据库（非所有者、非超级用户、无 BYPASSRLS），不能复用 `db_admin_password`。迁移是用迁移角色执行的一次性任务。见 `database/roles.example.sql`。
+- 应用用运行角色连接数据库（非所有者、非超级用户、无 BYPASSRLS），不能复用 `db_admin_password`。迁移是用迁移角色执行的一次性任务（migrate，属于 ops profile）。见 `database/roles.example.sql`。
+- 全部容器不以 root 运行，所以密钥文件与 Caddy 的证书目录要交给容器里的用户，步骤见部署文档第 3、4 节。
 - 密钥文件放在 `ops/secrets/`，只在部署的机器上创建，不进版本库。开发包里没有任何真实密钥。
 - 发布门禁没有全部通过之前，不要对公网开放。
 

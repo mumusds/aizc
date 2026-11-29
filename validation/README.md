@@ -8,9 +8,11 @@ python scripts/verify.py --profile docs        # test_contracts.py、test_drift.
 python scripts/verify.py --profile reference   # test_reference*.py、test_http_probe.py、test_vault.py、test_connector.py
 python scripts/verify.py --profile design      # test_design.py（装了 Node 时还会运行 design/command-core.test.mjs）
 python scripts/verify.py --profile prototype   # test_prototype.py，需要 Playwright 与 Chromium 系浏览器
-python scripts/verify.py --profile db          # test_database_live.py，需要 PostgreSQL
+python scripts/verify.py --profile db          # test_database_live.py，需要 PostgreSQL 17（其他大版本判失败）
 python scripts/verify.py --profile release     # 现在一定是 BLOCKED
 ```
+
+每一档的日志、junit 与 result.json 写到 `reports/runtime/<run_id>/`，不进版本库。
 
 | 文件 | 内容 |
 |---|---|

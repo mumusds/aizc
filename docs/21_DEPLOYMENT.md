@@ -2,30 +2,33 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
-本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板：它们通过了语法与危险默认值的静态检查，**没有在本开发包的制作环境里实际启动过**。真正的部署演练是任务 T036 的内容。
+本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板。2026-11-29（ADR-012）在本机用真实容器启动过其中的 caddy 与 db，并用一个替身服务按 api 的配置验证了转发、内容安全策略、上传上限与“api 不能出网”；api、worker、embed、ocr、egress 的镜像还不存在，**整套拓扑没有完整启动过**。真正的部署演练是任务 T036 的内容。
 
 ## 1. 形态
 
 一台境外云主机，Docker Compose。
 
 ```
-互联网 ──443──► caddy ──► api ──► db（PostgreSQL 17 + pgvector + pg_trgm）
-                              ▲      ▲
-                  worker ─────┴──────┘
-                    ├──► embed（本机嵌入与重排）
-                    ├──► ocr（本机文字识别）
-                    └──► egress（抓取出口代理）──► 互联网
+互联网 ──443──► caddy ──web──► api ──data──► db（PostgreSQL 17 + pgvector + pg_trgm）
+                                │              ▲
+                                └──models──► embed（本机嵌入与重排；检索时算查询向量）
+                worker ──data──────────────────┘
+                  ├──models──► embed、ocr（本机文字识别）
+                  └──egress──► egress（抓取出口代理）──outbound──► 互联网
 使用者内网的连接器 ──443──► caddy ──► api（出站长轮询，服务器不主动连内网）
 ```
+
+线上的名字是 Compose 里的网络。只有 edge（caddy 所在，证书申请也走它）与 outbound（出口代理所在）不是 internal 网络。
 
 | 规定 | 说明 |
 |---|---|
 | 唯一对外端口是 443 | Caddy 自动申请与续期证书（[S24](30_SOURCES.md#s24)）；80 只用于跳转 |
 | 数据库不对外 | 只在内部网络，不映射端口 |
 | worker 没有入站端口 | 只主动连数据库、本机模型、出口代理 |
-| api 不直接访问互联网 | 抓取与模型调用都在 worker |
+| api 不直接访问互联网 | api 只在 internal 网络上：经 web 与 caddy 相连，经 data 连数据库，经 models 调本机的嵌入与重排（检索时要算查询向量）。抓取与生成类的模型调用都在 worker |
 | 抓取只经出口代理 | 代理在解析之后校验地址，拒绝内网、回环、链路本地、云元数据地址 |
-| 容器 | 非 root 用户、只读根文件系统、丢弃全部 capabilities、限制内存与进程数 |
+| 容器 | 全部非 root 用户、只读根文件系统、丢弃全部 capabilities、禁止提权（no-new-privileges）、限制内存与进程数。caddy 以 10001 用户运行，用容器内的 sysctl 放开低端口，不需要 NET_BIND_SERVICE；db 直接以镜像里的 postgres 用户启动 |
+| 迁移 | 一次性的 migrate 任务（Compose 的 ops profile），用迁移角色连接；运行中的 api 与 worker 拿不到迁移角色的凭据 |
 | 镜像 | 固定到摘要（digest），不用浮动标签 |
 
 ## 2. 主机规格
@@ -44,15 +47,29 @@
 2. 云主机安全组只放行 80、443 与你自己用的 SSH。
 3. 安装 Docker 与 Compose 插件。
 4. 时间同步开启（提醒依赖准确的时钟）。
+5. 建好 Caddy 存证书与 ACME 账号的目录，交给容器里的 10001 用户（Caddy 不以 root 运行，写不了 root 的目录）：
+
+   ```bash
+   sudo install -d -m 700 -o 10001 -g 10001 ops/state/caddy
+   ```
+
+6. 部署机的 Docker 客户端不要配置代理（`~/.docker/config.json` 里的 proxies）。它会把 HTTP_PROXY 注入每个容器，Caddy 的反向代理会跟随它，把发往 api 的请求送到代理去。2026-11-29 的验证就踩到过。
 
 ## 4. 配置
 
-复制 `ops/.env.example` 为 `ops/.env`，填写域名与镜像摘要。在 `ops/secrets/` 下创建（文件权限 600，不进版本库）：
+复制 `ops/.env.example` 为 `ops/.env`，填写域名与镜像摘要。在 `ops/secrets/` 下创建下面三个文件，不进版本库。Compose（非 swarm 模式）把密钥文件原样挂进容器，不支持改属主与权限，所以文件要交给容器里的用户、权限 0400：
 
 | 文件 | 内容 |
 |---|---|
-| `db_admin_password` | 数据库管理员密码，只用于初始化与迁移 |
-| `app_config.json` | 应用配置：运行角色的数据库连接串、服务端加密主密钥、初始化密钥、SMTP（可选）、对象存储路径 |
+| `db_admin_password` | 数据库引导超级用户 techvault_bootstrap 的密码，只用于建角色、扩展与授权。属主是数据库镜像里的 postgres 用户 |
+| `app_config.json` | 应用配置：运行角色的数据库连接串、服务端加密主密钥、初始化密钥、SMTP（可选）、对象存储路径。属主 10001 |
+| `migrator_config.json` | 迁移角色 techvault_migrator 的数据库连接串，只给 migrate 任务。属主 10001 |
+
+```bash
+docker run --rm "$POSTGRES_IMAGE" id -u postgres          # pgvector/pgvector:pg17 是 999
+sudo install -m 0400 -o 999 -g 999 db_admin_password ops/secrets/
+sudo install -m 0400 -o 10001 -g 10001 app_config.json migrator_config.json ops/secrets/
+```
 
 要点：
 
@@ -65,10 +82,12 @@
 
 ```bash
 cd ops
-docker compose -f compose.production.template.yaml --env-file .env config   # 先检查展开后的配置
+docker compose -f compose.production.template.yaml --env-file .env config --quiet   # 先检查展开后的配置
 docker compose -f compose.production.template.yaml --env-file .env up -d db
-docker compose … run --rm api techvault migrate                            # 用迁移角色
-docker compose … up -d
+# 以 techvault_bootstrap 执行 database/roles.example.sql 的前半部分：建两个角色与两个扩展
+docker compose -f compose.production.template.yaml --env-file .env --profile ops run --rm migrate   # 迁移角色执行迁移
+# 再执行 roles.example.sql 的授权部分（必须在建表之后）
+docker compose -f compose.production.template.yaml --env-file .env up -d    # migrate 属于 ops profile，不会随之启动
 curl -fsS https://你的域名/health/ready
 ```
 
@@ -87,7 +106,7 @@ Caddy 对长轮询路径（`/api/v1/connector/poll`）的读超时要大于 30 �
 ## 8. 升级与回滚
 
 1. 备份（见 [运维与备份](22_OPERATIONS_BACKUP.md)）。
-2. 拉取新镜像（按摘要），运行迁移，重启 api 与 worker。
+2. 拉取新镜像（按摘要），运行 migrate 任务，重启 api 与 worker。
 3. 迁移必须向前兼容一个版本：新代码能读旧结构，旧代码能在新结构上继续跑到重启完成。
 4. 回滚：换回旧镜像摘要并重启；涉及不可逆迁移的版本在发布说明里标明，回滚需要从备份恢复。
 

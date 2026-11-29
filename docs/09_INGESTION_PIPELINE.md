@@ -22,7 +22,7 @@ Ingestion 汇总：accepted/processing/completed/partial/failed/cancelled，由 
 
 job dedupe_key = stage + item_id + input_hash + pipeline_version。默认租约 90s，心跳 20s；领取时生成随机 lease_token，写回必须同 token 且未过期。任务最长允许时间因类型设定，超过后杀掉自己的子进程并记录。
 
-网络超时分 connect/read/total；HTTP 暂时错误最多 3 次，指数退避+抖动，尊重 Retry-After。403/401/验证码不无限重试。LLM JSON 格式修复最多 1 次；可能已经计费的超时记录为 cost_unknown，在配额中保守预留。
+网络超时分 connect/read/total；HTTP 暂时错误最多 3 次，指数退避+抖动，尊重 Retry-After。403/401/验证码不无限重试。模型输出格式不合法时最多请模型重出一次，仍不合法就整体丢弃，不做宽松解析；可能已经计费的超时记录为 cost_unknown，在配额中保守预留。
 
 ## 4. 产物与幂等
 

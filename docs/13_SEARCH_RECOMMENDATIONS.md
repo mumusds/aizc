@@ -4,7 +4,7 @@
 
 ## 1. 查询解释
 
-保留 query_original、query_rewrite、explicit_filters、inferred_filters。明确输入“最近三个月收藏”使用 captured_at，不解释成文章发布日期；“最近更新的项目”使用明确区分的 GitHub 推送/发布/本系统采样字段。时间基于用户时区计算，再转换 UTC 查询。
+保留 query_original、query_rewrite、explicit_filters、inferred_filters。明确输入“最近三个月收藏”按收藏时间过滤，用 `SearchFilters` 的 created_after、created_before，不解释成文章发布日期；“最近更新的项目”使用明确区分的 GitHub 推送/发布/本系统采样字段。时间基于用户时区计算，再转换 UTC 查询。
 
 短名称/URL 不调用 LLM 重写；复杂自然语言最多一次解释。UI 用 chip 展示推断条件，用户可一键撤销；“找不到”时先说明筛选范围，不自动扩大到未授权库或互联网。
 

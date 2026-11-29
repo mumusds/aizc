@@ -437,7 +437,7 @@ FOREIGN KEY(workspace_id,reminder_id) REFERENCES reminders(workspace_id,id) ON D
 FOREIGN KEY(workspace_id,channel_id) REFERENCES notification_channels(workspace_id,id) ON DELETE CASCADE
 );
 
--- 发给内网连接器的模型请求。request 含正文片段：完成或过期后由清理任务置空。
+-- 发给内网连接器的模型请求。request 含正文片段：succeeded、expired、cancelled 时由下面的 CHECK 强制为空；failed 的暂留，由 retention 任务清理。
 CREATE TABLE connector_requests (
 id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,

@@ -123,3 +123,23 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **影响的文件。** 合同：`database/001_initial.sql`、`database/roles.example.sql`、`contracts/openapi.yaml`（及 `contracts/openapi.json`）、`contracts/commands.json`（及 `design/commands.js`）、`contracts/enums.json`、`contracts/content.schema.json`、`contracts/vault-plaintext.schema.json`、`contracts/vectors/command_match.json`、`contracts/examples.json`、`contracts/requirements.json`、`tasks/BACKLOG.json`。文档：06、07、11、13、16、26、29、31、32、33、34、36、38、04 号文档，`database/README.md`，`prompts/answer.md`。验证：`validation/reference.py` 与三个测试文件，`scripts/gen_docs.py` 的表头。
 
 **这次没有处理的。** 通读报告里其余问题（部署模板里 api 能直接上网、caddy 与 db 没有加固、首页 HTML 拿不到 CSP，`Error.user_action` 与错误信封不一致，若干文档措辞）留待相关任务时按同一流程处理。
+
+## ADR-012｜部署模板加固与发布前的剩余勘误｜接受
+
+**背景。** ADR-011 留下的问题，2026-11-29 经用户授权一并处理。部署模板第一次用真实容器启动验证，又暴露出两个原有的错误。
+
+**决定。**
+
+1. **网络。** 新增 internal 网络 web，只连接 caddy 与 api；api 离开能出网的 edge。api 加入 models 网络，检索时调用本机的嵌入与重排（D15：搜索不依赖用户家里的机器）；生成类模型调用仍然只在 worker。能出网的只剩 caddy（申请证书）与出口代理。
+2. **容器全部非 root。** caddy 以 10001 用户运行，用容器内的 sysctl 放开低端口，不需要任何 capability；证书目录 ops/state/caddy 由部署者建好并交给 10001。db 直接以镜像里的 postgres 用户启动，根文件系统只读。Compose 在非 swarm 模式下不支持改密钥文件的属主，密钥文件按容器用户设属主、权限 0400（`docs/21_DEPLOYMENT.md` 第 4 节）。
+3. **迁移凭据分开。** 新增一次性的 migrate 服务（ops profile），只拿迁移角色的 `migrator_config`；运行中的 api 与 worker 拿不到它。
+4. **Caddyfile。** 原来 `try_files` 在指令顺序里排在 `reverse_proxy` 之前，所有 `/api/*` 请求都被改写成 `/index.html`，改用互斥的 `handle` 分流。前端静态页的内容安全策略由 Caddy 设置（它们不经过 api），接口响应不带这条。请求体上限改为 26 MiB：单个请求最多一个文件（25 MiB）加表单开销，原来的 100MB 既不是上传接口的真实上限，单位也与 MiB 不符。
+5. **tmpfs 写法。** 原模板五个服务的 `tmpfs: [/tmp:size=…,mode=1777]` 没加引号，YAML 在逗号处把它拆成两项，容器无法启动。全部加引号，静态测试检查每一项都是绝对路径。
+6. **工具。** 参考连接器的 `--check` 原来用子串判断成功，“模型：不可用”也含“可用”，模型不可用时仍返回 0，改为整行比对。db 档加版本检查，不是 PostgreSQL 17 直接判失败（G3 的要求）。`scripts/verify.py` 的结果改写到 `reports/runtime/<run_id>/`，与 `goal.md` 的证据目录一致；文件清单跳过本机编程代理的 `.claude/` 配置，并按勘误后的内容重新生成 `MANIFEST.json`。
+7. **错误信封与文档措辞。** 模块合同里的错误字段对齐 OpenAPI 的 `Error`；二十余处文档措辞按“决定 > 合同 > 原型 > 文档”对齐，清单见变更记录。
+
+**验证。** caddy 与 db 用真实容器启动（caddy 2.11.9，pgvector/pgvector:pg17）：两个容器的进程都不是 root，有效 capabilities 为零，NoNewPrivs 为 1，根文件系统只读；静态页带内容安全策略，`/api/*` 与 `/health/*` 到达 api 且不带这条；正好 26 MiB 的请求放行，28 MB 返回 413；按 api 配置启动的替身服务访问外网报网络不可达。应用与本机模型的镜像还不存在，整套拓扑没有完整启动过。
+
+**代价。** 部署多了两步手工准备（证书目录与密钥文件的属主）。部署机的 Docker 客户端不能配置代理，否则代理变量会被注入容器、Caddy 会把转发给 api 的请求送到代理。
+
+**影响的文件。** `ops/compose.production.template.yaml`、`ops/Caddyfile`、`ops/README.md`、`ops/.env.example`、`.gitignore`、`connector/zhicang_connector.py`、`scripts/verify.py`、`MANIFEST.json`、`validation/` 下三个测试文件与 `validation/README.md`，以及部署、架构、数据库、风险等文档。

@@ -377,13 +377,25 @@ def test_ops_templates_parse_and_expose_only_the_proxy():
     prod = yaml.safe_load(read('ops/compose.production.template.yaml'))
     public = [n for n, s in prod['services'].items() if s.get('ports')]
     assert public == ['caddy'], public
-    assert set(prod['services']) == {'caddy', 'db', 'api', 'worker', 'embed', 'ocr', 'egress'}
-    for name in ('api', 'worker', 'embed', 'ocr', 'egress'):
-        svc = prod['services'][name]
-        assert svc['read_only'] is True and svc['cap_drop'] == ['ALL'] and svc['user'] == '10001:10001', name
-    assert 'outbound' not in prod['services']['worker']['networks'] and 'edge' not in prod['services']['worker']['networks']
-    for net in ('data', 'models', 'egress'):
-        assert prod['networks'][net] == {'internal': True}
+    assert set(prod['services']) == {'caddy', 'db', 'migrate', 'api', 'worker', 'embed', 'ocr', 'egress'}
+    for name, svc in prod['services'].items():  # 全部容器：非 root、只读根文件系统、丢弃全部 capabilities（docs/21 第 1 节，ADR-012）
+        assert svc['read_only'] is True and svc['cap_drop'] == ['ALL'] and svc['security_opt'] == ['no-new-privileges:true'], name
+        assert svc['user'] not in (None, 'root', '0', '0:0') and 'cap_add' not in svc and 'privileged' not in svc, name
+        assert all(entry.startswith('/') for entry in svc.get('tmpfs', [])), (name, svc.get('tmpfs'))  # 未加引号的 tmpfs 会在逗号处被拆开
+    for name in ('api', 'worker', 'embed', 'ocr', 'egress', 'migrate'):
+        assert prod['services'][name]['user'] == '10001:10001', name
+    online = {'edge', 'outbound'}  # 只有这两个网络不是 internal
+    assert {n for n, cfg in prod['networks'].items() if cfg != {'internal': True}} == online
+    assert set(prod['services']['caddy']['networks']) == {'edge', 'web'}
+    assert set(prod['services']['egress']['networks']) == {'egress', 'outbound'}
+    for name in ('api', 'worker', 'db', 'embed', 'ocr', 'migrate'):
+        assert not set(prod['services'][name]['networks']) & online, name  # api 与 worker 都不能直接访问互联网
+    assert prod['services']['migrate']['profiles'] == ['ops'] and prod['services']['migrate']['secrets'] == ['migrator_config']
+    assert 'app_config' not in prod['services']['migrate']['secrets'] and 'migrator_config' not in prod['services']['api']['secrets']
+    caddy = read('ops/Caddyfile')
+    assert 'handle /api/* {' in caddy and 'max_size 26MiB' in caddy, '不能让 try_files 把接口请求改写成 index.html'
+    static = caddy[caddy.index('\thandle {'):]
+    assert "Content-Security-Policy \"default-src 'self'; script-src 'self';" in static and "frame-ancestors 'none'" in static
 
 
 # ---------------------------------------------------------------- 文案目录

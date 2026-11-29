@@ -236,3 +236,13 @@ def test_connector_source_has_no_listening_socket_or_shell():
 def test_check_mode_reports_both_sides(fake):
     report = fake.connector().check()
     assert report == ['模型：可用', '服务器：可连接，令牌有效']
+
+
+@pytest.mark.parametrize('model_url,want', [(None, 0), ('http://127.0.0.1:1/v1', 1)])
+def test_check_mode_exit_code(fake, monkeypatch, model_url, want):
+    """--check 只有两边都正常时才返回 0；模型不可用时返回 1（以前“不可用”里含“可用”，被误判为成功）。"""
+    env = {'ZHICANG_SERVER_URL': f'http://127.0.0.1:{fake.port}', 'ZHICANG_CONNECTOR_TOKEN': fake.token,
+           'ZHICANG_MODEL_URL': model_url or f'http://127.0.0.1:{fake.port}/v1', 'ZHICANG_MODEL_NAME': 'local-test', 'ZHICANG_WAIT_SECONDS': '0'}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert zc.main(['--check']) == want
