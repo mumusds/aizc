@@ -335,7 +335,10 @@ def test_checkpoints_and_agent_state():
     assert {m['id'] for m in cp['milestones'] if m['checkpoint'] == 'hard'} == {'M1', 'M4', 'M7'}
     assert all(m['approved_at'] is None and m['approved_by'] is None for m in cp['milestones']), '批准只能由人填写'
     assert set(TASKS[t]['milestone'] for t in TASKS) == {m['id'] for m in cp['milestones']}
-    assert all(v is False for k, v in load('.ai/approvals.json').items() if k != 'notes')
+    approvals = load('.ai/approvals.json')
+    # merge_to_main 是人掌握的合并开关，人可以打开（ADR-015）；其余授权默认全部为否
+    assert isinstance(approvals['merge_to_main'], bool)
+    assert all(v is False for k, v in approvals.items() if k not in {'notes', 'merge_to_main'})
     # 代理状态必须与任务表一致，而不是停在开发包交付时的样子（ADR-014）
     state = load('.ai/state.json')
     done = sorted(t for t in TASKS if TASKS[t]['status'] == 'done')

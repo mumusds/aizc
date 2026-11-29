@@ -85,7 +85,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 | D22 | 发现与收藏分离 | 文章中提到的项目默认进入发现库（library_state=discovered），不自动收藏；/开源 命令显式要求时才全部收藏。 | `docs/09_INGESTION_PIPELINE.md` |
 | D23 | 导入 | 网页端 /导入 支持文件与文件夹；大目录用命令行工具分批、断点续传导入。支持 Obsidian 仓库、印象笔记导出目录、浏览器书签文件、链接清单。Markdown 引用的本地图片随文档上传并改写引用。 | `docs/35_IMPORT_CLI.md` |
 | D24 | 设计系统与产品名 | design/tokens.css 与 contracts/design-tokens.json 是视觉事实源；design/ 下的三个可用原型（网页端、浏览器扩展、管理后台，清单见 design/pages.json）是界面与交互的验收基准。实现的界面必须使用同一套令牌，结构、文案与操作结果以原型为准。产品全名是“知藏 — AI 智能知识收藏系统”，界面标题与文档标题都这样写；首页口号是“随手存，随时找。” | `docs/39_DESIGN_SYSTEM.md` |
-| D25 | 自主开发边界 | 开发由 AI 编程代理在专用虚拟机内以全自动模式执行。虚拟机内不放生产凭据与真实私人数据；代理只能推送到工作分支；合并与部署由人完成；里程碑检查点由 .ai/checkpoints.json 控制。 | `docs/40_AUTONOMOUS_DEV_VM.md`、`goal.md`、`AGENTS.md` |
+| D25 | 自主开发边界 | 开发由 AI 编程代理在专用虚拟机内以全自动模式执行。虚拟机内不放生产凭据与真实私人数据；代理只推送工作分支，不直接推送主分支；人在 .ai/approvals.json 打开 merge_to_main 后，代理按 docs/40 的条件经 PR 合并，开关关着时由人合并；部署由人完成；里程碑检查点由 .ai/checkpoints.json 控制。 | `docs/40_AUTONOMOUS_DEV_VM.md`、`goal.md`、`AGENTS.md` |
 | D26 | 管理后台范围 | V1 管理后台包含：总览、用户与邀请、工作区与用量配额、任务队列、模型与连接器、审计日志、系统设置。管理员只能看到运行元数据，看不到任何工作区的正文、备注与保险箱内容。 | `docs/38_ADMIN_CONSOLE.md` |
 | D27 | 提醒通知通道 | 提醒通过应用内通知、邮件、用户配置的 webhook（机器人回调地址）发送。浏览器推送为可选增强，不作为 V1 验收条件。 | `docs/33_REMINDERS_READ_LATER.md` |
 | D28 | 范围冻结 | V1 范围以 contracts/requirements.json 中 release=V1 的条目为准。开发中发现的新想法记入 tasks/IDEAS.md，不得直接实现。 | `goal.md` |
@@ -192,3 +192,24 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **代价。** 状态检查从“固定值”变成“一致性”，代理改错状态时依然会被拦住，但不再能证明“规格包从未被动过”；这一点由 Git 历史与 manifest 档承担。
 
 **影响的文件。** `validation/test_contracts.py`、`scripts/verify.py`、`docs/04_ARCHITECTURE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-015｜由代理合并 PR｜接受
+
+**背景。** D25 原来规定代理只推送工作分支，合并与部署都由人做。2026-11-29 用户决定开发期间由 AI 合并 PR，并明确批准修改这条锁定决定。同一天核实：仓库是 GitHub 免费套餐的私有仓库，服务端的分支保护与规则集都用不了（接口返回 403），用户打算以后升级。
+
+**选项。** 一是保持原样，每个 PR 等人合并，人成了每个任务的瓶颈。二是代理直接推送主分支，没有审查点，也没有绑定验证过的提交。三是代理只经 PR 合并，合并前满足固定条件，总开关在人手里。
+
+**决定。** 取第三种。
+
+- D25 改为：代理只推送工作分支，不直接推送主分支；人在 `.ai/approvals.json` 打开 merge_to_main 后，代理按 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节的条件经 PR 合并；开关关着时由人合并；部署仍由人完成。
+- 合并条件：用合并提交保留原子提交；在 PR 的最新提交上本轮跑过各档验证与已建立的门禁，接上 CI 后 CI 也要通过；用 `--match-head-commit` 绑定验证过的提交；基于最新主分支；不越过未批准的硬检查点；PR 不夹带代理对授权与批准字段的改动。
+- `.ai/approvals.json` 仍只由人修改，代理不把 merge_to_main 改成 true。测试允许它为 true 或 false，其余四项照旧必须为否。
+- 主分支保护：升级以后设“只能经 PR 合并、禁止强推与删除、对管理员生效”，接上 CI 后加必需检查；在那之前用虚拟机里的 pre-push 钩子拦住推送与删除主分支。
+
+**代价。** 代理合并的 PR 没有人逐个审阅，问题要靠门禁与硬检查点发现。在服务端保护生效之前，令牌本身仍有越过这些条件的能力，约束靠规则与本机钩子。
+
+**迁移方式。** 用户在 `.ai/approvals.json` 把 merge_to_main 改为 true 之前，代理照旧开 PR 等人合并；本次的 PR #1、#2 由用户在对话中直接指示合并。
+
+**测试。** `validation/test_contracts.py` 检查 merge_to_main 是布尔值、其余授权为否；`validation/test_drift.py` 检查旧说法不再出现在任何文件里。
+
+**影响的文件。** `contracts/decisions.json`（D25）、`AGENTS.md`、`goal.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_drift.py`（修订过的决定加上 D25）。不新增接口、表、命令、类型、枚举值。

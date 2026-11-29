@@ -301,15 +301,20 @@
     {
       "id": "D25",
       "title": "自主开发边界",
-      "statement": "开发由 AI 编程代理在专用虚拟机内以全自动模式执行。虚拟机内不放生产凭据与真实私人数据；代理只能推送到工作分支；合并与部署由人完成；里程碑检查点由 .ai/checkpoints.json 控制。",
-      "rationale": "全自动模式下安全只能靠环境。",
+      "statement": "开发由 AI 编程代理在专用虚拟机内以全自动模式执行。虚拟机内不放生产凭据与真实私人数据；代理只推送工作分支，不直接推送主分支；人在 .ai/approvals.json 打开 merge_to_main 后，代理按 docs/40 的条件经 PR 合并，开关关着时由人合并；部署由人完成；里程碑检查点由 .ai/checkpoints.json 控制。",
+      "rationale": "全自动模式下安全只能靠环境。 2.1 修订（ADR-015）：用户 2026-11-29 决定由代理合并 PR；合并只经 PR，总开关在人手里。",
       "documents": [
         "docs/40_AUTONOMOUS_DEV_VM.md",
         "goal.md",
         "AGENTS.md"
       ],
-      "stale_phrases": [],
-      "locked_in": "2.0"
+      "stale_phrases": [
+        "合并与部署由人完成",
+        "必须经人合并",
+        "不合并主分支"
+      ],
+      "locked_in": "2.0",
+      "revised_in": "2.1"
     },
     {
       "id": "D26",
