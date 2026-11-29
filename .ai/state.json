@@ -15,9 +15,15 @@
     {
       "task": "T062",
       "since": "2026-11-29T21:22:00Z",
-      "reason": "PR #7 的 CI（run 46311734609）三个作业都没有开始：0 个步骤、没有分配 runner。原因写在检查注释里，代理的令牌没有 Checks 读权限，看不到；常见原因是私有仓库的 Actions 额度或计费。同样的步骤在全新克隆里本地全部通过。分支上有了红的 CI 之后，全局 ship-baseline 钩子拒绝再推送（审核 A7）。",
-      "needs": "人在 PR #7 的 Checks 页面看原因并处理，然后重新运行这次 CI；并决定是否按审核 A7 关闭 ship-baseline 钩子。"
+      "reason": "PR #7 的 CI 作业没有启动：GitHub 账号计费（作业注释：recent account payments have failed or your spending limit needs to be increased）。同样的步骤在全新克隆里本地全部通过。",
+      "needs": "人处理账号计费，然后重跑 CI。"
+    },
+    {
+      "task": "T062",
+      "since": "2026-11-29T23:40:00Z",
+      "reason": "PR #7 四轮审核加收口复核没有通过（高、中级 13、10、10、6、5 条，全部已修复，最后的修复 e6f6195 按规则没有再送审）。审核记录在 reports/evidence/T062/review.md。",
+      "needs": "PR #7 改的是护栏，由人决定合并，或授权再审一次 2d1b83d..e6f6195 的修复差异。"
     }
   ],
-  "next_action": "PR #7（分支 agent/t062-guardrails）做完四轮 Codex 审核：第 4 轮的 7 条已修复于 20abb03，四轮上限已到，是否合并或再审一轮由人决定（见 reports/evidence/T062/review.md 末尾）。CI 等人处理账号计费后重跑，通过后 T062 标 done。之后做第 3 步的任务表 ADR（人已决定：命令栏先能搜标题与原文；登录与账号并入 T061、令牌与设备并入 T015；T029、T053 前移到 M1；独立审计由 Codex 只读核对、人签名确认），再做 T018。T025 证据在 reports/evidence/T025/。"
+  "next_action": "等人处理 PR #7（合并或再审一次修复差异）与账号计费。之后做第 3 步的任务表 ADR（人已决定：命令栏先能搜标题与原文；登录与账号并入 T061、令牌与设备并入 T015；T029、T053 前移到 M1；独立审计由 Codex 只读核对、人签名确认；另统一 R062/T062 的验收措辞），按小 PR 拆开审核；再做 T018。"
 }

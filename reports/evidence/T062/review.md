@@ -93,3 +93,47 @@
 - **不是写法的问题，不换写法重做。** 高、中级意见的条数是 13、10、10、6，第 4 轮的意见集中在边角路径与第 3 轮修复留下的一处逻辑错误，没有一条与合同或设计前提冲突，也没有一条要求换掉“本机护栏留痕迹、服务端兜底”的整体做法。重写会重置四轮里已经修掉的 46 条，换来一批新的边角问题。
 - **第 4 轮的 7 条都已修复**（`20abb03`），高级问题先写了失败用例。修复之后没有再送 Codex 审核：四轮上限已到。
 - **交给人决定**：合并 PR #7，或者授权再审一轮（只审 `7245f41..20abb03` 的修复）。在 `20abb03` 上：docs 档 372 例、reference 364 例、design 50 例、manifest 全部 PASS；`run_gates.py --established` 的 G0、G1（网页 4 例、扩展 2 例）、G2（44 例）、G3（db 档与集成 37 例）、G6（26 例）全部 PASS；GitHub 上的 CI 仍因账号计费没有启动。
+- 原始结果（不入库，SHA-256，收口复核 C-05 要求补上）：四档是提交 `20abb03` 之前、内容相同的工作区跑的 `r4fix-*`，门禁是 `20abb03` 上干净工作区跑的 `r4-established`。
+
+```
+a640ad9e52fdfeda0d338999573eec4224498b44ca9e4176f55b36c300923b7b  r4-established/gates.json
+2e380488d718dbeeaad7d563c9018612ce01818b7aabfe23bfd99817e40441d2  r4fix-docs/result.json
+f642b0c4e111b8ab69fa57318d7495ed4642a86142a6fbbc922cc66f52570b5a  r4fix-reference/result.json
+e3ace8408a57827a0267afa26f6e470b2a0f8b3aa2b06a6dcba9e4194a551ae9  r4fix-design/result.json
+04dca91435b538721d3df6477b926657ed96f8b25133512390a2f75745ec894e  r4fix-manifest/result.json
+371d10cea09e6101b142ba8bdef02ed42224cc21e6b9450031630c1c1f3fd9b7  codex-review-20261129T230705Z-r4/review.json
+```
+
+## 收口复核（用户 2026-11-29 补充的规则：第 4 轮之后只审修复差异，不算新的一轮）
+
+- 审核的提交：`7245f41..2d1b83d`（第 4 轮的修复、审核记录、收口复核与合并分级的规则）
+- 结论：changes_requested；高 1、中 4、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261129T232617Z-rclosing/review.json`，SHA-256 `0f0a8a9839099bca1b7061fb3121dc21349abec6d57ade4e66475bf7b7b0ac39`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| C-01 | 高 | 硬检查点返工后永远出不了关：只认第一次写入报告的提交 | 成立：会卡死 M1 | 已修复 `e6f6195`：用最新一版报告；返工、重跑、更新报告后旧批准无效，人重新签名后出关；把旧写法放回去，新用例失败 |
+| C-02 | 中 | 运行期间工作区变了，命令行仍返回成功 | 成立 | 已修复 `e6f6195` |
+| C-03 | 中 | rsync 漏判 IPv6 主机，误拦守护进程写法 | 成立 | 已修复 `e6f6195` |
+| C-04 | 中 | pytest 启动失败被记成 NOT_RUN | 成立 | 已修复 `e6f6195` |
+| C-05 | 中 | 第 4 轮修复后的验证没有原始结果的路径与哈希 | 成立 | 已补在上一节与下面 |
+
+**后续待办**（不阻塞本 PR）：R062 与 T062 的验收仍写“更新 decisions.json 或 ADR”，与 goal.md 只认 ADR 不一致，交给第 3 步的任务表 ADR 统一措辞。
+
+**按规则的结论**：收口复核不通过，PR #7 不算审核通过；`e6f6195` 的修复按规则没有再送审。PR #7 是改护栏的 PR，本来就由人合并：是否合并、或者授权再审一次修复差异，由人决定。T062 记为受阻（另一个原因是 CI 因账号计费没有启动）。
+
+在 `e6f6195`、干净工作区上的验证（原始结果不入库）：
+
+```
+manifest PASS 285 个文件；docs PASS 380；reference PASS 364；design PASS 50
+run_gates.py --established：G0 PASS；G1 PASS（网页 4、扩展 2）；G2 PASS 44；G3 PASS（db 档、集成 37）；G6 PASS 26
+check_contract_adr.py --base origin/main：通过
+
+cec4b22a43b49d5bcd369eeef42b31a63d16f7d721c73253c720b1d575edb473  closing-established/gates.json
+f84607c37c000ac55369b5c8c2c51e6e680425f5b0830662f764d1a2edfb5f1c  closing-manifest/result.json
+a72a26cc7b5eb1f107067c7513516f0651be45492f625de96526f3add7a5dc0f  closing-docs/result.json
+3bd663323485e9ebc1b4a4af7f3d24339a4c64aba43682ddd9096fdec24e4859  closing-reference/result.json
+143fc615ef6853d40ed6a945c7c81d43b5c38943efab156e9775f009029a1bcf  closing-design/result.json
+```
+
+**教训**：五次审核的高、中级意见是 13、10、10、6、5，没有收敛。主要原因是这个 PR 太大（40 个文件、约 3600 行新增，其中脚本与测试约 2700 行），远超一次审核适合的 200–400 行；修复又不断带来新代码。以后的任务按小 PR 拆开审核。
