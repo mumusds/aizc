@@ -74,10 +74,12 @@ def same_code(root: Path, commit: str, target: str | None) -> bool:
 
 
 def report_commit(root: Path, milestone: str) -> str | None:
-    """第一次写入里程碑报告的提交；还没提交时为 None（与工作区比较）。"""
-    added = (git_out(root, 'log', '--reverse', '--diff-filter=A', '--format=%H', '--',
-                     f'reports/evidence/milestone-{milestone}.md') or '').split()
-    return added[0] if added else None
+    """最后一次写入或更新里程碑报告的提交；还没提交时为 None（与工作区比较）。
+
+    用最新的一版：硬检查点返工时，代理改代码、重跑门禁、更新报告，人对新版重新签名（收口复核 C-01）。
+    """
+    latest = (git_out(root, 'log', '-1', '--format=%H', '--', f'reports/evidence/milestone-{milestone}.md') or '').split()
+    return latest[0] if latest else None
 
 
 def approval_commit(root: Path, milestone: str, value: str) -> str | None:

@@ -223,7 +223,8 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
             report['changed_during_run'] = True
     report['finished_at'] = now()
     report['results'] = {gid: g['status'] for gid, g in report['gates'].items()}
-    report['ok'] = all(s == 'PASS' for s in report['results'].values())
+    # 运行期间提交号或工作区变了，整次运行就不是某一个代码状态的结果，不算通过（收口复核 C-02）
+    report['ok'] = all(s == 'PASS' for s in report['results'].values()) and not report['changed_during_run']
     (out / 'gates.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return report
 
@@ -284,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     for gid, gate in report['gates'].items():
         print(f"{gid:<4} {gate['status']:<8} {gate['reason']}")
+    if report['changed_during_run']:
+        print('运行期间提交号或工作区变了：这次结果不算通过，在干净、不变的工作区重跑', file=sys.stderr)
     print(f"结果：reports/runtime/{run_id}/gates.json（提交 {report['commit']}，工作区{'干净' if report['clean'] else '有改动'}）")
     if args.record:
         try:

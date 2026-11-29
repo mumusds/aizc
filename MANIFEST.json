@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T23:25:52Z",
+  "created_at": "2026-11-29T23:31:39Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14070151,
+  "total_bytes": 14073295,
   "files": [
     {
       "path": ".gitignore",
@@ -1299,8 +1299,8 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 11879,
-      "sha256": "d4c72ccf1f8cd27c5ccc345faa70c68a27e8ec5d8053e01be394a2080fbd253c"
+      "bytes": 12001,
+      "sha256": "2841065c3536c735e467fb774be0baf48fe910b3fc9ce6890a994d2c8ec99783"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1314,13 +1314,13 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 16393,
-      "sha256": "f5e0d52ae37032d36a3cc3295b79370aa96950b58921a4bcfa8dac41b5f2cda2"
+      "bytes": 16745,
+      "sha256": "e5e0e3bfc086e61c60618427e223a4555aa09a53a50c5155d88c91db1b21e588"
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 10669,
-      "sha256": "b17e9d895a58b81f337dc879b73502a5a524a4bfe993a95282014d3e4db8add9"
+      "bytes": 10782,
+      "sha256": "e3423012f270640fc660adf56a93cdac3b9312973fc370176d5c48aac330921d"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 42074,
-      "sha256": "03b414c62953fafe487ed86d1b8f32a85bb35f6724cc0c31508dcda103821bf5"
+      "bytes": 44631,
+      "sha256": "6105860a7cc0ac1b1a52f60c3dc2f84d6b57765ca646f5caa3672fd0362a0783"
     },
     {
       "path": "validation/test_http_probe.py",

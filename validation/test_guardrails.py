@@ -182,6 +182,9 @@ verify_script = load('verify')
     (3, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),
     (1, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, 'FAIL'),
     (5, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'NOT_RUN'),
+    (3, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 内部错误，没写出 junit（收口复核 C-04）
+    (4, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 参数错误
+    (0, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'NOT_RUN'),
     (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 3}, 'NOT_RUN'),
     (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 1}, 'PARTIAL'),
 ])
@@ -323,9 +326,13 @@ def test_a_tree_changed_during_the_run_cannot_become_evidence(gate_world):
     git('add', '-A')
     git('commit', '-q', '-m', 'world')
     report = gates_runner.run(gate_world, ['G8', 'G2'], gate_world / 'quality/gates.json', 'changing', env={})
-    assert report['changed_during_run'] is True
+    assert report['changed_during_run'] is True and report['ok'] is False  # 跨了两个代码状态，整次运行不算通过（收口复核 C-02）
     with pytest.raises(ValueError):
         gates_runner.record_milestone(gate_world, 'M0', report)
+    git('checkout', '-q', '--', 'ok/test_ok.py')
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', 'G8,G2',
+                           '--run-id', 'changing-cli'], capture_output=True, text=True)
+    assert proc.returncode != 0, proc.stdout
 
 
 def test_a_run_id_is_used_once(gate_world):
@@ -663,6 +670,26 @@ def test_an_approval_does_not_carry_over_to_code_changed_after_it(tmp_path):
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
 
 
+def test_rework_at_a_hard_checkpoint_can_be_approved_again(tmp_path):
+    """人在硬检查点要求返工：改代码、重跑门禁、更新报告之后，旧批准无效，重新签名批准后能出关（收口复核 C-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework requested by the owner\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（返工后）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gates and updated report')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'  # 旧批准不算
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1].update(approved_at='2026-12-02T10:00:00Z', approved_by='owner')
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner approves the reworked M1')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
 def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):
     """出关之后接着开发，当前提交的门禁结果不再套到已出关的里程碑上。"""
     root = hard_m1(tmp_path, change_code_before_approval=False)
@@ -732,8 +759,20 @@ def test_ssh_hook_blocks_rsync_to_a_remote_host(command, ssh_config):
 
 
 @pytest.mark.parametrize('command', [
+    'rsync -a . [2001:db8::1]:/srv/app',
+    'rsync -a . user@[2001:db8::7]:backup/',
+])
+def test_ssh_hook_blocks_rsync_to_an_ipv6_host(command, ssh_config):
+    """方括号里的 IPv6 主机同样默认走 SSH（收口复核 C-03）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+@pytest.mark.parametrize('command', [
     'rsync -a build/ dist/',
     'rsync -a ./src/ /tmp/copy/',
+    'rsync -a host::module/path /tmp/copy/',          # rsync 守护进程，不走 SSH（收口复核 C-03）
+    'rsync -a rsync://host/module/ /tmp/copy/',
 ])
 def test_ssh_hook_allows_local_rsync(command, ssh_config):
     proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)

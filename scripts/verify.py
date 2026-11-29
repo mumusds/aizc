@@ -90,11 +90,11 @@ def check_manifest() -> dict:
 def classify(returncode: int, counts: dict) -> str:
     """一档的结果。pytest 非零退出（中断、内部错误）一律不算通过，哪怕已写出的用例都通过（PR #7 审核 R4-02）。"""
     passed = counts['tests'] - counts['failures'] - counts['errors'] - counts['skipped']
-    if returncode == 5 or not counts['tests']:
+    if returncode == 5:  # pytest：没有收集到用例
         return 'NOT_RUN'
-    if returncode != 0 or counts['failures'] or counts['errors']:
+    if returncode != 0 or counts['failures'] or counts['errors']:  # 包括没写出 junit 的内部错误与参数错误（收口复核 C-04）
         return 'FAIL'
-    if passed == 0:
+    if not counts['tests'] or passed == 0:
         return 'NOT_RUN'
     if counts['skipped']:
         return 'PARTIAL'
