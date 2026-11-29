@@ -92,3 +92,34 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 <!-- END:decisions -->
 
 以后新增决定：在本文件追加一条 ADR（背景、选项、决定、代价、迁移方式、测试、影响的文件），再改合同。28 条锁定决定的修改需要人批准。
+
+## ADR-011｜2.1 合同勘误｜接受
+
+**背景。** 开工前通读规格（2026-11-29），发现机器合同之间、合同与锁定决定之间有十二处会直接卡住实现的矛盾。这次只让合同符合决定与文档的原意，不改 28 条锁定决定；规格版本仍是 2.1。
+
+**决定。**
+
+1. **提醒通知按轮去重。** `notifications` 加 `reminder_revision`，去重改为部分唯一索引 `notifications_dispatch_once`：同一提醒的同一轮（revision）在同一通道只发一次。原来的唯一约束让“稍后提醒”之后发不出第二次，还让每个工作区只能存一条导入或系统通知。通道被删除时它的投递记录一并删除；原来是置空，置空后会被当成应用内通知。
+2. **管理员的边界落到列上（D26）。** 八条 `instance_admin_read` 策略改为只对表的 owner（迁移角色）生效；应用经由八个只列元数据的 `admin_*` 视图读，视图上的触发器拒绝写入。原来整行可读，管理员读得到 `ingestions.raw_payload`、`connector_requests.request`、`ai_runs.result`、`jobs.payload`。重试与取消只经由 `admin_job_action(job_id, action)`：SECURITY DEFINER 函数，只允许 failed → queued 与 queued、retry_wait、running、blocked → cancelled，只改状态类字段，不对 PUBLIC 开放。原来管理员对任务只读，`adminRetryJob`、`adminCancelJob` 无法实现。`AdminJob.stage` 取 `jobs.payload` 里的 `stage`，没有时用 `type`。
+3. **令牌不能带 `instance:admin`。** `api_tokens` 加检查约束；`TokenInfo.scopes` 与 `TokenRequest` 一致。原来 `TokenInfo` 只列了 8 种权限，带保险箱权限的令牌列出时不符合合同。
+4. **命令注册表。** `links` 加入网址命令的别名（D05：英文名要能调出命令）。每个存入类命令写明不带内容时做什么（`empty_action`，取值见新增的 `empty_actions`），与原型的行为一致；`/备忘` 的方向改为存、取；`/网页` 的说明与 `accepts_files` 一致（txt、md）。命令向量新增三条。
+5. **正文来源加 `feed`。** `contracts/content.schema.json` 与 OpenAPI 的 `ContentDocument` 与枚举、建表脚本一致，订阅源抓来的文章能通过校验。
+6. **保险箱明文按字节限长。** 真正的上限是序列化后不超过 1,048,560 字节，密文因此不超过 1 MiB；`text` 的字符上限从 700,000 降到 262,144，只作粗筛。原来 70 万个汉字符合格式却存不进去。
+7. **R044、T044 的验收引用**改为实际存在的 `contracts/vectors/vault_envelope.json`。
+8. **检索块的定位字段。** `search_chunks` 加 `heading_path`、`parent_block_id`、`spans`（每个块内的字符区间，代码块另带行范围）；`chunker_version` 定义为分块器、tokenizer、词法分词 pipeline 的复合版本。原来 A05 要求的定位字段无处存放。
+9. **三个创建接口的幂等键。** `vault_items`、`reminders`、`import_sessions` 加 `idempotency_key` 与 `payload_hash`，保险箱按所有者唯一。原来这三个接口要求 Idempotency-Key，却没有地方记录。
+10. **回答的状态。** `SearchAnswer` 加 `status`：answered 至少带一条引用；no_evidence（收藏里没有依据）与 vault_only（问的是保险箱里的内容）不带引用。取值放进 `contracts/enums.json` 的 `answer_statuses`。原来至少一条引用是硬性的，提示词要求的“无答案”表达不出来。
+11. **冻结哈希不含代码块的语言标注。** `set_code_language` 是模型唯一能做的代码块改动；原来的哈希包含 `language`，改一次语言整个版本就会作废。参考实现新增 `frozen_hash`。
+12. **连接器凭令牌找到自己。** `model_connectors` 加 `connector_token_lookup` 策略：认证中间件把令牌哈希写进 `app.connector_token_hash`，只能查到对应的那一行，再按常规设置工作区。原来连接器请求没有工作区上下文，在强制行级安全下查不到自己。
+
+**考虑过的另一个做法。** 管理员边界可以保留整表只读，靠接口代码只取元数据列，同时改掉“数据库策略不放行”的说法。没有采用：D26 写死了管理员看不到内容，管理后台文档也承诺由数据库保证。
+
+**代价。** 建表脚本多了八个视图、两个函数、八个触发器。生产里迁移角色必须是表与视图的 owner；`vector` 不是受信任扩展，由数据库管理员预先建好两个扩展（见 `database/roles.example.sql`）。
+
+**迁移方式。** 还没有任何部署过的数据库，直接改 `database/001_initial.sql`，与 2.1 去掉 `reminders.resource_id` 的做法相同。第一次部署之后，表结构的修改一律追加新的迁移文件。
+
+**测试。** `validation/test_database_live.py` 从 20 个用例增加到 27 个，其中一个按生产的角色关系（owner 没有 BYPASSRLS）另建一个库重跑管理员路径；`validation/test_contracts.py` 新增枚举一致、英文名可调出、`empty_action` 必填、管理员视图与函数的静态检查；`validation/test_reference.py` 新增两个；`contracts/examples.json` 新增 7 个示例。
+
+**影响的文件。** 合同：`database/001_initial.sql`、`database/roles.example.sql`、`contracts/openapi.yaml`（及 `contracts/openapi.json`）、`contracts/commands.json`（及 `design/commands.js`）、`contracts/enums.json`、`contracts/content.schema.json`、`contracts/vault-plaintext.schema.json`、`contracts/vectors/command_match.json`、`contracts/examples.json`、`contracts/requirements.json`、`tasks/BACKLOG.json`。文档：06、07、11、13、16、26、29、31、32、33、34、36、38、04 号文档，`database/README.md`，`prompts/answer.md`。验证：`validation/reference.py` 与三个测试文件，`scripts/gen_docs.py` 的表头。
+
+**这次没有处理的。** 通读报告里其余问题（部署模板里 api 能直接上网、caddy 与 db 没有加固、首页 HTML 拿不到 CSP，`Error.user_action` 与错误信封不一致，若干文档措辞）留待相关任务时按同一流程处理。

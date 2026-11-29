@@ -6,7 +6,7 @@
 
 基路径 `/api/v1`，机器契约 `contracts/openapi.yaml`，JSON Schema 2020-12 语义。中文仅用于显示，JSON 字段保持英文。所有私有接口要求会话或 Bearer；Cookie 的状态修改需 CSRF 校验与 Origin 检查。工作区从身份得出，不接受伪造 workspace_id。
 
-Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`、`search:read`、`jobs:read`、`export:write`、`settings:admin`。不使用一个万能“AI API key”。只读、收藏写入、管理令牌分别创建；密钥只创建时显示一次。
+Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`、`search:read`、`jobs:read`、`export:write`、`settings:admin`、`vault:read`、`vault:write`、`reminder:read`、`reminder:write`、`import:write`、`usage:read`；`instance:admin` 只来自管理员的浏览器会话，数据库约束也不允许把它写进令牌。不使用一个万能“AI API key”。只读、收藏写入、管理令牌分别创建；密钥只创建时显示一次。
 
 错误统一：`{"error":{"code":"...","message":"中文安全提示","retryable":false,"trace_id":"...","details":{}}}`。401 未登录；403 无 scope；404 不存在或跨工作区；409 幂等冲突；412 revision 不匹配；413 超限；415 类型不支持；422 格式/业务校验失败；429 配额；503 暂不可用。不得将错误包装成 200。
 
@@ -27,7 +27,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 `source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
 
-返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。202 表示保存原输入与持久任务，不是提取完成。
+返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。
 
 `GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源。
 
@@ -60,7 +60,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 }
 ```
 
-显式 filters 优先，AI 不得扩展到调用者没授权的范围。mode=`keyword|hybrid`；answer=true 时仍先返回检索结果，回答可作为可选字段；无 provider 返回 degraded_reasons，不让搜索完全失败。
+显式 filters 优先，AI 不得扩展到调用者没授权的范围。mode=`keyword|hybrid`；answer=true 时仍先返回检索结果，回答可作为可选字段。回答带 `status`：`answered` 至少一条引用，`no_evidence`（收藏里没有依据）与 `vault_only`（问的是保险箱里的内容）不带引用；无 provider 返回 degraded_reasons，不让搜索完全失败。
 
 SearchHit 至少含 resource_id、title、resource_type、original_url、snippet、content_version_id、block_ids、rank_score、match_reasons。rank_score 不展示为概率百分比。回答 citation 包含 resource_id、version_id、block_id、quote、display_label；服务端验证 quote 确为指定版本的子串。
 

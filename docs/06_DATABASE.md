@@ -100,7 +100,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 
 ## 9. 2.0 增补：45 张表
 
-建表脚本 `database/001_initial.sql` 在 2.0 扩充到 45 张表。它在 PostgreSQL 16.15 加 pgvector 0.8.7 上实际执行通过（目标版本 17 上的验证属于 T000 与 G3）。`validation/test_database_live.py` 的 20 个用例检验隔离与约束。
+建表脚本 `database/001_initial.sql` 在 2.0 扩充到 45 张表。2.0 时在 PostgreSQL 16.15 加 pgvector 0.8.7 上执行通过；2.1 勘误（[ADR-011](26_ADR.md)）后在 PostgreSQL 17.12 加 pgvector 0.8.7 上执行通过，`validation/test_database_live.py` 的 27 个用例检验隔离与约束。应用层的集成测试仍属于 T000 与 G3。
 
 ### 9.1 类型与子类型
 
@@ -122,7 +122,9 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 | 工作区级 | 其余全部 | `workspace_id = current_setting('app.workspace_id')`，启用并强制行级安全 |
 | 工作区加所有者 | user_keys、vault_items | 另加 `owner_user_id = current_setting('app.user_id')` |
 
-管理接口使用第三个设置 `app.instance_admin`：只有 8 张运行元数据表有对它开放的只读策略，另有一条只允许写入实例级审计事件的策略。见 [管理后台](38_ADMIN_CONSOLE.md)。
+管理接口使用第三个设置 `app.instance_admin`。8 张运行元数据表上有只读策略，但只对表的 owner（迁移角色）生效；应用经由 8 个 `admin_*` 视图读，视图只列元数据列，经视图写入会被触发器拒绝。管理员对任务的重试与取消只能调用 `admin_job_action(job_id, action)`，它只改状态、次数、下次运行时间、租约与错误码。另有一条只允许写入实例级审计事件的策略。见 [管理后台](38_ADMIN_CONSOLE.md)。
+
+连接器协议的请求使用第四个设置 `app.connector_token_hash`：`model_connectors` 上的 `connector_token_lookup` 策略只放行令牌哈希相符的那一行，取得工作区后再设置 `app.workspace_id`。
 
 应用角色与迁移角色分离，示例在 `database/roles.example.sql`。应用角色不是表的所有者、没有 BYPASSRLS。
 
@@ -131,7 +133,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 下表由建表脚本生成。
 
 <!-- BEGIN:tables -->
-| 表 | 隔离方式 | 管理员可读（仅运行元数据） |
+| 表 | 隔离方式 | 管理员经 admin_ 视图可读（仅元数据列） |
 |---|---|---|
 | `schema_metadata` | 实例级 | — |
 | `workspaces` | 实例级 | — |
@@ -181,3 +183,11 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 
 共 45 张表。
 <!-- END:tables -->
+
+### 9.5 2.1 勘误补充的列（ADR-011）
+
+| 表 | 列 | 用途 |
+|---|---|---|
+| `notifications` | `reminder_revision` | 提醒通知按（提醒、revision、通道）去重，稍后提醒让 revision 加一，开始新的一轮；导入与系统通知不参与这个去重 |
+| `search_chunks` | `heading_path`、`parent_block_id`、`spans` | 引用定位：标题路径、被切开的代码或表格所属的原块、每个块内的字符区间（代码块另带行范围）。`chunker_version` 是分块器、tokenizer、词法分词 pipeline 的复合版本 |
+| `vault_items`、`reminders`、`import_sessions` | `idempotency_key`、`payload_hash` | 三个创建接口的 Idempotency-Key 与规范化请求体哈希；保险箱按所有者唯一，其余按工作区唯一 |

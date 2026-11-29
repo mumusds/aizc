@@ -99,6 +99,16 @@ def block_hash(block: dict) -> str:
     payload={k:block[k] for k in ('type','text','attrs')}
     return sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
+FROZEN_TYPES={'code','math','table'}
+
+def frozen_payload(block: dict) -> tuple:
+    """冻结块受保护的部分：类型、文字与除 language 以外的属性。language 只能经 set_code_language 改变，不算改动内容（ADR-011）。"""
+    attrs={k:v for k,v in block['attrs'].items() if not (block['type']=='code' and k=='language')}
+    return (block['type'],block['text'],json.dumps(attrs,ensure_ascii=False,sort_keys=True,separators=(',',':')))
+
+def frozen_hash(block: dict) -> str:
+    return sha256(json.dumps(frozen_payload(block),ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+
 def flatten_blocks(blocks: list[dict], max_depth: int=32, max_blocks: int=20000) -> list[dict]:
     """有界前序遍历；捕获嵌套技术块、超深结构与非法循环。"""
     output=[]; stack=[(b,0,frozenset()) for b in reversed(blocks)]
@@ -114,9 +124,8 @@ def flatten_blocks(blocks: list[dict], max_depth: int=32, max_blocks: int=20000)
 
 def validate_preservation(before: list[dict], after: list[dict]) -> bool:
     a_blocks=flatten_blocks(before);z_blocks=flatten_blocks(after)
-    frozen={'code','math','table'}
-    a=[(b['type'],b['text'],b['attrs']) for b in a_blocks if b['type'] in frozen]
-    z=[(b['type'],b['text'],b['attrs']) for b in z_blocks if b['type'] in frozen]
+    a=[frozen_hash(b) for b in a_blocks if b['type'] in FROZEN_TYPES]
+    z=[frozen_hash(b) for b in z_blocks if b['type'] in FROZEN_TYPES]
     if a!=z: return False
     # 容器text只保存自身文字，不复制children内容；这是Canonical AST约定。
     compact=lambda bs: re.sub(r'\s+','', ''.join(b['text'] for b in bs))

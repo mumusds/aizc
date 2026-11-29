@@ -1066,7 +1066,7 @@
     ],
     "gate": "G6",
     "task_id": "T044",
-    "acceptance": "服务器数据库与日志里没有任何保险箱明文与主密码；存入不需要输入主密码，查看需要；主密码可修改；恢复密钥可用；另一个用户（包括同工作区成员与实例管理员）读不到条目；contracts/vault-envelope.schema.json 的测试向量解密通过。",
+    "acceptance": "服务器数据库与日志里没有任何保险箱明文与主密码；存入不需要输入主密码，查看需要；主密码可修改；恢复密钥可用；另一个用户（包括同工作区成员与实例管理员）读不到条目；contracts/vectors/vault_envelope.json 的测试向量解密通过。",
     "status": "planned",
     "journeys": [
       "J14"

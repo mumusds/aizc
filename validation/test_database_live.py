@@ -18,6 +18,10 @@ R = Path(__file__).resolve().parents[1]
 SQL = (R / 'database/001_initial.sql').read_text(encoding='utf-8')
 IDENTITY = {'schema_metadata', 'workspaces', 'users', 'memberships', 'invites', 'instance_settings', 'sessions', 'api_tokens'}
 ADMIN_READ = {'jobs', 'ai_runs', 'usage_counters', 'audit_events', 'model_connectors', 'connector_requests', 'import_sessions', 'ingestions'}
+ADMIN_VIEWS = {f'admin_{t}' for t in ADMIN_READ}
+# 管理员视图里不得出现的列：任何可能带用户内容或凭据的字段（ADR-011）。
+CONTENT_COLUMNS = {'payload', 'raw_payload', 'request', 'result', 'input_hash', 'idempotency_key', 'payload_hash', 'token_hash',
+                   'lease_token', 'root_label', 'report', 'dedupe_key', 'resource_id', 'user_revision'}
 
 
 def _base_uri():
@@ -52,6 +56,7 @@ def db():
     conn.execute(f'CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS NOLOGIN')
     conn.execute(f'GRANT USAGE ON SCHEMA public TO {role}')
     conn.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}')
+    conn.execute(f'GRANT EXECUTE ON FUNCTION admin_job_action(uuid, text) TO {role}')  # 与 database/roles.example.sql 一致
     ids = {}
     for key in ('a', 'b'):
         ws = conn.execute("INSERT INTO workspaces(name) VALUES (%s) RETURNING id", (f'ws-{key}',)).fetchone()[0]
@@ -212,14 +217,64 @@ def test_admin_reads_operational_metadata_but_never_content(db):
         c.execute("INSERT INTO jobs(workspace_id,type,payload,dedupe_key) VALUES (%s,'fetch','{}',%s)", (ids['ws'], uuid.uuid4().hex))
         c.execute("INSERT INTO usage_counters VALUES (%s,'2026-11-01','resources_saved',3) ON CONFLICT DO NOTHING", (ids['ws'],))
     with As(db, admin=True) as c2:
-        assert c2.execute('select count(distinct workspace_id) from jobs').fetchone()[0] == 2
-        assert c2.execute('select count(distinct workspace_id) from usage_counters').fetchone()[0] == 2
+        # 管理员只能经由 admin_* 视图看到运行元数据
+        assert c2.execute('select count(distinct workspace_id) from admin_jobs').fetchone()[0] == 2
+        assert c2.execute('select count(distinct workspace_id) from admin_usage_counters').fetchone()[0] == 2
+        # 应用角色直接查这八张表是零行：八条管理员策略只对表的 owner 生效（ADR-011）
+        for table in sorted(ADMIN_READ):
+            assert c2.execute(f'select count(*) from {table}').fetchone()[0] == 0, table
         for table in ('resources', 'content_versions', 'search_chunks', 'chunk_embeddings', 'annotations',
                       'resource_sources', 'vault_items', 'user_keys', 'reminders', 'notifications', 'artifacts'):
             assert c2.execute(f'select count(*) from {table}').fetchone()[0] == 0, table
+        assert c2.execute("UPDATE jobs SET state='cancelled'").rowcount == 0  # 直接改表：一行也碰不到
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            c2.execute("UPDATE jobs SET state='cancelled'")  # 只读策略：改不了别的工作区的任务
             c2.execute("INSERT INTO jobs(workspace_id,type,payload,dedupe_key) VALUES (%s,'x','{}','k')", (a['ws'],))
+    with As(db, ws=a['ws']) as c2:  # 普通会话看不到管理员视图里的任何行
+        assert c2.execute('select count(*) from admin_jobs').fetchone()[0] == 0
+
+
+def test_admin_views_expose_only_metadata_columns(db):
+    c = db['conn']
+    views = {r[0] for r in c.execute("select table_name from information_schema.views where table_schema='public'")}
+    assert views == ADMIN_VIEWS
+    for view in sorted(ADMIN_VIEWS):
+        cols = {r[0] for r in c.execute("select column_name from information_schema.columns where table_name=%s", (view,))}
+        assert cols and not cols & CONTENT_COLUMNS, (view, cols & CONTENT_COLUMNS)
+
+
+def test_admin_views_are_read_only(db):
+    a = db['ids']['a']
+    with As(db, admin=True) as c:  # 视图里要有行，UPDATE 与 DELETE 才会走到行级触发器
+        assert c.execute('select count(*) from admin_jobs').fetchone()[0] > 0
+    for stmt, args in (("UPDATE admin_jobs SET state='cancelled'", ()), ("DELETE FROM admin_jobs", ()),
+                       ("INSERT INTO admin_ingestions(id,workspace_id,state) VALUES (gen_random_uuid(),%s,'accepted')", (a['ws'],))):
+        with As(db, admin=True) as c:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute(stmt, args)
+
+
+def test_admin_job_action_only_moves_state(db):
+    a = db['ids']['a']
+    c = db['conn']
+    queued = c.execute("INSERT INTO jobs(workspace_id,type,payload,dedupe_key) VALUES (%s,'fetch',%s,%s) RETURNING id",
+                       (a['ws'], '{"stage":"fetch","url":"https://private.example/a"}', uuid.uuid4().hex)).fetchone()[0]
+    failed = c.execute("INSERT INTO jobs(workspace_id,type,payload,dedupe_key,state,attempt,error_code) VALUES (%s,'fetch','{}',%s,'failed',3,'FETCH_TIMEOUT') RETURNING id",
+                       (a['ws'], uuid.uuid4().hex)).fetchone()[0]
+    with As(db, admin=True) as c2:
+        assert c2.execute("select id, state, stage from admin_job_action(%s,'cancel')", (queued,)).fetchone() == (queued, 'cancelled', 'fetch')
+        assert c2.execute("select state, attempt, error_code from admin_job_action(%s,'retry')", (failed,)).fetchone() == ('queued', 0, None)
+        assert c2.execute("select current_setting('app.workspace_id', true)").fetchone()[0] in (None, ''), '函数结束后工作区上下文必须复原'
+        assert c2.execute("select count(*) from admin_job_action(gen_random_uuid(),'cancel')").fetchone()[0] == 0
+        c2.execute('RESET ROLE')
+        assert c2.execute('select payload from jobs where id=%s', (queued,)).fetchone()[0] == {'stage': 'fetch', 'url': 'https://private.example/a'}
+    for action, ids, kwargs, error in (('retry', queued, {'admin': True}, psycopg.errors.ObjectNotInPrerequisiteState),   # 排队中的任务不能“重试”
+                                       ('delete', queued, {'admin': True}, psycopg.errors.InvalidParameterValue),
+                                       ('cancel', queued, {'ws': a['ws']}, psycopg.errors.InsufficientPrivilege)):        # 普通会话
+        with As(db, **kwargs) as c2:
+            with pytest.raises(error):
+                c2.execute('select * from admin_job_action(%s,%s)', (ids, action))
+    acl = c.execute("select coalesce(array_to_string(proacl, ','), '') from pg_proc where proname='admin_job_action'").fetchone()[0]
+    assert not any(entry.startswith('=') for entry in acl.split(',') if entry), f'PUBLIC 不应有执行权限：{acl}'
 
 
 def test_admin_update_of_foreign_job_affects_zero_rows(db):
@@ -326,9 +381,15 @@ def test_reminder_import_and_usage_constraints(db):
     c = db['conn']
     rid = c.execute("INSERT INTO reminders(workspace_id,user_id,content,remind_at,timezone,parse_method) VALUES (%s,%s,'续域名',now()+interval '1 day','Asia/Shanghai','rule') RETURNING id",
                     (a['ws'], a['u1'])).fetchone()[0]
-    c.execute("INSERT INTO notifications(workspace_id,user_id,reminder_id,source_type,title) VALUES (%s,%s,%s,'reminder','续域名')", (a['ws'], a['u1'], rid))
-    with pytest.raises(psycopg.errors.UniqueViolation):  # 同一提醒在同一通道只发一次
+    note = "INSERT INTO notifications(workspace_id,user_id,reminder_id,reminder_revision,source_type,title) VALUES (%s,%s,%s,%s,'reminder','续域名')"
+    c.execute(note, (a['ws'], a['u1'], rid, 1))
+    with pytest.raises(psycopg.errors.UniqueViolation):  # 同一提醒的同一轮在同一通道只发一次
+        c.execute(note, (a['ws'], a['u1'], rid, 1))
+    c.execute(note, (a['ws'], a['u1'], rid, 2))  # 稍后提醒：revision 加一，新的一轮可以再发
+    with pytest.raises(psycopg.errors.CheckViolation):  # 提醒通知必须带 revision
         c.execute("INSERT INTO notifications(workspace_id,user_id,reminder_id,source_type,title) VALUES (%s,%s,%s,'reminder','续域名')", (a['ws'], a['u1'], rid))
+    for _ in range(2):  # 导入与系统通知不受提醒去重约束，同一工作区可以有很多条
+        c.execute("INSERT INTO notifications(workspace_id,user_id,source_type,title) VALUES (%s,%s,'import','导入完成')", (a['ws'], a['u1']))
     with pytest.raises(psycopg.errors.NotNullViolation):  # 提醒必须有内容
         c.execute("INSERT INTO reminders(workspace_id,user_id,remind_at,timezone,parse_method) VALUES (%s,%s,now(),'UTC','explicit')", (a['ws'], a['u1']))
     with pytest.raises(psycopg.errors.CheckViolation):  # 只有空白也不行
@@ -349,8 +410,123 @@ def test_token_scopes_limited_to_contract(db):
     scopes = json.loads((R / 'contracts/enums.json').read_text(encoding='utf-8'))['scopes']
     a = db['ids']['a']
     c = db['conn']
+    token_scopes = [s for s in scopes if s != 'instance:admin']
     c.execute("INSERT INTO api_tokens(workspace_id,user_id,name,token_hash,scopes,expires_at) VALUES (%s,%s,'all',%s,%s,now()+interval '1 day')",
-              (a['ws'], a['u1'], uuid.uuid4().hex * 2, scopes))
+              (a['ws'], a['u1'], uuid.uuid4().hex * 2, token_scopes))
+    with pytest.raises(psycopg.errors.CheckViolation):  # instance:admin 不能授予令牌（ADR-011）
+        c.execute("INSERT INTO api_tokens(workspace_id,user_id,name,token_hash,scopes,expires_at) VALUES (%s,%s,'admin',%s,%s,now()+interval '1 day')",
+                  (a['ws'], a['u1'], uuid.uuid4().hex * 2, ['resource:read', 'instance:admin']))
     with pytest.raises(psycopg.errors.CheckViolation):
         c.execute("INSERT INTO api_tokens(workspace_id,user_id,name,token_hash,scopes,expires_at) VALUES (%s,%s,'bad',%s,%s,now()+interval '1 day')",
                   (a['ws'], a['u1'], uuid.uuid4().hex * 2, ['root:everything']))
+
+
+def test_connector_token_lookup_without_workspace_context(db):
+    """连接器请求只带令牌：只凭令牌哈希能查到自己那一个连接器，查不到别的（ADR-011）。"""
+    a, b = db['ids']['a'], db['ids']['b']
+    c = db['conn']
+    hashes = {}
+    for key, ids in (('a', a), ('b', b)):
+        hashes[key] = uuid.uuid4().hex * 2
+        c.execute("INSERT INTO model_connectors(workspace_id,name,token_hash,created_by) VALUES (%s,%s,%s,%s)",
+                  (ids['ws'], f'lookup-{key}', hashes[key], ids['u1']))
+    lookup = "select workspace_id, name from model_connectors"
+    with As(db) as c2:
+        c2.execute("select set_config('app.connector_token_hash', %s, true)", (hashes['a'],))
+        assert c2.execute(lookup).fetchall() == [(a['ws'], 'lookup-a')]
+        assert c2.execute("UPDATE model_connectors SET last_seen_at=now()").rowcount == 0  # 查找只读；写回要先设工作区上下文
+    with As(db) as c2:
+        c2.execute("select set_config('app.connector_token_hash', %s, true)", ('f' * 64,))
+        assert c2.execute(lookup).fetchall() == []
+    with As(db) as c2:
+        assert c2.execute(lookup).fetchall() == []
+
+
+def test_create_operations_store_idempotency_keys(db):
+    a = db['ids']['a']
+    c = db['conn']
+    reminder = "INSERT INTO reminders(workspace_id,user_id,content,remind_at,timezone,parse_method,idempotency_key,payload_hash) VALUES (%s,%s,'x',now(),'UTC','explicit',%s,%s)"
+    session = "INSERT INTO import_sessions(workspace_id,source_type,created_by,idempotency_key,payload_hash) VALUES (%s,'folder',%s,%s,%s)"
+    for stmt in (reminder, session):
+        c.execute(stmt, (a['ws'], a['u1'], 'idem-1', 'a' * 64))
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            c.execute(stmt, (a['ws'], a['u1'], 'idem-1', 'b' * 64))
+        with pytest.raises(psycopg.errors.CheckViolation):  # 键与请求体哈希必须同时存在
+            c.execute(stmt, (a['ws'], a['u1'], 'idem-2', None))
+    vault = "INSERT INTO vault_items(workspace_id,resource_id,owner_user_id,key_version,ciphertext,nonce,sealed_dek,idempotency_key,payload_hash) VALUES (%s,%s,%s,1,%s,%s,%s,'vk',%s)"
+    for user in (a['u1'], a['u2']):
+        c.execute("""INSERT INTO user_keys(workspace_id,owner_user_id,key_version,public_key,wrapped_private_key,recovery_wrapped_private_key,kdf)
+            VALUES (%s,%s,1,%s,'\\x01','\\x02','{"alg":"argon2id","salt":"AA==","opslimit":3,"memlimit":268435456}') ON CONFLICT DO NOTHING""",
+                  (a['ws'], user, b'\x00' * 32))
+        c.execute(vault, (a['ws'], new_resource(c, a['ws'], 'secret', ai_policy='disabled'), user, b'c' * 40, b'n' * 12, b's' * 80, 'a' * 64))  # 键按所有者唯一
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute(vault, (a['ws'], new_resource(c, a['ws'], 'secret', ai_policy='disabled'), a['u1'], b'c' * 40, b'n' * 12, b's' * 80, 'a' * 64))
+
+
+def test_search_chunk_locator_columns(db):
+    a = db['ids']['a']
+    c = db['conn']
+    res = new_resource(c, a['ws'], title='locator')
+    row = c.execute("""INSERT INTO search_chunks(workspace_id,resource_id,chunk_key,text_content,lexical_text,chunker_version,heading_path,parent_block_id,spans)
+        VALUES (%s,%s,'k-loc','x','x','c1',%s,'b_7',%s) RETURNING heading_path, spans""",
+                    (a['ws'], res, ['二、建表', '索引'], '[{"block_id":"b_7","start":0,"end":120,"line_start":1,"line_end":9}]')).fetchone()
+    assert row[0] == ['二、建表', '索引'] and row[1][0]['line_end'] == 9
+    assert c.execute("INSERT INTO search_chunks(workspace_id,resource_id,chunk_key,text_content,lexical_text,chunker_version) VALUES (%s,%s,'k-def','x','x','c1') RETURNING heading_path, spans",
+                     (a['ws'], res)).fetchone() == ([], [])
+    with pytest.raises(psycopg.errors.CheckViolation):
+        c.execute("INSERT INTO search_chunks(workspace_id,resource_id,chunk_key,text_content,lexical_text,chunker_version,spans) VALUES (%s,%s,'k-bad','x','x','c1','{}')",
+                  (a['ws'], res))
+
+
+def test_admin_path_with_non_superuser_owner(db):
+    """生产里表的 owner 是没有 BYPASSRLS 的迁移角色，管理员视图与任务函数靠 owner 自己的策略工作。
+    上面的用例用超级用户建表，超级用户绕过行级隔离，测不到这条路径，所以这里另建一个库按生产的角色关系重跑（ADR-011）。"""
+    base = _base_uri()
+    name = 'tvown_' + uuid.uuid4().hex[:8]
+    owner, app = name + '_mig', name + '_app'
+    with psycopg.connect(base, autocommit=True) as su:
+        su.execute(f'CREATE ROLE {owner} NOSUPERUSER NOBYPASSRLS NOLOGIN')
+        su.execute(f'CREATE ROLE {app} NOSUPERUSER NOBYPASSRLS NOLOGIN')
+        su.execute(f'CREATE DATABASE {name} OWNER {owner}')
+    uri = base.replace('/postgres?', f'/{name}?') if '/postgres?' in base else base.rsplit('/', 1)[0] + '/' + name
+    try:
+        with psycopg.connect(uri, autocommit=True) as c:
+            c.execute('CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;')  # 扩展由数据库管理员预先建好
+            c.execute(f'GRANT CREATE, USAGE ON SCHEMA public TO {owner}')
+            c.execute(f'SET ROLE {owner}')
+            c.execute(SQL)
+            c.execute(f'GRANT USAGE ON SCHEMA public TO {app}')
+            c.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {app}')
+            c.execute(f'GRANT EXECUTE ON FUNCTION admin_job_action(uuid, text) TO {app}')
+            c.execute('RESET ROLE')
+            assert {r[0] for r in c.execute("select distinct pg_get_userbyid(relowner) from pg_class where relname in ('jobs','admin_jobs')")} == {owner}
+            ws = [c.execute('INSERT INTO workspaces(name) VALUES (%s) RETURNING id', (f'w{i}',)).fetchone()[0] for i in range(2)]
+            jobs = [c.execute("INSERT INTO jobs(workspace_id,type,payload,dedupe_key,state,attempt) VALUES (%s,'fetch',%s,%s,'failed',3) RETURNING id",
+                              (w, '{"stage":"fetch","url":"https://private.example/x"}', uuid.uuid4().hex)).fetchone()[0] for w in ws]
+
+            def session(admin=False, workspace=None):
+                c.execute('BEGIN')
+                c.execute(f'SET LOCAL ROLE {app}')
+                if admin:
+                    c.execute("SET LOCAL app.instance_admin = 'on'")
+                if workspace:
+                    c.execute(f"SET LOCAL app.workspace_id = '{workspace}'")
+
+            session(admin=True)
+            assert c.execute('select count(distinct workspace_id) from admin_jobs').fetchone()[0] == 2
+            assert c.execute('select count(*) from jobs').fetchone()[0] == 0
+            assert c.execute("select state, attempt, stage from admin_job_action(%s,'retry')", (jobs[0],)).fetchone() == ('queued', 0, 'fetch')
+            assert c.execute("select current_setting('app.workspace_id', true)").fetchone()[0] == ''
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute('UPDATE admin_jobs SET priority=9')
+            c.execute('ROLLBACK')
+            session(workspace=ws[0])
+            assert c.execute('select count(*) from admin_jobs').fetchone()[0] == 0
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute("select * from admin_job_action(%s,'cancel')", (jobs[0],))
+            c.execute('ROLLBACK')
+    finally:
+        with psycopg.connect(base, autocommit=True) as su:
+            su.execute(f'DROP DATABASE IF EXISTS {name} WITH (FORCE)')
+            su.execute(f'DROP ROLE IF EXISTS {app}')
+            su.execute(f'DROP ROLE IF EXISTS {owner}')

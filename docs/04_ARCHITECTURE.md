@@ -103,7 +103,7 @@ API 与 worker 是同一个代码库、同一套领域模型的两个进程（�
 
 ## 7. 数据隔离
 
-所有业务表带 `workspace_id` 并强制行级安全。应用用没有 BYPASSRLS 的角色连接，每个请求在事务里 `SET LOCAL app.workspace_id` 与 `app.user_id`。保险箱两张表再按用户隔离一层。管理接口另设 `app.instance_admin`，只对八张运行元数据表开放只读。细节见 [数据库](06_DATABASE.md) 与 [安全与隐私](17_SECURITY_PRIVACY.md)。
+所有业务表带 `workspace_id` 并强制行级安全。应用用没有 BYPASSRLS 的角色连接，每个请求在事务里 `SET LOCAL app.workspace_id` 与 `app.user_id`。保险箱两张表再按用户隔离一层。管理接口另设 `app.instance_admin`，只能经由只含元数据列的 `admin_*` 视图读八张运行元数据表，任务的重试与取消经由专用函数（ADR-011）。细节见 [数据库](06_DATABASE.md) 与 [安全与隐私](17_SECURITY_PRIVACY.md)。
 
 ## 8. 什么在客户端做
 

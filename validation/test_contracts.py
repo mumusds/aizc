@@ -136,6 +136,11 @@ def test_enums_match_between_contracts():
     assert S['Preferences']['properties']['locale']['enum'] == E['locales']
     assert S['AISettings']['properties']['embedding_dimension']['const'] == E['limits']['embedding_dimension'] == 1024
     assert S['VaultItemWrite']['properties']['detected_kinds']['items']['enum'] == E['secret_kinds']
+    # ADR-011：回答状态、令牌权限、正文来源三处枚举与唯一来源一致
+    assert S['SearchAnswer']['properties']['status']['enum'] == E['answer_statuses']
+    assert S['TokenInfo']['properties']['scopes']['items']['enum'] == S['TokenRequest']['properties']['scopes']['items']['enum']
+    assert S['ContentDocument']['properties']['source']['properties']['kind']['enum'] == E['source_kinds']
+    assert load('contracts/content.schema.json')['properties']['source']['properties']['kind']['enum'] == E['source_kinds']
     assert set(E['default_ai_policy_by_type']) == set(E['resource_types']) and E['default_ai_policy_by_type']['secret'] == 'disabled'
     for target in E['ui_type_map'].values():
         t, _, sub = target.partition(':')
@@ -178,6 +183,9 @@ def test_commands_registry_is_well_formed():
         assert c['mode'] in E['input_modes'] and c['direction'] in C['directions']
         assert c['description_zh'] and c['description_en'] and c['name_en']
         assert all(k == k.lower() and ' ' not in k for k in c['aliases'])
+        assert c['name_en'] in c['aliases'], f"D05：英文名必须能调出命令：{c['id']}"
+        if c['direction'] in ('save', 'both'):  # 不带内容时做什么必须写在注册表里，不能各端自己定（ADR-011）
+            assert c.get('empty_action') in C['empty_actions'], c['id']
     assert {'网址', '提醒', '待看', '加密', '开源', '网页', '备忘'} <= {c['name_zh'] for c in cmds}
 
 
@@ -348,6 +356,13 @@ def test_sql_static_invariants():
     content = {'resources', 'content_versions', 'search_chunks', 'chunk_embeddings', 'annotations', 'vault_items', 'user_keys', 'artifacts',
                'reminders', 'notifications', 'resource_sources'}
     assert len(admin) == 8 and not admin & content, admin & content
+    # ADR-011：八条管理员策略只对 owner 生效，应用经 admin_* 视图读；任务写操作只经由函数；令牌不能带 instance:admin
+    assert len(re.findall(r'CREATE POLICY instance_admin_read ON \w+ FOR SELECT TO CURRENT_USER\n', SQL)) == 8
+    assert set(re.findall(r'CREATE VIEW (admin_\w+)', SQL)) == {f'admin_{t}' for t in admin}
+    assert len(re.findall(r'CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_\w+', SQL)) == 8
+    assert 'SECURITY DEFINER' in SQL and 'REVOKE ALL ON FUNCTION admin_job_action(uuid, text) FROM PUBLIC;' in SQL
+    assert "CHECK(NOT ('instance:admin' = ANY(scopes)))" in SQL
+    assert 'GRANT EXECUTE ON FUNCTION admin_job_action(uuid, text) TO techvault_app;' in read('database/roles.example.sql')
     roles = read('database/roles.example.sql')
     assert 'NOBYPASSRLS' in roles and 'NOSUPERUSER' in roles
 

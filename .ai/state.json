@@ -8,5 +8,5 @@
   "iteration": 0,
   "completed_tasks": [],
   "blockers": [],
-  "next_action": "读取 AGENTS.md 与 goal.md；核对虚拟机环境；执行 T000。"
+  "next_action": "ADR-011 合同勘误已在分支 agent/adr-011-contract-erratum 完成并通过 docs、reference、design、db 四档；下一步执行 T000。"
 }

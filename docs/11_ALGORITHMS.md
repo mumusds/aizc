@@ -38,7 +38,7 @@ Markdown 解析树链接、HTML anchor、纯文本 URL 合并；过滤代码示�
 
 按 heading/list/code/table 的语义边界分块，目标 500–800 tokens、最大 1,200、重叠约 80（可配置）。代码/表格优先完整；超过上限按行/行组切分并保留 parent_block_id、行范围/表头，不能截半个代码 token。中文通过模型 tokenizer 计数，不用“一个中文字=一个词”的粗略比例当硬限制。
 
-每块含 resource_id、version_id、block_ids、heading_path、char spans、tokenizer_version。清洗/分块版本变化需要重建索引；引用仍指向不可变正文版本。
+每块含 resource_id、version_id、block_ids、heading_path、parent_block_id（被切开的代码或表格所属的原块）、spans（每个块内的字符区间，代码块另带行范围）、chunker_version（分块器、tokenizer、词法分词 pipeline 的复合版本），对应 `search_chunks` 的同名列。清洗/分块版本变化需要重建索引；引用仍指向不可变正文版本。
 
 ## A06 — 混合召回与重排
 

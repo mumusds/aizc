@@ -7,7 +7,7 @@
     "v",
     "text"
   ],
-  "description": "序列化为没有多余空白的 UTF-8 JSON 后加密。服务器永远见不到这个对象。信封字段见 OpenAPI 的 VaultItemWrite，测试向量见 contracts/vectors/vault_envelope.json。",
+  "description": "序列化为没有多余空白的 UTF-8 JSON 后加密。序列化后的字节数不得超过 1,048,560（1 MiB 减去 16 字节认证标签），这样密文正好不超过 vault_items.ciphertext 的 1 MiB 上限；客户端在加密前按字节检查，超出时提示，不截断。服务器永远见不到这个对象。信封字段见 OpenAPI 的 VaultItemWrite，测试向量见 contracts/vectors/vault_envelope.json。",
   "properties": {
     "v": {
       "const": 1
@@ -15,8 +15,8 @@
     "text": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 700000,
-      "description": "用户的原始输入，原样保存。"
+      "maxLength": 262144,
+      "description": "用户的原始输入，原样保存。字符数上限只是粗筛，真正的上限是上面的字节数（ADR-011）。"
     }
   }
 }

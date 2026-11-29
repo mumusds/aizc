@@ -184,6 +184,11 @@
     "zh-CN",
     "en"
   ],
+  "answer_statuses": [
+    "answered",
+    "no_evidence",
+    "vault_only"
+  ],
   "limits": {
     "short_text_max_chars": 120,
     "secret_short_max_lines": 5,

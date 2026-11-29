@@ -13585,7 +13585,16 @@
       },
       "SearchAnswer": {
         "type": "object",
+        "description": "answered 至少带一条引用；no_evidence（收藏里没有依据）与 vault_only（问的是保险箱里的内容）不带引用，text 是给使用者的说明。见 docs/26_ADR.md 的 ADR-011。",
         "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "answered",
+              "no_evidence",
+              "vault_only"
+            ]
+          },
           "text": {
             "type": "string"
           },
@@ -13593,15 +13602,36 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Citation"
-            },
-            "minItems": 1
+            }
           }
         },
         "required": [
+          "status",
           "text",
           "citations"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "if": {
+          "properties": {
+            "status": {
+              "const": "answered"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "citations": {
+              "minItems": 1
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "citations": {
+              "maxItems": 0
+            }
+          }
+        }
       },
       "SearchResponse": {
         "type": "object",
@@ -13893,7 +13923,8 @@
                   "api",
                   "import",
                   "ai_generated",
-                  "discovered"
+                  "discovered",
+                  "feed"
                 ]
               },
               "url": {
@@ -14492,7 +14523,13 @@
                 "search:read",
                 "jobs:read",
                 "export:write",
-                "settings:admin"
+                "settings:admin",
+                "vault:read",
+                "vault:write",
+                "reminder:read",
+                "reminder:write",
+                "import:write",
+                "usage:read"
               ]
             }
           },

@@ -74,7 +74,7 @@
 
 ### 2.3 状态
 
-`scheduled` → 到点 → `sent`。使用者可以在通知或提醒页上点“完成”（`dismissed`），或“稍后提醒”（改 `remind_at`，回到 `scheduled`）。可以取消（`cancelled`）。全部通道发送都失败记为 `failed` 并在界面可见。
+`scheduled` → 到点 → `sent`。使用者可以在通知或提醒页上点“完成”（`dismissed`），或“稍后提醒”（改 `remind_at`，回到 `scheduled`，`revision` 加一）。每一轮（revision）在每个通道只发一次，由 `notifications_dispatch_once` 唯一索引保证；稍后提醒开始新的一轮，所以能再发。可以取消（`cancelled`）。全部通道发送都失败记为 `failed` 并在界面可见。
 
 提醒页分两栏：待提醒（含“到时间了，还没处理”的）、已完成。每一行的动作：完成、改时间（或稍后提醒）、删除。
 

@@ -10,13 +10,13 @@
 
 ## 2. 中文与代码混合
 
-词法 token 保留 `pgvector`、`C++`、`C#`、`node.js`、`AGENTS.md`、仓库 owner/repo、版本号；中文分词加领域词典如“向量检索/上下文管理/内存占用”。查询和正文使用同一分词 pipeline_version；trigram 负责错字/子串兜底，不伪称单靠它解决所有中文语义。
+词法 token 保留 `pgvector`、`C++`、`C#`、`node.js`、`AGENTS.md`、仓库 owner/repo、版本号；中文分词加领域词典如“向量检索/上下文管理/内存占用”。查询和正文使用同一分词 pipeline_version（记在 `search_chunks.chunker_version` 这个复合版本里）；trigram 负责错字/子串兜底，不伪称单靠它解决所有中文语义。
 
 title、用户标签、用户备注、heading 权重高于正文；AI 标签较低，防止 AI 错标签支配搜索。冷启动不需要用户训练兴趣模型。
 
 ## 3. 搜索流程
 
-权限过滤 → 精确查询 → FTS/向量并行 → 去重/资源聚合 → RRF → 可选 rerank → 证据选择 → 可选回答。候选、缓存、reranker 与 answer 的输入均必须经过相同权限过滤。查询超时只降级慢分支，不让一个 provider 挂掉整个列表。
+权限过滤 → 精确查询 → FTS/向量并行 → 去重/资源聚合 → RRF → 可选 rerank → 证据选择 → 可选回答。回答的状态是 answered、no_evidence 或 vault_only，后两种不带引用，不硬凑出处。候选、缓存、reranker 与 answer 的输入均必须经过相同权限过滤。查询超时只降级慢分支，不让一个 provider 挂掉整个列表。
 
 库状态默认 saved；discovered/archived 由用户显式开启。deleted 永不召回。排序“星标数”只对 project 有效，其他类型禁用或明确放末尾。相关性排序和排行视图是两个不同用户任务。
 

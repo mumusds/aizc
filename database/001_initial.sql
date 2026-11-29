@@ -1,6 +1,8 @@
 -- 知藏 · TechVault 初始迁移 2.0，2026-11-23。目标 PostgreSQL 17 + pgvector + pg_trgm。
 -- 2.0 在制作环境中已在 PostgreSQL 16.15 + pgvector 0.8.7 上实际执行并做了隔离测试（见 docs/28_VERIFICATION_REPORT.md）；
 -- 目标版本 PostgreSQL 17 上的执行与并发测试仍是 M0/G3 的任务，不能以此替代。
+-- 2.1 勘误（docs/26_ADR.md 的 ADR-011）：通知去重、管理员元数据视图与任务操作函数、令牌权限、连接器令牌查找、
+-- 检索块定位列、三个创建接口的幂等列。勘误后的脚本在 PostgreSQL 17.12 + pgvector 0.8.7 上通过 db 档验证。
 -- 迁移角色与应用运行角色必须分离；运行角色不得是 owner、superuser 或 BYPASSRLS，见 database/roles.example.sql。
 BEGIN;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -56,6 +58,7 @@ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
 user_id uuid NOT NULL, name text NOT NULL, token_hash char(64) NOT NULL UNIQUE,
 scopes text[] NOT NULL CHECK (scopes <@ ARRAY['ingest:write','resource:read','resource:write','resource:delete','search:read','jobs:read','export:write','settings:admin','vault:read','vault:write','reminder:read','reminder:write','import:write','usage:read','instance:admin']::text[]),
+CHECK(NOT ('instance:admin' = ANY(scopes))), -- instance:admin 只来自管理员的浏览器会话，不能授予令牌
 expires_at timestamptz NOT NULL, revoked_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
 FOREIGN KEY(workspace_id,user_id) REFERENCES memberships(workspace_id,user_id), UNIQUE(workspace_id,id)
 );
@@ -282,7 +285,10 @@ workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
 resource_id uuid NOT NULL, version_id uuid, chunk_key text NOT NULL, block_ids text[] NOT NULL DEFAULT '{}',
 text_content text NOT NULL, lexical_text text NOT NULL,
 search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig,lexical_text)) STORED,
-chunker_version text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+heading_path text[] NOT NULL DEFAULT '{}', parent_block_id text, -- parent_block_id：超长代码块或表格被切开时指向原块
+spans jsonb NOT NULL DEFAULT '[]'::jsonb CHECK(jsonb_typeof(spans)='array'), -- 每项 {block_id,start,end}，代码块另带 line_start、line_end
+chunker_version text NOT NULL, -- 复合版本：分块器、tokenizer、词法分词 pipeline，任一变化都要重建
+created_at timestamptz NOT NULL DEFAULT now(),
 UNIQUE(workspace_id,id), UNIQUE(workspace_id,resource_id,chunk_key),
 FOREIGN KEY(workspace_id,resource_id) REFERENCES resources(workspace_id,id) ON DELETE CASCADE,
 FOREIGN KEY(workspace_id,resource_id,version_id) REFERENCES content_versions(workspace_id,resource_id,id) ON DELETE CASCADE
@@ -382,8 +388,10 @@ nonce bytea NOT NULL CHECK(octet_length(nonce)=12),
 sealed_dek bytea NOT NULL CHECK(octet_length(sealed_dek)=80),
 detected_kinds text[] NOT NULL DEFAULT '{}' CHECK(detected_kinds <@ ARRAY['api_key','private_key','credential','connection','ip','email']::text[]),
 label_fallback_kind text, auto_encrypted boolean NOT NULL DEFAULT false,
+idempotency_key varchar(128) CHECK(length(idempotency_key)>0), payload_hash char(64), -- 创建接口的 Idempotency-Key 与规范化请求体哈希
+CHECK((idempotency_key IS NULL) = (payload_hash IS NULL)),
 created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-UNIQUE(workspace_id,id), UNIQUE(workspace_id,resource_id),
+UNIQUE(workspace_id,id), UNIQUE(workspace_id,resource_id), UNIQUE(workspace_id,owner_user_id,idempotency_key),
 FOREIGN KEY(workspace_id,resource_id) REFERENCES resources(workspace_id,id) ON DELETE CASCADE,
 FOREIGN KEY(workspace_id,owner_user_id,key_version) REFERENCES user_keys(workspace_id,owner_user_id,key_version)
 );
@@ -396,9 +404,11 @@ content text NOT NULL CHECK(length(btrim(content)) BETWEEN 1 AND 2000),
 remind_at timestamptz NOT NULL, timezone text NOT NULL,
 source_text text NOT NULL DEFAULT '', parse_method text NOT NULL CHECK(parse_method IN ('explicit','rule','model')),
 state text NOT NULL DEFAULT 'scheduled' CHECK(state IN ('scheduled','sent','dismissed','cancelled','failed')),
-sent_at timestamptz, revision bigint NOT NULL DEFAULT 1 CHECK(revision>0),
+sent_at timestamptz, revision bigint NOT NULL DEFAULT 1 CHECK(revision>0), -- 每次修改（包括稍后提醒）加一
+idempotency_key varchar(128) CHECK(length(idempotency_key)>0), payload_hash char(64), -- 创建接口的 Idempotency-Key 与规范化请求体哈希
+CHECK((idempotency_key IS NULL) = (payload_hash IS NULL)),
 created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-UNIQUE(workspace_id,id),
+UNIQUE(workspace_id,id), UNIQUE(workspace_id,idempotency_key),
 FOREIGN KEY(workspace_id,user_id) REFERENCES memberships(workspace_id,user_id)
 );
 
@@ -415,16 +425,16 @@ FOREIGN KEY(workspace_id,user_id) REFERENCES memberships(workspace_id,user_id) O
 CREATE TABLE notifications (
 id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
-user_id uuid NOT NULL, reminder_id uuid, channel_id uuid,
+user_id uuid NOT NULL, reminder_id uuid, reminder_revision bigint CHECK(reminder_revision>0), channel_id uuid, -- channel_id 为空表示应用内通知
 source_type text NOT NULL CHECK(source_type IN ('reminder','import','system')),
 title text NOT NULL CHECK(length(title) BETWEEN 1 AND 300), body text NOT NULL DEFAULT '',
 delivery_state text NOT NULL DEFAULT 'pending' CHECK(delivery_state IN ('pending','delivered','failed')),
 attempt integer NOT NULL DEFAULT 0 CHECK(attempt>=0), error_code text,
 read_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
-UNIQUE(workspace_id,id), UNIQUE NULLS NOT DISTINCT(workspace_id,reminder_id,channel_id),
+UNIQUE(workspace_id,id), CHECK((reminder_id IS NULL) = (reminder_revision IS NULL)),
 FOREIGN KEY(workspace_id,user_id) REFERENCES memberships(workspace_id,user_id) ON DELETE CASCADE,
 FOREIGN KEY(workspace_id,reminder_id) REFERENCES reminders(workspace_id,id) ON DELETE CASCADE,
-FOREIGN KEY(workspace_id,channel_id) REFERENCES notification_channels(workspace_id,id) ON DELETE SET NULL (channel_id)
+FOREIGN KEY(workspace_id,channel_id) REFERENCES notification_channels(workspace_id,id) ON DELETE CASCADE
 );
 
 -- 发给内网连接器的模型请求。request 含正文片段：完成或过期后由清理任务置空。
@@ -482,8 +492,10 @@ source_type text NOT NULL CHECK(source_type IN ('folder','obsidian','evernote_en
 state text NOT NULL DEFAULT 'created' CHECK(state IN ('created','uploading','committed','processing','completed','partial','failed','cancelled')),
 root_label text NOT NULL DEFAULT '', file_count integer NOT NULL DEFAULT 0 CHECK(file_count>=0),
 report jsonb NOT NULL DEFAULT '{}'::jsonb, created_by uuid NOT NULL,
+idempotency_key varchar(128) CHECK(length(idempotency_key)>0), payload_hash char(64), -- 创建接口的 Idempotency-Key 与规范化请求体哈希
+CHECK((idempotency_key IS NULL) = (payload_hash IS NULL)),
 created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
-UNIQUE(workspace_id,id),
+UNIQUE(workspace_id,id), UNIQUE(workspace_id,idempotency_key),
 FOREIGN KEY(workspace_id,created_by) REFERENCES memberships(workspace_id,user_id)
 );
 
@@ -527,6 +539,9 @@ CREATE INDEX notifications_inbox ON notifications(workspace_id,user_id,created_a
 CREATE INDEX connector_requests_claim ON connector_requests(workspace_id,interactive DESC,created_at,id) WHERE state='queued';
 CREATE INDEX connector_requests_lease ON connector_requests(lease_expires_at) WHERE state='leased';
 CREATE INDEX import_files_pending ON import_files(workspace_id,import_session_id,state);
+-- 同一提醒的同一轮（revision）在同一通道只发一次；稍后提醒让 revision 加一，开始新的一轮。
+CREATE UNIQUE INDEX notifications_dispatch_once ON notifications(workspace_id,reminder_id,reminder_revision,channel_id)
+  NULLS NOT DISTINCT WHERE reminder_id IS NOT NULL;
 
 -- 身份与实例表（schema_metadata、workspaces、users、memberships、invites、instance_settings、sessions、api_tokens）不启用工作区 RLS：只经由最小权限的认证路径与实例管理员路径访问。
 -- 其余所有表默认拒绝：没有设置 app.workspace_id 的连接读不到任何行。
@@ -791,34 +806,132 @@ USING (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid)
 WITH CHECK (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid);
 
 
--- 实例管理员只读策略：仅限运行元数据表。正文、备注、检索块、保险箱等内容表没有这条策略，管理员读不到。
+-- 实例管理员只读：仅限八张运行元数据表，而且只能经由下面的 admin_* 视图读，视图里只有元数据列（ADR-011）。
+-- 这八条策略只对执行本脚本的迁移角色（表与视图的 owner）生效：应用角色即使设置了 app.instance_admin，直接查表也是零行；
+-- 视图以 owner 身份读表，列的边界由视图定义保证，不靠接口代码自觉。正文、备注、检索块、保险箱等内容表没有这条策略。
 -- app.instance_admin 只能由认证中间件在已验证的管理员会话、且请求落在 /api/v1/admin/ 路由时设置。
 
-CREATE POLICY instance_admin_read ON jobs FOR SELECT
+CREATE POLICY instance_admin_read ON jobs FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON ai_runs FOR SELECT
+CREATE POLICY instance_admin_read ON ai_runs FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON usage_counters FOR SELECT
+CREATE POLICY instance_admin_read ON usage_counters FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON audit_events FOR SELECT
+CREATE POLICY instance_admin_read ON audit_events FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON model_connectors FOR SELECT
+CREATE POLICY instance_admin_read ON model_connectors FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON connector_requests FOR SELECT
+CREATE POLICY instance_admin_read ON connector_requests FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON import_sessions FOR SELECT
+CREATE POLICY instance_admin_read ON import_sessions FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
-CREATE POLICY instance_admin_read ON ingestions FOR SELECT
+CREATE POLICY instance_admin_read ON ingestions FOR SELECT TO CURRENT_USER
 USING (current_setting('app.instance_admin',true) = 'on');
 
 CREATE POLICY instance_admin_audit_write ON audit_events FOR INSERT
 WITH CHECK (current_setting('app.instance_admin',true) = 'on' AND workspace_id IS NULL);
+
+-- 管理员视图：只列运行元数据；security_barrier 防止调用方的谓词先于视图条件看到行。
+CREATE VIEW admin_jobs WITH (security_barrier) AS
+SELECT id, workspace_id, type, COALESCE(payload->>'stage', type) AS stage, state, priority, attempt, max_attempts,
+       next_run_at, lease_expires_at, error_code, created_at, updated_at
+FROM jobs WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_ai_runs WITH (security_barrier) AS
+SELECT id, workspace_id, job_id, provider_config_id, purpose, prompt_version, model_version, state,
+       reserved_cost, actual_cost, input_tokens, output_tokens, created_at
+FROM ai_runs WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_usage_counters WITH (security_barrier) AS
+SELECT workspace_id, period, metric, value, updated_at
+FROM usage_counters WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_audit_events WITH (security_barrier) AS
+SELECT id, workspace_id, actor_id, action, target_type, target_id, safe_metadata, created_at
+FROM audit_events WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_model_connectors WITH (security_barrier) AS
+SELECT id, workspace_id, name, state, capabilities, client_version, last_seen_at, created_at, revoked_at
+FROM model_connectors WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_connector_requests WITH (security_barrier) AS
+SELECT id, workspace_id, connector_id, capability, interactive, state, attempt, max_attempts,
+       lease_expires_at, error_code, expires_at, created_at, updated_at
+FROM connector_requests WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_import_sessions WITH (security_barrier) AS
+SELECT id, workspace_id, source_type, state, file_count, created_at, updated_at
+FROM import_sessions WHERE current_setting('app.instance_admin',true) = 'on';
+
+CREATE VIEW admin_ingestions WITH (security_barrier) AS
+SELECT id, workspace_id, state, created_at, updated_at
+FROM ingestions WHERE current_setting('app.instance_admin',true) = 'on';
+
+-- 管理员视图只读：不管部署时把表权限授得多宽，经视图写入都会被拒绝。
+CREATE FUNCTION admin_views_read_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION '% is read-only', TG_TABLE_NAME USING ERRCODE = '42501';
+END
+$$;
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_jobs FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_ai_runs FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_usage_counters FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_audit_events FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_model_connectors FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_connector_requests FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_import_sessions FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+CREATE TRIGGER read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON admin_ingestions FOR EACH ROW EXECUTE FUNCTION admin_views_read_only();
+
+-- 管理员对任务只有两个写操作（adminRetryJob、adminCancelJob），只能经由这个函数：
+-- 只改状态、次数、下次运行时间、租约与错误码，不碰 payload；只允许 failed → queued（重试）与
+-- queued/retry_wait/running/blocked → cancelled（取消）。找不到任务返回空集（接口回 404），状态不允许时报 55000（接口回 409）。
+CREATE FUNCTION admin_job_action(p_job_id uuid, p_action text) RETURNS SETOF admin_jobs
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+  v_ws uuid;
+  v_state text;
+  v_prev text := current_setting('app.workspace_id', true);
+BEGIN
+  IF current_setting('app.instance_admin', true) IS DISTINCT FROM 'on' THEN
+    RAISE EXCEPTION 'admin_job_action requires an instance admin session' USING ERRCODE = '42501';
+  END IF;
+  IF p_action IS NULL OR p_action NOT IN ('retry', 'cancel') THEN
+    RAISE EXCEPTION 'unknown admin job action: %', p_action USING ERRCODE = '22023';
+  END IF;
+  SELECT j.workspace_id INTO v_ws FROM jobs j WHERE j.id = p_job_id;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+  PERFORM set_config('app.workspace_id', v_ws::text, true);
+  SELECT j.state INTO v_state FROM jobs j WHERE j.id = p_job_id FOR UPDATE;
+  IF (p_action = 'retry' AND v_state <> 'failed')
+     OR (p_action = 'cancel' AND v_state NOT IN ('queued', 'retry_wait', 'running', 'blocked')) THEN
+    RAISE EXCEPTION 'job in state % cannot be %', v_state, p_action USING ERRCODE = '55000';
+  END IF;
+  IF p_action = 'retry' THEN
+    UPDATE jobs SET state = 'queued', attempt = 0, next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+                    error_code = NULL, updated_at = now()
+    WHERE id = p_job_id;
+  ELSE
+    UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+    WHERE id = p_job_id;
+  END IF;
+  PERFORM set_config('app.workspace_id', COALESCE(v_prev, ''), true);
+  RETURN QUERY SELECT * FROM admin_jobs WHERE id = p_job_id;
+END
+$$;
+REVOKE ALL ON FUNCTION admin_job_action(uuid, text) FROM PUBLIC;
+
+-- 连接器协议请求没有工作区上下文：认证中间件把连接器令牌的 SHA-256（小写十六进制）写进 app.connector_token_hash，
+-- 只能查到令牌对应的那一个连接器；拿到 workspace_id 后再按常规设置 app.workspace_id（ADR-011）。
+CREATE POLICY connector_token_lookup ON model_connectors FOR SELECT
+USING (token_hash = NULLIF(current_setting('app.connector_token_hash',true),''));
 
 COMMIT;

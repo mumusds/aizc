@@ -33,7 +33,7 @@
 | 恢复密钥 | 32 个随机字节；显示为不带填充的大写 base32，每 4 个字符一组，共 13 组；输入时忽略大小写、空格与连字符 |
 | 内容加密 | AES-256-GCM（WebCrypto）；每条内容一个新的随机 DEK 与随机 nonce |
 | AAD | `zhicang-vault-v1|<所有者用户 ID，小写>|<密钥版本>`；把密文绑定到所有者与密钥版本 |
-| 明文格式 | `{"v":1,"text":"<原始输入>"}` 的 UTF-8 字节，无多余空白（`contracts/vault-plaintext.schema.json`） |
+| 明文格式 | `{"v":1,"text":"<原始输入>"}` 的 UTF-8 字节，无多余空白（`contracts/vault-plaintext.schema.json`）；序列化后不超过 1,048,560 字节，密文因此不超过 1 MiB。客户端加密前按字节检查，超出时提示，不截断 |
 | 数据密钥封装 | libsodium sealed box（X25519 加 XSalsa20-Poly1305），输出 80 字节 |
 
 只使用 libsodium（WebAssembly 版）与浏览器的 WebCrypto，不自己实现任何算法。
