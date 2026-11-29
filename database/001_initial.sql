@@ -2,7 +2,7 @@
 -- 2.0 在制作环境中已在 PostgreSQL 16.15 + pgvector 0.8.7 上实际执行并做了隔离测试（见 docs/28_VERIFICATION_REPORT.md）；
 -- 目标版本 PostgreSQL 17 上的执行与并发测试仍是 M0/G3 的任务，不能以此替代。
 -- 2.1 勘误（docs/26_ADR.md 的 ADR-011）：通知去重、管理员元数据视图与任务操作函数、令牌权限、连接器令牌查找、
--- 检索块定位列、三个创建接口的幂等列。ADR-013：导入会话保存创建时的 options 与 hints。勘误后的脚本在 PostgreSQL 17.12 + pgvector 0.8.7 上通过 db 档验证。
+-- 检索块定位列、三个创建接口的幂等列。ADR-013：导入会话保存创建时的 options 与 hints。ADR-016：会话表加设备描述与最近使用时间。勘误后的脚本在 PostgreSQL 17.12 + pgvector 0.8.7 上通过 db 档验证。
 -- 迁移角色与应用运行角色必须分离；运行角色不得是 owner、superuser 或 BYPASSRLS，见 database/roles.example.sql。
 BEGIN;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -50,6 +50,7 @@ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
 user_id uuid NOT NULL, secret_hash char(64) NOT NULL UNIQUE, expires_at timestamptz NOT NULL,
 revoked_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(),
+client text NOT NULL DEFAULT '' CHECK(char_length(client) <= 100), last_seen_at timestamptz NOT NULL DEFAULT now(), -- ADR-016：设备列表
 FOREIGN KEY(workspace_id,user_id) REFERENCES memberships(workspace_id,user_id)
 );
 

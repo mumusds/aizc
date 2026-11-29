@@ -30,7 +30,7 @@ Prompt injection：外部内容只能进数据区域，模型只输出 Schema �
 
 ## 5. 认证与授权
 
-首次引导仅有随机一次性初始化秘密，无默认 admin/admin。密码使用成熟 Argon2id 库，参数由安全基线与本机资源测试确定。会话 HttpOnly/Secure/SameSite，状态修改校验 CSRF/Origin；token 只保存密码学哈希、scope、expiry、revoked_at。登录限速，不向外暴露账户是否存在。
+首次引导仅有随机一次性初始化秘密，无默认 admin/admin。密码使用成熟 Argon2id 库，参数由安全基线与本机资源测试确定。会话 HttpOnly/Secure/SameSite，状态修改校验 CSRF/Origin；token 只保存密码学哈希、scope、expiry、revoked_at。登录限速，不向外暴露账户是否存在。T025 的取值：Argon2id 用 RFC 9106 的低内存档（时间 3、内存 64 MiB、并行 4，与保险箱的派生参数一致），密码先做 NFKC 归一化；会话 30 天到期；同一用户名 15 分钟内失败 5 次、同一地址失败 50 次即暂停，初始化接口同一地址失败 10 次暂停；CSRF 令牌由会话密钥派生，不单独存储。
 
 所有 CRUD、搜索、向量召回、关系、高亮、导出、后台 job、缓存都验证工作区。404 防枚举，错误细节不泄露另一工作区资源存在。UI 和 MCP 权限完全一样。
 

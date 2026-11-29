@@ -792,7 +792,7 @@
     "requirements": [
       "R025"
     ],
-    "status": "planned",
+    "status": "done",
     "acceptance": "应用用非 owner、无 BYPASSRLS 的数据库角色连接；每个请求在事务内 SET LOCAL 工作区与用户；跨工作区读写、关系、搜索、对象下载全部被拒；validation/test_database_live.py 的用例在 PostgreSQL 17 上通过。",
     "reads": [
       "docs/17_SECURITY_PRIVACY.md",

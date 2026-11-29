@@ -5,6 +5,8 @@
 CREATE ROLE techvault_migrator LOGIN NOSUPERUSER NOBYPASSRLS CREATEROLE PASSWORD :'migrator_password';
 CREATE ROLE techvault_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD :'app_password';
 
+-- 迁移角色拥有数据库：PostgreSQL 15 起 public 模式只对数据库 owner 开放建表，迁移工具的版本表也要在自己的模式里（ADR-016）。
+ALTER DATABASE techvault OWNER TO techvault_migrator;
 GRANT CONNECT ON DATABASE techvault TO techvault_app;
 GRANT USAGE ON SCHEMA public TO techvault_app;
 

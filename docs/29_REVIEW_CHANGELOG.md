@@ -2,6 +2,10 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第七批：会话表与迁移角色（2026-11-29）
+
+按 [ADR-016](26_ADR.md)，经用户同意：sessions 表加 client 与 last_seen_at 两列，让接口合同里的设备列表能实现；`database/roles.example.sql` 把数据库交给迁移角色，迁移才有权限建表，迁移工具的版本表放在 alembic 模式里。
+
 ## 2.1 第六批：由代理合并 PR（2026-11-29）
 
 按 [ADR-015](26_ADR.md)，经用户决定修订 D25：代理只经 PR 合并到主分支，总开关是 `.ai/approvals.json` 的 merge_to_main，由人打开；合并前的验证条件写在 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。部署仍由人完成。

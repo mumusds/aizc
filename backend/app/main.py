@@ -3,10 +3,18 @@
 Only operations defined in contracts/openapi.yaml may be served; tests/contract checks this.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Engine
+
+from app import errors
+from app.api import auth, tokens
+from app.config import AppConfig, load_app_config
+from app.db import create_db_engine
 
 # Schema version this code expects; must equal the row inserted into schema_metadata by database/001_initial.sql.
 SCHEMA_VERSION = "0001"
@@ -19,9 +27,30 @@ class Health(BaseModel):
     schema_version: str
 
 
-def create_app() -> FastAPI:
+def create_app(config: AppConfig | None = None, *, engine: Engine | None = None) -> FastAPI:
+    """With no arguments (the `techvault serve` path) the configuration comes from TECHVAULT_CONFIG_FILE."""
+    config = config or load_app_config()
+    engine = engine or create_db_engine(config.database_url)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        engine.dispose()
+
     # The contract is contracts/openapi.yaml; FastAPI's generated schema and docs pages are not part of it.
-    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    # Routes are passed in directly rather than with include_router, so app.routes stays a flat list of
+    # APIRoute objects that tests/contract can compare with the contract.
+    app = FastAPI(
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+        routes=[*auth.router.routes, *tokens.router.routes],
+    )
+    app.state.config = config
+    app.state.engine = engine
+    app.state.limiters = auth.Limiters.default()
+    errors.install(app)
 
     @app.get("/health/live", operation_id="liveness")
     def liveness() -> Health:

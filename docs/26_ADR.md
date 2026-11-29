@@ -213,3 +213,26 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 检查 merge_to_main 是布尔值、其余授权为否；`validation/test_drift.py` 检查旧说法不再出现在任何文件里。
 
 **影响的文件。** `contracts/decisions.json`（D25）、`AGENTS.md`、`goal.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_drift.py`（修订过的决定加上 D25）。不新增接口、表、命令、类型、枚举值。
+
+## ADR-016｜会话表补两列；数据库归迁移角色所有｜接受
+
+**背景。** 开始 T025 时发现两处合同挡住实现：
+
+1. `contracts/openapi.yaml` 的 Session（listSessions 返回的设备列表）要求 client（由 User-Agent 归纳的设备描述）与 last_seen_at（最近使用时间），`database/001_initial.sql` 的 sessions 表没有这两列。不改表就只能编造这两个值。
+2. `database/roles.example.sql` 没给迁移角色在 public 模式建表的权限。PostgreSQL 15 起 public 只对数据库 owner 开放 CREATE，迁移角色照这个文件执行会失败。`validation/test_database_live.py` 自己建库时用的是“数据库归迁移角色所有”，与示例文件不一致。
+
+**选项。** 第一处：加两列，或从接口合同删掉这两个字段。删字段后设备列表只剩登录时间，看不出是哪台设备。第二处：给迁移角色单独授予 public 的 CREATE，或把数据库交给迁移角色。
+
+**决定。** 2026-11-29 用户同意改表（数据库还没有在任何地方部署过，按 `database/README.md` 直接改 `001_initial.sql`）。
+
+- sessions 加 `client text NOT NULL DEFAULT '' CHECK(char_length(client) <= 100)` 与 `last_seen_at timestamptz NOT NULL DEFAULT now()`。schema_metadata 仍是 0001。
+- `roles.example.sql` 加 `ALTER DATABASE techvault OWNER TO techvault_migrator`。迁移角色因此能在 public 建表，也能建 alembic 模式存放迁移工具的版本表；运行角色对 alembic 模式没有任何权限，public 里仍然只有合同里的 45 张表。
+- 应用配置文件的键写进 `docs/21_DEPLOYMENT.md` 第 4 节。
+
+**代价。** last_seen_at 最多每 5 分钟更新一次，不是精确到每个请求。迁移角色拥有数据库，权限比只拥有表更大；它的凭据只给一次性的 migrate 任务，运行中的 api 与 worker 拿不到。
+
+**迁移方式。** 没有已部署的库，不需要数据迁移。
+
+**测试。** db 档照旧在 PostgreSQL 17 上执行建表脚本；`tests/integration` 在按 `roles.example.sql` 建角色、由迁移角色执行 Alembic 迁移的库上重跑 `validation/test_database_live.py` 的全部用例；`tests/security` 检查设备列表的两个字段来自真实请求。
+
+**影响的文件。** `database/001_initial.sql`、`database/roles.example.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、命令、类型、枚举值。

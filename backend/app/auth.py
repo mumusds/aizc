@@ -1,0 +1,219 @@
+"""Who is calling, what they may do, and the transaction their request runs in.
+
+Every operation declares a Policy that mirrors its contract entry (security and x-required-scopes in
+contracts/openapi.yaml); tests/contract checks the two agree. Credentials:
+
+- Browser session: the tv_session cookie (HttpOnly, Secure, SameSite=Lax). Writes also need the X-CSRF-Token
+  header and an Origin equal to public_origin.
+- Personal access token: Authorization: Bearer, limited to the scopes it was created with.
+
+The workspace and user of the request come from the credential only, and are set for the request's transaction
+with set_config(..., true), which PostgreSQL drops at COMMIT or ROLLBACK.
+"""
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Literal
+from uuid import UUID
+
+from fastapi import Request
+from sqlalchemy import Connection, Engine, text
+
+from app.config import AppConfig
+from app.db import set_context
+from app.errors import ApiError, unauthenticated
+from app.security.credentials import CSRF_HEADER, SESSION_COOKIE, csrf_token, digest, same
+
+# contracts/enums.json scopes, minus instance:admin, which only an administrator's browser session carries.
+TOKEN_SCOPES = frozenset(
+    {
+        "ingest:write",
+        "resource:read",
+        "resource:write",
+        "resource:delete",
+        "search:read",
+        "jobs:read",
+        "export:write",
+        "settings:admin",
+        "vault:read",
+        "vault:write",
+        "reminder:read",
+        "reminder:write",
+        "import:write",
+        "usage:read",
+    }
+)
+INSTANCE_ADMIN = "instance:admin"
+SESSION_LIFETIME = timedelta(days=30)
+LAST_SEEN_RESOLUTION = timedelta(minutes=5)  # how stale sessions.last_seen_at may get before a request refreshes it
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+Access = Literal["public", "session", "any"]
+
+
+@dataclass(frozen=True)
+class Policy:
+    """public: no credential; session: browser session only; any: session or token."""
+
+    operation_id: str
+    access: Access = "any"
+    scopes: tuple[str, ...] = ()
+
+
+POLICIES: dict[str, Policy] = {}
+
+
+def policy(operation_id: str, *, access: Access = "any", scopes: tuple[str, ...] = ()) -> Policy:
+    if operation_id in POLICIES:
+        raise ValueError(f"duplicate policy for {operation_id}")
+    POLICIES[operation_id] = p = Policy(operation_id, access, scopes)
+    return p
+
+
+@dataclass(frozen=True)
+class Principal:
+    user_id: UUID
+    workspace_id: UUID
+    is_admin: bool
+    scopes: frozenset[str]
+    session_id: UUID | None = None
+    token_id: UUID | None = None
+    csrf_token: str = ""
+
+
+@dataclass(frozen=True)
+class PublicContext:
+    conn: Connection
+    request: Request
+    config: AppConfig
+
+
+@dataclass(frozen=True)
+class AuthContext(PublicContext):
+    principal: Principal
+
+
+def session_scopes(is_admin: bool) -> frozenset[str]:
+    return TOKEN_SCOPES | {INSTANCE_ADMIN} if is_admin else TOKEN_SCOPES
+
+
+def check_origin(request: Request, config: AppConfig, *, required: bool) -> None:
+    origin = request.headers.get("origin")
+    if origin is None and not required:
+        return
+    if origin is None or origin.lower() != config.public_origin:
+        raise ApiError(403, "origin_mismatch", "请求来源不被允许。")
+
+
+def _session_principal(conn: Connection, secret: str) -> Principal:
+    row = conn.execute(
+        text(
+            """SELECT s.id, s.workspace_id, s.user_id, u.is_admin
+               FROM sessions s
+               JOIN users u ON u.id = s.user_id
+               JOIN workspaces w ON w.id = s.workspace_id
+               WHERE s.secret_hash = :hash AND s.revoked_at IS NULL AND s.expires_at > now()
+                 AND u.disabled_at IS NULL AND w.disabled_at IS NULL"""
+        ),
+        {"hash": digest(secret)},
+    ).one_or_none()
+    if row is None:
+        raise unauthenticated()
+    conn.execute(
+        text("UPDATE sessions SET last_seen_at = now() WHERE id = :id AND last_seen_at < now() - :stale"),
+        {"id": row.id, "stale": LAST_SEEN_RESOLUTION},
+    )
+    return Principal(
+        user_id=row.user_id,
+        workspace_id=row.workspace_id,
+        is_admin=row.is_admin,
+        scopes=session_scopes(row.is_admin),
+        session_id=row.id,
+        csrf_token=csrf_token(secret),
+    )
+
+
+def _token_principal(conn: Connection, token: str) -> Principal:
+    row = conn.execute(
+        text(
+            """SELECT t.id, t.workspace_id, t.user_id, t.scopes, u.is_admin
+               FROM api_tokens t
+               JOIN users u ON u.id = t.user_id
+               JOIN workspaces w ON w.id = t.workspace_id
+               WHERE t.token_hash = :hash AND t.revoked_at IS NULL AND t.expires_at > now()
+                 AND u.disabled_at IS NULL AND w.disabled_at IS NULL"""
+        ),
+        {"hash": digest(token)},
+    ).one_or_none()
+    if row is None:
+        raise unauthenticated()
+    return Principal(
+        user_id=row.user_id,
+        workspace_id=row.workspace_id,
+        is_admin=row.is_admin,
+        scopes=frozenset(row.scopes) & TOKEN_SCOPES,
+        token_id=row.id,
+    )
+
+
+def authenticate(conn: Connection, request: Request, config: AppConfig, rule: Policy) -> Principal:
+    authorization = request.headers.get("authorization")
+    if authorization is not None:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise unauthenticated()
+        principal = _token_principal(conn, token.strip())
+        if rule.access == "session":
+            raise ApiError(403, "session_required", "这个操作只能在网页上登录后进行。")
+    else:
+        secret = request.cookies.get(SESSION_COOKIE)
+        if not secret:
+            raise unauthenticated()
+        principal = _session_principal(conn, secret)
+        if request.method not in SAFE_METHODS:
+            check_origin(request, config, required=True)
+            if not same(request.headers.get(CSRF_HEADER, ""), principal.csrf_token):
+                raise ApiError(403, "csrf_failed", "页面已过期，请刷新后重试。")
+    missing = set(rule.scopes) - principal.scopes
+    if missing:
+        raise ApiError(403, "insufficient_scope", "权限不足。", details={"required_scopes": sorted(rule.scopes)})
+    return principal
+
+
+def _engine(request: Request) -> Engine:
+    engine: Engine = request.app.state.engine
+    return engine
+
+
+def _config(request: Request) -> AppConfig:
+    config: AppConfig = request.app.state.config
+    return config
+
+
+def public_transaction(rule: Policy) -> Callable[[Request], Iterator[PublicContext]]:
+    if rule.access != "public":
+        raise ValueError(f"{rule.operation_id} is not public")
+
+    def dependency(request: Request) -> Iterator[PublicContext]:
+        config = _config(request)
+        # No cookie yet, so no CSRF token; a browser still always sends Origin, which must be ours.
+        check_origin(request, config, required=False)
+        with _engine(request).begin() as conn:
+            yield PublicContext(conn, request, config)
+
+    return dependency
+
+
+def authenticated_transaction(rule: Policy) -> Callable[[Request], Iterator[AuthContext]]:
+    if rule.access == "public":
+        raise ValueError(f"{rule.operation_id} is public")
+
+    def dependency(request: Request) -> Iterator[AuthContext]:
+        config = _config(request)
+        with _engine(request).begin() as conn:
+            principal = authenticate(conn, request, config, rule)
+            set_context(conn, workspace_id=principal.workspace_id, user_id=principal.user_id)
+            yield AuthContext(conn, request, config, principal)
+
+    return dependency

@@ -28,7 +28,7 @@ erDiagram
 | 表 | 关键数据与不变量 |
 |---|---|
 | workspaces/users/memberships | 账户、工作区、成员关系与角色；V1 每个使用者注册时得到一个自己的工作区 |
-| sessions/api_tokens | 会话/token 哈希、scope、过期、撤销；不保存明文 token |
+| sessions/api_tokens | 会话/token 哈希、scope、过期、撤销；不保存明文 token；会话另记设备描述与最近使用时间（ADR-016） |
 | resources | type、title、library_state、processing_state、user_note、source_kind、current_version_id、revision |
 | resource_aliases | normalized_url、kind、resource_id；同工作区 URL 唯一；存原始 URL 于 source metadata |
 | ingestions/ingestion_items | 原输入信封、幂等键/hash、逐项处理状态；不能仅靠内存进度 |

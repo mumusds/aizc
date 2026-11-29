@@ -1,11 +1,14 @@
 """The `techvault` command starts the API and the worker as real processes and stops them cleanly."""
 
+import json
+import os
 import select
 import signal
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import httpx2 as httpx
 import pytest
@@ -22,8 +25,17 @@ def free_port() -> int:
         return port
 
 
-def techvault(*args: str) -> subprocess.Popen[str]:
-    return subprocess.Popen([sys.executable, "-m", "app.cli", *args], stderr=subprocess.PIPE, text=True)
+def techvault(*args: str, config: Path | None = None) -> subprocess.Popen[str]:
+    env = {k: v for k, v in os.environ.items() if k != "TECHVAULT_CONFIG_FILE"}
+    if config is not None:
+        env["TECHVAULT_CONFIG_FILE"] = str(config)
+    return subprocess.Popen([sys.executable, "-m", "app.cli", *args], stderr=subprocess.PIPE, text=True, env=env)
+
+
+def write_config(tmp_path: Path, **values: str) -> Path:
+    path = tmp_path / "app_config.json"
+    path.write_text(json.dumps(values), encoding="utf-8")
+    return path
 
 
 def wait_for_http(proc: subprocess.Popen[str], url: str) -> httpx.Response:
@@ -45,9 +57,13 @@ def read_line(proc: subprocess.Popen[str]) -> str:
     return proc.stderr.readline()
 
 
-def test_serve_answers_liveness_and_shuts_down_gracefully() -> None:
+def test_serve_answers_liveness_and_shuts_down_gracefully(tmp_path: Path) -> None:
     port = free_port()
-    proc = techvault("serve", "--port", str(port))
+    # Liveness does not touch the database, so an unreachable one is fine here.
+    config = write_config(
+        tmp_path, database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin="https://localhost"
+    )
+    proc = techvault("serve", "--port", str(port), config=config)
     try:
         response = wait_for_http(proc, f"http://127.0.0.1:{port}/health/live")
     finally:
@@ -72,3 +88,24 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
     assert proc.returncode == 0
     assert f"worker received {stop_signal.name}" in rest
     assert "worker stopped" in rest
+
+
+@pytest.mark.parametrize("command", ["serve", "migrate"])
+def test_commands_refuse_to_start_without_configuration(command: str) -> None:
+    proc = techvault(command, "--port", str(free_port())) if command == "serve" else techvault(command)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "TECHVAULT_CONFIG_FILE is not set" in err
+
+
+def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
+    config = write_config(
+        tmp_path,
+        database_url="postgresql://nobody:nothing@127.0.0.1:9/none",
+        public_origin="https://localhost",
+        pubilc_origin="https://typo.example",
+    )
+    proc = techvault("serve", "--port", str(free_port()), config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "pubilc_origin" in err
