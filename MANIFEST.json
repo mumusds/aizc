@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T17:31:35Z",
+  "created_at": "2026-11-29T17:41:29Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 281,
-  "total_bytes": 13905969,
+  "file_count": 310,
+  "total_bytes": 14074664,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -24,13 +24,33 @@
     },
     {
       "path": ".ai/state.json",
-      "bytes": 604,
-      "sha256": "928b531748aa0cf9ad674a6d5205c902c8b02a0aee3cb87acbce64fe4eb2da7d"
+      "bytes": 614,
+      "sha256": "b37a337551dd5b3a7351ced1c97fe65a6d76d118a3a849f2f7cc40f9317fd534"
     },
     {
       "path": ".gitignore",
-      "bytes": 158,
-      "sha256": "d477c5310e6317460ea6a7cec363e1a1f58d206666600608988be3f77d36dd83"
+      "bytes": 190,
+      "sha256": "7b94d97cdd774a7ada8ff9a64ac059a71119d0acf40bb612ba15fa308b4ed2b3"
+    },
+    {
+      "path": ".npmrc",
+      "bytes": 19,
+      "sha256": "7151cf397def0c2cb0ab65643701d27d335a72c90f775675b5f826bc7005818a"
+    },
+    {
+      "path": ".nvmrc",
+      "bytes": 8,
+      "sha256": "584f19ccde29925286e32f566a2aa06c89efb4e2eb2bb2fc9ea5d56e2d190ac4"
+    },
+    {
+      "path": ".prettierrc.json",
+      "bytes": 47,
+      "sha256": "c9396af8dd02064188ba41407fb182d2e8fdc3103a1f5f3ea4d1ec703e29bafd"
+    },
+    {
+      "path": ".python-version",
+      "bytes": 5,
+      "sha256": "7b55f8e67b5623c4bef3fa691288da9437d79d3aba156de48d481db32ac7d16d"
     },
     {
       "path": "AGENTS.md",
@@ -51,6 +71,31 @@
       "path": "START_HERE.md",
       "bytes": 5178,
       "sha256": "ae45b45225c5a945d72dd7f0854391d16e94406ac29e527aed2782bdaec6b138"
+    },
+    {
+      "path": "backend/app/__init__.py",
+      "bytes": 106,
+      "sha256": "2d2540f727cdc2a3de627a21c73bdbadd7f3d29edc953e39eea85636f6eacc08"
+    },
+    {
+      "path": "backend/app/cli.py",
+      "bytes": 1089,
+      "sha256": "af0cad6401e8a9e50bb8d85093ed79308c36c7df24331d7287e88e4498807201"
+    },
+    {
+      "path": "backend/app/main.py",
+      "bytes": 985,
+      "sha256": "ec4958a649b033a0fbab65eac2067dbb2d78c7f9d069d0a35676dadb4d812b05"
+    },
+    {
+      "path": "backend/app/worker.py",
+      "bytes": 838,
+      "sha256": "6ea2b198fa668930f1944c41ea24bb89cf351533bda164934c41b1e7068c0b60"
+    },
+    {
+      "path": "backend/pyproject.toml",
+      "bytes": 367,
+      "sha256": "742d153c2c070c2901417774a5c713ae24f1b46faf8aca3bd0b2b04fbbe3532d"
     },
     {
       "path": "connector/zhicang_connector.py",
@@ -724,8 +769,8 @@
     },
     {
       "path": "docs/20_DEVELOPMENT_GUIDE.md",
-      "bytes": 4870,
-      "sha256": "02babc615c9d0522cbfe82d33538f5d6689d3a22036cb321fb7c1ef5994592ba"
+      "bytes": 5542,
+      "sha256": "c45754e64aefdc962a9108dcca99bcc6ed34ead34b81c1dafd3a2045adff1643"
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
@@ -828,6 +873,31 @@
       "sha256": "f1d804f4eafac215b852439d1f37c65550ea0e247e382aa9e6eba85bf50645c8"
     },
     {
+      "path": "eslint.config.mjs",
+      "bytes": 1245,
+      "sha256": "71dd4cc5f998a9ea6c6d4f27a624ab6e4ea6b4cb0880406c5ede1ddda44dbabd"
+    },
+    {
+      "path": "extension/package.json",
+      "bytes": 206,
+      "sha256": "463de24c5f2d6bcf2b77905e6a0be27b56a082ab9bf8ffc1c4045c9e2e16840e"
+    },
+    {
+      "path": "extension/scripts/build.mjs",
+      "bytes": 2640,
+      "sha256": "da61b4f16f53cdcf92cbdf68fdc9cbf8833a01bb9e75ac6f3ca1b29b3263f0e1"
+    },
+    {
+      "path": "extension/src/manifest.json",
+      "bytes": 246,
+      "sha256": "cbf5b8ada61665df6f6741a5e6bbd977b45eb294bac62e72a9d79c949a4e18a0"
+    },
+    {
+      "path": "extension/test/build.test.mjs",
+      "bytes": 1935,
+      "sha256": "c2c386e482357bf8b9882fd922fddc024df451da7c137ec4a46b4781a60f468d"
+    },
+    {
       "path": "fixtures/bookmarks.expected.json",
       "bytes": 399,
       "sha256": "19214bc18bef1ed84183c6a08a0a839312c54c38b4a74931d125de6d2d08642e"
@@ -918,6 +988,51 @@
       "sha256": "d140c85eaf61edb8a50cd9bb57ee136f07a5558852c3a900befecfdb4900a680"
     },
     {
+      "path": "frontend/apps/web/index.html",
+      "bytes": 275,
+      "sha256": "8d714d99c0eb8bf1bee239ab794eefd1c33b495b755d78817bfff94307d15acf"
+    },
+    {
+      "path": "frontend/apps/web/package.json",
+      "bytes": 401,
+      "sha256": "414d2c26ce1cb794f6e443d8c29dfa5f06a1f646d60f8e82b9bdbf31197b2517"
+    },
+    {
+      "path": "frontend/apps/web/src/App.tsx",
+      "bytes": 316,
+      "sha256": "7365bd7e340c69f2186a45f87b180d5a9d08fc1852953a885b2e874fb9fd2b57"
+    },
+    {
+      "path": "frontend/apps/web/src/i18n.test.ts",
+      "bytes": 1161,
+      "sha256": "3753d52b455d255d5a89bceba49d0d829dae79b65b3f6082fed5f5845c291a51"
+    },
+    {
+      "path": "frontend/apps/web/src/i18n.ts",
+      "bytes": 865,
+      "sha256": "5ee2a818b98e0fb69856de99ec9d2dd51c5cab670cf83d2608998fd33386009e"
+    },
+    {
+      "path": "frontend/apps/web/src/main.tsx",
+      "bytes": 728,
+      "sha256": "61e24630e43118d88e0d8853b9c03b78670991de456b66a92d52cc5b1a6e799d"
+    },
+    {
+      "path": "frontend/apps/web/src/shell.css",
+      "bytes": 338,
+      "sha256": "03385a291b0f5a3b641cd6d5000e7f70d97f5d7ccb2b03166d358a5606f010cc"
+    },
+    {
+      "path": "frontend/apps/web/tsconfig.json",
+      "bytes": 645,
+      "sha256": "7b9a4382a4be6fa0764e879719602d80f3469e906e57efc7c6fcf495755cb79e"
+    },
+    {
+      "path": "frontend/apps/web/vite.config.ts",
+      "bytes": 184,
+      "sha256": "8c9c0fd712ddcc999a389317fb99761050927c4c0e7354328e16f69f68790d25"
+    },
+    {
       "path": "goal.md",
       "bytes": 10954,
       "sha256": "283e154c5874a9d960d88e09cd7535c7dee868f6507ba193638c3a14f943ff93"
@@ -948,6 +1063,16 @@
       "sha256": "013862dafb45bbc0a839be6ffd4212c451f60f70362f87c8ff824583f34937a2"
     },
     {
+      "path": "package-lock.json",
+      "bytes": 80530,
+      "sha256": "b736bb0526212aeef07cf1d8daa56acd18dcda75cefb5e5fc14af84d4807831b"
+    },
+    {
+      "path": "package.json",
+      "bytes": 1155,
+      "sha256": "77e2090baef4cb4996d31b81ae8c8b6414e3988946bd99bfced15ff0e5cdc969"
+    },
+    {
       "path": "prompts/answer.md",
       "bytes": 1287,
       "sha256": "f4c901872d2e3998952042ce8c78c59d7b7d0ea6ca3b8793c58bc68d07c156bb"
@@ -971,6 +1096,11 @@
       "path": "prompts/structure.md",
       "bytes": 1189,
       "sha256": "c8b1572fe7c6f7f787ad044c02c6cb04f1b6bcbdc03ee91167b41d7baf782897"
+    },
+    {
+      "path": "pyproject.toml",
+      "bytes": 953,
+      "sha256": "0b89db067a82ecbeea4ba4838e73a496d713a5f2b2c8e0ca0d901826b52e7d44"
     },
     {
       "path": "quality/gates.json",
@@ -1314,8 +1444,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 61034,
-      "sha256": "ecd216a63703f08699fec337fb604748d73c32de5d9742b58507d93279584f36"
+      "bytes": 61031,
+      "sha256": "7a804db5c55aecad66cca8d1f2a6e54fd15bfdfd2a5374756a29e49b5c0a0942"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1326,6 +1456,21 @@
       "path": "tasks/TASKS.md",
       "bytes": 18480,
       "sha256": "5ab338f813382cda873baa60baabd80e24c8c7b801ea5f8fae424a56f0236696"
+    },
+    {
+      "path": "tests/contract/test_health_contract.py",
+      "bytes": 2491,
+      "sha256": "06c1ed9ec7d08ebaf2574cfa975d51fcad42e1dea48c025d96bef15f566ba186"
+    },
+    {
+      "path": "tests/unit/test_cli.py",
+      "bytes": 2514,
+      "sha256": "8411ba67dc7c0793795e30d420b7c67ca7814af16a708129f80d1c66a0957b8d"
+    },
+    {
+      "path": "uv.lock",
+      "bytes": 65692,
+      "sha256": "3d837026d2e1ca8f5ed67caae61c90c9f877a0d643d2138ea57c40d6ed8d8dfa"
     },
     {
       "path": "validation/README.md",

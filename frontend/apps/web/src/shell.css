@@ -1,0 +1,19 @@
+/* Only tokens from design/tokens.css (D24). */
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.shell {
+  padding: var(--s-5);
+}
+.shell-title {
+  margin: 0;
+  font-size: var(--fs-2xl);
+}
+.shell-tagline {
+  margin: var(--s-2) 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-lg);
+}

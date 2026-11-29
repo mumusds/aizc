@@ -55,6 +55,18 @@ python scripts/gen_docs.py --check    # 只检查，不写文件
 node design/command-core.test.mjs     # 命令核心的 JavaScript 实现过向量
 ```
 
+应用工程（T000 起）。Node 固定为 24 LTS（`.nvmrc`，`.npmrc` 开启 engine-strict），Python 固定为 3.12（`.python-version`），依赖锁在 `package-lock.json` 与 `uv.lock`：
+
+```bash
+npm ci && uv sync --frozen            # 按锁文件安装
+npm run check                         # G1：lint、格式、类型、构建（含 Python 的 ruff 与 mypy）
+npm test                              # 前端与扩展的单元测试
+uv run python -m pytest tests/unit tests/contract -q   # G2
+uv run techvault serve                # 本地起接口，GET /health/live
+uv run techvault worker
+npm run dev -w frontend/apps/web      # 网页开发服务器
+```
+
 **代码生成**：接口类型由 `contracts/openapi.yaml` 生成；命令菜单与枚举显示名由 `contracts/commands.json`、`contracts/enums.json` 生成；文案由 `contracts/i18n/` 提供。这些生成物不手改。
 
 **提交**：一个任务一个或几个原子提交；提交信息带任务编号；改了合同的提交带决定记录编号。

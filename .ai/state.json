@@ -2,11 +2,13 @@
   "schema_version": "2.0",
   "spec_version": "2.0",
   "phase": "M0",
-  "current_task": "T000",
-  "status": "not_started",
-  "last_verified_commit": null,
-  "iteration": 0,
-  "completed_tasks": [],
+  "current_task": "T025",
+  "status": "in_progress",
+  "last_verified_commit": "22c8ebaa86febe48cef22c569d13c8fae5ec3ef1",
+  "iteration": 1,
+  "completed_tasks": [
+    "T000"
+  ],
   "blockers": [],
-  "next_action": "ADR-011、ADR-012、ADR-013 已在分支 agent/adr-011-contract-erratum 完成（ADR-013：D06 增加 short_text_enter=memo、检索目标、导入默认 local_only 与 set_ai_policy、连接器健壮性）；docs、reference、design、db、prototype、manifest 六档通过；部署授权（G8）仍待人在 .ai/approvals.json 里给出；下一步执行 T000。"
+  "next_action": "T000 已完成（分支 agent/t000-scaffold，证据 reports/runtime/T000/）。下一步 T025：认证、会话与工作区隔离（应用以非 owner、无 BYPASSRLS 的角色连接，每个请求 SET LOCAL）。M0 其余任务：T018、T032、T062。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
 }

@@ -1,0 +1,32 @@
+"""The `techvault` command used by ops/compose.production.template.yaml.
+
+`serve` and `worker` exist. `migrate` is added by the task that brings the migration runner.
+"""
+
+import argparse
+import logging
+from collections.abc import Sequence
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="techvault")
+    commands = parser.add_subparsers(dest="command", required=True)
+    serve = commands.add_parser("serve", help="run the HTTP API")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8080)
+    commands.add_parser("worker", help="run the background worker")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    if args.command == "serve":
+        import uvicorn
+
+        uvicorn.run("app.main:create_app", factory=True, host=args.host, port=args.port, server_header=False)
+        return 0
+    from app.worker import run
+
+    return run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
