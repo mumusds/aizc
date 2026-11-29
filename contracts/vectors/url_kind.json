@@ -1,0 +1,63 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "cases": [
+    {
+      "url": "https://github.com/owner/repo",
+      "kind": "project"
+    },
+    {
+      "url": "https://github.com/owner/repo/issues/12",
+      "kind": "project"
+    },
+    {
+      "url": "git@github.com:owner/repo.git",
+      "kind": "project"
+    },
+    {
+      "url": "https://gitee.com/owner/repo",
+      "kind": "project"
+    },
+    {
+      "url": "https://gitlab.com/group/project",
+      "kind": "project"
+    },
+    {
+      "url": "https://github.com/topics/rag",
+      "kind": "article",
+      "why": "保留路径不是仓库"
+    },
+    {
+      "url": "https://www.youtube.com/watch?v=abc",
+      "kind": "video"
+    },
+    {
+      "url": "https://youtu.be/abc",
+      "kind": "video"
+    },
+    {
+      "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+      "kind": "video"
+    },
+    {
+      "url": "https://mp.weixin.qq.com/s/abc123",
+      "kind": "article"
+    },
+    {
+      "url": "https://example.com/",
+      "kind": "website"
+    },
+    {
+      "url": "https://example.com",
+      "kind": "website"
+    },
+    {
+      "url": "https://example.com/?ref=home",
+      "kind": "article",
+      "why": "带查询参数的根路径先按文章抓，正文过短再降为网址"
+    },
+    {
+      "url": "https://example.com/blog/post-1",
+      "kind": "article"
+    }
+  ]
+}

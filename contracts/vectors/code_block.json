@@ -1,0 +1,109 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "cases": [
+    {
+      "name": "plain_pre_code",
+      "html": "<pre><code class=\"language-python\">def f(x):\n    return x &lt; 3\n</code></pre>",
+      "expect": [
+        {
+          "language": "python",
+          "code": "def f(x):\n    return x < 3"
+        }
+      ]
+    },
+    {
+      "name": "highlight_spans",
+      "html": "<pre><code class=\"hljs language-js\"><span class=\"hljs-keyword\">const</span> a = <span class=\"hljs-number\">1</span>;\n<span class=\"hljs-keyword\">if</span> (a) {\n  run();\n}</code></pre>",
+      "expect": [
+        {
+          "language": "js",
+          "code": "const a = 1;\nif (a) {\n  run();\n}"
+        }
+      ]
+    },
+    {
+      "name": "gutter_table",
+      "html": "<div class=\"highlight language-ruby\"><table><tr><td class=\"gutter\"><pre>1\n2</pre></td><td class=\"code\"><pre>puts 1\n  puts 2</pre></td></tr></table></div>",
+      "expect": [
+        {
+          "language": "ruby",
+          "code": "puts 1\n  puts 2"
+        }
+      ]
+    },
+    {
+      "name": "line_spans_without_newlines",
+      "html": "<pre data-lang=\"go\"><code><span class=\"line\">func main() {</span><span class=\"line\">\tfmt.Println(\"hi\")</span><span class=\"line\">}</span></code></pre>",
+      "expect": [
+        {
+          "language": "go",
+          "code": "func main() {\n\tfmt.Println(\"hi\")\n}"
+        }
+      ]
+    },
+    {
+      "name": "br_instead_of_newline",
+      "html": "<pre>SELECT *<br>FROM t<br>&nbsp;&nbsp;WHERE id = 1;</pre>",
+      "expect": [
+        {
+          "language": null,
+          "code": "SELECT *\nFROM t\n  WHERE id = 1;"
+        }
+      ]
+    },
+    {
+      "name": "wechat_snippet",
+      "html": "<section class=\"code-snippet__fix code-snippet__js\"><ul class=\"code-snippet__line-index code-snippet__js\"><li></li><li></li><li></li></ul><pre class=\"code-snippet__js\" data-lang=\"python\"><code><span class=\"code-snippet_outer\">import os</span></code><code><span class=\"code-snippet_outer\"><br></span></code><code><span class=\"code-snippet_outer\">    print(os.getcwd())</span></code></pre></section>",
+      "expect": [
+        {
+          "language": "python",
+          "code": "import os\n\n    print(os.getcwd())"
+        }
+      ]
+    },
+    {
+      "name": "ordered_list_lines",
+      "html": "<pre class=\"brush: bash\"><ol><li>cd /srv</li><li>  ls -la</li></ol></pre>",
+      "expect": [
+        {
+          "language": "bash",
+          "code": "cd /srv\n  ls -la"
+        }
+      ]
+    },
+    {
+      "name": "copy_button_and_line_numbers",
+      "html": "<div class=\"code-block\"><button class=\"copy-btn\">复制</button><pre class=\"line-numbers language-rust\"><code>fn main() {\n    println!(\"x\");\n}</code><span class=\"line-numbers-rows\"><span></span><span></span><span></span></span></pre></div>",
+      "expect": [
+        {
+          "language": "rust",
+          "code": "fn main() {\n    println!(\"x\");\n}"
+        }
+      ]
+    },
+    {
+      "name": "syntaxhighlighter_table_without_pre",
+      "html": "<table class=\"syntaxhighlighter\"><tr><td class=\"gutter\"><div class=\"line\">1</div><div class=\"line\">2</div></td><td class=\"code\"><div class=\"container\"><div class=\"line\">a = 1</div><div class=\"line\">b = a + 1</div></div></td></tr></table>",
+      "expect": [
+        {
+          "language": null,
+          "code": "a = 1\nb = a + 1"
+        }
+      ]
+    },
+    {
+      "name": "two_blocks_in_order",
+      "html": "<p>先安装</p><pre><code class=\"lang-sh\">pip install x</code></pre><p>再运行</p><pre><code class=\"lang-sh\">x run</code></pre>",
+      "expect": [
+        {
+          "language": "sh",
+          "code": "pip install x"
+        },
+        {
+          "language": "sh",
+          "code": "x run"
+        }
+      ]
+    }
+  ]
+}

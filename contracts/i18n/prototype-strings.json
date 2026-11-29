@@ -1,0 +1,6630 @@
+{
+ "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
+ "count": 936,
+ "strings": [
+  {
+   "zh": "${E().queue.length} 项排队",
+   "en": "${E().queue.length} queued",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "${Math.floor(s / 3600)} 小时前",
+   "en": "${Math.floor(s / 3600)} h ago",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "${Math.floor(s / 60)} 分钟前",
+   "en": "${Math.floor(s / 60)} min ago",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "${U.bytes(f.size)}，已转成清洁正文",
+   "en": "${U.bytes(f.size)}, converted to clean text",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "${d.getMonth() + 1} 月 ${d.getDate()} 日 ${WD[d.getDay()]}",
+   "en": "${WDE[d.getDay()]} ${d.getMonth() + 1}/${d.getDate()}",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "${failed.length} 个任务重试耗尽：${failed[0].type}，错误码 ${failed[0].error}。",
+   "en": "${failed.length} jobs out of retries: ${failed[0].type}, code ${failed[0].error}.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${full.length} 个工作区接近或达到配额。",
+   "en": "${full.length} workspaces at or near quota.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${it.minutes} 分钟读完",
+   "en": "${it.minutes} min read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "${it.published} 发布",
+   "en": "Published ${it.published}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "${list.length} 条，保留 ${s.settings.auditDays} 天",
+   "en": "${list.length} entries, kept ${s.settings.auditDays} days",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${off.length} 个连接器离线，${by.waiting_connector || 0} 个任务在等待内网模型。",
+   "en": "${off.length} connectors offline; ${by.waiting_connector || 0} jobs are waiting for a private model.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${p.name}：可用（演示环境不会真的调用模型）",
+   "en": "${p.name}: reachable (this demo does not really call it)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "${p.name}：连接器不在线",
+   "en": "${p.name}: its connector is offline",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "${pool.length} 个项目。星标数来自 GitHub；取不到的显示“未知”，采样不足不显示趋势。",
+   "en": "${pool.length} repos. Stars come from GitHub; unknown values say so, and no trend is shown without enough samples.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "${s.users.filter((u) => u.last && Date.now() - u.last < 7 * 864e5).length} 人近 7 天活跃",
+   "en": "${s.users.filter((u) => u.last && Date.now() - u.last < 7 * 864e5).length} active in 7 days",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${s.workspaces.length} 个工作区",
+   "en": "${s.workspaces.length} workspaces",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${soon.length} 个邀请将在 3 天内过期。",
+   "en": "${soon.length} invites expire within 3 days.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${users.length} / ${s.users.length} 个用户",
+   "en": "${users.length} of ${s.users.length} users",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${x.getMonth() + 1} 月 ${x.getDate()} 日",
+   "en": "${x.getMonth() + 1}/${x.getDate()}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "/提醒 明天下午三点 续域名",
+   "en": "/remind tomorrow 3pm renew domain",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "13 组字母数字，大小写与连字符都可以省略。演示数据没有恢复密钥，请先用演示主密码解锁。",
+   "en": "13 groups; case and dashes do not matter. The demo data has no recovery key: unlock with the demo password first.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "14 天",
+   "en": "14 days",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "2026 年 3 月 14 日　约 8 分钟",
+   "en": "March 14, 2026　8 min read",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "30 天",
+   "en": "30 days",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "7 天",
+   "en": "7 days",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "90 天",
+   "en": "90 days",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "AI 加的",
+   "en": "Added by AI",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "AI 简介",
+   "en": "AI summary",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "CSV：防公式注入",
+   "en": "CSV, guarded against formula injection",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "JSON：条目、备忘、提醒；保险箱以密文形式导出",
+   "en": "JSON: items, memos, reminders; the vault exports as ciphertext",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "Markdown：每行一个链接与标题",
+   "en": "Markdown: one link and title per line",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "RSS 或 Atom 地址",
+   "en": "RSS or Atom address",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "SMTP 的地址与密码在服务器的配置文件里，不在这里显示。",
+   "en": "The SMTP address and password live in the server config and are not shown here.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "V1 只支持邀请制；开放注册、计费、单点登录在以后的版本提供。",
+   "en": "V1 is invite-only; open registration, billing and single sign-on come in later versions.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "V1 只有邀请制：没有邀请码不能注册。",
+   "en": "V1 is invite-only: no one registers without a code.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "V1 没有自助找回。在服务器上运行下面的命令，它会打印一个一次性的临时密码，使用者登录后必须修改。这不影响保险箱。",
+   "en": "V1 has no self-service recovery. Run this on the server; it prints a one-time temporary password that must be changed at sign-in. The vault is unaffected.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "Webhook 地址或邮箱",
+   "en": "Webhook address or email",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "Webhook 必须是 https 地址",
+   "en": "A webhook must be an https address",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "pgvector 怎么建索引？",
+   "en": "How do I index pgvector?",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "— AI 智能知识收藏系统",
+   "en": "— AI Knowledge Collection System",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "一个时间加一段文字，到点通知你。提醒是独立的，不挂在收藏、备忘或待看上；通知通道在“设置 → 通知”。",
+   "en": "A time and a line of text; you are notified when it is due. Reminders stand alone and are not attached to saved items, memos or Later. Channels are under Settings → Notifications.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "一年",
+   "en": "One year",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "上一步",
+   "en": "Back",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "上周",
+   "en": "Last week",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "上次抓取",
+   "en": "Last fetched",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "上次检查",
+   "en": "Checked",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "下一步",
+   "en": "Next",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不使用",
+   "en": "None",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不使用任何模型",
+   "en": "No models at all",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不可用",
+   "en": "Down",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不支持",
+   "en": "Unsupported",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不支持这种文件",
+   "en": "This file type is not supported",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "不申请“读取所有网站”“浏览历史”“Cookie”。不上传 Cookie、表单里填的内容、其他标签页。",
+   "en": "It never asks for “all sites”, history or cookies, and never uploads cookies, form values or other tabs.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "不能停用最后一个管理员",
+   "en": "You cannot disable the last admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "不能填内网地址",
+   "en": "Private network addresses are not allowed",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "不限",
+   "en": "no limit",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "与网页端是同一个命令栏：存、搜、问、备忘、加密、提醒都可以",
+   "en": "The same command bar as the web app: save, search, ask, memo, encrypt, remind",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "两周前",
+   "en": "2 weeks ago",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "两次输入不一样",
+   "en": "The two entries differ",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "中",
+   "en": "M",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "中文",
+   "en": "English",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "主密码",
+   "en": "Master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "主密码不对",
+   "en": "Wrong master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "主密码只在这台设备上用来解密，不会发给服务器。它和登录密码无关。",
+   "en": "The master password is used on this device only and never sent to the server. It is separate from your sign-in password.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "主密码已修改，已有密文不用重新加密",
+   "en": "Master password changed; existing items did not need re-encrypting",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "主密码已重设",
+   "en": "Master password reset",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "主导航",
+   "en": "Main",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "主题",
+   "en": "Theme",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "云端模型",
+   "en": "Cloud model",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "云端模型",
+   "en": "the cloud model",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "云端模型每日预算",
+   "en": "Daily cloud budget",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "云端模型词元",
+   "en": "Cloud model tokens",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "云端用量已满",
+   "en": "Cloud quota used up",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "交给服务器的是你此刻看到的页面内容",
+   "en": "The server received the page as you see it now",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "仅内网的内容",
+   "en": "Private content",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "仅邀请",
+   "en": "Invite only",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "今天",
+   "en": "Today",
+   "in": [
+    "admin/app.js",
+    "core.js"
+   ]
+  },
+  {
+   "zh": "今日云端模型用量",
+   "en": "Cloud tokens today",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "今日全实例用量",
+   "en": "Used today, all workspaces",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "从 ${f.name} 识别出 ${lines.length} 行链接",
+   "en": "Found ${lines.length} link lines in ${f.name}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "从未",
+   "en": "Never",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "从未登录",
+   "en": "Never",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "令牌存在浏览器的扩展存储区里。那不是保险箱：别把这台浏览器借给不信任的人，丢了设备就去知藏里吊销令牌。",
+   "en": "The token is kept in the browser's extension storage. That is not a vault: do not lend this browser to people you do not trust, and revoke the token in Zhicang if the device is lost.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "令牌已创建",
+   "en": "Token created",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "令牌权限",
+   "en": "Token scopes",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "任何模型都读不到",
+   "en": "No model can read this",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "任务",
+   "en": "Job",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "任务里看不到网址、标题与正文。重试与取消以任务所属工作区的身份执行，只改状态，并写入审计日志。",
+   "en": "Jobs expose no URLs, titles or text. Retry and cancel run as the job's own workspace, change only its state, and are written to the audit log.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "任务队列",
+   "en": "Jobs",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "任务队列（近 24 小时每小时完成数）",
+   "en": "Queue (jobs finished per hour, last 24 h)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "会删除这台浏览器里保存的令牌。知藏里的内容不受影响。",
+   "en": "This deletes the token stored in this browser. Nothing in Zhicang changes.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "位置",
+   "en": "Where",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "你加的",
+   "en": "Yours",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "你在这个原型里做的改动都会丢失。",
+   "en": "Everything you changed in this prototype is lost.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "你的收藏里没有找到依据",
+   "en": "Nothing you have saved supports an answer",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "使用者那边对应的条目会显示“需要处理”，可以重试。",
+   "en": "The matching item shows “needs attention” to its owner, who can retry.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "依据你的 ${found.length} 条收藏回答。",
+   "en": "Answered from ${found.length} of your saved items.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "保存",
+   "en": "Save",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "保存服务器地址、令牌、这些选项",
+   "en": "Stores the server address, token and these options",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "保存设置",
+   "en": "Save settings",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "保存配额",
+   "en": "Save quota",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "保险箱",
+   "en": "Vault",
+   "in": [
+    "extension/app.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "保险箱已上锁",
+   "en": "The vault is locked",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "保险箱是空的",
+   "en": "The vault is empty",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "保险箱还没有设置",
+   "en": "The vault is not set up",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "修改",
+   "en": "Change",
+   "in": [
+    "extension/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "修改",
+   "en": "Edit",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "修改主密码",
+   "en": "Change it",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "修改主密码",
+   "en": "Change the master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "修改后已有的密文不用重新加密",
+   "en": "Existing secrets need no re-encryption after a change",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "修改备忘",
+   "en": "Edit memo",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "修改提醒",
+   "en": "Edit reminder",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "修改登录密码",
+   "en": "Change password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "修改登录密码",
+   "en": "Change the sign-in password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "值",
+   "en": "Value",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "偏好",
+   "en": "Preferences",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "停用",
+   "en": "Disable",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "停用 ${u.username}",
+   "en": "Disable ${u.username}",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "停用 ${w.name}",
+   "en": "Disable ${L(w.name)}",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "停用后该用户无法登录，数据保留。管理员重置不了保险箱主密码，那只能靠使用者自己的恢复密钥。",
+   "en": "A disabled user cannot sign in; their data is kept. Admins cannot reset a vault master password; only the user's recovery key can.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "停用工作区",
+   "en": "Disable workspace",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "像密码但拿不准的内容",
+   "en": "Text that might be a password",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "允许云端的内容",
+   "en": "Cloud-allowed content",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "允许工作区使用第三方云端模型",
+   "en": "Let workspaces use third-party cloud models",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "允许把内容发给第三方云端模型",
+   "en": "Allow sending content to third-party cloud models",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "先写时间，再写内容：明天下午三点 续域名",
+   "en": "Time first, then the text: tomorrow 3pm renew domain",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "先在知藏网页端设置主密码。之后扩展里存入密文不需要再输密码。这段内容没有保存。",
+   "en": "Set a master password in the Zhicang web app first. After that, saving secrets from the extension needs no password. This text was not saved.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "先在页面里选中一段文字",
+   "en": "Select some text on the page first",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "先在页面里选中文字",
+   "en": "Select text on the page first",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "先连接你的知藏",
+   "en": "Connect your Zhicang first",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "先问我",
+   "en": "Ask me",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "全实例立即停止向第三方模型发送内容。需要云端模型的任务会停下并提示使用者。",
+   "en": "The whole instance stops sending content to third parties at once. Jobs that need a cloud model stop and tell their owner.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "全部",
+   "en": "All",
+   "in": [
+    "admin/app.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "全部 ${items(live).length} 条",
+   "en": "All ${items(live).length}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "全部内容",
+   "en": "Everything",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "全部域名",
+   "en": "All sites",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "全部工作区",
+   "en": "All workspaces",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "全部工作区合计",
+   "en": "All workspaces",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "全部收藏",
+   "en": "Save all",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "全部标为已读",
+   "en": "Mark all read",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "全部界面一览",
+   "en": "All screens",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "全部类型",
+   "en": "All types",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "全部语言",
+   "en": "All languages",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "公司 VPN",
+   "en": "Office VPN",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "公告",
+   "en": "Announcement",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "共 ${pool.length} 条。虚线框的标签是 AI 加的，实线框是你加的。",
+   "en": "${pool.length} items. Dashed tags were added by AI; solid ones are yours.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "关于这个原型",
+   "en": "About this prototype",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "关键词",
+   "en": "Keyword",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "关闭",
+   "en": "Close",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "关闭",
+   "en": "Turn off",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "关闭",
+   "en": "close",
+   "in": [
+    "core.js",
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "关闭后，任何内容都不外发，包括标为“允许云端”的",
+   "en": "When off nothing leaves, including items marked cloud-allowed",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "关闭后，全实例不向任何第三方模型发送内容，无论各工作区怎么设置。",
+   "en": "When off, nothing in this instance is sent to any third-party model, whatever each workspace has set.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "关闭第三方云端模型",
+   "en": "Turn off third-party cloud models",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "内容",
+   "en": "Text",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "内容不能为空",
+   "en": "It cannot be empty",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "内容会变成一条普通备忘，可以被搜索到。",
+   "en": "It becomes an ordinary memo and can be searched.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "内容在你的设备上加密，服务器只有密文。在输入框里输入 /加密，或直接粘贴像密码的内容。",
+   "en": "Items are encrypted on your device; the server holds only ciphertext. Type /encrypt, or just paste something that looks like a password.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "内容已在本机加密，只保存密文。标签不含被加密的值",
+   "en": "Encrypted on this device; only ciphertext is stored. The label holds none of the secret values",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "内容已在本机加密，服务器只保存密文",
+   "en": "Encrypted on this device; the server stores only ciphertext",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "内网模型",
+   "en": "Private model",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "内网模型 ${c.model}",
+   "en": "your private model ${c.model}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "内网模型词元",
+   "en": "Private model tokens",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "内网连接器",
+   "en": "Private connectors",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "再导入一批",
+   "en": "Import more",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "再提醒一次",
+   "en": "Remind again",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "再输一次",
+   "en": "Again",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "写一个标签",
+   "en": "Enter a tag",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "写上提醒内容",
+   "en": "Add the text",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "写上要加的标签",
+   "en": "Enter the tag to add",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "写备注",
+   "en": "Add a note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "写点什么",
+   "en": "Write something",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "写点什么，或输入 /",
+   "en": "Write something, or type /",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "写点内容再回车",
+   "en": "Type something first",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "出自：",
+   "en": "From: ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "切换主题",
+   "en": "Theme",
+   "in": [
+    "extension/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "切换明暗主题",
+   "en": "Switch theme",
+   "in": [
+    "admin/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "刚刚",
+   "en": "just now",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "刚才的操作",
+   "en": "Just now",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "创建",
+   "en": "Create",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "创建令牌",
+   "en": "Create a token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "创建访问令牌",
+   "en": "Create an access token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "创建邀请",
+   "en": "Create an invite",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "删除",
+   "en": "Delete",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "删除全部密文与密钥，重新设置",
+   "en": "Deletes every secret and key so you can start over",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "删除后无法恢复。",
+   "en": "This cannot be undone.",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "删除批注",
+   "en": "Delete note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "删除这条密文",
+   "en": "Delete this secret",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "到时间了，还没处理",
+   "en": "Due and not handled",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "到期",
+   "en": "Expires",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "加上",
+   "en": "Add",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "加密",
+   "en": "Encrypt",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "加批注",
+   "en": "Add a note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "加批注",
+   "en": "Add note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "加标签",
+   "en": "Add a tag",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "加标签",
+   "en": "Add tag",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "动作",
+   "en": "Action",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "动作",
+   "en": "Then",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "包含其他收藏的链接",
+   "en": "Include links of other items",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "单条内容可以在它的详情页单独修改。",
+   "en": "Any single item can override this on its own page.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "单独的 IP 或邮箱",
+   "en": "A lone IP or email address",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "印象笔记",
+   "en": "Evernote",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "原型只做关键词匹配；语义检索由后端提供。",
+   "en": "This prototype matches keywords only; semantic search needs the backend.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "原型没有接入模型，所以只展示检索到的依据。回答只依据你的收藏，不会去公网搜索。",
+   "en": "No model is connected in this prototype, so only the retrieved sources are shown. Answers never use the public web.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "原型用浏览器自带的 WebCrypto 真的加密。正式实现的算法见开发包的 docs/32。",
+   "en": "This prototype really encrypts with the browser's WebCrypto. The production algorithms are in docs/32 of the dev kit.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "原型：数据只存在这台浏览器",
+   "en": "Prototype: data stays in this browser",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "原文",
+   "en": "Original",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "原文归档在后端。原型里可以直接打开原链接：",
+   "en": "The archived original lives on the backend. In this prototype, open the source: ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "原话：",
+   "en": "You typed: ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "去“模型”页修改",
+   "en": "Change on Models",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "去处理",
+   "en": "Open",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "去导入",
+   "en": "Open import",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "去提醒页",
+   "en": "Open reminders",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "去设置",
+   "en": "Open the vault",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "去资料库看",
+   "en": "Open the library",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "去连接",
+   "en": "Connect",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "发一条测试",
+   "en": "Send a test",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "发往 ${c.name}（演示环境只在应用内显示）",
+   "en": "To ${c.name} (shown in-app only in this demo)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "发现",
+   "en": "Discover",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "发现库",
+   "en": "Discovered",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "发现库是空的",
+   "en": "Nothing discovered",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "取",
+   "en": "find",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "取消",
+   "en": "Cancel",
+   "in": [
+    "admin/app.js",
+    "core.js",
+    "extension/app.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "取消",
+   "en": "cancel",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "取消 ${u.username} 的管理员身份",
+   "en": "Remove admin from ${u.username}",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "取消任务",
+   "en": "Cancel job",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "取消归档",
+   "en": "Unarchive",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "取消管理员",
+   "en": "Remove admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "取消这个任务",
+   "en": "Cancel this job",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "取消选择",
+   "en": "Clear",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "只与你填写的这个地址通信",
+   "en": "Talks only to the address you entered",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "只在你点击动作或按快捷键之后，读取当前这一个标签页",
+   "en": "Reads the current tab only after you click an action or press the shortcut",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "只在设置主密码时显示一次；丢了只能重置保险箱",
+   "en": "Shown once at setup; without it the vault can only be reset",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "只存了链接、标题、简介的书签。想在所有收藏的原始链接里找，打开右边的开关，或输入 /网址 加关键词。",
+   "en": "Bookmarks: link, title and description only. To search the source links of everything you saved, flip the switch or type /link and a word.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "只存了链接、标题、简介，不抓正文",
+   "en": "Saved the link, title and description only",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "只存链接与标题",
+   "en": "Link and title only",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "只影响之后新建的工作区。已有工作区在“工作区”页单独调整。",
+   "en": "Applies to workspaces created from now on. Adjust existing ones on the Workspaces page.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "只提示",
+   "en": "Just ask",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "只是打上“待看”。想定时间提醒自己，用 /提醒。",
+   "en": "Only marks it To read. To be reminded at a set time, use /remind.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "只显示这一次，只能用一次。把它发给对方，对方在登录页选“用邀请码注册”。",
+   "en": "Shown once and usable once. Send it over; they choose “Register with an invite” on the sign-in page.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "只显示这一次，请现在复制。",
+   "en": "Shown only once. Copy it now.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "可升级",
+   "en": "Update available",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "右上角的铃铛",
+   "en": "The bell at the top right",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "右键菜单",
+   "en": "Context menu",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "右键菜单里的四个收藏动作",
+   "en": "The four save actions in the context menu",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "各工作区自己配置模型与密钥。管理员看不到密钥，也看不到发送的内容。",
+   "en": "Each workspace configures its own models and keys. Admins see neither the keys nor what is sent.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "各类型内容默认给谁处理",
+   "en": "Who handles each kind of content by default",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "吊销",
+   "en": "Revoke",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "吊销这个令牌",
+   "en": "Revoke this token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "吊销连接器",
+   "en": "Revoke this connector",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "同来源 ${x.domain}",
+   "en": "Same source: ${x.domain}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "同标签“${shared[0]}”",
+   "en": "Same tag “${shared[0]}”",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "名称",
+   "en": "Name",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "名称与值必填",
+   "en": "Name and value are required",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "名称与模型名必填",
+   "en": "Name and model are required",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "向量数据库",
+   "en": "vector database",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "向量数据库\nhttps://github.com/example-org/vector-db\nhttps://example.com/post  这篇讲索引",
+   "en": "vector databases\nhttps://github.com/example-org/vector-db\nhttps://example.com/post  on indexing",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "启用",
+   "en": "Enable",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "启用工作区",
+   "en": "Enable workspace",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "命令栏",
+   "en": "Command bar",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "命令行：",
+   "en": "Command line: ",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "和本周的内容同标签，存于 ",
+   "en": "Shares a tag with this week; saved ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "回前台",
+   "en": "App",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "回收站",
+   "en": "Trash",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "回收站保留 30 天。",
+   "en": "Trash is kept for 30 days.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "回车看全部结果",
+   "en": "Press Enter for all results",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "回顾",
+   "en": "Review",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "回首页",
+   "en": "Back to home",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "图片",
+   "en": "Image",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "图片，出处 ${p.site}",
+   "en": "Image from ${p.site}",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在上面写一句，比如“明天下午三点 续域名”。",
+   "en": "Write one above, like “tomorrow 3pm renew domain”.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "在上面的输入框里粘贴一个链接试试。",
+   "en": "Paste a link in the box above.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "在任意网页按 ${E().shortcutBar} 打开，Esc 关闭。它画在扩展自己的隔离容器里，网页的脚本读不到。",
+   "en": "Press ${E().shortcutBar} on any page to open it and Esc to close. It renders in the extension's own isolated container, out of reach of the page's scripts.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在你触发之后，向当前页面放入采集脚本与命令栏",
+   "en": "Injects the capture script and command bar after you trigger it",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在内网那台机器上运行：",
+   "en": "On the machine in your network, run:",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "在存过的链接里找“${esc(q)}”：${pool.length} 条。",
+   "en": "${pool.length} links matching “${esc(q)}”.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "在知藏的“设置 → 令牌与会话”里新建一枚，名字写“浏览器扩展”。",
+   "en": "Create one in Zhicang under Settings → Tokens and sessions.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在知藏里打开",
+   "en": "Open in Zhicang",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在知藏里看全部结果",
+   "en": "See all results in Zhicang",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在知藏里管理令牌",
+   "en": "Manage tokens in Zhicang",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在线",
+   "en": "Online",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "在线",
+   "en": "online",
+   "in": [
+    "admin/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "在输入框里输入 /待看 加一个链接。",
+   "en": "Type /later and a link in the box.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "在页面上打开命令栏",
+   "en": "Open the command bar on the page",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "在页面上打开命令栏",
+   "en": "opens the command bar on the page",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "地址",
+   "en": "Address",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "地址必须以 https:// 开头",
+   "en": "The address must start with https://",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "地址要以 https:// 开头，只写到域名",
+   "en": "Use an https:// address, up to the domain",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "域名是",
+   "en": "Site is",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "填一个不小于 0 的数",
+   "en": "Enter a number of 0 or more",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "填一个完整的地址",
+   "en": "Enter a full address",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "填上服务器地址与一枚访问令牌，之后才能收藏。",
+   "en": "Enter your server address and an access token to start saving.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "填入演示令牌",
+   "en": "Fill in a demo token",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "填现在的密码",
+   "en": "Enter the current password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "填用户名和密码",
+   "en": "Enter a username and password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "备份与数据库",
+   "en": "Backup and database",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "备忘",
+   "en": "Memos",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "备忘 ${items((x) => live(x) && x.type === 'note' && (x.subtype || 'memo') === 'memo').length}",
+   "en": "Memos",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "备注",
+   "en": "Note",
+   "in": [
+    "admin/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "备注是你自己的话，AI 不会改动。",
+   "en": "Your note is yours; AI never edits it.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "备注（只有管理员能看到）",
+   "en": "Note (admins only)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "复制",
+   "en": "Copy",
+   "in": [
+    "admin/app.js",
+    "core.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "复制令牌",
+   "en": "Copy token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "复制命令",
+   "en": "Copy command",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "大",
+   "en": "L",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "好",
+   "en": "OK",
+   "in": [
+    "admin/app.js",
+    "core.js"
+   ]
+  },
+  {
+   "zh": "始终开启",
+   "en": "Always on",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "存",
+   "en": "Save",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "存",
+   "en": "save",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "存、取",
+   "en": "save / find",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "存为备忘",
+   "en": "Save as memo",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "存储",
+   "en": "Storage",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "存储上限（GB）",
+   "en": "Storage (GB)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "存储上限（GB）",
+   "en": "Storage limit (GB)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "存储接近上限",
+   "en": "Storage nearly full",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "存入",
+   "en": "Saved",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "存入不需要解锁，查看才需要。",
+   "en": "Saving needs no unlock; viewing does.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "存入于",
+   "en": "Saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "存几篇技术文章，里面提到的项目会出现在这里。",
+   "en": "Save a few technical articles; repos they mention show up here.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "它们正在后台整理。",
+   "en": "They are being organized in the background.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "它只显示这一次。忘了主密码，只有它能救回保险箱；管理员也帮不了。",
+   "en": "It is shown only once. If you forget the master password this is the only way back in; admins cannot help.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "它将立即无法连接。等待它处理的任务会停在队列里。",
+   "en": "It can no longer connect. Jobs waiting for it stay queued.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "它没有后端，所以不会真的抓取网页、做语义检索、调用模型、发送通知；这些地方界面上都写明了。保险箱是真的在本机加密。",
+   "en": "It has no backend, so nothing is really fetched, semantically searched, sent to a model or delivered as a notification; the interface says so wherever that matters. The vault really encrypts on this device.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "它的所有者将无法登录，后台任务暂停，数据保留。",
+   "en": "Its owner cannot sign in and its jobs pause. Data is kept.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "完成",
+   "en": "Done",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "实例运行正常",
+   "en": "Instance healthy",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "审计日志",
+   "en": "Audit log",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "审计日志保留（天）",
+   "en": "Keep audit log (days)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "审计日志只增不改。对象一栏只有种类与编号，例如“密文”，没有标签与内容。",
+   "en": "The audit log is append-only. Targets carry a kind and an id, for example “secret”, never a label or any content.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "密文",
+   "en": "Secret",
+   "in": [
+    "extension/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密文",
+   "en": "Secrets",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密文只按标签命中，内容不参与搜索",
+   "en": "Secrets match by label only; content is never searched",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "密文数量",
+   "en": "Secrets",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密码",
+   "en": "Password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密码、密钥这类内容在你的设备上加密后才保存，服务器只有密文。",
+   "en": "Passwords and keys are encrypted on your device before they are stored; the server only ever holds ciphertext.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密码、密钥这类强信号始终自动加密",
+   "en": "Strong signals such as passwords and keys are always encrypted",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密码至少 12 位",
+   "en": "The password needs at least 12 characters",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "密钥加密保存，之后不再显示。",
+   "en": "The key is stored encrypted and never shown again.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "对象",
+   "en": "Target",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "导入",
+   "en": "Import",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导入 ${s.ok.length} 项",
+   "en": "Import ${s.ok.length} items",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导入完成：${imp.done} 项",
+   "en": "Imported ${imp.done} items",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导入的内容默认只由内网模型处理。",
+   "en": "Imported content is handled by your private model only, by default.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导入记录",
+   "en": "History",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导出",
+   "en": "Export",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导出 CSV",
+   "en": "Export CSV",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导出 JSON",
+   "en": "Export JSON",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "导出 Markdown",
+   "en": "Export Markdown",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "将于 ${U.full(m.at)} 提醒",
+   "en": "You will be reminded ${U.full(m.at)}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "将导入",
+   "en": "To import",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "将永久删除 ${S().vault.items.length} 条密文与密钥，无法恢复。",
+   "en": "This permanently deletes ${S().vault.items.length} secrets and the keys.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "小",
+   "en": "S",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "嵌入、重排、文字识别固定在云主机本机，保证内网模型离线时搜索照常可用。",
+   "en": "Embedding, reranking and OCR stay on this server, so search keeps working when your private model is offline.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "工作区",
+   "en": "Workspace",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "工作区与配额",
+   "en": "Workspaces and quotas",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已上锁",
+   "en": "Locked",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已上锁",
+   "en": "locked",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已停用",
+   "en": "Disabled",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已停用",
+   "en": "Off",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已允许",
+   "en": "Allowed",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已全部收藏",
+   "en": "All saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已关闭",
+   "en": "Turned off",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已关闭",
+   "en": "off",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已删除",
+   "en": "Deleted",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已删除；已入库的条目保留",
+   "en": "Deleted; items already saved are kept",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已加密存入保险箱",
+   "en": "Encrypted and saved to the vault",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已加标签",
+   "en": "Tag added",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已取消归档",
+   "en": "Unarchived",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已合并",
+   "en": "Merged",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已启用",
+   "en": "Enabled",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已启用",
+   "en": "on",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已在这台设备上加密，交给服务器的只有密文",
+   "en": "Encrypted on this device; the server gets ciphertext only",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已在这台设备上加密，交给服务器的只有密文。查看要去网页端解锁",
+   "en": "Encrypted on this device; the server gets ciphertext only. Unlock in the web app to view it",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已复制",
+   "en": "Copied",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "已存为图片",
+   "en": "Saved as an image",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已存为片段",
+   "en": "Saved as a snippet",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已存为笔记",
+   "en": "Saved as a note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已存入。它原本在“发现”里",
+   "en": "Saved. It was waiting in Discover",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已存入，并放进待看",
+   "en": "Saved and added to Later",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已存入，正在后台整理",
+   "en": "Saved; organizing in the background",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已存在，已合并备注与标签",
+   "en": "Already saved; note and tags merged",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已完成 ${done.length}",
+   "en": "Done ${done.length}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已完成任务保留（天）",
+   "en": "Keep finished jobs (days)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已导出",
+   "en": "Exported",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已归档",
+   "en": "Archived",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已忽略",
+   "en": "Ignored",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已恢复",
+   "en": "Restored",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已撤销",
+   "en": "Revoked",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已收藏",
+   "en": "Saved",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已改为普通备忘",
+   "en": "Now an ordinary memo",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已放弃未保存的修改",
+   "en": "Unsaved changes discarded",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已放进待看",
+   "en": "Added to Later",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已暂停",
+   "en": "Paused",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已更新隐私设置",
+   "en": "Privacy updated",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已标为已看",
+   "en": "Marked as read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已永久删除",
+   "en": "Deleted forever",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已登录的设备",
+   "en": "Signed-in devices",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已登录：lin",
+   "en": "Signed in as lin",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已看",
+   "en": "Read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已看 ${done.length}",
+   "en": "Read ${done.length}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已移出待看",
+   "en": "Removed from Later",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已移到回收站",
+   "en": "Moved to Trash",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已移回未看",
+   "en": "Marked unread",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已经收藏过，快照已更新",
+   "en": "Already saved; snapshot updated",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已解密",
+   "en": "Decrypted",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已解锁",
+   "en": "unlocked",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已解锁。点左边的一条查看。",
+   "en": "Unlocked. Pick an item on the left.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已解锁，5 分钟无操作后自动上锁",
+   "en": "Unlocked; locks after 5 idle minutes",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已让它下线",
+   "en": "Signed out",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已记下",
+   "en": "Jotted down",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已连接",
+   "en": "Connected",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已选 ${imp.files.length} 个文件",
+   "en": "${imp.files.length} files chosen",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已选 ${n} 项",
+   "en": "${n} selected",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "已选中 ${sel.length} 个字",
+   "en": "${sel.length} characters selected",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已选中 ${t.length} 个字",
+   "en": "${t.length} characters selected",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "已配置",
+   "en": "Configured",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "已重新排队",
+   "en": "Queued again",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "应用内",
+   "en": "In-app",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "开始抓取正文",
+   "en": "Fetching the page",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "开源",
+   "en": "Repos",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "开源、网页、网址默认属于这一类",
+   "en": "Repos, articles and links by default",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "开源排行",
+   "en": "Repos by stars",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "引用",
+   "en": "Sources",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "引用里有私有内容，但内网模型不在线，云端模型也不能看这些内容：正式环境里会提示你等待，或只用公开内容回答。",
+   "en": "Private items are cited but your private model is offline, and the cloud model may not see them: production asks you to wait, or to answer from public items only.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "弹窗",
+   "en": "Popup",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "归档",
+   "en": "Archive",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "当前",
+   "en": "This one",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "当前 ${U.bytes(sel.storage)}",
+   "en": "${U.bytes(sel.storage)} in use",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "当前允许工作区使用",
+   "en": "Workspaces may use them",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "当前已全实例关闭",
+   "en": "Off for the whole instance",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "待提醒 ${sched.length + due.length}",
+   "en": "Upcoming ${sched.length + due.length}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "待看",
+   "en": "Later",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "待看",
+   "en": "To read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "很久以前存的，这周又用得上",
+   "en": "Saved long ago, relevant again",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "忘了主密码，用恢复密钥重设",
+   "en": "Forgot it? Reset with the recovery key",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "忘记密码请联系管理员重置",
+   "en": "Forgot it? Ask your admin to reset it",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "快捷键",
+   "en": "Shortcuts",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "快捷键已修改",
+   "en": "Shortcut changed",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "忽略",
+   "en": "Ignore",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "总开关",
+   "en": "Master switch",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "总览",
+   "en": "Overview",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "恢复",
+   "en": "Restore",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "恢复",
+   "en": "Resume",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "恢复密钥",
+   "en": "Recovery key",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "恢复密钥不对",
+   "en": "That recovery key is wrong",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "恢复成初始的演示数据",
+   "en": "Restore the original demo data",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "恢复演示数据",
+   "en": "Restore demo data",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "恢复演示数据",
+   "en": "Restore the demo data",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "成功 / 总数",
+   "en": "OK / total",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "成员",
+   "en": "Member",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "我已保存",
+   "en": "Saved it",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "我已抄好",
+   "en": "I wrote it down",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "我的仓库",
+   "en": "my-vault",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "我的备注",
+   "en": "My note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "所有者",
+   "en": "Owner",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "手动加密",
+   "en": "Encrypted by you",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "打开",
+   "en": "Open",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "打开弹窗",
+   "en": "Open the popup",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "打开知藏",
+   "en": "Open Zhicang",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "打开网页端",
+   "en": "Open the web app",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "扩展的演示数据已重置",
+   "en": "Extension demo data reset",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "扩展的设置存在浏览器的扩展存储区里。",
+   "en": "Extension settings live in the browser's extension storage.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "扫描",
+   "en": "Scan",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "扫描完成",
+   "en": "Scanned",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "批注",
+   "en": "Note",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "批注",
+   "en": "Notes",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "找到 ${total + secrets.length} 条。",
+   "en": "${total + secrets.length} results.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "抄下恢复密钥",
+   "en": "Write down your recovery key",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "把 ${u.username} 设为管理员",
+   "en": "Make ${u.username} an admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "把散在各处的旧资料搬进来。上万个文件的目录请用命令行工具，中断后重新运行即可续传。",
+   "en": "Bring in what is scattered elsewhere. For folders with tens of thousands of files use the command-line tool; rerun it to resume.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "抓取次数",
+   "en": "Page fetches",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "抓取正文",
+   "en": "Fetch page",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "按下新的组合键，Esc 取消",
+   "en": "Press the new shortcut; Esc cancels",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "按动作或操作者查找，如 vault.",
+   "en": "Find by action or actor, e.g. vault.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "按开源项目处理",
+   "en": "Handled as a repo",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "按用户名或邮箱查找",
+   "en": "Find by username or email",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "换个说法，或直接提问试试。",
+   "en": "Try other words, or ask a question instead.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "排队",
+   "en": "queued",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "排队中",
+   "en": "Queued",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "排队的内容还没有交给知藏，清空后就没有了。",
+   "en": "Queued items have not reached Zhicang yet; clearing discards them.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "排队请求",
+   "en": "Queued",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "排队请求",
+   "en": "Queued requests",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "接下来准备看的东西，只有“未看”“已看”两个状态。输入 /待看 加链接放进来；想定时间提醒自己，用 /提醒。",
+   "en": "Things you plan to read next: just “unread” and “read”. Type /later and a link to add one; to be reminded at a time, use /remind.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "接口地址（OpenAI 兼容）",
+   "en": "Endpoint (OpenAI-compatible)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "提",
+   "en": "R",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒",
+   "en": "Remind",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒",
+   "en": "Reminders",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒、邀请",
+   "en": "Reminders, invites",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "提醒什么？写上内容。",
+   "en": "Remind you of what? Add the text.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒内容",
+   "en": "Remind me to",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒到点时发到所有开启的通道。Webhook 可以填飞书、钉钉、企业微信、Slack、Telegram 机器人的地址，必须是 https。",
+   "en": "Due reminders go to every enabled channel. A webhook can be a Feishu, DingTalk, WeCom, Slack or Telegram bot address; https only.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "提醒已保存",
+   "en": "Reminder saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒已删除",
+   "en": "Reminder deleted",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "提醒按这个时区计算",
+   "en": "Reminders are computed in this zone",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "提醒时间 ",
+   "en": "Reminder at ",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "提醒要写内容：时间后面再写一句话",
+   "en": "A reminder needs text after the time",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "提醒：",
+   "en": "Reminder: ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "搜",
+   "en": "Search",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "搜索",
+   "en": "Search",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "撤销",
+   "en": "Revoke",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "撤销",
+   "en": "Undo",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "撤销加密",
+   "en": "Undo encryption",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "撤销加密，改为普通备忘",
+   "en": "Undo encryption and keep as a memo",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "操作者",
+   "en": "Actor",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "支持：明天、后天、周五、下周三、今晚、3点、30分钟后、12月1日 09:00、tomorrow 3pm、in 2 hours",
+   "en": "Understands: tomorrow, fri, next monday, tonight, 3pm, in 2 hours, 2026-12-01 09:00",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "收藏",
+   "en": "Save",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "收藏",
+   "en": "Saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "收藏",
+   "en": "Saving",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏图片",
+   "en": "Save image",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏当前页面",
+   "en": "Save the current page",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏总数",
+   "en": "Items",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "收藏数",
+   "en": "Items",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "收藏文章",
+   "en": "Save article",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏时放进待看",
+   "en": "Add to Later when saving",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏时间",
+   "en": "Saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "收藏网址",
+   "en": "Save link",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏这一页的文章",
+   "en": "Save this page as an article",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏这个网址",
+   "en": "Save this link",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏这张图片",
+   "en": "Save this image",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏选中内容",
+   "en": "Save selection",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏选中的内容",
+   "en": "Save the selection",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收藏项目",
+   "en": "Save repo",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "收起",
+   "en": "Dismiss",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "改为提问",
+   "en": "Ask instead",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "改时间",
+   "en": "Change",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "改标签",
+   "en": "Rename",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "放入于",
+   "en": "Added",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "放入于 ",
+   "en": "Added ",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "放弃修改",
+   "en": "Discard",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "放进待看",
+   "en": "Add to Later",
+   "in": [
+    "extension/app.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "数值不对：任务记录至少保留 7 天，审计至少 30 天。",
+   "en": "Check the numbers: keep job records at least 7 days and audit at least 30.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "数据不足",
+   "en": "Not enough data",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "数据保留",
+   "en": "Retention",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "数据库",
+   "en": "Database",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "整理中",
+   "en": "Processing",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "文件",
+   "en": " a file",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "文件夹",
+   "en": " a folder",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "文件夹、Obsidian、印象笔记、书签、链接清单",
+   "en": "Folders, Obsidian, Evernote, bookmarks, link lists",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "文字识别页数",
+   "en": "OCR pages",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "文章里提到、订阅源里出现、但你还没收藏的项目。它们不会自动进资料库；想把一篇文章里的项目全部收藏，用 /开源 加文章链接。",
+   "en": "Repos mentioned in articles or feeds that you have not saved. They never enter the library on their own; to save every repo in an article, use /repo with its link.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "断开",
+   "en": "Disconnect",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "断开连接",
+   "en": "Disconnect",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "断网",
+   "en": "Offline",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "新主密码",
+   "en": "New master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新主密码至少 8 位",
+   "en": "At least 8 characters",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新存入的内容整理完后按顺序应用规则。存一个 github.com 的链接试试。",
+   "en": "Rules run in order once a new item is organized. Try saving a github.com link.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新密码至少 12 位",
+   "en": "At least 12 characters",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新密码（至少 12 位）",
+   "en": "New password (12+ characters)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新工作区的默认配额",
+   "en": "Default quota for new workspaces",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "新建提醒",
+   "en": "New reminder",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "新条目",
+   "en": "New entries go to",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "新用户的默认语言",
+   "en": "Default language for new users",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "新的连接器令牌",
+   "en": "New connector token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "旧令牌立即失效，连接器要用新令牌重新启动。",
+   "en": "The old token stops working at once; restart the connector with the new one.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "时区",
+   "en": "Time zone",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "时间",
+   "en": "Time",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "时间",
+   "en": "When",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "时间要在现在之后",
+   "en": "The time must be in the future",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "明天",
+   "en": "Tomorrow",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "明显的密钥、连接串总是加密。",
+   "en": "Obvious keys and connection strings are always encrypted.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "星标",
+   "en": "Stars",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "星标采样 ${it.samples.length} 次。数值来自 GitHub，不编造。",
+   "en": "${it.samples.length} star samples. Numbers come from GitHub; none are made up.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "昨天",
+   "en": "Yesterday",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "显示",
+   "en": "Show",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "显示在每个人的首页顶部。两栏都留空则不显示。",
+   "en": "Shown at the top of everyone's home page. Leave both empty to show nothing.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "暂停",
+   "en": "Pause",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "暂时没有。",
+   "en": "None right now.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "暂时没有。",
+   "en": "None yet.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "更多",
+   "en": "More",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "更换嵌入模型需要为每个工作区重建向量，属于维护操作。",
+   "en": "Changing the embedding model means rebuilding every workspace's vectors; that is a maintenance task.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "更新",
+   "en": "Updated",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "最新",
+   "en": "Newest",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "最早",
+   "en": "Oldest",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "最近使用",
+   "en": "Last used",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "最近备份",
+   "en": "Last backup",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "最近存入",
+   "en": "Recently saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "最近恢复演练",
+   "en": "Last restore drill",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "最近提交",
+   "en": "Last push",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "最近登录",
+   "en": "Last sign-in",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "最近轮询",
+   "en": "Last poll",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "有效期",
+   "en": "Valid for",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "服务器",
+   "en": "Server",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "服务器地址",
+   "en": "Server address",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "未接入",
+   "en": "none",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "未看",
+   "en": "Unread",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "未看 ${un.length}",
+   "en": "Unread ${un.length}",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "未知",
+   "en": "Unknown",
+   "in": [
+    "core.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "未知语言",
+   "en": "unknown",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "未连接",
+   "en": "Not connected",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "未配置",
+   "en": "Not configured",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本周",
+   "en": "This week",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "本地队列",
+   "en": "Local queue",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "本月云端词元",
+   "en": "Cloud tokens",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本月存入",
+   "en": "Saved this month",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "本月已用 ${U.num(sel.fetches)}",
+   "en": "${U.num(sel.fetches)} used",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本月已用 ${U.num(sel.ocr)}",
+   "en": "${U.num(sel.ocr)} used",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本月已用 ${U.num(sel.tokens)}",
+   "en": "${U.num(sel.tokens)} used this month",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本月用量",
+   "en": "Usage this month",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "本机嵌入",
+   "en": "Embeddings",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "本机模型",
+   "en": "Models on this server",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "本机模型全部正常",
+   "en": "All local models are healthy",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "权限",
+   "en": "Permissions",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "权限",
+   "en": "Scopes",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "条件",
+   "en": "When",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "来源",
+   "en": "Source",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "来源",
+   "en": "Via",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "查看任务",
+   "en": "Open jobs",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "标为已看",
+   "en": "Mark read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "标签",
+   "en": "Label",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "标签",
+   "en": "Tag",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "标签",
+   "en": "Tags",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "标签不能为空",
+   "en": "A label is required",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "标签是明文，别把密码写进去。",
+   "en": "Labels are stored as plain text; keep secrets out of them.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "标签（动作是加标签时）",
+   "en": "Tag (for “Add tag”)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "标题或链接包含",
+   "en": "Title or link contains",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "模型",
+   "en": "Model",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "模型",
+   "en": "Models",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "模型与连接器",
+   "en": "Models and connectors",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "模型名",
+   "en": "Model",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "模拟上线",
+   "en": "Simulate online",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "模拟离线",
+   "en": "Simulate offline",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "次数",
+   "en": "Attempts",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "正在导入……",
+   "en": "Importing…",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "正在整理，稍等。",
+   "en": "Still being organized.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "正在测试 ${p.name}……",
+   "en": "Testing ${p.name}…",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "正常",
+   "en": "Active",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "正常",
+   "en": "OK",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "正式环境里这里还有模型写的一段小结；没有模型时只显示数字。",
+   "en": "In production a model also writes a short summary here; without one, only the numbers show.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "正文、代码块、图片",
+   "en": "Text, code blocks, images",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "每一项都要是不小于 0 的数",
+   "en": "Every value must be 0 or more",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "每周回顾",
+   "en": "Weekly review",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "每月云端模型词元",
+   "en": "Cloud tokens per month",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "每月抓取次数",
+   "en": "Page fetches per month",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "每月文字识别页数",
+   "en": "OCR pages per month",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "每次收藏都在页面右下角给一条回执：服务器确认之后才写“已存入”；断网时先排队。",
+   "en": "Each save leaves a receipt in the corner: “Saved” appears only after the server confirms; offline saves queue first.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "比如：书房的主机",
+   "en": "e.g. the box in my study",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "永久删除",
+   "en": "Delete forever",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "永久删除 ${ids.length} 项",
+   "en": "Delete ${ids.length} items forever",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "永远不用任何模型",
+   "en": "Never any model",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "没有。",
+   "en": "None.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有依据时不会编造回答。",
+   "en": "No answer is made up without evidence.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有匹配的命令，回车将按普通文字处理。",
+   "en": "No matching command. Press Enter to treat this as plain text.",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "没有存入",
+   "en": "Not saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有待看的了",
+   "en": "Nothing left to read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有扫描到可以导入的内容",
+   "en": "Nothing importable was found",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "没有找到",
+   "en": "Nothing found",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有找到“${X.live.q}”。",
+   "en": "Nothing found for “${X.live.q}”.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "没有找到这个页面",
+   "en": "Page not found",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有提醒",
+   "en": "No reminders",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有符合条件的记录",
+   "en": "Nothing matches",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "没有等待提交的内容。断网时收藏的东西会先放在这里。",
+   "en": "Nothing is waiting. Things saved while offline wait here.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "没有网址",
+   "en": "No links",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有这个页面",
+   "en": "Not found",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有通知",
+   "en": "No notifications",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "没有链接、不像问题的一小段文字",
+   "en": "A few words with no link that do not read as a question",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "没有需要处理的事。",
+   "en": "Nothing needs attention.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "没看懂时间。先写时间，再写内容：明天下午三点 续域名",
+   "en": "Could not read the time. Put it first: tomorrow 3pm renew domain",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "没看懂时间，请直接选一个。",
+   "en": "Could not read the time. Pick one.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "没看懂时间：先写时间再写内容，或点“选时间”。",
+   "en": "Could not read a time: put the time first, or use “Pick a time”.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "注",
+   "en": "N",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "注册",
+   "en": "Register",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "注册",
+   "en": "Registration",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "注册成功，这是你自己的工作区",
+   "en": "Registered. This workspace is yours alone",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "注册方式",
+   "en": "How people join",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "浅色",
+   "en": "Light",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "测试",
+   "en": "Test",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "测试机",
+   "en": "test box",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "测试通知",
+   "en": "Test notification",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "测试通知已发出",
+   "en": "Test notification sent",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "浏览器扩展原型",
+   "en": "Browser extension",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "深色",
+   "en": "Dark",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加",
+   "en": "Add",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加云端模型",
+   "en": "Add a cloud model",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加规则",
+   "en": "Add a rule",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加订阅源",
+   "en": "Add a feed",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加连接器",
+   "en": "Add a connector",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加通知通道",
+   "en": "Add a channel",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加通道",
+   "en": "Add a channel",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "清掉你在这个原型里做的所有改动",
+   "en": "Discards everything you changed in this prototype",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "清洁正文",
+   "en": "Clean",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "清空",
+   "en": "Clear",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "清空队列",
+   "en": "Clear the queue",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "清除",
+   "en": "Clear",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "演示数据",
+   "en": "Demo data",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "演示数据的主密码是",
+   "en": "The demo master password is",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "演示环境不做文字识别。接入后这里是识别出的文字。",
+   "en": "No OCR in this demo. With a backend, recognized text appears here.",
+   "in": [
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "演示环境刷新后不保留排队的内容；正式的扩展会留在本地队列里续传",
+   "en": "This demo drops queued content on reload; the real extension keeps it in its local queue and resumes",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "演示环境没有后端，不会真的抓取。",
+   "en": "This demo has no backend and does not fetch the page.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "演示环境没有后端，不会真的抓取。接入后这里是 AI 写的简介。",
+   "en": "This demo has no backend and does not fetch the page. With one, an AI summary appears here.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "演示环境没有抓取正文。接入后端后，这里是清洗过的正文：代码块逐字符保留，可以复制。",
+   "en": "This demo did not fetch the text. With a backend, the cleaned text appears here, code blocks preserved character for character.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "演示环境：随便填一个密码即可。这是登录密码，保险箱的主密码是另一个。",
+   "en": "Demo: any password works. This is the sign-in password; the vault uses a separate master password.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "演示：断网",
+   "en": "Demo: go offline",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "点一张图片收藏",
+   "en": "Click an image to save it",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "点一行右边的“配额”查看与调整。",
+   "en": "Use “Quota” on a row to view and adjust it.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "点工具栏右边的“藏”开关弹窗；在页面里选中文字、点右键，也能收藏。",
+   "en": "Click 藏 in the toolbar to toggle the popup. Selecting text or right-clicking on the page also works.",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "点工具栏图标时",
+   "en": "When the toolbar icon is clicked",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "点这里选择",
+   "en": "Click to choose",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "片段 ${items((x) => live(x) && x.subtype === 'snippet').length}",
+   "en": "Snippets",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "片段是从别处复制来的一小段，在扩展里“收藏选中内容”，或把一段长文字直接丢进输入框。",
+   "en": "Snippets are short passages copied from elsewhere: use “Save selection” in the extension, or drop a longer passage into the box.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "片段，出处 ${p.site}",
+   "en": "Snippet from ${p.site}",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "版本",
+   "en": "Version",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "状态",
+   "en": "Status",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "现在的主密码",
+   "en": "Current master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "现在的主密码不对",
+   "en": "The current master password is wrong",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "现在的密码",
+   "en": "Current password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "现在还连不上知藏，联网后会自动提交",
+   "en": "Still offline; these are sent automatically once you are back",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "现在连不上知藏。联网后自动提交，关掉弹窗也不会丢",
+   "en": "Zhicang is unreachable. This is sent when you are back online, even if the popup is closed",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "生成邀请码",
+   "en": "Create code",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "用它的程序将立即无法访问。",
+   "en": "Anything using it loses access at once.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用它重设主密码",
+   "en": "Reset with it",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用完后当天停止调用云端模型。",
+   "en": "Once spent, cloud calls stop for the day.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用恢复密钥重设主密码",
+   "en": "Reset with the recovery key",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用户",
+   "en": "User",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "用户",
+   "en": "Users",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "用户与邀请",
+   "en": "Users and invites",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "用户名",
+   "en": "Username",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用途",
+   "en": "Role",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "用途",
+   "en": "Used for",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "用邀请码注册",
+   "en": "Register with an invite",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "界面语言",
+   "en": "Language",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "登录",
+   "en": "Sign in",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "登录密码与保险箱主密码是两回事",
+   "en": "The sign-in password is separate from the vault master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "登录密码已修改；保险箱主密码不受影响",
+   "en": "Sign-in password changed; the vault master password is unaffected",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "直接加密",
+   "en": "Encrypt",
+   "in": [
+    "extension/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "直接收藏",
+   "en": "Library",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "直接收藏",
+   "en": "The library",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "直接收藏文章",
+   "en": "Save the article at once",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "相关度",
+   "en": "Relevance",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "相关的旧收藏",
+   "en": "Related items you saved before",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "看完于",
+   "en": "Read",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "看搜索结果",
+   "en": "See search results",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "看起来包含 IP 或邮箱。想加密就在前面加 /加密",
+   "en": "Contains an IP or email address. Prefix it with /encrypt to encrypt it.",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "看起来是敏感内容，已自动加密存入保险箱",
+   "en": "Looked sensitive: encrypted and saved to the vault",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "看起来是敏感内容：将在本机加密后存入保险箱，边输边搜已暂停。",
+   "en": "Looks sensitive: it will be encrypted on this device before saving. Search-as-you-type is paused.",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "知藏",
+   "en": "Zhicang",
+   "in": [
+    "extension/app.js",
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "知藏 — AI 智能知识收藏系统",
+   "en": "Zhicang — AI Knowledge Collection System",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "知藏扩展",
+   "en": "Zhicang extension",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "知藏服务器",
+   "en": "Zhicang server",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "知藏浏览器扩展",
+   "en": "Zhicang extension",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "知藏管理后台",
+   "en": "Zhicang Admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "知藏首页",
+   "en": "Zhicang home",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "知道了",
+   "en": "Got it",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "短文本按回车",
+   "en": "Enter on short text",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "确定",
+   "en": "Confirm",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "磁盘剩余 ${U.bytes(s.system.disk)}",
+   "en": "${U.bytes(s.system.disk)} free",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "离线",
+   "en": "Offline",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "离线",
+   "en": "offline",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "种类",
+   "en": "Kind",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "移出",
+   "en": "Remove",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "移动",
+   "en": "move",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "移回未看",
+   "en": "Mark unread",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "移除",
+   "en": "Remove",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "移除标签",
+   "en": "Remove tag",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "稍后提醒",
+   "en": "Snooze",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "立即上锁",
+   "en": "Lock now",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "立即重试",
+   "en": "Retry now",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "笔记",
+   "en": "Note",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "笔记、备忘、图片默认属于这一类；离线时排队，不会改发云端",
+   "en": "Notes, memos and images by default; queued when offline, never rerouted to the cloud",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "第三方云端模型",
+   "en": "Third-party cloud models",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "第三方模型已关闭",
+   "en": "Third-party models are off",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "等待连接",
+   "en": "waiting",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "等服务器确认",
+   "en": "Waiting for the server to confirm",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "简介",
+   "en": "Summary",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "管理后台",
+   "en": "Admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "管理后台原型",
+   "en": "Admin console",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "管理员",
+   "en": "Admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "管理员能管理用户、配额与任务，但看不到任何人的内容。",
+   "en": "Admins manage users, quotas and jobs, and still cannot see anyone's content.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "类型",
+   "en": "Type",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "类型是",
+   "en": "Kind is",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "类型是（project、article…）",
+   "en": "Kind is (project, article…)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "粘贴一个 GitHub 链接，或输入 /开源。",
+   "en": "Paste a GitHub link, or type /repo.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "粘贴一个网站首页的链接，或在扩展里点“收藏网址”。",
+   "en": "Paste a site address, or use “Save link” in the extension.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "粘贴片段，或输入 / 命令",
+   "en": "Paste a snippet, or type /",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "粘贴的清单",
+   "en": "Pasted list",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "粘贴链接、写点什么，或输入 / 看命令",
+   "en": "Paste a link, write something, or type / for commands",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "粘贴链接清单",
+   "en": "Paste your link list",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "系统设置",
+   "en": "Instance settings",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。",
+   "en": "For the browser extension, the command-line tool and MCP. A token is shown once, when created.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "给选中的条目加标签",
+   "en": "Add a tag to the selected items",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "网址",
+   "en": "Link",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "网址",
+   "en": "Links",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "网址",
+   "en": "link",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "网络恢复，正在提交排队的内容",
+   "en": "Back online; sending queued items",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "美元",
+   "en": "US dollars",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "自动加密",
+   "en": "Auto-encrypted",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "自动规则",
+   "en": "Rules",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "至少 12 位。",
+   "en": "At least 12 characters.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "至少 8 位",
+   "en": "At least 8 characters",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "至少要保留一个管理员",
+   "en": "Keep at least one admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "至少选一个权限",
+   "en": "Pick at least one scope",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "表格",
+   "en": "Table",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "角色",
+   "en": "Role",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "解锁",
+   "en": "Unlock",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "订阅中",
+   "en": "Active",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "订阅源",
+   "en": "Feeds",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "让它下线",
+   "en": "Sign out",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "记下",
+   "en": "Jot down",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "记点什么……",
+   "en": "Jot something down…",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "许可证",
+   "en": "License",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "设为仅内网模型",
+   "en": "Private model only",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设为管理员",
+   "en": "Make admin",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "设备",
+   "en": "Device",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设提醒",
+   "en": "Set reminder",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "设置",
+   "en": "Set",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设置",
+   "en": "Settings",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设置主密码",
+   "en": "Set a master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设置保险箱主密码",
+   "en": "Set the vault master password",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "设置已保存",
+   "en": "Settings saved",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "设隐私策略",
+   "en": "Set privacy",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "访问令牌",
+   "en": "Access token",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "访问令牌",
+   "en": "Access tokens",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "识别出的文字",
+   "en": "Recognized text",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "词元",
+   "en": "tokens",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "该用户将立即无法登录，数据保留。",
+   "en": "They can no longer sign in. Their data is kept.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "详情",
+   "en": "Details",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "语言",
+   "en": "Language",
+   "in": [
+    "admin/app.js",
+    "extension/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "账号",
+   "en": "Account",
+   "in": [
+    "extension/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "资料库",
+   "en": "Library",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "起个名字",
+   "en": "Give it a name",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "起个用户名",
+   "en": "Choose a username",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "超出上限后相应操作被拒绝并提示原因，已有内容不受影响。",
+   "en": "Past a limit that action is refused with a reason; existing content is unaffected.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "超过 25 MB 的上限，没有存入",
+   "en": "Over the 25 MB limit; not saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "跟随浏览器",
+   "en": "Follow the browser",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "跟随系统",
+   "en": "System",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "跟随默认（${T(...POLICY[S().prefs.policy[it.type] || 'remote_allowed'])}）",
+   "en": "Default (${T(...POLICY[S().prefs.policy[it.type] || 'remote_allowed'])})",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "路由已更新",
+   "en": "Routing updated",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "路由：什么内容用哪个模型",
+   "en": "Routing: which model handles what",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "轮换",
+   "en": "Rotate",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "轮换令牌",
+   "en": "Rotate the token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "轮换令牌",
+   "en": "Rotate token",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "输入 /加密 加上要保存的内容。",
+   "en": "Type /encrypt followed by what to keep.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "边输边搜",
+   "en": "As you type",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "运行",
+   "en": "running",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "近 1 小时",
+   "en": "Last hour",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "近 30 天",
+   "en": "30 days",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "近 30 天",
+   "en": "Last 30 days",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "返回",
+   "en": "Back",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还有 ${s.ok.length - 8} 项",
+   "en": "${s.ok.length - 8} more",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "还没有",
+   "en": "None yet",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "还没有备忘",
+   "en": "No memos yet",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有完成的提醒",
+   "en": "No finished reminders",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有开源项目",
+   "en": "No repos yet",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有收藏",
+   "en": "Not saved yet",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "还没有标签",
+   "en": "No tags yet",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有片段",
+   "en": "No snippets yet",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有看完的",
+   "en": "Nothing read yet",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有简介。",
+   "en": "No summary yet.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "还没有设置",
+   "en": "Not set up yet",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "还没有设置保险箱",
+   "en": "The vault is not set up",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "还没有连接知藏，先去选项页连接",
+   "en": "Not connected yet. Connect on the options page first",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "还没看的待看",
+   "en": "Still unread in Later",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这一周存了什么",
+   "en": "What you saved",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这一周没有存东西。",
+   "en": "Nothing saved this week.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这一周的条目",
+   "en": "This week's items",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这一页有 ${p.images.length} 张，点选一张",
+   "en": "${p.images.length} on this page; pick one",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这一页没有图片",
+   "en": "No images on this page",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这不像知藏的访问令牌（以 zct_ 开头）",
+   "en": "That does not look like a Zhicang token (it starts with zct_)",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这个时间已经过去了",
+   "en": "That time has already passed",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这个时间已经过去了",
+   "en": "That time has passed",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这个时间已经过去了，请改一个。",
+   "en": "That time has passed. Pick another.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这个浏览器环境不支持 WebCrypto，保险箱用不了。",
+   "en": "WebCrypto is unavailable here, so the vault cannot work.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "这个环境不允许写剪贴板，请手动选中复制",
+   "en": "The clipboard is blocked here; select the text and copy it yourself",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "这个组合键已经用在另一个动作上",
+   "en": "That shortcut is already used by the other action",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这个网址已经在知藏里",
+   "en": "This link is already saved",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "这个页面需要登录才能读取。你的输入已保留，可以用浏览器扩展收藏",
+   "en": "This page needs sign-in. Your input was kept; save it with the browser extension",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这个预览环境不允许下载文件。内容在下面，可以复制；解压开发包后直接打开页面就能正常下载。",
+   "en": "This preview cannot download files. The content is below to copy; opened from the unzipped pack, the download works.",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "这是“知藏 — AI 智能知识收藏系统”的界面原型：每个按钮都能用，你存的东西留在这台浏览器里，刷新还在。",
+   "en": "This is the interface prototype of Zhicang — AI Knowledge Collection System. Every control works, and what you save stays in this browser across reloads.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这条内容没有原始链接。",
+   "en": "This item has no source link.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这篇提到了它",
+   "en": "Mentioned here",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "这里只有运行数据，看不到任何人的内容",
+   "en": "Operational data only; no one's content is visible here",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "这里是空的",
+   "en": "Nothing here",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "进发现库",
+   "en": "Discovered",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "连不上，先排队",
+   "en": "Offline, queueing",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "连接",
+   "en": "Connect",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "连接",
+   "en": "Connection",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "连接器",
+   "en": "Connector",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "连接器",
+   "en": "Connectors",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "连接器在你内网的机器上运行，主动连到这里，内网不用开任何端口。脚本在开发包的 connector/ 目录。",
+   "en": "A connector runs on a machine in your network and dials out to this server; no inbound port is needed. The script is in connector/ of the dev kit.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "连接器已创建",
+   "en": "Connector created",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "连接器离线时，需要它的任务排队等待，不会改发云端。连接器由各工作区自己创建与吊销。",
+   "en": "While a connector is offline its jobs wait in the queue and are never rerouted to the cloud. Each workspace creates and revokes its own.",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "退出登录",
+   "en": "Sign out",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "选中",
+   "en": "select",
+   "in": [
+    "core.js"
+   ]
+  },
+  {
+   "zh": "选中正文里的一句话，再点“加批注”。",
+   "en": "Select a sentence in the text, then “Add note”.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "选好之后点“扫描”，先看看会导入什么，再决定。",
+   "en": "Choose, then “Scan” to preview what will be imported before committing.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "选择来源",
+   "en": "Choose a source",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "选文件并预览",
+   "en": "Pick files and preview",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "选时间",
+   "en": "Pick a time",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "选项",
+   "en": "Options",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "通知",
+   "en": "Notifications",
+   "in": [
+    "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "通知通道",
+   "en": "Channels",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邀请",
+   "en": "Invites",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "邀请制注册",
+   "en": "Invite only",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邀请码",
+   "en": "Invite code",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邀请码无效或已过期。",
+   "en": "This invite is invalid or has expired.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邮件",
+   "en": "Email",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邮箱",
+   "en": "Email",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "邮箱格式不对",
+   "en": "That is not an email address",
+   "in": [
+    "admin/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "邮箱（可不填）",
+   "en": "Email (optional)",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "都看完了。",
+   "en": "All caught up.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "配额",
+   "en": "Quota",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "配额已保存，立即生效",
+   "en": "Quota saved; in effect now",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "配额由实例管理员设置。超出后相应的操作会被拒绝并说明原因，已有内容不受影响。",
+   "en": "Quotas are set by the instance admin. Past a limit that action is refused with a reason; existing content is unaffected.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "采集回执",
+   "en": "Capture receipts",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "重复",
+   "en": "Duplicates",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "重新检查",
+   "en": "Check again",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "重置",
+   "en": "Reset",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "重置保险箱",
+   "en": "Reset the vault",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "重置密码",
+   "en": "Reset password",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "重置演示",
+   "en": "Reset demo",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "重置登录密码",
+   "en": "Reset the sign-in password",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "重设",
+   "en": "Reset",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "重试",
+   "en": "Retry",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "链接",
+   "en": "Link",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "链接、文章、开源项目、笔记、密码，都交给一个输入框。<br>私人的内容只给你自己的模型看。<br>密码在你的设备上加密。",
+   "en": "Links, articles, repos, notes and passwords, all in one box.<br>Private content goes only to your own model.<br>Passwords are encrypted on your device.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "链接、文章、开源项目、笔记、密码，都交给这一个输入框。",
+   "en": " Links, articles, repos, notes and passwords all go in this one box.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "链接清单",
+   "en": "Link list",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "错误码",
+   "en": "Error code",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "问",
+   "en": "Ask",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "问答",
+   "en": "Ask",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "阅读字号",
+   "en": "Reading size",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "队列",
+   "en": "Queue",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "阶段",
+   "en": "Stage",
+   "in": [
+    "admin/app.js"
+   ]
+  },
+  {
+   "zh": "附件",
+   "en": "Attachments",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "随手存，随时找。",
+   "en": "Save anything, find it anytime.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "随手存，随时找。",
+   "en": "Save anything.<br>Find it anytime.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "随手记的短内容，回车即存。成篇的文档在“笔记”；想被提醒用 /提醒。",
+   "en": "Short things you jot down. Whole documents are Notes; for reminders use /remind.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "隐私",
+   "en": "Privacy",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "隐藏",
+   "en": "Hide",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "需要处理",
+   "en": "Needs attention",
+   "in": [
+    "admin/app.js",
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "页面上的命令栏",
+   "en": "Command bar on the page",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "项目",
+   "en": "Repo",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "预览",
+   "en": "Preview",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "首页",
+   "en": "Home",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "首页　归档　关于",
+   "en": "Home　Archive　About",
+   "in": [
+    "extension/app.js"
+   ]
+  },
+  {
+   "zh": "（还没写内容）",
+   "en": "(no text yet)",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "，输入时自动加密",
+   "en": ", auto-encrypted as you typed",
+   "in": [
+    "web/app2.js"
+   ]
+  }
+ ]
+}

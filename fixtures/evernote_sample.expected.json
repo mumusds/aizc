@@ -1,0 +1,27 @@
+[
+  {
+    "title": "会议纪要（合成夹具）",
+    "tags": [
+      "工作",
+      "纪要"
+    ],
+    "source_url": "https://example.com/meeting",
+    "created": "2025-01-02T03:04:05Z",
+    "text_contains": [
+      "结论：先做最小闭环。",
+      "确定范围"
+    ],
+    "attachments": 1
+  },
+  {
+    "title": "读书摘录",
+    "tags": [],
+    "source_url": null,
+    "created": "2025-02-01T00:00:00Z",
+    "text_contains": [
+      "第一段。",
+      "第二段。"
+    ],
+    "attachments": 0
+  }
+]

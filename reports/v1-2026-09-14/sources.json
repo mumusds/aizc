@@ -1,0 +1,142 @@
+[
+  {
+    "id": "S01",
+    "title": "Node.js 官方版本周期",
+    "url": "https://nodejs.org/en/about/previous-releases",
+    "checked_date": "2026-09-14",
+    "scope": "核验日24为LTS；运行时选24LTS，实际补丁/lockfile由M0记录。"
+  },
+  {
+    "id": "S02",
+    "title": "PostgreSQL 版本支持策略",
+    "url": "https://www.postgresql.org/support/versioning/",
+    "checked_date": "2026-09-14",
+    "scope": "核验日17系列为17.11且仍支持；生产保持安全修订，跨大版本升级单独验证。"
+  },
+  {
+    "id": "S03",
+    "title": "PostgreSQL 17 SELECT / SKIP LOCKED",
+    "url": "https://www.postgresql.org/docs/17/sql-select.html",
+    "checked_date": "2026-09-14",
+    "scope": "SKIP LOCKED适用于队列类多消费者竞争，不用于一般一致性查询。"
+  },
+  {
+    "id": "S04",
+    "title": "pgvector 官方仓库与更新记录",
+    "url": "https://github.com/pgvector/pgvector",
+    "checked_date": "2026-09-14",
+    "scope": "vector ANN索引维度与过滤需专门验证；https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md 核验到0.8.6发布。"
+  },
+  {
+    "id": "S05",
+    "title": "FastAPI Background Tasks",
+    "url": "https://fastapi.tiangolo.com/tutorial/background-tasks/",
+    "checked_date": "2026-09-14",
+    "scope": "进程内背景任务不作为本项目持久作业保障；采用独立worker。"
+  },
+  {
+    "id": "S06",
+    "title": "PostgreSQL Text Search Controls",
+    "url": "https://www.postgresql.org/docs/17/textsearch-controls.html",
+    "checked_date": "2026-09-14",
+    "scope": "FTS转换/排名由配置与输入控制；本项目额外设计中文预分词。"
+  },
+  {
+    "id": "S07",
+    "title": "GitHub Repository 与 Rate Limits 官方文档",
+    "url": "https://docs.github.com/en/rest/repos/repos",
+    "checked_date": "2026-09-14",
+    "scope": "仓库事实来自API；限流见 https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api ，读取响应头并退避，不写死无限吞吐。"
+  },
+  {
+    "id": "S08",
+    "title": "MCP 2025-11-25 Authorization",
+    "url": "https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization",
+    "checked_date": "2026-09-14",
+    "scope": "HTTP与stdio的凭据机制不同；本项目先做stdio，远程授权另行实现。"
+  },
+  {
+    "id": "S09",
+    "title": "MCP 2025-11-25 Tools",
+    "url": "https://modelcontextprotocol.io/specification/2025-11-25/server/tools",
+    "checked_date": "2026-09-14",
+    "scope": "工具需明确Schema和调用语义；annotation不替代服务端鉴权。"
+  },
+  {
+    "id": "S10",
+    "title": "MDN share_target",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Manifest/Reference/share_target",
+    "checked_date": "2026-09-14",
+    "scope": "分享接收能力有限可用，必须检测与降级，不承诺所有浏览器一致。"
+  },
+  {
+    "id": "S11",
+    "title": "MDN WebExtension Permissions",
+    "url": "https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/permissions",
+    "checked_date": "2026-09-14",
+    "scope": "activeTab与显式用户动作适配按需收藏；跨域/后台能力需分浏览器验证。"
+  },
+  {
+    "id": "S12",
+    "title": "Mozilla Readability",
+    "url": "https://github.com/mozilla/readability",
+    "checked_date": "2026-09-14",
+    "scope": "浏览器正文抽取候选；工程中另外进行安全消毒和保真验证，不把抽取器当安全边界。"
+  },
+  {
+    "id": "S13",
+    "title": "Mammoth DOCX 转换器",
+    "url": "https://github.com/mwilliamson/python-mammoth",
+    "checked_date": "2026-09-14",
+    "scope": "官方明确不做输入消毒，外部文件访问应禁用；DOCX不等于旧DOC。"
+  },
+  {
+    "id": "S14",
+    "title": "Docling 支持格式",
+    "url": "https://docling-project.github.io/docling/usage/supported_formats/",
+    "checked_date": "2026-09-14",
+    "scope": "支持多类文档输入；本项目仅作为可选重型解析增强，质量/模型下载需实测。"
+  },
+  {
+    "id": "S15",
+    "title": "OWASP SSRF 防护建议",
+    "url": "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html",
+    "checked_date": "2026-09-14",
+    "scope": "URL、DNS、重定向与网络边界必须共同控制，字符串过滤不能完整代替连接层。"
+  },
+  {
+    "id": "S16",
+    "title": "OpenAI Structured Outputs 官方文档",
+    "url": "https://developers.openai.com/api/docs/guides/structured-outputs",
+    "checked_date": "2026-09-14",
+    "scope": "结构化输出有Schema/模型边界，不能代替事实与业务验证；实际provider需能力探测。"
+  },
+  {
+    "id": "S17",
+    "title": "Pi goal-list-loop-audit 公开包文档",
+    "url": "https://pi.dev/packages/pi-goal-list-loop-audit",
+    "checked_date": "2026-09-14",
+    "scope": "核验到0.38.53；支持/goal含Done when契约、pause/resume/verify等。源码 https://github.com/DraconDev/pi-goal-list-loop-audit 。未在本环境安装运行。"
+  },
+  {
+    "id": "S18",
+    "title": "Docker Compose Networking",
+    "url": "https://docs.docker.com/compose/how-tos/networking/",
+    "checked_date": "2026-09-14",
+    "scope": "容器网络、服务地址与宿主连接应显式配置；不把容器localhost等同宿主。"
+  },
+  {
+    "id": "S19",
+    "title": "Vite 官方入门",
+    "url": "https://vite.dev/guide/",
+    "checked_date": "2026-09-14",
+    "scope": "运行时有最低Node要求，选择Node24LTS并在M0锁定和编译验证。"
+  },
+  {
+    "id": "S20",
+    "title": "Karakeep 官方文档",
+    "url": "https://docs.karakeep.app/",
+    "checked_date": "2026-09-14",
+    "scope": "用于理解收藏/归档/AI整理产品组合；本项目不是fork，不继承其功能完成状态。"
+  }
+]

@@ -1,0 +1,73 @@
+{
+  "run_id": "release-preflight",
+  "profile": "release",
+  "started_at": "2026-09-14T10:37:59.542533+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "BLOCKED",
+  "release_eligible": false,
+  "blocking_items": [
+    {
+      "gate": "G1",
+      "missing_path": "package.json"
+    },
+    {
+      "gate": "G1",
+      "missing_path": "uv.lock"
+    },
+    {
+      "gate": "G2",
+      "missing_path": "tests/unit"
+    },
+    {
+      "gate": "G2",
+      "missing_path": "tests/contract"
+    },
+    {
+      "gate": "G3",
+      "missing_path": "tests/integration"
+    },
+    {
+      "gate": "G4",
+      "missing_path": "tests/e2e"
+    },
+    {
+      "gate": "G4",
+      "missing_path": "package.json"
+    },
+    {
+      "gate": "G5",
+      "missing_path": "tests/evaluation"
+    },
+    {
+      "gate": "G6",
+      "missing_path": "tests/security"
+    },
+    {
+      "gate": "G7",
+      "missing_path": "tests/performance"
+    },
+    {
+      "gate": "G7",
+      "missing_path": "package.json"
+    },
+    {
+      "gate": "G8",
+      "missing_path": "tests/operations"
+    },
+    {
+      "gate": "G9",
+      "missing_path": "scripts/audit_release.py"
+    },
+    {
+      "gate": "G9",
+      "missing_path": "reports/runtime/independent-audit.json"
+    },
+    {
+      "gate": "G5",
+      "reason": "live test approval absent"
+    }
+  ],
+  "exit_code": 2,
+  "duration_seconds": 0.0
+}

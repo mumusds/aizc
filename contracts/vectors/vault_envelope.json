@@ -1,0 +1,64 @@
+{
+  "note": "本文件由 validation/vault_reference.py（libsodium 与 cryptography）生成并在同一环境验证。密码学向量无法手写；任何实现都必须：用给定主密码与参数派生出相同的 kek；用 kek 与恢复密钥分别解开包裹的私钥；用私钥打开 sealed_dek 得到 dek；用 dek、nonce、aad 解出明文；并对 must_fail 中的每一项报认证失败。sealed box 每次加密结果不同，所以只验证能打开。这里的密钥与密码仅用于测试，不得用于任何真实数据。",
+  "aad_format": "zhicang-vault-v1|<owner_user_id 小写>|<key_version>",
+  "plaintext_format": "{\"v\":1,\"text\":\"<原始输入>\"} 的 UTF-8 字节，无多余空白",
+  "passphrase": "correct horse 电池 订书钉",
+  "kdf": {
+    "alg": "argon2id",
+    "salt": "ZBYllL8oXLYJyXLh4TZKEw==",
+    "opslimit": 3,
+    "memlimit": 67108864
+  },
+  "kek_hex": "ec29731d54b4af5c160cbbb7b56800c124a0f13810f4efdf4764a4cbd391400a",
+  "private_key_hex": "4edd83da85c3ab56b736dab532c14ab7f99d099fa71e774e23602e763c7ecff7",
+  "public_key": "E4pw7e+P29pG8z+1lR9+E2yZ1X5ASAvA01bxezAM3EU=",
+  "wrapped_private_key": "HatziN1P4Kgf5gMv4p1y9AHlsU4+nk7isDaGddjICTQWJBCXJBGlmp53DZ5riqHE/27paGsSV4OTuixK7Wumf14K1XKwmJ/N",
+  "recovery_key": "KJRL-NX7V-OCJH-VHVK-4TVI-WV5U-WSMW-EO5F-MWV5-45W4-VY34-WJLB-NBNQ",
+  "recovery_key_hex": "5262b6dff570927a9eaae4ea8b57b4b499623ba565abde76dcae37cb2561685b",
+  "recovery_wrapped_private_key": "m5TlR6uxFisqLPiWbKmnVyrDSiA+2a2tAZMakbhjC1/TLjrfGEZDPBk+TNP+SnKbMcIYp2ClNJ1LRcbbAP/NyteLXY0/wOYX",
+  "owner_user_id": "7b1f0c5e-3a42-4d0b-9f3e-2a6d1c8e4f10",
+  "dek_hex": "521246ad56e2b33de5335d1c0a862e4c7a02080984ed436fa525943da4a6a78f",
+  "plaintext_text": "公司 VPN\n账号 zhangsan\n密码 Qw7#pLz2",
+  "envelope": {
+    "envelope_version": 1,
+    "key_version": 1,
+    "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+    "nonce": "L+OzCYsdkqGupY/t",
+    "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+  },
+  "must_fail": [
+    {
+      "name": "换一个所有者",
+      "envelope": {
+        "envelope_version": 1,
+        "key_version": 1,
+        "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+        "nonce": "L+OzCYsdkqGupY/t",
+        "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+      },
+      "owner_user_id": "00000000-0000-4000-8000-000000000000"
+    },
+    {
+      "name": "改动密文一位",
+      "envelope": {
+        "envelope_version": 1,
+        "key_version": 1,
+        "ciphertext": "QpUmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+        "nonce": "L+OzCYsdkqGupY/t",
+        "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+      },
+      "owner_user_id": "7b1f0c5e-3a42-4d0b-9f3e-2a6d1c8e4f10"
+    },
+    {
+      "name": "改了密钥版本",
+      "envelope": {
+        "envelope_version": 1,
+        "key_version": 2,
+        "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+        "nonce": "L+OzCYsdkqGupY/t",
+        "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+      },
+      "owner_user_id": "7b1f0c5e-3a42-4d0b-9f3e-2a6d1c8e4f10"
+    }
+  ]
+}

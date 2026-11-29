@@ -1,0 +1,12 @@
+# 想看的开源项目（合成夹具，仓库名为虚构）
+
+向量数据库
+https://github.com/example-org/vector-db
+https://github.com/example-org/ann-bench  基准测试
+
+## 代理框架
+- [轻量代理](https://github.com/example-user/tiny-agent) 适合学习
+- git@github.com:example-user/toolbox.git
+
+不是仓库：https://example.com/blog/post
+重复：https://github.com/example-org/vector-db

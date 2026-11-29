@@ -1,0 +1,103 @@
+{
+  "audit_type": "same-session multi-perspective self-review; not independent third-party audit",
+  "findings": [
+    {
+      "id": "A01",
+      "design_severity": "高",
+      "finding": "资源级AI策略未暴露到REST合同",
+      "resolution": "增加Resource/ResourcePatch.ai_policy与枚举",
+      "verification": "round1-docs失败；round2-4通过"
+    },
+    {
+      "id": "A02",
+      "design_severity": "高",
+      "finding": "私有内容可能在PATCH前已被首次模型调用读取",
+      "resolution": "增加IngestionOptions.ai_policy；约束意图/embedding/rerank/回答全链路",
+      "verification": "Schema和文档检查通过；真实外发拦截待开发"
+    },
+    {
+      "id": "A03",
+      "design_severity": "中",
+      "finding": "幂等冲突等HTTP错误只用default，调用方无法直接生成完整合同",
+      "resolution": "按适用范围显式加入409/412/413/415/422等",
+      "verification": "round1-docs失败；round2-4通过"
+    },
+    {
+      "id": "A04",
+      "design_severity": "高",
+      "finding": "保真参考函数漏检嵌套代码和正文",
+      "resolution": "整树前序遍历，比对嵌套冻结载荷与正文",
+      "verification": "round2-reference失败；round3-4通过"
+    },
+    {
+      "id": "A05",
+      "design_severity": "中",
+      "finding": "参考AST校验缺少循环/深度/块总数上限",
+      "resolution": "深度32、块数20000、循环拒绝",
+      "verification": "round2-reference失败；round3-4通过"
+    },
+    {
+      "id": "A06",
+      "design_severity": "中",
+      "finding": "URL参考实现默认去fragment与保守身份规格不一致",
+      "resolution": "默认保留fragment，域名规则才可合并文章锚点",
+      "verification": "round4新增hash路由用例通过"
+    },
+    {
+      "id": "A07",
+      "design_severity": "中",
+      "finding": "签名URL不宜清理查询参数",
+      "resolution": "签名线索下保留完整query；请求URL与身份URL区分",
+      "verification": "round4签名参数测试通过"
+    },
+    {
+      "id": "A08",
+      "design_severity": "高",
+      "finding": "jobs的item与ingestion归属可分别有效却互不匹配",
+      "resolution": "新增三列复合外键与非空约束",
+      "verification": "SQL静态检查通过；真实PostgreSQL待测"
+    },
+    {
+      "id": "A09",
+      "design_severity": "中",
+      "finding": "人工改文复用原网页source_hash可能撞版本唯一键",
+      "resolution": "定义编辑输入hash和parser/pipeline版本责任",
+      "verification": "规格审核完成；真实版本并发待测"
+    },
+    {
+      "id": "A10",
+      "design_severity": "高",
+      "finding": "新旧版本共用chunk_key可能阻止影子索引重建",
+      "resolution": "chunk_key纳入版本/revision；在线查询只读当前版本",
+      "verification": "规格审核完成；真实索引切换待测"
+    },
+    {
+      "id": "A11",
+      "design_severity": "高",
+      "finding": "只扫描正文JSON回收图片会漏其他活引用",
+      "resolution": "明确version_artifacts及全部artifact引用路径和永久删除顺序",
+      "verification": "SQL/文档静态核对；恢复/GC实测待做"
+    },
+    {
+      "id": "A12",
+      "design_severity": "中",
+      "finding": "image_state=archived却可无artifact_id",
+      "resolution": "AST与OpenAPI加入条件约束",
+      "verification": "round4双Schema负例通过"
+    },
+    {
+      "id": "A13",
+      "design_severity": "低",
+      "finding": "测试数据文档引用未生成的旧fixture文件名",
+      "resolution": "改为实际三个fixture并增加引用存在性检查",
+      "verification": "round4通过"
+    },
+    {
+      "id": "A14",
+      "design_severity": "中",
+      "finding": "部署模板缺显式进程与CPU/内存上限",
+      "resolution": "补充pids_limit/mem_limit/cpus并声明网络隔离边界",
+      "verification": "YAML静态检查；Compose运行待测"
+    }
+  ]
+}

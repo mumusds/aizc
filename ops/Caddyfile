@@ -1,0 +1,35 @@
+# 知藏的反向代理模板。把 {$TECHVAULT_DOMAIN} 设为你的域名；Caddy 会自动申请与续期证书。
+# 未在开发包制作环境中运行过；部署演练属于任务 T036。
+{$TECHVAULT_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		Permissions-Policy "geolocation=(), camera=(), microphone=()"
+		-Server
+	}
+
+	# 上传上限与 contracts/enums.json 的 batch_files_max_bytes 一致
+	request_body {
+		max_size 100MB
+	}
+
+	# 连接器长轮询最长挂起 30 秒
+	@poll path /api/v1/connector/poll
+	reverse_proxy @poll api:8080 {
+		transport http {
+			response_header_timeout 45s
+		}
+	}
+
+	@backend path /api/* /health/*
+	reverse_proxy @backend api:8080
+
+	# 其余是前端静态文件；内容安全策略由 api 在 HTML 响应上设置
+	root * /srv/web
+	try_files {path} /index.html
+	file_server
+}

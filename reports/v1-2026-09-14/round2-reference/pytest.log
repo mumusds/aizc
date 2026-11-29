@@ -1,0 +1,39 @@
+........................................................................ [ 77%]
+....FFF..............                                                    [100%]
+=================================== FAILURES ===================================
+________________________ test_nested_code_preservation _________________________
+
+    def test_nested_code_preservation():
+        a=[{'type':'list','text':'例子','attrs':{},'children':[{'type':'code','text':'x = 1','attrs':{'raw_code':'x = 1'},'children':[]}]}]
+        b=copy.deepcopy(a);b[0]['children'][0]['attrs']['raw_code']='x = 2'
+>       assert not validate_preservation(a,b)
+E       AssertionError: assert not True
+E        +  where True = validate_preservation([{'attrs': {}, 'children': [{'attrs': {'raw_code': 'x = 1'}, 'children': [], 'text': 'x = 1', 'type': 'code'}], 'text': '例子', 'type': 'list'}], [{'attrs': {}, 'children': [{'attrs': {'raw_code': 'x = 2'}, 'children': [], 'text': 'x = 1', 'type': 'code'}], 'text': '例子', 'type': 'list'}])
+
+validation/test_reference.py:145: AssertionError
+___________________ test_nested_paragraph_text_preservation ____________________
+
+    def test_nested_paragraph_text_preservation():
+        a=[{'type':'list','text':'','attrs':{},'children':[{'type':'paragraph','text':'事实A','attrs':{},'children':[]}]}]
+        b=copy.deepcopy(a);b[0]['children'][0]['text']='虚构B'
+>       assert not validate_preservation(a,b)
+E       AssertionError: assert not True
+E        +  where True = validate_preservation([{'attrs': {}, 'children': [{'attrs': {}, 'children': [], 'text': '事实A', 'type': 'paragraph'}], 'text': '', 'type': 'list'}], [{'attrs': {}, 'children': [{'attrs': {}, 'children': [], 'text': '虚构B', 'type': 'paragraph'}], 'text': '', 'type': 'list'}])
+
+validation/test_reference.py:150: AssertionError
+_______________________ test_reference_cycle_is_rejected _______________________
+
+    def test_reference_cycle_is_rejected():
+        a={'type':'list','text':'','attrs':{},'children':[]};a['children'].append(a)
+>       with pytest.raises(ValueError):validate_preservation([a],[a])
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE <class 'ValueError'>
+
+validation/test_reference.py:154: Failed
+=========================== short test summary info ============================
+FAILED validation/test_reference.py::test_nested_code_preservation - AssertionError: assert not True
+ +  where True = validate_preservation([{'attrs': {}, 'children': [{'attrs': {'raw_code': 'x = 1'}, 'children': [], 'text': 'x = 1', 'type': 'code'}], 'text': '例子', 'type': 'list'}], [{'attrs': {}, 'children': [{'attrs': {'raw_code': 'x = 2'}, 'children': [], 'text': 'x = 1', 'type': 'code'}], 'text': '例子', 'type': 'list'}])
+FAILED validation/test_reference.py::test_nested_paragraph_text_preservation - AssertionError: assert not True
+ +  where True = validate_preservation([{'attrs': {}, 'children': [{'attrs': {}, 'children': [], 'text': '事实A', 'type': 'paragraph'}], 'text': '', 'type': 'list'}], [{'attrs': {}, 'children': [{'attrs': {}, 'children': [], 'text': '虚构B', 'type': 'paragraph'}], 'text': '', 'type': 'list'}])
+FAILED validation/test_reference.py::test_reference_cycle_is_rejected - Failed: DID NOT RAISE <class 'ValueError'>
+3 failed, 90 passed in 1.30s

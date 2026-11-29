@@ -1,0 +1,201 @@
+{
+  "version": "2.0",
+  "gates": [
+    {
+      "id": "G0",
+      "title": "规格与追踪",
+      "commands": [
+        [
+          "python",
+          "scripts/verify.py",
+          "--profile",
+          "docs"
+        ],
+        [
+          "python",
+          "scripts/verify.py",
+          "--profile",
+          "reference"
+        ],
+        [
+          "python",
+          "scripts/verify.py",
+          "--profile",
+          "design"
+        ]
+      ],
+      "required_paths": [
+        "contracts/openapi.yaml",
+        "contracts/requirements.json",
+        "contracts/decisions.json",
+        "contracts/commands.json",
+        "design/tokens.css"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G1",
+      "title": "构建、格式与类型",
+      "commands": [
+        [
+          "npm",
+          "run",
+          "check"
+        ]
+      ],
+      "required_paths": [
+        "package.json",
+        "uv.lock"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G2",
+      "title": "单元与接口契约",
+      "commands": [
+        [
+          "python",
+          "-m",
+          "pytest",
+          "tests/unit",
+          "tests/contract",
+          "-q"
+        ]
+      ],
+      "required_paths": [
+        "tests/unit",
+        "tests/contract"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G3",
+      "title": "PostgreSQL与队列集成",
+      "commands": [
+        [
+          "python",
+          "scripts/verify.py",
+          "--profile",
+          "db"
+        ],
+        [
+          "python",
+          "-m",
+          "pytest",
+          "tests/integration",
+          "-q"
+        ]
+      ],
+      "required_paths": [
+        "tests/integration"
+      ],
+      "requires_live": false,
+      "note": "db 档必须在 PostgreSQL 17 上运行；用例被跳过视为未通过。"
+    },
+    {
+      "id": "G4",
+      "title": "真实浏览器E2E",
+      "commands": [
+        [
+          "npm",
+          "run",
+          "test:e2e"
+        ]
+      ],
+      "required_paths": [
+        "tests/e2e",
+        "package.json"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G5",
+      "title": "真实provider与质量评测",
+      "commands": [
+        [
+          "python",
+          "-m",
+          "pytest",
+          "tests/evaluation",
+          "--run-live",
+          "-q"
+        ]
+      ],
+      "required_paths": [
+        "tests/evaluation"
+      ],
+      "requires_live": true
+    },
+    {
+      "id": "G6",
+      "title": "安全测试",
+      "commands": [
+        [
+          "python",
+          "-m",
+          "pytest",
+          "tests/security",
+          "-q"
+        ]
+      ],
+      "required_paths": [
+        "tests/security"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G7",
+      "title": "性能与可访问性",
+      "commands": [
+        [
+          "npm",
+          "run",
+          "test:quality"
+        ]
+      ],
+      "required_paths": [
+        "tests/performance",
+        "package.json"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G8",
+      "title": "部署与备份恢复",
+      "commands": [
+        [
+          "python",
+          "-m",
+          "pytest",
+          "tests/operations",
+          "-q"
+        ]
+      ],
+      "required_paths": [
+        "tests/operations"
+      ],
+      "requires_live": false
+    },
+    {
+      "id": "G9",
+      "title": "独立审计与证据完整性",
+      "commands": [
+        [
+          "python",
+          "scripts/audit_release.py"
+        ]
+      ],
+      "required_paths": [
+        "scripts/audit_release.py",
+        "reports/runtime/independent-audit.json"
+      ],
+      "requires_live": false
+    }
+  ],
+  "rules": {
+    "all_required": true,
+    "allow_not_run": false,
+    "allow_empty_tests": false,
+    "full_pass_rounds": 3
+  }
+}

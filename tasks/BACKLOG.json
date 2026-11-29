@@ -1,0 +1,2181 @@
+[
+  {
+    "id": "T000",
+    "title": "建立仓库、锁定依赖、接入规格基线",
+    "milestone": "M0",
+    "priority": "P0",
+    "depends_on": [],
+    "requirements": [],
+    "status": "planned",
+    "acceptance": "仓库里有真实的依赖锁文件与可运行的空壳应用；scripts/verify.py 的 docs、reference、design 三档通过，db 档在 PostgreSQL 17 上通过；没有空的成功测试命令。",
+    "reads": [
+      "AGENTS.md",
+      "goal.md",
+      "docs/20_DEVELOPMENT_GUIDE.md",
+      "docs/40_AUTONOMOUS_DEV_VM.md",
+      "docs/04_ARCHITECTURE.md"
+    ],
+    "contracts": [
+      "contracts/decisions.json"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "核对虚拟机环境：Python 3.12、Node 24、Docker、PostgreSQL 17 加 pgvector 与 pg_trgm；把实际版本写入 reports/runtime。",
+      "初始化后端（FastAPI）、worker、前端（React + Vite）、扩展四个工程目录与锁文件。",
+      "起一个本地 PostgreSQL 容器，运行 python scripts/verify.py --profile db。",
+      "提交规格基线与工程骨架；更新 .ai/state.json。"
+    ]
+  },
+  {
+    "id": "T001",
+    "title": "命令栏存入",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T019",
+      "T020",
+      "T037",
+      "T018"
+    ],
+    "requirements": [
+      "R001"
+    ],
+    "status": "planned",
+    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到识别出的类型与标签；刷新后仍在。",
+    "reads": [
+      "docs/02_FUNCTIONAL_SPEC.md",
+      "docs/09_INGESTION_PIPELINE.md",
+      "docs/31_COMMAND_BAR.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w01-home",
+      "w03-receipts"
+    ],
+    "journeys": [
+      "J01",
+      "J02"
+    ],
+    "steps": [
+      "POST /ingestions 落库后立即返回 202；后续处理由任务完成。",
+      "回执条目显示每一项的状态，并随任务推进更新（轮询或 SSE）。",
+      "断网时保留输入并提示未存入，不显示成功。",
+      "E2E 覆盖：纯链接、文字加链接、纯长文、粘贴图片。"
+    ]
+  },
+  {
+    "id": "T002",
+    "title": "混合文字意图",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R002"
+    ],
+    "status": "planned",
+    "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立。",
+    "reads": [
+      "docs/11_ALGORITHMS.md",
+      "docs/12_AI_PROVIDERS_PROMPTS.md",
+      "docs/19_EVALUATION_DATA.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J02"
+    ],
+    "steps": [
+      "确定性解析：链接、#标签、其余文字。",
+      "模型意图抽取使用 prompts/intent.md 与 contracts/intent.schema.json，输出必须通过校验。",
+      "评测集见 docs/19；记录显式标签保留率（必须为 100%）。"
+    ]
+  },
+  {
+    "id": "T003",
+    "title": "批量链接与拖放文件",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R003"
+    ],
+    "status": "planned",
+    "acceptance": "一次输入多条链接或拖入多个文件时逐项给出结果；超过 20 项先预览再确认；单批上限 200 项；重试只处理失败项。",
+    "reads": [
+      "docs/09_INGESTION_PIPELINE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w03-receipts"
+    ],
+    "journeys": [
+      "J04"
+    ],
+    "steps": [
+      "按 contracts/enums.json 的 limits 执行限额并给出明确提示。",
+      "预览页区分新增、已存在、不支持。",
+      "E2E：100 条链接含重复与无效项。"
+    ]
+  },
+  {
+    "id": "T004",
+    "title": "GitHub 元数据与排行",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R004"
+    ],
+    "status": "planned",
+    "acceptance": "项目的星标数、语言、许可证、最近更新来自 GitHub 接口；排行按真实星标数精确排序；取不到的值显示为未知，不编造。",
+    "reads": [
+      "docs/02_FUNCTIONAL_SPEC.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w07-projects",
+      "w09-project"
+    ],
+    "journeys": [
+      "J02"
+    ],
+    "steps": [
+      "GitHub 接口客户端，带限流与退避。",
+      "项目详情与排行页。",
+      "集成测试用录制的真实响应。"
+    ]
+  },
+  {
+    "id": "T005",
+    "title": "文章与公众号收藏",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T007"
+    ],
+    "requirements": [
+      "R005"
+    ],
+    "status": "planned",
+    "acceptance": "服务器抓不到的页面可以由扩展在用户点击后提交当前页面内容；不上传 Cookie、本地存储与其他标签页；来源标注清楚。",
+    "reads": [
+      "docs/15_FRONTEND_EXTENSION.md",
+      "docs/09_INGESTION_PIPELINE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J03"
+    ],
+    "steps": [
+      "服务器抓取失败时回执给出“用扩展收藏”的补救。",
+      "扩展提交的 HTML 走同一清洗管线。",
+      "E2E 用本地受控页面模拟需要登录的文章。"
+    ]
+  },
+  {
+    "id": "T006",
+    "title": "原件与媒体归档",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R006"
+    ],
+    "status": "planned",
+    "acceptance": "原站失效后仍能阅读已归档的正文与图片；取不到的图片显示占位并可重试；原件不可变。",
+    "reads": [
+      "docs/10_CONTENT_READER.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J09"
+    ],
+    "steps": [
+      "抓取经过地址校验与出口限制（docs/17 的抓取规则）。",
+      "原件按内容哈希存对象存储；图片本地化并改写引用。",
+      "集成测试用本地受控站点模拟失效。"
+    ]
+  },
+  {
+    "id": "T007",
+    "title": "正文清洗与保真",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T006"
+    ],
+    "requirements": [
+      "R007"
+    ],
+    "status": "planned",
+    "acceptance": "清洗后的正文去掉导航与广告，公式、表格、引用不被改写；模型只能提出 structure_ops 白名单内的操作；任何时候都能回到原件。",
+    "reads": [
+      "docs/10_CONTENT_READER.md",
+      "docs/11_ALGORITHMS.md",
+      "docs/19_EVALUATION_DATA.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J03"
+    ],
+    "steps": [
+      "抽取 → Canonical AST → 校验（contracts/content.schema.json）。",
+      "模型结构建议用 prompts/structure.md，输出过 structure_ops.schema.json 校验后才应用。",
+      "保真评测：fixtures 与 docs/19 的样本，逐块比对。"
+    ]
+  },
+  {
+    "id": "T008",
+    "title": "阅读器",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T007",
+      "T061"
+    ],
+    "requirements": [
+      "R008"
+    ],
+    "status": "planned",
+    "acceptance": "正文行宽、字号、行距符合 docs/14；有目录；代码、表格、图片在手机宽度下不撑破页面；明暗主题下代码与选中文字对比清晰。",
+    "reads": [
+      "docs/14_UI_UX.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w08-reader",
+      "w20-mobile"
+    ],
+    "journeys": [
+      "J03",
+      "J12"
+    ],
+    "steps": [
+      "按阅读页原型 w08-reader（design/web/index.html#/item/r002）实现版式。",
+      "目录跟随滚动；表格与代码局部滚动。",
+      "原文、清洁正文、简介三个视图可切换。"
+    ]
+  },
+  {
+    "id": "T009",
+    "title": "标签、分类与用户纠正",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T053",
+      "T007"
+    ],
+    "requirements": [
+      "R009"
+    ],
+    "status": "planned",
+    "acceptance": "模型生成的标签、分类、简介与用户填写的分开保存；用户改过的字段在重新分析时不被覆盖；生成语言跟随界面语言。",
+    "reads": [
+      "docs/12_AI_PROVIDERS_PROMPTS.md",
+      "docs/19_EVALUATION_DATA.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w06-library"
+    ],
+    "journeys": [
+      "J02"
+    ],
+    "steps": [
+      "使用 prompts/classify.md；输出校验。",
+      "用户字段锁定逻辑。",
+      "评测：标签与分类的准确率按 docs/19 记录。"
+    ]
+  },
+  {
+    "id": "T010",
+    "title": "提取文中项目与来源关系",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T007",
+      "T004"
+    ],
+    "requirements": [
+      "R010"
+    ],
+    "status": "planned",
+    "acceptance": "文章里提到的 GitHub 项目默认进入发现库并记录出处（哪篇文章、哪个块）；/开源 加文章链接时才全部收藏。",
+    "reads": [
+      "docs/11_ALGORITHMS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w15-discover"
+    ],
+    "journeys": [],
+    "steps": [
+      "从 AST 的链接提取候选。",
+      "discovery_policy 三种取值的行为。",
+      "发现库页面：收藏、忽略。"
+    ]
+  },
+  {
+    "id": "T011",
+    "title": "身份去重与重命名",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R011"
+    ],
+    "status": "planned",
+    "acceptance": "同一规范化链接或同一 GitHub 仓库 ID 并发存入只产生一个资源；仓库改名、转移后仍是同一个资源并保留历史。",
+    "reads": [
+      "docs/06_DATABASE.md",
+      "docs/11_ALGORITHMS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J04"
+    ],
+    "steps": [
+      "按 docs/11 的保守规则规范化链接；GitHub 以 repository_id 为身份。",
+      "并发集成测试：20 个并发相同链接只产生一行。",
+      "重复存入时把新的备注与标签合并到已有资源，不覆盖。"
+    ]
+  },
+  {
+    "id": "T012",
+    "title": "中英文关键词检索",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T007"
+    ],
+    "requirements": [
+      "R012"
+    ],
+    "status": "planned",
+    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；评测集上的指标达到 docs/19 的目标。",
+    "reads": [
+      "docs/13_SEARCH_RECOMMENDATIONS.md",
+      "docs/19_EVALUATION_DATA.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w04-search"
+    ],
+    "journeys": [
+      "J06"
+    ],
+    "steps": [
+      "写入时分词生成 lexical_text；pg_trgm 处理拼写近似与符号。",
+      "结果高亮与片段。",
+      "评测脚本与基线记录。"
+    ]
+  },
+  {
+    "id": "T013",
+    "title": "混合语义检索",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T012",
+      "T053"
+    ],
+    "requirements": [
+      "R013"
+    ],
+    "status": "planned",
+    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回。",
+    "reads": [
+      "docs/13_SEARCH_RECOMMENDATIONS.md",
+      "docs/11_ALGORITHMS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w04-search"
+    ],
+    "journeys": [
+      "J06"
+    ],
+    "steps": [
+      "分块与嵌入任务。",
+      "融合排序（RRF）与可选重排。",
+      "故障注入测试：停掉嵌入服务。"
+    ]
+  },
+  {
+    "id": "T014",
+    "title": "带引用问答",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T013"
+    ],
+    "requirements": [
+      "R014"
+    ],
+    "status": "planned",
+    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型。",
+    "reads": [
+      "docs/13_SEARCH_RECOMMENDATIONS.md",
+      "docs/19_EVALUATION_DATA.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w05-ask"
+    ],
+    "journeys": [
+      "J06"
+    ],
+    "steps": [
+      "使用 prompts/answer.md；引用校验器剔除不存在的块。",
+      "问答页与引用跳转。",
+      "评测：引用正确率与拒答率。"
+    ]
+  },
+  {
+    "id": "T015",
+    "title": "接口写入 AI 文章",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R015"
+    ],
+    "status": "planned",
+    "acceptance": "外部程序用带 ingest:write 的令牌提交 Markdown 得到 202；来源标为 ai_generated；只读令牌得到 403；引用的资源不属于本工作区时拒绝。",
+    "reads": [
+      "docs/07_API.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J07"
+    ],
+    "steps": [
+      "generated_content 走与手动存入相同的管线，版本作者标为 ai。",
+      "校验 source_resource_ids 的归属。",
+      "合同测试覆盖 examples.json 的相关样例。"
+    ]
+  },
+  {
+    "id": "T016",
+    "title": "接口与本地 MCP",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T013",
+      "T015"
+    ],
+    "requirements": [
+      "R016"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里。",
+    "reads": [
+      "docs/08_MCP_INTEGRATION.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J07"
+    ],
+    "steps": [
+      "stdio MCP 薄适配，只转调 REST。",
+      "工具返回里对 secret 类型只给标签。",
+      "在目标客户端实测并留证据。"
+    ]
+  },
+  {
+    "id": "T017",
+    "title": "元数据刷新与真实趋势",
+    "milestone": "M3",
+    "priority": "P1",
+    "depends_on": [
+      "T004"
+    ],
+    "requirements": [
+      "R017"
+    ],
+    "status": "planned",
+    "acceptance": "定期刷新项目元数据并保存采样；趋势只用真实的历史采样计算；采样不足时不显示趋势。",
+    "reads": [
+      "docs/16_BACKEND_JOBS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "刷新任务与限流。",
+      "采样表与趋势计算。"
+    ]
+  },
+  {
+    "id": "T018",
+    "title": "隐私与外发策略",
+    "milestone": "M0",
+    "priority": "P0",
+    "depends_on": [
+      "T000"
+    ],
+    "requirements": [
+      "R018"
+    ],
+    "status": "planned",
+    "acceptance": "每个资源有 ai_policy；默认值按类型取 contracts/enums.json；策略为 local_only 或 disabled 的内容在任何路径下都不会出现在发往第三方模型的请求里（用抓包式测试证明）。",
+    "reads": [
+      "docs/17_SECURITY_PRIVACY.md",
+      "docs/12_AI_PROVIDERS_PROMPTS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "实现 ai_policy 解析函数：资源值 → 用户按类型的默认 → 类型默认；secret 恒为 disabled。",
+      "所有模型调用只能经过一个出口模块；出口在发送前校验策略并写 ai_runs。",
+      "写安全测试：伪造的远程模型端点记录所有收到的请求体，断言其中不含 local_only 夹具的任何片段。",
+      "工作区全局开关 remote_content_policy=disabled 时，任何资源都不能外发。"
+    ]
+  },
+  {
+    "id": "T019",
+    "title": "持久任务与崩溃恢复",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T025"
+    ],
+    "requirements": [
+      "R019"
+    ],
+    "status": "planned",
+    "acceptance": "任务表用 SKIP LOCKED 领取并带租约；杀掉 worker 后租约过期由其他 worker 接管；迟到的旧结果因租约令牌不符被拒；没有永远停在 running 的任务。",
+    "reads": [
+      "docs/16_BACKEND_JOBS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J08"
+    ],
+    "steps": [
+      "实现领取、续租、完成、失败退避、阻塞五种状态迁移，全部带 lease_token 条件。",
+      "集成测试：两个 worker 并发领取不重复；kill -9 后恢复；迟到写回被拒。",
+      "任务载荷只存引用，不存正文与密钥。"
+    ]
+  },
+  {
+    "id": "T020",
+    "title": "幂等与错误合同",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T025"
+    ],
+    "requirements": [
+      "R020"
+    ],
+    "status": "planned",
+    "acceptance": "同一幂等键加同一载荷返回同一收据；同键不同载荷返回 409；If-Match 不符返回 412；所有错误符合 Error 结构且不泄露内部信息。",
+    "reads": [
+      "docs/07_API.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J07"
+    ],
+    "steps": [
+      "幂等键按工作区唯一，保存载荷哈希与首个响应。",
+      "统一错误处理：错误码表、trace_id、retryable。",
+      "合同测试：对每个操作用 OpenAPI 校验请求与响应。"
+    ]
+  },
+  {
+    "id": "T021",
+    "title": "备份与恢复",
+    "milestone": "M6",
+    "priority": "P0",
+    "depends_on": [
+      "T031"
+    ],
+    "requirements": [
+      "R021"
+    ],
+    "status": "planned",
+    "acceptance": "按文档备份数据库与对象存储；在全新实例上恢复后能检索、阅读、看图、解锁保险箱；实测的恢复时间与数据损失窗口写入报告。",
+    "reads": [
+      "docs/22_OPERATIONS_BACKUP.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J10"
+    ],
+    "steps": [
+      "备份脚本与加密。",
+      "恢复演练自动化。"
+    ]
+  },
+  {
+    "id": "T022",
+    "title": "导出",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T007"
+    ],
+    "requirements": [
+      "R022"
+    ],
+    "status": "planned",
+    "acceptance": "可导出 Markdown、JSON、CSV；保留来源与中文字段；CSV 防公式注入；保险箱条目以密文形式导出。",
+    "reads": [
+      "docs/07_API.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "导出任务与下载。",
+      "注入防护测试。"
+    ]
+  },
+  {
+    "id": "T023",
+    "title": "外观与阅读偏好",
+    "milestone": "M2",
+    "priority": "P1",
+    "depends_on": [
+      "T008"
+    ],
+    "requirements": [
+      "R023"
+    ],
+    "status": "planned",
+    "acceptance": "主题、字号、列表视图的选择被记住；只用系统字体，没有对外部字体服务的请求。",
+    "reads": [
+      "docs/14_UI_UX.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings",
+      "w08-reader"
+    ],
+    "journeys": [],
+    "steps": [
+      "偏好本地保存并同步到服务器。",
+      "网络面板断言无第三方字体请求。"
+    ]
+  },
+  {
+    "id": "T024",
+    "title": "批量库管理",
+    "milestone": "M5",
+    "priority": "P1",
+    "depends_on": [
+      "T009"
+    ],
+    "requirements": [
+      "R024"
+    ],
+    "status": "planned",
+    "acceptance": "可多选后批量加标签、归档、标记待看、删除；选中数量显示准确；破坏性操作要确认并可撤销。",
+    "reads": [
+      "docs/02_FUNCTIONAL_SPEC.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w06-library"
+    ],
+    "journeys": [],
+    "steps": [
+      "列表多选与批量操作条。",
+      "撤销提示条。"
+    ]
+  },
+  {
+    "id": "T025",
+    "title": "认证、会话与工作区隔离",
+    "milestone": "M0",
+    "priority": "P0",
+    "depends_on": [
+      "T000"
+    ],
+    "requirements": [
+      "R025"
+    ],
+    "status": "planned",
+    "acceptance": "应用用非 owner、无 BYPASSRLS 的数据库角色连接；每个请求在事务内 SET LOCAL 工作区与用户；跨工作区读写、关系、搜索、对象下载全部被拒；validation/test_database_live.py 的用例在 PostgreSQL 17 上通过。",
+    "reads": [
+      "docs/17_SECURITY_PRIVACY.md",
+      "docs/06_DATABASE.md",
+      "docs/07_API.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w19-auth"
+    ],
+    "journeys": [
+      "J01",
+      "J11"
+    ],
+    "steps": [
+      "用 Alembic 把 database/001_initial.sql 作为第一个迁移原样落地，不改表结构。",
+      "按 database/roles.example.sql 建迁移角色与运行角色；连接池归还前清理会话级设置。",
+      "实现初始化、登录、会话 Cookie（HttpOnly、Secure、SameSite=Lax）、CSRF、个人访问令牌（只存哈希，scope 校验）。",
+      "把 validation/test_database_live.py 纳入 tests/integration，并补上 API 层的跨工作区用例。",
+      "登录失败限速；密码用 Argon2id 哈希。"
+    ]
+  },
+  {
+    "id": "T026",
+    "title": "可观测性与费用透明",
+    "milestone": "M6",
+    "priority": "P0",
+    "depends_on": [
+      "T029"
+    ],
+    "requirements": [
+      "R026"
+    ],
+    "status": "planned",
+    "acceptance": "出问题时能凭 trace_id 定位；日志里没有密钥、正文与保险箱内容；模型费用未知时显示未知。",
+    "reads": [
+      "docs/22_OPERATIONS_BACKUP.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "结构化日志与脱敏。",
+      "指标与健康检查。",
+      "日志扫描测试。"
+    ]
+  },
+  {
+    "id": "T027",
+    "title": "版本、高亮与批注",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T008"
+    ],
+    "requirements": [
+      "R027"
+    ],
+    "status": "planned",
+    "acceptance": "高亮与批注锚定到块与偏移；正文出新版本后能重新定位，定位不唯一时提示而不是悄悄挪动；旧版本可查看可恢复。",
+    "reads": [
+      "docs/10_CONTENT_READER.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w08-reader"
+    ],
+    "journeys": [
+      "J25",
+      "J10"
+    ],
+    "steps": [
+      "锚点模型与重定位算法见 docs/10。",
+      "版本列表与切换。",
+      "E2E：高亮、改版、重定位。"
+    ]
+  },
+  {
+    "id": "T028",
+    "title": "浏览器扩展基础",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T005"
+    ],
+    "requirements": [
+      "R028"
+    ],
+    "status": "planned",
+    "acceptance": "Firefox 与 Chromium 上都能安装并登录；只在用户点击后读取当前页面；权限按需申请；后台重启后未发完的收藏能续传。",
+    "reads": [
+      "docs/15_FRONTEND_EXTENSION.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "e01-popup",
+      "e04-options"
+    ],
+    "journeys": [
+      "J03"
+    ],
+    "steps": [
+      "WebExtension 清单与最小权限。",
+      "收藏当前文章这一个动作先做通。",
+      "扩展用个人访问令牌认证，令牌存扩展存储。",
+      "在两种浏览器里跑自动化测试。"
+    ]
+  },
+  {
+    "id": "T029",
+    "title": "模型可插拔与预算",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T018"
+    ],
+    "requirements": [
+      "R029"
+    ],
+    "status": "planned",
+    "acceptance": "可以配置多个模型条目并分别测试；每日预算用尽后停止远程调用并提示；费用未知时记为未知而不是零。",
+    "reads": [
+      "docs/12_AI_PROVIDERS_PROMPTS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings"
+    ],
+    "journeys": [],
+    "steps": [
+      "OpenAI 兼容适配器与能力探测。",
+      "预算预留与结算。",
+      "真实模型测试需要授权，未授权时该项记为 BLOCKED。"
+    ]
+  },
+  {
+    "id": "T030",
+    "title": "可访问性与性能",
+    "milestone": "M6",
+    "priority": "P0",
+    "depends_on": [
+      "T008",
+      "T051"
+    ],
+    "requirements": [
+      "R030"
+    ],
+    "status": "planned",
+    "acceptance": "主流程只用键盘可以完成；中文输入法组词时不触发快捷键；在 360、768、1440、2560 像素宽度与 200% 缩放下可用；性能基准按 docs/18 报告 p95。",
+    "reads": [
+      "docs/14_UI_UX.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [
+      "w20-mobile"
+    ],
+    "journeys": [
+      "J12"
+    ],
+    "steps": [
+      "自动化可访问性检查与手工核对清单。",
+      "性能基准脚本与数据规模。"
+    ]
+  },
+  {
+    "id": "T031",
+    "title": "删除、回收站与对象清理",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T006"
+    ],
+    "requirements": [
+      "R031"
+    ],
+    "status": "planned",
+    "acceptance": "删除后立即退出搜索、相关推荐与问答；回收站保留 30 天；永久删除时清理不再被引用的对象，不误删共用的附件。",
+    "reads": [
+      "docs/06_DATABASE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J11"
+    ],
+    "steps": [
+      "软删除与清理任务。",
+      "对象引用计数。",
+      "安全测试：删除后的各路径都查不到。"
+    ]
+  },
+  {
+    "id": "T032",
+    "title": "真实测试与发布门禁",
+    "milestone": "M0",
+    "priority": "P0",
+    "depends_on": [
+      "T000"
+    ],
+    "requirements": [
+      "R032"
+    ],
+    "status": "planned",
+    "acceptance": "quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过；release 档在产品完成前保持 BLOCKED。",
+    "reads": [
+      "docs/18_TEST_PLAN.md",
+      "docs/20_DEVELOPMENT_GUIDE.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "建立 tests/unit、contract、integration、e2e、security、evaluation、performance、operations 目录与真实入口命令。",
+      "每个门禁的结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数。",
+      "禁止在门禁脚本里出现无条件成功的分支；为此写一个自检测试。"
+    ]
+  },
+  {
+    "id": "T033",
+    "title": "文档上传成为笔记",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T007"
+    ],
+    "requirements": [
+      "R033"
+    ],
+    "status": "planned",
+    "acceptance": "MD、HTML、TXT、DOCX、文本型 PDF 上传后统一转成清洁正文并归入“笔记”；扫描件、加密 PDF、旧版 DOC 明确提示不支持或降级；原文件始终可下载。",
+    "reads": [
+      "docs/10_CONTENT_READER.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [
+      "J05"
+    ],
+    "steps": [
+      "服务端探测真实类型，不信扩展名；限额与压缩炸弹防护。",
+      "各格式转换器输出同一 AST。",
+      "错误提示用用户能看懂的话。"
+    ]
+  },
+  {
+    "id": "T034",
+    "title": "关联回忆",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T013"
+    ],
+    "requirements": [
+      "R034"
+    ],
+    "status": "planned",
+    "acceptance": "打开任意一条收藏时，旁边列出相关的旧收藏，并给出原因（同标签、同来源、被提及、语义相近、同域名）；存入新内容的回执里也提示相关旧条目。",
+    "reads": [
+      "docs/13_SEARCH_RECOMMENDATIONS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w08-reader",
+      "w03-receipts"
+    ],
+    "journeys": [
+      "J06"
+    ],
+    "steps": [
+      "相关度计算与原因标注。",
+      "阅读器与回执里的相关条目区域。",
+      "不把推断说成事实：原因只用枚举内的几种。"
+    ]
+  },
+  {
+    "id": "T035",
+    "title": "失败降级与撤销",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R035"
+    ],
+    "status": "planned",
+    "acceptance": "抓取或解析失败时用户的原始输入仍在并可重试；撤销一次存入不会删除其他来源也指向的资源。",
+    "reads": [
+      "docs/09_INGESTION_PIPELINE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w03-receipts"
+    ],
+    "journeys": [
+      "J04"
+    ],
+    "steps": [
+      "每一项独立记录失败原因与可执行的补救动作。",
+      "撤销只回退本次存入新建的产物。",
+      "界面提供“重试”“只留链接”“改用扩展收藏”。"
+    ]
+  },
+  {
+    "id": "T036",
+    "title": "可复现部署与回滚",
+    "milestone": "M6",
+    "priority": "P0",
+    "depends_on": [
+      "T021"
+    ],
+    "requirements": [
+      "R036"
+    ],
+    "status": "planned",
+    "acceptance": "在一台干净的境外云主机上按文档用 Docker Compose 部署成功：Caddy 提供 HTTPS，数据库不对外，worker 无入站端口；镜像与依赖锁定版本；升级与回滚各演练一次。",
+    "reads": [
+      "docs/21_DEPLOYMENT.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "生产 compose、Caddyfile、环境变量模板。",
+      "迁移与回滚流程。",
+      "部署演练记录。"
+    ]
+  },
+  {
+    "id": "T037",
+    "title": "命令栏与模式自动识别",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T038"
+    ],
+    "requirements": [
+      "R037"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/mode_detect.json 的全部用例在两份实现上通过；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在存入与搜索之间切换；首页没有第二个主输入框。",
+    "reads": [
+      "docs/31_COMMAND_BAR.md",
+      "docs/14_UI_UX.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/mode_detect.json"
+    ],
+    "design": [
+      "w01-home"
+    ],
+    "journeys": [
+      "J01",
+      "J13"
+    ],
+    "steps": [
+      "实现 detect_mode：命令优先，其次加密规则、文件或链接、问号、长度，最后短文本默认搜索。",
+      "命令栏组件：模式标签随输入实时变化；粘贴图片与文件、拖放、多行（Shift+Enter）。",
+      "短文本搜索带 250 毫秒防抖的边输边搜；命中敏感规则时暂停并提示（见 R045）。",
+      "快捷键：/ 聚焦命令栏，Ctrl/⌘+K 同效。"
+    ]
+  },
+  {
+    "id": "T038",
+    "title": "斜杠命令注册表与别名",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T061"
+    ],
+    "requirements": [
+      "R038"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/command_match.json 的全部用例在 TypeScript 与 Python 两份实现上通过；命令菜单由注册表生成，没有手写的命令清单；中文名、拼音首字母、全拼、英文名、单字母都能调出对应命令；中文输入法组词过程中不触发选择。",
+    "reads": [
+      "docs/31_COMMAND_BAR.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/command_match.json"
+    ],
+    "design": [
+      "w02-command-menu"
+    ],
+    "journeys": [
+      "J13"
+    ],
+    "steps": [
+      "前端把 contracts/commands.json 作为构建输入生成类型与菜单；后端提供 listCommands 原样返回注册表。",
+      "实现匹配：NFKC 归一化、小写、前缀匹配、完全相等优先、其余按注册表顺序。",
+      "回车、空格、Tab 选中；Esc 关闭；上下键移动；组词状态（isComposing）时全部不响应。",
+      "单元测试逐条跑向量；E2E 用真实输入法事件验证组词。"
+    ]
+  },
+  {
+    "id": "T039",
+    "title": "网址收藏与 /网址 查找",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R039"
+    ],
+    "status": "planned",
+    "acceptance": "只收藏网址（fetch_content=false）时得到标题、简介、标签，类型为 website、子类型 bookmark；/网址 加关键词能在所有存过的原始链接、标题、域名、备注里找到它；可按域名筛选。",
+    "reads": [
+      "docs/02_FUNCTIONAL_SPEC.md",
+      "docs/13_SEARCH_RECOMMENDATIONS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w14-links"
+    ],
+    "journeys": [
+      "J18"
+    ],
+    "steps": [
+      "抓取元数据（标题、描述、站点图标）而不归档正文。",
+      "搜索 scope=urls 的实现与排序。",
+      "网址列表页按域名分组。"
+    ]
+  },
+  {
+    "id": "T040",
+    "title": "待看",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R040"
+    ],
+    "status": "planned",
+    "acceptance": "/待看 加内容：存入并标记待看；单独输入 /待看：列出最近标记的待看；待看只有“未看”“已看”两个状态，看完标为已看后条目保留在资料库并移到“已看”一栏；待看不带时间，也不带提醒，想被提醒用 /提醒。",
+    "reads": [
+      "docs/33_REMINDERS_READ_LATER.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w11-later"
+    ],
+    "journeys": [
+      "J17"
+    ],
+    "steps": [
+      "read_later_at 与 read_later_done_at 的读写。",
+      "待看页分“未看”“已看”两栏：标为已看、移回未看、移出。",
+      "E2E：标记、列出、标为已看、移回；确认待看页与条目上都没有提醒入口。"
+    ]
+  },
+  {
+    "id": "T041",
+    "title": "提醒",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T019"
+    ],
+    "requirements": [
+      "R041"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/reminder_parse.json 全部通过；/提醒 明天下午三点 续域名 能创建正确时间的提醒；规则解析不了的交给模型并要求确认；到点恰好发送一次；时区正确。",
+    "reads": [
+      "docs/33_REMINDERS_READ_LATER.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/reminder_parse.json"
+    ],
+    "design": [
+      "w12-reminders"
+    ],
+    "journeys": [
+      "J16"
+    ],
+    "steps": [
+      "实现 parse_reminder 规则解析（前后端各一份，过向量）。",
+      "调度：到点任务用任务队列，按（提醒、通道）唯一约束保证不重发。",
+      "提醒是独立的记录，不挂在内容上；提醒页可以直接新建、改时间、完成、删除。",
+      "集成测试：冻结时钟推进。"
+    ]
+  },
+  {
+    "id": "T042",
+    "title": "通知通道",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T041"
+    ],
+    "requirements": [
+      "R042"
+    ],
+    "status": "planned",
+    "acceptance": "提醒通过应用内通知送达；配置了邮件或 webhook 时同时送达；webhook 地址经过与抓取相同的地址校验；发送失败会重试并在界面可见。",
+    "reads": [
+      "docs/33_REMINDERS_READ_LATER.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w12-reminders",
+      "w18-settings"
+    ],
+    "journeys": [
+      "J16"
+    ],
+    "steps": [
+      "应用内通知中心。",
+      "邮件（SMTP）与 webhook 发送器，配置加密保存。",
+      "测试用本地假 SMTP 与假 webhook。"
+    ]
+  },
+  {
+    "id": "T043",
+    "title": "备忘与片段",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T001"
+    ],
+    "requirements": [
+      "R043"
+    ],
+    "status": "planned",
+    "acceptance": "/备忘 加文字即存，类型 note、子类型 memo；备忘页按时间倒序，可直接点开修改；备忘没有提醒功能；从别处复制的一小段可存为片段（snippet）。",
+    "reads": [
+      "docs/02_FUNCTIONAL_SPEC.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w13-memos"
+    ],
+    "journeys": [
+      "J15"
+    ],
+    "steps": [
+      "备忘的轻量编辑器（纯文本与基础 Markdown）。",
+      "备忘默认 ai_policy=local_only。",
+      "E2E：存、改、搜。"
+    ]
+  },
+  {
+    "id": "T044",
+    "title": "保险箱（客户端加密）",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T025",
+      "T061"
+    ],
+    "requirements": [
+      "R044"
+    ],
+    "status": "planned",
+    "acceptance": "服务器数据库与日志里没有任何保险箱明文与主密码；存入不需要输入主密码，查看需要；主密码可修改；恢复密钥可用；另一个用户（包括同工作区成员与实例管理员）读不到条目；contracts/vault-envelope.schema.json 的测试向量解密通过。",
+    "reads": [
+      "docs/32_VAULT_ENCRYPTION.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w10-vault"
+    ],
+    "journeys": [
+      "J14"
+    ],
+    "steps": [
+      "按 docs/32 实现信封：AES-256-GCM 加密内容，X25519 sealed box 封装数据密钥，Argon2id 派生包裹密钥。",
+      "只用经过审计的密码库（libsodium 的 WebAssembly 版本与 WebCrypto），不自己实现算法。",
+      "首次使用的设置流程：主密码、恢复密钥展示与确认。",
+      "安全测试：抓取所有请求体与服务器日志，搜索夹具明文必须为零命中。",
+      "解锁状态只在内存，闲置 5 分钟自动上锁。"
+    ]
+  },
+  {
+    "id": "T045",
+    "title": "自动加密与输入防泄漏",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T044",
+      "T037"
+    ],
+    "requirements": [
+      "R045"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/secret_detect.json 全部通过；短输入命中规则时模式标签变为“加密”，回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；命中敏感规则的输入不会被边输边搜发到服务器。",
+    "reads": [
+      "docs/32_VAULT_ENCRYPTION.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/secret_detect.json",
+      "contracts/vectors/mode_detect.json"
+    ],
+    "design": [
+      "w01-home",
+      "w10-vault"
+    ],
+    "journeys": [
+      "J14"
+    ],
+    "steps": [
+      "在客户端实现 detect_secret 与标签生成，逐条过向量。",
+      "边输边搜的防护：live_search_allowed 为假时不发请求。",
+      "撤销：解密后按普通内容重新存入并删除密文。",
+      "弱信号（单独的 IP、邮箱）按用户偏好加密或只提示。",
+      "测试：抓包断言敏感输入阶段没有搜索请求。"
+    ]
+  },
+  {
+    "id": "T046",
+    "title": "代码块保真",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T007"
+    ],
+    "requirements": [
+      "R046"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/code_block.json 全部通过；fixtures/code_blocks 下每个样本归一化后的代码与期望文件逐字符一致；冻结的代码块在后续清洗与模型步骤后哈希不变。",
+    "reads": [
+      "docs/36_CODE_BLOCK_FIDELITY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/code_block.json"
+    ],
+    "design": [
+      "w08-reader"
+    ],
+    "journeys": [
+      "J25"
+    ],
+    "steps": [
+      "在正文抽取之前执行代码块归一化：识别容器、去行号与装饰、还原换行缩进、识别语言。",
+      "归一化结果写入 AST 的 code 块并标记 frozen，记录 raw_code 的哈希。",
+      "后续任何步骤改动冻结块即判失败（校验器强制）。",
+      "阅读器里代码块可复制、可横向滚动、保留缩进。"
+    ]
+  },
+  {
+    "id": "T047",
+    "title": "表格文档转换",
+    "milestone": "M4",
+    "priority": "P1",
+    "depends_on": [
+      "T033"
+    ],
+    "requirements": [
+      "R047"
+    ],
+    "status": "planned",
+    "acceptance": "XLSX 与 CSV 上传后转成表格块，保留工作表名与表头；公式只取计算结果并标注；超大表截断并说明。",
+    "reads": [
+      "docs/10_CONTENT_READER.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "转换器输出 AST 表格块。",
+      "导出时防公式注入。"
+    ]
+  },
+  {
+    "id": "T048",
+    "title": "图片收藏与文字识别",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T006"
+    ],
+    "requirements": [
+      "R048"
+    ],
+    "status": "planned",
+    "acceptance": "粘贴或上传图片后存为 image 类型；文字识别在云主机本机完成，识别出的文字可被搜到；图片默认 local_only，不发给第三方模型。",
+    "reads": [
+      "docs/09_INGESTION_PIPELINE.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w06-library"
+    ],
+    "journeys": [
+      "J26"
+    ],
+    "steps": [
+      "图片安全处理：重编码、去元数据、尺寸上限。",
+      "本机 OCR 任务（中英文）。",
+      "识别文字入检索；图片详情页显示原图与识别结果。"
+    ]
+  },
+  {
+    "id": "T049",
+    "title": "链接清单文件",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T003",
+      "T004"
+    ],
+    "requirements": [
+      "R049"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/link_file.json 全部通过；/开源 附带 txt 或 md 文件时识别其中的 GitHub 链接与每行的备注并逐个入库；/网页 附带文件时识别全部链接并逐个抓取成文章。",
+    "reads": [
+      "docs/35_IMPORT_CLI.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/link_file.json"
+    ],
+    "design": [
+      "w03-receipts"
+    ],
+    "journeys": [
+      "J19"
+    ],
+    "steps": [
+      "实现 parse_link_file。",
+      "link_extract 选项接入存入管线。",
+      "结果页逐项显示备注与状态。"
+    ]
+  },
+  {
+    "id": "T050",
+    "title": "文件夹导入与命令行工具",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T033",
+      "T049"
+    ],
+    "requirements": [
+      "R050"
+    ],
+    "status": "planned",
+    "acceptance": "网页端可选择文件夹导入；命令行工具可导入上万文件的 Obsidian 仓库与印象笔记导出目录，中断后继续不重传；Markdown 引用的本地图片随文档入库并正确显示；contracts/vectors/obsidian.json 全部通过；导入报告列出成功、跳过、不支持、失败。",
+    "reads": [
+      "docs/35_IMPORT_CLI.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/obsidian.json"
+    ],
+    "design": [
+      "w17-import"
+    ],
+    "journeys": [
+      "J20"
+    ],
+    "steps": [
+      "导入会话接口：登记、按需上传、提交、进度。",
+      "命令行工具（Python，单文件可分发）：扫描、哈希、分批登记、并发上传、断点续传。",
+      "Obsidian：双链、嵌入、标签、附件目录；印象笔记：ENEX 与 HTML 导出；浏览器书签 HTML。",
+      "集成测试用 fixtures 下的小型仓库样本。"
+    ]
+  },
+  {
+    "id": "T051",
+    "title": "扩展：四种动作、剪贴板与快捷键命令栏",
+    "milestone": "M4",
+    "priority": "P0",
+    "depends_on": [
+      "T028",
+      "T048",
+      "T045"
+    ],
+    "requirements": [
+      "R051"
+    ],
+    "status": "planned",
+    "acceptance": "扩展提供收藏文章、收藏网址、收藏图片、收藏选中内容四个动作；弹窗输入框可粘贴或拖入文字、图片、文件；全局快捷键在任意网页调出与网页端一致的命令栏并能存、搜、问；命令与识别规则与网页端共用同一份代码。",
+    "reads": [
+      "docs/15_FRONTEND_EXTENSION.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "e01-popup",
+      "e02-overlay",
+      "e03-capture",
+      "e04-options"
+    ],
+    "journeys": [
+      "J21"
+    ],
+    "steps": [
+      "把命令栏逻辑抽成网页端与扩展共用的包。",
+      "右键菜单与四种动作。",
+      "快捷键浮层（默认 Alt+Shift+K，可改）。",
+      "收藏图片走图片管线并触发文字识别。",
+      "两种浏览器的自动化测试。"
+    ]
+  },
+  {
+    "id": "T052",
+    "title": "内网模型连接器",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T053"
+    ],
+    "requirements": [
+      "R052"
+    ],
+    "status": "planned",
+    "acceptance": "connector/zhicang_connector.py 在内网机器上运行后，设置页显示在线；local_only 内容的简介与标签由内网模型生成；连接器只发起出站请求；令牌吊销后立即失效；租约过期的结果被拒。",
+    "reads": [
+      "docs/34_MODEL_CONNECTOR.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings"
+    ],
+    "journeys": [
+      "J22"
+    ],
+    "steps": [
+      "服务端实现三个连接器协议操作与请求队列（connector_requests）。",
+      "连接器令牌只存哈希；只能访问 /api/v1/connector/。",
+      "把包内的参考连接器与 validation/test_connector.py 纳入仓库，对真实服务端再跑一遍。",
+      "设置页：创建、显示一次令牌与启动命令、在线状态、吊销、轮换。"
+    ]
+  },
+  {
+    "id": "T053",
+    "title": "三处模型路由",
+    "milestone": "M3",
+    "priority": "P0",
+    "depends_on": [
+      "T029"
+    ],
+    "requirements": [
+      "R053"
+    ],
+    "status": "planned",
+    "acceptance": "嵌入与重排只在云主机本机完成；remote_allowed 的内容走云端模型；local_only 的内容只走连接器或本机模型，连接器离线时排队，绝不改发云端；路由表在设置页可见。",
+    "reads": [
+      "docs/12_AI_PROVIDERS_PROMPTS.md",
+      "docs/34_MODEL_CONNECTOR.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings"
+    ],
+    "journeys": [
+      "J22"
+    ],
+    "steps": [
+      "实现路由：按资源的有效策略选择模型条目。",
+      "本机嵌入服务（1024 维）与健康检查。",
+      "安全测试：连接器离线 + local_only 内容 → 断言没有任何远程请求，任务状态为等待。"
+    ]
+  },
+  {
+    "id": "T054",
+    "title": "中英文界面与国际化目录",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T025"
+    ],
+    "requirements": [
+      "R054"
+    ],
+    "status": "planned",
+    "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面、不丢输入；日期、数字按语言格式化。",
+    "reads": [
+      "docs/37_I18N.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings"
+    ],
+    "journeys": [
+      "J24"
+    ],
+    "steps": [
+      "引入国际化库，把 contracts/i18n 两份目录接入构建；新增文案必须两份同时加。",
+      "写 lint 规则禁止 JSX 里出现裸字符串文案。",
+      "个人偏好接口：语言、时区、回车行为、弱信号加密方式。",
+      "E2E：中文与英文各走一遍存入与搜索。"
+    ]
+  },
+  {
+    "id": "T055",
+    "title": "邀请注册与多用户",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T025"
+    ],
+    "requirements": [
+      "R055"
+    ],
+    "status": "planned",
+    "acceptance": "管理员创建邀请码；凭码注册后得到自己的工作区；邀请码只能用一次、会过期、可撤销；没有邀请码不能注册；两个用户的数据互不可见。",
+    "reads": [
+      "docs/17_SECURITY_PRIVACY.md",
+      "docs/38_ADMIN_CONSOLE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w19-auth",
+      "a02-users"
+    ],
+    "journeys": [
+      "J23"
+    ],
+    "steps": [
+      "邀请码只存哈希。",
+      "注册事务：建用户、工作区、成员关系、默认偏好。",
+      "安全测试：重放、过期、枚举。"
+    ]
+  },
+  {
+    "id": "T056",
+    "title": "管理后台",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T055",
+      "T057",
+      "T052"
+    ],
+    "requirements": [
+      "R056"
+    ],
+    "status": "planned",
+    "acceptance": "七个页面按 design/admin 实现；只有管理员的浏览器会话能访问；后台任何页面与接口都不返回正文、标题、备注、标签与保险箱内容；管理员的每个修改动作都写入审计。",
+    "reads": [
+      "docs/38_ADMIN_CONSOLE.md",
+      "docs/17_SECURITY_PRIVACY.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "a01-overview",
+      "a02-users",
+      "a03-workspaces",
+      "a04-jobs",
+      "a05-models",
+      "a06-audit",
+      "a07-settings"
+    ],
+    "journeys": [
+      "J23"
+    ],
+    "steps": [
+      "管理接口在事务内设置 app.instance_admin，只读运行元数据表。",
+      "对任务的重试与取消：以任务所属工作区的上下文执行，只改状态列，并写审计。",
+      "安全测试：逐个管理接口断言响应里没有内容字段；普通用户访问得到 403。",
+      "后台与用户端共用设计令牌。"
+    ]
+  },
+  {
+    "id": "T057",
+    "title": "用量计量与配额",
+    "milestone": "M5",
+    "priority": "P0",
+    "depends_on": [
+      "T055"
+    ],
+    "requirements": [
+      "R057"
+    ],
+    "status": "planned",
+    "acceptance": "按月记录每个工作区的存入数、存储量、模型用量、抓取次数、识别页数；超过配额时拒绝相应操作并说明原因；用户能看到自己的用量。",
+    "reads": [
+      "docs/38_ADMIN_CONSOLE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings",
+      "a03-workspaces"
+    ],
+    "journeys": [
+      "J23"
+    ],
+    "steps": [
+      "计量在事务内累加。",
+      "配额检查点与 429 错误。",
+      "设置页的用量区。"
+    ]
+  },
+  {
+    "id": "T058",
+    "title": "自动规则与订阅源",
+    "milestone": "M4",
+    "priority": "P1",
+    "depends_on": [
+      "T009"
+    ],
+    "requirements": [
+      "R058"
+    ],
+    "status": "planned",
+    "acceptance": "可以设置“某域名的内容自动加标签”这类规则，新存入的内容按优先级依次应用；可以订阅 RSS，新条目进入发现库或直接收藏。",
+    "reads": [
+      "docs/09_INGESTION_PIPELINE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w18-settings"
+    ],
+    "journeys": [],
+    "steps": [
+      "规则引擎：条件与动作都在合同枚举内。",
+      "订阅抓取任务，带条件请求与退避。"
+    ]
+  },
+  {
+    "id": "T059",
+    "title": "每周回顾",
+    "milestone": "M4",
+    "priority": "P1",
+    "depends_on": [
+      "T034"
+    ],
+    "requirements": [
+      "R059"
+    ],
+    "status": "planned",
+    "acceptance": "/回顾 显示本周存了什么、哪些待看还没看、哪些旧收藏与本周内容相关；没有模型时除一段话的小结外其余照常。",
+    "reads": [
+      "docs/13_SEARCH_RECOMMENDATIONS.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [],
+    "design": [
+      "w16-review"
+    ],
+    "journeys": [],
+    "steps": [
+      "统计与旧条目重现。",
+      "回顾页。"
+    ]
+  },
+  {
+    "id": "T060",
+    "title": "视频链接只存元数据",
+    "milestone": "M2",
+    "priority": "P0",
+    "depends_on": [
+      "T039"
+    ],
+    "requirements": [
+      "R060"
+    ],
+    "status": "planned",
+    "acceptance": "contracts/vectors/url_kind.json 全部通过；视频链接存为 website、子类型 video，只有链接、标题、简介；没有任何下载视频或转写的代码路径。",
+    "reads": [
+      "docs/09_INGESTION_PIPELINE.md"
+    ],
+    "contracts": [
+      "contracts/openapi.yaml"
+    ],
+    "vectors": [
+      "contracts/vectors/url_kind.json"
+    ],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "实现 classify_url。",
+      "视频站点只取公开元数据。",
+      "测试断言没有对视频文件地址的请求。"
+    ]
+  },
+  {
+    "id": "T061",
+    "title": "设计令牌与基础组件",
+    "milestone": "M1",
+    "priority": "P0",
+    "depends_on": [
+      "T054"
+    ],
+    "requirements": [
+      "R061"
+    ],
+    "status": "planned",
+    "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；首页、命令菜单、存入回执三页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内；明暗两套主题都通过 AA 对比度。",
+    "reads": [
+      "docs/39_DESIGN_SYSTEM.md",
+      "docs/14_UI_UX.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [
+      "w01-home",
+      "w02-command-menu",
+      "w03-receipts"
+    ],
+    "journeys": [],
+    "steps": [
+      "把 design/tokens.css 复制为前端的令牌源，并写一个测试比对它与 contracts/design-tokens.json。",
+      "实现基础组件：命令栏、模式标签、类型标记、行式列表、标签、按钮、输入、对话框、提示条、状态栏。",
+      "建立截图比对测试（Playwright），基准图取自 design/screenshots。",
+      "键盘焦点可见；尊重 prefers-reduced-motion。"
+    ]
+  },
+  {
+    "id": "T062",
+    "title": "自主开发防走偏护栏",
+    "milestone": "M0",
+    "priority": "P0",
+    "depends_on": [
+      "T000"
+    ],
+    "requirements": [
+      "R062"
+    ],
+    "status": "planned",
+    "acceptance": "CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对 contracts/ 的修改都必须同时更新 decisions.json 或 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。",
+    "reads": [
+      "docs/40_AUTONOMOUS_DEV_VM.md",
+      "docs/20_DEVELOPMENT_GUIDE.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "把本包原样提交为仓库首个提交，作为规格基线。",
+      "在 CI 里加入 docs、reference、design 三档；加入“改合同必须改 ADR”的检查。",
+      "实现 scripts/checkpoint.py：读取 .ai/checkpoints.json 与任务状态，输出当前里程碑是否允许进入下一个。",
+      "每轮结束更新 .ai/state.json；发现新想法只写入 tasks/IDEAS.md。"
+    ]
+  },
+  {
+    "id": "T099",
+    "title": "发布候选：全量回归、恢复演练与独立审计",
+    "milestone": "M7",
+    "priority": "P0",
+    "depends_on": [
+      "T001",
+      "T002",
+      "T003",
+      "T004",
+      "T005",
+      "T006",
+      "T007",
+      "T008",
+      "T009",
+      "T010",
+      "T011",
+      "T012",
+      "T013",
+      "T014",
+      "T015",
+      "T016",
+      "T017",
+      "T018",
+      "T019",
+      "T020",
+      "T021",
+      "T022",
+      "T023",
+      "T024",
+      "T025",
+      "T026",
+      "T027",
+      "T028",
+      "T029",
+      "T030",
+      "T031",
+      "T032",
+      "T033",
+      "T034",
+      "T035",
+      "T036",
+      "T037",
+      "T038",
+      "T039",
+      "T040",
+      "T041",
+      "T042",
+      "T043",
+      "T044",
+      "T045",
+      "T046",
+      "T047",
+      "T048",
+      "T049",
+      "T050",
+      "T051",
+      "T052",
+      "T053",
+      "T054",
+      "T055",
+      "T056",
+      "T057",
+      "T058",
+      "T059",
+      "T060",
+      "T061",
+      "T062"
+    ],
+    "requirements": [
+      "R001",
+      "R002",
+      "R003",
+      "R004",
+      "R005",
+      "R006",
+      "R007",
+      "R008",
+      "R009",
+      "R010",
+      "R011",
+      "R012",
+      "R013",
+      "R014",
+      "R015",
+      "R016",
+      "R017",
+      "R018",
+      "R019",
+      "R020",
+      "R021",
+      "R022",
+      "R023",
+      "R024",
+      "R025",
+      "R026",
+      "R027",
+      "R028",
+      "R029",
+      "R030",
+      "R031",
+      "R032",
+      "R033",
+      "R034",
+      "R035",
+      "R036",
+      "R037",
+      "R038",
+      "R039",
+      "R040",
+      "R041",
+      "R042",
+      "R043",
+      "R044",
+      "R045",
+      "R046",
+      "R047",
+      "R048",
+      "R049",
+      "R050",
+      "R051",
+      "R052",
+      "R053",
+      "R054",
+      "R055",
+      "R056",
+      "R057",
+      "R058",
+      "R059",
+      "R060",
+      "R061",
+      "R062"
+    ],
+    "status": "planned",
+    "acceptance": "G0–G9 在同一个候选提交上连续三轮通过；独立审计者（新的上下文、只读权限）核对原始证据并签字；未经授权不做生产发布。",
+    "reads": [
+      "docs/27_RELEASE_CHECKLIST.md",
+      "docs/18_TEST_PLAN.md"
+    ],
+    "contracts": [],
+    "vectors": [],
+    "design": [],
+    "journeys": [],
+    "steps": [
+      "冻结候选提交。",
+      "连续三轮完整门禁，证据入 reports/runtime。",
+      "独立审计并出具 reports/runtime/independent-audit.json。",
+      "写发布说明与已知限制；等待人决定是否部署。"
+    ]
+  }
+]

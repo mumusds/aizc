@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "保险箱条目的明文（加密前、解密后）",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "v",
+    "text"
+  ],
+  "description": "序列化为没有多余空白的 UTF-8 JSON 后加密。服务器永远见不到这个对象。信封字段见 OpenAPI 的 VaultItemWrite，测试向量见 contracts/vectors/vault_envelope.json。",
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 700000,
+      "description": "用户的原始输入，原样保存。"
+    }
+  }
+}

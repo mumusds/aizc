@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>用 pgvector 做语义检索（合成夹具）</title>
+<style>.gutter{color:#999}</style><script>window.track=1</script></head>
+<body>
+<nav>首页 | 归档 | 关于</nav>
+<article>
+<h1>用 pgvector 做语义检索</h1>
+<p>这是为测试编写的合成文章，模拟几种常见博客程序输出的代码结构。</p>
+
+<h2>一、建表</h2>
+<div class="highlight language-sql"><table><tbody><tr>
+<td class="gutter"><pre>1
+2
+3
+4
+5</pre></td>
+<td class="code"><pre>CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE items (
+  id bigserial PRIMARY KEY,
+  embedding vector(1024)
+);</pre></td>
+</tr></tbody></table></div>
+
+<h2>二、写入</h2>
+<div class="code-toolbar"><button class="copy-to-clipboard-button">复制代码</button>
+<pre class="line-numbers" data-lang="python"><code><span class="line"><span class="kn">import</span> psycopg</span><span class="line"></span><span class="line"><span class="k">def</span> <span class="nf">save</span>(conn, vec):</span><span class="line">    <span class="k">with</span> conn.cursor() <span class="k">as</span> cur:</span><span class="line">        cur.execute(<span class="s">"INSERT INTO items(embedding) VALUES (%s)"</span>, (vec,))</span><span class="line">    <span class="k">return</span> <span class="kc">True</span></span></code><span class="line-numbers-rows"><span></span><span></span><span></span><span></span><span></span><span></span></span></pre></div>
+
+<h2>三、查询</h2>
+<section class="code-snippet__fix code-snippet__js"><ul class="code-snippet__line-index code-snippet__js"><li></li><li></li><li></li></ul><pre class="code-snippet__js" data-lang="sql"><code><span class="code-snippet_outer">SELECT id</span></code><code><span class="code-snippet_outer">FROM items</span></code><code><span class="code-snippet_outer">ORDER BY embedding &lt;=&gt; $1 LIMIT 5;</span></code></pre></section>
+
+<h2>四、命令行</h2>
+<pre>$ psql -d app<br>app=# \dx<br>&nbsp;&nbsp;vector | 0.8.0</pre>
+
+<p>行内代码 <code>SET LOCAL</code> 不是代码块。</p>
+</article>
+<footer>广告位 · 版权所有</footer>
+</body></html>

@@ -1,0 +1,113 @@
+# 生产拓扑模板（规格 2.0）。techvault 的 serve、worker、migrate 命令与各镜像要在 M0–M6 实现。
+# 这个文件通过了语法与危险默认值的静态检查，没有实际启动过；它不是开箱即用的安装器。
+services:
+  caddy:
+    image: ${CADDY_IMAGE:?Set a verified Caddy image digest}
+    environment:
+      TECHVAULT_DOMAIN: ${TECHVAULT_DOMAIN:?Set the public domain}
+    ports: ['80:80', '443:443']
+    volumes: ['./Caddyfile:/etc/caddy/Caddyfile:ro', 'caddy_data:/data', 'web_static:/srv/web:ro']
+    networks: [edge]
+    depends_on: [api]
+    restart: unless-stopped
+  db:
+    image: ${POSTGRES_IMAGE:?Set verified PostgreSQL-pgvector image digest}
+    environment:
+      POSTGRES_DB: techvault
+      POSTGRES_USER: techvault_bootstrap
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    secrets: [db_admin_password]
+    volumes: [db_data:/var/lib/postgresql/data]
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U techvault_bootstrap -d techvault']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+  api:
+    image: ${TECHVAULT_IMAGE:?Build and verify the application image digest first}
+    command: [techvault, serve, --host, 0.0.0.0, --port, '8080']
+    environment:
+      TECHVAULT_CONFIG_FILE: /run/secrets/app_config
+    user: '10001:10001'
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=128m,mode=1777]
+    secrets: [app_config]
+    volumes: [objects:/var/lib/techvault/objects]
+    networks: [data, edge]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+  worker:
+    image: ${TECHVAULT_IMAGE:?Build and verify the application image digest first}
+    command: [techvault, worker]
+    environment:
+      TECHVAULT_CONFIG_FILE: /run/secrets/app_config
+      TECHVAULT_EGRESS_PROXY: http://egress:3128
+      TECHVAULT_EMBED_URL: http://embed:8080
+      TECHVAULT_OCR_URL: http://ocr:8080
+    user: '10001:10001'
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=256m,mode=1777]
+    secrets: [app_config]
+    volumes: [objects:/var/lib/techvault/objects]
+    networks: [data, models, egress]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: unless-stopped
+  embed:
+    image: ${EMBED_IMAGE:?Set the local embedding service image digest}
+    user: '10001:10001'
+    mem_limit: 6g
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=256m,mode=1777]
+    volumes: ['models:/models:ro']
+    networks: [models]
+    restart: unless-stopped
+  ocr:
+    image: ${OCR_IMAGE:?Set the local OCR service image digest}
+    user: '10001:10001'
+    mem_limit: 2g
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=256m,mode=1777]
+    networks: [models]
+    restart: unless-stopped
+  egress:
+    image: ${EGRESS_IMAGE:?Set the egress proxy image digest}
+    user: '10001:10001'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:size=64m,mode=1777]
+    networks: [egress, outbound]
+    restart: unless-stopped
+networks:
+  data: {internal: true}
+  models: {internal: true}
+  egress: {internal: true}
+  edge: {}
+  outbound: {}
+volumes:
+  db_data:
+  objects:
+  models:
+  caddy_data:
+  web_static:
+secrets:
+  db_admin_password: {file: ./secrets/db_admin_password}
+  app_config: {file: ./secrets/app_config.json}

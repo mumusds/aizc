@@ -1,0 +1,118 @@
+{
+  "version": "2.0",
+  "note": "hard：到达后代理必须停下，写出里程碑报告，等待人把 approved_at 填上时间后才能继续。soft：写报告后可继续。人可以把任何 soft 改成 hard。",
+  "milestones": [
+    {
+      "id": "M0",
+      "title": "地基",
+      "scope": "仓库、认证与隔离、隐私出口、测试门禁、防走偏护栏",
+      "checkpoint": "soft",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M0.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M1",
+      "title": "最小闭环",
+      "scope": "命令栏能存、能搜到；任务可靠；中英文与设计令牌从第一行界面代码开始",
+      "checkpoint": "hard",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M1.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M2",
+      "title": "内容与阅读",
+      "scope": "抓取归档、清洗保真、代码块、阅读器、文档上传、网址与视频、扩展基础",
+      "checkpoint": "soft",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M2.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M3",
+      "title": "智能与检索",
+      "scope": "三处模型路由、内网连接器、标签分类、GitHub 元数据、关键词与语义检索、问答、关联回忆",
+      "checkpoint": "soft",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M3.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M4",
+      "title": "百宝箱",
+      "scope": "备忘、保险箱与自动加密、待看、提醒与通知、图片识别、清单文件、文件夹导入与命令行、扩展全功能、规则与订阅、每周回顾",
+      "checkpoint": "hard",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M4.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M5",
+      "title": "开放与管理",
+      "scope": "MCP、导出、批量管理、删除清理、邀请注册、用量配额、管理后台",
+      "checkpoint": "soft",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M5.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M6",
+      "title": "运维",
+      "scope": "备份恢复、可观测、可访问性与性能、部署与回滚",
+      "checkpoint": "soft",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M6.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    },
+    {
+      "id": "M7",
+      "title": "发布候选",
+      "scope": "同一提交三轮全量门禁与独立审计",
+      "checkpoint": "hard",
+      "exit_criteria": [
+        "本里程碑全部任务状态为 done",
+        "本里程碑涉及的门禁在当前提交上真实通过",
+        "scripts/verify.py 的 docs、reference、design 三档通过",
+        "里程碑报告写入 reports/runtime/milestone-M7.md"
+      ],
+      "approved_at": null,
+      "approved_by": null
+    }
+  ]
+}

@@ -1,0 +1,313 @@
+{
+  "version": "2.0",
+  "trigger": "/",
+  "parse": {
+    "pattern": "^/(\\S*)(?:\\s+([\\s\\S]*))?$",
+    "note": "命令必须位于输入开头。token 先做 NFKC 归一化并转小写。无匹配时整段按普通文本走自动识别。"
+  },
+  "matching": {
+    "keys": [
+      "name_zh",
+      "aliases"
+    ],
+    "rule": "prefix",
+    "ranking": [
+      "exact_key_match_first",
+      "then_registry_order"
+    ],
+    "select_keys": [
+      "Enter",
+      "Space",
+      "Tab"
+    ],
+    "empty_token": "list_all_in_registry_order",
+    "uniqueness": "任何一个 key 在全表内只能属于一个命令"
+  },
+  "directions": {
+    "save": "存",
+    "find": "取",
+    "both": "存、取"
+  },
+  "commands": [
+    {
+      "id": "open_source",
+      "name_zh": "开源",
+      "name_en": "repo",
+      "aliases": [
+        "ky",
+        "kaiyuan",
+        "github",
+        "repo",
+        "g"
+      ],
+      "direction": "save",
+      "mode": "save",
+      "description_zh": "按开源项目处理；后面跟文章链接时收藏文中全部项目；可附 txt、md 文件批量入库",
+      "description_en": "Save as an open-source project; with an article link, save every project it mentions; accepts a txt or md file",
+      "accepts_files": [
+        "txt",
+        "md"
+      ],
+      "hints": {
+        "type_hint": "project"
+      },
+      "options": {
+        "discovery_policy": "save"
+      }
+    },
+    {
+      "id": "web",
+      "name_zh": "网页",
+      "name_en": "web",
+      "aliases": [
+        "wy",
+        "wangye",
+        "web",
+        "article",
+        "a"
+      ],
+      "direction": "save",
+      "mode": "save",
+      "description_zh": "按文章处理，抓正文并存整页快照；可附 txt 文件批量抓取",
+      "description_en": "Save as an article with full text and a page snapshot; accepts a txt file of links",
+      "accepts_files": [
+        "txt",
+        "md"
+      ],
+      "hints": {
+        "type_hint": "article"
+      },
+      "options": {
+        "archive_policy": "clean_and_raw"
+      }
+    },
+    {
+      "id": "document",
+      "name_zh": "笔记",
+      "name_en": "note",
+      "aliases": [
+        "bj",
+        "biji",
+        "note",
+        "doc",
+        "n"
+      ],
+      "direction": "save",
+      "mode": "save",
+      "description_zh": "把文档转成统一格式入库：txt、md、html、pdf、docx、xlsx",
+      "description_en": "Convert a document to the unified format: txt, md, html, pdf, docx, xlsx",
+      "accepts_files": [
+        "txt",
+        "md",
+        "html",
+        "pdf",
+        "docx",
+        "xlsx"
+      ],
+      "hints": {
+        "type_hint": "document"
+      }
+    },
+    {
+      "id": "memo",
+      "name_zh": "备忘",
+      "name_en": "memo",
+      "aliases": [
+        "bw",
+        "beiwang",
+        "memo",
+        "m"
+      ],
+      "direction": "save",
+      "mode": "memo",
+      "description_zh": "日常随手记；不抓取其中的链接，不带提醒",
+      "description_en": "Jot something down; links inside are not fetched and no reminder is set",
+      "hints": {
+        "type_hint": "note",
+        "subtype": "memo"
+      }
+    },
+    {
+      "id": "remind",
+      "name_zh": "提醒",
+      "name_en": "remind",
+      "aliases": [
+        "tx",
+        "tixing",
+        "remind",
+        "r"
+      ],
+      "direction": "both",
+      "mode": "remind",
+      "description_zh": "时间加内容，到点通知；不带内容时列出未到期的提醒",
+      "description_en": "A time and a note, delivered when due; with no text, lists upcoming reminders",
+      "empty_action": "list_reminders"
+    },
+    {
+      "id": "later",
+      "name_zh": "待看",
+      "name_en": "later",
+      "aliases": [
+        "dk",
+        "daikan",
+        "later",
+        "l"
+      ],
+      "direction": "both",
+      "mode": "save",
+      "description_zh": "带内容时存入并标记待看；不带内容时列出最近的待看",
+      "description_en": "With content, saves it to Read later; with no text, lists recent Read later items",
+      "options": {
+        "read_later": true
+      },
+      "empty_action": "list_read_later"
+    },
+    {
+      "id": "encrypt",
+      "name_zh": "加密",
+      "name_en": "secret",
+      "aliases": [
+        "jm",
+        "jiami",
+        "enc",
+        "secret",
+        "j"
+      ],
+      "direction": "save",
+      "mode": "secret",
+      "description_zh": "在本机加密后存入保险箱；第一行作为可搜索的标签",
+      "description_en": "Encrypt on this device and store in the vault; the first line becomes the searchable label",
+      "hints": {
+        "type_hint": "secret"
+      }
+    },
+    {
+      "id": "import",
+      "name_zh": "导入",
+      "name_en": "import",
+      "aliases": [
+        "dr",
+        "daoru",
+        "import",
+        "i"
+      ],
+      "direction": "save",
+      "mode": "import",
+      "description_zh": "批量导入文件或整个文件夹",
+      "description_en": "Import files or a whole folder",
+      "accepts_files": [
+        "*"
+      ],
+      "accepts_folder": true
+    },
+    {
+      "id": "search",
+      "name_zh": "搜",
+      "name_en": "search",
+      "aliases": [
+        "s",
+        "sou",
+        "search"
+      ],
+      "direction": "find",
+      "mode": "search",
+      "description_zh": "完整搜索，可跟 #标签、类型、时间条件",
+      "description_en": "Full search; add #tags, a type or a time range"
+    },
+    {
+      "id": "ask",
+      "name_zh": "问",
+      "name_en": "ask",
+      "aliases": [
+        "w",
+        "wen",
+        "ask",
+        "q"
+      ],
+      "direction": "find",
+      "mode": "ask",
+      "description_zh": "基于你的收藏回答，并列出出处",
+      "description_en": "Answer from what you have saved, with sources"
+    },
+    {
+      "id": "urls",
+      "name_zh": "网址",
+      "name_en": "links",
+      "aliases": [
+        "wz",
+        "wangzhi",
+        "url",
+        "link",
+        "u"
+      ],
+      "direction": "find",
+      "mode": "search",
+      "description_zh": "在存过的网址里找：书签和所有收藏的原始链接",
+      "description_en": "Find among saved links: bookmarks and the source link of everything saved",
+      "filters": {
+        "scope": "urls"
+      }
+    },
+    {
+      "id": "top",
+      "name_zh": "排行",
+      "name_en": "top",
+      "aliases": [
+        "ph",
+        "paihang",
+        "top",
+        "rank"
+      ],
+      "direction": "find",
+      "mode": "browse",
+      "description_zh": "开源项目按星标数排序",
+      "description_en": "Open-source projects ranked by stars",
+      "view": "project_ranking"
+    },
+    {
+      "id": "recent",
+      "name_zh": "最近",
+      "name_en": "recent",
+      "aliases": [
+        "zj",
+        "zuijin",
+        "recent"
+      ],
+      "direction": "find",
+      "mode": "browse",
+      "description_zh": "最近的收藏",
+      "description_en": "Recently saved",
+      "view": "recent"
+    },
+    {
+      "id": "discover",
+      "name_zh": "发现",
+      "name_en": "discover",
+      "aliases": [
+        "fx",
+        "faxian",
+        "discover"
+      ],
+      "direction": "find",
+      "mode": "browse",
+      "description_zh": "文章里提到但还没收藏的项目",
+      "description_en": "Projects mentioned in your articles that you have not saved",
+      "view": "discovered"
+    },
+    {
+      "id": "review",
+      "name_zh": "回顾",
+      "name_en": "review",
+      "aliases": [
+        "hg",
+        "huigu",
+        "review"
+      ],
+      "direction": "find",
+      "mode": "browse",
+      "description_zh": "本周存了什么，哪些还没看",
+      "description_en": "What you saved this week and what is still unread",
+      "view": "weekly_review"
+    }
+  ]
+}

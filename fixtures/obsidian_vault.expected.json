@@ -1,0 +1,48 @@
+{
+  "note": "人工编写的期望。documents 是应当成为笔记的文件；attachments 是被引用、随文档上传的本地图片；ignored 不上传。",
+  "documents": {
+    "数据库/pgvector 笔记.md": {
+      "tags": [
+        "数据库",
+        "向量检索",
+        "pgvector"
+      ],
+      "wikilinks": [
+        "RAG 方案对比",
+        "部署清单"
+      ],
+      "embeds": [
+        "索引结构.png"
+      ],
+      "images": [
+        "../attachments/query plan.png"
+      ]
+    },
+    "RAG 方案对比.md": {
+      "tags": [
+        "rag",
+        "ai/检索"
+      ],
+      "wikilinks": [
+        "pgvector 笔记"
+      ],
+      "embeds": [],
+      "images": []
+    },
+    "部署清单.md": {
+      "tags": [
+        "运维"
+      ],
+      "wikilinks": [],
+      "embeds": [],
+      "images": []
+    }
+  },
+  "attachments": [
+    "attachments/索引结构.png",
+    "attachments/query plan.png"
+  ],
+  "ignored": [
+    ".obsidian/app.json"
+  ]
+}

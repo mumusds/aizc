@@ -1,0 +1,9 @@
+{
+  "max_iterations_per_session": 40,
+  "max_wall_clock_hours": 6,
+  "max_same_root_cause_attempts": 3,
+  "max_consecutive_no_progress_rounds": 3,
+  "max_parallel_writers": 2,
+  "extra_billable_api_budget": 0,
+  "notes": "这是项目约定，不是任何工具的参数；由执行器或监督者落实。编程代理自身的模型费用另设上限。"
+}

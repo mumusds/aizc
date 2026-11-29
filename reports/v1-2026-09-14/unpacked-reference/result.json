@@ -1,0 +1,21 @@
+{
+  "run_id": "unpacked-reference",
+  "profile": "reference",
+  "started_at": "2026-09-14T10:43:47.027875+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "PASS",
+  "exit_code": 0,
+  "command": [
+    "/opt/pyvenv/bin/python",
+    "-m",
+    "pytest",
+    "validation/test_reference.py",
+    "validation/test_http_probe.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--junitxml=/mnt/data/techvault-clean-check/techvault-devkit/reports/unpacked-reference/junit.xml"
+  ],
+  "duration_seconds": 3.644
+}

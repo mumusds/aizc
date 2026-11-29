@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "内网模型连接器配置",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "server_url",
+    "connector_token",
+    "model_url",
+    "model_name"
+  ],
+  "properties": {
+    "server_url": {
+      "type": "string",
+      "pattern": "^https://[^/@]+$|^http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?$",
+      "description": "知藏服务器地址。必须是 https；只有本机调试允许 http。"
+    },
+    "connector_token": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 200
+    },
+    "model_url": {
+      "type": "string",
+      "pattern": "^https?://[^@]+$",
+      "description": "OpenAI 兼容接口的基地址，例如 http://127.0.0.1:11434/v1。连接器只会访问这一个地址。"
+    },
+    "model_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "model_api_key": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "内网模型自己的密钥（如果有）。只发给 model_url，不会发给知藏服务器。"
+    },
+    "server_proxy": {
+      "type": "string",
+      "pattern": "^https?://[^@]+$",
+      "description": "可选。内网必须经代理才能访问外网时填写；只用于访问知藏服务器，访问模型永远直连。"
+    },
+    "context_window": {
+      "type": "integer",
+      "minimum": 1024
+    },
+    "wait_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 30,
+      "default": 25
+    },
+    "model_timeout_seconds": {
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 3600,
+      "default": 600
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "protocol_baseline": "2026-07-28",
+  "transport": "stdio",
+  "note": "本地 stdio 薄适配，每个工具只转调一个 REST 操作，权限与该操作完全一致。保险箱的任何操作都不提供工具；检索结果里的密文只返回标签。远程 MCP 属于 V1.1。",
+  "never_exposed_tags": [
+    "vault",
+    "admin",
+    "connector-protocol",
+    "connectors",
+    "auth",
+    "tokens"
+  ],
+  "tools": [
+    {
+      "name": "search_knowledge",
+      "operation_id": "searchKnowledge",
+      "scopes": [
+        "search:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "get_resource",
+      "operation_id": "getResource",
+      "scopes": [
+        "resource:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "get_content",
+      "operation_id": "getContent",
+      "scopes": [
+        "resource:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "list_relations",
+      "operation_id": "listRelations",
+      "scopes": [
+        "resource:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "list_related",
+      "operation_id": "listRelatedResources",
+      "scopes": [
+        "resource:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "list_resources",
+      "operation_id": "listResources",
+      "scopes": [
+        "resource:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "save_knowledge",
+      "operation_id": "createIngestion",
+      "scopes": [
+        "ingest:write"
+      ],
+      "read_only": false
+    },
+    {
+      "name": "get_ingestion",
+      "operation_id": "getIngestion",
+      "scopes": [
+        "jobs:read"
+      ],
+      "read_only": true
+    },
+    {
+      "name": "create_reminder",
+      "operation_id": "createReminder",
+      "scopes": [
+        "reminder:write"
+      ],
+      "read_only": false
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "method": "ZIP CRC check, clean extraction, rerun docs and reference tests, per-file SHA256 verification",
+  "clean_extraction_tests": [
+    {
+      "profile": "docs",
+      "exit_code": 0,
+      "report": "reports/unpacked-docs/result.json"
+    },
+    {
+      "profile": "reference",
+      "exit_code": 0,
+      "report": "reports/unpacked-reference/result.json"
+    }
+  ],
+  "scope": "documentation-kit only; no production application tests"
+}

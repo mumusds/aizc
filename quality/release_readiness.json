@@ -1,0 +1,18 @@
+{
+  "release_eligible": false,
+  "status": "NOT_IMPLEMENTED",
+  "reason": "本包为开发规格、契约和参考验证，不是已完成应用。",
+  "required_gates": [
+    "G0",
+    "G1",
+    "G2",
+    "G3",
+    "G4",
+    "G5",
+    "G6",
+    "G7",
+    "G8",
+    "G9"
+  ],
+  "allow_public_deployment": false
+}

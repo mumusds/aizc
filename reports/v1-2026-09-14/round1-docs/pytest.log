@@ -1,0 +1,32 @@
+..................FF.........................................            [100%]
+=================================== FAILURES ===================================
+______________________ test_auth_and_idempotency_contract ______________________
+
+    def test_auth_and_idempotency_contract():
+        ingest=OPS['createIngestion']
+        assert any(p['in']=='header' and p['name']=='Idempotency-Key' and p['required'] for p in ingest['parameters'])
+>       assert {'409','422','202'}<=set(ingest['responses'])
+E       AssertionError: assert {'202', '409', '422'} <= {'202', 'default'}
+E         
+E         Extra items in the left set:
+E         '422'
+E         '409'
+
+validation/test_contracts.py:60: AssertionError
+_____________________ test_ai_policy_writable_and_visible ______________________
+
+    def test_ai_policy_writable_and_visible():
+        for name in ['Resource','ResourcePatch']:
+>           assert O['components']['schemas'][name]['properties']['ai_policy']['enum']==['inherit','disabled','local_only','remote_allowed']
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           KeyError: 'ai_policy'
+
+validation/test_contracts.py:66: KeyError
+=========================== short test summary info ============================
+FAILED validation/test_contracts.py::test_auth_and_idempotency_contract - AssertionError: assert {'202', '409', '422'} <= {'202', 'default'}
+  
+  Extra items in the left set:
+  '422'
+  '409'
+FAILED validation/test_contracts.py::test_ai_policy_writable_and_visible - KeyError: 'ai_policy'
+2 failed, 59 passed in 1.13s

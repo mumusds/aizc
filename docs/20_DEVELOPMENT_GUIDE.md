@@ -1,0 +1,60 @@
+# 开发指南、工程规范与 AI 协作
+
+> 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
+
+## 1. 启动顺序
+
+先读 README、START_HERE、AGENTS、goal 和 00/01/04，再按当前阶段读专项文件。文档包不是已实现应用；第一步 M0 才建立可运行代码、lockfile、迁移 runner 和 CI。不要把验证探针复制成生产服务而不重做领域/权限/持久化设计。
+
+环境候选：Node 24 LTS、Python 3.12、PostgreSQL 17.11、pgvector 0.8.6。Node/PG版本是核验日基线，不代表所有 npm/PyPI 组合已安装测试。M0 在真实 Ubuntu/Kubuntu 沙箱确认 compatibility，锁定 npm/pnpm lock、uv.lock、镜像 digest 和浏览器构建版本。不要用浮动 latest 部署。[S01](30_SOURCES.md#s01)、[S02](30_SOURCES.md#s02)
+
+## 2. 建仓与安全
+
+在独立空目录使用 Git。已有仓库先 `git status`，保留用户未提交内容；不开全局 destructive cleanup，不 `reset --hard`、不清除 home 文件、不自动切换系统 Python。不使用 sudo、修改磁盘/网络/系统代理，不自动推远端和公开发布。
+
+所有依赖装入项目虚拟环境/沙箱。网络不可用时记录 BLOCKED，不伪造 lockfile/版本；真实模型测试默认关闭，开发先用可记录/可失败的 fake provider 验证控制流，生产门禁再要求真实 provider。
+
+## 3. 单任务工程流程
+
+需求 ID → 明确验收 → 设计变化/ADR → 先写失败用例 → 最小实现 → 单元/契约 → 相关集成 → review → 证据 → 原子提交。一个任务只解决一个可观察问题；不趁修小 bug 更换全栈或引入新编排器。
+
+Python 静态检查采用 Ruff 与类型检查器；TypeScript strict；安全 lint 不可忽略。前后端必须通过 JSON契约生成或比对，时间/枚举/可空值统一。数据库 migration 有 upgrade 与可安全回退策略；生产数据回滚不能假设 down migration 总可逆。
+
+## 4. 命令契约
+
+本包已经存在：`python scripts/verify.py --profile docs`、`python scripts/verify.py --profile reference`、`python scripts/verify.py --profile release`。release 在代码/测试缺失时故意失败。
+
+M0 需按 quality/gates.json 建立后续产品测试目录/脚本：tests/unit、tests/integration、tests/e2e、tests/security、tests/evaluation、tests/performance、tests/operations。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。某阶段尚未完成的测试可以记录 NOT_RUN，但不能通过最终门禁。
+
+## 5. AI 协作与上下文
+
+主 agent 维护 `.ai/state.json`、tasks/BACKLOG.json 与 evidence ledger；每轮说明本轮目标、改动、执行测试、结果、下一项。上下文压缩后先读状态与最近真实日志，不重复从头重写计划。
+
+使用一个 goal/loop supervisor。并行 worker 按模块使用独立 worktree，禁止同时写同一 migration/API契约；由主 agent 合并。审计 agent 使用新的上下文与只读权限，直接查代码和执行有界验证，不只阅读实现者的成功总结。独立 session 不是 OS 沙箱，要靠实际文件/网络权限约束。[S17](30_SOURCES.md#s17)
+
+## 6. 变更与证据
+
+提交格式可用 `feat(search): ... [R012]`；不要求为了形式把代码碎成无法回滚的几十个提交。每提交含功能与对应测试，不含 .env/私密夹具/生成缓存。变更 API/DDL 需同步 docs/contracts/fixtures，运行规格检查。
+
+每轮保存命令、退出码、git SHA、环境和日志路径；失败用例不能删掉后说修复。第三方故障不重写需求为“无需连接成功”；报告环境阻塞。
+
+<!-- 2.0 增补 -->
+
+## 2.0 增补
+
+**环境**：开发在专用虚拟机里进行，见 [自主开发与防走偏](40_AUTONOMOUS_DEV_VM.md)。
+
+**目录**：见 [架构](04_ARCHITECTURE.md) 第 10 节。
+
+**常用命令**：
+
+```bash
+python scripts/verify.py --profile docs|reference|design|prototype|db|manifest
+python scripts/gen_docs.py            # 改了合同之后重新生成文档里的表格
+python scripts/gen_docs.py --check    # 只检查，不写文件
+node design/command-core.test.mjs     # 命令核心的 JavaScript 实现过向量
+```
+
+**代码生成**：接口类型由 `contracts/openapi.yaml` 生成；命令菜单与枚举显示名由 `contracts/commands.json`、`contracts/enums.json` 生成；文案由 `contracts/i18n/` 提供。这些生成物不手改。
+
+**提交**：一个任务一个或几个原子提交；提交信息带任务编号；改了合同的提交带决定记录编号。

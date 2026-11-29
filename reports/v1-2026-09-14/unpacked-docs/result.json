@@ -1,0 +1,20 @@
+{
+  "run_id": "unpacked-docs",
+  "profile": "docs",
+  "started_at": "2026-09-14T10:43:43.231672+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "PASS",
+  "exit_code": 0,
+  "command": [
+    "/opt/pyvenv/bin/python",
+    "-m",
+    "pytest",
+    "validation/test_contracts.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--junitxml=/mnt/data/techvault-clean-check/techvault-devkit/reports/unpacked-docs/junit.xml"
+  ],
+  "duration_seconds": 3.134
+}

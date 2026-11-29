@@ -1,0 +1,150 @@
+{
+  "type": "object",
+  "properties": {
+    "raw_input": {
+      "type": "string"
+    },
+    "explicit_tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      },
+      "maxItems": 20
+    },
+    "suggested_tags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "evidence_start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evidence_end": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "value",
+          "confidence",
+          "evidence_start",
+          "evidence_end"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 10
+    },
+    "user_note": {
+      "type": "string"
+    },
+    "resource_urls": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "format": "uri"
+      },
+      "maxItems": 200
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "single",
+        "batch",
+        "ambiguous"
+      ]
+    },
+    "needs_confirmation": {
+      "type": "boolean"
+    },
+    "command": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "open_source",
+        "web",
+        "document",
+        "memo",
+        "remind",
+        "later",
+        "encrypt",
+        "import",
+        "search",
+        "ask",
+        "urls",
+        "top",
+        "recent",
+        "discover",
+        "review",
+        null
+      ],
+      "description": "用户使用的斜杠命令；由确定性解析填写，模型不得改动。"
+    },
+    "type_hint": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "project",
+        "article",
+        "website",
+        "document",
+        "note",
+        "image",
+        null
+      ]
+    },
+    "subtype": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "memo",
+        "snippet",
+        "bookmark",
+        "video",
+        null
+      ]
+    },
+    "output_locale": {
+      "type": "string",
+      "enum": [
+        "zh-CN",
+        "en"
+      ],
+      "description": "建议标签与简介使用的语言。"
+    }
+  },
+  "required": [
+    "raw_input",
+    "explicit_tags",
+    "suggested_tags",
+    "user_note",
+    "resource_urls",
+    "scope",
+    "needs_confirmation",
+    "command",
+    "type_hint",
+    "subtype",
+    "output_locale"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "混合输入的意图。链接、#标签、命令由确定性解析得到；模型只补充 suggested_tags 与 scope 判断。密文不进入本流程。"
+}

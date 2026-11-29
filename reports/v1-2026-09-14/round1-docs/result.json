@@ -1,0 +1,20 @@
+{
+  "run_id": "round1-docs",
+  "profile": "docs",
+  "started_at": "2026-09-14T10:34:30.631488+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "FAIL",
+  "exit_code": 1,
+  "command": [
+    "/opt/pyvenv/bin/python",
+    "-m",
+    "pytest",
+    "validation/test_contracts.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--junitxml=/mnt/data/techvault-devkit/reports/round1-docs/junit.xml"
+  ],
+  "duration_seconds": 4.107
+}

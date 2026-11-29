@@ -1,0 +1,347 @@
+{
+  "version": "2.1",
+  "date": "2026-11-24",
+  "note": "锁定的产品与架构决策。修改任何一条都需要用户明确批准，并新增 ADR、同步受影响的文档/合同/测试。",
+  "decisions": [
+    {
+      "id": "D01",
+      "title": "独立代码库",
+      "statement": "知藏是独立代码库。可以参考 Karakeep 的功能与交互，不得复制或改写其源码，不得以 fork 为起点。",
+      "rationale": "Karakeep 为 AGPL-3.0；用户决定保留自选许可证的余地。",
+      "documents": [
+        "docs/00_PRODUCT_CHARTER.md",
+        "docs/26_ADR.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D02",
+      "title": "技术栈",
+      "statement": "后端 Python 3.12 + FastAPI + Pydantic + SQLAlchemy/Alembic；数据库 PostgreSQL 17 + pgvector + pg_trgm；前端 React + TypeScript + Vite；浏览器扩展 WebExtension（Firefox、Chromium）。",
+      "rationale": "与 1.0 规格一致，接口合同与建表脚本可直接沿用。",
+      "documents": [
+        "docs/04_ARCHITECTURE.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D03",
+      "title": "模块化单体",
+      "statement": "API 与 worker 同仓库、同领域模型、分进程运行；任务队列用 PostgreSQL 表加 SKIP LOCKED 与租约。V1 不引入 Redis、独立向量库、消息队列、图数据库、微服务。",
+      "rationale": "一个人维护；一个数据库要备份。",
+      "documents": [
+        "docs/04_ARCHITECTURE.md",
+        "docs/16_BACKEND_JOBS.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D04",
+      "title": "单输入框",
+      "statement": "首页只有一个输入框（命令栏），存入、搜索、提问、备忘、加密都从这里发起。不存在与之并列的第二个主入口。浏览器扩展的快捷键调出的是同一个输入框。",
+      "rationale": "用户明确要求；1.0 的“收藏按钮＋搜索框”两入口作废。",
+      "documents": [
+        "docs/14_UI_UX.md",
+        "docs/31_COMMAND_BAR.md"
+      ],
+      "stale_phrases": [
+        "一个收藏入口，一个搜索入口",
+        "一个收藏入口、一个搜索入口",
+        "两个入口，不是两套系统",
+        "「＋收藏」按钮"
+      ],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D05",
+      "title": "斜杠命令注册表",
+      "statement": "共 15 个斜杠命令，唯一事实源是 contracts/commands.json。每个命令可用中文名、拼音首字母、全拼、英文名调出，常用命令另有单字母。前后端与扩展都从注册表生成命令菜单，不得各写一份。",
+      "rationale": "用户指定命令与别名；注册表防止三端漂移。",
+      "documents": [
+        "docs/31_COMMAND_BAR.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D06",
+      "title": "自动识别规则",
+      "statement": "不带命令时按固定规则识别模式：命中自动加密规则为加密；带文件、图片或链接为存入；单行且以问号结尾为提问；多行或超过 120 个字符为存入；其余短文本为搜索。规则是确定性的，不调用模型。",
+      "rationale": "判错代价不对称，规则固定才能形成肌肉记忆；可执行规格见测试向量。",
+      "documents": [
+        "docs/31_COMMAND_BAR.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D07",
+      "title": "界面用词与内部类型",
+      "statement": "界面“笔记”对应内部 document；界面“备忘”“片段”对应内部 note（subtype=memo|snippet）；“网页”=article；“网址”=website（subtype=bookmark，视频为 subtype=video）；“开源”=project；另有 image 与 secret。",
+      "rationale": "1.0 的 note 语义与用户口中的“笔记”相反，必须显式对照。",
+      "documents": [
+        "docs/06_DATABASE.md",
+        "docs/02_FUNCTIONAL_SPEC.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D08",
+      "title": "待看与提醒各管各的",
+      "statement": "待看是内容上的一个状态：只有“未看”“已看”两种，用 resources.read_later_at 与 read_later_done_at 表示，不带提醒。提醒是独立的一类记录（reminders 表）：一个时间加一段文字，只通过 /提醒 命令或提醒页创建，不挂在任何内容上。备忘不带提醒功能。三者互不依赖。",
+      "rationale": "用户明确要求功能分工清楚、不要杂合：已经有提醒命令，待看与备忘就不再带提醒。",
+      "documents": [
+        "docs/33_REMINDERS_READ_LATER.md"
+      ],
+      "stale_phrases": [
+        "可以挂在任何资源上的属性",
+        "可以挂在任何内容上的属性",
+        "提醒我</button>",
+        "提醒也可以挂在已有内容上",
+        "“待看”与“提醒我”开关",
+        "挂在密文上的提醒",
+        "提醒与待看是属性"
+      ],
+      "locked_in": "2.0",
+      "revised_in": "2.1"
+    },
+    {
+      "id": "D09",
+      "title": "视频只存元数据",
+      "statement": "视频链接只保存链接、标题、简介，不下载视频，不做转写。",
+      "rationale": "用户决定。",
+      "documents": [
+        "docs/09_INGESTION_PIPELINE.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D10",
+      "title": "正文四层",
+      "statement": "原件、抽取、清洁正文（Canonical AST）、AI 派生四层分离。AST 是清洁正文的唯一事实源；AI 只能提出白名单内的结构操作，不得改写正文。",
+      "rationale": "保真、可追溯、引用可定位。",
+      "documents": [
+        "docs/10_CONTENT_READER.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D11",
+      "title": "代码块归一化",
+      "statement": "正文提取之前先做代码块归一化：识别容器、去行号与装饰、还原换行与缩进、标注语言、冻结。冻结块的任何字符不得被后续清洗或模型改动。",
+      "rationale": "用户指出抓取后代码错乱是高频问题。",
+      "documents": [
+        "docs/36_CODE_BLOCK_FIDELITY.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D12",
+      "title": "保险箱加密",
+      "statement": "保险箱内容在客户端加密，服务器只保存密文。信封：随机数据密钥用 AES-256-GCM 加密内容，数据密钥用用户公钥（X25519 sealed box）封装；私钥由主密码经 Argon2id 派生的密钥包裹。存入不需要解锁，读取必须解锁。密文不进入任何模型、向量、全文索引。",
+      "rationale": "密码不得被第三方模型或服务器读取；公钥封装让任何入口都能存。",
+      "documents": [
+        "docs/32_VAULT_ENCRYPTION.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D13",
+      "title": "自动加密",
+      "statement": "短输入（不超过 5 行且不超过 300 个字符）命中密钥、账号密码、连接串、IP、邮箱规则时自动加密，不询问，可一键撤销。单独的 IP 或邮箱属于弱信号，默认也加密，用户设置可改为只提示。检测与标签生成全部在客户端用规则完成。",
+      "rationale": "用户明确要求自动加密。",
+      "documents": [
+        "docs/32_VAULT_ENCRYPTION.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D14",
+      "title": "三处模型与隐私策略",
+      "statement": "模型分三处：第三方云端大模型、云主机本机小模型（嵌入与重排）、用户内网大模型（经连接器）。每个资源有 ai_policy。默认值：project、article、website 为 remote_allowed；document、note、image 为 local_only；secret 恒为 disabled 且不可更改。",
+      "rationale": "用户决定云端与本地混合。",
+      "documents": [
+        "docs/12_AI_PROVIDERS_PROMPTS.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D15",
+      "title": "嵌入在云主机本机",
+      "statement": "嵌入与重排由云主机本机的小模型完成，向量固定 1024 维，一个工作区同一时刻只有一个 active 的 embedding profile。",
+      "rationale": "搜索不能依赖用户家里的机器是否开机；所有向量同一模型。",
+      "documents": [
+        "docs/13_SEARCH_RECOMMENDATIONS.md",
+        "docs/06_DATABASE.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D16",
+      "title": "内网模型连接器",
+      "statement": "连接器运行在用户内网，只发起出站 HTTPS 长轮询，只调用配置中写定的一个模型地址，只接受 chat 能力请求。连接器离线时任务排队等待；对 local_only 内容绝不改发云端模型。",
+      "rationale": "不给内网开端口；云端被攻破也不能当跳板。",
+      "documents": [
+        "docs/34_MODEL_CONNECTOR.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D17",
+      "title": "多用户地基",
+      "statement": "数据从第一次建表起按工作区行级隔离。V1 为邀请制：实例管理员创建邀请，用户注册后获得自己的工作区。开放注册、计费、单点登录属于 V1.1 以后。",
+      "rationale": "用户决定将来产品化。",
+      "documents": [
+        "docs/17_SECURITY_PRIVACY.md",
+        "docs/38_ADMIN_CONSOLE.md"
+      ],
+      "stale_phrases": [
+        "V1个人自托管单工作区",
+        "V1 UI 只展示一个默认工作区"
+      ],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D18",
+      "title": "境外云部署",
+      "statement": "部署在境外云服务器：Docker Compose，Caddy 反向代理提供 HTTPS，数据库只在内部网络，worker 无入站端口。抓取出站必须经过地址校验与出口限制。",
+      "rationale": "用户决定。",
+      "documents": [
+        "docs/21_DEPLOYMENT.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D19",
+      "title": "中英文双语",
+      "statement": "界面提供简体中文与英文两套文案，从第一行界面代码起使用国际化目录（contracts/i18n）。检索支持中英文混合。AI 生成的简介与标签默认使用用户界面语言。",
+      "rationale": "网站主要面向中英文用户。",
+      "documents": [
+        "docs/37_I18N.md"
+      ],
+      "stale_phrases": [
+        "默认中文 UI；英文代码"
+      ],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D20",
+      "title": "浏览器扩展",
+      "statement": "扩展提供四种收藏动作（文章、网址、图片、选中内容），支持在弹出的输入框中粘贴或拖入剪贴板文字、图片、文件，并有全局快捷键调出与网页端相同的命令栏。先支持 Firefox 与 Chromium。",
+      "rationale": "用户明确要求。",
+      "documents": [
+        "docs/15_FRONTEND_EXTENSION.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D21",
+      "title": "接口与 MCP",
+      "statement": "REST 优先，机器合同为 contracts/openapi.yaml。V1 提供本地 stdio MCP 薄适配，协议基线 2026-07-28。远程 MCP（Streamable HTTP 加授权）属于 V1.1。",
+      "rationale": "部署在云端但先保证本地 AI 工具可接入。",
+      "documents": [
+        "docs/08_MCP_INTEGRATION.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D22",
+      "title": "发现与收藏分离",
+      "statement": "文章中提到的项目默认进入发现库（library_state=discovered），不自动收藏；/开源 命令显式要求时才全部收藏。",
+      "rationale": "主库不被污染。",
+      "documents": [
+        "docs/09_INGESTION_PIPELINE.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D23",
+      "title": "导入",
+      "statement": "网页端 /导入 支持文件与文件夹；大目录用命令行工具分批、断点续传导入。支持 Obsidian 仓库、印象笔记导出目录、浏览器书签文件、链接清单。Markdown 引用的本地图片随文档上传并改写引用。",
+      "rationale": "用户明确要求。",
+      "documents": [
+        "docs/35_IMPORT_CLI.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D24",
+      "title": "设计系统与产品名",
+      "statement": "design/tokens.css 与 contracts/design-tokens.json 是视觉事实源；design/ 下的三个可用原型（网页端、浏览器扩展、管理后台，清单见 design/pages.json）是界面与交互的验收基准。实现的界面必须使用同一套令牌，结构、文案与操作结果以原型为准。产品全名是“知藏 — AI 智能知识收藏系统”，界面标题与文档标题都这样写；首页口号是“随手存，随时找。”",
+      "rationale": "防止界面实现走样。2.1：用户要求界面必须是能用的、功能做完整的，并指定了产品全名，否定了原来的口号。",
+      "documents": [
+        "docs/39_DESIGN_SYSTEM.md"
+      ],
+      "stale_phrases": [
+        "29 个高保真页面",
+        "存进去，找得到",
+        "Put it in. Find it again"
+      ],
+      "locked_in": "2.0",
+      "revised_in": "2.1"
+    },
+    {
+      "id": "D25",
+      "title": "自主开发边界",
+      "statement": "开发由 AI 编程代理在专用虚拟机内以全自动模式执行。虚拟机内不放生产凭据与真实私人数据；代理只能推送到工作分支；合并与部署由人完成；里程碑检查点由 .ai/checkpoints.json 控制。",
+      "rationale": "全自动模式下安全只能靠环境。",
+      "documents": [
+        "docs/40_AUTONOMOUS_DEV_VM.md",
+        "goal.md",
+        "AGENTS.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D26",
+      "title": "管理后台范围",
+      "statement": "V1 管理后台包含：总览、用户与邀请、工作区与用量配额、任务队列、模型与连接器、审计日志、系统设置。管理员只能看到运行元数据，看不到任何工作区的正文、备注与保险箱内容。",
+      "rationale": "用户要求功能完善的后台；隐私边界必须写死。",
+      "documents": [
+        "docs/38_ADMIN_CONSOLE.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D27",
+      "title": "提醒通知通道",
+      "statement": "提醒通过应用内通知、邮件、用户配置的 webhook（机器人回调地址）发送。浏览器推送为可选增强，不作为 V1 验收条件。",
+      "rationale": "国内网络下浏览器推送可靠性未验证。",
+      "documents": [
+        "docs/33_REMINDERS_READ_LATER.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    },
+    {
+      "id": "D28",
+      "title": "范围冻结",
+      "statement": "V1 范围以 contracts/requirements.json 中 release=V1 的条目为准。开发中发现的新想法记入 tasks/IDEAS.md，不得直接实现。",
+      "rationale": "防止长任务范围蔓延。",
+      "documents": [
+        "goal.md"
+      ],
+      "stale_phrases": [],
+      "locked_in": "2.0"
+    }
+  ]
+}

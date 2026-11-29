@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "title": "合成保真样例",
+  "language": "zh-CN",
+  "source": {
+    "kind": "manual",
+    "url": null,
+    "captured_at": "2026-09-14T09:00:00Z"
+  },
+  "blocks": [
+    {
+      "id": "b_intro",
+      "type": "paragraph",
+      "text": "原文保留，AI摘要另存。",
+      "attrs": {},
+      "children": [],
+      "origin": {
+        "locator": "article p:nth-of-type(1)"
+      },
+      "content_hash": "32eb0bf588b80c0c4fe2fffc7485e0a42dd3b20862363666ae4628ea42a21318"
+    },
+    {
+      "id": "b_code",
+      "type": "code",
+      "text": "print(1)\n",
+      "attrs": {
+        "raw_code": "print(1)\n",
+        "language": "python"
+      },
+      "children": [],
+      "origin": {
+        "locator": "article pre"
+      },
+      "content_hash": "34b10d16178462c68cd6f4cae65d381230ebd9176b64b7eb2db4afd41f6f78b3"
+    },
+    {
+      "id": "b_image",
+      "type": "image",
+      "text": "",
+      "attrs": {
+        "image_state": "missing",
+        "artifact_id": null,
+        "alt": "示例架构图"
+      },
+      "children": [],
+      "origin": {
+        "locator": "article figure img"
+      },
+      "content_hash": "8f820f7009ea7433270f7d003d7bb78c54638d2ffceba369fa01ae3f5d6052e8"
+    }
+  ]
+}

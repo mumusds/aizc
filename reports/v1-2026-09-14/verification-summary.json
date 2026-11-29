@@ -1,0 +1,369 @@
+{
+  "scope": "documentation, contracts, offline reference and in-process HTTP probe only",
+  "product_release_eligible": false,
+  "rounds": [
+    {
+      "run_id": "final-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:42:55.039011+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/final-docs/junit.xml"
+      ],
+      "duration_seconds": 3.125,
+      "tests": 72,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "final-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:42:58.799199+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/final-reference/junit.xml"
+      ],
+      "duration_seconds": 3.555,
+      "tests": 97,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "release-preflight",
+      "profile": "release",
+      "started_at": "2026-09-14T10:37:59.542533+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "BLOCKED",
+      "release_eligible": false,
+      "blocking_items": [
+        {
+          "gate": "G1",
+          "missing_path": "package.json"
+        },
+        {
+          "gate": "G1",
+          "missing_path": "uv.lock"
+        },
+        {
+          "gate": "G2",
+          "missing_path": "tests/unit"
+        },
+        {
+          "gate": "G2",
+          "missing_path": "tests/contract"
+        },
+        {
+          "gate": "G3",
+          "missing_path": "tests/integration"
+        },
+        {
+          "gate": "G4",
+          "missing_path": "tests/e2e"
+        },
+        {
+          "gate": "G4",
+          "missing_path": "package.json"
+        },
+        {
+          "gate": "G5",
+          "missing_path": "tests/evaluation"
+        },
+        {
+          "gate": "G6",
+          "missing_path": "tests/security"
+        },
+        {
+          "gate": "G7",
+          "missing_path": "tests/performance"
+        },
+        {
+          "gate": "G7",
+          "missing_path": "package.json"
+        },
+        {
+          "gate": "G8",
+          "missing_path": "tests/operations"
+        },
+        {
+          "gate": "G9",
+          "missing_path": "scripts/audit_release.py"
+        },
+        {
+          "gate": "G9",
+          "missing_path": "reports/runtime/independent-audit.json"
+        },
+        {
+          "gate": "G5",
+          "reason": "live test approval absent"
+        }
+      ],
+      "exit_code": 2,
+      "duration_seconds": 0.0,
+      "tests": 0,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round1-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:34:30.631488+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "FAIL",
+      "exit_code": 1,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round1-docs/junit.xml"
+      ],
+      "duration_seconds": 4.107,
+      "tests": 61,
+      "failures": 2,
+      "skipped": 0
+    },
+    {
+      "run_id": "round1-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:34:35.349882+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round1-reference/junit.xml"
+      ],
+      "duration_seconds": 3.676,
+      "tests": 90,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round2-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:36:44.716978+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round2-docs/junit.xml"
+      ],
+      "duration_seconds": 3.454,
+      "tests": 66,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round2-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:36:48.803311+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "FAIL",
+      "exit_code": 1,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round2-reference/junit.xml"
+      ],
+      "duration_seconds": 3.675,
+      "tests": 93,
+      "failures": 3,
+      "skipped": 0
+    },
+    {
+      "run_id": "round3-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:37:51.003104+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round3-docs/junit.xml"
+      ],
+      "duration_seconds": 3.498,
+      "tests": 69,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round3-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:37:55.316400+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round3-reference/junit.xml"
+      ],
+      "duration_seconds": 3.602,
+      "tests": 95,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round4-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:40:13.522473+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round4-docs/junit.xml"
+      ],
+      "duration_seconds": 3.515,
+      "tests": 72,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "round4-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:40:17.783936+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-devkit/reports/round4-reference/junit.xml"
+      ],
+      "duration_seconds": 3.932,
+      "tests": 97,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "unpacked-docs",
+      "profile": "docs",
+      "started_at": "2026-09-14T10:43:43.231672+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-clean-check/techvault-devkit/reports/unpacked-docs/junit.xml"
+      ],
+      "duration_seconds": 3.134,
+      "tests": 72,
+      "failures": 0,
+      "skipped": 0
+    },
+    {
+      "run_id": "unpacked-reference",
+      "profile": "reference",
+      "started_at": "2026-09-14T10:43:47.027875+00:00",
+      "python": "3.13.5",
+      "implementation": "documentation-kit validation, not product acceptance",
+      "status": "PASS",
+      "exit_code": 0,
+      "command": [
+        "/opt/pyvenv/bin/python",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_http_probe.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--junitxml=/mnt/data/techvault-clean-check/techvault-devkit/reports/unpacked-reference/junit.xml"
+      ],
+      "duration_seconds": 3.644,
+      "tests": 97,
+      "failures": 0,
+      "skipped": 0
+    }
+  ],
+  "latest_docs_tests": 72,
+  "latest_reference_tests": 97,
+  "latest_total_tests": 169,
+  "production_tests": "NOT_RUN",
+  "clean_extraction_verified": true
+}

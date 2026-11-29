@@ -1,0 +1,686 @@
+{
+  "version": "2.0",
+  "note": "视觉事实源（决定 D24）。design/tokens.css 由同一份数据生成。色相的 soft 值是该色相按 soft_ratio 混入 bg-raised 的结果。",
+  "palette": {
+    "藏青": "#1F3A6E",
+    "玄": "#0B1020",
+    "月白": "#F2F5FA",
+    "天青": "#56C8E6",
+    "琥珀": "#F0B354",
+    "胭脂": "#F58495"
+  },
+  "constants": {
+    "brand": "#1F3A6E",
+    "brand-on": "#F2F5FA",
+    "font-sans": "-apple-system, BlinkMacSystemFont, \"Segoe UI Variable\", \"Segoe UI\", Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei UI\", \"Noto Sans CJK SC\", \"Source Han Sans SC\", sans-serif",
+    "font-serif": "\"Source Han Serif SC\", \"Noto Serif CJK SC\", \"Songti SC\", STSong, SimSun, Georgia, serif",
+    "font-mono": "\"JetBrains Mono\", \"SF Mono\", \"Cascadia Code\", Menlo, Consolas, \"DejaVu Sans Mono\", \"Noto Sans Mono CJK SC\", monospace",
+    "fs-xs": "12px",
+    "fs-sm": "13px",
+    "fs-md": "14px",
+    "fs-lg": "16px",
+    "fs-xl": "20px",
+    "fs-2xl": "28px",
+    "fs-3xl": "40px",
+    "lh-tight": "1.3",
+    "lh-ui": "1.5",
+    "lh-read": "1.85",
+    "s-1": "4px",
+    "s-2": "8px",
+    "s-3": "12px",
+    "s-4": "16px",
+    "s-5": "24px",
+    "s-6": "32px",
+    "s-7": "48px",
+    "s-8": "64px",
+    "r-chip": "6px",
+    "r-control": "8px",
+    "r-panel": "10px",
+    "r-bar": "14px",
+    "rail-w": "72px",
+    "statusbar-h": "30px",
+    "bar-max": "760px",
+    "reader-max": "720px",
+    "panel-w": "340px",
+    "dur-fast": "120ms",
+    "dur": "200ms",
+    "ease": "cubic-bezier(.2,.7,.2,1)"
+  },
+  "themes": {
+    "dark": {
+      "bg": "#0B1020",
+      "bg-raised": "#121A2E",
+      "bg-sunken": "#070B17",
+      "bg-hover": "#1A2440",
+      "line": "#202B46",
+      "line-strong": "#33426A",
+      "text": "#E8EDF7",
+      "text-2": "#AAB5CD",
+      "text-3": "#8090B0",
+      "brand-ink": "#DCE6FA",
+      "accent": "#56C8E6",
+      "accent-contrast": "#06202A",
+      "focus": "#56C8E6",
+      "hue-blue": "#7FAAFF",
+      "hue-blue-soft": "#23314F",
+      "hue-cyan": "#56C8E6",
+      "hue-cyan-soft": "#1D364B",
+      "hue-violet": "#AC9EFF",
+      "hue-violet-soft": "#2B2F4F",
+      "hue-green": "#5FD0A0",
+      "hue-green-soft": "#1E3740",
+      "hue-amber": "#F0B354",
+      "hue-amber-soft": "#363234",
+      "hue-rose": "#F58495",
+      "hue-rose-soft": "#362B3E",
+      "hue-slate": "#A3AFC8",
+      "hue-slate-soft": "#293247"
+    },
+    "light": {
+      "bg": "#F2F5FA",
+      "bg-raised": "#FFFFFF",
+      "bg-sunken": "#E8EDF5",
+      "bg-hover": "#E2E8F2",
+      "line": "#D3DBE8",
+      "line-strong": "#A3B0C7",
+      "text": "#0F1A30",
+      "text-2": "#414E67",
+      "text-3": "#586580",
+      "brand-ink": "#1F3A6E",
+      "accent": "#1F3A6E",
+      "accent-contrast": "#FFFFFF",
+      "focus": "#1E6FD0",
+      "hue-blue": "#1F52C4",
+      "hue-blue-soft": "#E6ECF9",
+      "hue-cyan": "#086F8A",
+      "hue-cyan-soft": "#E4EFF2",
+      "hue-violet": "#5740C4",
+      "hue-violet-soft": "#EDEAF9",
+      "hue-green": "#157048",
+      "hue-green-soft": "#E5EFEB",
+      "hue-amber": "#855400",
+      "hue-amber-soft": "#F2ECE3",
+      "hue-rose": "#B82D43",
+      "hue-rose-soft": "#F7E8EA",
+      "hue-slate": "#4C5870",
+      "hue-slate-soft": "#EBEDEF"
+    }
+  },
+  "aliases": {
+    "mode-save": "cyan",
+    "mode-search": "blue",
+    "mode-ask": "violet",
+    "mode-memo": "green",
+    "mode-secret": "rose",
+    "mode-remind": "amber",
+    "mode-import": "cyan",
+    "mode-browse": "slate",
+    "type-project": "blue",
+    "type-article": "cyan",
+    "type-website": "slate",
+    "type-document": "violet",
+    "type-note": "green",
+    "type-image": "amber",
+    "type-secret": "rose",
+    "ok": "green",
+    "warn": "amber",
+    "danger": "rose",
+    "info": "blue"
+  },
+  "contrast_requirements": {
+    "text": 7,
+    "text-2": 4.5,
+    "text-3": 4.5,
+    "hue_as_text": 4.5,
+    "accent_text": 4.5,
+    "focus_ring": 3
+  },
+  "contrast_checks": [
+    {
+      "theme": "dark",
+      "fg": "text",
+      "bg": "bg",
+      "ratio": 16.13,
+      "min": 7
+    },
+    {
+      "theme": "dark",
+      "fg": "text-2",
+      "bg": "bg",
+      "ratio": 9.2,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text-3",
+      "bg": "bg",
+      "ratio": 5.89,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text",
+      "bg": "bg-raised",
+      "ratio": 14.75,
+      "min": 7
+    },
+    {
+      "theme": "dark",
+      "fg": "text-2",
+      "bg": "bg-raised",
+      "ratio": 8.41,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text-3",
+      "bg": "bg-raised",
+      "ratio": 5.39,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text",
+      "bg": "bg-sunken",
+      "ratio": 16.73,
+      "min": 7
+    },
+    {
+      "theme": "dark",
+      "fg": "text-2",
+      "bg": "bg-sunken",
+      "ratio": 9.54,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text-3",
+      "bg": "bg-sunken",
+      "ratio": 6.11,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text",
+      "bg": "bg-hover",
+      "ratio": 13.05,
+      "min": 7
+    },
+    {
+      "theme": "dark",
+      "fg": "text-2",
+      "bg": "bg-hover",
+      "ratio": 7.44,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "text-3",
+      "bg": "bg-hover",
+      "ratio": 4.77,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "accent-contrast",
+      "bg": "accent",
+      "ratio": 8.66,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "brand-ink",
+      "bg": "bg",
+      "ratio": 15.09,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-blue",
+      "bg": "bg",
+      "ratio": 8.2,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-blue",
+      "bg": "bg-raised",
+      "ratio": 7.5,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-blue",
+      "bg": "hue-blue-soft",
+      "ratio": 5.6,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-cyan",
+      "bg": "bg",
+      "ratio": 9.74,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-cyan",
+      "bg": "bg-raised",
+      "ratio": 8.9,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-cyan",
+      "bg": "hue-cyan-soft",
+      "ratio": 6.42,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-violet",
+      "bg": "bg",
+      "ratio": 8.19,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-violet",
+      "bg": "bg-raised",
+      "ratio": 7.49,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-violet",
+      "bg": "hue-violet-soft",
+      "ratio": 5.6,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-green",
+      "bg": "bg",
+      "ratio": 9.93,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-green",
+      "bg": "bg-raised",
+      "ratio": 9.08,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-green",
+      "bg": "hue-green-soft",
+      "ratio": 6.57,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-amber",
+      "bg": "bg",
+      "ratio": 10.17,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-amber",
+      "bg": "bg-raised",
+      "ratio": 9.3,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-amber",
+      "bg": "hue-amber-soft",
+      "ratio": 6.78,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-rose",
+      "bg": "bg",
+      "ratio": 7.77,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-rose",
+      "bg": "bg-raised",
+      "ratio": 7.1,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-rose",
+      "bg": "hue-rose-soft",
+      "ratio": 5.48,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-slate",
+      "bg": "bg",
+      "ratio": 8.59,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-slate",
+      "bg": "bg-raised",
+      "ratio": 7.85,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "hue-slate",
+      "bg": "hue-slate-soft",
+      "ratio": 5.8,
+      "min": 4.5
+    },
+    {
+      "theme": "dark",
+      "fg": "line-strong",
+      "bg": "bg",
+      "ratio": 1.92,
+      "min": 1.6
+    },
+    {
+      "theme": "dark",
+      "fg": "focus",
+      "bg": "bg",
+      "ratio": 9.74,
+      "min": 3
+    },
+    {
+      "theme": "dark",
+      "fg": "line-strong",
+      "bg": "bg-raised",
+      "ratio": 1.75,
+      "min": 1.6
+    },
+    {
+      "theme": "dark",
+      "fg": "focus",
+      "bg": "bg-raised",
+      "ratio": 8.9,
+      "min": 3
+    },
+    {
+      "theme": "light",
+      "fg": "text",
+      "bg": "bg",
+      "ratio": 15.87,
+      "min": 7
+    },
+    {
+      "theme": "light",
+      "fg": "text-2",
+      "bg": "bg",
+      "ratio": 7.65,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text-3",
+      "bg": "bg",
+      "ratio": 5.36,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text",
+      "bg": "bg-raised",
+      "ratio": 17.34,
+      "min": 7
+    },
+    {
+      "theme": "light",
+      "fg": "text-2",
+      "bg": "bg-raised",
+      "ratio": 8.37,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text-3",
+      "bg": "bg-raised",
+      "ratio": 5.85,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text",
+      "bg": "bg-sunken",
+      "ratio": 14.75,
+      "min": 7
+    },
+    {
+      "theme": "light",
+      "fg": "text-2",
+      "bg": "bg-sunken",
+      "ratio": 7.12,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text-3",
+      "bg": "bg-sunken",
+      "ratio": 4.98,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text",
+      "bg": "bg-hover",
+      "ratio": 14.09,
+      "min": 7
+    },
+    {
+      "theme": "light",
+      "fg": "text-2",
+      "bg": "bg-hover",
+      "ratio": 6.8,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "text-3",
+      "bg": "bg-hover",
+      "ratio": 4.75,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "accent-contrast",
+      "bg": "accent",
+      "ratio": 11.12,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "brand-ink",
+      "bg": "bg",
+      "ratio": 10.17,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-blue",
+      "bg": "bg",
+      "ratio": 6.28,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-blue",
+      "bg": "bg-raised",
+      "ratio": 6.86,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-blue",
+      "bg": "hue-blue-soft",
+      "ratio": 5.79,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-cyan",
+      "bg": "bg",
+      "ratio": 5.26,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-cyan",
+      "bg": "bg-raised",
+      "ratio": 5.75,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-cyan",
+      "bg": "hue-cyan-soft",
+      "ratio": 4.91,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-violet",
+      "bg": "bg",
+      "ratio": 6.55,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-violet",
+      "bg": "bg-raised",
+      "ratio": 7.15,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-violet",
+      "bg": "hue-violet-soft",
+      "ratio": 6.04,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-green",
+      "bg": "bg",
+      "ratio": 5.58,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-green",
+      "bg": "bg-raised",
+      "ratio": 6.1,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-green",
+      "bg": "hue-green-soft",
+      "ratio": 5.19,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-amber",
+      "bg": "bg",
+      "ratio": 5.88,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-amber",
+      "bg": "bg-raised",
+      "ratio": 6.43,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-amber",
+      "bg": "hue-amber-soft",
+      "ratio": 5.48,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-rose",
+      "bg": "bg",
+      "ratio": 5.5,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-rose",
+      "bg": "bg-raised",
+      "ratio": 6.01,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-rose",
+      "bg": "hue-rose-soft",
+      "ratio": 5.06,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-slate",
+      "bg": "bg",
+      "ratio": 6.54,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-slate",
+      "bg": "bg-raised",
+      "ratio": 7.15,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "hue-slate",
+      "bg": "hue-slate-soft",
+      "ratio": 6.09,
+      "min": 4.5
+    },
+    {
+      "theme": "light",
+      "fg": "line-strong",
+      "bg": "bg",
+      "ratio": 2.0,
+      "min": 1.9
+    },
+    {
+      "theme": "light",
+      "fg": "focus",
+      "bg": "bg",
+      "ratio": 4.53,
+      "min": 3
+    },
+    {
+      "theme": "light",
+      "fg": "line-strong",
+      "bg": "bg-raised",
+      "ratio": 2.19,
+      "min": 1.9
+    },
+    {
+      "theme": "light",
+      "fg": "focus",
+      "bg": "bg-raised",
+      "ratio": 4.95,
+      "min": 3
+    }
+  ]
+}

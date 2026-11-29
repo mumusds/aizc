@@ -1,0 +1,17 @@
+/* 扩展原型里那张“别人的网页”的样式。它故意不是知藏的界面，所以不用设计令牌，颜色写在这里。
+   知藏自己的组件样式在 ../app.css，只用令牌。 */
+.browser__page { --site-bg: #FFFFFF; --site-text: #23262B; --site-dim: #6B7280; --site-line: #E3E5E8; background: var(--site-bg); }
+[data-theme="dark"] .browser__page { --site-bg: #1C1D20; --site-text: #D4D6DA; --site-dim: #8D9199; --site-line: #303236; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .browser__page { --site-bg: #1C1D20; --site-text: #D4D6DA; --site-dim: #8D9199; --site-line: #303236; } }
+.site { max-width: 680px; margin: 0 auto; padding: 28px 32px 80px; color: var(--site-text); font: 16px/1.8 Georgia, "Songti SC", "Noto Serif CJK SC", serif; }
+.site__nav { display: flex; justify-content: space-between; padding-bottom: 12px; margin-bottom: 28px; border-bottom: 1px solid var(--site-line); font: 13px/1.5 var(--font-sans); color: var(--site-dim); }
+.site__nav b { color: var(--site-text); }
+.site h1 { margin: 0 0 6px; font-size: 30px; line-height: 1.3; font-weight: 700; }
+.site__meta { margin: 0 0 24px; color: var(--site-dim); font: 13px/1.5 var(--font-sans); }
+.site p { margin: 0 0 18px; }
+.site ::selection { background: #FFE08A; color: #23262B; }
+.site__fig { margin: 0 0 22px; padding: 14px; border: 1px solid var(--site-line); border-radius: 6px; color: var(--site-dim); }
+.site__fig svg { display: block; width: 100%; height: auto; }
+.site__fig figcaption { margin-top: 8px; font: 13px/1.5 var(--font-sans); text-align: center; }
+.site__fig.is-pick { cursor: crosshair; outline: 2px dashed var(--accent); outline-offset: 3px; }
+.site__fig.is-pick:hover, .site__fig.is-pick:focus-visible { outline-style: solid; background: var(--accent-soft); }

@@ -1,0 +1,549 @@
+{
+  "version": "2.1",
+  "note": "界面清单。2.1 起每个界面是可用原型里的一个路由：打开 design/<file>#<route>，加 ?theme=dark|light 与 ?lang=zh|en 可以指定主题与语言，加 ?fresh=1 用演示数据重新开始。实现界面时逐页对照；validation/test_design.py 检查截图与需求编号，validation/test_prototype.py 在浏览器里实际操作。variant_of 标出的是变体，不计入页面总数。",
+  "url_template": "design/{file}?theme={theme}&lang={lang}#{route}",
+  "pages": [
+    {
+      "id": "w01-home",
+      "title": "首页",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R001",
+        "R037",
+        "R045",
+        "R061"
+      ],
+      "description": "全名“知藏 — AI 智能知识收藏系统”与一句话口号；一个命令栏；五个可以点的示例；最近存入。命令栏按输入内容自动切换存入、搜索、提问、加密。"
+    },
+    {
+      "id": "w02-command-menu",
+      "title": "斜杠命令菜单",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home?demo=menu",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R038",
+        "R061"
+      ],
+      "description": "输入 / 列出全部 15 个命令，中文名、拼音、首字母、英文都能匹配；方向键移动，回车或 Tab 选中。"
+    },
+    {
+      "id": "w03-receipts",
+      "title": "存入回执",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home?demo=receipts",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R001",
+        "R003",
+        "R034",
+        "R035",
+        "R049",
+        "R061"
+      ],
+      "description": "每次操作留一条回执：存入并整理、已存在并合并、已加密、已设提醒、失败与原因。输入不会丢。"
+    },
+    {
+      "id": "w04-search",
+      "title": "搜索结果",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/search?q=向量",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R012",
+        "R013",
+        "R045"
+      ],
+      "description": "关键词高亮，按类型筛选；敏感输入期间不发起搜索。"
+    },
+    {
+      "id": "w05-ask",
+      "title": "问答",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/ask?q=pgvector 的索引怎么选",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R014",
+        "R053"
+      ],
+      "description": "回答只基于自己的收藏，每个结论带出处；找不到依据时直说。"
+    },
+    {
+      "id": "w06-library",
+      "title": "资料库",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/library",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R009",
+        "R024",
+        "R031",
+        "R048"
+      ],
+      "description": "全部收藏按类型、标签、状态筛选；多选后批量加标签、归档、删除；回收站可以恢复。"
+    },
+    {
+      "id": "w07-projects",
+      "title": "开源排行",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/projects",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R004",
+        "R017"
+      ],
+      "description": "开源项目按星数、近期增长、最近更新排序；数据缺失时写“未知”，不编造。"
+    },
+    {
+      "id": "w08-reader",
+      "title": "阅读页",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/item/r002",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R008",
+        "R023",
+        "R027",
+        "R034",
+        "R046"
+      ],
+      "description": "清洁正文与代码块原样保留；标签、备注、批注、相关内容；只有“待看”开关，没有提醒入口。"
+    },
+    {
+      "id": "w09-project",
+      "title": "项目详情",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/item/r001",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R004",
+        "R017"
+      ],
+      "description": "仓库的星数、语言、许可、最近更新与趋势，README 清洁版，提到它的文章。"
+    },
+    {
+      "id": "w10-vault",
+      "title": "保险箱",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/vault?demo=unlock",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R044",
+        "R045"
+      ],
+      "description": "密文列表只显示标签与种类；查看要先用主密码解锁；存入不需要解锁。原型用浏览器自带的加密真的加解密。"
+    },
+    {
+      "id": "w11-later",
+      "title": "待看",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/later",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R040"
+      ],
+      "description": "接下来准备看的东西，只有“未看”“已看”两个状态。这里没有时间，也没有提醒。"
+    },
+    {
+      "id": "w12-reminders",
+      "title": "提醒",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/reminders",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R041",
+        "R042"
+      ],
+      "description": "提醒是独立的一条：一个时间加一段文字，由 /提醒 或本页创建，不挂在收藏、备忘、待看上。"
+    },
+    {
+      "id": "w13-memos",
+      "title": "备忘",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/memos",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R043"
+      ],
+      "description": "随手记的短内容按天排列，可以修改、删除；片段单独一栏。备忘不带提醒。"
+    },
+    {
+      "id": "w14-links",
+      "title": "网址",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/links",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R039"
+      ],
+      "description": "只存链接、标题、简介的书签；可以把其他收藏的原始链接一起纳入查找。"
+    },
+    {
+      "id": "w15-discover",
+      "title": "发现",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/discover",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R010"
+      ],
+      "description": "文章里提到、但还没收藏的开源项目；逐个收藏或忽略，注明是从哪篇文章发现的。"
+    },
+    {
+      "id": "w16-review",
+      "title": "回顾",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/review",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R059"
+      ],
+      "description": "这一周存了什么、哪些还没看、一年前的今天存过什么。"
+    },
+    {
+      "id": "w17-import",
+      "title": "导入",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/import",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R049",
+        "R050"
+      ],
+      "description": "选择来源、扫描预览、执行、完成四步；支持文件夹、Obsidian、印象笔记、浏览器书签、链接清单；有导入记录。"
+    },
+    {
+      "id": "w18-settings",
+      "title": "设置",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/settings/models",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R018",
+        "R023",
+        "R029",
+        "R042",
+        "R052",
+        "R053",
+        "R054",
+        "R057",
+        "R058"
+      ],
+      "description": "九个分区：偏好、模型与连接器、隐私、通知、规则与订阅、令牌与会话、保险箱、用量、数据。图为“模型与连接器”。"
+    },
+    {
+      "id": "w19-auth",
+      "title": "登录与注册",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/login",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R025",
+        "R055"
+      ],
+      "description": "登录；凭邀请码注册。V1 没有开放注册，也没有自助找回密码。"
+    },
+    {
+      "id": "w20-mobile",
+      "title": "手机视图",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home",
+      "viewport": [
+        390,
+        844
+      ],
+      "requirements": [
+        "R008",
+        "R030"
+      ],
+      "description": "窄屏下导航移到底部，命令栏仍在首屏。"
+    },
+    {
+      "id": "e01-popup",
+      "title": "扩展弹窗",
+      "surface": "extension",
+      "file": "extension/index.html",
+      "route": "/popup",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R028",
+        "R051"
+      ],
+      "description": "当前页面的状态；收藏文章、网址、图片、选中内容四个动作；“收藏时放进待看”开关；小号命令栏。"
+    },
+    {
+      "id": "e02-overlay",
+      "title": "页面上的命令栏",
+      "surface": "extension",
+      "file": "extension/index.html",
+      "route": "/overlay",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R051"
+      ],
+      "description": "在任意网页按快捷键浮出，与网页端是同一个命令栏；搜索结果直接显示在浮层里。"
+    },
+    {
+      "id": "e03-capture",
+      "title": "采集回执",
+      "surface": "extension",
+      "file": "extension/index.html",
+      "route": "/capture",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R048",
+        "R051"
+      ],
+      "description": "每次收藏在页面角落给一条回执：服务器确认后才写“已存入”；断网时先排队，联网后续传。"
+    },
+    {
+      "id": "e04-options",
+      "title": "扩展选项",
+      "surface": "extension",
+      "file": "extension/index.html",
+      "route": "/options",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R028",
+        "R051"
+      ],
+      "description": "连接与令牌、快捷键录制、收藏默认行为、权限说明、本地队列。"
+    },
+    {
+      "id": "a01-overview",
+      "title": "总览",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/overview",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R056"
+      ],
+      "description": "用户、收藏、存储、云端用量四个数字；任务队列；需要处理的事项逐条可点。"
+    },
+    {
+      "id": "a02-users",
+      "title": "用户与邀请",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/users",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R055",
+        "R056"
+      ],
+      "description": "查找、停用、启用、设为管理员；邀请码只显示一次，可以撤销。不能停用最后一个管理员。"
+    },
+    {
+      "id": "a03-workspaces",
+      "title": "工作区与配额",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/workspaces?id=w012",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R056",
+        "R057"
+      ],
+      "description": "每个工作区的收藏数、存储、云端用量；逐项调整配额；停用工作区。"
+    },
+    {
+      "id": "a04-jobs",
+      "title": "任务队列",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/jobs",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R056"
+      ],
+      "description": "按状态、类型、工作区筛选；重试与取消都写入审计日志；任务里没有网址、标题与正文。"
+    },
+    {
+      "id": "a05-models",
+      "title": "模型与连接器",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/models",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R056"
+      ],
+      "description": "本机模型的健康状态；各工作区连接器是否在线；全实例是否允许第三方云端模型。"
+    },
+    {
+      "id": "a06-audit",
+      "title": "审计日志",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/audit",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R056"
+      ],
+      "description": "按动作、操作者、工作区、时间筛选；可导出 CSV；对象只有种类，没有内容。"
+    },
+    {
+      "id": "a07-settings",
+      "title": "系统设置",
+      "surface": "admin",
+      "file": "admin/index.html",
+      "route": "/settings",
+      "viewport": [
+        1440,
+        1000
+      ],
+      "requirements": [
+        "R056"
+      ],
+      "description": "注册方式、新工作区的默认配额、数据保留天数、公告。"
+    },
+    {
+      "id": "w01-home.en",
+      "title": "首页（英文界面）",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home",
+      "viewport": [
+        1440,
+        900
+      ],
+      "requirements": [
+        "R001",
+        "R037",
+        "R045",
+        "R061"
+      ],
+      "description": "英文界面：同一个页面加上 ?lang=en。用来检查较长文案下的版式。",
+      "lang": "en",
+      "variant_of": "w01-home"
+    },
+    {
+      "id": "w02-command-menu.en",
+      "title": "斜杠命令菜单（英文界面）",
+      "surface": "web",
+      "file": "web/index.html",
+      "route": "/home?demo=menu",
+      "viewport": [
+        1440,
+        1100
+      ],
+      "requirements": [
+        "R038",
+        "R061"
+      ],
+      "description": "英文界面：同一个页面加上 ?lang=en。用来检查较长文案下的版式。",
+      "lang": "en",
+      "variant_of": "w02-command-menu"
+    }
+  ]
+}

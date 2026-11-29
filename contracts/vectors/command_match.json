@@ -1,0 +1,253 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "match": [
+    {
+      "token": "",
+      "expect": [
+        "open_source",
+        "web",
+        "document",
+        "memo",
+        "remind",
+        "later",
+        "encrypt",
+        "import",
+        "search",
+        "ask",
+        "urls",
+        "top",
+        "recent",
+        "discover",
+        "review"
+      ]
+    },
+    {
+      "token": "w",
+      "expect": [
+        "ask",
+        "web",
+        "urls"
+      ]
+    },
+    {
+      "token": "g",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "ky",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "github",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "GitHub",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "开源",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "开",
+      "expect": [
+        "open_source"
+      ]
+    },
+    {
+      "token": "s",
+      "expect": [
+        "search",
+        "encrypt"
+      ]
+    },
+    {
+      "token": "wy",
+      "expect": [
+        "web"
+      ]
+    },
+    {
+      "token": "wz",
+      "expect": [
+        "urls"
+      ]
+    },
+    {
+      "token": "wang",
+      "expect": [
+        "web",
+        "urls"
+      ]
+    },
+    {
+      "token": "网",
+      "expect": [
+        "web",
+        "urls"
+      ]
+    },
+    {
+      "token": "r",
+      "expect": [
+        "remind",
+        "open_source",
+        "top",
+        "recent",
+        "review"
+      ]
+    },
+    {
+      "token": "d",
+      "expect": [
+        "document",
+        "later",
+        "import",
+        "discover"
+      ]
+    },
+    {
+      "token": "dk",
+      "expect": [
+        "later"
+      ]
+    },
+    {
+      "token": "tx",
+      "expect": [
+        "remind"
+      ]
+    },
+    {
+      "token": "jm",
+      "expect": [
+        "encrypt"
+      ]
+    },
+    {
+      "token": "n",
+      "expect": [
+        "document"
+      ]
+    },
+    {
+      "token": "m",
+      "expect": [
+        "memo"
+      ]
+    },
+    {
+      "token": "l",
+      "expect": [
+        "later",
+        "urls"
+      ]
+    },
+    {
+      "token": "u",
+      "expect": [
+        "urls"
+      ]
+    },
+    {
+      "token": "i",
+      "expect": [
+        "import"
+      ]
+    },
+    {
+      "token": "q",
+      "expect": [
+        "ask"
+      ]
+    },
+    {
+      "token": "ｓ",
+      "expect": [
+        "search",
+        "encrypt"
+      ],
+      "why": "全角字母先做 NFKC 归一化"
+    },
+    {
+      "token": "zzz",
+      "expect": []
+    }
+  ],
+  "parse": [
+    {
+      "input": "/开源 https://github.com/a/b",
+      "command": "open_source",
+      "unknown": false,
+      "rest": "https://github.com/a/b"
+    },
+    {
+      "input": "/g https://github.com/a/b 做 RAG 用",
+      "command": "open_source",
+      "unknown": false,
+      "rest": "https://github.com/a/b 做 RAG 用"
+    },
+    {
+      "input": "/s 向量数据库",
+      "command": "search",
+      "unknown": false,
+      "rest": "向量数据库"
+    },
+    {
+      "input": "/w 我存过哪些向量数据库的对比",
+      "command": "ask",
+      "unknown": false,
+      "rest": "我存过哪些向量数据库的对比"
+    },
+    {
+      "input": "/待看",
+      "command": "later",
+      "unknown": false,
+      "rest": ""
+    },
+    {
+      "input": "/gith https://github.com/a/b",
+      "command": "open_source",
+      "unknown": false,
+      "rest": "https://github.com/a/b",
+      "why": "前缀唯一，空格选中第一候选"
+    },
+    {
+      "input": "/备忘 买牛奶\n周末去超市",
+      "command": "memo",
+      "unknown": false,
+      "rest": "买牛奶\n周末去超市"
+    },
+    {
+      "input": "/usr/bin/python 的位置",
+      "command": null,
+      "unknown": true,
+      "rest": "/usr/bin/python 的位置",
+      "why": "无匹配命令，整段按普通文本处理"
+    },
+    {
+      "input": "/",
+      "command": null,
+      "unknown": false,
+      "rest": ""
+    },
+    {
+      "input": "路径是 /s 开头",
+      "command": null,
+      "unknown": false,
+      "rest": "路径是 /s 开头",
+      "why": "命令必须在开头"
+    }
+  ]
+}

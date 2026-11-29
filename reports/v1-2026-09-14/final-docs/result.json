@@ -1,0 +1,20 @@
+{
+  "run_id": "final-docs",
+  "profile": "docs",
+  "started_at": "2026-09-14T10:42:55.039011+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "PASS",
+  "exit_code": 0,
+  "command": [
+    "/opt/pyvenv/bin/python",
+    "-m",
+    "pytest",
+    "validation/test_contracts.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--junitxml=/mnt/data/techvault-devkit/reports/final-docs/junit.xml"
+  ],
+  "duration_seconds": 3.125
+}

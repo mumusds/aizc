@@ -1,0 +1,59 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "cases": [
+    {
+      "kind": "github",
+      "text": "RAG 框架 https://github.com/a/rag\n- 向量库：https://github.com/b/vec\n\n## 代理\nhttps://github.com/c/agent\nhttps://github.com/d/tools/tree/main/src\n\nhttps://example.com/not-a-repo 这不是仓库\nhttps://github.com/a/rag 重复",
+      "expect": [
+        {
+          "url": "https://github.com/a/rag",
+          "note": "RAG 框架"
+        },
+        {
+          "url": "https://github.com/b/vec",
+          "note": "向量库"
+        },
+        {
+          "url": "https://github.com/c/agent",
+          "note": "代理"
+        },
+        {
+          "url": "https://github.com/d/tools",
+          "note": "代理"
+        }
+      ]
+    },
+    {
+      "kind": "github",
+      "text": "1. [LangChain 替代](https://github.com/x/y) 轻量\n2. git@github.com:m/n.git 内部镜像",
+      "expect": [
+        {
+          "url": "https://github.com/x/y",
+          "note": "LangChain 替代 轻量"
+        },
+        {
+          "url": "https://github.com/m/n",
+          "note": "内部镜像"
+        }
+      ]
+    },
+    {
+      "kind": "any",
+      "text": "数据库调优\nhttps://example.com/pg-tuning\nhttps://mp.weixin.qq.com/s/abc\n\nhttps://example.com/solo",
+      "expect": [
+        {
+          "url": "https://example.com/pg-tuning",
+          "note": "数据库调优"
+        },
+        {
+          "url": "https://mp.weixin.qq.com/s/abc",
+          "note": "数据库调优"
+        },
+        {
+          "url": "https://example.com/solo",
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

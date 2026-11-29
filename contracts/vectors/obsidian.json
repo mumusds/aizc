@@ -1,0 +1,38 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "cases": [
+    {
+      "md": "---\ntags: [rag, 检索]\ncreated: 2025-01-02\n---\n# 标题\n\n正文提到 [[向量数据库]] 和 [[pgvector#安装|安装说明]]。 #数据库 #ai/agent\n\n![[架构图.png]]\n![示意](attachments/a%20b.png)\n![远程](https://example.com/x.png)\n\n```python\n# 不是标签 #not-a-tag\nx = \"[[不是双链]]\"\n```\n跳到[小节](#小节)",
+      "expect": {
+        "tags": [
+          "rag",
+          "检索",
+          "数据库",
+          "ai/agent"
+        ],
+        "wikilinks": [
+          "向量数据库",
+          "pgvector"
+        ],
+        "embeds": [
+          "架构图.png"
+        ],
+        "images": [
+          "attachments/a b.png"
+        ]
+      }
+    },
+    {
+      "md": "---\ntags:\n  - 读书\n  - \"#方法\"\n---\n没有其他内容 #123 ##不是标题也不是标签",
+      "expect": {
+        "tags": [
+          "读书",
+          "方法"
+        ],
+        "wikilinks": [],
+        "embeds": [],
+        "images": []
+      }
+    }
+  ]
+}

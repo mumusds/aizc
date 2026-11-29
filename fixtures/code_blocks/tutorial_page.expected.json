@@ -1,0 +1,18 @@
+[
+  {
+    "language": "sql",
+    "code": "CREATE EXTENSION IF NOT EXISTS vector;\nCREATE TABLE items (\n  id bigserial PRIMARY KEY,\n  embedding vector(1024)\n);"
+  },
+  {
+    "language": "python",
+    "code": "import psycopg\n\ndef save(conn, vec):\n    with conn.cursor() as cur:\n        cur.execute(\"INSERT INTO items(embedding) VALUES (%s)\", (vec,))\n    return True"
+  },
+  {
+    "language": "sql",
+    "code": "SELECT id\nFROM items\nORDER BY embedding <=> $1 LIMIT 5;"
+  },
+  {
+    "language": null,
+    "code": "$ psql -d app\napp=# \\dx\n  vector | 0.8.0"
+  }
+]

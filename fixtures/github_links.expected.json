@@ -1,0 +1,18 @@
+[
+  {
+    "url": "https://github.com/example-org/vector-db",
+    "note": "向量数据库"
+  },
+  {
+    "url": "https://github.com/example-org/ann-bench",
+    "note": "基准测试"
+  },
+  {
+    "url": "https://github.com/example-user/tiny-agent",
+    "note": "轻量代理 适合学习"
+  },
+  {
+    "url": "https://github.com/example-user/toolbox",
+    "note": "代理框架"
+  }
+]

@@ -1,0 +1,124 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "now": "2026-11-23T10:00:00+08:00",
+  "now_weekday": "周一",
+  "cases": [
+    {
+      "input": "明天下午三点 续域名",
+      "remind_at": "2026-11-24T15:00:00+08:00",
+      "content": "续域名",
+      "in_past": false
+    },
+    {
+      "input": "2026-12-01 09:00 续域名",
+      "remind_at": "2026-12-01T09:00:00+08:00",
+      "content": "续域名",
+      "in_past": false
+    },
+    {
+      "input": "2026-12-01 03:30 凌晨发版",
+      "remind_at": "2026-12-01T03:30:00+08:00",
+      "content": "凌晨发版",
+      "in_past": false,
+      "why": "HH:MM 按字面，不套用下午推断"
+    },
+    {
+      "input": "12月1日 续域名",
+      "remind_at": "2026-12-01T09:00:00+08:00",
+      "content": "续域名",
+      "in_past": false,
+      "why": "只有日期默认 09:00"
+    },
+    {
+      "input": "明天 续域名",
+      "remind_at": "2026-11-24T09:00:00+08:00",
+      "content": "续域名",
+      "in_past": false
+    },
+    {
+      "input": "后天早上8点半 体检",
+      "remind_at": "2026-11-25T08:30:00+08:00",
+      "content": "体检",
+      "in_past": false
+    },
+    {
+      "input": "今晚 看论文",
+      "remind_at": "2026-11-23T20:00:00+08:00",
+      "content": "看论文",
+      "in_past": false
+    },
+    {
+      "input": "30分钟后 喝水",
+      "remind_at": "2026-11-23T10:30:00+08:00",
+      "content": "喝水",
+      "in_past": false
+    },
+    {
+      "input": "两小时后 开会",
+      "remind_at": "2026-11-23T12:00:00+08:00",
+      "content": "开会",
+      "in_past": false
+    },
+    {
+      "input": "周五 看这个项目",
+      "remind_at": "2026-11-27T09:00:00+08:00",
+      "content": "看这个项目",
+      "in_past": false
+    },
+    {
+      "input": "周一 9点 例会",
+      "remind_at": "2026-11-30T09:00:00+08:00",
+      "content": "例会",
+      "in_past": false,
+      "why": "今天是周一且 9 点已过，顺延到下周一"
+    },
+    {
+      "input": "下周三 晚上8点 复盘",
+      "remind_at": "2026-12-02T20:00:00+08:00",
+      "content": "复盘",
+      "in_past": false
+    },
+    {
+      "input": "3点 开会",
+      "remind_at": "2026-11-23T15:00:00+08:00",
+      "content": "开会",
+      "in_past": false,
+      "why": "无时段且钟点在 1 到 6 之间按下午"
+    },
+    {
+      "input": "今天 8点 交报告",
+      "remind_at": "2026-11-23T08:00:00+08:00",
+      "content": "交报告",
+      "in_past": true,
+      "why": "已过去的时刻原样返回并标记，由界面提示"
+    },
+    {
+      "input": "tomorrow 3pm renew domain",
+      "remind_at": "2026-11-24T15:00:00+08:00",
+      "content": "renew domain",
+      "in_past": false
+    },
+    {
+      "input": "in 2 hours call back",
+      "remind_at": "2026-11-23T12:00:00+08:00",
+      "content": "call back",
+      "in_past": false
+    },
+    {
+      "input": "next monday 9am standup",
+      "remind_at": "2026-11-30T09:00:00+08:00",
+      "content": "standup",
+      "in_past": false
+    },
+    {
+      "input": "续域名",
+      "remind_at": null,
+      "why": "没有时间表达，返回空，交给模型或让用户补时间"
+    },
+    {
+      "input": "每周一 9点 例会",
+      "remind_at": null,
+      "why": "重复提醒不在 V1 范围"
+    }
+  ]
+}

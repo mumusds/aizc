@@ -1,0 +1,840 @@
+[
+  {
+    "name": "mixed_capture",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "input_text": "#记忆 以后研究 memory https://github.com/example/agent",
+      "asset_ids": [],
+      "source_kind": "api",
+      "hints": {
+        "tags": [],
+        "note": null,
+        "category_ids": []
+      },
+      "options": {
+        "discovery_policy": "suggest",
+        "archive_policy": "clean_and_raw"
+      }
+    }
+  },
+  {
+    "name": "generated_article",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。",
+        "producer": "configured-model",
+        "source_resource_ids": []
+      }
+    }
+  },
+  {
+    "name": "empty_capture",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "api",
+      "input_text": "",
+      "asset_ids": []
+    }
+  },
+  {
+    "name": "typo_payload",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "api",
+      "input_text": "x",
+      "input_txt": "typo"
+    }
+  },
+  {
+    "name": "generated_wrong_source",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "generated_content": {
+        "title": "x",
+        "markdown": "text"
+      }
+    }
+  },
+  {
+    "name": "search",
+    "schema": "SearchRequest",
+    "valid": true,
+    "value": {
+      "query": "Agent memory",
+      "filters": {
+        "library_states": [
+          "saved"
+        ],
+        "types": [],
+        "tag_ids": [],
+        "category_ids": []
+      },
+      "mode": "hybrid",
+      "answer": false,
+      "limit": 10,
+      "cursor": null
+    }
+  },
+  {
+    "name": "search_deleted",
+    "schema": "SearchRequest",
+    "valid": false,
+    "value": {
+      "query": "x",
+      "filters": {
+        "library_states": [
+          "deleted"
+        ]
+      }
+    }
+  },
+  {
+    "name": "oversized_search_limit",
+    "schema": "SearchRequest",
+    "valid": false,
+    "value": {
+      "query": "x",
+      "limit": 1000
+    }
+  },
+  {
+    "name": "metadata_mass_assignment",
+    "schema": "ResourcePatch",
+    "valid": false,
+    "value": {
+      "stars": 999999
+    }
+  },
+  {
+    "name": "readonly_patch",
+    "schema": "ResourcePatch",
+    "valid": true,
+    "value": {
+      "user_note": "用户备注不被AI覆盖",
+      "is_favorite": true
+    }
+  },
+  {
+    "name": "receipt",
+    "schema": "IngestionReceipt",
+    "valid": true,
+    "value": {
+      "ingestion_id": "11111111-1111-4111-8111-111111111111",
+      "job_id": "22222222-2222-4222-8222-222222222222",
+      "status": "accepted",
+      "status_url": "/api/v1/ingestions/11111111-1111-4111-8111-111111111111"
+    }
+  },
+  {
+    "name": "initial_local_only_capture",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "私人笔记",
+      "options": {
+        "ai_policy": "local_only"
+      }
+    }
+  },
+  {
+    "name": "policy_change",
+    "schema": "ResourcePatch",
+    "valid": true,
+    "value": {
+      "ai_policy": "disabled"
+    }
+  },
+  {
+    "name": "unknown_policy",
+    "schema": "ResourcePatch",
+    "valid": false,
+    "value": {
+      "ai_policy": "send_everything"
+    }
+  },
+  {
+    "name": "command_open_source_with_link_file",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "asset_ids": [
+        "00000001-0000-4000-8000-000000000000"
+      ],
+      "command": "open_source",
+      "client": "web",
+      "hints": {
+        "type_hint": "project"
+      },
+      "options": {
+        "discovery_policy": "save",
+        "link_extract": "github"
+      }
+    }
+  },
+  {
+    "name": "bookmark_only",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "extension",
+      "input_text": "https://example.com/tool",
+      "client": "extension",
+      "hints": {
+        "type_hint": "website",
+        "subtype": "bookmark"
+      },
+      "options": {
+        "fetch_content": false
+      }
+    }
+  },
+  {
+    "name": "read_later",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "https://example.com/long-read",
+      "command": "later",
+      "options": {
+        "read_later": true
+      }
+    }
+  },
+  {
+    "name": "read_later_cannot_carry_a_reminder",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "https://example.com/long-read",
+      "options": {
+        "read_later": true,
+        "remind_at": "2026-11-28T09:00:00+08:00"
+      }
+    }
+  },
+  {
+    "name": "secret_never_through_ingestion",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "x",
+      "hints": {
+        "type_hint": "secret"
+      }
+    }
+  },
+  {
+    "name": "unknown_command",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "manual",
+      "input_text": "x",
+      "command": "delete_all"
+    }
+  },
+  {
+    "name": "search_urls_scope",
+    "schema": "SearchRequest",
+    "valid": true,
+    "value": {
+      "query": "pgvector",
+      "scope": "urls",
+      "filters": {
+        "domains": [
+          "github.com"
+        ]
+      }
+    }
+  },
+  {
+    "name": "search_unknown_scope",
+    "schema": "SearchRequest",
+    "valid": false,
+    "value": {
+      "query": "x",
+      "scope": "web"
+    }
+  },
+  {
+    "name": "search_read_later",
+    "schema": "SearchRequest",
+    "valid": true,
+    "value": {
+      "query": "数据库",
+      "filters": {
+        "read_later": "pending",
+        "types": [
+          "article",
+          "website"
+        ]
+      }
+    }
+  },
+  {
+    "name": "mark_read_later",
+    "schema": "ResourcePatch",
+    "valid": true,
+    "value": {
+      "read_later": true
+    }
+  },
+  {
+    "name": "patch_subtype",
+    "schema": "ResourcePatch",
+    "valid": true,
+    "value": {
+      "subtype": "snippet"
+    }
+  },
+  {
+    "name": "vault_item",
+    "schema": "VaultItemWrite",
+    "valid": true,
+    "value": {
+      "label": "账号密码 · 公司 VPN",
+      "detected_kinds": [
+        "credential"
+      ],
+      "auto_encrypted": true,
+      "envelope_version": 1,
+      "key_version": 1,
+      "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+      "nonce": "L+OzCYsdkqGupY/t",
+      "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+    }
+  },
+  {
+    "name": "vault_item_with_plaintext_field",
+    "schema": "VaultItemWrite",
+    "valid": false,
+    "value": {
+      "label": "x",
+      "text": "明文不该出现在请求里",
+      "envelope_version": 1,
+      "key_version": 1,
+      "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+      "nonce": "L+OzCYsdkqGupY/t",
+      "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+    }
+  },
+  {
+    "name": "vault_item_short_nonce",
+    "schema": "VaultItemWrite",
+    "valid": false,
+    "value": {
+      "label": "x",
+      "envelope_version": 1,
+      "key_version": 1,
+      "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+      "nonce": "AAAAAAAAAAA=",
+      "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+    }
+  },
+  {
+    "name": "vault_item_without_label",
+    "schema": "VaultItemWrite",
+    "valid": false,
+    "value": {
+      "envelope_version": 1,
+      "key_version": 1,
+      "ciphertext": "Q5UmN/TZasgFUhKrtJkgrrmpeCGlGHrNnfKjlphbpZmm2JA9bP7K3DkY4HJS+6V7jDz2mbLyb0rjHHcy1bvp7VJ+BeVSpVFnfglN6rU=",
+      "nonce": "L+OzCYsdkqGupY/t",
+      "sealed_dek": "l7XkU3LHcHLx4xSg4Nkoba6Q9hzhLe7Sf6WB21gHvlw3NaQV3/KyfZCU5SmfrxUbtOqTPOVTij1NDXlaUV6m9KzHngScD6q4Bv668tZPjhU="
+    }
+  },
+  {
+    "name": "vault_keys_setup",
+    "schema": "VaultKeysWrite",
+    "valid": true,
+    "value": {
+      "mode": "setup",
+      "key_version": 1,
+      "public_key": "E4pw7e+P29pG8z+1lR9+E2yZ1X5ASAvA01bxezAM3EU=",
+      "wrapped_private_key": "HatziN1P4Kgf5gMv4p1y9AHlsU4+nk7isDaGddjICTQWJBCXJBGlmp53DZ5riqHE/27paGsSV4OTuixK7Wumf14K1XKwmJ/N",
+      "recovery_wrapped_private_key": "m5TlR6uxFisqLPiWbKmnVyrDSiA+2a2tAZMakbhjC1/TLjrfGEZDPBk+TNP+SnKbMcIYp2ClNJ1LRcbbAP/NyteLXY0/wOYX",
+      "kdf": {
+        "alg": "argon2id",
+        "salt": "ZBYllL8oXLYJyXLh4TZKEw==",
+        "opslimit": 3,
+        "memlimit": 67108864
+      }
+    }
+  },
+  {
+    "name": "vault_keys_weak_kdf",
+    "schema": "VaultKeysWrite",
+    "valid": false,
+    "value": {
+      "mode": "setup",
+      "key_version": 1,
+      "public_key": "E4pw7e+P29pG8z+1lR9+E2yZ1X5ASAvA01bxezAM3EU=",
+      "wrapped_private_key": "HatziN1P4Kgf5gMv4p1y9AHlsU4+nk7isDaGddjICTQWJBCXJBGlmp53DZ5riqHE/27paGsSV4OTuixK7Wumf14K1XKwmJ/N",
+      "recovery_wrapped_private_key": "m5TlR6uxFisqLPiWbKmnVyrDSiA+2a2tAZMakbhjC1/TLjrfGEZDPBk+TNP+SnKbMcIYp2ClNJ1LRcbbAP/NyteLXY0/wOYX",
+      "kdf": {
+        "alg": "argon2id",
+        "salt": "ZBYllL8oXLYJyXLh4TZKEw==",
+        "opslimit": 3,
+        "memlimit": 1048576
+      }
+    }
+  },
+  {
+    "name": "reminder",
+    "schema": "ReminderWrite",
+    "valid": true,
+    "value": {
+      "content": "续域名",
+      "remind_at": "2026-11-24T15:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "source_text": "明天下午三点 续域名",
+      "parse_method": "rule"
+    }
+  },
+  {
+    "name": "reminder_cannot_attach_to_a_resource",
+    "schema": "ReminderWrite",
+    "valid": false,
+    "value": {
+      "content": "看这篇",
+      "resource_id": "00000002-0000-4000-8000-000000000000",
+      "remind_at": "2026-12-01T09:00:00Z",
+      "timezone": "UTC",
+      "parse_method": "explicit"
+    }
+  },
+  {
+    "name": "reminder_with_a_link_in_its_text",
+    "schema": "ReminderWrite",
+    "valid": true,
+    "value": {
+      "content": "看这个项目 https://github.com/example-org/vector-db",
+      "remind_at": "2026-11-27T09:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "parse_method": "rule"
+    }
+  },
+  {
+    "name": "reminder_without_content",
+    "schema": "ReminderWrite",
+    "valid": false,
+    "value": {
+      "remind_at": "2026-12-01T09:00:00Z",
+      "timezone": "UTC",
+      "parse_method": "explicit"
+    }
+  },
+  {
+    "name": "reminder_cannot_be_set_to_sent",
+    "schema": "ReminderPatch",
+    "valid": false,
+    "value": {
+      "state": "sent"
+    }
+  },
+  {
+    "name": "reminder_snooze",
+    "schema": "ReminderPatch",
+    "valid": true,
+    "value": {
+      "remind_at": "2026-11-25T09:00:00+08:00"
+    }
+  },
+  {
+    "name": "webhook_channel",
+    "schema": "NotificationChannelWrite",
+    "valid": true,
+    "value": {
+      "kind": "webhook",
+      "name": "飞书机器人",
+      "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/example"
+    }
+  },
+  {
+    "name": "email_channel_without_address",
+    "schema": "NotificationChannelWrite",
+    "valid": false,
+    "value": {
+      "kind": "email",
+      "name": "邮箱"
+    }
+  },
+  {
+    "name": "connector_poll",
+    "schema": "ConnectorPollRequest",
+    "valid": true,
+    "value": {
+      "client_version": "2.0.0",
+      "capabilities": {
+        "chat": {
+          "model": "qwen2.5:14b",
+          "context_window": 32768
+        }
+      },
+      "wait_seconds": 25
+    }
+  },
+  {
+    "name": "connector_poll_wait_too_long",
+    "schema": "ConnectorPollRequest",
+    "valid": false,
+    "value": {
+      "client_version": "2.0.0",
+      "capabilities": {
+        "chat": {
+          "model": "m"
+        }
+      },
+      "wait_seconds": 600
+    }
+  },
+  {
+    "name": "connector_result_ok",
+    "schema": "ConnectorResult",
+    "valid": true,
+    "value": {
+      "lease_token": "00000003-0000-4000-8000-000000000000",
+      "status": "ok",
+      "content": "{\"tags\":[\"数据库\"]}",
+      "finish_reason": "stop"
+    }
+  },
+  {
+    "name": "connector_result_ok_without_content",
+    "schema": "ConnectorResult",
+    "valid": false,
+    "value": {
+      "lease_token": "00000003-0000-4000-8000-000000000000",
+      "status": "ok"
+    }
+  },
+  {
+    "name": "connector_result_error",
+    "schema": "ConnectorResult",
+    "valid": true,
+    "value": {
+      "lease_token": "00000003-0000-4000-8000-000000000000",
+      "status": "error",
+      "error_code": "model_unreachable"
+    }
+  },
+  {
+    "name": "import_register",
+    "schema": "ImportFilesRegister",
+    "valid": true,
+    "value": {
+      "files": [
+        {
+          "rel_path": "笔记/数据库/pgvector.md",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 2048
+        },
+        {
+          "rel_path": "attachments/架构图.png",
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "size_bytes": 90210,
+          "role": "attachment"
+        }
+      ]
+    }
+  },
+  {
+    "name": "import_path_traversal",
+    "schema": "ImportFilesRegister",
+    "valid": false,
+    "value": {
+      "files": [
+        {
+          "rel_path": "../../etc/passwd",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 1
+        }
+      ]
+    }
+  },
+  {
+    "name": "import_absolute_path",
+    "schema": "ImportFilesRegister",
+    "valid": false,
+    "value": {
+      "files": [
+        {
+          "rel_path": "/home/me/a.md",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 1
+        }
+      ]
+    }
+  },
+  {
+    "name": "import_obsidian",
+    "schema": "ImportCreate",
+    "valid": true,
+    "value": {
+      "source_type": "obsidian",
+      "root_label": "我的仓库",
+      "options": {
+        "ai_policy": "local_only"
+      }
+    }
+  },
+  {
+    "name": "rule",
+    "schema": "RuleWrite",
+    "valid": true,
+    "value": {
+      "name": "GitHub 自动加标签",
+      "condition": {
+        "domain_in": [
+          "github.com"
+        ]
+      },
+      "actions": [
+        {
+          "action": "add_tag",
+          "value": "开源"
+        }
+      ]
+    }
+  },
+  {
+    "name": "rule_unknown_action",
+    "schema": "RuleWrite",
+    "valid": false,
+    "value": {
+      "name": "x",
+      "condition": {
+        "domain_in": [
+          "a.com"
+        ]
+      },
+      "actions": [
+        {
+          "action": "run_script",
+          "value": "rm -rf"
+        }
+      ]
+    }
+  },
+  {
+    "name": "rule_empty_condition",
+    "schema": "RuleWrite",
+    "valid": false,
+    "value": {
+      "name": "x",
+      "condition": {},
+      "actions": [
+        {
+          "action": "archive"
+        }
+      ]
+    }
+  },
+  {
+    "name": "token_with_vault_scope",
+    "schema": "TokenRequest",
+    "valid": true,
+    "value": {
+      "name": "命令行工具",
+      "scopes": [
+        "import:write",
+        "ingest:write"
+      ],
+      "expires_at": "2027-01-01T00:00:00Z"
+    }
+  },
+  {
+    "name": "token_cannot_be_admin",
+    "schema": "TokenRequest",
+    "valid": false,
+    "value": {
+      "name": "x",
+      "scopes": [
+        "instance:admin"
+      ],
+      "expires_at": "2027-01-01T00:00:00Z"
+    }
+  },
+  {
+    "name": "register",
+    "schema": "RegisterRequest",
+    "valid": true,
+    "value": {
+      "invite_code": "inv_kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "username": "lin",
+      "password": "a-long-passphrase-2026",
+      "locale": "zh-CN"
+    }
+  },
+  {
+    "name": "register_short_password",
+    "schema": "RegisterRequest",
+    "valid": false,
+    "value": {
+      "invite_code": "inv_kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "username": "lin",
+      "password": "short"
+    }
+  },
+  {
+    "name": "ai_settings_three_locations",
+    "schema": "AISettingsWrite",
+    "valid": true,
+    "value": {
+      "enabled": true,
+      "remote_content_policy": "public_only",
+      "daily_budget": 2.0,
+      "embedding_dimension": 1024,
+      "output_locale": null,
+      "routing": {
+        "generation_public": "00000011-0000-4000-8000-000000000000",
+        "generation_private": "00000012-0000-4000-8000-000000000000",
+        "embedding": "00000013-0000-4000-8000-000000000000",
+        "rerank": null
+      },
+      "providers": [
+        {
+          "id": "00000011-0000-4000-8000-000000000000",
+          "name": "云端模型",
+          "location": "remote",
+          "role": "generation",
+          "provider_type": "openai_compatible",
+          "base_url": "https://api.example.com/v1",
+          "model_name": "example-large",
+          "enabled": true,
+          "api_key": "sk-test-not-real"
+        },
+        {
+          "id": "00000012-0000-4000-8000-000000000000",
+          "name": "家里的服务器",
+          "location": "connector",
+          "role": "generation",
+          "provider_type": "openai_compatible",
+          "base_url": "",
+          "model_name": "qwen2.5:14b",
+          "connector_id": "00000021-0000-4000-8000-000000000000",
+          "enabled": true
+        },
+        {
+          "id": "00000013-0000-4000-8000-000000000000",
+          "name": "本机嵌入",
+          "location": "host",
+          "role": "embedding",
+          "provider_type": "local_tei",
+          "base_url": "http://embed:8080",
+          "model_name": "Qwen3-Embedding-0.6B",
+          "enabled": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "ai_settings_wrong_dimension",
+    "schema": "AISettingsWrite",
+    "valid": false,
+    "value": {
+      "enabled": true,
+      "remote_content_policy": "disabled",
+      "daily_budget": null,
+      "embedding_dimension": 768,
+      "output_locale": null,
+      "routing": {
+        "generation_public": null,
+        "generation_private": null,
+        "embedding": null,
+        "rerank": null
+      },
+      "providers": []
+    }
+  },
+  {
+    "name": "preferences_prompt_weak",
+    "schema": "PreferencesWrite",
+    "valid": true,
+    "value": {
+      "auto_encrypt_weak": "prompt",
+      "locale": "en"
+    }
+  },
+  {
+    "name": "preferences_unknown_type",
+    "schema": "PreferencesWrite",
+    "valid": false,
+    "value": {
+      "default_ai_policy": {
+        "podcast": "remote_allowed"
+      }
+    }
+  },
+  {
+    "name": "preferences_cannot_inherit",
+    "schema": "PreferencesWrite",
+    "valid": false,
+    "value": {
+      "default_ai_policy": {
+        "note": "inherit"
+      }
+    }
+  },
+  {
+    "name": "admin_quota",
+    "schema": "AdminWorkspacePatch",
+    "valid": true,
+    "value": {
+      "quota": {
+        "storage_bytes": 5368709120,
+        "ai_remote_tokens": 2000000
+      }
+    }
+  },
+  {
+    "name": "admin_quota_unknown_metric",
+    "schema": "AdminWorkspacePatch",
+    "valid": false,
+    "value": {
+      "quota": {
+        "bitcoin": 1
+      }
+    }
+  },
+  {
+    "name": "instance_open_registration_not_in_v1",
+    "schema": "InstanceSettingsWrite",
+    "valid": false,
+    "value": {
+      "registration_mode": "open"
+    }
+  },
+  {
+    "name": "instance_disable_remote",
+    "schema": "InstanceSettingsWrite",
+    "valid": true,
+    "value": {
+      "allow_remote_providers": false
+    }
+  },
+  {
+    "name": "invite",
+    "schema": "InviteWrite",
+    "valid": true,
+    "value": {
+      "email": "friend@example.com",
+      "note": "老同事",
+      "expires_in_days": 7
+    }
+  }
+]

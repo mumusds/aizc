@@ -1,0 +1,33 @@
+Using Python 3.13.5 environment at: /mnt/data/techvault-validation/.venv
+WARN Retry attempt #0. Sleeping 450.9738ms before the next attempt
+WARN Retry attempt #0. Sleeping 949.560585ms before the next attempt
+WARN Retry attempt #0. Sleeping 523.809084ms before the next attempt
+WARN Retry attempt #0. Sleeping 16.115641ms before the next attempt
+WARN Retry attempt #0. Sleeping 219.38266ms before the next attempt
+WARN Retry attempt #0. Sleeping 95.563444ms before the next attempt
+WARN Retry attempt #0. Sleeping 347.837898ms before the next attempt
+WARN Retry attempt #0. Sleeping 71.052586ms before the next attempt
+WARN Retry attempt #0. Sleeping 643.329496ms before the next attempt
+WARN Retry attempt #0. Sleeping 892.743886ms before the next attempt
+WARN Retry attempt #1. Sleeping 68.827547ms before the next attempt
+WARN Retry attempt #1. Sleeping 1.672130086s before the next attempt
+WARN Retry attempt #1. Sleeping 1.136018082s before the next attempt
+WARN Retry attempt #2. Sleeping 2.903224287s before the next attempt
+WARN Retry attempt #1. Sleeping 1.848874151s before the next attempt
+WARN Retry attempt #1. Sleeping 1.472054632s before the next attempt
+WARN Retry attempt #1. Sleeping 720.097099ms before the next attempt
+WARN Retry attempt #1. Sleeping 816.48206ms before the next attempt
+WARN Retry attempt #1. Sleeping 31.057826ms before the next attempt
+WARN Retry attempt #2. Sleeping 1.733409885s before the next attempt
+WARN Retry attempt #1. Sleeping 1.469258075s before the next attempt
+WARN Retry attempt #1. Sleeping 1.379846934s before the next attempt
+WARN Retry attempt #2. Sleeping 798.757816ms before the next attempt
+WARN Retry attempt #2. Sleeping 2.654672759s before the next attempt
+WARN Retry attempt #2. Sleeping 2.880997932s before the next attempt
+WARN Retry attempt #2. Sleeping 2.509299831s before the next attempt
+error: Request failed after 3 retries
+  Caused by: Failed to fetch: `https://pypi.org/simple/pglast/`
+  Caused by: error sending request for url (https://pypi.org/simple/pglast/)
+  Caused by: client error (Connect)
+  Caused by: dns error
+  Caused by: failed to lookup address information: Temporary failure in name resolution

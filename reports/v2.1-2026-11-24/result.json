@@ -1,0 +1,136 @@
+{
+  "run_id": "v2.1-2026-11-24",
+  "profile": "all",
+  "started_at": "2026-11-24T07:52:27.442728+00:00",
+  "python": "3.13.18",
+  "platform": "Linux-6.18.44-fc-v819-x86_64-with-glibc2.39",
+  "scope": "开发包自身的验证，不是产品验收",
+  "status": "PASS",
+  "results": {
+    "manifest": {
+      "status": "PASS",
+      "files_listed": 269,
+      "files_found": 269,
+      "missing": [],
+      "unlisted": [],
+      "changed": []
+    },
+    "docs": {
+      "status": "PASS",
+      "passed": 196,
+      "tests": 196,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "command": [
+        "/usr/local/bin/python3",
+        "-m",
+        "pytest",
+        "validation/test_contracts.py",
+        "validation/test_drift.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-W",
+        "ignore",
+        "--junitxml=/home/claude/pack/techvault-devkit/reports/v2.1-2026-11-24/junit-docs.xml"
+      ],
+      "log": "pytest-docs.log",
+      "tail": "........................................................................ [ 36%]\n........................................................................ [ 73%]\n....................................................                     [100%]\n196 passed in 2.60s"
+    },
+    "reference": {
+      "status": "PASS",
+      "passed": 305,
+      "tests": 305,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "command": [
+        "/usr/local/bin/python3",
+        "-m",
+        "pytest",
+        "validation/test_reference.py",
+        "validation/test_reference_v2.py",
+        "validation/test_http_probe.py",
+        "validation/test_vault.py",
+        "validation/test_connector.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-W",
+        "ignore",
+        "--junitxml=/home/claude/pack/techvault-devkit/reports/v2.1-2026-11-24/junit-reference.xml"
+      ],
+      "log": "pytest-reference.log",
+      "tail": "........................................................................ [ 23%]\n........................................................................ [ 47%]\n........................................................................ [ 70%]\n........................................................................ [ 94%]\n.................                                                        [100%]\n305 passed in 6.78s"
+    },
+    "design": {
+      "status": "PASS",
+      "passed": 50,
+      "tests": 50,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "command": [
+        "/usr/local/bin/python3",
+        "-m",
+        "pytest",
+        "validation/test_design.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-W",
+        "ignore",
+        "--junitxml=/home/claude/pack/techvault-devkit/reports/v2.1-2026-11-24/junit-design.xml"
+      ],
+      "log": "pytest-design.log",
+      "tail": "..................................................                       [100%]\n50 passed in 0.56s"
+    },
+    "prototype": {
+      "status": "PASS",
+      "passed": 35,
+      "tests": 35,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "command": [
+        "/usr/local/bin/python3",
+        "-m",
+        "pytest",
+        "validation/test_prototype.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-W",
+        "ignore",
+        "--junitxml=/home/claude/pack/techvault-devkit/reports/v2.1-2026-11-24/junit-prototype.xml"
+      ],
+      "log": "pytest-prototype.log",
+      "tail": "...................................                                      [100%]\n35 passed in 369.83s (0:06:09)"
+    },
+    "db": {
+      "status": "PASS",
+      "passed": 20,
+      "tests": 20,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "command": [
+        "/usr/local/bin/python3",
+        "-m",
+        "pytest",
+        "validation/test_database_live.py",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "-W",
+        "ignore",
+        "--junitxml=/home/claude/pack/techvault-devkit/reports/v2.1-2026-11-24/junit-db.xml"
+      ],
+      "log": "pytest-db.log",
+      "tail": "....................                                                     [100%]\n20 passed in 0.53s"
+    }
+  },
+  "exit_code": 0,
+  "duration_seconds": 381.776
+}

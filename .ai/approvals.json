@@ -1,0 +1,8 @@
+{
+  "production_changes": false,
+  "public_deployment": false,
+  "extra_billable_test_api_calls": false,
+  "external_private_content_transfer": false,
+  "merge_to_main": false,
+  "notes": "这些值只能由人修改，并且要有实际的授权记录。代理不得自行改为 true。"
+}

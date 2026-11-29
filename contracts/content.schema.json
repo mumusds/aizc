@@ -1,0 +1,285 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "language": {
+      "type": "string",
+      "maxLength": 32
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "extension",
+            "api",
+            "import",
+            "ai_generated",
+            "discovered"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uri"
+        },
+        "author": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "published_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "captured_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "kind",
+        "url",
+        "captured_at"
+      ],
+      "additionalProperties": false
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Block"
+      },
+      "maxItems": 20000
+    }
+  },
+  "required": [
+    "schema_version",
+    "title",
+    "language",
+    "source",
+    "blocks"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://techvault.invalid/schemas/content/1.0",
+  "$defs": {
+    "Block": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^b_[A-Za-z0-9_-]{1,80}$"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "heading",
+            "paragraph",
+            "list",
+            "list_item",
+            "code",
+            "table",
+            "image",
+            "math",
+            "quote",
+            "divider",
+            "footnote"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "attrs": {
+          "type": "object"
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Block"
+          },
+          "maxItems": 10000
+        },
+        "origin": {
+          "type": "object",
+          "properties": {
+            "locator": {
+              "type": "string",
+              "maxLength": 2048
+            },
+            "page": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            }
+          },
+          "required": [
+            "locator"
+          ],
+          "additionalProperties": false
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "text",
+        "attrs",
+        "children",
+        "origin",
+        "content_hash"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "code"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attrs": {
+                "type": "object",
+                "required": [
+                  "raw_code"
+                ],
+                "properties": {
+                  "raw_code": {
+                    "type": "string"
+                  },
+                  "language": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "heading"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attrs": {
+                "type": "object",
+                "required": [
+                  "level"
+                ],
+                "properties": {
+                  "level": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "image"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attrs": {
+                "type": "object",
+                "required": [
+                  "image_state",
+                  "artifact_id",
+                  "alt"
+                ],
+                "properties": {
+                  "artifact_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "uuid"
+                  },
+                  "image_state": {
+                    "type": "string",
+                    "enum": [
+                      "archived",
+                      "missing",
+                      "excluded"
+                    ]
+                  },
+                  "alt": {
+                    "type": "string"
+                  },
+                  "caption": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "image"
+              },
+              "attrs": {
+                "properties": {
+                  "image_state": {
+                    "const": "archived"
+                  }
+                },
+                "required": [
+                  "image_state"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "attrs": {
+                "properties": {
+                  "artifact_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

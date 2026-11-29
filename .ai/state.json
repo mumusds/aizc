@@ -1,0 +1,12 @@
+{
+  "schema_version": "2.0",
+  "spec_version": "2.0",
+  "phase": "M0",
+  "current_task": "T000",
+  "status": "not_started",
+  "last_verified_commit": null,
+  "iteration": 0,
+  "completed_tasks": [],
+  "blockers": [],
+  "next_action": "读取 AGENTS.md 与 goal.md；核对虚拟机环境；执行 T000。"
+}

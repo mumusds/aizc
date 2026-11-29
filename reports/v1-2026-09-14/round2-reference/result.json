@@ -1,0 +1,21 @@
+{
+  "run_id": "round2-reference",
+  "profile": "reference",
+  "started_at": "2026-09-14T10:36:48.803311+00:00",
+  "python": "3.13.5",
+  "implementation": "documentation-kit validation, not product acceptance",
+  "status": "FAIL",
+  "exit_code": 1,
+  "command": [
+    "/opt/pyvenv/bin/python",
+    "-m",
+    "pytest",
+    "validation/test_reference.py",
+    "validation/test_http_probe.py",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "--junitxml=/mnt/data/techvault-devkit/reports/round2-reference/junit.xml"
+  ],
+  "duration_seconds": 3.675
+}

@@ -1,0 +1,108 @@
+{
+  "note": "期望值为人工编写的规格，不是由参考实现生成。任何实现（Python 后端、TypeScript 前端与扩展）都必须逐条通过。",
+  "cases": [
+    {
+      "input": "ai 编程 https://github.com/xxx/xxx",
+      "mode": "save",
+      "why": "用户原始示例：含链接即存入，不得被判为加密"
+    },
+    {
+      "input": "https://mp.weixin.qq.com/s/abc123",
+      "mode": "save"
+    },
+    {
+      "input": "git@github.com:owner/repo.git",
+      "mode": "save",
+      "why": "SSH 形式的仓库地址也算链接"
+    },
+    {
+      "input": "那个把 PDF 转成 markdown 的工具",
+      "mode": "search"
+    },
+    {
+      "input": "向量数据库",
+      "mode": "search"
+    },
+    {
+      "input": "我存过哪些向量数据库的对比？",
+      "mode": "ask"
+    },
+    {
+      "input": "which RAG frameworks did I save?",
+      "mode": "ask"
+    },
+    {
+      "input": "第一行\n第二行",
+      "mode": "save",
+      "why": "多行文本存为片段"
+    },
+    {
+      "input": "今天排查了一个连接池泄漏的问题，根因是事务没有在异常路径上回滚，导致连接一直被占用。修复办法是把提交和回滚都放进 finally，并给连接池加上最大等待时间。另外补了一个压测脚本复现，并在监控里加了连接等待时长的告警，之后再出现类似问题可以更早发现。",
+      "mode": "save",
+      "why": "单行但超过 120 个字符"
+    },
+    {
+      "input": "下周续域名",
+      "mode": "search",
+      "why": "短文本默认搜索；要存为备忘需用 /备忘"
+    },
+    {
+      "input": "",
+      "has_files": true,
+      "mode": "save"
+    },
+    {
+      "input": "阿里云 测试机 1.2.3.4 root Abc@123",
+      "mode": "secret"
+    },
+    {
+      "input": "8.8.8.8 是公共 DNS",
+      "mode": "secret",
+      "why": "弱信号，默认也加密"
+    },
+    {
+      "input": "8.8.8.8 是公共 DNS",
+      "auto_encrypt_weak": "prompt",
+      "mode": "search",
+      "prompt_encrypt": true
+    },
+    {
+      "input": "name@example.com",
+      "auto_encrypt_weak": "prompt",
+      "mode": "search",
+      "prompt_encrypt": true
+    },
+    {
+      "input": "sk-abcdefghijklmnopqrstuvwxyz123456",
+      "auto_encrypt_weak": "prompt",
+      "mode": "secret",
+      "why": "强信号不受“只提示”设置影响"
+    },
+    {
+      "input": "/备忘 下周续域名",
+      "mode": "memo",
+      "command": "memo"
+    },
+    {
+      "input": "/jm 公司 VPN\nzhang / Abc@12345",
+      "mode": "secret",
+      "command": "encrypt"
+    },
+    {
+      "input": "/提醒 明天下午三点 续域名",
+      "mode": "remind",
+      "command": "remind"
+    },
+    {
+      "input": "/s 向量数据库？",
+      "mode": "search",
+      "command": "search",
+      "why": "显式命令优先于问号规则"
+    },
+    {
+      "input": "/usr/local/bin 是什么目录？",
+      "mode": "ask",
+      "why": "未知命令按普通文本识别"
+    }
+  ]
+}

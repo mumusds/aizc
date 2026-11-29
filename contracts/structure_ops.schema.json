@@ -1,0 +1,111 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "2.0"
+    },
+    "source_version_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "set_heading",
+              "merge_adjacent",
+              "fold",
+              "exclude_suggestion",
+              "set_code_language"
+            ]
+          },
+          "block_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^b_[A-Za-z0-9_-]{1,80}$"
+            },
+            "minItems": 1,
+            "maxItems": 10
+          },
+          "level": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 6
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "evidence": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "language": {
+            "type": "string",
+            "pattern": "^[a-z0-9+#.-]{1,30}$",
+            "description": "仅 set_code_language 使用。只改语言标注，代码块内容已冻结，任何操作都不能改动。"
+          }
+        },
+        "required": [
+          "op",
+          "block_ids",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "set_code_language"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "language"
+              ],
+              "properties": {
+                "block_ids": {
+                  "maxItems": 1
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "const": "set_heading"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "level"
+              ]
+            }
+          }
+        ]
+      },
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_version_id",
+    "operations"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "模型对清洁正文只能提出这五种结构操作。没有“改写”“删除正文”“修改代码”这类操作；不在白名单内的输出整体作废。"
+}

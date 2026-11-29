@@ -1,0 +1,200 @@
+{
+  "resource_types": [
+    "project",
+    "article",
+    "website",
+    "document",
+    "note",
+    "image",
+    "secret"
+  ],
+  "resource_subtypes": [
+    "memo",
+    "snippet",
+    "bookmark",
+    "video"
+  ],
+  "ui_type_map": {
+    "开源": "project",
+    "网页": "article",
+    "网址": "website:bookmark",
+    "笔记": "document",
+    "备忘": "note:memo",
+    "片段": "note:snippet",
+    "视频": "website:video",
+    "图片": "image",
+    "密文": "secret"
+  },
+  "library_states": [
+    "saved",
+    "discovered",
+    "archived",
+    "deleted"
+  ],
+  "processing_states": [
+    "queued",
+    "processing",
+    "ready",
+    "partial",
+    "needs_action",
+    "failed"
+  ],
+  "read_states": [
+    "unread",
+    "reading",
+    "read"
+  ],
+  "job_states": [
+    "queued",
+    "running",
+    "retry_wait",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "blocked"
+  ],
+  "source_kinds": [
+    "manual",
+    "extension",
+    "api",
+    "import",
+    "ai_generated",
+    "discovered",
+    "feed"
+  ],
+  "scopes": [
+    "ingest:write",
+    "resource:read",
+    "resource:write",
+    "resource:delete",
+    "search:read",
+    "jobs:read",
+    "export:write",
+    "settings:admin",
+    "vault:read",
+    "vault:write",
+    "reminder:read",
+    "reminder:write",
+    "import:write",
+    "usage:read",
+    "instance:admin"
+  ],
+  "ai_policies": [
+    "inherit",
+    "disabled",
+    "local_only",
+    "remote_allowed"
+  ],
+  "default_ai_policy_by_type": {
+    "project": "remote_allowed",
+    "article": "remote_allowed",
+    "website": "remote_allowed",
+    "document": "local_only",
+    "note": "local_only",
+    "image": "local_only",
+    "secret": "disabled"
+  },
+  "input_modes": [
+    "save",
+    "search",
+    "ask",
+    "memo",
+    "secret",
+    "remind",
+    "import",
+    "browse"
+  ],
+  "auto_modes": [
+    "save",
+    "search",
+    "ask",
+    "secret"
+  ],
+  "auto_encrypt_weak_modes": [
+    "encrypt",
+    "prompt"
+  ],
+  "secret_kinds": [
+    "api_key",
+    "private_key",
+    "credential",
+    "connection",
+    "ip",
+    "email"
+  ],
+  "reminder_states": [
+    "scheduled",
+    "sent",
+    "dismissed",
+    "cancelled",
+    "failed"
+  ],
+  "notification_channel_kinds": [
+    "in_app",
+    "email",
+    "webhook"
+  ],
+  "connector_capabilities": [
+    "chat"
+  ],
+  "connector_request_states": [
+    "queued",
+    "leased",
+    "succeeded",
+    "failed",
+    "expired",
+    "cancelled"
+  ],
+  "import_source_types": [
+    "folder",
+    "obsidian",
+    "evernote_enex",
+    "evernote_html",
+    "bookmarks_html",
+    "link_list"
+  ],
+  "import_states": [
+    "created",
+    "uploading",
+    "committed",
+    "processing",
+    "completed",
+    "partial",
+    "failed",
+    "cancelled"
+  ],
+  "import_file_states": [
+    "pending",
+    "uploaded",
+    "skipped_duplicate",
+    "unsupported",
+    "ingested",
+    "failed"
+  ],
+  "usage_metrics": [
+    "resources_saved",
+    "storage_bytes",
+    "ai_remote_tokens",
+    "ai_local_tokens",
+    "embedding_chunks",
+    "fetch_requests",
+    "ocr_pages"
+  ],
+  "locales": [
+    "zh-CN",
+    "en"
+  ],
+  "limits": {
+    "short_text_max_chars": 120,
+    "secret_short_max_lines": 5,
+    "secret_short_max_chars": 300,
+    "batch_preview_threshold": 20,
+    "batch_max_items": 200,
+    "request_text_max_bytes": 2097152,
+    "file_max_bytes": 26214400,
+    "files_per_batch": 20,
+    "batch_files_max_bytes": 104857600,
+    "live_search_debounce_ms": 250,
+    "embedding_dimension": 1024
+  }
+}
