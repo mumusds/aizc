@@ -95,12 +95,12 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 
 ### 人的签名（ADR-018）
 
-`.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 每个里程碑的 checkpoint、gates 与批准字段、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它。
+`.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它；它要完整的 git 历史。`.ai/` 下这四个文件不在文件清单里，人改它们不用重新生成清单。
 
 - **未配置签名人**（`.ai/approvers` 没有签名人行，开发包交付时的状态）：除 merge_to_main 以外的授权都必须为否，检查点不能批准。所以第一次批准硬检查点之前，人要先配置签名人。
 - **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。推到一个分支，开 PR，由你合并。
-- **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。
-- **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，代理加进去的公钥会被拒绝。前提是代理的令牌没有改仓库变量的权限。
+- **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。配置过签名人以后，清空或删掉 `.ai/approvers` 不会退回未配置模式。
+- **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，并要求根提交与之后每个改动授权内容的提交都由这些指纹的密钥签名，代理自己生成的密钥签的一律不认。前提是代理的令牌没有改仓库变量的权限。
 - 用代码托管网页编辑提交不算人的签名：网页提交由平台的密钥签名，代理用令牌调接口也能得到同样的签名。
 
 M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就能看出来，这时纠偏最便宜。

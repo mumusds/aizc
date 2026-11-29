@@ -1,32 +1,12 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T22:21:53Z",
+  "created_at": "2026-11-29T22:29:27Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 288,
-  "total_bytes": 14007790,
+  "file_count": 284,
+  "total_bytes": 14005604,
   "files": [
-    {
-      "path": ".ai/approvals.json",
-      "bytes": 290,
-      "sha256": "940804bff6c36bfe6459d0ff1fbc21a8e68d7f01dcb4acd47d77e5fc5ef01636"
-    },
-    {
-      "path": ".ai/approvers",
-      "bytes": 460,
-      "sha256": "8245bcb7477f0dafacb696ea204566753095a5a9e6d7758c40f4f5573e3b0491"
-    },
-    {
-      "path": ".ai/budget.json",
-      "bytes": 358,
-      "sha256": "4d8e972dd216c4dae9bb9ca4f8c9f787d92073bfa81b4fe64a252dee39165580"
-    },
-    {
-      "path": ".ai/checkpoints.json",
-      "bytes": 5760,
-      "sha256": "646fe8524bf8084a25e430f0b8e7603413e5a26e53d19cd6db5b6e7b1d5f02ab"
-    },
     {
       "path": ".gitignore",
       "bytes": 298,
@@ -759,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 46759,
-      "sha256": "4fd3595839ef2b18680104b8b1faa7115e4a13ef50b81a1cde58343a0e2d4a48"
+      "bytes": 47253,
+      "sha256": "ddd6298f8259fa3694b3aa6dc0960999ae917165836e766e87af13efd9cb5bc0"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -829,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 12719,
-      "sha256": "0bbbbc9833203ed18174e9bc0aa07dcbc9500dc9137efcedad0e26c038dae4d8"
+      "bytes": 13054,
+      "sha256": "d7785720dbaad98ec2528b1444c438bbbd7472259fa3f5e4677eafffd40dbd29"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1309,8 +1289,8 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 10595,
-      "sha256": "79ab60aa473ffdb249953ce3db74066dd4ae4488eedc0b737eff056a761ccad5"
+      "bytes": 11750,
+      "sha256": "8f76b6fe342bd3d499119dd2113ba3b6039f6c18fcc6a867e9ea7606367f33df"
     },
     {
       "path": "scripts/check_contract_adr.py",
@@ -1334,8 +1314,8 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 10006,
-      "sha256": "92a67a019ddf2a6a123f8a02e0cf005dfad8f64dc26028bc68acece5bf503e10"
+      "bytes": 10265,
+      "sha256": "2d122490c011b6cba74d72e70fe7aa3025bd7760ae62053e227c00aa34adb272"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1384,8 +1364,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 9123,
-      "sha256": "6bfe5e5cc01d2cb85d36c2aeda49a32a290f75233b5fa9551db4e1d30bdf67d3"
+      "bytes": 11562,
+      "sha256": "0ae408c7587f67036d22b7eed65f23748c8fa4dbce7892f6fc8d4934a4c91faa"
     },
     {
       "path": "validation/test_connector.py",

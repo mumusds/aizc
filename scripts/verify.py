@@ -44,6 +44,8 @@ SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude', 
 PRODUCT_DIRS = {'backend', 'frontend', 'extension', 'tests', '.github'}
 PRODUCT_FILES = {'package.json', 'package-lock.json', 'pyproject.toml', 'uv.lock', 'eslint.config.mjs', '.prettierrc.json', '.npmrc', '.nvmrc',
                  '.python-version', '.ai/state.json'}
+# 人掌握的设置由 scripts/approvals.py 按签名核验（ADR-018），不进清单：否则人签名批准还要重新生成清单。
+AUTHORITY_FILES = {'.ai/approvals.json', '.ai/approvers', '.ai/budget.json', '.ai/checkpoints.json'}
 
 
 def write(path: Path, obj) -> None:
@@ -60,7 +62,7 @@ def manifest_files() -> list[Path]:
             continue
         if SKIP_DIRS & set(rel.parts) or rel.parts[0].startswith('.venv'):
             continue
-        if rel.parts[0] in PRODUCT_DIRS or rel.as_posix() in PRODUCT_FILES:
+        if rel.parts[0] in PRODUCT_DIRS or rel.as_posix() in PRODUCT_FILES | AUTHORITY_FILES:
             continue
         if rel.parts[0] == 'reports' and not rel.as_posix().startswith(('reports/v1-2026-09-14/', 'reports/v2-2026-11-23/', 'reports/v2.1-2026-11-24/')):
             continue

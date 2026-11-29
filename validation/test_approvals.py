@@ -183,6 +183,49 @@ def test_pinned_fingerprints_reject_other_keys(repo, keys):
     assert any('ZC_APPROVER_FINGERPRINTS' in v for v in repo.check(ZC_APPROVER_FINGERPRINTS=agent).violations)
 
 
+def fingerprint(key: Path) -> str:
+    return subprocess.run(['ssh-keygen', '-lf', f'{key}.pub'], check=True, capture_output=True, text=True).stdout.split()[1]
+
+
+@pytest.mark.parametrize('how', ['emptied-and-committed', 'deleted-and-committed', 'emptied-in-worktree'])
+def test_once_configured_the_history_is_always_checked(repo, keys, how):
+    """清空或删掉签名人不能让仓库退回未配置模式，绕过签名核验（审核 R01）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 400})
+    approvers = repo.path / '.ai/approvers'
+    if how.startswith('emptied'):
+        approvers.write_text('# 清空了\n', encoding='utf-8')
+    else:
+        approvers.unlink()
+    if how.endswith('committed'):
+        repo.commit('agent drops the approvers')
+    report = repo.check(ZC_APPROVER_FINGERPRINTS=fingerprint(keys['owner']))
+    assert report.mode == 'configured' and report.violations, report.violations
+    assert report.approvals['merge_to_main'] is False
+
+
+def test_pinned_fingerprints_cover_every_signature_in_the_chain(repo, keys):
+    """固定指纹时，根提交和每次轮换都必须由固定的密钥签名，不只看最后的签名人文件（审核 R02）。"""
+    repo.approve(keys['agent'], keys['agent'])  # 代理自己生成密钥、自签根提交
+    repo.write('.ai/approvals.json', {**APPROVALS, 'public_deployment': True})
+    repo.commit('agent approves itself', keys['agent'])
+    pub = Path(f"{keys['owner']}.pub").read_text(encoding='utf-8').split()
+    (repo.path / '.ai/approvers').write_text(f'owner@example.com namespaces="git" {pub[0]} {pub[1]}\n', encoding='utf-8')
+    repo.commit('agent rotates to the owner key', keys['agent'])
+    report = repo.check(ZC_APPROVER_FINGERPRINTS=fingerprint(keys['owner']))
+    assert report.violations and report.approvals['public_deployment'] is False, report.violations
+
+
+def test_milestone_fields_beyond_approval_are_authority_content(repo, keys):
+    """检查点的范围、退出条件也属于人掌握的设置（与清单不收这几个文件配套）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    cp = checkpoints()
+    cp['milestones'][0]['exit_criteria'] = ['随便过']
+    repo.write('.ai/checkpoints.json', cp)
+    repo.commit('agent weakens the exit criteria')
+    assert any('没有由签名人签名' in v for v in repo.check().violations)
+
+
 def test_malformed_approval_fields_are_rejected(repo):
     cp = checkpoints()
     cp['milestones'][0]['approved_at'] = '明天'

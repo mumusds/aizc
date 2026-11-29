@@ -251,7 +251,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - `.ai/checkpoints.json` 每个里程碑加 `gates`：M0 为 G0、G1、G2、G3、G6；M1–M5 加 G4；M6 再加 G7、G8；M7 为 G0–G9。退出条件改为“本里程碑 gates 列出的门禁在当前提交上真实通过”。需求的 gate 字段是发布时证明该需求的门禁，不决定里程碑何时出关；`contracts/requirements.json` 不改。
 - `quality/gates.json` 的命令用仓库约定的解释器：规格验证用 `.venv-docs/bin/python scripts/verify.py`，产品测试用 `uv run --frozen python -m pytest … -W error`；G1 加 `npm test`。测试检查这些约定。
 - 原始日志仍写 `reports/runtime/`，不进版本库。任务证据摘要写 `reports/evidence/<任务号>/README.md`，里程碑报告写 `reports/evidence/milestone-M?.md`，独立审计写 `reports/evidence/independent-audit.json`，都随提交入库，并列出所引原始日志的 SHA-256。T000、T025 的证据摘要照此补入。
-- 清单只收开发包：不再收 `backend/`、`frontend/`、`extension/`、`tests/`、`.github/`、根目录的构建与锁文件、`.ai/state.json`、`reports/evidence/`。产品工程的一致性由 G1–G8 与锁文件保证。
+- 清单只收开发包：不再收 `backend/`、`frontend/`、`extension/`、`tests/`、`.github/`、根目录的构建与锁文件、`.ai/state.json`、`reports/evidence/`。产品工程的一致性由 G1–G8 与锁文件保证。人掌握的 `.ai/approvals.json`、`.ai/approvers`、`.ai/budget.json`、`.ai/checkpoints.json` 也不进清单，改由 ADR-018 的签名核验管（PR #7 审核 R12：否则人签名批准后还要重新生成清单）。
 - 顺带改正 `START_HERE.md` 第五步第 3 项与 ADR-015 不一致的说法。
 
 **代价。** 清单不再能发现产品代码被意外改动，这本来也不是它的用途。M0–M6 出关不再要求真实模型与独立审计，那两项全部压到发布候选，风险集中在 M7，由审核报告第 7 节的步骤 3（把需要真人与授权的验收单独列出）缓解。
@@ -273,10 +273,10 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **决定。** 取第三种。
 
-- 授权内容：`.ai/approvals.json` 与 `.ai/budget.json` 除 notes 以外的值；`.ai/checkpoints.json` 每个里程碑的 checkpoint、gates、approved_at、approved_by；`.ai/approvers` 的签名人；`contracts/decisions.json`。
+- 授权内容：`.ai/approvals.json` 与 `.ai/budget.json` 除 notes 以外的值；`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）；`.ai/approvers` 的签名人；`contracts/decisions.json`。
 - `.ai/approvers` 用 git 的 SSH 签名人文件格式。没有签名人行时按“未配置”处理，沿用原来的规则：除 merge_to_main 以外的授权必须为否，检查点不能批准。
-- 配置签名人的提交必须由它自己列出的签名人签名，它证明当时的全部授权内容。此后改动授权内容的每个非合并提交都要由改动前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；工作区里不能有未提交的授权改动；浅克隆无法核验时判违规。有违规时所有授权按否处理。
-- 环境变量 `ZC_APPROVER_FINGERPRINTS` 可把签名人固定在仓库之外，CI 从仓库变量传入。
+- 历史里只要配置过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置。配置签名人的提交必须由它自己列出的签名人签名，它证明当时的全部授权内容。此后改动授权内容的每个非合并提交都要由改动前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；工作区里不能有未提交的授权改动；浅克隆无法核验时判违规。有违规时所有授权按否处理。
+- 环境变量 `ZC_APPROVER_FINGERPRINTS` 可把签名人固定在仓库之外，CI 从仓库变量传入；设了它，签名人文件里的每把公钥、根提交与之后每个改动授权内容的提交的签名密钥，都必须在其中。
 - `scripts/approvals.py` 实现这些规则，`validation/test_contracts.py` 用它替换原来的两条断言；硬检查点集合改为“至少包含 M1、M4、M7”，与检查点文件“人可以把 soft 改成 hard”一致。人的操作写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
 
 **代价。** 人第一次批准之前要配置一把签名密钥。代码托管网页上的编辑不算签名。代理仍然可以改 `scripts/approvals.py` 本身；这样的改动会出现在 diff 里，服务端保护（审核报告 A2：独立的代理账号、CODEOWNERS）生效后由人审批。
