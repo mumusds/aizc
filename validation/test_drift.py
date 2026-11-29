@@ -35,7 +35,7 @@ def test_decisions_are_complete_and_locked():
     for d in DECISIONS:
         assert d['statement'] and d['rationale'] and d['documents'], d['id']
         assert d['locked_in'] == '2.0', d['id']
-    assert {d['id'] for d in DECISIONS if d.get('revised_in')} == {'D06', 'D08', 'D24'}  # 2.1 应用户要求修订的三条，见变更记录与 ADR-013
+    assert {d['id'] for d in DECISIONS if d.get('revised_in')} == {'D06', 'D08', 'D24', 'D25'}  # 2.1 应用户要求修订的四条，见变更记录、ADR-013 与 ADR-015
 
 
 @pytest.mark.parametrize('decision', DECISIONS, ids=lambda d: d['id'])

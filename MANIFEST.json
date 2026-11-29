@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T17:54:20Z",
+  "created_at": "2026-11-29T19:05:39Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 310,
-  "total_bytes": 14075579,
+  "total_bytes": 14081473,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -54,8 +54,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 3849,
-      "sha256": "974a970b8b4698f0a6a697bcdb0a2a09fc46cf46cabf6eeac38d7ee4d4b856b6"
+      "bytes": 4033,
+      "sha256": "09e5476ad097be2cad00535646ba7f3d82149cdd0c1d7809e4a6fed57837f82d"
     },
     {
       "path": "CLAUDE.md",
@@ -119,8 +119,8 @@
     },
     {
       "path": "contracts/decisions.json",
-      "bytes": 15934,
-      "sha256": "49debe6a215d15ac6af20e143d795a7d04bb03ed10c5ab4f5ffb25e99db60ca9"
+      "bytes": 16318,
+      "sha256": "424fb07e57877238e88fd511dfb32086aae6f500fceb7e2f2b541dbd6f81fbb4"
     },
     {
       "path": "contracts/design-tokens.json",
@@ -799,8 +799,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 30671,
-      "sha256": "0b847084d492050cf46ef2fefc0e91c0715fc62a902126833fc9a9e6135b83df"
+      "bytes": 33350,
+      "sha256": "ce25380ffffdc4fced2753701fe0677067e8a690dbad80a14c8e3876bf7e5a41"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -814,8 +814,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 13654,
-      "sha256": "5e8bc000140734713241a0ccfa5447af3b5d4873a8f9e7f4ae85a793dfe6102d"
+      "bytes": 13970,
+      "sha256": "0d211d80a114061c7bfe67fc09575491b50de81cdf3a9f770f00777096db6906"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -869,8 +869,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 7984,
-      "sha256": "d701cb305db01f399a25d3c27f04e08a6487d82a7fadb9c391df4c5f9010c14b"
+      "bytes": 9858,
+      "sha256": "9565e97cf93c04df8e15623998cad75b84201e9ea2b0819815755a33d3573768"
     },
     {
       "path": "eslint.config.mjs",
@@ -1034,8 +1034,8 @@
     },
     {
       "path": "goal.md",
-      "bytes": 10954,
-      "sha256": "283e154c5874a9d960d88e09cd7535c7dee868f6507ba193638c3a14f943ff93"
+      "bytes": 11176,
+      "sha256": "3e9f46e1d907a21f3f49b89267836427296e0c8e7ed5a5b7742418f94f1af2e7"
     },
     {
       "path": "ops/.env.example",
@@ -1509,8 +1509,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 27419,
-      "sha256": "cc72e99c84b2bac23bf313ca27a8c05624d9f60a9806e3a38fd28e38e67478f0"
+      "bytes": 27636,
+      "sha256": "183f36cdec8e9201513b05170e0e05fbad47e1267c522671cfd289fb8399c73f"
     },
     {
       "path": "validation/test_database_live.py",
@@ -1524,8 +1524,8 @@
     },
     {
       "path": "validation/test_drift.py",
-      "bytes": 8446,
-      "sha256": "231905abf3d560ae7113aaa2acbed2cbd1f7a0a62abbebe0d7f41bf2c45296e0"
+      "bytes": 8464,
+      "sha256": "5e4c1ea5fa5aaac9f5818602668f417cefca6e729934232523e36baa7599a95b"
     },
     {
       "path": "validation/test_http_probe.py",
