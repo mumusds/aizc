@@ -17,3 +17,5 @@ ops/state/
 dist/
 .mypy_cache/
 .ruff_cache/
+# Claude Code: personal settings and the per-repo GH_TOKEN stay on this machine
+.claude/settings.local.json

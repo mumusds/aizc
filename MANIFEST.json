@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T19:42:45Z",
+  "created_at": "2026-11-29T20:11:02Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 336,
-  "total_bytes": 14274673,
+  "file_count": 337,
+  "total_bytes": 14275817,
   "files": [
     {
       "path": ".ai/approvals.json",
@@ -29,8 +29,13 @@
     },
     {
       "path": ".gitignore",
-      "bytes": 190,
-      "sha256": "7b94d97cdd774a7ada8ff9a64ac059a71119d0acf40bb612ba15fa308b4ed2b3"
+      "bytes": 298,
+      "sha256": "e1cf565a62f7d919d11675c22d5756daf530de8ce4c53b90081ac8858450a54d"
+    },
+    {
+      "path": ".mcp.json",
+      "bytes": 123,
+      "sha256": "4fac891d4edc1c72f62913b3c23706deec93968d30dd115fe63835682c0e4bef"
     },
     {
       "path": ".npmrc",
@@ -59,8 +64,8 @@
     },
     {
       "path": "CLAUDE.md",
-      "bytes": 10,
-      "sha256": "918b1c90559355ef78f33fdf3562f2b021ef8bdfd8a5c8415e5decd44934de55"
+      "bytes": 923,
+      "sha256": "55544e26f6eac00aaeda67e7276c5600b1296f9ff435d78722d842f944c61da4"
     },
     {
       "path": "README.md",
