@@ -5,7 +5,7 @@
 
 合同指 contracts/ 下的全部文件、database/001_initial.sql 与 design/tokens.css。改了其中任何一个，
 同一个变更里 docs/26_ADR.md 必须在末尾追加至少一条合格的决定记录：标题是 `## ADR-<三位编号>｜<标题>｜<状态>`，
-编号没有用过，标题下有正文。docs/26_ADR.md 只追加：原有内容必须原样是新内容的开头，删改、插入都不行。
+编号没有用过，标题下有正文；只认 Markdown 渲染出来的标题，代码块、HTML 注释里的示例不算。docs/26_ADR.md 只追加：原有内容必须原样是新内容的开头，删改、插入都不行。
 由 scripts/gen_docs.py 生成的区块（<!-- BEGIN:x --> 与 <!-- END:x --> 之间）不算在内，它们跟着合同重新生成。
 路径按 NUL 分隔读取，中文等需要转义的文件名不会漏检。
 退出码：0 通过；1 违规；2 用法或 git 错误。
@@ -44,15 +44,24 @@ def adr_lines(root: Path, rev: str) -> list[str]:
     return GENERATED.sub(lambda m: f'{m.group(1)}{m.group(3)}', text).splitlines()
 
 
-def new_records(appended: list[str], used: set[str]) -> tuple[list[str], list[str]]:
-    """追加部分里的合格记录编号，以及不合格的原因。"""
+def headings(lines: list[str]) -> list[tuple[int, int]]:
+    """Markdown 渲染出来的一、二级标题：(起始行, 级别)。代码块、HTML 注释、缩进代码里的不算（审核 R2-07）。"""
+    from markdown_it import MarkdownIt  # validation/requirements.txt 里的 markdown-it-py
+
+    tokens = MarkdownIt('commonmark').parse('\n'.join(lines) + '\n')
+    return [(t.map[0], int(t.tag[1])) for t in tokens if t.type == 'heading_open' and t.tag in ('h1', 'h2') and t.map]
+
+
+def new_records(after: list[str], start: int, used: set[str]) -> tuple[list[str], list[str]]:
+    """after 从第 start 行起追加的部分里，合格记录的编号与不合格的原因。"""
     good, bad = [], []
-    headings = [n for n, ln in enumerate(appended) if ln.startswith('## ')]
-    for k, n in enumerate(headings):
-        line = appended[n]
-        if not line.startswith('## ADR-'):
+    found = headings(after)
+    for k, (n, level) in enumerate(found):
+        line = after[n]
+        if n < start or level != 2 or not line.startswith('## ADR-'):
             continue
-        body = appended[n + 1:headings[k + 1] if k + 1 < len(headings) else len(appended)]
+        end = found[k + 1][0] if k + 1 < len(found) else len(after)
+        body = after[n + 1:end]
         match = RECORD.match(line)
         if not match:
             bad.append(f'标题格式不对：{line}')
@@ -71,13 +80,12 @@ def violations(root: Path, base: str, head: str = 'HEAD') -> list[str]:
     changed = [p for p in git(root, 'diff', '--name-only', '-z', '--no-renames', merge_base, head).split('\0') if p]
     out = []
     before, after = adr_lines(root, merge_base), adr_lines(root, head)
+    appended_from = len(before)
     if after[:len(before)] != before:
         out.append(f'{ADR} 只追加：已有内容被删改或在中间插入了文字（生成的区块除外）')
-        appended: list[str] = []
-    else:
-        appended = after[len(before):]
+        appended_from = len(after)
     used = {m.group(1).zfill(3) for ln in before if (m := ANY_NUMBER.match(ln))}
-    good, bad = new_records(appended, used)
+    good, bad = new_records(after, appended_from, used)
     out += [f'{ADR} 新增的记录不合格：{b}' for b in bad]
     contracts = sorted(p for p in changed if is_contract(p))
     if contracts and not good:

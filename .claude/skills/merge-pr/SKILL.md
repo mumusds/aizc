@@ -14,7 +14,7 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
    完成标志：`git merge-base --is-ancestor origin/main HEAD` 退出码为 0。
 
 2. **Codex 审核通过。** 按 `codex-review` 技能做完审核：`reports/evidence/<任务号>/review.md` 写着第几轮通过，低级问题已统一修改。审核之后又改了代码（第 1 步的合并除外），要再审一轮，仍计入四轮上限。
-   完成标志：审核记录里最后一轮的提交号是当前 `HEAD`，或者两者之间只有合并主分支与低级问题修改的提交。
+   完成标志：审核记录里最后一轮的提交号是当前 `HEAD`，或者两者之间只有三种提交：合并主分支、统一修改低级问题、只改审核记录本身（`git diff --name-only <受审提交> HEAD` 除合并带来的文件外只有 `reports/evidence/<任务号>/review.md` 与低级问题涉及的文件）（PR #7 审核 R2-10）。
 
 3. **在最新提交上验证。** 记下 `SHA=$(git rev-parse HEAD)`，`git status --porcelain` 为空。在仓库根目录、带 `TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres`（容器 `tv-pg17`）运行：
    - `.venv-docs/bin/python scripts/verify.py --profile <档>`：manifest、docs、reference、design、db、prototype
@@ -31,5 +31,7 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 
 5. **推送并开 PR。** `git push -u origin HEAD`；`gh pr create --base main`，描述分四段：What；Review（Codex 第几轮通过，审核记录的路径）；Verification（表格：命令、结果、用例数，表头写 `SHA` 与环境）；Open items。
 
-6. **等 CI，再核对一次，然后合并。** `gh pr checks <编号> --watch` 全部通过。然后 `git fetch origin`：`origin/main` 前进了，或者 PR 的最新提交不是 `SHA`，回到第 1 步。没变就在 `SHA` 上重跑第 4 步的 `approvals.py` 与 `checkpoint.py`，结论仍是“可以合并”才执行 `gh pr merge <编号> --merge --match-head-commit "$SHA"`。CI 没跑起来或失败，不合并。
+6. **等 CI，再核对一次，然后合并。** `gh pr checks <编号> --watch` 全部通过。然后 `git fetch origin`，记下 `MAIN=$(git rev-parse origin/main)`：`MAIN` 不是第 1 步合进来的那个，或者 PR 的最新提交不是 `SHA`，回到第 1 步。没变就在 `SHA` 上重跑第 4 步的 `approvals.py` 与 `checkpoint.py`，结论仍是“可以合并”才执行 `gh pr merge <编号> --merge --match-head-commit "$SHA"`。CI 没跑起来或失败，不合并。
    完成标志：`gh pr view <编号> --json state` 为 `MERGED`，本地 `git switch main && git pull --ff-only` 成功。
+
+7. **合并后核对主分支没有在最后一刻前进**（PR #7 审核 R2-09）。`--match-head-commit` 只绑定 PR 的最新提交，绑定不了 main；GitHub 免费套餐的私有仓库也没有“合并前必须与 main 同步”的服务端规则。所以合并后检查：合并提交的第一个父提交必须等于 `MAIN`（`git rev-parse <合并提交>^1`）。不等，说明在核对与合并之间 main 前进过（比如人刚签名关掉了 merge_to_main）：不要自己回退，停下，把两个提交号与 `approvals.py` 在新 main 上的结果交给人决定。升级 Pro 并在规则集里打开“合并前必须与 main 同步”的必需检查后，这个窗口由服务端关闭。

@@ -108,6 +108,20 @@ def test_a_contract_change_needs_a_real_new_record(repo, appended):
     assert repo.check(), appended
 
 
+@pytest.mark.parametrize('appended', [
+    '\n```markdown\n## ADR-002｜示例｜接受\n\n示例正文。\n```\n',      # 代码块里的格式示例
+    '\n~~~\n## ADR-002｜示例｜接受\n\n示例正文。\n~~~\n',
+    '\n<!--\n## ADR-002｜注释｜接受\n\n注释里的正文。\n-->\n',          # HTML 注释
+    '\n    ## ADR-002｜缩进代码｜接受\n\n    缩进代码块。\n',             # 缩进代码块
+])
+def test_examples_and_comments_are_not_records(repo, appended):
+    """只有渲染出来的二级标题才算决定记录（PR #7 审核 R2-07）。"""
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT + appended)
+    repo.commit('example only')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check()), appended
+
+
 def test_inserting_into_an_old_record_is_not_appending(repo):
     """往已有记录中间插入段落也是改写历史（PR #7 审核 R06）。"""
     repo.write('docs/26_ADR.md', ADR_TEXT.replace('正文。\n', '正文。\n\n补一段新理由。\n') + '\n## ADR-002｜乙｜接受\n\n原因。\n')
@@ -555,6 +569,13 @@ def test_ssh_hook_works_without_an_ssh_config(tmp_path):
     missing = tmp_path / 'none'
     assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'ls ~/.ssh'}}, missing).returncode == 2
     assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, missing).returncode == 0
+
+
+def test_ssh_hook_is_registered_for_every_tool():
+    """未知工具的检查只有在钩子收到所有工具事件时才有意义（PR #7 审核 R2-08）。"""
+    settings = json.loads((R / '.claude/settings.json').read_text(encoding='utf-8'))
+    entries = [e for e in settings['hooks']['PreToolUse'] if any('protect_ssh.py' in h['command'] for h in e['hooks'])]
+    assert entries and all(e.get('matcher', '*') in ('*', '') for e in entries), entries
 
 
 def test_ssh_hook_fails_closed_on_unreadable_input(ssh_config):
