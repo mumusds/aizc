@@ -1,0 +1,108 @@
+"""The auth and token operations follow contracts/openapi.json: access rules, scopes and body schemas (R025)."""
+
+import json
+from typing import Any, get_args
+
+import pytest
+from conftest import OPENAPI, ROOT, Contract
+from fastapi.routing import APIRoute
+from pydantic import BaseModel
+
+from app.api import schemas
+from app.auth import POLICIES, TOKEN_SCOPES
+from app.config import AppConfig
+from app.main import create_app
+from app.migrations.versions import v0001_initial
+
+R025 = next(
+    r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8")) if r["id"] == "R025"
+)
+MODELS: dict[str, type[BaseModel]] = {
+    name: getattr(schemas, name)
+    for name in (
+        "BootstrapRequest",
+        "LoginRequest",
+        "PasswordChange",
+        "TokenRequest",
+        "User",
+        "OK",
+        "Session",
+        "SessionList",
+        "TokenInfo",
+        "TokenCreated",
+        "Tokens",
+    )
+}
+CONSTRAINTS = ("format", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
+
+
+def shape(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+    """What a schema accepts, without titles, descriptions and the way each generator spells nullability."""
+    if "$ref" in schema:
+        return shape(defs[schema["$ref"].rsplit("/", 1)[-1]], defs)
+    if "anyOf" in schema:
+        variants = [shape(s, defs) for s in schema["anyOf"]]
+        merged: dict[str, Any] = {}
+        for v in variants:
+            for key, value in v.items():
+                merged[key] = merged.get(key, frozenset()) | value if key == "type" else value
+        return merged
+    out: dict[str, Any] = {}
+    types = schema.get("type")
+    if types is not None and "const" not in schema:
+        out["type"] = frozenset([types] if isinstance(types, str) else types)
+    out.update({key: schema[key] for key in CONSTRAINTS if key in schema})
+    if "enum" in schema:
+        out["enum"] = frozenset(schema["enum"])
+    if "items" in schema:
+        out["items"] = shape(schema["items"], defs)
+    if "properties" in schema:
+        out["properties"] = {name: shape(s, defs) for name, s in schema["properties"].items()}
+        out["required"] = frozenset(schema.get("required", ()))
+        out["additionalProperties"] = schema.get("additionalProperties", True)
+    return out
+
+
+@pytest.mark.parametrize("name", sorted(MODELS))
+def test_body_models_accept_exactly_what_the_contract_schema_accepts(name: str) -> None:
+    components = OPENAPI["components"]["schemas"]
+    expected = shape(components[name], components)
+    generated = MODELS[name].model_json_schema()
+    assert shape(generated, generated.get("$defs", {})) == expected
+
+
+def served_operations(config: AppConfig) -> dict[str, APIRoute]:
+    return {r.operation_id: r for r in create_app(config).routes if isinstance(r, APIRoute) and r.operation_id}
+
+
+def test_every_r025_operation_is_served(offline_config: AppConfig) -> None:
+    assert set(R025["operation_ids"]) <= set(served_operations(offline_config))
+
+
+def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, contract: Contract) -> None:
+    checked = 0
+    for operation_id in served_operations(offline_config):
+        if operation_id == "liveness":
+            continue
+        _, _, op = contract.operations[operation_id]
+        security = op.get("security", OPENAPI["security"])
+        expected = "public" if security == [] else "session" if security == [{"SessionCookie": []}] else "any"
+        rule = POLICIES[operation_id]
+        assert rule.access == expected, operation_id
+        assert list(rule.scopes) == op["x-required-scopes"], operation_id
+        checked += 1
+    assert checked == len(R025["operation_ids"])
+
+
+def test_token_scopes_are_the_contract_scopes_without_instance_admin() -> None:
+    enums = json.loads((ROOT / "contracts/enums.json").read_text(encoding="utf-8"))
+    assert set(enums["scopes"]) - {"instance:admin"} == TOKEN_SCOPES
+    assert set(get_args(schemas.Scope)) == TOKEN_SCOPES
+
+
+def test_first_migration_is_the_reviewed_script_unchanged() -> None:
+    script = (ROOT / "database/001_initial.sql").read_text(encoding="utf-8")
+    assert v0001_initial.SCRIPT.read_text(encoding="utf-8") == script
+    body = v0001_initial.script_body()
+    assert "\nBEGIN;" not in body and "\nCOMMIT;" not in body
+    assert script.index(body.strip()) > 0

@@ -13,17 +13,24 @@ extend-exclude = ["validation", "connector", "scripts", "design", "contracts", "
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF"]
+# User-facing error messages are Chinese (docs/07); full-width punctuation there is intended.
+allowed-confusables = ["，", "：", "；", "（", "）"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S603"]
+"tests/**" = ["S101", "S105", "S106", "S603"]  # asserts, synthetic secrets, subprocess
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
 files = ["backend/app", "tests"]
+
+[[tool.mypy.overrides]]
+# The spec's validation suite is plain pytest code; tests import its cases without type-checking them.
+module = ["validation", "validation.*"]
+follow_imports = "skip"
 
 [dependency-groups]
 dev = [

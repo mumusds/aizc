@@ -2,13 +2,14 @@
   "schema_version": "2.0",
   "spec_version": "2.0",
   "phase": "M0",
-  "current_task": "T025",
+  "current_task": "T018",
   "status": "in_progress",
-  "last_verified_commit": "22c8ebaa86febe48cef22c569d13c8fae5ec3ef1",
-  "iteration": 1,
+  "last_verified_commit": "68470d0d61879af2ab73bad9a1f7e3bc6739879f",
+  "iteration": 2,
   "completed_tasks": [
-    "T000"
+    "T000",
+    "T025"
   ],
   "blockers": [],
-  "next_action": "T000 已完成（分支 agent/t000-scaffold，证据 reports/runtime/T000/）。下一步 T025：认证、会话与工作区隔离（应用以非 owner、无 BYPASSRLS 的角色连接，每个请求 SET LOCAL）。M0 其余任务：T018、T032、T062。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
+  "next_action": "T025 已完成（分支 agent/t025-auth-isolation，证据 reports/runtime/T025/）。下一步 T018：隐私与外发策略。M0 其余任务：T032、T062。T025 只做了接口与数据库；登录页（设计 w19-auth 的登录部分）还没有任务认领，见 T025 证据的遗留项。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
 }

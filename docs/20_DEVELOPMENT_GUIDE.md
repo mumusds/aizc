@@ -62,7 +62,10 @@ npm ci && uv sync --frozen            # 按锁文件安装
 npm run check                         # G1：lint、格式、类型、构建（含 Python 的 ruff 与 mypy）
 npm test                              # 前端与扩展的单元测试
 uv run python -m pytest tests/unit tests/contract -q   # G2
-uv run techvault serve                # 本地起接口，GET /health/live
+uv run python -m pytest tests/integration -q          # G3 的应用部分，要 TECHVAULT_TEST_DATABASE_URL
+uv run python -m pytest tests/security -q             # G6，同上
+uv run techvault migrate                              # TECHVAULT_CONFIG_FILE 指向迁移角色的配置
+uv run techvault serve                # 本地起接口，TECHVAULT_CONFIG_FILE 指向应用配置（docs/21 第 4 节）
 uv run techvault worker
 npm run dev -w frontend/apps/web      # 网页开发服务器
 ```

@@ -1,11 +1,13 @@
-"""The `techvault` command used by ops/compose.production.template.yaml.
+"""The `techvault` command used by ops/compose.production.template.yaml: serve, worker, migrate.
 
-`serve` and `worker` exist. `migrate` is added by the task that brings the migration runner.
+All three read TECHVAULT_CONFIG_FILE: serve and worker the application config, migrate the migrator config.
 """
 
 import argparse
 import logging
 from collections.abc import Sequence
+
+log = logging.getLogger("techvault")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -15,6 +17,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     commands.add_parser("worker", help="run the background worker")
+    commands.add_parser("migrate", help="apply pending database migrations (run as the migration role)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -22,6 +25,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         import uvicorn
 
         uvicorn.run("app.main:create_app", factory=True, host=args.host, port=args.port, server_header=False)
+        return 0
+    if args.command == "migrate":
+        from app import migrate
+        from app.config import load_migrator_config
+
+        url = load_migrator_config().database_url
+        migrate.upgrade(url)
+        log.info("database schema at revision %s", migrate.current(url))
         return 0
     from app.worker import run
 

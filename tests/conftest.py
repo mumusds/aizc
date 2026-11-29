@@ -1,0 +1,242 @@
+"""Shared test support.
+
+Live tests (integration, security) build a database the way docs/21 deploys one: a fresh database, roles from
+database/roles.example.sql, the schema applied by `app.migrate` as the migration role, then the file's grants.
+They need TECHVAULT_TEST_DATABASE_URL, a superuser connection to PostgreSQL 17 with vector and pg_trgm available.
+Without it they fail rather than skip: quality/gates.json counts a skipped isolation test as not passed.
+"""
+
+import json
+import os
+import re
+import secrets
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
+
+import httpx2 as httpx
+import psycopg
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+from referencing.jsonschema import DRAFT202012
+
+from app import migrate
+from app.config import AppConfig
+from app.main import create_app
+from app.security.passwords import hash_password
+
+ROOT = Path(__file__).resolve().parents[1]
+OPENAPI: dict[str, Any] = json.loads((ROOT / "contracts/openapi.json").read_text(encoding="utf-8"))
+HTTP_METHODS = {"get", "put", "post", "patch", "delete"}
+ROLES_SQL = ROOT / "database/roles.example.sql"
+GRANTS_MARKER = "-- 以下授权在 001_initial.sql 执行之后运行。"
+TEST_ORIGIN = "https://testserver"
+BOOTSTRAP_SECRET = "bootstrap-" + "s" * 40  # synthetic; only ever used against throwaway databases
+
+
+class Contract:
+    """Validates bodies against contracts/openapi.json."""
+
+    def __init__(self) -> None:
+        resource = Resource.from_contents(OPENAPI, default_specification=DRAFT202012)
+        self.registry: Registry[Any] = Registry().with_resource("urn:techvault:openapi", resource)
+        self.operations = {
+            op["operationId"]: (method, path, op)
+            for path, item in OPENAPI["paths"].items()
+            for method, op in item.items()
+            if method in HTTP_METHODS
+        }
+
+    def validator(self, schema: dict[str, Any]) -> Draft202012Validator:
+        return Draft202012Validator(schema, registry=self.registry)
+
+    def schema(self, name: str) -> dict[str, Any]:
+        return {"$ref": f"urn:techvault:openapi#/components/schemas/{name}"}
+
+    def check(self, operation_id: str, response: httpx.Response) -> Any:
+        """The status is declared for the operation (or falls under default) and the body matches its schema."""
+        _, _, op = self.operations[operation_id]
+        declared = op["responses"].get(str(response.status_code)) or op["responses"]["default"]
+        ref = declared["content"]["application/json"]["schema"]["$ref"]
+        body = response.json()
+        self.validator({"$ref": "urn:techvault:openapi" + ref}).validate(body)
+        return body
+
+
+@pytest.fixture(scope="session")
+def contract() -> Contract:
+    return Contract()
+
+
+@pytest.fixture
+def offline_config() -> AppConfig:
+    """For tests that never reach the database: nothing listens on port 9, and engines connect lazily."""
+    return AppConfig(database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin=TEST_ORIGIN)
+
+
+# ---------------------------------------------------------------- live database
+
+
+@dataclass(frozen=True)
+class LiveDatabase:
+    name: str
+    admin_url: str  # superuser, connected to this database
+    migrator: str
+    migrator_url: str
+    app_role: str
+    app_url: str
+
+    def admin(self) -> psycopg.Connection[Any]:
+        return psycopg.connect(self.admin_url, autocommit=True)
+
+
+def _url(base: str, *, dbname: str, user: str | None = None, password: str | None = None) -> str:
+    parts = urlsplit(base)
+    netloc = parts.netloc
+    if user is not None:
+        host = netloc.rsplit("@", 1)[-1]
+        netloc = f"{quote(user)}:{quote(password or '')}@{host}"
+    return urlunsplit(parts._replace(netloc=netloc, path="/" + dbname))
+
+
+def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str, app_password: str) -> tuple[str, str]:
+    """database/roles.example.sql with names and passwords filled in, split at the post-migration grants."""
+    sql = ROLES_SQL.read_text(encoding="utf-8")
+    before, marker, after = sql.partition(GRANTS_MARKER)
+    assert marker, f"{ROLES_SQL} lost its grants marker"
+    replacements = {
+        ":'migrator_password'": f"'{migrator_password}'",
+        ":'app_password'": f"'{app_password}'",
+        "techvault_migrator": migrator,
+        "techvault_app": app,
+    }
+    out = []
+    for part in (before, after):
+        for old, new in replacements.items():
+            part = part.replace(old, new)
+        out.append(re.sub(r"\bDATABASE techvault\b", f"DATABASE {database}", part))
+    return out[0], out[1]
+
+
+@contextmanager
+def build_database() -> Iterator[LiveDatabase]:
+    base = os.environ.get("TECHVAULT_TEST_DATABASE_URL")
+    if not base:
+        pytest.fail("TECHVAULT_TEST_DATABASE_URL is not set; live tests need PostgreSQL 17 (see database/README.md)")
+    suffix = uuid.uuid4().hex[:10]
+    name, migrator, app = f"tvtest_{suffix}", f"tvmig_{suffix}", f"tvapp_{suffix}"
+    migrator_password, app_password = secrets.token_hex(16), secrets.token_hex(16)
+    before, after = roles_sql(
+        database=name, migrator=migrator, app=app, migrator_password=migrator_password, app_password=app_password
+    )
+    with psycopg.connect(base, autocommit=True) as su:
+        su.execute(f"CREATE DATABASE {name}")
+    db = LiveDatabase(
+        name=name,
+        admin_url=_url(base, dbname=name),
+        migrator=migrator,
+        migrator_url=_url(base, dbname=name, user=migrator, password=migrator_password),
+        app_role=app,
+        app_url=_url(base, dbname=name, user=app, password=app_password),
+    )
+    try:
+        with db.admin() as su:
+            su.execute(before)  # roles, database owner, connect and schema usage
+            su.execute("CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+        migrate.upgrade(db.migrator_url)
+        with db.admin() as su:
+            su.execute(after)  # the runtime role's table grants and revokes
+        yield db
+    finally:
+        with psycopg.connect(base, autocommit=True) as su:
+            su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+            su.execute(f"DROP ROLE IF EXISTS {app}")
+            su.execute(f"DROP ROLE IF EXISTS {migrator}")
+
+
+@pytest.fixture(scope="session")
+def live_db() -> Iterator[LiveDatabase]:
+    with build_database() as db:
+        yield db
+
+
+@dataclass(frozen=True)
+class Account:
+    user_id: uuid.UUID
+    workspace_id: uuid.UUID
+    username: str
+    password: str
+
+
+@pytest.fixture(scope="session")
+def make_account(live_db: LiveDatabase) -> Callable[..., Account]:
+    """Creates a synthetic user with its own workspace, as invite registration will (T055)."""
+
+    def make(*, admin: bool = False) -> Account:
+        username, password = f"user-{uuid.uuid4().hex[:8]}", secrets.token_urlsafe(18)
+        with live_db.admin() as su:
+            ws = su.execute("INSERT INTO workspaces(name) VALUES (%s) RETURNING id", (username,)).fetchone()
+            user = su.execute(
+                "INSERT INTO users(username, password_hash, is_admin) VALUES (%s, %s, %s) RETURNING id",
+                (username, hash_password(password), admin),
+            ).fetchone()
+            assert ws and user
+            su.execute("INSERT INTO memberships VALUES (%s, %s, 'owner')", (ws[0], user[0]))
+        return Account(user_id=user[0], workspace_id=ws[0], username=username, password=password)
+
+    return make
+
+
+@pytest.fixture(scope="session")
+def live_config(live_db: LiveDatabase) -> AppConfig:
+    return AppConfig(database_url=live_db.app_url, public_origin=TEST_ORIGIN, bootstrap_secret=BOOTSTRAP_SECRET)
+
+
+# ---------------------------------------------------------------- API clients against the live database
+
+
+@pytest.fixture
+def live_app(live_config: AppConfig) -> Iterator[FastAPI]:
+    app = create_app(live_config)
+    yield app
+    app.state.engine.dispose()
+
+
+@pytest.fixture
+def client(live_app: FastAPI) -> TestClient:
+    return browser(live_app)
+
+
+def browser(
+    app: FastAPI, user_agent: str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+) -> TestClient:
+    """A client with its own cookie jar, on the configured https origin so Secure cookies are kept."""
+    return TestClient(app, base_url=TEST_ORIGIN, headers={"User-Agent": user_agent})
+
+
+def sign_in(client: TestClient, account: Account) -> str:
+    """Logs in like the web page does and returns the CSRF token for later writes."""
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": account.username, "password": account.password},
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert response.status_code == 200, response.text
+    csrf: str = response.json()["csrf_token"]
+    return csrf
+
+
+def writes(csrf: str) -> dict[str, str]:
+    """Headers a browser page sends with a cookie-authenticated write."""
+    return {"Origin": TEST_ORIGIN, "X-CSRF-Token": csrf}
+
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}

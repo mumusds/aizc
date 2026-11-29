@@ -3,7 +3,7 @@
 | 文件 | 内容 |
 |---|---|
 | `001_initial.sql` | 第一个迁移：45 张表、索引、行级安全策略。Alembic 把它原样作为初始版本 |
-| `roles.example.sql` | 迁移角色与运行角色的示例 |
+| `roles.example.sql` | 迁移角色与运行角色的示例；数据库归迁移角色所有（ADR-016） |
 
 说明文档是 [docs/06_DATABASE.md](../docs/06_DATABASE.md)。
 
@@ -22,4 +22,4 @@ python scripts/verify.py --profile db
 
 ## 修改
 
-表结构是合同。修改按 `goal.md` 的改合同流程走。第一次部署之后，修改一律作为新的迁移文件追加，不改 `001_initial.sql`；在此之前（还没有任何部署过的库）的勘误直接改 `001_initial.sql`，并在 `docs/26_ADR.md` 记录，2.1 与 ADR-011 都是这样做的。
+表结构是合同。修改按 `goal.md` 的改合同流程走。第一次部署之后，修改一律作为新的迁移文件追加，不改 `001_initial.sql`；在此之前（还没有任何部署过的库）的勘误直接改 `001_initial.sql`，并在 `docs/26_ADR.md` 记录，2.1、ADR-011 与 ADR-016 都是这样做的。

@@ -76,6 +76,7 @@ sudo install -m 0400 -o 10001 -g 10001 app_config.json migrator_config.json ops/
 - 应用用运行角色连接数据库（`database/roles.example.sql`）：不是表的所有者、不是超级用户、没有 BYPASSRLS。迁移用另一个角色，作为一次性任务执行。
 - 服务端加密主密钥用于加密模型密钥、webhook 地址等配置，与数据库备份分开保管。它**不是**保险箱的密钥——保险箱的密钥只在使用者手里。
 - 初始化密钥是一次性的：用它创建第一个管理员之后即作废。
+- 两个配置文件都是 JSON，写错或多出的键会让程序拒绝启动。T025 起用到的键：`app_config.json` 有 `database_url`（运行角色的 `postgresql://` 连接串）、`public_origin`（浏览器里的地址，如 `https://你的域名`，带 Cookie 的写请求必须来自它）、`bootstrap_secret`（至少 32 个字符，可用 `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` 生成；建好管理员后可以删掉）；`migrator_config.json` 只有 `database_url`。其余几项（加密主密钥、SMTP、对象存储路径）由实现它们的任务加入。
 - 第三方模型的密钥由各使用者在界面里填写，不放在环境变量里。
 
 ## 5. 启动
@@ -84,7 +85,7 @@ sudo install -m 0400 -o 10001 -g 10001 app_config.json migrator_config.json ops/
 cd ops
 docker compose -f compose.production.template.yaml --env-file .env config --quiet   # 先检查展开后的配置
 docker compose -f compose.production.template.yaml --env-file .env up -d db
-# 以 techvault_bootstrap 执行 database/roles.example.sql 的前半部分：建两个角色与两个扩展
+# 以 techvault_bootstrap 执行 database/roles.example.sql 的前半部分：建两个角色、把数据库交给迁移角色、建两个扩展
 docker compose -f compose.production.template.yaml --env-file .env --profile ops run --rm migrate   # 迁移角色执行迁移
 # 再执行 roles.example.sql 的授权部分（必须在建表之后）
 docker compose -f compose.production.template.yaml --env-file .env up -d    # migrate 属于 ops profile，不会随之启动
