@@ -7,7 +7,7 @@
 #     contract  这次改动要满足的合同，如“T032 的验收：……”；默认读 .ai/state.json 的 current_task 在任务表里的 acceptance
 #     focus     本轮重点，如“上一轮之后的修复提交：abc123..def456”
 #
-# 结果写到 reports/runtime/codex-review-<时间>-r<轮>/：review.json（结论）、prompt.md（发出的提示词）、codex.log（过程）。
+# 结果写到 reports/runtime/codex-review-<时间>-r<轮>.<随机后缀>/：review.json（结论）、prompt.md（发出的提示词）、codex.log（过程）。
 # 审核在只含入库文件的临时工作树里进行（不含 .claude/settings.local.json、.venv、reports/runtime），
 # Codex 进程去掉 GH_TOKEN，它执行的命令只继承最基本的环境变量，沙箱只读。
 # 审核力度默认 xhigh；只动界面与文案的改动可以设 ZC_REVIEW_EFFORT=high（见 SKILL.md 规则 7）。
@@ -46,8 +46,9 @@ effort=${ZC_REVIEW_EFFORT:-xhigh}
 case "$effort" in high|xhigh) ;; *) echo "ZC_REVIEW_EFFORT 只能是 high 或 xhigh" >&2; exit 2 ;; esac
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-out="$repo/reports/runtime/codex-review-$stamp-r$round"
-mkdir -p "$out"
+mkdir -p "$repo/reports/runtime"
+# 每次调用一个独有的目录：并行跑两份独立审核时不会互相覆盖（R6-06）
+out=$(mktemp -d "$repo/reports/runtime/codex-review-$stamp-r$round.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")
 cleanup() {
   git -C "$repo" worktree remove --force "${work:?}/tree" >/dev/null 2>&1 || true

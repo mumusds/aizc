@@ -236,11 +236,13 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
             auth_of[sha] = authority(git.reader(sha))
         return auth_of[sha]
 
-    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', f'{root}..HEAD', '--', *FILES):
+    # 只核验签名根的后代：根之前分出去的旁支，在它合进来的那个合并上按“等于已核验的父提交”核对（R6-04）
+    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--ancestry-path', '--format=%H', f'{root}..HEAD',
+                         '--', *FILES):
         parent = git.parents(sha)[0]
         if auth(sha) != auth(parent) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
             out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
-    for sha in git.lines('rev-list', '--merges', f'{root}..HEAD'):
+    for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..HEAD'):
         trusted = [p for p in git.parents(sha) if git.is_ancestor(root, p)]
         if not any(auth(sha) == auth(p) for p in trusted):
             out.append(f'合并提交 {sha[:12]} 的授权内容不等于任何已核验的父提交')

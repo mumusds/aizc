@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T23:35:29Z",
+  "created_at": "2026-11-29T23:45:15Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14073403,
+  "total_bytes": 14082307,
   "files": [
     {
       "path": ".gitignore",
@@ -1289,8 +1289,8 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 12758,
-      "sha256": "9a0b963927568b6399cd8f0865ab5ce6ec81744c5e323bd46b93fe9b24c10c60"
+      "bytes": 12974,
+      "sha256": "93831f1c8f960bc90e047b7614615194d7fd4eff06d08acec3f3bd9b5153209d"
     },
     {
       "path": "scripts/check_contract_adr.py",
@@ -1299,8 +1299,8 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 12001,
-      "sha256": "2841065c3536c735e467fb774be0baf48fe910b3fc9ce6890a994d2c8ec99783"
+      "bytes": 13008,
+      "sha256": "1221f9661deca9186ae2c1f57407ca68f99b6f5eea1ceae8bc889b3b2ed75996"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1314,8 +1314,8 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 16745,
-      "sha256": "e5e0e3bfc086e61c60618427e223a4555aa09a53a50c5155d88c91db1b21e588"
+      "bytes": 17899,
+      "sha256": "5bb949e06309cbf42ee3a7e894f810250cc7bc57abe90f74177c4312463f70c8"
     },
     {
       "path": "scripts/verify.py",
@@ -1324,8 +1324,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 61686,
-      "sha256": "bd2bd65f3b1936bf2d9427dd3daf2a82624a830b15f7405b1fba9da4c6f71fde"
+      "bytes": 61682,
+      "sha256": "ec8ba1fd08d1e03b57d62ed46819c19edddd3cc5d53c2f55b7a7d0bb5a8ae696"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 13769,
-      "sha256": "fac550c73d8a121d3a5c5866dc343d638c63aa95d37922236c3a02b4a55f5e37"
+      "bytes": 14616,
+      "sha256": "e930916fa8467adf5e575f82954cb2f186d8f8981a944c3ba0c23912f05b9326"
     },
     {
       "path": "validation/test_connector.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 44631,
-      "sha256": "6105860a7cc0ac1b1a52f60c3dc2f84d6b57765ca646f5caa3672fd0362a0783"
+      "bytes": 50315,
+      "sha256": "1ad50cd69e537d9dade3717216e408fef2ae055dd011fd817d215324161a99d3"
     },
     {
       "path": "validation/test_http_probe.py",

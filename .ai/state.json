@@ -2,8 +2,8 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M0",
-  "current_task": "T062",
-  "status": "in_progress",
+  "current_task": "T018",
+  "status": "blocked",
   "last_verified_commit": "68470d0d61879af2ab73bad9a1f7e3bc6739879f",
   "iteration": 2,
   "completed_tasks": [

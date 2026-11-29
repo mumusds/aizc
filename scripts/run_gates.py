@@ -55,6 +55,18 @@ def git(root: Path, *args: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ''
 
 
+def tree_fingerprint(root: Path) -> str:
+    """受测内容的指纹：HEAD、相对 HEAD 的全部改动、未跟踪且未忽略的文件内容。工作区一开始就有改动也能比较（R6-05）。"""
+    h = hashlib.sha256(git(root, 'rev-parse', 'HEAD').encode())
+    h.update(subprocess.run(['git', 'diff', '--binary', 'HEAD'], cwd=root, capture_output=True).stdout)
+    untracked = subprocess.run(['git', 'ls-files', '--others', '--exclude-standard', '-z'], cwd=root, capture_output=True).stdout
+    for rel in sorted(p for p in untracked.split(b'\0') if p):
+        h.update(rel)
+        f = root / rel.decode('utf-8', 'replace')
+        h.update(hashlib.sha256(f.read_bytes()).digest() if f.is_file() else b'-')
+    return h.hexdigest()
+
+
 def kind_of(argv: list[str]) -> str:
     if 'pytest' in argv:
         return 'pytest'
@@ -208,18 +220,24 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         'gates_file': gates_file.resolve().relative_to(root).as_posix() if gates_file.resolve().is_relative_to(root) else str(gates_file),
         'gates_sha256': sha256(gates_file), 'gates': {},
     }
-    billable = False
-    if live & set(gate_ids):
-        approvals_report = approvals_report if approvals_report is not None else load_approvals(root)
-        billable = approvals_report.approvals.get('extra_billable_test_api_calls') is True
+    def billing_approved() -> bool:
+        """现在这一刻、签名核验后的计费授权；测试可以传入一个每次返回新结果的函数。"""
+        source = approvals_report() if callable(approvals_report) else approvals_report
+        source = source if source is not None else load_approvals(root)
+        return source.approvals.get('extra_billable_test_api_calls') is True
+
+    report['billable_at_start'] = billing_approved() if live & set(gate_ids) else False
+    start = tree_fingerprint(root)
     report['changed_during_run'] = False
     for gid in gate_ids:
         gate = {**by_id[gid], 'requires_live': gid in live}
+        billable = False
+        if gid in live:
+            # 真实模型会产生费用：启动前一刻再核对受测内容没变、授权仍有效（R6-03）
+            billable = not report['changed_during_run'] and tree_fingerprint(root) == start and billing_approved()
         report['gates'][gid] = run_gate(root, gate, out, run_id, env, timeout, billable)
-        # 每个门禁结束都复核：提交号或工作区变了，这次的结果就不是某一个提交的结果（R4-04）
-        now_commit = git(root, 'rev-parse', 'HEAD') or None
-        now_clean = git(root, 'status', '--porcelain') == ''
-        if now_commit != report['commit'] or (report['clean'] and not now_clean):
+        # 每个门禁结束都复核受测内容：变了，这次的结果就不是某一个代码状态的结果（R4-04、R6-05）
+        if tree_fingerprint(root) != start:
             report['changed_during_run'] = True
     report['finished_at'] = now()
     report['results'] = {gid: g['status'] for gid, g in report['gates'].items()}

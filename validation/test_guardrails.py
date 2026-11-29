@@ -261,6 +261,14 @@ def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_worl
     assert report['results']['G5'] == ('NOT_RUN' if not ran else 'PASS')
 
 
+def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world):
+    """授权在前面的门禁运行期间被撤回，G5 不能启动（R6-03）。"""
+    answers = iter([True, False, False, False])
+    report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'withdrawn',
+                              env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=lambda: billable(next(answers)))
+    assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
 def test_live_gate_reads_the_signed_approvals_by_default(gate_world):
     """不传授权结果时读仓库自己的授权：这里未配置签名人，计费授权为否。"""
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'live-default', env={'TECHVAULT_RUN_LIVE_TESTS': '1'})
@@ -333,6 +341,29 @@ def test_a_tree_changed_during_the_run_cannot_become_evidence(gate_world):
     proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', 'G8,G2',
                            '--run-id', 'changing-cli'], capture_output=True, text=True)
     assert proc.returncode != 0, proc.stdout
+
+
+def test_a_dirty_tree_changed_again_during_the_run_fails(gate_world):
+    """从有改动的工作区起跑，运行途中再改，也要发现（R6-05）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    gates = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    touch = [sys.executable, '-c', 'open("ok/test_ok.py", "a").write("# changed again\\n")']
+    gates['gates'].append({'id': 'G8', 'commands': [touch], 'required_paths': ['ok'], 'requires_live': False})
+    (gate_world / 'quality/gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    with (gate_world / 'ok/test_ok.py').open('a', encoding='utf-8') as fh:
+        fh.write('# uncommitted before the run\n')
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', 'G2,G8',
+                           '--run-id', 'dirty-twice'], capture_output=True, text=True)
+    assert proc.returncode != 0, proc.stdout
+
+
+def test_review_output_directories_are_unique_per_run():
+    """并行跑两份审核时各有各的证据目录（R6-06）。"""
+    script = (R / '.claude/skills/codex-review/review.sh').read_text(encoding='utf-8')
+    assert re.search(r'out=\$\(mktemp -d "\$repo/reports/runtime/codex-review-', script), 'review.sh 要用 mktemp -d 分配输出目录'
 
 
 def test_a_run_id_is_used_once(gate_world):
@@ -476,10 +507,25 @@ def test_soft_checkpoint_opens_the_next_milestone(tmp_path):
     assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
 
 
+def approve_in_file(root, milestone):
+    """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。"""
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    for m in cp['milestones']:
+        if m['id'] == milestone:
+            m.update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git = git_repo_existing(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', f'owner approves {milestone}')
+
+
 def test_hard_checkpoint_stops_until_a_valid_approval(tmp_path):
     root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
     out = checkpoint.evaluate(root, passed(root), approvals())
     assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('stop', 'M1', [])
+    out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))  # 替身说已签名，文件里却没有批准
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1')
+    approve_in_file(root, 'M1')
     out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
     assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('continue', 'M2', ['T5'])
 
@@ -498,6 +544,8 @@ def test_nothing_startable_is_a_stop_not_a_loop(tmp_path):
 
 def test_all_milestones_exited_is_done(tmp_path):
     root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], reports=['M0', 'M1', 'M2'])
+    passed(root)
+    approve_in_file(root, 'M1')
     out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
     assert out['decision'] == 'done'
 
@@ -681,12 +729,65 @@ def test_rework_at_a_hard_checkpoint_can_be_approved_again(tmp_path):
     (root / 'reports/evidence/milestone-M1.md').write_text('报告（返工后）\n', encoding='utf-8')
     git('add', '-A')
     git('commit', '-q', '-m', 'fresh gates and updated report')
-    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'  # 旧批准不算
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert out['current_milestone'] == 'M1'  # 旧批准不算
+    # 门禁证据与新版报告一致，缺的只是人的新签名：停下等人，而不是要求重跑门禁（R6-01）
+    assert out['decision'] == 'stop' and out['allowed_tasks'] == [] and out['milestones'][1]['gates_passed'], out['reason']
+    proc = run_checkpoint_cli(root)
+    assert proc.returncode == checkpoint.STOP
     cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
     cp['milestones'][1].update(approved_at='2026-12-02T10:00:00Z', approved_by='owner')
     (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
     git('add', '-A')
     git('commit', '-q', '-m', 'owner approves the reworked M1')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_an_approval_merged_onto_changed_code_does_not_cover_it(tmp_path):
+    """人在分支上批准受测代码 A，批准合进来时目标分支已有产品改动 B：合并结果没有被验收（R6-02）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 and m1 closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval')
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner approves M1 on a branch')
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('product change B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'product change lands first')
+    git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
+
+
+def test_an_approval_merged_without_other_changes_is_accepted(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval')
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner approves M1 on a branch')
+    git('checkout', '-q', 'main')
+    git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
 
 

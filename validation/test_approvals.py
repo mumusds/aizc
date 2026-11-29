@@ -263,6 +263,21 @@ def test_duplicate_milestone_ids_are_rejected(repo):
     assert any('重复' in v for v in repo.check().violations)
 
 
+def test_parallel_merges_before_the_root_are_not_violations(repo, keys):
+    """人在分支上首次配置签名人期间，main 合进了普通 PR：那个合并不在签名根的后代里，不算违规（R6-04）。"""
+    repo.git('switch', '-q', '-c', 'feature')
+    (repo.path / 'feature.txt').write_text('普通产品改动\n', encoding='utf-8')
+    repo.commit('feature work')
+    repo.git('switch', '-q', 'main')
+    repo.git('switch', '-q', '-c', 'owner-config')
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge a product PR', 'feature')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge the approver configuration', 'owner-config')
+    report = repo.check()
+    assert report.mode == 'configured' and report.violations == [], report.violations
+
+
 def test_malformed_approval_fields_are_rejected(repo):
     cp = checkpoints()
     cp['milestones'][0]['approved_at'] = '明天'
