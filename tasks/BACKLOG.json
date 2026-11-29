@@ -1015,7 +1015,7 @@
       "R032"
     ],
     "status": "done",
-    "acceptance": "quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过；release 档在产品完成前保持 BLOCKED。",
+    "acceptance": "quality/gates.json 的 G0–G9 各登记了真实命令，由门禁执行器 scripts/run_gates.py 判定：缺测试目录或入口、没有用例、有跳过、未运行、没有人签名授权的真实模型门禁，都判为未通过。各门禁的测试入口由负责该能力的任务建立（G4：T061；G5：T029；G7：T030；G8：T021；G9：T099），建立之前对应门禁是 NOT_RUN，挡住列了它的里程碑出关。release 档在产品完成前保持 BLOCKED。",
     "reads": [
       "docs/18_TEST_PLAN.md",
       "docs/20_DEVELOPMENT_GUIDE.md"

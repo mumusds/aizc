@@ -13,7 +13,7 @@
 | T000 | P0 | 建立仓库、锁定依赖、接入规格基线 | 无 | 仓库里有真实的依赖锁文件与可运行的空壳应用；scripts/verify.py 的 docs、reference、design 三档通过，db 档在 PostgreSQL 17 上通过；没有空的成功测试命令。 |
 | T018 | P0 | 隐私与外发策略 | T000 | 每个资源有 ai_policy；默认值按类型取 contracts/enums.json；策略为 local_only 或 disabled 的内容在任何路径下都不会出现在发往第三方模型的请求里（用抓包式测试证明）。 |
 | T025 | P0 | 认证、会话与工作区隔离 | T000 | 应用用非 owner、无 BYPASSRLS 的数据库角色连接；每个请求在事务内 SET LOCAL 工作区与用户；跨工作区读写、关系、搜索、对象下载全部被拒；validation/test_database_live.py 的用例在 PostgreSQL 17 上通过。 |
-| T032 | P0 | 真实测试与发布门禁 | T000 | quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过；release 档在产品完成前保持 BLOCKED。 |
+| T032 | P0 | 真实测试与发布门禁 | T000 | quality/gates.json 的 G0–G9 各登记了真实命令，由门禁执行器 scripts/run_gates.py 判定：缺测试目录或入口、没有用例、有跳过、未运行、没有人签名授权的真实模型门禁，都判为未通过。各门禁的测试入口由负责该能力的任务建立（G4：T061；G5：T029；G7：T030；G8：T021；G9：T099），建立之前对应门禁是 NOT_RUN，挡住列了它的里程碑出关。release 档在产品完成前保持 BLOCKED。 |
 | T062 | P0 | 自主开发防走偏护栏 | T000 | CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对 contracts/ 的修改都必须同时更新 decisions.json 或 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。 |
 
 ## M1 最小闭环

@@ -7,8 +7,8 @@
 
 | 验收条件 | 证据 |
 |---|---|
-| `quality/gates.json` 的 G0–G9 各有真实命令 | 每个门禁都是不经 shell 的参数列表（ADR-017；`validation/test_contracts.py::test_gate_commands_run_in_this_repository`）。G4、G5、G7、G8、G9 指向的测试目录与脚本由各自的任务建立（见“遗留”），在那之前执行器判它们为 NOT_RUN |
-| 没有用例、全部跳过、未运行都判为未通过 | `scripts/run_gates.py` 的判定；`validation/test_guardrails.py` 的 15 个判定用例、真实 pytest 运行（通过、跳过、没有用例、缺目录、未授权的真实模型门禁、命令失败）、里程碑证据只在干净且全部通过时写入 |
+| G0–G9 各登记了真实命令，由执行器判定（ADR-020 修订后的验收） | 每个门禁都是不经 shell 的参数列表（ADR-017；`validation/test_contracts.py::test_gate_commands_run_in_this_repository`）。G4、G5、G7、G8、G9 的测试入口按 ADR-020 由 T061、T029、T030、T021、T099 建立，在那之前执行器判它们为 NOT_RUN |
+| 缺入口、没有用例、有跳过、未运行、未授权的真实模型门禁都判为未通过 | `scripts/run_gates.py` 的判定；`validation/test_guardrails.py` 的 15 个判定用例、真实 pytest 运行（通过、跳过、没有用例、缺目录、未授权的真实模型门禁、命令失败）、里程碑证据只在干净且全部通过时写入 |
 | release 档在产品完成前保持 BLOCKED | `verify.py --profile release` → BLOCKED，退出码 2 |
 | 门禁结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数 | `reports/runtime/<run_id>/gates.json`，另含工作区是否干净、环境、日志路径与 SHA-256 |
 | 门禁脚本里没有无条件成功的分支，并有自检测试 | 判定函数的每条通过路径都要求退出码 0 与用例或结果状态；6 处故意改坏（允许跳过、允许零用例、允许 PARTIAL、忽略缺目录、脏工作区也写证据、接受任意提交的证据）都被测试抓到 |

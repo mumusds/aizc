@@ -313,3 +313,21 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_guardrails.py` 新增 43 例，用一份假的 SSH 配置（`ZC_SSH_CONFIG`），仓库里不出现真实的主机别名与私钥文件名：19 种访问私钥或发起 SSH 连接的命令被拒（包括用绝对、相对路径调用客户端），8 种日常命令（推送、生成临时密钥、签名核验、安装 openssh-client 等）放行，文件工具按路径而不是按文字内容判断，没有 SSH 配置时通用规则照样生效；读不懂输入、缺必需字段、字段类型不对时拒绝，不认识的工具检查它的全部文字参数。主机别名与私钥文件名由钩子在运行时从 `~/.ssh/config` 读取。另在真实会话里核对过：`ssh -V` 被钩子拒绝，读取 `~/.ssh/config` 被 deny 规则拒绝。
 
 **影响的文件。** `.claude/settings.json`、`.claude/hooks/protect_ssh.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md`、`docs/reviews/2026-11-29-plan-config-autonomy-review.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值；不改锁定的决定（D25 没有涉及 sudo、出网与私钥）。
+
+## ADR-020｜T032 交付门禁执行器；各门禁的测试入口归负责该能力的任务｜接受
+
+**背景。** R032 与 T032 的验收原文是“quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过”。PR #7 第 2 轮审核（R2-04）指出：T032 标为完成时，G4、G7 的 npm 入口、G5、G8 的测试目录、G9 的审计脚本都还不存在。照字面读，这些入口都得在 M0 建好，可它们测的能力分别在 M1–M7 才实现：G5 要真实模型与人的计费授权，G9 要发布候选的独立审计。M0 只有全部任务完成才能出关，于是 M0 要等到 M7，和 ADR-017 刚解开的死锁是同一种。
+
+**决定。**
+
+- T032 负责门禁的执行与判定：`scripts/run_gates.py` 按 `quality/gates.json` 执行；缺测试目录或入口、没有用例、有跳过、未运行、没有人签名授权的真实模型门禁，都判为未通过。
+- 各门禁的测试入口由负责该能力的任务建立：G4 由 T061（第一个界面任务）建，G5 由 T029（模型适配器）建，G7 由 T030 建，G8 由 T021 建，G9 由 T099 建。建立之前，执行器判它们为 NOT_RUN，并挡住列了它们的里程碑出关（ADR-017 的里程碑门禁清单）。
+- R032 与 T032 的验收文字改成上面的意思，两处逐字相同。T032 按新的验收已经完成。
+
+**代价。** “每个门禁都有能跑的入口”这件事分散到五个任务里，要靠里程碑门禁挡住遗漏：M1 出关时 G4 必须真实通过，M6 时 G7、G8 必须真实通过，M7 时全部门禁都必须真实通过。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 照旧检查需求与任务的验收逐字相同；`validation/test_guardrails.py` 检查执行器把缺入口、没有用例、有跳过、未授权的真实模型门禁都判为未通过；在仓库上实跑，G4、G5、G7、G8、G9 为 NOT_RUN。
+
+**影响的文件。** `contracts/requirements.json`（R032 的验收）、`tasks/BACKLOG.json`（T032 的验收）、由它们生成的 `tasks/TASKS.md` 与 `docs/24_REQUIREMENTS_TRACEABILITY.md`、`reports/evidence/T032/README.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。
