@@ -4,13 +4,16 @@
     python scripts/checkpoint.py                       输出 JSON；退出码见下
     python scripts/checkpoint.py --gates-result <文件>  用门禁执行器在当前提交上的结果核对里程碑的 gates
     python scripts/checkpoint.py --summary             只输出，不以退出码表达停下（CI 用）
+    python scripts/checkpoint.py --root <目录>         核对另一个仓库（测试用）
 
-里程碑按 .ai/checkpoints.json 的顺序推进。一个里程碑出关要同时满足：任务全部 done；`gates` 列出的门禁在
-当前提交上 PASS（由 --gates-result 证明，没有就是 NOT_RUN）；里程碑报告在 reports/evidence/milestone-M?.md；
-硬检查点还要人的批准有效（scripts/approvals.py，ADR-018）。当前里程碑是第一个没有出关的里程碑，
-可以开工的任务是它（及之前）里依赖全部 done、自己还没 done 的任务。
+里程碑按 .ai/checkpoints.json 的顺序推进。一个里程碑出关要同时满足：任务全部 done；`gates` 列出的门禁真实通过；
+里程碑报告在 reports/evidence/milestone-M?.md；硬检查点还要人的批准有效（scripts/approvals.py，ADR-018）。
+当前里程碑是第一个没有出关的里程碑，可以开工的任务是它（及之前）里依赖全部 done、自己还没 done 的任务。
 
---gates-result 的格式：{"commit": "<提交号>", "results": {"G0": "PASS", ...}}，由门禁执行器（T032）写出。
+门禁通过的证明，二者有一即可：
+- 入库的里程碑门禁证据 reports/evidence/milestone-M?.gates.json（`scripts/run_gates.py --milestone M? --record`
+  在干净的工作区写出），它的提交号必须是当前 HEAD 或 HEAD 的祖先，所列门禁全部 PASS。出关之后不必每次重跑。
+- --gates-result 指向的门禁执行器结果（reports/runtime/<run_id>/gates.json），提交号必须正好是当前 HEAD。
 
 退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
 """
@@ -39,18 +42,41 @@ def head_commit(root: Path) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+def is_ancestor(root: Path, commit: str, head: str) -> bool:
+    proc = subprocess.run(['git', 'merge-base', '--is-ancestor', commit, head], cwd=root, capture_output=True, text=True)
+    return proc.returncode == 0
+
+
+def recorded_results(root: Path, milestone: str, head: str | None) -> dict[str, str]:
+    """入库的里程碑门禁证据；提交号不在当前历史里时不算。"""
+    path = root / f'reports/evidence/milestone-{milestone}.gates.json'
+    if head is None or not path.is_file():
+        return {}
+    evidence = json.loads(path.read_text(encoding='utf-8'))
+    commit = evidence.get('commit')
+    if evidence.get('milestone') != milestone or not isinstance(commit, str) or not is_ancestor(root, commit, head):
+        return {}
+    return dict(evidence.get('results', {}))
+
+
 def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     milestones = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
     tasks = json.loads((root / 'tasks/BACKLOG.json').read_text(encoding='utf-8'))
     by_id = {t['id']: t for t in tasks}
     head = head_commit(root)
-    results = {}
+    current_results = {}
     if gates_result is not None:
-        results = gates_result.get('results', {}) if head is not None and gates_result.get('commit') == head else {}
+        current_results = gates_result.get('results', {}) if head is not None and gates_result.get('commit') == head else {}
     rows = []
     for m in milestones:
         mine = [t for t in tasks if t['milestone'] == m['id']]
-        gates = {g: results.get(g, 'NOT_RUN') for g in m['gates']}
+        recorded = recorded_results(root, m['id'], head)
+        gates = {}
+        for g in m['gates']:
+            if 'PASS' in (recorded.get(g), current_results.get(g)):
+                gates[g] = 'PASS'
+            else:
+                gates[g] = current_results.get(g) or recorded.get(g) or 'NOT_RUN'
         row = {
             'id': m['id'],
             'checkpoint': m['checkpoint'],
@@ -97,10 +123,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--gates-result', type=Path)
     parser.add_argument('--summary', action='store_true', help='只输出状态；只有文件错误才以非零退出')
+    parser.add_argument('--root', type=Path, default=ROOT)
     args = parser.parse_args(argv)
+    root = args.root.resolve()
     try:
         gates_result = json.loads(args.gates_result.read_text(encoding='utf-8')) if args.gates_result else None
-        out = evaluate(ROOT, gates_result, load_approvals_module().check(ROOT))
+        out = evaluate(root, gates_result, load_approvals_module().check(root))
     except (OSError, ValueError, KeyError) as exc:
         print(f'无法读取检查点、任务表或门禁结果：{exc}', file=sys.stderr)
         return ERROR

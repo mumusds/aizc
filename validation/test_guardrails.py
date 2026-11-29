@@ -23,6 +23,7 @@ def load(name):
 
 adr_check = load('check_contract_adr')
 checkpoint = load('checkpoint')
+gates_runner = load('run_gates')
 
 ADR_TEXT = '# ADR\n\n## ADR-001｜甲｜接受\n\n正文。\n\n<!-- BEGIN:decisions -->\n| D01 | 旧 |\n<!-- END:decisions -->\n'
 
@@ -126,6 +127,89 @@ def test_product_code_needs_no_adr(repo):
     assert repo.check() == []
 
 
+# ---------------------------------------------------------------- 门禁执行器（T032）
+
+
+@pytest.mark.parametrize('kind,exit_code,counts,verify_status,want', [
+    ('pytest', 1, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, None, 'FAIL'),
+    ('pytest', 0, None, None, 'FAIL'),                                            # 没有 junit：不当作通过
+    ('pytest', 0, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, None, 'FAIL'),
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 3}, None, 'FAIL'),  # 全部跳过
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 1}, None, 'FAIL'),  # 有跳过
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, None, 'PASS'),
+    ('verify', 0, None, 'PARTIAL', 'FAIL'),
+    ('verify', 0, None, 'NOT_RUN', 'FAIL'),
+    ('verify', 0, None, None, 'FAIL'),
+    ('verify', 0, None, 'PASS', 'PASS'),
+    ('node-test', 0, {'tests': 0}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 4, 'skipped': 1}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 4, 'skipped': 0, 'todo': 0, 'cancelled': 0}, None, 'PASS'),
+    ('check', 2, None, None, 'FAIL'),
+    ('check', 0, None, None, 'PASS'),
+])
+def test_gate_judgement_has_no_unconditional_pass(kind, exit_code, counts, verify_status, want):
+    assert gates_runner.judge(kind, exit_code, counts, verify_status)[0] == want
+
+
+def test_node_test_counts_add_up_across_workspaces():
+    output = 'ℹ tests 4\nℹ pass 4\nℹ skipped 0\n...\nℹ tests 2\nℹ pass 2\nℹ skipped 1\n'
+    assert gates_runner.node_counts(output) == {'tests': 6, 'pass': 6, 'skipped': 1}
+
+
+@pytest.fixture
+def gate_world(tmp_path):
+    (tmp_path / 'ok').mkdir()
+    (tmp_path / 'ok/test_ok.py').write_text('def test_ok():\n    assert 1 + 1 == 2\n', encoding='utf-8')
+    (tmp_path / 'skipped').mkdir()
+    (tmp_path / 'skipped/test_skip.py').write_text('import pytest\n\n\n@pytest.mark.skip(reason="x")\ndef test_skip():\n    pass\n',
+                                                   encoding='utf-8')
+    (tmp_path / 'empty').mkdir()
+    (tmp_path / 'empty/README.md').write_text('没有用例\n', encoding='utf-8')
+    py = [sys.executable, '-m', 'pytest']
+    gates = {'gates': [
+        {'id': 'G2', 'commands': [py + ['ok', '-q']], 'required_paths': ['ok'], 'requires_live': False},
+        {'id': 'G3', 'commands': [py + ['skipped', '-q']], 'required_paths': ['skipped'], 'requires_live': False},
+        {'id': 'G4', 'commands': [py + ['empty', '-q']], 'required_paths': ['empty'], 'requires_live': False},
+        {'id': 'G5', 'commands': [py + ['ok', '-q']], 'required_paths': ['ok'], 'requires_live': True},
+        {'id': 'G6', 'commands': [py + ['missing', '-q']], 'required_paths': ['missing'], 'requires_live': False},
+        {'id': 'G7', 'commands': [py + ['ok', '-q'], [sys.executable, '-c', 'raise SystemExit(3)']], 'required_paths': ['ok'],
+         'requires_live': False},
+    ]}
+    (tmp_path / 'gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    return tmp_path
+
+
+def test_gate_runner_judges_real_runs(gate_world):
+    report = gates_runner.run(gate_world, ['G2', 'G3', 'G4', 'G5', 'G6', 'G7'], gate_world / 'gates.json', 'test-run', env={})
+    assert report['results'] == {'G2': 'PASS', 'G3': 'FAIL', 'G4': 'FAIL', 'G5': 'NOT_RUN', 'G6': 'NOT_RUN', 'G7': 'FAIL'}
+    assert report['ok'] is False
+    g2 = report['gates']['G2']['commands'][0]
+    assert g2['counts'] == {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0} and len(g2['log_sha256']) == 64
+    saved = json.loads((gate_world / 'reports/runtime/test-run/gates.json').read_text(encoding='utf-8'))
+    assert saved['results'] == report['results'] and 'commit' in saved
+    live = gates_runner.run(gate_world, ['G5'], gate_world / 'gates.json', 'test-live', env={'TECHVAULT_RUN_LIVE_TESTS': '1'})
+    assert live['results'] == {'G5': 'PASS'}
+
+
+def test_milestone_evidence_needs_a_clean_passing_run(gate_world):
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    failing = gates_runner.run(gate_world, ['G2', 'G3'], gate_world / 'gates.json', 'm-fail', env={})
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', failing)
+    (gate_world / 'ok/dirty.txt').write_text('未提交\n', encoding='utf-8')
+    dirty = gates_runner.run(gate_world, ['G2'], gate_world / 'gates.json', 'm-dirty', env={})
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', dirty)
+    (gate_world / 'ok/dirty.txt').unlink()
+    clean = gates_runner.run(gate_world, ['G2'], gate_world / 'gates.json', 'm-clean', env={})
+    path = gates_runner.record_milestone(gate_world, 'M0', clean)
+    evidence = json.loads(path.read_text(encoding='utf-8'))
+    assert evidence['commit'] == git('rev-parse', 'HEAD') and evidence['results'] == {'G2': 'PASS'} and evidence['logs']
+
+
 # ---------------------------------------------------------------- CI 与代码所有者
 
 
@@ -135,9 +219,11 @@ def test_ci_runs_the_spec_profiles_before_anything_else():
 
     ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
     jobs = ci['jobs']
-    first = [s.get('run', '') for s in jobs['spec']['steps'] if 'run' in s]
-    profiles = [cmd for cmd in first if 'scripts/verify.py --profile' in cmd]
-    assert [p.split()[-1] for p in profiles[:3]] == ['docs', 'reference', 'design']
+    runs = [s['run'] for s in jobs['spec']['steps'] if 'run' in s]
+    gate_steps = [cmd for cmd in runs if 'scripts/' in cmd]
+    assert 'scripts/run_gates.py --gates G0 ' in gate_steps[0] + ' '  # 规格作业里第一个检查就是 G0
+    g0 = next(g for g in json.loads((R / 'quality/gates.json').read_text(encoding='utf-8'))['gates'] if g['id'] == 'G0')
+    assert [c[-1] for c in g0['commands']] == ['docs', 'reference', 'design']
     for name, job in jobs.items():
         if name != 'spec':
             assert 'spec' in ([job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])), name
@@ -236,6 +322,58 @@ def test_all_milestones_exited_is_done(tmp_path):
     root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], reports=['M0', 'M1', 'M2'])
     out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
     assert out['decision'] == 'done'
+
+
+def git_repo(root):
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def git(*args):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=root, env=env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+    git('init', '-q')
+    return git
+
+
+def record_gates(root, milestone, commit, results=None):
+    path = root / f'reports/evidence/milestone-{milestone}.gates.json'
+    path.write_text(json.dumps({'milestone': milestone, 'commit': commit, 'results': results or {'G0': 'PASS', 'G2': 'PASS'}}),
+                    encoding='utf-8')
+
+
+def run_checkpoint_cli(root):
+    return subprocess.run([sys.executable, str(R / 'scripts/checkpoint.py'), '--root', str(root)], capture_output=True, text=True)
+
+
+def test_cli_stops_at_an_unapproved_hard_checkpoint_from_recorded_evidence(tmp_path):
+    """不传 --gates-result 的实际入口，也要靠入库的里程碑门禁证据认出 M0 已出关、M1 停在硬检查点（PR #7 审核 R03）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'milestones closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gate evidence')
+    proc = run_checkpoint_cli(root)
+    out = json.loads(proc.stdout)
+    assert proc.returncode == checkpoint.STOP and out['current_milestone'] == 'M1', (proc.returncode, out.get('reason'))
+
+
+def test_recorded_evidence_must_pass_and_come_from_this_history(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 closed')
+    record_gates(root, 'M0', '0' * 40)  # 不在历史里的提交
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['current_milestone'] == 'M0'
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'), {'G0': 'PASS', 'G2': 'NOT_RUN'})
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['current_milestone'] == 'M0'
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'))
+    out = checkpoint.evaluate(root, None, approvals())
+    assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
 
 
 def test_exit_codes_tell_a_driver_what_to_do():

@@ -88,7 +88,7 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 
 任务状态只有四种：planned（未开始）、in_progress（进行中）、blocked（受阻，原因写进 `.ai/state.json` 的 blockers）、done（验收在当前提交上真实通过）。进行中与已完成的任务，依赖必须全部是 done；`.ai/state.json` 的 completed_tasks 与状态为 done 的任务一致，current_task 是一个依赖已满足、尚未完成的任务。`validation/test_contracts.py` 检查这些（ADR-014）。
 
-`.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理运行 `python scripts/checkpoint.py`（T062 实现）核对退出条件，写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划。
+`.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理在干净的工作区运行 `python scripts/run_gates.py --milestone M? --record`（T032）：按 `quality/gates.json` 跑这个里程碑的 gates，全部真实通过才写入里程碑门禁证据 `reports/evidence/milestone-M?.gates.json`（提交号、每个门禁的结果、日志哈希）；没有用例、有跳过、缺测试目录、没有授权的真实模型测试，都不算通过。然后写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划；再运行 `python scripts/checkpoint.py`（T062）核对退出条件。它读入库的门禁证据，证据的提交号必须在当前历史里；退出码 2 表示停在未批准的硬检查点或授权违规。
 
 - **软检查点**：写完报告继续。
 - **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at` 与 `approved_by`，用自己的签名密钥提交。代理不得自己填。

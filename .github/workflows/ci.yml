@@ -1,5 +1,6 @@
-# 门禁 CI（T062，docs/40 第 7 节，ADR-017、ADR-018）。
-# 第一步是规格验证（G0 的 docs、reference、design 三档），然后核对改合同必须写 ADR、授权内容只认人签名的提交。
+# 门禁 CI（T062、T032，docs/40 第 7 节，ADR-017、ADR-018）。
+# 第一步是规格验证（G0：docs、reference、design 三档），其余作业等它通过；然后核对改合同必须写 ADR、授权内容只认人签名的提交。
+# 门禁由 scripts/run_gates.py 按 quality/gates.json 执行与判定，原始结果作为构件保存 30 天。
 # prototype 档要浏览器、约 6 分钟，留在开发虚拟机与发布前跑；G4、G5、G7、G8、G9 的测试目录建起来以后再接进来。
 # 第三方 Action 固定到提交号，版本发布满两周（与 uv 的 exclude-newer 同一原则）。
 name: ci
@@ -40,14 +41,10 @@ jobs:
         run: |
           uv venv .venv-docs --python 3.12
           uv pip install --python .venv-docs/bin/python -r validation/requirements.txt
-      - name: G0 docs
+      - name: G0 docs、reference、design
         env:
           ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
-        run: .venv-docs/bin/python scripts/verify.py --profile docs
-      - name: G0 reference
-        run: .venv-docs/bin/python scripts/verify.py --profile reference
-      - name: G0 design
-        run: .venv-docs/bin/python scripts/verify.py --profile design
+        run: .venv-docs/bin/python scripts/run_gates.py --gates G0 --run-id ci-g0
       - name: 文件清单
         run: .venv-docs/bin/python scripts/verify.py --profile manifest
       - name: 改合同必须写 ADR
@@ -60,6 +57,14 @@ jobs:
         run: .venv-docs/bin/python scripts/approvals.py
       - name: 检查点状态
         run: .venv-docs/bin/python scripts/checkpoint.py --summary
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-spec
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn
 
   app:
     name: G1 构建与前端测试，G2 单元与契约
@@ -80,12 +85,16 @@ jobs:
           enable-cache: false
       - run: npm ci
       - run: uv sync --frozen
-      - name: G1 npm run check
-        run: npm run check
-      - name: G1 npm test
-        run: npm test
-      - name: G2 单元与接口契约
-        run: uv run --frozen python -m pytest tests/unit tests/contract -q -W error
+      - name: G1 与 G2
+        run: python3 scripts/run_gates.py --gates G1,G2 --run-id ci-g1-g2
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-app
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn
 
   db:
     name: G3 PostgreSQL 17 与 G6 安全
@@ -120,9 +129,13 @@ jobs:
         run: |
           uv venv .venv-docs --python 3.12
           uv pip install --python .venv-docs/bin/python -r validation/requirements.txt
-      - name: G3 db 档（PostgreSQL 17）
-        run: .venv-docs/bin/python scripts/verify.py --profile db
-      - name: G3 集成
-        run: uv run --frozen python -m pytest tests/integration -q -W error
-      - name: G6 安全
-        run: uv run --frozen python -m pytest tests/security -q -W error
+      - name: G3 与 G6
+        run: .venv-docs/bin/python scripts/run_gates.py --gates G3,G6 --run-id ci-g3-g6
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-db
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn

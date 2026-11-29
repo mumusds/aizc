@@ -1014,7 +1014,7 @@
     "requirements": [
       "R032"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过；release 档在产品完成前保持 BLOCKED。",
     "reads": [
       "docs/18_TEST_PLAN.md",
