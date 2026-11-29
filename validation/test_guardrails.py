@@ -93,6 +93,33 @@ def test_existing_adr_text_cannot_be_edited(repo):
     assert any('只追加' in v for v in repo.check())
 
 
+@pytest.mark.parametrize('appended', [
+    '\n## ADR-001｜甲｜接受\n\n重复的编号。\n',   # 已有编号
+    '\n## ADR-002\n',                              # 没有标题与状态
+    '\n## ADR-002｜乙｜接受\n',                     # 没有正文
+])
+def test_a_contract_change_needs_a_real_new_record(repo, appended):
+    """重复编号、空标题、没有正文都不算新的决定记录（PR #7 审核 R06）。"""
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT + appended)
+    repo.commit('fake ADR')
+    assert repo.check(), appended
+
+
+def test_inserting_into_an_old_record_is_not_appending(repo):
+    """往已有记录中间插入段落也是改写历史（PR #7 审核 R06）。"""
+    repo.write('docs/26_ADR.md', ADR_TEXT.replace('正文。\n', '正文。\n\n补一段新理由。\n') + '\n## ADR-002｜乙｜接受\n\n原因。\n')
+    repo.commit('insert into ADR-001')
+    assert any('只追加' in v for v in repo.check())
+
+
+def test_contract_paths_with_non_ascii_names_are_seen(repo):
+    """git 默认给中文路径加引号，检查不能因此漏掉合同文件（PR #7 审核 R07）。"""
+    repo.write('contracts/vectors/中文向量.json', '{}\n')
+    repo.commit('add a contract file with a Chinese name')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check())
+
+
 def test_product_code_needs_no_adr(repo):
     repo.write('backend/app.py', 'x = 2\n')
     repo.commit('code')
