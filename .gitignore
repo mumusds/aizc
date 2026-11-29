@@ -14,3 +14,6 @@ pgdata/
 .venv-docs/
 .pi-glla/
 ops/state/
+dist/
+.mypy_cache/
+.ruff_cache/

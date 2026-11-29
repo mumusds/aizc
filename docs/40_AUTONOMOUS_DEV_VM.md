@@ -10,8 +10,8 @@
 |---|---|
 | 隔离 | 独立的虚拟机或云主机，不是你日常用的电脑，不挂载主机目录 |
 | 规格 | 8 核、16 GB 内存、100 GB 磁盘起步（要跑 PostgreSQL、浏览器测试、本机嵌入模型） |
-| 系统 | Ubuntu 24.04 LTS |
-| 软件 | Python 3.12 与 uv（装 Python 依赖、生成 `uv.lock`，G1 要用）、Node 24、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
+| 系统 | Ubuntu 24.04 LTS 或更新的 LTS（2026-11-29 在 26.04.1 上完成 T000，差别不影响开发） |
+| 软件 | uv（自动安装并管理项目用的 Python 3.12，系统自带的 Python 版本不影响；装依赖、生成 `uv.lock`，G1 要用）、Node 24 LTS 或更新的版本、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
 | 数据库 | 容器里的 PostgreSQL 17 加 pgvector 与 pg_trgm |
 | 账户 | 代理用普通用户运行，可以用 Docker；不需要 sudo 的地方不给 |
 | 快照 | 开工前打一个快照；每个里程碑通过后再打一个 |
@@ -83,6 +83,8 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 `contracts/decisions.json` 里的 28 条只有人能改。代理认为某条决定有问题时，把理由写进当轮报告，继续按现有决定执行，等人裁定。
 
 ## 7. 检查点
+
+任务状态只有四种：planned（未开始）、in_progress（进行中）、blocked（受阻，原因写进 `.ai/state.json` 的 blockers）、done（验收在当前提交上真实通过）。进行中与已完成的任务，依赖必须全部是 done；`.ai/state.json` 的 completed_tasks 与状态为 done 的任务一致，current_task 是一个依赖已满足、尚未完成的任务。`validation/test_contracts.py` 检查这些（ADR-014）。
 
 `.ai/checkpoints.json` 给每个里程碑定了退出条件。里程碑的任务全部完成后，代理运行 `python scripts/checkpoint.py`（T062 实现）核对退出条件，写 `reports/runtime/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划。
 

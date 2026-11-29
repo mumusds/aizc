@@ -27,6 +27,7 @@ OPS = {v['operationId']: v for p in O['paths'].values() for k, v in p.items() if
 PATH_OF = {v['operationId']: p for p, item in O['paths'].items() for k, v in item.items() if k in METHODS}
 REQS = load('contracts/requirements.json')
 TASKS = {t['id']: t for t in load('tasks/BACKLOG.json')}
+TASK_STATUSES = {'planned', 'in_progress', 'done', 'blocked'}  # 任务状态的全部取值（ADR-014）
 IDENTITY = {'schema_metadata', 'workspaces', 'users', 'memberships', 'invites', 'instance_settings', 'sessions', 'api_tokens'}
 S = O['components']['schemas']
 
@@ -319,7 +320,9 @@ def test_task_graph():
         visit(i)
     assert len(done) == 64 and 'T000' in TASKS and 'T099' in TASKS
     for t in TASKS.values():
-        assert t['status'] == 'planned' and t['steps'] and t['acceptance']
+        assert t['status'] in TASK_STATUSES and t['steps'] and t['acceptance'], t['id']
+        if t['status'] in {'in_progress', 'done'}:  # 只做依赖已全部完成的任务（ADR-014）
+            assert all(TASKS[d]['status'] == 'done' for d in t['depends_on']), t['id']
         for path in t['reads'] + t['contracts'] + t['vectors']:
             assert (R / path).is_file(), (t['id'], path)
         assert set(t['design']) <= PAGE_IDS, (t['id'], t['design'])
@@ -333,8 +336,18 @@ def test_checkpoints_and_agent_state():
     assert all(m['approved_at'] is None and m['approved_by'] is None for m in cp['milestones']), '批准只能由人填写'
     assert set(TASKS[t]['milestone'] for t in TASKS) == {m['id'] for m in cp['milestones']}
     assert all(v is False for k, v in load('.ai/approvals.json').items() if k != 'notes')
+    # 代理状态必须与任务表一致，而不是停在开发包交付时的样子（ADR-014）
     state = load('.ai/state.json')
-    assert state['current_task'] == 'T000' and state['completed_tasks'] == []
+    done = sorted(t for t in TASKS if TASKS[t]['status'] == 'done')
+    assert sorted(state['completed_tasks']) == done
+    in_progress = [t for t in TASKS if TASKS[t]['status'] == 'in_progress']
+    assert len(in_progress) <= load('.ai/budget.json')['max_parallel_writers']
+    if len(done) == len(TASKS):
+        assert state['current_task'] is None
+    else:
+        current = state['current_task']
+        assert current in TASKS and current not in done, current
+        assert all(TASKS[d]['status'] == 'done' for d in TASKS[current]['depends_on']), current
 
 
 def test_production_is_not_claimed():

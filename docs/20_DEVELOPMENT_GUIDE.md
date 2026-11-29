@@ -6,7 +6,7 @@
 
 先读 README、START_HERE、AGENTS、goal 和 00/01/04，再按当前阶段读专项文件。文档包不是已实现应用；第一步 M0 才建立可运行代码、lockfile、迁移 runner 和 CI。不要把验证探针复制成生产服务而不重做领域/权限/持久化设计。
 
-环境候选：Node 24 LTS、Python 3.12、PostgreSQL 17 加 pgvector。2026-11-29 建表脚本已在 PostgreSQL 17.12 加 pgvector 0.8.7 上通过 db 档；这只说明建表脚本可用，不代表所有 npm/PyPI 组合已安装测试。M0 在真实 Ubuntu/Kubuntu 沙箱确认 compatibility，锁定 npm/pnpm lock、uv.lock、镜像 digest 和浏览器构建版本。不要用浮动 latest 部署。[S01](30_SOURCES.md#s01)、[S02](30_SOURCES.md#s02)
+环境：Node 24 LTS（生产镜像与 CI 的目标版本，见 `.nvmrc`；本机用更新的 Node 也可以，2026-11-29 在 Node 26 上实测无差异）、Python 3.12（由 uv 安装与管理，系统自带的 Python 版本不影响）、PostgreSQL 17 加 pgvector。2026-11-29 建表脚本已在 PostgreSQL 17.12 加 pgvector 0.8.7 上通过 db 档；这只说明建表脚本可用，不代表所有 npm/PyPI 组合已安装测试。M0 在真实 Ubuntu/Kubuntu 沙箱确认 compatibility，锁定 npm/pnpm lock、uv.lock、镜像 digest 和浏览器构建版本。不要用浮动 latest 部署。[S01](30_SOURCES.md#s01)、[S02](30_SOURCES.md#s02)
 
 ## 2. 建仓与安全
 
@@ -53,6 +53,18 @@ python scripts/verify.py --profile docs|reference|design|prototype|db|manifest
 python scripts/gen_docs.py            # 改了合同之后重新生成文档里的表格
 python scripts/gen_docs.py --check    # 只检查，不写文件
 node design/command-core.test.mjs     # 命令核心的 JavaScript 实现过向量
+```
+
+应用工程（T000 起）。Node 至少 24.11（`engines`，`.npmrc` 开启 engine-strict）；生产与 CI 用 `.nvmrc` 里的 24 LTS，`@types/node` 也固定在 24，代码用到 Node 24 没有的接口时类型检查会报错。Python 由 uv 按 `.python-version` 用 3.12。依赖锁在 `package-lock.json` 与 `uv.lock`：
+
+```bash
+npm ci && uv sync --frozen            # 按锁文件安装
+npm run check                         # G1：lint、格式、类型、构建（含 Python 的 ruff 与 mypy）
+npm test                              # 前端与扩展的单元测试
+uv run python -m pytest tests/unit tests/contract -q   # G2
+uv run techvault serve                # 本地起接口，GET /health/live
+uv run techvault worker
+npm run dev -w frontend/apps/web      # 网页开发服务器
 ```
 
 **代码生成**：接口类型由 `contracts/openapi.yaml` 生成；命令菜单与枚举显示名由 `contracts/commands.json`、`contracts/enums.json` 生成；文案由 `contracts/i18n/` 提供。这些生成物不手改。

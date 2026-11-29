@@ -6,7 +6,7 @@
     "priority": "P0",
     "depends_on": [],
     "requirements": [],
-    "status": "planned",
+    "status": "done",
     "acceptance": "仓库里有真实的依赖锁文件与可运行的空壳应用；scripts/verify.py 的 docs、reference、design 三档通过，db 档在 PostgreSQL 17 上通过；没有空的成功测试命令。",
     "reads": [
       "AGENTS.md",

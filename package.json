@@ -1,0 +1,37 @@
+{
+  "name": "techvault",
+  "version": "0.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "workspaces": [
+    "frontend/apps/web",
+    "extension"
+  ],
+  "scripts": {
+    "check": "npm run lint && npm run format:check && npm run typecheck && npm run build && npm run check:py",
+    "lint": "eslint frontend extension",
+    "format:check": "prettier --check frontend extension eslint.config.mjs .prettierrc.json",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "check:py": "uv run --frozen ruff check backend tests && uv run --frozen ruff format --check backend tests && uv run --frozen mypy",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.72.2"
+  },
+  "overrides": {
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.1"
+    }
+  }
+}
