@@ -693,6 +693,19 @@ def test_ci_runs_the_spec_profiles_before_anything_else():
             assert 'spec' in ([job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])), name
 
 
+def test_the_authority_check_runs_even_after_earlier_ci_failures():
+    """推送前的 main 是否还在第一父链上只在当次推送里核对一次：前面的步骤失败也要照样运行，且不依赖前面建的环境（ADR-026 后续待办）。"""
+    import yaml
+
+    ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    step = next(s for s in ci['jobs']['spec']['steps'] if 'scripts/approvals.py' in s.get('run', ''))
+    assert step.get('if') == '${{ !cancelled() }}', step
+    assert step['run'].split()[0] == 'python3' and 'ZC_PREVIOUS_MAIN' in step['env']
+    imports = {line.split()[1].split('.')[0] for line in (R / 'scripts/approvals.py').read_text(encoding='utf-8').splitlines()
+               if line.startswith(('import ', 'from ')) and not line.startswith('from __future__')}
+    assert imports <= set(sys.stdlib_module_names), imports - set(sys.stdlib_module_names)  # 系统 python3 就能跑
+
+
 def test_codeowners_leave_agent_state_to_the_agent():
     """人掌握的 .ai 文件要所有者审批，代理每轮更新的 .ai/state.json 不要（PR #7 审核 R09）。"""
     owned = [line.split()[0] for line in (R / '.github/CODEOWNERS').read_text(encoding='utf-8').splitlines()

@@ -52,10 +52,13 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .venv-docs/bin/python scripts/check_contract_adr.py --base "$BASE"
       - name: 授权内容只认人签名的提交
+        # 前面的步骤失败也照样运行：推送前的 main 是否还在第一父链上只在当次推送里核对一次（ADR-026）。
+        # approvals.py 只用标准库，用系统的 python3，不依赖前面建的规格验证环境。
+        if: ${{ !cancelled() }}
         env:
           ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
           ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && github.event.before || '' }}  # 推送前的 main 要在新 main 的第一父链上（ADR-026）
-        run: .venv-docs/bin/python scripts/approvals.py
+        run: python3 -I scripts/approvals.py
       - name: 检查点状态
         run: .venv-docs/bin/python scripts/checkpoint.py --summary
       - name: 保存门禁原始结果
