@@ -454,15 +454,15 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - T030：用组词事件自动化验收中文输入法。
   - T036：在本机隔离的全新虚拟机或容器环境里按 `docs/21_DEPLOYMENT.md` 第 8.1 节的本机演练部署，验证 HTTPS、网络隔离，并演练升级与回滚。
 - 发布验收集中到 T099（M7），由人参与。
-  - G5 每次运行都要有人签名的计费授权，用人提供、并签名确认来源与标注的语料与评测集（材料构成按 `docs/18_TEST_PLAN.md` 第 5 节，标注、保留集与指标按 `docs/19_EVALUATION_DATA.md`）。代理不出题、不标注、不判分。运行之后由人抽检实际的引用与清洗输出，自动指标与人工判分都达标才算通过。T012（含 must_not_return 为零、精确名字或网址首位命中率 100%）、T013、T014 的门槛，以及 T007 在真实网页上的保真评测，都在这里验收。
-  - 人的发布验收：真实的桌面 MCP 客户端、真实中文输入法与真机、在真实境外云主机上按文档部署与回滚。部署由人执行（D25）。
-- 独立审计与 G9 的顺序：同一个冻结的候选提交上，先收齐三轮 G0–G8 的原始证据与人的发布验收记录；再由 Codex 在新会话里只读核对，写出 `reports/evidence/independent-audit.json`；人签名确认一份绑定候选提交、审计报告与三轮证据摘要的声明；最后由 G9 核验每一轮的证据与这份签名，签名缺失、签名人不受信或内容对不上时 G9 失败。某一轮只有它的 G9 也通过才算完整通过。声明的格式由 T099 开工前的 ADR 定下。代理自己开的子代理不算独立审计。
+  - 冻结候选提交之前，人签名的计费授权已在待冻结的提交与 main 上生效；每次运行 G5 前复核仍有效，换候选提交就重新计算三轮。G5 用人提供、并签名确认来源与标注的语料与评测集（材料构成按 `docs/18_TEST_PLAN.md` 第 5 节，标注、保留集与指标按 `docs/19_EVALUATION_DATA.md`）。代理不出题、不标注、不判分。运行之后由人抽检实际的引用（`docs/19_EVALUATION_DATA.md` 第 4.1 节），并在至少 30 个跨平台技术页面上逐块核对代码块（`docs/36_CODE_BLOCK_FIDELITY.md` 第 7 节），自动指标与人工判分都达标才算通过。T012（含 must_not_return 为零、精确名字或网址首位命中率 100%）、T013、T014 的门槛，以及 T007 在真实网页上的保真评测，都在这里验收。
+  - 人的发布验收按清单逐项记录，缺项就不通过：真实的桌面 MCP 客户端、真实中文输入法与真机（覆盖 J12、J13）、在真实境外云主机上按文档部署与回滚。部署由人执行（D25），演练前限时授权、演练后收回（`docs/21_DEPLOYMENT.md` 第 8.1 节）。
+- 独立审计与 G9 的顺序：同一个冻结的候选提交上，先收齐三轮 G0–G8 的原始证据与人的发布验收记录；再由 Codex 在新会话里只读核对，写出 `reports/evidence/independent-audit.json`；人签名确认一份绑定候选提交、审计报告与三轮证据摘要的声明；最后由 G9 核验每一轮的证据与这份签名，签名缺失、签名人不受信或内容对不上时 G9 失败。某一轮只有它的 G9 也通过才算完整通过。T099 交付发布编排器：`scripts/verify.py` 的 release 档与 M7 的检查点证据都读同一个候选提交的三轮已核验证据，登记时不重跑 G5。声明与汇总证据的格式、最低的设备、浏览器与输入法清单，由 T099 开工前的 ADR 定下。人的操作顺序写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 8 节。代理自己开的子代理不算独立审计。
 - 需求的门禁（gate）不变。G5、G9 本来就只在 M7 出关时要求（ADR-017），里程碑出关不受发布验收影响。
 
 **代价。** M7 之前，检索、问答的质量门槛与几项真实环境检查都只有开发期的证据，要到发布前由人补齐语料、核对环境。
 
-**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 T012、T013、T014、T016、T030、T036 与对应需求的验收，T007、T016、T038、T099 的步骤，T099 的验收，`docs/21_DEPLOYMENT.md` 第 8.1 节，以及生成的 `tasks/TASKS.md`。
+**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 T012、T013、T014、T016、T030、T036 与对应需求的验收，T007、T016、T038、T099 的步骤，T099 的验收，`docs/21_DEPLOYMENT.md` 第 8.1 节，`docs/40_AUTONOMOUS_DEV_VM.md` 第 8 节，以及生成的 `tasks/TASKS.md`。
 
 **测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、任务图与里程碑；`scripts/gen_docs.py` 的 --check。
 
-**影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`docs/21_DEPLOYMENT.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+**影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`docs/21_DEPLOYMENT.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。

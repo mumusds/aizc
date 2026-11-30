@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T06:55:48Z",
+  "created_at": "2026-11-30T07:04:10Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14194587,
+  "total_bytes": 14197701,
   "files": [
     {
       "path": ".gitignore",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 9440,
-      "sha256": "fd0637319bc4d2a3a391e3b4f40726be7cfd2d1fc53b48f71f0937190f909163"
+      "bytes": 9647,
+      "sha256": "effa042c676272564ce90135ff95654a504ef3d90103b7bda0065d6c0fdafef3"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 71568,
-      "sha256": "8e9b7a625bc09d5c84baf265f937516769ed48ac133f4510898bdb699d9bf2b3"
+      "bytes": 72362,
+      "sha256": "b2cac3096db34b808d44ab1ddc8a40219f2fc098e47a51fef44c233f84a3fe00"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 14145,
-      "sha256": "da11b18d3a47fc2c341ea4503dc9650cb26a72ec8ae2d05ece76a13516c255a4"
+      "bytes": 14556,
+      "sha256": "5c0c1acb38d70e9d0cade376c0d4dacb4fbc473c15b81aca9b95b5df92202889"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1324,8 +1324,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 75409,
-      "sha256": "0b89a8d6bb327dc2b59c7c85d5975a4a230b81b351655d9514b8698c80682cdb"
+      "bytes": 76403,
+      "sha256": "93de215af463fce3b25a6b0ceb1eeb2ba4e0b61af24138dcae1c9f83d7fd5823"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 27863,
-      "sha256": "a908e3d34000795d18ade1222322237b383dd9840c5672fe0ce4b6696e20e160"
+      "bytes": 28571,
+      "sha256": "bd326e408ad88e986eec7ffbd43f3f8841ed58bbe35f2483cd20a325b59c3161"
     },
     {
       "path": "validation/README.md",
