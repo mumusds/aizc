@@ -64,10 +64,10 @@ jobs:
 
   authority:
     # 独立作业：不和 G0 共用时限。G0 先跑（R062），规格作业结束后不论成败、超时都运行（always）：推送前的 main
-    # 是否还在第一父链上只在当次推送里核对一次（ADR-026）。approvals.py 只用标准库，用系统的 python3。
+    # 是否还在第一父链上只在当次推送里核对一次（ADR-026）；PR 的旧运行被新提交取代时可以取消。approvals.py 只用标准库，用系统的 python3。
     name: 授权内容只认人签名的提交
     needs: spec
-    if: ${{ always() }}
+    if: ${{ github.event_name == 'push' || !cancelled() }}  # main 推送一定跑；PR 被新提交取代时可以取消（R4-01）
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

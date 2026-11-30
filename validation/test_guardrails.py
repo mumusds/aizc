@@ -702,9 +702,11 @@ def test_the_authority_check_runs_even_after_earlier_ci_failures():
     # 独立作业、不共用 G0 的时限（R2-01）；在规格作业之后运行（R062），不论它成败、超时，main 推送与 PR 都运行（R3-01、R3-02）
     owners = [name for name, job in jobs.items() if any('scripts/approvals.py' in s.get('run', '') for s in job['steps'])]
     assert owners == ['authority'], owners
-    assert jobs['authority'].get('needs') == 'spec' and jobs['authority'].get('if') == '${{ always() }}', jobs['authority']
+    assert jobs['authority'].get('needs') == 'spec', jobs['authority']
+    assert jobs['authority'].get('if') == "${{ github.event_name == 'push' || !cancelled() }}", jobs['authority']  # R4-01
     assert all('if' not in s for s in jobs['authority']['steps']), '授权作业的步骤不能再加条件（例如只在 PR 运行）'
-    assert set(ci[True]) >= {'push', 'pull_request'} if True in ci else set(ci['on']) >= {'push', 'pull_request'}
+    on = ci[True] if True in ci else ci['on']  # YAML 1.1 把 on 读成 True
+    assert on['push'] == {'branches': ['main']} and 'pull_request' in on, on  # 每次 main 推送都触发，不加路径过滤（R4-02）
     for name, job in jobs.items():
         if name not in ('spec', 'authority'):
             assert 'authority' in job.get('needs', []), name
