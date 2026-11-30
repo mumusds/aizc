@@ -97,3 +97,18 @@ fda43f88de3afaecfd74e80329c74d19e17bcdc6697f7f19292625472cbf8b4c  chainn-referen
 ```
 
 **回顾**：四轮加两次收口复核，高、中级 4、3、3、3、收口 5、再复核 0。和 ADR-023、ADR-025 一样，最后靠收回到不变式、把剩下的一层交给服务端保护才收敛。
+
+# 后续 PR：CI 的授权核验在前面失败时照样运行（分支 agent/ci-authority-always）
+
+## 第 1 轮
+
+- 审核的提交：`a76c470...1719e11`
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261130T131234Z-r1.fAXRnt/review.json`，SHA-256 `80a61b51a4cddbb46816249e3c3d1dbc4ec1a717d65cb7100fa4d974c89c523b`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R1-01 | 中 | 测试只查 ZC_PREVIOUS_MAIN 键在不在，换成 github.sha 也通过 | 成立（变异复现） | 断言精确的值；变异被抓到 |
+| R1-02 | 中 | 标准库检查只扫行首的 import，漏掉函数内的导入 | 成立（变异复现） | 用 ast.walk 查各层级；变异被抓到 |
+
+没有误报。高、中级条数：2。

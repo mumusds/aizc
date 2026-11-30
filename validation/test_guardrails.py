@@ -700,10 +700,15 @@ def test_the_authority_check_runs_even_after_earlier_ci_failures():
     ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
     step = next(s for s in ci['jobs']['spec']['steps'] if 'scripts/approvals.py' in s.get('run', ''))
     assert step.get('if') == '${{ !cancelled() }}', step
-    assert step['run'].split()[0] == 'python3' and 'ZC_PREVIOUS_MAIN' in step['env']
-    imports = {line.split()[1].split('.')[0] for line in (R / 'scripts/approvals.py').read_text(encoding='utf-8').splitlines()
-               if line.startswith(('import ', 'from ')) and not line.startswith('from __future__')}
-    assert imports <= set(sys.stdlib_module_names), imports - set(sys.stdlib_module_names)  # 系统 python3 就能跑
+    assert step['run'].split()[0] == 'python3'
+    # push 时传入推送前的 main，PR 时为空；换成 github.sha 就成了自己核对自己（R1-01）
+    assert step['env']['ZC_PREVIOUS_MAIN'] == "${{ github.event_name == 'push' && github.event.before || '' }}", step['env']
+    import ast
+    tree = ast.parse((R / 'scripts/approvals.py').read_text(encoding='utf-8'))
+    imports = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    imports |= {node.module.split('.')[0] for node in ast.walk(tree)
+                if isinstance(node, ast.ImportFrom) and node.module and node.level == 0 and node.module != '__future__'}
+    assert imports <= set(sys.stdlib_module_names), imports - set(sys.stdlib_module_names)  # 各层级的导入都是标准库，系统 python3 就能跑（R1-02）
 
 
 def test_codeowners_leave_agent_state_to_the_agent():
