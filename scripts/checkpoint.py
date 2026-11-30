@@ -143,7 +143,7 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     main_ref, main_sha = getattr(approvals_report, 'main_ref', None), getattr(approvals_report, 'main_sha', None)
     if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones
                                       or (digest and load_approvals_module().authority_digest(root) != digest)
-                                      or (main_ref and git_out(root, 'rev-parse', '--verify', '-q', main_ref) != f'{main_sha}\n')):
+                                      or (main_ref and load_approvals_module().Git(root).main_line() != (main_ref, main_sha))):
         out.update(decision='stop', reason='检查点运行期间 HEAD、授权内容或核验时的 main 变了：重新运行检查点', allowed_tasks=[])
     return out
 

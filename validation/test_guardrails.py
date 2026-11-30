@@ -1185,16 +1185,14 @@ def test_main_moving_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
     """核验时选定的 main 在检查点运行期间被抓取更新（例如合入了撤回批准）：返回之前再比一次，变了就停下（ADR-026 第 1 轮 R1-02）。"""
     root = hard_m1(tmp_path, change_code_before_approval=False)
     git = git_repo_existing(root)
-    first = git('rev-parse', 'HEAD')
-    git('update-ref', 'refs/heads/authority-main', first)
     stub = approvals(approved=['M1'])
-    stub.main_ref, stub.main_sha = 'refs/heads/authority-main', first
+    stub.main_ref, stub.main_sha = checkpoint.load_approvals_module().Git(root).main_line()  # 这里还没有 origin/main
     assert checkpoint.evaluate(root, None, stub)['decision'] == 'continue'
     newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'owner withdraws on main')
     original = checkpoint.recorded_results
 
     def main_moved_meanwhile(root_, m, head):
-        git('update-ref', 'refs/heads/authority-main', newer)
+        git('update-ref', 'refs/remotes/origin/main', newer)  # 一次抓取新建了优先级更高的 origin/main（R2-02）
         return original(root_, m, head)
     monkeypatch.setattr(checkpoint, 'recorded_results', main_moved_meanwhile)
     out = checkpoint.evaluate(root, None, stub)

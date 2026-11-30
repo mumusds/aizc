@@ -345,8 +345,12 @@ def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_p
     repo.commit('unsigned revert merged by mistake')
     repo.git('push', '-q', 'origin', 'main')
     repo.git('switch', '-q', 'work')
-    # 本地核验也沿 origin/main 的第一父链：未签名的回退让所有授权按否处理（ADR-026）
-    assert repo.check().approvals['extra_billable_test_api_calls'] is False
+    pushed = repo.git('rev-parse', 'refs/remotes/origin/main')
+    repo.git('branch', '-f', 'main', 'work')  # 本地 main 与工作分支都还是有效的授权，只有 origin/main 带着未签名的回退
+    # 本地核验以 origin/main 为准（优先于本地 main）：未签名的回退让所有授权按否处理（ADR-026，R2-03）
+    local = repo.check()
+    assert (local.main_ref, local.main_sha) == ('refs/remotes/origin/main', pushed)
+    assert local.approvals['extra_billable_test_api_calls'] is False
     report = run('reverted')
     assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
     assert 'origin 上 main' in report['gates']['G5']['reason']  # 拒绝来自对 origin/main 的核验，不只是本地（R1-04）
@@ -587,3 +591,19 @@ def test_the_report_names_the_main_it_checked(repo, keys):
     """核验结果带上所选的 main 引用与提交号，检查点返回前可以再比一次（R1-02）。"""
     report = repo.check()
     assert report.main_ref == 'refs/heads/main' and report.main_sha == repo.git('rev-parse', 'main')
+
+
+def test_the_previous_main_must_stay_on_the_first_parent_line(repo, keys):
+    """推送后原来的 main 只能经第二父提交到达：第一父链被改写，旧密钥可以绕过轮换，判违规（ADR-026，R2-01）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    base = repo.git('rev-parse', 'HEAD')
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 50})
+    previous = repo.commit('owner changes the budget on main', keys['owner'])
+    assert approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous}).violations == []
+    repo.git('switch', '-q', '-c', 'stale', base)
+    repo.git('-c', 'gpg.format=ssh', '-c', f"user.signingkey={keys['owner']}", 'merge', '-q', '-S', '--no-ff', '-m',
+             'merge the newer main as a side branch', 'main')
+    repo.git('switch', '-q', 'main')
+    repo.git('reset', '-q', '--hard', 'stale')  # 新的 main：原来的 main 只在第二父链上
+    report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
+    assert any('第一父链' in v and previous[:12] in v for v in report.violations), report.violations

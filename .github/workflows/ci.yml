@@ -54,6 +54,7 @@ jobs:
       - name: 授权内容只认人签名的提交
         env:
           ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
+          ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && github.event.before || '' }}  # 推送前的 main 要在新 main 的第一父链上（ADR-026）
         run: .venv-docs/bin/python scripts/approvals.py
       - name: 检查点状态
         run: .venv-docs/bin/python scripts/checkpoint.py --summary

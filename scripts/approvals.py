@@ -23,6 +23,8 @@ rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-0
   不在 main 上的分支（代理的工作分支、PR 的合并预览）的授权内容必须与 main 相同，否则先合入 main。
   比较用保留 JSON 类型的规范写法，1 与 true 不相等（R5-02）；工作区里不能有未提交的授权改动。
   签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
+  推送不能改写第一父链：环境变量 ZC_PREVIOUS_MAIN 给出推送前 main 的提交号时（CI 的 push 事件传入），它必须在新 main 的
+  第一父链上；只能经第二父提交到达时判违规，否则旧密钥可以把签名人的轮换挤到旁支上（R2-01）。
 
 签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
 固定在仓库之外，CI 从代码托管的仓库变量传入：设了它，签名人文件里每把公钥都必须在其中，根提交与之后每个改动授权
@@ -362,6 +364,10 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         return auth_of[sha]
 
     ref, tip = line
+    previous = env.get('ZC_PREVIOUS_MAIN', '').strip()
+    if previous and set(previous) != {'0'}:  # 推送前的 main 必须还在第一父链上（R2-01）
+        if git.resolve(previous) not in set(git.lines('rev-list', '--first-parent', tip)):
+            out.append(f'推送前的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，先从最新的 main 重新签名提交或合并')
     # 只认 main 第一父链：改动授权内容的每个提交（合并也一样）都要由改动之前的签名人签名；旁支不检查（ADR-026）
     for sha in git.lines('rev-list', '--first-parent', '--reverse', f'{root}..{tip}'):
         parents = git.parents(sha)

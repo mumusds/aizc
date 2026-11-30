@@ -482,7 +482,8 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - main 第一父链上第一个让签名人文件有签名人行的提交是信任根，必须由它自己列出的签名人签名。
 - 此后第一父链上每个改动了授权内容的提交，不论是不是合并，都要由改动之前的签名人签名。人直接在 main 上签名提交，或者在本机的 main 上用 `git -c gpg.format=ssh -c user.signingkey=<签名密钥> merge --no-ff -S <分支>` 签名合并（一定要 `--no-ff`，能快进时不加它就不会生成合并提交）；网页上的合并提交不是人签的，带进授权改动就是违规。
 - 旁支上的提交不检查，只看它落到第一父链上的结果。
-- 不在 main 上的分支（代理的工作分支、PR 的合并预览），授权内容必须与 main 相同，否则判为违规，提示先合入 main；未配置签名人时也一样。代理不改授权文件。核验结果带上所选的 main 引用与提交号，检查点返回继续或完成之前再比一次，变了就停下。
+- 不在 main 上的分支（代理的工作分支、PR 的合并预览），授权内容必须与 main 相同，否则判为违规，提示先合入 main；未配置签名人时也一样。代理不改授权文件。核验结果带上所选的 main 引用与提交号，检查点返回继续或完成之前重新选一次 main 再比，变了就停下。
+- 推送不能改写第一父链：CI 的 push 事件把推送前的 main 传给 `scripts/approvals.py`（`ZC_PREVIOUS_MAIN`），它必须还在新 main 的第一父链上，否则判违规（否则旧密钥可以把签名人的轮换挤到旁支上）。人推送前先 fetch，在最新的 main 上签名提交或合并。
 - `check(root, rev=提交)` 只核验那个提交自己的第一父链，工作区不参与（G5 启动前核验 origin/main 用它）。
 - ADR-022 的三方合并核对取消；ADR-018 的其余规则不变：未配置模式、固定指纹、浅克隆判违规、工作区未提交的授权改动判违规、比较用保留 JSON 类型的规范写法。
 
@@ -500,4 +501,4 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 修改前的实现有 6 条新用例不通过。
 
-**影响的文件。** `scripts/approvals.py`、`validation/test_approvals.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+**影响的文件。** `scripts/approvals.py`、`scripts/checkpoint.py`、`.github/workflows/ci.yml`、`validation/test_approvals.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
