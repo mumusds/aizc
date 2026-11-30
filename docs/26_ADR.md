@@ -331,3 +331,24 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 检查每条需求与它的任务验收逐字相同（PR #7 第 3 轮审核指出原来没有这条断言，R3-10，已补上）；`validation/test_guardrails.py` 检查入口已建立的门禁都在 CI 里运行，建立入口的任务要同时把门禁加进 `.github/workflows/ci.yml`（R3-09）；`validation/test_guardrails.py` 检查执行器把缺入口、没有用例、有跳过、未授权的真实模型门禁都判为未通过；在仓库上实跑，G4、G5、G7、G8、G9 为 NOT_RUN。
 
 **影响的文件。** `contracts/requirements.json`（R032 的验收）、`tasks/BACKLOG.json`（T032 的验收）、由它们生成的 `tasks/TASKS.md` 与 `docs/24_REQUIREMENTS_TRACEABILITY.md`、`reports/evidence/T032/README.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-021｜硬检查点的批准写明它批准的提交｜接受
+
+**背景。** PR #7 第 6、7 轮审核、收口复核与后续 PR 的两轮审核（R6-02、R7-01、C-04、R1-01、R2-01、R2-02）都落在同一处：批准记录只有 `approved_at` 与 `approved_by`，`scripts/checkpoint.py` 只能沿 git 历史反推“人签名时看到的是哪份代码”。合并、同一记录在两条分支上各签一次、只改里程碑标题、签名根之前的旧提交，每种历史形状都要补一条规则，补完又出现新的形状。
+
+**选项。** 一是继续补历史推断的规则。二是批准记录写明人验收的那份代码的提交号，检查点只做一次比较。
+
+**决定。** 取第二种。
+
+- `.ai/checkpoints.json` 每个里程碑的批准字段是 `approved_at`、`approved_by`、`approved_commit`，三者同时为空或同时填写；`approved_commit` 是完整的提交号。它属于 ADR-018 的授权内容，只认人签名的提交。
+- 硬检查点停下时，`scripts/checkpoint.py` 在理由里给出受测提交号；人验收这份代码，把它填进 `approved_commit`，签名提交。
+- 批准有效的条件：签名核验通过（ADR-018），并且 `approved_commit` 与受测提交只差证据与任务状态文件。批准从哪个分支、经过怎样的合并进来，都不影响这个判断。
+- 批准只覆盖它写明的代码。批准之后改了产品代码、重跑了门禁，受测提交就变了，要人再批准一次。批准时已在目标分支上、但不在 `approved_commit` 里的产品改动属于后面的工作，由后面里程碑的门禁与检查点覆盖。
+
+**代价。** 人批准时多填一个提交号。R6-02 原来的处理（批准合进已有产品改动的分支时，合并结果也要被验收）改为上面最后一条。
+
+**迁移方式。** 仓库里还没有任何批准，`.ai/checkpoints.json` 不用改：没有这个字段等于为空。
+
+**测试。** `validation/test_guardrails.py`：批准只覆盖写明的提交；返工后要重新批准；只改其他字段不算批准新代码；没写或写了不存在的提交都不算；分支合并、同一记录重签后合回旧分支、合并采用另一边的批准记录。`validation/test_approvals.py`：三个字段同时填写，提交号格式。
+
+**影响的文件。** `scripts/checkpoint.py`、`scripts/approvals.py`、`validation/test_guardrails.py`、`validation/test_approvals.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`START_HERE.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/checkpoints.json`。

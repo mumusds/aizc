@@ -28,7 +28,8 @@ DECISIONS = {'decisions': [{'id': 'D01', 'statement': '独立代码库'}]}
 
 def checkpoints(**approved):
     return {'milestones': [{'id': m, 'checkpoint': 'hard' if m == 'M1' else 'soft', 'gates': ['G0'],
-                            'approved_at': approved.get(m), 'approved_by': 'owner' if approved.get(m) else None}
+                            'approved_at': approved.get(m), 'approved_by': 'owner' if approved.get(m) else None,
+                            'approved_commit': '0' * 40 if approved.get(m) else None}
                            for m in ('M0', 'M1')]}
 
 
@@ -341,7 +342,8 @@ def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_p
     assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
 
 
-@pytest.mark.parametrize('text', ['null\n', '[]\n', '{"milestones": "M1"}\n', '{"milestones": [1]}\n'])
+@pytest.mark.parametrize('text', ['null\n', '[]\n', '{"milestones": "M1"}\n', '{"milestones": [1]}\n',
+                                  '{"milestones": [{"id": ["M1"]}]}\n', '{"milestones": [{"id": ""}]}\n'])
 def test_malformed_authority_files_are_violations_not_crashes(repo, text):
     """授权文件是合法 JSON 但结构不对：记为违规、所有授权按否处理，不抛异常（R1-05）。"""
     target = '.ai/approvals.json' if 'milestones' not in text else '.ai/checkpoints.json'
@@ -368,3 +370,20 @@ def test_a_moving_reference_is_read_at_one_commit(repo, keys, monkeypatch):
     monkeypatch.setattr(approvals.Git, 'lines', moving)
     report = approvals.check(repo.path, env={}, rev='refs/remotes/origin/main')
     assert report.violations == [] and report.approvals['extra_billable_test_api_calls'] is True, report.violations
+
+
+def test_a_revision_that_does_not_exist_is_a_violation(repo):
+    """要核验的提交解析不了（引用不存在或已删除）：不能报告核验通过（R2-05）。"""
+    report = approvals.check(repo.path, env={}, rev='refs/heads/missing')
+    assert report.violations and report.as_dict()['ok'] is False
+
+
+def test_an_approval_names_the_commit_it_approves(repo):
+    """批准的三个字段同时填写；approved_commit 是提交号（ADR-021）。"""
+    cp = checkpoints(M1='2026-12-01T09:30:00Z')
+    cp['milestones'][1]['approved_commit'] = None
+    repo.write('.ai/checkpoints.json', cp)
+    assert any('同时为空或同时填写' in v for v in repo.check().violations)
+    cp['milestones'][1]['approved_commit'] = 'HEAD'
+    repo.write('.ai/checkpoints.json', cp)
+    assert any('approved_commit' in v and '提交号' in v for v in repo.check().violations)

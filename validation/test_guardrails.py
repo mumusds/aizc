@@ -251,6 +251,8 @@ def test_node_junit_counts_every_case_and_flags_files_without_cases(tmp_path):
     # 汇总不完整：缺的计数是 None，不是 0（R1-06）
     report.write_text('<testsuites><testcase name="a" file="/w/a.test.mjs"/><!-- tests 1 --></testsuites>', encoding='utf-8')
     assert gates_runner.case_counts(report)['summary'] == {'tests': 1, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}
+    report.write_text('<testsuites><testcase name="a" file="/w/a.test.mjs"/><!-- suites 1 --><!-- pass 0 --></testsuites>', encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] == {'tests': None, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}
 
 
 REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('adds', () => assert.equal(1 + 1, 2));\n"
@@ -391,12 +393,12 @@ def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tm
 
 def test_the_local_approval_is_checked_again_after_fetching_main(gate_world, tmp_path_factory, monkeypatch):
     """取 main 可能要等：等的期间本地授权被撤回，G5 也不能启动（C-03）。"""
-    published(gate_world, tmp_path_factory.mktemp('remote'))
+    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
     local = {'on': True}
 
     def slow_main(root):
         local['on'] = False  # 取 main 的这段时间里，本地授权被撤回
-        return None
+        return None, git('rev-parse', 'refs/remotes/origin/main')
     monkeypatch.setattr(gates_runner, 'main_billing', slow_main)
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'fetch-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
                               approvals_report=lambda: billable(local['on']))
@@ -432,6 +434,22 @@ def test_main_moving_while_it_is_checked_stops_the_live_gate(gate_world, tmp_pat
     assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
 
 
+def test_main_moving_while_the_local_approval_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """核验完 main、正在本地验签时，另一次抓取把 origin/main 更新到别的提交：G5 不启动（R2-03）。"""
+    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
+    newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'newer main')
+    calls = []
+
+    def local_approval():
+        calls.append(True)
+        if len(calls) == 2:  # 第一次是开跑时的记录，第二次是启动前的核对
+            git('update-ref', 'refs/remotes/origin/main', newer)
+        return billable(True)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved-late', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=local_approval)
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
 def test_malformed_approvals_on_main_do_not_abort_the_run(gate_world, tmp_path_factory):
     """main 上误合入结构不对的授权文件（null）：G5 不启动，其余门禁照跑，整轮报告照样写出（R1-05）。"""
     base = tmp_path_factory.mktemp('remote')
@@ -439,8 +457,10 @@ def test_malformed_approvals_on_main_do_not_abort_the_run(gate_world, tmp_path_f
     owner = base / 'owner'
     git('clone', '-q', str(origin), str(owner))
     (owner / '.ai/approvals.json').write_text('null\n', encoding='utf-8')
+    (owner / '.ai/checkpoints.json').write_text('{"milestones": [{"id": ["M1"]}]}\n', encoding='utf-8')
     owner_git = git_repo_existing(owner)
-    owner_git('commit', '-q', '-am', 'malformed approvals')
+    owner_git('add', '-A')
+    owner_git('commit', '-q', '-m', 'malformed approvals')
     owner_git('push', '-q', 'origin', 'main')
     report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'malformed-main',
                               env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=billable(True))
@@ -737,14 +757,14 @@ def test_soft_checkpoint_opens_the_next_milestone(tmp_path):
     assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
 
 
-def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z', by='owner'):
-    """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。"""
+def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z', by='owner', commit=None):
+    """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。approved_commit 默认是人批准时看到的代码（HEAD）。"""
+    git = git_repo_existing(root)
     cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
     for m in cp['milestones']:
         if m['id'] == milestone:
-            m.update(approved_at=at, approved_by=by)
+            m.update(approved_at=at, approved_by=by, approved_commit=commit or git('rev-parse', 'HEAD'))
     (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
-    git = git_repo_existing(root)
     git('add', '-A')
     git('commit', '-q', '-m', f'owner approves {milestone}')
 
@@ -919,11 +939,7 @@ def hard_m1(tmp_path, change_code_before_approval):
         (root / 'src.py').write_text('fixed = True\n', encoding='utf-8')
         git('add', '-A')
         git('commit', '-q', '-m', 'fix requested at the checkpoint')
-    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
-    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
-    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
-    git('add', '-A')
-    git('commit', '-q', '-m', 'owner approves M1')
+    approve_in_file(root, 'M1')
     return root
 
 
@@ -965,16 +981,13 @@ def test_rework_at_a_hard_checkpoint_can_be_approved_again(tmp_path):
     assert out['decision'] == 'stop' and out['allowed_tasks'] == [] and out['milestones'][1]['gates_passed'], out['reason']
     proc = run_checkpoint_cli(root)
     assert proc.returncode == checkpoint.STOP
-    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
-    cp['milestones'][1].update(approved_at='2026-12-02T10:00:00Z', approved_by='owner')
-    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
-    git('add', '-A')
-    git('commit', '-q', '-m', 'owner approves the reworked M1')
+    approve_in_file(root, 'M1', at='2026-12-02T10:00:00Z')
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
 
 
-def test_an_approval_merged_onto_changed_code_does_not_cover_it(tmp_path):
-    """人在分支上批准受测代码 A，批准合进来时目标分支已有产品改动 B：合并结果没有被验收（R6-02）。"""
+def test_an_approval_merged_onto_changed_code_covers_only_the_commit_it_names(tmp_path):
+    """人在分支上批准受测代码 A，批准合进来时目标分支已有产品改动 B：出关的是 A；对合并结果重跑门禁后，
+    要等人对新版重新签名（R6-02、R7-01，ADR-021）。"""
     root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
     git = git_repo(root)
     git('checkout', '-q', '-b', 'main')
@@ -986,18 +999,15 @@ def test_an_approval_merged_onto_changed_code_does_not_cover_it(tmp_path):
     git('add', '-A')
     git('commit', '-q', '-m', 'record gates')
     git('checkout', '-q', '-b', 'approval')
-    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
-    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
-    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
-    git('add', '-A')
-    git('commit', '-q', '-m', 'owner approves M1 on a branch')
+    approve_in_file(root, 'M1')
     git('checkout', '-q', 'main')
     (root / 'src.py').write_text('product change B\n', encoding='utf-8')
     git('add', '-A')
     git('commit', '-q', '-m', 'product change lands first')
     git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
-    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
-    # 按返工流程对合并结果重跑门禁、更新报告：人签名时看到的是 A，不是 B，仍要等人重新签名（R7-01）
+    # 批准写明的是 A，门禁证据也是 A：M1 以 A 出关；B 是之后的工作，由后面里程碑的门禁覆盖（ADR-021）
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    # 按返工流程对合并结果重跑门禁、更新报告：批准写明的是 A，不是 B，要等人对 B 重新签名（R7-01）
     record_gates(root, 'M1', git('rev-parse', 'HEAD'))
     (root / 'reports/evidence/milestone-M1.md').write_text('报告（含 B）\n', encoding='utf-8')
     git('add', '-A')
@@ -1020,11 +1030,7 @@ def test_an_approval_merged_without_other_changes_is_accepted(tmp_path):
     git('add', '-A')
     git('commit', '-q', '-m', 'record gates')
     git('checkout', '-q', '-b', 'approval')
-    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
-    cp['milestones'][1].update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
-    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
-    git('add', '-A')
-    git('commit', '-q', '-m', 'owner approves M1 on a branch')
+    approve_in_file(root, 'M1')
     git('checkout', '-q', 'main')
     git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
@@ -1054,7 +1060,7 @@ def test_an_approval_signed_again_on_new_code_survives_merging_the_old_branch(tm
     git('commit', '-q', '-m', 'gates and report for B')
     approve_in_file(root, 'M1')  # 同一个批准，人在 B 上亲自签（相当于 cherry-pick -S）
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
-    git('merge', '-q', '--no-ff', '-m', 'merge the old approval branch', 'approval-a')
+    git('merge', '-q', '--no-ff', '-X', 'ours', '-m', 'merge the old approval branch', 'approval-a')
     out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
     assert out['current_milestone'] == 'M2', out['reason']
 
@@ -1090,6 +1096,40 @@ def test_a_merged_approval_record_is_traced_to_the_branch_it_came_from(tmp_path)
     git('commit', '-q', '-m', 'merge keeps B code with the approval record of A')
     out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
     assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+
+
+def test_editing_other_fields_of_an_approved_milestone_does_not_approve_new_code(tmp_path):
+    """人批准了 A；返工后的 B 重跑了门禁、更新了报告；人只签名修正这个里程碑的标题：B 仍要等人批准（R2-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1]['title'] = '最小闭环（改了措辞）'
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner edits the milestone title')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+    assert out['milestones'][1]['tested_commit'] in out['reason']  # 停下时告诉人 approved_commit 该填哪个提交
+
+
+def test_an_approval_without_the_commit_it_approves_does_not_count(tmp_path):
+    """批准没写明 approved_commit，或写的提交不存在：都不算覆盖受测代码（ADR-021）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    for commit in (None, 'f' * 40):
+        cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+        cp['milestones'][1]['approved_commit'] = commit
+        (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', f'approved_commit {commit}')
+        assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1', commit
 
 
 def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):

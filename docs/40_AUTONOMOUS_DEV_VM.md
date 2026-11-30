@@ -91,7 +91,7 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 `.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理在干净的工作区运行 `python scripts/run_gates.py --milestone M? --record`（T032）：按 `quality/gates.json` 跑这个里程碑的 gates，全部真实通过才写入里程碑门禁证据 `reports/evidence/milestone-M?.gates.json`（提交号、每个门禁的结果、日志哈希）；没有用例、有跳过、缺测试目录、没有授权的真实模型测试，都不算通过。然后写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划；再运行 `python scripts/checkpoint.py`（T062）核对退出条件。它读入库的门禁证据，证据的提交号必须在当前历史里；退出码 2 表示停在未批准的硬检查点或授权违规。
 
 - **软检查点**：写完报告继续。
-- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at` 与 `approved_by`，用自己的签名密钥提交。代理不得自己填。
+- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at`、`approved_by` 与 `approved_commit`（检查点停下时在理由里给出的受测提交号，也就是你验收的那份代码），用自己的签名密钥提交。代理不得自己填（ADR-021）。
 
 ### 人的签名（ADR-018）
 
@@ -100,7 +100,7 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 - **未配置签名人**（`.ai/approvers` 没有签名人行，开发包交付时的状态）：除 merge_to_main 以外的授权都必须为否，检查点不能批准。所以第一次批准硬检查点之前，人要先配置签名人。
 - **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。推到一个分支，开 PR，由你合并。
 - **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。配置过签名人以后，清空或删掉 `.ai/approvers` 不会退回未配置模式。
-- **批准签的是你签名那个提交里的代码**：在分支上批准、合进来时目标分支已有别的产品改动，合并结果没有被你验收；之后代理对合并结果重跑门禁也一样，检查点会停下等你对新版再签一次。撤回计费授权以 main 为准：撤回合入 main 后，没有合入 main 的旧分支也不能再启动 G5。
+- **批准只覆盖 `approved_commit` 写明的代码**（ADR-021）：之后代码改了、重跑了门禁，检查点会停下，给出新的受测提交号，等你对新版再批准一次；批准从哪个分支合进来不影响这个判断。撤回计费授权以 main 为准：撤回合入 main 后，没有合入 main 的旧分支也不能再启动 G5。
 - **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，并要求根提交与之后每个改动授权内容的提交都由这些指纹的密钥签名，代理自己生成的密钥签的一律不认。前提是代理的令牌没有改仓库变量的权限。
 - 用代码托管网页编辑提交不算人的签名：网页提交由平台的密钥签名，代理用令牌调接口也能得到同样的签名。
 

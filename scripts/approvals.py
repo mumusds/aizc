@@ -4,7 +4,9 @@
     python scripts/approvals.py           输出 JSON；有违规时退出码 1
 
 check(root, rev=提交) 核验另一个提交（例如刚取到的 origin/main）与它的历史，不看工作区（PR #7 收口复核 C-02）；
-rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-04）。授权文件是合法 JSON 但结构不对时记为违规（R1-05）。
+rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-04），解析不了就是违规（R2-05）。授权文件是合法 JSON
+但结构不对时（含里程碑编号不是非空字符串）记为违规（R1-05、R2-04）。检查点的批准字段是 approved_at、approved_by
+与 approved_commit（人验收的那份代码的提交号，ADR-021），三者同时为空或同时填写。
 
 “授权内容”是这几样：.ai/approvals.json 与 .ai/budget.json 除 notes 以外的值，.ai/checkpoints.json 的全部里程碑
 （检查点类型、gates、退出条件、批准字段），.ai/approvers 里的签名人，以及 contracts/decisions.json。
@@ -39,6 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APPROVERS = '.ai/approvers'
 FILES = ('.ai/approvals.json', '.ai/budget.json', '.ai/checkpoints.json', APPROVERS, 'contracts/decisions.json')
 TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$')
+COMMIT = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 KEY_TYPES = ('ssh-', 'ecdsa-', 'sk-')
 
 Reader = Callable[[str], 'str | None']
@@ -72,6 +75,8 @@ def authority(read: Reader) -> dict:
     milestones = js('.ai/checkpoints.json').get('milestones', [])
     if not isinstance(milestones, list) or not all(isinstance(m, dict) for m in milestones):
         raise ValueError('.ai/checkpoints.json 的 milestones 不是对象数组')
+    if not all(isinstance(m.get('id'), str) and m['id'] for m in milestones):
+        raise ValueError('.ai/checkpoints.json 的里程碑编号必须是非空字符串')
     decisions = read('contracts/decisions.json')
     return {
         'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
@@ -94,9 +99,11 @@ def structural_violations(auth: dict) -> list[str]:
         out.append(f'.ai/checkpoints.json 的里程碑编号重复：{ids}')
     for m in auth['checkpoints']:
         mid = m.get('id')
-        at, by = m.get('approved_at'), m.get('approved_by')
-        if (at is None) != (by is None):
-            out.append(f'{mid} 的 approved_at 与 approved_by 必须同时为空或同时填写')
+        at, by, commit = m.get('approved_at'), m.get('approved_by'), m.get('approved_commit')
+        if len({at is None, by is None, commit is None}) > 1:
+            out.append(f'{mid} 的 approved_at、approved_by 与 approved_commit 必须同时为空或同时填写')
+        if commit is not None and not (isinstance(commit, str) and COMMIT.match(commit)):
+            out.append(f'{mid} 的 approved_commit 不是完整的提交号（40 或 64 位小写十六进制）')
         if at is not None and not (isinstance(at, str) and TIMESTAMP.match(at)):
             out.append(f'{mid} 的 approved_at 不是 UTC 时间（如 2026-12-01T09:30:00Z）')
         if by is not None and not (isinstance(by, str) and by.strip()):
@@ -207,7 +214,9 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     tip = 'HEAD'
     if rev is not None:  # 先解析成提交号：引用在核验期间移动，文件与历史也取自同一个提交（R1-04）
         resolved = git.run('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
-        tip = resolved.stdout.strip() if resolved.returncode == 0 else rev
+        if resolved.returncode != 0:
+            return Report(mode='unconfigured', violations=[f'找不到要核验的提交：{rev}'])
+        tip = resolved.stdout.strip()
     history = git.state(tip)
     root_commit = git.trust_root(tip) if history == 'ok' else None
     try:
