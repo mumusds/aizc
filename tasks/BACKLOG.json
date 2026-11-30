@@ -1451,7 +1451,7 @@
       "R045"
     ],
     "status": "planned",
-    "acceptance": "保险箱接入命令栏的加密模式（敏感识别与发送前拦截在 T037）：短输入命中规则时回车后密文入库并可一键撤销；实际保存的标签不含任何被加密的值：自动识别的用 T037 的 detect_secret 给出的脱敏 label 与 fallback_kind，显式 /加密 先对整段正文做 detect_secret：命中时用脱敏 label，为空就用本地化的 fallback_kind；没命中才按 contracts/commands.json 取第一行；都满足 VaultItemWrite.label（第一行“旅行安排”、第二行“周五出发”，标签是“旅行安排”；第一行“账号 review_user”、第二行“Sample42!”，实际请求的 label 与保存后的标题都不含 review_user）；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏（接口的 422 在 T001，MCP 一侧在 T016）。",
+    "acceptance": "保险箱接入命令栏的加密模式（敏感识别与发送前拦截在 T037）：短输入命中规则时回车后密文入库并可一键撤销；实际保存的标签与资源标题不含任何被加密的值（自动识别的复用 T037 的脱敏 label 与 fallback_kind；显式 /加密 的标签生成规则由 T045 开工前的安全 ADR 定下，并满足 contracts/commands.json 与 VaultItemWrite.label）；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏（接口的 422 在 T001，MCP 一侧在 T016）。",
     "reads": [
       "docs/32_VAULT_ENCRYPTION.md"
     ],
@@ -1470,7 +1470,7 @@
       "J14"
     ],
     "steps": [
-      "detect_secret（含脱敏的 label 与 fallback_kind）与发送前拦截已在 T037；自动识别时用它的结果，不另写一套；显式 /加密 时先对整段正文做 detect_secret，命中就用脱敏 label 或 fallback_kind，没命中才取第一行（commands.json）。",
+      "detect_secret（含脱敏的 label 与 fallback_kind）与发送前拦截已在 T037；自动识别时用它的结果，不另写一套；显式 /加密 的标签按开工前的安全 ADR 实现（长正文、跨行内容、第一行本身是密码都要覆盖）。",
       "加密模式回车后走保险箱：未设置时先引导设置，取消则什么都不存。",
       "撤销：解密后按普通内容重新存入并删除密文。",
       "弱信号（单独的 IP、邮箱）按用户偏好加密或只提示。",
