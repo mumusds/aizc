@@ -150,3 +150,18 @@ fda43f88de3afaecfd74e80329c74d19e17bcdc6697f7f19292625472cbf8b4c  chainn-referen
 | R4-02 | 中 | 触发器断言漏了 main 分支与路径过滤 | 成立（变异复现） | 断言 push 的完整配置是 `{'branches': ['main']}`；分支改名、加路径过滤、作业条件改回的三处变异都被抓到 |
 
 没有误报。修复带进来的新问题：R4-01 来自 R3-01。高、中级条数：2、1、2、2。第 3、4 轮连续两轮没有减少，按第 5 条停审，对第 4 轮的修复做收口复核。
+
+## 收口复核（停审之后）
+
+- 审核的差异：`5b03172..2d68fc5`（第 4 轮的修复）
+- 结论：pass；高 0、中 0、低 0；后续待办 1 条：给工作流顶层的 concurrency 配置补一条断言，防止误关 PR 的 cancel-in-progress
+- 原始结果：`reports/runtime/codex-review-20261130T132647Z-rclosing.aqZHqS/review.json`，SHA-256 `dabd09ec04bb3cb73d7ffabf66302a09a64019c09a2e6f4adda866bd01c1fb52`
+
+**结论：收口复核通过。** 受审提交之后只有这份记录的提交。在 `2d68fc5` 上：405 个用例通过；docs、reference、design 三档与 manifest 全部 PASS。
+
+```
+14e749b0d090688b290236a7f2430e301851f677ee6648dabc5143e8185f27fd  ciaa4-docs/result.json
+0899ef52ee5fde1cf2e8674d8836fa92b7c5a8c469851b4178f71bba7788cfa9  ciaa4-reference/result.json
+c124aaf3a26c21d10658f2bbfddba6927ddb8ae0e0136964ef2b0c78af05a305  ciaa4-design/result.json
+6b2b5b1adca1184d6dedaa80c92b1e13395fc2e05d50a5ce61bd9287989985f2  ciaa4-manifest/result.json
+```
