@@ -722,10 +722,10 @@ def world(tmp_path, tasks, hard=('M1',), reports=()):
     return tmp_path
 
 
-def approvals(approved=(), violations=(), checkpoints=None):
-    """scripts/approvals.py 核验结果的替身；checkpoints 是核验时读到的里程碑记录，None 表示不比较。"""
+def approvals(approved=(), violations=(), checkpoints=None, digest=None):
+    """scripts/approvals.py 核验结果的替身；checkpoints 是核验时读到的里程碑记录，digest 是授权内容的摘要，None 表示不比较。"""
     return SimpleNamespace(mode='configured', violations=list(violations), approved={m: m in approved for m in ('M0', 'M1', 'M2')},
-                           checkpoints=checkpoints)
+                           checkpoints=checkpoints, digest=digest)
 
 
 def passed(root):
@@ -1163,6 +1163,21 @@ def test_a_change_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
         return original(root_, m, head)
     monkeypatch.setattr(checkpoint, 'recorded_results', withdrawn_meanwhile)
     out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
+
+
+def test_any_authority_change_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
+    """核对证据期间工作区里多了一份没提交的预算改动：HEAD 与里程碑记录都没变，也要停下重跑（R5-03）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    digest = checkpoint.load_approvals_module().authority_digest(root)
+    assert digest and checkpoint.evaluate(root, None, approvals(approved=['M1'], digest=digest))['decision'] == 'continue'
+    original = checkpoint.recorded_results
+
+    def budget_changed_meanwhile(root_, m, head):
+        (root / '.ai/budget.json').write_text('{"max_iterations_per_session": 400}', encoding='utf-8')
+        return original(root_, m, head)
+    monkeypatch.setattr(checkpoint, 'recorded_results', budget_changed_meanwhile)
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1'], digest=digest))
     assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
 
 

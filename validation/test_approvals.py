@@ -451,3 +451,70 @@ def test_a_signed_file_in_another_encoding_can_be_fixed(repo, keys):
     repo.write('.ai/checkpoints.json', checkpoints())
     repo.commit('owner saves it as UTF-8 again', keys['owner'])
     assert repo.check().violations == []
+
+
+def test_a_criss_cross_merge_keeps_a_signed_withdrawal(repo, keys):
+    """交叉合并后有两个最佳共同祖先，一个已授权计费、一个还没有；main 签名撤权后再合并：保留撤权通过，恢复旧值判违规（R5-01）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('branch', 'side')
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('owner allows billable test calls', keys['owner'])
+    repo.git('switch', '-q', 'side')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    side_work = repo.commit('side work')
+    repo.git('merge', '-q', '--no-ff', '-m', 'side merges main', 'main')
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'main merges the side work', side_work)
+    repo.write('.ai/approvals.json', billing(False))
+    repo.commit('owner withdraws it', keys['owner'])
+    assert len(repo.git('merge-base', '--all', 'main', 'side').split()) == 2
+    repo.git('merge', '-q', '--no-ff', '-m', 'main merges side again', 'side')
+    report = repo.check()
+    assert report.violations == [] and report.approvals['extra_billable_test_api_calls'] is False
+    repo.git('reset', '-q', '--hard', 'HEAD^')
+    repo.git('merge', '-q', '--no-ff', '--no-commit', 'side')
+    repo.write('.ai/approvals.json', billing(True))
+    repo.git('add', '-A')
+    repo.git('commit', '-q', '-m', 'main merges side, restoring the old approval')
+    assert any('合并提交' in v for v in repo.check().violations)
+
+
+def test_signed_changes_on_both_sides_of_one_file_can_be_merged(repo, keys):
+    """两边各自签名改了检查点文件的不同里程碑：git 能干净合并的，合并结果就是两边的改动（ADR-022）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('branch', 'side')
+    cp = checkpoints()
+    cp['milestones'][0]['gates'] = ['G0', 'G1']
+    repo.write('.ai/checkpoints.json', cp)
+    repo.commit('owner adds a gate to M0', keys['owner'])
+    repo.git('switch', '-q', 'side')
+    cp = checkpoints()
+    cp['milestones'][1]['gates'] = ['G0', 'G2']
+    repo.write('.ai/checkpoints.json', cp)
+    repo.commit('owner adds a gate to M1', keys['owner'])
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge both gate changes', 'side')
+    merged = json.loads((repo.path / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
+    assert [m['gates'] for m in merged] == [['G0', 'G1'], ['G0', 'G2']]
+    assert repo.check().violations == []
+
+
+def test_a_signed_number_turned_into_true_still_needs_a_signature(repo, keys):
+    """人签名时把计费授权误写成数字 1；未签名的提交把它改成 true：1 与 true 不是同一个值，这次改动要签名（R5-02）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', {**APPROVALS, 'extra_billable_test_api_calls': 1})
+    repo.commit('owner types 1', keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('unsigned fix to true')
+    report = repo.check()
+    assert any('没有由签名人签名' in v for v in report.violations) and report.approvals['extra_billable_test_api_calls'] is False
+
+
+def test_an_approvers_file_in_another_encoding_is_rejected_at_a_revision_too(repo, keys):
+    """签名人文件被签名存成 UTF-16：工作区与按提交核验都要拒绝，不能把解不了码的内容当成签名人行（R5-04）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    text = (repo.path / '.ai/approvers').read_text(encoding='utf-8')
+    (repo.path / '.ai/approvers').write_bytes(text.encode('utf-16'))
+    head = repo.commit('owner saves the approvers file as UTF-16', keys['owner'])
+    assert repo.check().violations
+    assert approvals.check(repo.path, env={}, rev=head).violations

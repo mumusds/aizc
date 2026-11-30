@@ -18,8 +18,9 @@ rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-0
 - 已配置：历史里只要有过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置（R01）。
   配置签名人的那个提交（根）必须由它自己列出的签名人签名，它证明当时的全部授权内容。
   此后每个改动了授权内容的非合并提交，都要由改动之前的签名人签名；合并提交的授权内容按三方合并核对（ADR-022）：
-  每一项（approvals、budget、checkpoints、approvers、decisions）只有一边相对合并基点改过，就取改过的那一边，
-  两边都改过，就等于其中一边，都没改过就保持原样，所以合并撤销不了另一边签名的改动（R4-01）；
+  两个父提交都已核验时，每个授权文件 git 自己能干净合并的（git merge-tree，多个最佳共同祖先也由 git 处理，R5-01），
+  合并结果就得是那个结果，有冲突的就得等于其中一边，所以合并撤销不了另一边签名的改动（R4-01）；其他合并的每一项
+  都要等于某个已核验的父提交。比较用保留 JSON 类型的规范写法，1 与 true 不相等（R5-02）；
   工作区里不能有未提交的授权改动。签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
 
 签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
@@ -46,6 +47,21 @@ TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$')
 COMMIT = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 UNPARSED = '\x00unparsed'  # 历史里解析不了的授权文件：按内容摘要比较（R3-04、R4-03）
 UNDECODABLE = '\x00undecodable:'  # 历史里不是 UTF-8 的文件：不是 JSON、按字节摘要区分的占位（R4-04）
+ITEM_FILES = {'approvals': '.ai/approvals.json', 'budget': '.ai/budget.json', 'checkpoints': '.ai/checkpoints.json',
+              'approvers': APPROVERS, 'decisions': 'contracts/decisions.json'}
+
+
+class Undecodable(str):
+    """Git.show 读到的不是 UTF-8 的文件：严格读取时是违规，比较历史时按字节摘要区分（R4-04、R5-04）。"""
+
+
+def canon(value) -> str:
+    """保留 JSON 类型的规范写法：1 与 true、1 与 1.0 都不相等（R5-02）。"""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def digest_of(auth: dict) -> str:
+    return hashlib.sha256(canon(auth).encode('utf-8')).hexdigest()
 KEY_TYPES = ('ssh-', 'ecdsa-', 'sk-')
 
 Reader = Callable[[str], 'str | None']
@@ -58,6 +74,7 @@ class Report:
     approvals: dict[str, bool] = field(default_factory=dict)
     approved: dict[str, bool] = field(default_factory=dict)  # 里程碑 → 批准是否有效
     checkpoints: list[dict] = field(default_factory=list)  # 核验时读到的里程碑记录；检查点只用这一份（R3-01）
+    digest: str = ''  # 核验时读到的全部授权内容的摘要；检查点返回之前再比一次（R5-03）
 
     def as_dict(self) -> dict:
         return {'mode': self.mode, 'ok': not self.violations, 'violations': self.violations, 'approvals': self.approvals,
@@ -78,8 +95,14 @@ def authority(read: Reader, strict: bool = True) -> dict:
     def unparsed(text: str) -> dict:
         return {UNPARSED: hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()}
 
-    def js(path: str) -> dict:
+    def text_of(path: str) -> str | None:
         text = read(path)
+        if strict and isinstance(text, Undecodable):
+            raise ValueError(f'{path} 不是 UTF-8 文本')
+        return text
+
+    def js(path: str) -> dict:
+        text = text_of(path)
         try:
             data = json.loads(text) if text is not None else {}
         except ValueError:
@@ -100,7 +123,7 @@ def authority(read: Reader, strict: bool = True) -> dict:
         milestones = [{UNPARSED: json.dumps(milestones, sort_keys=True, ensure_ascii=False)}]
     if strict and not all(isinstance(m.get('id'), str) and m['id'] for m in milestones):
         raise ValueError('.ai/checkpoints.json 的里程碑编号必须是非空字符串')
-    decisions = read('contracts/decisions.json')
+    decisions = text_of('contracts/decisions.json')
     if decisions is not None and not strict:
         try:
             json.loads(decisions)
@@ -111,7 +134,7 @@ def authority(read: Reader, strict: bool = True) -> dict:
         'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
         # 保留数组顺序：检查点按顺序推进，交换顺序也是授权改动（R3-04）
         'checkpoints': list(milestones),
-        'approvers': signer_lines(read(APPROVERS)),
+        'approvers': signer_lines(text_of(APPROVERS)),
         'decisions': hashlib.sha256(json.dumps(json.loads(decisions), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if decisions is not None else None,
     }
@@ -163,12 +186,16 @@ class Git:
                 try:
                     self._show[key] = proc.stdout.decode('utf-8')
                 except UnicodeDecodeError:  # 存成了别的编码（R4-04）
-                    self._show[key] = UNDECODABLE + hashlib.sha256(proc.stdout).hexdigest()
+                    self._show[key] = Undecodable(UNDECODABLE + hashlib.sha256(proc.stdout).hexdigest())
         return self._show[key]
 
-    def merge_base(self, commits: list[str]) -> str | None:
-        proc = self.run('merge-base', '--octopus', *commits, check=False)
-        return proc.stdout.split()[0] if proc.returncode == 0 and proc.stdout.split() else None
+    def merged_tree(self, a: str, b: str) -> tuple[str, set[str]] | None:
+        """git 自己的三方合并（多个最佳共同祖先也由它处理）：结果树与有冲突的文件；做不了时为 None。"""
+        proc = self.run('merge-tree', '--write-tree', '--name-only', '--no-messages', a, b, check=False)
+        lines = proc.stdout.splitlines()
+        if proc.returncode not in (0, 1) or not lines:
+            return None
+        return lines[0], {ln for ln in lines[1:] if ln}
 
     def reader(self, sha: str) -> Reader:
         return lambda path: self.show(sha, path)
@@ -240,14 +267,25 @@ def restrict(approvers_text: str | None, pinned: set[str]) -> str:
     return '\n'.join(ln for ln in lines if not pinned or line_fingerprint(ln) in pinned)
 
 
-def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None = None) -> Report:
-    """核验工作区与 HEAD 的历史；给了 rev 时改为核验 rev 这个提交与它的历史，工作区不参与。"""
-    env = dict(os.environ if env is None else env)
-
+def disk_reader(root: Path) -> Reader:
     def disk(path: str) -> str | None:
         p = root / path
         return p.read_text(encoding='utf-8') if p.is_file() else None
+    return disk
 
+
+def authority_digest(root: Path) -> str | None:
+    """工作区此刻的授权内容摘要；读不了时为 None（R5-03）。"""
+    try:
+        return digest_of(authority(disk_reader(root)))
+    except ValueError:
+        return None
+
+
+def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None = None) -> Report:
+    """核验工作区与 HEAD 的历史；给了 rev 时改为核验 rev 这个提交与它的历史，工作区不参与。"""
+    env = dict(os.environ if env is None else env)
+    disk = disk_reader(root)
     git = Git(root)
     tip = 'HEAD'
     if rev is not None:  # 先解析成提交号：引用在核验期间移动，文件与历史也取自同一个提交（R1-04）
@@ -283,19 +321,8 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
     report.approved = {m.get('id'): bool(ok and m.get('approved_at')) for m in current['checkpoints']}
     report.checkpoints = current['checkpoints']
+    report.digest = digest_of(current)
     return report
-
-
-def merge_allowed(merged: dict, parents: list[dict], base: dict | None) -> bool:
-    """合并的授权内容是不是三方合并的结果（ADR-022）：每一项只有一边改过就取那一边，两边都改过就等于其中一边，
-    都没改过就保持原样。没有共同祖先时退回“等于某个已核验的父提交”。"""
-    if base is None:
-        return any(merged == p for p in parents)
-    for key, value in merged.items():
-        changed = [p[key] for p in parents if p[key] != base[key]]
-        if value not in (changed or [base[key]]):
-            return False
-    return True
 
 
 def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, tip: str = 'HEAD') -> list[str]:
@@ -321,16 +348,22 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
     for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--ancestry-path', '--format=%H', f'{root}..{tip}',
                          '--', *FILES):
         parent = git.parents(sha)[0]
-        if auth(sha) != auth(parent) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
+        if canon(auth(sha)) != canon(auth(parent)) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
             out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
     for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..{tip}'):
         parents = git.parents(sha)
         trusted = [p for p in parents if git.is_ancestor(root, p)]
-        base = git.merge_base(parents)
-        if not merge_allowed(auth(sha), [auth(p) for p in trusted], auth(base) if base else None):
-            out.append(f'合并提交 {sha[:12]} 的授权内容不是三方合并的结果：只有一边改过的项要取改过的那一边，'
-                       '两边都改过的项要等于其中一边（ADR-022）')
-    if current != auth(tip):
+        merged = auth(sha)
+        result = git.merged_tree(*parents) if len(parents) == 2 and len(trusted) == 2 else None
+        for key, path in ITEM_FILES.items():
+            if result is not None and path not in result[1]:  # git 能干净合并：合并结果就得是它（R4-01、R5-01）
+                ok = canon(merged[key]) == canon(auth(result[0])[key])
+            else:  # 有冲突、章鱼合并或有根之前的父提交：等于某个已核验的父提交
+                ok = any(canon(merged[key]) == canon(auth(p)[key]) for p in trusted)
+            if not ok:
+                out.append(f'合并提交 {sha[:12]} 的 {path} 不是三方合并的结果，也不等于有冲突时的任何一边（ADR-022）')
+                break
+    if canon(current) != canon(auth(tip)):
         out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
     return out
 

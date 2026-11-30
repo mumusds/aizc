@@ -25,7 +25,7 @@
   （R6-02、C-04、R1-01）；批准之后才合进来的产品改动属于后面的工作，由后面里程碑的门禁与检查点覆盖。
   门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。批准记录只取签名核验时读到的那一份：
   核验之后检查点文件又变了，就停下要求重跑（R3-01）；签名核验已判违规时不再读里程碑记录；返回继续或完成之前再读一次
-  HEAD 与检查点文件，运行期间变了也停下（R4-02）。approved_commit 必须是提交，不能是树（R3-05）。
+  HEAD、检查点文件与全部授权内容的摘要，运行期间变了也停下（R4-02、R5-03）。approved_commit 必须是提交，不能是树（R3-05）。
 - 最后一个里程碑之后没有里程碑覆盖新的改动，所以它出关时，受测提交必须与当前 HEAD 只差证据与任务状态（R3-03）。
 - 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
@@ -138,9 +138,11 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
         out.update(decision='stop', reason='签名核验之后 .ai/checkpoints.json 又变了或读不了：重新运行检查点')
         return out
     out.update(decide(root, gates_result, approvals_report, milestones, head))
-    # 返回继续或完成之前再读一次：运行期间合入了撤回批准之类的改动，就不能按旧的记录放行（R4-02）
-    if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones):
-        out.update(decision='stop', reason='检查点运行期间 HEAD 或 .ai/checkpoints.json 变了：重新运行检查点', allowed_tasks=[])
+    # 返回继续或完成之前再读一次：运行期间合入了撤回批准、改了预算之类，就不能按旧的记录放行（R4-02、R5-03）
+    digest = getattr(approvals_report, 'digest', None)
+    if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones
+                                      or (digest and load_approvals_module().authority_digest(root) != digest)):
+        out.update(decision='stop', reason='检查点运行期间 HEAD 或授权内容变了：重新运行检查点', allowed_tasks=[])
     return out
 
 
