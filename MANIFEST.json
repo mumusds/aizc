@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T06:00:55Z",
+  "created_at": "2026-11-30T06:08:21Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14174717,
+  "total_bytes": 14177594,
   "files": [
     {
       "path": ".gitignore",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 48346,
-      "sha256": "5c000c1eef272adf59ea97827cf2c8b24613160811c7dfa5ba90b4f1e88f3627"
+      "bytes": 48899,
+      "sha256": "697ec02a1b122e5528fb05129d9a9152798c7dd941cc1fd9b64eeaf63547307e"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -249,8 +249,8 @@
     },
     {
       "path": "design/pages.json",
-      "bytes": 14392,
-      "sha256": "efd29c46d746886f9ecc44b1bf0e278610c826e95d5df492a3c5cf4fcd43b72b"
+      "bytes": 14440,
+      "sha256": "3679a7c07f1cba21cd639cd4cf2a54097dace80ae75e6d0242bf0eefea808085"
     },
     {
       "path": "design/screenshots/dark/a01-overview.png",
@@ -730,7 +730,7 @@
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6548,
-      "sha256": "1d2f15b4637f0daae01ed134787aa8d6428eebb200462a3465770fa4a7c115fc"
+      "sha256": "275bc53eb34f0293028a20e107b37147b163227644a2a3c671271d3bfbb0009b"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 65720,
-      "sha256": "5f60aad4f0c55f70054e81e2ac04ec3ce977322ef16ae8da47e48a4aad20a4eb"
+      "bytes": 66418,
+      "sha256": "ab15a0ded079d3a21d02a5c3b361ea4af2c97f1b4580683e45f0ca0b490ad650"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -804,8 +804,8 @@
     },
     {
       "path": "docs/39_DESIGN_SYSTEM.md",
-      "bytes": 16660,
-      "sha256": "c111e1cc14cce440e9ad5556935199c5e1cccbc1adaa5fb300dc03054f4c24ff"
+      "bytes": 16681,
+      "sha256": "64872854ef0dea11657b688cc1cc9b80a5ad5c209d04c77377a8937521c97588"
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
@@ -1324,8 +1324,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 69734,
-      "sha256": "0834cf31e3590e7497dfe00034cb0ac59364e21d625383bcca1617180bb95d7a"
+      "bytes": 70671,
+      "sha256": "c9eaa2fd39041c6494e0ebf898469d193630033a96e4048f049f74bcae715ae1"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 23386,
-      "sha256": "44467ececce867550a6da5693856f1a29c42f294bddc75e1727f02313ea72e00"
+      "bytes": 24006,
+      "sha256": "a75b53470d11c6bf0898af1f4aaf7e44febe3f88a05290cda0e38797d9e6f08e"
     },
     {
       "path": "validation/README.md",
