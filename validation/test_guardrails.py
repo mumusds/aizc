@@ -1199,6 +1199,25 @@ def test_main_moving_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
     assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
 
 
+def test_an_existing_origin_main_advancing_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
+    """已经有 origin/main，检查点运行期间一次普通抓取只让它前进（引用名不变、提交号变了）：也要停下（R4-02）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
+    stub = approvals(approved=['M1'])
+    stub.main_ref, stub.main_sha = checkpoint.load_approvals_module().Git(root).main_line()
+    assert stub.main_ref == 'refs/remotes/origin/main' and checkpoint.evaluate(root, None, stub)['decision'] == 'continue'
+    newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'owner withdraws on main')
+    original = checkpoint.recorded_results
+
+    def main_advanced_meanwhile(root_, m, head):
+        git('update-ref', 'refs/remotes/origin/main', newer)
+        return original(root_, m, head)
+    monkeypatch.setattr(checkpoint, 'recorded_results', main_advanced_meanwhile)
+    out = checkpoint.evaluate(root, None, stub)
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
+
+
 def test_authority_violations_stop_before_reading_the_records(tmp_path):
     """签名核验已经判违规时，不再遍历可能损坏的里程碑记录（R4-02）。"""
     root = world(tmp_path, [task('T1', 'M0')])

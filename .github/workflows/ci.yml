@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  actions: read  # 查上一次全绿的 main 推送，作为授权核验的基准（ADR-026）
 
 concurrency:  # PR 的旧运行可以取消；main 的每次推送单独跑完，后一次推送取消不了前一次的授权核验（ADR-026）
   group: ci-${{ github.event.pull_request.number || github.sha }}
@@ -51,10 +52,20 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .venv-docs/bin/python scripts/check_contract_adr.py --base "$BASE"
+      - name: 上一次全绿的 main 推送
+        id: baseline
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: 授权内容只认人签名的提交
         env:
           ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
-          ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && github.event.before || '' }}  # 推送前的 main 要在新 main 的第一父链上（ADR-026）
+          # 推送前的 main 与上一次全绿的 main 都要在新 main 的第一父链上；被拒绝的推送推进不了基准（ADR-026）
+          ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && format('{0},{1}', github.event.before, steps.baseline.outputs.sha) || '' }}
         run: .venv-docs/bin/python scripts/approvals.py
       - name: 检查点状态
         run: .venv-docs/bin/python scripts/checkpoint.py --summary

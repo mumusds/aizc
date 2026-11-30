@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T08:19:50Z",
+  "created_at": "2026-11-30T08:30:13Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14215838,
+  "total_bytes": 14219545,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 77629,
-      "sha256": "d261dae6be2b8693cf742803ea6f1f1d232c9937fc016ca67dcbe5574c630885"
+      "bytes": 77986,
+      "sha256": "39054e3850806b18debf12eb0553e294fac30e7aa519af747e7a0d864b95039b"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 15554,
-      "sha256": "a0fefe7a85a7e77b2ec2e0dccb6ffd476dac90dffd8b619af7a4476db4ba1bf1"
+      "bytes": 15921,
+      "sha256": "cd2eb8f759f9598956bea8dfa2e035a9c03b9b9691d848d0380df94039bc8740"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1289,8 +1289,8 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 21136,
-      "sha256": "0130074f9a62cbb774568ed3bf1baaae9591f7192a2caf231b9481f1d6732a37"
+      "bytes": 22388,
+      "sha256": "f584c36c668ac2a174b9c97ee6eb2268b19ddb1118aafc9b742d8a5d19baa945"
     },
     {
       "path": "scripts/check_contract_adr.py",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 35202,
-      "sha256": "f1bc3545af557588eea779687e8fd3aeef33307b65453634e813d36eb2424103"
+      "bytes": 35746,
+      "sha256": "f6affea8dfeeaa86eae473ac3b8fbef0116db84ab61681edf99c3ffa0525d2f4"
     },
     {
       "path": "validation/test_connector.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 78699,
-      "sha256": "304fe7578a97e590430713f89d59da42b57e55c37bd7a36ad9d78b3278489e5e"
+      "bytes": 79886,
+      "sha256": "df77d52b9625ba36db983228c227ad2baa7d26646730b1d69e91f62cb1a539d1"
     },
     {
       "path": "validation/test_http_probe.py",

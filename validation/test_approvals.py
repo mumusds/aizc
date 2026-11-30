@@ -616,6 +616,7 @@ def test_a_rewritten_first_parent_line_is_caught_without_approvers_too(repo, key
     repo.approve(keys['owner'], keys['owner'])
     repo.write('.ai/approvals.json', APPROVALS)
     previous = repo.commit('owner turns the merge switch off', keys['owner'])
+    assert repo.check().violations == []  # 一次干净的核验，记下本机的基准（R4-01）
     repo.git('switch', '-q', '-c', 'rewrite', before_config)
     repo.git('merge', '-q', '--no-ff', '-s', 'ours', '-m', 'keep the old files, hide main on the second parent', 'main')
     repo.git('switch', '-q', 'main')
@@ -623,3 +624,9 @@ def test_a_rewritten_first_parent_line_is_caught_without_approvers_too(repo, key
     report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
     assert any('第一父链' in v for v in report.violations), report.violations
     assert report.approvals['merge_to_main'] is False
+    # 没有事件变量的普通核验、再推一个无关提交之后，仍按本机记下的基准判违规（R4-01）
+    assert any('第一父链' in v for v in repo.check().violations)
+    (repo.path / 'later.txt').write_text('later\n', encoding='utf-8')
+    repo.commit('an unrelated later commit')
+    report = repo.check()
+    assert any('第一父链' in v for v in report.violations) and report.approvals['merge_to_main'] is False
