@@ -370,3 +370,38 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_approvals.py`：合并取旧分支的授权文件撤销 main 上的撤权，判违规；正常合并保留撤权；交叉合并之后保留撤权通过、恢复旧值判违规；两边签名改了同一文件的不同里程碑，干净合并通过；签名的数字 1 被未签名改成 true，判违规；签名提交的损坏文件被未签名提交换成合法内容，仍要签名；签名误存 UTF-16、再签名改回 UTF-8 之后恢复；签名人文件不是 UTF-8，按提交核验也拒绝。
 
 **影响的文件。** `scripts/approvals.py`、`validation/test_approvals.py`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-023｜理顺任务的依赖倒置，M1 先做标题与原文的搜索｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 P-H3、P-M7）发现：按 ADR-014 的规则（依赖必须全部 done），有些任务的验收要用到依赖它的任务、或更晚里程碑才有的能力，照字面做会死锁：
+
+1. T005 要“由扩展提交当前页面”，扩展是 T028，T028 又依赖 T005。
+2. T037（M1）要 `mode_detect.json` 全部通过，其中 secret 模式的用例要加密规则，在 T045（M4，依赖 T037）。
+3. T061 要对首页、命令菜单、存入回执三页做截图比对，这三页由 T037、T038、T001 实现，它们都依赖 T061。
+4. T054 的步骤要中英文各走一遍存入与搜索，存入与搜索都依赖 T054。
+5. T001 的回执要显示模型生成的标签（T009，M3），E2E 要覆盖粘贴图片（T048，M4）。
+6. T011 要以 GitHub 仓库 ID 为身份，GitHub 接口客户端在 T004（M3）；T035 要“抓取或解析失败”，抓取与解析在 M2；T045 要 MCP 返回 422，MCP 在 T016（M5）。
+7. M1 的范围写着“命令栏能存、能搜到”，M1 却没有任何搜索任务。
+8. R062 与 T062 写“更新 decisions.json 或 ADR”，而 `decisions.json` 只能由人改；CI 实际检查的是追加 ADR，并且合同还包括 `database/001_initial.sql` 与 `design/tokens.css`。
+
+**选项。** 一是改依赖，让被依赖的任务提前。这会把 T028、T045、T009、T016 拉进更早的里程碑，范围失控。二是把每条验收挪到真正负责那项能力的任务里，依赖不变。
+
+**决定。** 取第二种，任务的依赖与里程碑都不变。人在 2026-11-29 决定：M1 的命令栏先能按标题与原文搜索。
+
+- T005 只管服务器一侧：客户端在用户点击后经 `POST /ingestions` 提交当前页面内容，走同一清洗管线，接口不接收 Cookie 与本地存储。“不上传 Cookie、本地存储与其他标签页”归扩展 T028。
+- T037 要 `mode_detect.json` 中 secret 以外的用例通过，secret 模式的用例随 T045 的加密规则通过。T037 还要做 `POST /search` 的 keyword 模式：先做权限过滤，再按标题与用户写的文字匹配，不调用模型。这是 M1 的最小搜索，混合检索与回答仍在 T012、T013。
+- 截图比对：T061 建好比对设施，首页、命令菜单、存入回执的比对分别归 T037、T038、T001。
+- T054 的双语 E2E 只走应用外壳；存入与搜索的双语 E2E 由 T001、T037 各自覆盖。
+- T001 的回执显示按 `url_kind.json` 识别的类型与用户用 # 写的标签，模型生成的标签由 T009 补上；粘贴图片的 E2E 归 T048。
+- T011 只管规范化链接去重与合并；以 GitHub 仓库 ID 为身份、改名与转移归 T004。T035 改为“后续处理失败”，M1 用测试替身让处理任务失败。MCP 收到明文时返回 422 归 T016。
+- R062 与 T062 改为“对合同（contracts/、database/001_initial.sql、design/tokens.css）的修改都必须同时追加 ADR”。
+
+需求与任务的验收两处逐字相同（`validation/test_contracts.py` 检查）。
+
+**代价。** 有几项能力在 M1 只做了一部分：搜索只有 keyword 模式，回执里还没有模型生成的标签。M1 硬检查点验收时要知道这一点。
+
+**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 12 个任务与需求的验收和步骤，T001 与 R001 增加了 `url_kind.json` 向量，`tasks/TASKS.md` 重新生成。
+
+**测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、向量文件存在；`validation/test_drift.py`；`scripts/gen_docs.py` 的 --check。
+
+**影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
