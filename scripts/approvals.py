@@ -23,10 +23,10 @@ rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-0
   不在 main 上的分支（代理的工作分支、PR 的合并预览）的授权内容必须与 main 相同，否则先合入 main。
   比较用保留 JSON 类型的规范写法，1 与 true 不相等（R5-02）；工作区里不能有未提交的授权改动。
   签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
-  推送不能改写第一父链：之前核验通过的 main 必须还在新 main 的第一父链上，否则判违规，旧密钥可以把签名人的轮换挤到
-  旁支上（R2-01）。之前的 main 有三个来源：环境变量 ZC_PREVIOUS_MAIN（逗号分隔；CI 的 push 事件传入推送前的 main
-  与上一次全绿的 main），以及本机 git 目录里的 zc-verified-main（每次干净的核验记下当时的 main，R4-01）。违规不会因为
-  后来的普通提交或核验而消失，要人把 main 修好；人修好之后删掉开发机上的这个文件。
+  推送不能改写第一父链：CI 的 push 事件用 ZC_PREVIOUS_MAIN 传入推送前的 main，它必须在新 main 的第一父链上，否则
+  判违规，旧密钥可以把签名人的轮换挤到旁支上（R2-01）。已知限制：这只在那一次推送的 CI 里发现；之后的推送与没有这个
+  变量的核验不再报告。持有旧密钥又能推送 main 这一层，由服务端保护兜底（只有人能推送 main，轮换密钥时在代码托管上
+  同时撤掉旧密钥），main 上授权核验报红时人先处理（ADR-026）。只核验当前 main 时做这项检查，按提交核验（rev）不做。
 
 签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
 固定在仓库之外，CI 从代码托管的仓库变量传入：设了它，签名人文件里每把公钥都必须在其中，根提交与之后每个改动授权
@@ -324,17 +324,13 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
             report.violations += _check_history(git, current, env, root_commit, line)
         except ValueError as exc:  # 历史里某个提交的授权文件结构不对
             report.violations.append(f'授权内容无法解析：{exc}')
-    if history == 'ok':  # 两种模式都要：推送前的 main 还在第一父链上（R2-01、R3-01）
+    if rev is None and history == 'ok':  # 两种模式都要：推送前的 main 还在第一父链上（R2-01、R3-01）；按提交核验不做（C-04）
         report.violations += _check_previous_main(git, env, line)
     if rev is None and history == 'ok':  # 两种模式都要：工作区等于 HEAD，HEAD 等于 main（ADR-026，R1-01）
         report.violations += _check_worktree(git, current, line)
         report.main_ref, report.main_sha = line
 
     ok = not report.violations
-    if ok and rev is None and history == 'ok' and line[0] in MAIN_REFS:  # 记下这次核验通过的 main，作为以后的基准（R4-01）
-        stored = baseline_file(git)
-        if stored is not None:
-            stored.write_text(line[1] + '\n', encoding='utf-8')
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
     report.approved = {m.get('id'): bool(ok and m.get('approved_at')) for m in current['checkpoints']}
     report.checkpoints = current['checkpoints']
@@ -342,29 +338,14 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     return report
 
 
-def baseline_file(git: Git) -> Path | None:
-    """本机记下的最近一次核验通过的 main（不入库，在 git 的公共目录里）。"""
-    proc = git.run('rev-parse', '--git-common-dir', check=False)
-    if proc.returncode != 0:
-        return None
-    common = Path(proc.stdout.strip())
-    return (common if common.is_absolute() else git.root / common) / 'zc-verified-main'
-
-
 def _check_previous_main(git: Git, env: dict[str, str], line: tuple[str, str]) -> list[str]:
-    candidates = [p.strip() for p in env.get('ZC_PREVIOUS_MAIN', '').split(',')]
-    stored = baseline_file(git)
-    if stored is not None and stored.is_file():
-        candidates.append(stored.read_text(encoding='utf-8').strip())
+    previous = env.get('ZC_PREVIOUS_MAIN', '').strip()
+    if not previous or set(previous) == {'0'}:  # 没传，或新建分支时的全零提交号
+        return []
     ref, tip = line
-    on_line = None
-    out = []
-    for previous in dict.fromkeys(c for c in candidates if c and set(c) != {'0'}):  # 去重；全零是新建分支
-        if on_line is None:
-            on_line = set(git.lines('rev-list', '--first-parent', tip))
-        if git.resolve(previous) not in on_line:
-            out.append(f'之前核验通过的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，要人从最新的 main 重新签名提交或合并')
-    return out
+    if git.resolve(previous) not in set(git.lines('rev-list', '--first-parent', tip)):
+        return [f'推送前的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，要人从最新的 main 重新签名提交或合并']
+    return []
 
 
 def _check_worktree(git: Git, current: dict, line: tuple[str, str]) -> list[str]:
