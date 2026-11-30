@@ -103,3 +103,22 @@ T028、T037、T043 的修复复核通过。两条都在 T045 显式 /加密 的�
 ## 人的决定（2026-11-30）与收尾
 
 人选择：把 T045 的标签条款收回到不变式（保存的标签与资源标题不含被加密的值；自动识别的复用 T037 的脱敏标签），显式 /加密 的标签生成规则留给 T045 开工前的安全 ADR（第 4 步）；再请 Codex 只复核这一处差异一次（超出每个 PR 九次审核的上限，由人授权）。
+
+## 收口复核（人授权的额外一次）
+
+- 审核的差异：`389df11..efc4a4e`（收回 T045 的标签条款）
+- 结论：pass；高 0、中 0、低 0；后续待办 1 条：T045 开工前，安全 ADR 要定下显式 /加密 在长正文、跨行内容与第一行本身是密码时怎么生成标签，并核对实际请求的 `VaultItemWrite.label` 与保存后的资源标题
+- 原始结果：`reports/runtime/codex-review-20261130T055622Z-rclosing.YtBFuX/review.json`，SHA-256 `442142ba4c7b0e9f9b1cd7d291713349ce70bfcf8d22fd0731f0f6e7a6ab2d0a`
+
+**结论：收口复核通过。** 受审提交之后只有这份记录与状态文件的提交。
+
+在 `efc4a4e`、干净工作区上的验证（原始结果不入库）：docs、reference、design 三档与 manifest 全部 PASS（docs 435、reference 364、design 50 个用例）。
+
+```
+2b5b2e7ad28a6a7b61c46c6a98a4f2b7e907744ae198375bb4dc46169cdde63e  a023n-docs/result.json
+e704c22772ab2968a276d49abce9cbe9dab3efe927d5c9e80d8c6731fe841c2d  a023n-reference/result.json
+3dfc1310285e8bd6c3c313f0d420a1b767adb9cc94f6135a0b9d45635cc256ae  a023n-design/result.json
+f732040c6b2ae9e0c0ed06c3ea8068aefb21ac436bb4e8dd5f219d30c320104a  a023n-manifest/result.json
+```
+
+**回顾**：五轮加收口复核，高、中级 11、5、4、4、4、收口 2，全部成立、没有误报；后几轮的问题大多来自前一轮修复里加细的条款（R2→R3→R4→R5 一条链），最后收回到不变式才收敛。教训：任务表 ADR 只定归属与不变式，具体算法留给负责任务开工前的 ADR。
