@@ -214,3 +214,49 @@ acf73376ca98abc14379de3b4b882366f23a173c7670b3b70298fb770220b690  r7fix-design/r
 后续待办：R062/T062 的“更新 decisions.json 或 ADR”措辞（第 3 步任务表 ADR）；本记录补上第 7 轮与收口复核（即本节）。
 
 **结论**：收口复核没有通过。按第 6 条，PR #7 不合并，T062 记为受阻（`.ai/state.json` 的 blockers）。按第 5 条，剩下的问题拆成一个基于本分支的小 PR，从第 1 轮开始审；它通过后再交人合并。
+
+# 后续 PR：收口复核 C-01 至 C-04（分支 agent/t062-closing-fixes，基于 44475ec）
+
+按第 5 条拆出的小 PR，从第 1 轮开始审。
+
+## 后续 PR 第 1 轮
+
+- 审核的提交：`44475ec...9ed3f21`
+- 结论：changes_requested；高 2、中 3、低 1；后续待办 1 条（R062/T062 措辞，同前）
+- 原始结果：`reports/runtime/codex-review-20261130T001602Z-r1.R60Joc/review.json`，SHA-256 `8f9f9ef1b7cd75739c960d1ea3485556ae5470ff260f26cf906ee63fc00bf3af`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R1-01 | 高 | 签名来源只按 approved_at 比较，同一时间、不同批准人的记录会被认错 | 成立 | 已修复 `0cbb664`（比较完整记录）；第 2 轮改为写明受测提交（ADR-021） |
+| R1-02 | 高 | 新测试读进程环境，CI 设了固定指纹后 G0 必然失败 | 成立，设上指纹复现 | 已修复 `0cbb664`：测试固定临时仓库自己的指纹 |
+| R1-03 | 中 | 指纹比较在本地验签之前，验签期间改代码检测不到 | 成立 | 已修复 `0cbb664`：指纹放到最后一步 |
+| R1-04 | 中 | 用会移动的引用名核验 main，文件与历史可能来自两个提交 | 成立 | 已修复 `0cbb664`：先解析成提交号；启动前再比一次 |
+| R1-05 | 中 | 结构不对的合法 JSON 抛 AttributeError，整轮中断 | 成立 | 已修复 `0cbb664`：记为授权违规 |
+| R1-06 | 低 | Node 汇总缺字段被当成 0 | 成立 | 已修复 `0cbb664` |
+
+在 `0cbb664` 上：docs 414、reference 364、design 50 个用例，manifest 285 个文件，全部 PASS；`--established` 的 G0、G1、G2、G3、G6 全部 PASS，运行期间受测内容没有变化。
+
+```
+2c8dccd5ea6c7be4ffe79e38ee68a09a64ab82f6486b3c5d2e9f22730fb7b422  c1fix-established/gates.json
+e21bc4e5c5d70155afdf0513f72038e1669fe6ca18933240c62e924bfda33546  c1fix-docs/result.json
+ba168d2c8edb6211e1af30e024a16ee18f0b3efe24e9cfc91f7548bc86e9a5ed  c1fix-reference/result.json
+4e6a37f52365773c78c285ef5919f62ed60d4ae1d64c2aa108a82d950c1187e9  c1fix-design/result.json
+0e92c81b572c0e1937f1f4a79e11f6e6634cff5ec4c57d390f86e6487bec8a5b  c1fix-manifest/result.json
+```
+
+## 后续 PR 第 2 轮
+
+- 审核的提交：`44475ec...0cbb664`，重点是 `9ed3f21..0cbb664`
+- 结论：changes_requested；高 3、中 2、低 1；后续待办 1 条（同上）
+- 原始结果：`reports/runtime/codex-review-20261130T002603Z-r2.7h3GEx/review.json`，SHA-256 `5c02b2c392cc887c9fbc09d8f7b3e522834a6f8ca9a1d18685fa9cd3a28553e1`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 高 | 签名修改里程碑的其他字段（如标题），旧批准就覆盖了新代码 | 成立 | 已修复 `7967bab`：换写法，批准写明 approved_commit（ADR-021） |
+| R2-02 | 高 | 签名根之前的未签名提交可能被当成签名来源 | 成立（代码核对） | 已修复 `7967bab`：同上，不再追溯签名来源 |
+| R2-03 | 高 | 本地验签期间 origin/main 更新，G5 照样启动 | 成立 | 已修复 `7967bab`：启动前最后再比一次 origin/main |
+| R2-04 | 中 | 里程碑编号是数组时抛 TypeError，整轮中断 | 成立 | 已修复 `7967bab`：编号必须是非空字符串，否则记违规 |
+| R2-05 | 中 | 核验不存在的 rev 报告通过 | 成立 | 已修复 `7967bab`：解析不了就是违规 |
+| R2-06 | 低 | 只剩非必查的 Node 汇总字段时当成别的运行器 | 成立 | 已修复 `7967bab` |
+
+**换写法**：R6-02、R7-01、C-04、R1-01、R2-01、R2-02 都出在“沿 git 历史反推人签名时看到的是哪份代码”。按第 5 条，判断写法本身有问题，改为批准记录写明 `approved_commit`，检查点只比较一次，历史推断的三个函数删除（ADR-021）。轮次照旧往下数，不从第 1 轮重新开始。高、中级条数：5、5。
