@@ -169,3 +169,48 @@ d636aef6d1c129138c482800de081a40d1a1cad0a25207fb69ebe68d566bdc28  r6-established
 57fd83a0d64b524bb2b15530b0f3cdc3df8293c49ee3e29d3d9f1bf64fe8bf41  r6fix-design/result.json
 fa11f889a14d619d31b52ef028f4968ab1a4b07a45510910e20ab9c3a905db31  r6fix-manifest/result.json
 ```
+
+## 第 7 轮
+
+- 审核的提交：`9cd27dd...a56ff6b`，重点是上一轮之后的修复 `b27fa33..a56ff6b`
+- 结论：changes_requested；高 3、中 4、低 0；后续待办 1 条（同第 5 轮）
+- 原始结果：`reports/runtime/codex-review-20261129T234648Z-r7.ON9Yau/review.json`，SHA-256 `41a6b83a6d1f9476641a050e834ae023b6e43e43b3298bc57622c0c21dd7ce02`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R7-01 | 高 | 批准从分支合进已有产品改动 B 的目标分支后，对 B 重跑门禁、更新报告，旧签名就能覆盖 B | 成立 | 已修复 `c6a6da5`：批准还要与人签名的提交（把 approved_at 改成当前值的非合并提交）代码一致 |
+| R7-02 | 高 | main 上撤回了计费授权，没合入 main 的旧分支仍能启动 G5 | 成立 | 已修复 `c6a6da5`：启动前取 origin 上的 main，那里也必须为 true；取不到不启动 |
+| R7-03 | 高 | Node 把没注册用例的测试文件计为一个通过的用例，G1 接受零个真实用例 | 成立，本机 Node v26.8.1 复现 | 已修复 `c6a6da5`：经 NODE_OPTIONS 加 junit 报告逐例计数，认出“只有文件、没有用例”的条目并判 FAIL |
+| R7-04 | 中 | 执行的门禁命令与记下的摘要可能来自两版配置 | 成立 | 已修复 `c6a6da5`：先取指纹，再一次读取配置字节，命令与摘要同源 |
+| R7-05 | 中 | 合并分级用 `--name-only`，重命名只给新路径 | 成立 | 已修复 `c6a6da5`：`--no-renames` |
+| R7-06 | 中 | 截断的 junit 让整次运行丢失报告 | 成立 | 已修复 `c6a6da5`：这条命令记 FAIL 并写明原因，运行继续 |
+| R7-07 | 中 | 状态文件仍让恢复的代理等 PR #7 | 成立 | 已修复 `c6a6da5`：下一步写成第 3 步任务表 ADR，然后 T018 |
+
+没有误报。修复带进来的新问题：R7-01 来自第 6 轮 R6-02 的修复。高、中级条数：13、10、10、6、5、7、7。第 6、7 轮连续两轮没有减少（7 ≥ 7 ≥ 5），按第 5 条停审，不做第 8 轮，对第 7 轮的修复做收口复核。
+
+在 `c6a6da5`、干净工作区上的验证（原始结果不入库）：docs 393、reference 364、design 50 个用例，manifest 285 个文件，全部 PASS；`run_gates.py --established` 的 G0、G1（网页 4、扩展 2，按 junit 逐例计数）、G2 44、G3（db 档、集成 37）、G6 26 全部 PASS，运行期间受测内容没有变化。
+
+```
+454d52d94b49af723a91f486692fe929c980b2aac50584c32154fcbb09b44c31  r7-established/gates.json
+68e2eea3235f0c4ed4bef96b3f7fb6eed97ecb608bd87771ae55e7e1176f02ee  r7fix-docs/result.json
+65c7064a2769b332fdd60879ff8140d1908dab4c5e74c661ec89c18f394f5c22  r7fix-reference/result.json
+acf73376ca98abc14379de3b4b882366f23a173c7670b3b70298fb770220b690  r7fix-design/result.json
+84a43d270d5547e5891ff5fbdf1532ccf697252068bc837019835f3272075845  r7fix-manifest/result.json
+```
+
+## 收口复核（停审之后）
+
+- 审核的差异：`a56ff6b..c6a6da5`（第 7 轮的修复）
+- 结论：changes_requested；高 2、中 2、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261130T000501Z-rclosing.Sko40b/review.json`，SHA-256 `70ce4e3c6e5c2e48887a4e3ce5d856b5ca940652450db61b1d20a97518dbd31e`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| C-01 | 高 | 空的 `describe`、父用例调用 `t.skip()` 时，Node 汇总是 0 个用例或 1 个跳过，逐例计数却判“1 个用例通过” | 成立，本机 Node v26.8.1 复现 | 未修复，转后续 PR：同时核对 Node 自己的汇总（用例、跳过、待办、取消） |
+| C-02 | 高 | G5 只读 main 上授权的原始值，没有按 ADR-018 核验签名：签名撤回后误合入未签名的回退，原始值又成 true | 成立（代码核对） | 未修复，转后续 PR：对取到的 main 做完整的授权核验 |
+| C-03 | 中 | 取 main 可能等 120 秒，本地授权与指纹却在取之前核对 | 成立（代码核对） | 未修复，转后续 PR：先取 main，紧贴启动再核对本地 |
+| C-04 | 中 | 同一个 approved_at 在多个分支上签过时，合回旧分支会让有效批准变成过期（误停，不会误放） | 成立（代码核对） | 未修复，转后续 PR：沿生效批准带入的那条父提交链找签名来源 |
+
+后续待办：R062/T062 的“更新 decisions.json 或 ADR”措辞（第 3 步任务表 ADR）；本记录补上第 7 轮与收口复核（即本节）。
+
+**结论**：收口复核没有通过。按第 6 条，PR #7 不合并，T062 记为受阻（`.ai/state.json` 的 blockers）。按第 5 条，剩下的问题拆成一个基于本分支的小 PR，从第 1 轮开始审；它通过后再交人合并。
