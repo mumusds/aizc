@@ -1,5 +1,5 @@
 # 门禁 CI（T062、T032，docs/40 第 7 节，ADR-017、ADR-018）。
-# 第一步是规格验证（G0：docs、reference、design 三档），其余作业等它通过；然后核对改合同必须写 ADR、授权内容只认人签名的提交。
+# 第一步是规格验证（G0：docs、reference、design 三档）与授权核验（独立作业），其余作业等两者通过；规格作业里还核对改合同必须写 ADR。
 # 门禁由 scripts/run_gates.py 按 quality/gates.json 执行与判定，原始结果作为构件保存 30 天。
 # prototype 档要浏览器、约 6 分钟，留在开发虚拟机与发布前跑；G4、G5、G7、G8、G9 的测试目录建起来以后再接进来。
 # 第三方 Action 固定到提交号，版本发布满两周（与 uv 的 exclude-newer 同一原则）。
@@ -21,8 +21,25 @@ env:
   UV_VERSION: "0.12.19"
 
 jobs:
+  authority:
+    # 独立作业：不依赖规格作业，也不和 G0 共用时限。推送前的 main 是否还在第一父链上只在当次推送里核对一次，
+    # 规格作业失败或超时都不能让它跳过（ADR-026）。approvals.py 只用标准库，用系统的 python3。
+    name: 授权内容只认人签名的提交
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # 授权核验要完整历史
+          persist-credentials: false
+      - name: 授权内容只认人签名的提交
+        env:
+          ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
+          ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && github.event.before || '' }}  # 推送前的 main 要在新 main 的第一父链上（ADR-026）
+        run: python3 -I scripts/approvals.py
+
   spec:
-    name: G0 规格、合同与授权
+    name: G0 规格与合同
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -51,14 +68,6 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .venv-docs/bin/python scripts/check_contract_adr.py --base "$BASE"
-      - name: 授权内容只认人签名的提交
-        # 前面的步骤失败也照样运行：推送前的 main 是否还在第一父链上只在当次推送里核对一次（ADR-026）。
-        # approvals.py 只用标准库，用系统的 python3，不依赖前面建的规格验证环境。
-        if: ${{ !cancelled() }}
-        env:
-          ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
-          ZC_PREVIOUS_MAIN: ${{ github.event_name == 'push' && github.event.before || '' }}  # 推送前的 main 要在新 main 的第一父链上（ADR-026）
-        run: python3 -I scripts/approvals.py
       - name: 检查点状态
         run: .venv-docs/bin/python scripts/checkpoint.py --summary
       - name: 保存门禁原始结果
@@ -72,7 +81,7 @@ jobs:
 
   app:
     name: G1 构建与前端测试，G2 单元与契约
-    needs: spec # 规格三档先过，失败时后面的作业不跑
+    needs: [spec, authority] # 规格三档与授权核验先过，失败时后面的作业不跑
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -102,7 +111,7 @@ jobs:
 
   db:
     name: G3 PostgreSQL 17 与 G6 安全
-    needs: spec
+    needs: [spec, authority]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:

@@ -689,7 +689,7 @@ def test_ci_runs_the_spec_profiles_before_anything_else():
     g0 = next(g for g in json.loads((R / 'quality/gates.json').read_text(encoding='utf-8'))['gates'] if g['id'] == 'G0')
     assert [c[-1] for c in g0['commands']] == ['docs', 'reference', 'design']
     for name, job in jobs.items():
-        if name != 'spec':
+        if name not in ('spec', 'authority'):  # 授权核验是独立作业（ADR-026）
             assert 'spec' in ([job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])), name
 
 
@@ -698,8 +698,16 @@ def test_the_authority_check_runs_even_after_earlier_ci_failures():
     import yaml
 
     ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
-    step = next(s for s in ci['jobs']['spec']['steps'] if 'scripts/approvals.py' in s.get('run', ''))
-    assert step.get('if') == '${{ !cancelled() }}', step
+    jobs = ci['jobs']
+    # 独立作业：不依赖规格作业、不共用它的时限，规格作业失败或超时都跳不过它（R2-01）；其余作业等它通过
+    owners = [name for name, job in jobs.items() if any('scripts/approvals.py' in s.get('run', '') for s in job['steps'])]
+    assert owners == ['authority'] and 'needs' not in jobs['authority'], owners
+    for name, job in jobs.items():
+        if name not in ('spec', 'authority'):
+            assert 'authority' in job.get('needs', []), name
+    checkout = next(s for s in jobs['authority']['steps'] if s.get('uses', '').startswith('actions/checkout@'))
+    assert checkout['with']['fetch-depth'] == 0
+    step = next(s for s in jobs['authority']['steps'] if 'scripts/approvals.py' in s.get('run', ''))
     assert step['run'].split()[0] == 'python3'
     # push 时传入推送前的 main，PR 时为空；换成 github.sha 就成了自己核对自己（R1-01）
     assert step['env']['ZC_PREVIOUS_MAIN'] == "${{ github.event_name == 'push' && github.event.before || '' }}", step['env']
