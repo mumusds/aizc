@@ -388,20 +388,20 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **决定。** 取第二种，任务的依赖与里程碑都不变。人在 2026-11-29 决定：M1 的命令栏先能按标题与原文搜索。
 
-- T005 只管服务器一侧：客户端在用户点击后经 `POST /ingestions` 提交当前页面内容，走同一清洗管线；提交的内容里不带来源网站的 Cookie 与本地存储，知藏自己的会话认证照常。扩展一侧（不上传 Cookie、本地存储与其他标签页）归 T028。
-- 敏感识别与发送前拦截前移到 T037：`detect_secret` 与 `detect_mode` 两份实现逐字段通过 `secret_detect.json` 与 `mode_detect.json`（含 secret 模式与 `prompt_encrypt`），`live_search` 不允许的输入不发搜索请求，加密模式回车不发任何请求。这样 M1 的边输边搜不会把敏感输入发到服务器。T045 只管保险箱：密文入库、撤销、标签生成、保险箱未设置时的流程、接口的 422。
+- T005 只验收服务器看得到的结果：客户端经 `POST /ingestions` 提交捕获的页面内容，走同一清洗管线，来源标注为客户端提交，知藏自己的会话认证照常。点击前不采集、只提交当前页、实际请求里没有来源网站的 Cookie 与本地存储，归 T028 在真实浏览器里验收。
+- 敏感识别与发送前拦截前移到 T037：`detect_secret` 与 `detect_mode` 两份实现逐字段通过 `secret_detect.json` 与 `mode_detect.json`（含 secret 模式与 `prompt_encrypt`），`live_search` 不允许的输入不会自动发出边输边搜请求（用户在搜索模式下主动回车照常搜索），加密模式回车不发任何请求；脱敏的 label 与 fallback_kind 也在 T037。这样 M1 的边输边搜不会把敏感输入发到服务器。`POST /ingestions` 收到强信号明文时返回 422，归 T001（复用 T037 的 Python 实现），M1 开放存入接口时就有服务端拦截。T045 只管保险箱：密文入库、撤销、保险箱未设置时的流程，复用 T037 的标签。
 - T037 做 `POST /search` 的 keyword 模式：先做权限过滤，再按标题与保存的原始输入（`raw_input`）匹配，不调用模型，只命中标题、只命中原始输入各有用例。这是 M1 的最小搜索；T012 扩充关键词检索，混合检索在 T013，问答在 T014。T001 存入之后要能用命令栏搜到。
-- 截图比对：T061 建好比对设施；首页与命令菜单两页归 T037（`w02-command-menu` 是首页的一个状态），存入回执归 T001。
+- 截图比对：T061 建好比对设施；首页与命令菜单两页归 T037（`w02-command-menu` 是首页的一个状态）；T001 在原型与产品上做同一次普通链接存入，比对回执区域；含备忘、提醒、加密、失败回执的 `w03-receipts` 整页比对归 T099。
 - 切换语言：T054 验收不刷新页面；命令栏里未提交的文字不丢归 T037。T054 的双语 E2E 只走应用外壳，存入与搜索的双语 E2E 由 T001、T037 各自覆盖。
 - T001 的回执显示按 `url_kind.json` 识别的类型，`classify_url` 在 T001 实现、T060 复用；显式 # 标签的回执显示归 T002（确定性解析在 T002），模型生成的标签显示在回执上归 T009；粘贴图片的 E2E 归 T048。
-- T011 只管规范化链接去重与合并；以 GitHub 仓库 ID 为身份、改名与转移归 T004。T035 改为“后续处理失败”，M1 用测试替身让处理任务失败；真实的抓取失败、解析失败后保留原始输入并可重试，分别归 T006、T007。MCP 的 `save_knowledge` 转调 `createIngestion` 后原样传回 422，归 T016。
+- T011 只管规范化链接去重与合并；以 GitHub 仓库 ID 为身份、改名与转移归 T004。T035 改为“后续处理失败”，M1 用测试替身让处理任务失败；真实的抓取失败、解析失败后保留原始输入并可重试，分别归 T006、T007。MCP 的 `save_knowledge` 转调 `createIngestion` 后原样传回 T001 的 422，归 T016。
 - R062 与 T062 改为“对合同（contracts/、database/001_initial.sql、design/tokens.css）的修改都必须同时追加 ADR”。
 
 需求与任务的验收两处逐字相同（`validation/test_contracts.py` 检查）。
 
 **代价。** 有几项能力在 M1 只做了一部分：搜索只有 keyword 模式，回执里还没有模型生成的标签；敏感识别提前到 M1，T037 变大。M1 硬检查点验收时要知道这一点。
 
-**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 17 个任务与需求的验收和步骤，另有 T048、T060 的步骤，T001、R001 增加了 `url_kind.json` 向量，T037、R037 增加了 `secret_detect.json` 向量，`tasks/TASKS.md` 重新生成。
+**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 17 个任务与需求的验收和步骤，另有 T048、T060 的步骤与 T099 的验收，T001、R001 增加了 `url_kind.json` 向量，T037、R037 增加了 `secret_detect.json` 向量，`tasks/TASKS.md` 重新生成。
 
 **测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、向量文件存在；`validation/test_drift.py`；`scripts/gen_docs.py` 的 --check。
 
