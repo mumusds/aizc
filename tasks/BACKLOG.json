@@ -43,7 +43,7 @@
       "R001"
     ],
     "status": "planned",
-    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到识别出的类型（按 contracts/vectors/url_kind.json 判断）与用户用 # 写的标签，模型生成的标签由 T009 补上；刷新后仍在；存入回执页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
+    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到按 contracts/vectors/url_kind.json 识别出的类型（classify_url 在本任务实现，T060 复用）；刷新后仍在，并能用命令栏搜索找到；存入回执页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md",
       "docs/09_INGESTION_PIPELINE.md",
@@ -67,7 +67,8 @@
       "POST /ingestions 落库后立即返回 202；后续处理由任务完成。",
       "回执条目显示每一项的状态，并随任务推进更新（轮询或 SSE）。",
       "断网时保留输入并提示未存入，不显示成功。",
-      "E2E 覆盖：纯链接、文字加链接、纯长文，中文与英文各走一遍（粘贴图片在 T048）。"
+      "E2E 覆盖：纯链接、文字加链接、纯长文，中文与英文各走一遍（粘贴图片在 T048）。",
+      "实现 classify_url，逐条过 contracts/vectors/url_kind.json（T060 复用）。"
     ]
   },
   {
@@ -82,7 +83,7 @@
       "R002"
     ],
     "status": "planned",
-    "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立。",
+    "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立；输入“#ai 编程笔记 https://github.com/xxx/xxx”存入后，回执显示 #ai 标签，“编程笔记”存为备注。",
     "reads": [
       "docs/11_ALGORITHMS.md",
       "docs/12_AI_PROVIDERS_PROMPTS.md",
@@ -180,7 +181,7 @@
       "R005"
     ],
     "status": "planned",
-    "acceptance": "服务器抓不到的页面，可以由客户端在用户点击后经 POST /ingestions 提交当前页面内容，走同一清洗管线；接口不接收 Cookie 与本地存储；来源标注清楚。",
+    "acceptance": "服务器抓不到的页面，可以由客户端在用户点击后经 POST /ingestions 提交当前页面内容，走同一清洗管线；提交的内容里不带来源网站的 Cookie 与本地存储（知藏自己的会话认证照常）；来源标注清楚。",
     "reads": [
       "docs/15_FRONTEND_EXTENSION.md",
       "docs/09_INGESTION_PIPELINE.md"
@@ -211,7 +212,7 @@
       "R006"
     ],
     "status": "planned",
-    "acceptance": "原站失效后仍能阅读已归档的正文与图片；取不到的图片显示占位并可重试；原件不可变。",
+    "acceptance": "原站失效后仍能阅读已归档的正文与图片；取不到的图片显示占位并可重试；原件不可变；抓取失败时用户的原始输入仍在，可以重试。",
     "reads": [
       "docs/10_CONTENT_READER.md",
       "docs/17_SECURITY_PRIVACY.md"
@@ -242,7 +243,7 @@
       "R007"
     ],
     "status": "planned",
-    "acceptance": "清洗后的正文去掉导航与广告，公式、表格、引用不被改写；模型只能提出 structure_ops 白名单内的操作；任何时候都能回到原件。",
+    "acceptance": "清洗后的正文去掉导航与广告，公式、表格、引用不被改写；模型只能提出 structure_ops 白名单内的操作；任何时候都能回到原件；解析失败时用户的原始输入仍在，可以重试。",
     "reads": [
       "docs/10_CONTENT_READER.md",
       "docs/11_ALGORITHMS.md",
@@ -310,7 +311,7 @@
       "R009"
     ],
     "status": "planned",
-    "acceptance": "模型生成的标签、分类、简介与用户填写的分开保存；用户改过的字段在重新分析时不被覆盖；生成语言跟随界面语言。",
+    "acceptance": "模型生成的标签、分类、简介与用户填写的分开保存；用户改过的字段在重新分析时不被覆盖；生成语言跟随界面语言；分析完成后，同一存入项的回执显示模型生成的标签，用户写的标签保留。",
     "reads": [
       "docs/12_AI_PROVIDERS_PROMPTS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -536,7 +537,7 @@
       "R016"
     ],
     "status": "planned",
-    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里；写入工具收到短输入里的强信号明文时返回 422 secret_in_plaintext 且不保存。",
+    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
     "reads": [
       "docs/08_MCP_INTEGRATION.md"
     ],
@@ -552,7 +553,7 @@
       "stdio MCP 薄适配，只转调 REST。",
       "工具返回里对 secret 类型只给标签。",
       "在目标客户端实测并留证据。",
-      "写入工具复用接口的明文检测，收到强信号明文时返回 422 secret_in_plaintext（从 T045 移来）。"
+      "save_knowledge 转调 createIngestion，把 422 secret_in_plaintext 原样传回，不另写检测（从 T045 移来）。"
     ]
   },
   {
@@ -1170,7 +1171,7 @@
       "R037"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/mode_detect.json 中 secret 以外的用例在两份实现上通过（secret 模式的用例随 T045 的加密规则通过）；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在当前模式与搜索之间切换；设置为短文本回车存为备忘时，标签在回车前显示“备忘”（D06）；搜索模式回车后，POST /search 的 keyword 模式按标题与用户写的文字找到已存的资源（M1 的最小搜索，混合检索在 T012）；首页没有第二个主输入框；首页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
+    "acceptance": "contracts/vectors/mode_detect.json 的全部用例（含 secret 模式与 prompt_encrypt）在两份实现上逐字段通过；contracts/vectors/secret_detect.json 的 detect 与 live_search 用例在两份实现上通过，live_search 不允许的输入不发出任何搜索请求；模式为加密时回车不发出任何请求、文字留在命令栏，保险箱在 T045 接入；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在当前模式与搜索之间切换；设置为短文本回车存为备忘时，标签在回车前显示“备忘”（D06）；搜索模式回车后，POST /search 的 keyword 模式按标题与保存的原始输入找到已存的资源，只命中标题、只命中原始输入各有用例（M1 的最小搜索；T012 扩充关键词检索，混合检索在 T013，问答在 T014）；在命令栏输入未提交的文字后切换语言，文字仍在；首页没有第二个主输入框；首页与命令菜单两页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
     "reads": [
       "docs/31_COMMAND_BAR.md",
       "docs/14_UI_UX.md"
@@ -1179,7 +1180,8 @@
       "contracts/openapi.yaml"
     ],
     "vectors": [
-      "contracts/vectors/mode_detect.json"
+      "contracts/vectors/mode_detect.json",
+      "contracts/vectors/secret_detect.json"
     ],
     "design": [
       "w01-home"
@@ -1189,12 +1191,12 @@
       "J13"
     ],
     "steps": [
-      "实现 detect_mode：命令优先，其次加密规则（T045 接入之前不命中）、文件或链接、问号、长度，最后短文本默认搜索。",
+      "实现 detect_secret 与 detect_mode（两份实现，逐字段过 secret_detect.json 与 mode_detect.json）：命令优先，其次加密规则、文件或链接、问号、长度，最后短文本默认搜索。",
       "命令栏组件：模式标签随输入实时变化；粘贴图片与文件、拖放、多行（Shift+Enter）。",
-      "短文本搜索带 250 毫秒防抖的边输边搜，先用 keyword 模式；命中敏感规则时暂停并提示由 T045 接入（见 R045）。",
+      "短文本搜索带 250 毫秒防抖的边输边搜，先用 keyword 模式；live_search_allowed 为假时不发请求，命中敏感规则时暂停并提示（见 R045）。",
       "快捷键：/ 聚焦命令栏，Ctrl/⌘+K 同效。",
-      "实现 POST /search 的 keyword 模式：先做权限过滤，再按标题与用户写的文字匹配，不调用模型；hybrid 与回答在 T012、T013。",
-      "E2E：中文与英文各走一遍搜索。"
+      "实现 POST /search 的 keyword 模式：先做权限过滤，再按标题与保存的原始输入（raw_input）匹配，不调用模型；T012 扩充关键词检索，hybrid 在 T013，回答在 T014。",
+      "E2E：中文与英文各走一遍搜索；抓包断言 live_search 不允许的输入没有搜索请求；输入未提交时切换语言，文字仍在。"
     ]
   },
   {
@@ -1209,7 +1211,7 @@
       "R038"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/command_match.json 的全部用例在 TypeScript 与 Python 两份实现上通过；命令菜单由注册表生成，没有手写的命令清单；中文名、拼音首字母、全拼、英文名、单字母都能调出对应命令；中文输入法组词过程中不触发选择；命令菜单与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
+    "acceptance": "contracts/vectors/command_match.json 的全部用例在 TypeScript 与 Python 两份实现上通过；命令菜单由注册表生成，没有手写的命令清单；中文名、拼音首字母、全拼、英文名、单字母都能调出对应命令；中文输入法组词过程中不触发选择。",
     "reads": [
       "docs/31_COMMAND_BAR.md"
     ],
@@ -1447,7 +1449,7 @@
       "R045"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/secret_detect.json 与 mode_detect.json 中 secret 模式的用例全部通过；短输入命中规则时模式标签变为“加密”，回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；命中敏感规则的输入不会被边输边搜发到服务器；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏；接口收到短输入里的强信号明文时返回 422 secret_in_plaintext 且不保存（MCP 一侧在 T016）。",
+    "acceptance": "保险箱接入命令栏的加密模式（敏感识别与发送前拦截在 T037）：短输入命中规则时回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏；接口收到短输入里的强信号明文时返回 422 secret_in_plaintext 且不保存（MCP 一侧在 T016）。",
     "reads": [
       "docs/32_VAULT_ENCRYPTION.md"
     ],
@@ -1466,11 +1468,11 @@
       "J14"
     ],
     "steps": [
-      "在客户端实现 detect_secret 与标签生成，逐条过向量。",
-      "边输边搜的防护：live_search_allowed 为假时不发请求。",
+      "detect_secret 与发送前拦截已在 T037；这里实现加密后的标签生成，逐条过向量。",
+      "加密模式回车后走保险箱：未设置时先引导设置，取消则什么都不存。",
       "撤销：解密后按普通内容重新存入并删除密文。",
       "弱信号（单独的 IP、邮箱）按用户偏好加密或只提示。",
-      "测试：抓包断言敏感输入阶段没有搜索请求。"
+      "回归：抓包断言保险箱流程中没有明文请求。"
     ]
   },
   {
@@ -1758,7 +1760,7 @@
       "R054"
     ],
     "status": "planned",
-    "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面、不丢输入；日期、数字按语言格式化。",
+    "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面（命令栏里未提交的文字不丢，由 T037 验收）；日期、数字按语言格式化。",
     "reads": [
       "docs/37_I18N.md"
     ],
@@ -1971,7 +1973,7 @@
     "design": [],
     "journeys": [],
     "steps": [
-      "实现 classify_url。",
+      "复用 T001 的 classify_url，补上视频子类型。",
       "视频站点只取公开元数据。",
       "测试断言没有对视频文件地址的请求。"
     ]
@@ -2004,7 +2006,7 @@
     "steps": [
       "把 design/tokens.css 复制为前端的令牌源，并写一个测试比对它与 contracts/design-tokens.json。",
       "实现基础组件：命令栏、模式标签、类型标记、行式列表、标签、按钮、输入、对话框、提示条、状态栏。",
-      "建立截图比对设施（Playwright），基准图取自 design/screenshots；首页、命令菜单、存入回执的比对分别在 T037、T038、T001。",
+      "建立截图比对设施（Playwright），基准图取自 design/screenshots；首页与命令菜单的比对在 T037，存入回执在 T001。",
       "键盘焦点可见；尊重 prefers-reduced-motion。"
     ]
   },
