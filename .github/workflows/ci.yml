@@ -13,9 +13,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+concurrency:  # PR 的旧运行可以取消；main 的每次推送单独跑完，后一次推送取消不了前一次的授权核验（ADR-026）
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   UV_VERSION: "0.12.19"

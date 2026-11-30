@@ -599,7 +599,7 @@ def test_the_previous_main_must_stay_on_the_first_parent_line(repo, keys):
     base = repo.git('rev-parse', 'HEAD')
     repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 50})
     previous = repo.commit('owner changes the budget on main', keys['owner'])
-    assert approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous}).violations == []
+    assert approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': base}).violations == []  # main 正常前进：推送前的 main 是严格的第一父祖先（R3-03）
     repo.git('switch', '-q', '-c', 'stale', base)
     repo.git('-c', 'gpg.format=ssh', '-c', f"user.signingkey={keys['owner']}", 'merge', '-q', '-S', '--no-ff', '-m',
              'merge the newer main as a side branch', 'main')
@@ -607,3 +607,19 @@ def test_the_previous_main_must_stay_on_the_first_parent_line(repo, keys):
     repo.git('reset', '-q', '--hard', 'stale')  # 新的 main：原来的 main 只在第二父链上
     report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
     assert any('第一父链' in v and previous[:12] in v for v in report.violations), report.violations
+
+
+def test_a_rewritten_first_parent_line_is_caught_without_approvers_too(repo, keys):
+    """未配置签名人的新链：原 main 上的签名人配置被挤到第二父链，核验不能退回未配置模式（R3-01）。"""
+    repo.write('.ai/approvals.json', {**APPROVALS, 'merge_to_main': True})
+    before_config = repo.commit('merge switch on, before approvers')
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', APPROVALS)
+    previous = repo.commit('owner turns the merge switch off', keys['owner'])
+    repo.git('switch', '-q', '-c', 'rewrite', before_config)
+    repo.git('merge', '-q', '--no-ff', '-s', 'ours', '-m', 'keep the old files, hide main on the second parent', 'main')
+    repo.git('switch', '-q', 'main')
+    repo.git('reset', '-q', '--hard', 'rewrite')
+    report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
+    assert any('第一父链' in v for v in report.violations), report.violations
+    assert report.approvals['merge_to_main'] is False

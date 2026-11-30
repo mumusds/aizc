@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T08:12:45Z",
+  "created_at": "2026-11-30T08:19:50Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14214226,
+  "total_bytes": 14215838,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 77453,
-      "sha256": "e70f2ff18b5983854da3d90566b84303132b32a118a2c99fb7f75cbbd4b0f7b5"
+      "bytes": 77629,
+      "sha256": "d261dae6be2b8693cf742803ea6f1f1d232c9937fc016ca67dcbe5574c630885"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1289,8 +1289,8 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 20835,
-      "sha256": "8855682497b4569691f937dfcf992a4c512f9b9022337f5b6c40a55f5c22e38a"
+      "bytes": 21136,
+      "sha256": "0130074f9a62cbb774568ed3bf1baaae9591f7192a2caf231b9481f1d6732a37"
     },
     {
       "path": "scripts/check_contract_adr.py",
@@ -1314,8 +1314,8 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 26284,
-      "sha256": "db9ac9aa41b9a2a1be02fb50a96dcb29244529ed6332f0e1f712c7ddeebe3ba2"
+      "bytes": 26318,
+      "sha256": "00c10d5bc27b750d0b1e1aac79c33354ca7a4301164e9b4a881ca8d10964a7b5"
     },
     {
       "path": "scripts/verify.py",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 34101,
-      "sha256": "59da41b7de61fd90b7fc804c55630af7284eb799c8fea33af4dc6f285701dbd8"
+      "bytes": 35202,
+      "sha256": "f1bc3545af557588eea779687e8fd3aeef33307b65453634e813d36eb2424103"
     },
     {
       "path": "validation/test_connector.py",

@@ -322,6 +322,8 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
             report.violations += _check_history(git, current, env, root_commit, line)
         except ValueError as exc:  # 历史里某个提交的授权文件结构不对
             report.violations.append(f'授权内容无法解析：{exc}')
+    if history == 'ok':  # 两种模式都要：推送前的 main 还在第一父链上（R2-01、R3-01）
+        report.violations += _check_previous_main(git, env, line)
     if rev is None and history == 'ok':  # 两种模式都要：工作区等于 HEAD，HEAD 等于 main（ADR-026，R1-01）
         report.violations += _check_worktree(git, current, line)
         report.main_ref, report.main_sha = line
@@ -332,6 +334,16 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     report.checkpoints = current['checkpoints']
     report.digest = digest_of(current)
     return report
+
+
+def _check_previous_main(git: Git, env: dict[str, str], line: tuple[str, str]) -> list[str]:
+    previous = env.get('ZC_PREVIOUS_MAIN', '').strip()
+    if not previous or set(previous) == {'0'}:  # 没传，或新建分支时的全零提交号
+        return []
+    ref, tip = line
+    if git.resolve(previous) not in set(git.lines('rev-list', '--first-parent', tip)):
+        return [f'推送前的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，先从最新的 main 重新签名提交或合并']
+    return []
 
 
 def _check_worktree(git: Git, current: dict, line: tuple[str, str]) -> list[str]:
@@ -364,10 +376,6 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         return auth_of[sha]
 
     ref, tip = line
-    previous = env.get('ZC_PREVIOUS_MAIN', '').strip()
-    if previous and set(previous) != {'0'}:  # 推送前的 main 必须还在第一父链上（R2-01）
-        if git.resolve(previous) not in set(git.lines('rev-list', '--first-parent', tip)):
-            out.append(f'推送前的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，先从最新的 main 重新签名提交或合并')
     # 只认 main 第一父链：改动授权内容的每个提交（合并也一样）都要由改动之前的签名人签名；旁支不检查（ADR-026）
     for sha in git.lines('rev-list', '--first-parent', '--reverse', f'{root}..{tip}'):
         parents = git.parents(sha)
