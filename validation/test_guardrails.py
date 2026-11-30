@@ -176,6 +176,8 @@ def test_product_code_needs_no_adr(repo):
                       'summary': {'tests': 2, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 1}}, None, 'FAIL'),
     ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
                       'summary': {'tests': 4, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0}}, None, 'PASS'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}}, None, 'FAIL'),
     ('check', 2, None, None, 'FAIL'),
     ('check', 0, None, None, 'PASS'),
 ])
@@ -246,6 +248,9 @@ def test_node_junit_counts_every_case_and_flags_files_without_cases(tmp_path):
     report.write_text('<testsuites><testsuite name="e2e"><testcase name="opens" classname="a.spec.ts"/></testsuite></testsuites>',
                       encoding='utf-8')
     assert gates_runner.case_counts(report)['summary'] is None
+    # 汇总不完整：缺的计数是 None，不是 0（R1-06）
+    report.write_text('<testsuites><testcase name="a" file="/w/a.test.mjs"/><!-- tests 1 --></testsuites>', encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] == {'tests': 1, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}
 
 
 REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('adds', () => assert.equal(1 + 1, 2));\n"
@@ -396,6 +401,51 @@ def test_the_local_approval_is_checked_again_after_fetching_main(gate_world, tmp
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'fetch-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
                               approvals_report=lambda: billable(local['on']))
     assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_code_changed_while_the_local_approval_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """本地验签要遍历签名历史，期间受测代码被改了：G5 不能启动（R1-03）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
+    calls = []
+
+    def local_approval():
+        calls.append(True)
+        if len(calls) == 2:  # 第一次是开跑时的记录，第二次是启动前的核对
+            (gate_world / 'ok/test_ok.py').write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+        return billable(True)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'verify-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=local_approval)
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_main_moving_while_it_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, monkeypatch):
+    """核验 main 的授权期间，origin/main 又被另一次抓取更新：核验的不是最新的 main，G5 不启动（R1-04）。"""
+    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
+    newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'newer main')
+
+    def check_at(root, rev=None):
+        git('update-ref', 'refs/remotes/origin/main', newer)
+        return SimpleNamespace(violations=[], approvals={'extra_billable_test_api_calls': True})
+    monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_malformed_approvals_on_main_do_not_abort_the_run(gate_world, tmp_path_factory):
+    """main 上误合入结构不对的授权文件（null）：G5 不启动，其余门禁照跑，整轮报告照样写出（R1-05）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+    owner = base / 'owner'
+    git('clone', '-q', str(origin), str(owner))
+    (owner / '.ai/approvals.json').write_text('null\n', encoding='utf-8')
+    owner_git = git_repo_existing(owner)
+    owner_git('commit', '-q', '-am', 'malformed approvals')
+    owner_git('push', '-q', 'origin', 'main')
+    report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'malformed-main',
+                              env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=billable(True))
+    assert report['results'] == {'G2': 'PASS', 'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+    assert (gate_world / 'reports/runtime/malformed-main/gates.json').is_file()
 
 
 def test_live_gate_reads_the_signed_approvals_by_default(gate_world):
@@ -687,12 +737,12 @@ def test_soft_checkpoint_opens_the_next_milestone(tmp_path):
     assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
 
 
-def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z'):
+def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z', by='owner'):
     """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。"""
     cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
     for m in cp['milestones']:
         if m['id'] == milestone:
-            m.update(approved_at=at, approved_by='owner')
+            m.update(approved_at=at, approved_by=by)
     (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
     git = git_repo_existing(root)
     git('add', '-A')
@@ -1007,6 +1057,39 @@ def test_an_approval_signed_again_on_new_code_survives_merging_the_old_branch(tm
     git('merge', '-q', '--no-ff', '-m', 'merge the old approval branch', 'approval-a')
     out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
     assert out['current_milestone'] == 'M2', out['reason']
+
+
+def test_a_merged_approval_record_is_traced_to_the_branch_it_came_from(tmp_path):
+    """两条分支上批准时间相同、批准人不同；合并保留 B 的代码、采用 A 那边的批准记录：签名来源是 A，B 仍要重新签名（R1-01）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval-a')
+    approve_in_file(root, 'M1', by='alice')  # alice 批准的是 A
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    approve_in_file(root, 'M1', by='bob')  # bob 在同一时间批准 B
+    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'merge', '-q', '--no-ff', '--no-commit',
+                    'approval-a'], cwd=root, capture_output=True,
+                   env={**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})
+    git('checkout', '--theirs', '.ai/checkpoints.json')  # 合并采用 A 那边的批准记录（alice）
+    git('add', '-A')
+    git('commit', '-q', '-m', 'merge keeps B code with the approval record of A')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
 
 
 def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):

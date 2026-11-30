@@ -19,10 +19,11 @@
   干净，用的是 HEAD 里的 quality/gates.json（路径与摘要都对上，R3-02）。它列出的门禁以它为准，当前的 FAIL、NOT_RUN
   不会被历史证据里的 PASS 盖过。
 - 硬检查点的批准另算：受测提交与下面两种提交都只能差证据与任务状态的改动，不论哪个在前。
-  一是人签名的提交：从下面的生效提交出发，沿带入当前值的那条父提交链往回找，第一个把 approved_at 改成当前值的
-  非合并提交，人签名时看到的是它的代码（R7-01）。别的分支上签过的同一个值不算：人在新代码上重新签过、之后合回
+  这里的“批准”指这个里程碑在检查点文件里的完整记录（批准时间、批准人、检查点类型、gates 等），不只是时间（R1-01）。
+  一是人签名的提交：从下面的生效提交出发，沿带入当前记录的那条父提交链往回找，第一个把记录改成当前内容的
+  非合并提交，人签名时看到的是它的代码（R7-01）。别的分支上签过的同一份记录不算：人在新代码上重新签过、之后合回
   旧的批准分支，不会让有效的批准变成过期（C-04）。
-  二是批准在当前分支上生效的提交：沿第一父提交往回看、approved_at 变成当前值的那个提交；直接提交批准时是它本身，
+  二是批准在当前分支上生效的提交：沿第一父提交往回看、记录变成当前内容的那个提交；直接提交批准时是它本身，
   从别的分支合进来时是那次合并，合并时目标分支多出来的产品改动因此也要被验收（R6-02），之后对合并结果重跑门禁也
   替代不了人对它的签名（R7-01）。验收时或批准之后改了产品代码，就要重跑门禁、重新记证据，再批准一次（R3-03、R4-01）。
   门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。
@@ -88,40 +89,40 @@ def report_commit(root: Path, milestone: str) -> str | None:
     return latest[0] if latest else None
 
 
-def approved_at_in(root: Path, rev: str, milestone: str) -> str | None:
-    """rev 里这个里程碑的 approved_at；没有这个文件、内容不是检查点 JSON 时为 None。"""
+def record_in(root: Path, rev: str, milestone: str) -> dict | None:
+    """rev 里这个里程碑的完整记录；没有这个文件、内容不是检查点 JSON 时为 None。"""
     shown = git_out(root, 'show', f'{rev}:.ai/checkpoints.json')
     try:
         ms = json.loads(shown) if shown else {}
     except ValueError:
         return None
-    if not isinstance(ms, dict):
+    if not isinstance(ms, dict) or not isinstance(ms.get('milestones'), list):
         return None
-    return next((m.get('approved_at') for m in ms.get('milestones', []) if isinstance(m, dict) and m.get('id') == milestone), None)
+    return next((m for m in ms['milestones'] if isinstance(m, dict) and m.get('id') == milestone), None)
 
 
-def approval_commit(root: Path, milestone: str, value: str, start: str = 'HEAD') -> str | None:
-    """批准在 start 这条线上生效的提交：沿第一父提交往回看，approved_at 变成当前值的那个提交；没有时为 None
+def approval_commit(root: Path, record: dict, start: str = 'HEAD') -> str | None:
+    """批准在 start 这条线上生效的提交：沿第一父提交往回看，这个里程碑的记录变成 record 的那个提交；没有时为 None
     （例如工作区里还没提交）。"""
     found = None
     for sha in (git_out(root, 'log', '--first-parent', '--format=%H', start, '--', '.ai/checkpoints.json') or '').split():
-        if approved_at_in(root, sha, milestone) != value:
+        if record_in(root, sha, record['id']) != record:
             break
         found = sha
     return found
 
 
-def signing_commit(root: Path, milestone: str, value: str, effective: str | None) -> str | None:
-    """人签名的提交：从生效的提交出发，遇到合并就转到带着当前值的那个父提交所在的线，直到一个非合并提交（R7-01、C-04）。
-    合并自己写进这个值（没有哪个父提交带着它）时为 None。"""
+def signing_commit(root: Path, record: dict, effective: str | None) -> str | None:
+    """人签名的提交：从生效的提交出发，遇到合并就转到带着这份记录的那个父提交所在的线，直到一个非合并提交（R7-01、C-04）。
+    合并自己写进这份记录（没有哪个父提交带着它）时为 None。"""
     sha, seen = effective, set()
     while sha and sha not in seen:
         seen.add(sha)
         parents = (git_out(root, 'rev-list', '--parents', '-n', '1', sha) or '').split()[1:]
         if len(parents) <= 1:
             return sha
-        carrying = [p for p in parents[1:] if approved_at_in(root, p, milestone) == value]
-        sha = approval_commit(root, milestone, value, carrying[0]) if carrying else None
+        carrying = [p for p in parents[1:] if record_in(root, p, record['id']) == record]
+        sha = approval_commit(root, record, carrying[0]) if carrying else None
     return None
 
 
@@ -147,9 +148,8 @@ def approval_covers(root: Path, m: dict, tested: str | None) -> bool:
     """硬检查点的批准覆盖受测代码：人签名的提交、批准在当前分支上生效的提交，都与受测提交只差证据与任务状态。"""
     if tested is None or not m.get('approved_at'):
         return False
-    value = m['approved_at']
-    effective = approval_commit(root, m['id'], value)
-    signer = signing_commit(root, m['id'], value, effective)
+    effective = approval_commit(root, m)
+    signer = signing_commit(root, m, effective)
     if effective is None or signer is None:  # 批准还没提交，或者是合并凭空写进来的：都不是人签名的版本
         return False
     return same_code(root, tested, effective) and same_code(root, tested, signer)

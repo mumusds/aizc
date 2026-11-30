@@ -310,8 +310,9 @@ def test_another_revision_is_checked_on_its_own_history(repo, keys):
     assert at_grant.violations == [] and at_grant.approvals['extra_billable_test_api_calls'] is True
 
 
-def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_path):
+def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_path, monkeypatch):
     """G5 启动前对 origin 上的 main 做签名核验：撤回之后误合入的未签名回退，把原值改回 true 也不算（C-02）。"""
+    monkeypatch.setenv('ZC_APPROVER_FINGERPRINTS', fingerprint(keys['owner']))  # 执行器读进程环境；CI 设了仓库自己的指纹（R1-02）
     repo.approve(keys['owner'], keys['owner'])
     repo.write('quality/gates.json', {'gates': [{'id': 'G5', 'commands': [[sys.executable, '-c', 'open("live-ran", "w").write("x")']],
                                                  'required_paths': ['.ai'], 'requires_live': True}]})
@@ -338,3 +339,32 @@ def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_p
     assert repo.check().approvals['extra_billable_test_api_calls'] is True  # 工作分支自己的授权仍然有效
     report = run('reverted')
     assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
+
+
+@pytest.mark.parametrize('text', ['null\n', '[]\n', '{"milestones": "M1"}\n', '{"milestones": [1]}\n'])
+def test_malformed_authority_files_are_violations_not_crashes(repo, text):
+    """授权文件是合法 JSON 但结构不对：记为违规、所有授权按否处理，不抛异常（R1-05）。"""
+    target = '.ai/approvals.json' if 'milestones' not in text else '.ai/checkpoints.json'
+    (repo.path / target).write_text(text, encoding='utf-8')
+    head = repo.commit('malformed authority file')
+    for report in (repo.check(), approvals.check(repo.path, env={}, rev=head)):
+        assert any('无法解析' in v for v in report.violations), report.violations
+        assert not any(report.approvals.values()) and not any(report.approved.values())
+
+
+def test_a_moving_reference_is_read_at_one_commit(repo, keys, monkeypatch):
+    """核验一个会移动的引用名：先解析成提交号，授权文件与历史都取自同一个提交（R1-04）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    granted = repo.commit('owner allows billable test calls', keys['owner'])
+    repo.git('update-ref', 'refs/remotes/origin/main', granted)
+    repo.write('.ai/approvals.json', billing(False))
+    unsigned = repo.commit('unsigned change')
+    original = approvals.Git.lines
+
+    def moving(self, *args):  # 核验进行到一半时，另一次抓取把引用移到了别的提交
+        self.run('update-ref', 'refs/remotes/origin/main', unsigned)
+        return original(self, *args)
+    monkeypatch.setattr(approvals.Git, 'lines', moving)
+    report = approvals.check(repo.path, env={}, rev='refs/remotes/origin/main')
+    assert report.violations == [] and report.approvals['extra_billable_test_api_calls'] is True, report.violations

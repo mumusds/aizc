@@ -3,7 +3,8 @@
 
     python scripts/approvals.py           输出 JSON；有违规时退出码 1
 
-check(root, rev=提交) 核验另一个提交（例如刚取到的 origin/main）与它的历史，不看工作区（PR #7 收口复核 C-02）。
+check(root, rev=提交) 核验另一个提交（例如刚取到的 origin/main）与它的历史，不看工作区（PR #7 收口复核 C-02）；
+rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-04）。授权文件是合法 JSON 但结构不对时记为违规（R1-05）。
 
 “授权内容”是这几样：.ai/approvals.json 与 .ai/budget.json 除 notes 以外的值，.ai/checkpoints.json 的全部里程碑
 （检查点类型、gates、退出条件、批准字段），.ai/approvers 里的签名人，以及 contracts/decisions.json。
@@ -60,16 +61,23 @@ def signer_lines(text: str | None) -> list[str]:
 
 
 def authority(read: Reader) -> dict:
+    """授权内容；文件不是合法 JSON、顶层不是对象、milestones 不是对象数组时抛 ValueError。"""
     def js(path: str) -> dict:
         text = read(path)
-        return json.loads(text) if text is not None else {}
+        data = json.loads(text) if text is not None else {}
+        if not isinstance(data, dict):
+            raise ValueError(f'{path} 的顶层不是 JSON 对象')
+        return data
 
+    milestones = js('.ai/checkpoints.json').get('milestones', [])
+    if not isinstance(milestones, list) or not all(isinstance(m, dict) for m in milestones):
+        raise ValueError('.ai/checkpoints.json 的 milestones 不是对象数组')
     decisions = read('contracts/decisions.json')
     return {
         'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
         'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
         # 保留数组顺序：检查点按顺序推进，交换顺序也是授权改动（R3-04）
-        'checkpoints': list(js('.ai/checkpoints.json').get('milestones', [])),
+        'checkpoints': list(milestones),
         'approvers': signer_lines(read(APPROVERS)),
         'decisions': hashlib.sha256(json.dumps(json.loads(decisions), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if decisions is not None else None,
@@ -196,10 +204,16 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
         return p.read_text(encoding='utf-8') if p.is_file() else None
 
     git = Git(root)
-    tip = rev or 'HEAD'
-    current = authority(disk if rev is None else git.reader(rev))
+    tip = 'HEAD'
+    if rev is not None:  # 先解析成提交号：引用在核验期间移动，文件与历史也取自同一个提交（R1-04）
+        resolved = git.run('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
+        tip = resolved.stdout.strip() if resolved.returncode == 0 else rev
     history = git.state(tip)
     root_commit = git.trust_root(tip) if history == 'ok' else None
+    try:
+        current = authority(disk if rev is None else git.reader(tip))
+    except ValueError as exc:
+        return Report(mode='configured' if root_commit else 'unconfigured', violations=[f'授权内容无法解析：{exc}'])
     configured = bool(current['approvers']) or root_commit is not None
     report = Report(mode='configured' if configured else 'unconfigured', violations=structural_violations(current))
 
@@ -213,7 +227,10 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     elif history == 'none':
         report.violations.append('已配置签名人，但这里没有 git 历史，无法核验')
     else:
-        report.violations += _check_history(git, current, env, root_commit, tip)
+        try:
+            report.violations += _check_history(git, current, env, root_commit, tip)
+        except ValueError as exc:  # 历史里某个提交的授权文件结构不对
+            report.violations.append(f'授权内容无法解析：{exc}')
 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}

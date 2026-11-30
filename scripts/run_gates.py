@@ -17,7 +17,8 @@
   TECHVAULT_RUN_LIVE_TESTS=1 与 scripts/approvals.py 核验有效的 extra_billable_test_api_calls，否则不启动、记 NOT_RUN（R2-01）。
   启动前还要取 origin 上的 main，按 ADR-018 核验它的授权历史，那里的计费授权也必须有效：人撤回授权、合入 main 之后，
   没合入 main 的旧分支不能再启动（R7-02），撤回之后误合入的未签名回退也不算（C-02）；取不到或核验不了 main 就不启动。
-  取 main 可能要等，所以先取 main，再紧贴启动核对受测内容没变、本地授权仍有效（R6-03、C-03）。
+  取 main 可能要等，所以先取 main，再核对本地授权仍有效，最后一步核对受测内容没变（R6-03、C-03、R1-03）。
+  核验的是取到的那个提交；核验期间 origin/main 又被更新，就不启动（R1-04）。
 - pytest 命令必须退出码 0、至少一个用例、没有失败、错误与跳过。
 - scripts/verify.py 命令必须退出码 0，且它的 result.json 状态是 PASS（PARTIAL、NOT_RUN 都不算）。
 - npm test、npm run test:* 是测试：要有机器可读的 junit 用例报告，逐个用例计数，至少一个用例，没有跳过；没有报告就是
@@ -114,6 +115,9 @@ def judge(kind: str, exit_code: int, counts: dict[str, int] | None, verify_statu
             return 'FAIL', f"{counts['file_only']} 个测试文件没有注册任何用例"
         summary = counts.get('summary')
         if summary is not None:  # Node 自己的汇总（C-01）
+            missing = [k for k, v in summary.items() if v is None]
+            if missing:
+                return 'FAIL', f"Node 汇总不完整，缺 {'、'.join(missing)}"
             if summary.get('fail', 0) or summary.get('cancelled', 0):
                 return 'FAIL', 'Node 汇总里有失败或取消的用例'
             if summary.get('skipped', 0) or summary.get('todo', 0):
@@ -140,7 +144,8 @@ def case_counts(path: Path) -> dict[str, int] | None:
     """逐个用例计数（Node 的 junit 把顶层用例直接放在 testsuites 下）。
 
     没有注册任何用例的测试文件，Node 以文件路径为名记一个通过的用例：这样的用例记为 file_only，不算用例（R7-03）。
-    Node 写在末尾注释里的汇总记为 summary（用例、失败、取消、跳过、待办），没有这组注释（别的运行器）时为 None（C-01）。
+    Node 写在末尾注释里的汇总记为 summary（用例、失败、取消、跳过、待办；缺的计数是 None，判定时算不完整，R1-06），
+    没有这组注释（别的运行器）时为 None（C-01）。
     """
     if not path.is_file():
         return None
@@ -148,7 +153,7 @@ def case_counts(path: Path) -> dict[str, int] | None:
     found = [NODE_SUMMARY.match(c.text or '') for c in root if c.tag is ET.Comment]
     summary = {m.group(1): int(m.group(2)) for m in found if m}
     counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
-              'summary': {k: summary.get(k, 0) for k in ('tests', 'fail', 'cancelled', 'skipped', 'todo')} if summary else None}
+              'summary': {k: summary.get(k) for k in ('tests', 'fail', 'cancelled', 'skipped', 'todo')} if summary else None}
     for case in root.iter('testcase'):
         name = (case.get('name') or '').replace('\\', '/')
         file = (case.get('file') or '').replace('\\', '/')
@@ -239,12 +244,17 @@ def main_billing(root: Path) -> str | None:
         fetched = None
     if fetched is None or fetched.returncode != 0:
         return '取不到 origin 上 main 的最新授权，不启动真实模型测试'
+    fetched_sha = git(root, 'rev-parse', '--verify', '-q', f'{MAIN_REF}^{{commit}}')
+    if not fetched_sha:
+        return '取不到 origin 上 main 的最新授权，不启动真实模型测试'
     try:
-        latest = load_approvals(root, rev=MAIN_REF)
-    except (RuntimeError, ValueError) as exc:  # git 失败，或授权文件不是合法的 JSON
+        latest = load_approvals(root, rev=fetched_sha)
+    except (RuntimeError, ValueError) as exc:  # git 失败
         return f'origin 上 main 的授权无法核验（{exc}），不启动真实模型测试'
     if latest.violations or latest.approvals.get('extra_billable_test_api_calls') is not True:
         return 'origin 上 main 核验后的授权里没有有效的 extra_billable_test_api_calls（可能已撤回）：先合入 main'
+    if git(root, 'rev-parse', MAIN_REF) != fetched_sha:  # 核验期间又被抓取更新：核验的不是最新的 main（R1-04）
+        return 'origin/main 在核验期间更新了，不启动真实模型测试；重跑一次'
     return None
 
 
@@ -312,15 +322,19 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         return source.approvals.get('extra_billable_test_api_calls') is True
 
     def live_check() -> str | None:
-        """真实模型会产生费用：先取 main 并核验它的授权（R7-02、C-02），可能要等；
-        然后紧贴启动核对受测内容没变、本地签名授权仍有效（R6-03、C-03）。"""
+        """真实模型会产生费用：先取 main 并核验它的授权（R7-02、C-02），可能要等；再核对本地签名授权仍有效（R6-03、C-03），
+        验签也要时间，所以受测内容没变放在最后一步、紧贴启动（R1-03）。"""
         blocked = main_billing(root)
         if blocked:
             return blocked
+        try:
+            local = billing_approved()
+        except (RuntimeError, ValueError) as exc:
+            return f'本地授权无法核验（{exc}），不启动真实模型测试'
+        if not local:
+            return '没有人签名的 extra_billable_test_api_calls 授权（ADR-018）'
         if report['changed_during_run'] or tree_fingerprint(root) != start:
             return '受测内容在运行期间变了，不启动真实模型测试'
-        if not billing_approved():
-            return '没有人签名的 extra_billable_test_api_calls 授权（ADR-018）'
         return None
 
     report['billable_at_start'] = billing_approved() if live & set(gate_ids) else False
