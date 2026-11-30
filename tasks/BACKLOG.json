@@ -43,7 +43,7 @@
       "R001"
     ],
     "status": "planned",
-    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到识别出的类型与标签；刷新后仍在。",
+    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到按 contracts/vectors/url_kind.json 识别出的类型（classify_url 在本任务实现，T060 复用）；刷新后仍在，并能用命令栏搜索找到；直接调用 POST /ingestions、短输入里含强信号明文时返回 422 secret_in_plaintext，不落库、不入队、日志里没有正文（检测复用 T037 的 Python 实现）；在原型与产品上做同一次普通链接存入，回执区域截图比对，差异在 docs/39 规定的阈值内（含备忘、提醒、加密、失败回执的整页比对在 T099）。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md",
       "docs/09_INGESTION_PIPELINE.md",
@@ -52,7 +52,9 @@
     "contracts": [
       "contracts/openapi.yaml"
     ],
-    "vectors": [],
+    "vectors": [
+      "contracts/vectors/url_kind.json"
+    ],
     "design": [
       "w01-home",
       "w03-receipts"
@@ -65,7 +67,9 @@
       "POST /ingestions 落库后立即返回 202；后续处理由任务完成。",
       "回执条目显示每一项的状态，并随任务推进更新（轮询或 SSE）。",
       "断网时保留输入并提示未存入，不显示成功。",
-      "E2E 覆盖：纯链接、文字加链接、纯长文、粘贴图片。"
+      "E2E 覆盖：纯链接、文字加链接、纯长文，中文与英文各走一遍（粘贴图片在 T048）。",
+      "实现 classify_url，逐条过 contracts/vectors/url_kind.json（T060 复用）。",
+      "直接调用接口的用例：强信号明文返回 422，断言没有落库、没有入队、日志里没有正文。"
     ]
   },
   {
@@ -80,7 +84,7 @@
       "R002"
     ],
     "status": "planned",
-    "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立。",
+    "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立；输入“#ai 编程笔记 https://github.com/xxx/xxx”存入后，回执显示 #ai 标签，“编程笔记”存为备注。",
     "reads": [
       "docs/11_ALGORITHMS.md",
       "docs/12_AI_PROVIDERS_PROMPTS.md",
@@ -144,7 +148,7 @@
       "R004"
     ],
     "status": "planned",
-    "acceptance": "项目的星标数、语言、许可证、最近更新来自 GitHub 接口；排行按真实星标数精确排序；取不到的值显示为未知，不编造。",
+    "acceptance": "项目的星标数、语言、许可证、最近更新来自 GitHub 接口；排行按真实星标数精确排序；取不到的值显示为未知，不编造；同一 GitHub 仓库 ID 并发存入只产生一个资源，仓库改名、转移后仍是同一个资源并保留历史。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md"
     ],
@@ -162,7 +166,8 @@
     "steps": [
       "GitHub 接口客户端，带限流与退避。",
       "项目详情与排行页。",
-      "集成测试用录制的真实响应。"
+      "集成测试用录制的真实响应。",
+      "以 repository_id 为仓库的身份（从 T011 移来）：并发集成测试同一仓库只产生一行，改名、转移用录制的响应验证。"
     ]
   },
   {
@@ -177,7 +182,7 @@
       "R005"
     ],
     "status": "planned",
-    "acceptance": "服务器抓不到的页面可以由扩展在用户点击后提交当前页面内容；不上传 Cookie、本地存储与其他标签页；来源标注清楚。",
+    "acceptance": "服务器抓不到的页面，可以由客户端经 POST /ingestions 提交捕获的页面内容，走同一清洗管线；来源标注为客户端提交；知藏自己的会话认证照常（不上传来源网站数据由 T028 在真实浏览器里验收）。",
     "reads": [
       "docs/15_FRONTEND_EXTENSION.md",
       "docs/09_INGESTION_PIPELINE.md"
@@ -192,8 +197,8 @@
     ],
     "steps": [
       "服务器抓取失败时回执给出“用扩展收藏”的补救。",
-      "扩展提交的 HTML 走同一清洗管线。",
-      "E2E 用本地受控页面模拟需要登录的文章。"
+      "客户端提交的 HTML 走同一清洗管线；扩展一侧在 T028。",
+      "集成测试用本地受控页面模拟需要登录的文章，直接调用接口提交。"
     ]
   },
   {
@@ -208,7 +213,7 @@
       "R006"
     ],
     "status": "planned",
-    "acceptance": "原站失效后仍能阅读已归档的正文与图片；取不到的图片显示占位并可重试；原件不可变。",
+    "acceptance": "原站失效后仍能阅读已归档的正文与图片；取不到的图片显示占位并可重试；原件不可变；抓取失败时用户的原始输入仍在，可以重试。",
     "reads": [
       "docs/10_CONTENT_READER.md",
       "docs/17_SECURITY_PRIVACY.md"
@@ -239,7 +244,7 @@
       "R007"
     ],
     "status": "planned",
-    "acceptance": "清洗后的正文去掉导航与广告，公式、表格、引用不被改写；模型只能提出 structure_ops 白名单内的操作；任何时候都能回到原件。",
+    "acceptance": "清洗后的正文去掉导航与广告，公式、表格、引用不被改写；模型只能提出 structure_ops 白名单内的操作；任何时候都能回到原件；解析失败时用户的原始输入仍在，可以重试。",
     "reads": [
       "docs/10_CONTENT_READER.md",
       "docs/11_ALGORITHMS.md",
@@ -307,7 +312,7 @@
       "R009"
     ],
     "status": "planned",
-    "acceptance": "模型生成的标签、分类、简介与用户填写的分开保存；用户改过的字段在重新分析时不被覆盖；生成语言跟随界面语言。",
+    "acceptance": "模型生成的标签、分类、简介与用户填写的分开保存；用户改过的字段在重新分析时不被覆盖；生成语言跟随界面语言；分析完成后，同一存入项的回执显示模型生成的标签，用户写的标签保留。",
     "reads": [
       "docs/12_AI_PROVIDERS_PROMPTS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -371,7 +376,7 @@
       "R011"
     ],
     "status": "planned",
-    "acceptance": "同一规范化链接或同一 GitHub 仓库 ID 并发存入只产生一个资源；仓库改名、转移后仍是同一个资源并保留历史。",
+    "acceptance": "同一规范化链接并发存入只产生一个资源；重复存入时把新的备注与标签合并到已有资源，不覆盖。",
     "reads": [
       "docs/06_DATABASE.md",
       "docs/11_ALGORITHMS.md"
@@ -385,7 +390,7 @@
       "J04"
     ],
     "steps": [
-      "按 docs/11 的保守规则规范化链接；GitHub 以 repository_id 为身份。",
+      "按 docs/11 的保守规则规范化链接；GitHub 仓库以 repository_id 为身份的部分在 T004（要 GitHub 接口客户端）。",
       "并发集成测试：20 个并发相同链接只产生一行。",
       "重复存入时把新的备注与标签合并到已有资源，不覆盖。"
     ]
@@ -533,7 +538,7 @@
       "R016"
     ],
     "status": "planned",
-    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里。",
+    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
     "reads": [
       "docs/08_MCP_INTEGRATION.md"
     ],
@@ -548,7 +553,8 @@
     "steps": [
       "stdio MCP 薄适配，只转调 REST。",
       "工具返回里对 secret 类型只给标签。",
-      "在目标客户端实测并留证据。"
+      "在目标客户端实测并留证据。",
+      "save_knowledge 转调 createIngestion，把 422 secret_in_plaintext 原样传回，不另写检测（从 T045 移来）。"
     ]
   },
   {
@@ -891,7 +897,7 @@
       "R028"
     ],
     "status": "planned",
-    "acceptance": "Firefox 与 Chromium 上都能安装并登录；只在用户点击后读取当前页面；权限按需申请；后台重启后未发完的收藏能续传。",
+    "acceptance": "Firefox 与 Chromium 上都能安装并登录；只在用户点击后读取当前页面，点击前不采集，服务器抓不到的页面经 T005 的接口只提交当前页；抓取扩展实际发出的请求，里面没有来源网站的 Cookie、本地存储、表单值、隐藏字段与其他标签页的数据；服务器抓取失败的回执提示用扩展收藏，用户在扩展里点收藏后，扩展用新的幂等键提交捕获的内容，按规范化链接核对同一工作区最终只有一个归档资源，它的正文里有只在登录后可见的标记，原来的失败回执保留自己的身份；权限按需申请；后台重启后未发完的收藏能续传。",
     "reads": [
       "docs/15_FRONTEND_EXTENSION.md"
     ],
@@ -910,7 +916,8 @@
       "WebExtension 清单与最小权限。",
       "收藏当前文章这一个动作先做通。",
       "扩展用个人访问令牌认证，令牌存扩展存储。",
-      "在两种浏览器里跑自动化测试。"
+      "在两种浏览器里跑自动化测试。",
+      "用本地受控页面在 Firefox 与 Chromium 里跑：Cookie、本地存储、普通表单值、隐藏字段各放一个合成标记，正文放一个标记；另开第二个受控标签页，标题、地址与正文各放一个标记；只在当前页触发收藏，抓取扩展的全部出站请求（含上传的 HTML 附件），断言当前页正文标记到达，其余标记都不在（从 T005 移来）。"
     ]
   },
   {
@@ -1106,7 +1113,7 @@
       "R035"
     ],
     "status": "planned",
-    "acceptance": "抓取或解析失败时用户的原始输入仍在并可重试；撤销一次存入不会删除其他来源也指向的资源。",
+    "acceptance": "后续处理失败时（M1 用测试替身让处理任务失败，M2 接入抓取与解析后同样适用）用户的原始输入仍在并可重试；撤销一次存入不会删除其他来源也指向的资源。",
     "reads": [
       "docs/09_INGESTION_PIPELINE.md"
     ],
@@ -1123,7 +1130,7 @@
     "steps": [
       "每一项独立记录失败原因与可执行的补救动作。",
       "撤销只回退本次存入新建的产物。",
-      "界面提供“重试”“只留链接”“改用扩展收藏”。"
+      "界面提供“重试”“只留链接”；“改用扩展收藏”按原型是提示文字（design 优先于 docs/14，ADR-023），从提示到扩展收藏的完整操作由 T028 验收。"
     ]
   },
   {
@@ -1166,7 +1173,7 @@
       "R037"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/mode_detect.json 的全部用例在两份实现上通过；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在当前模式与搜索之间切换；设置为短文本回车存为备忘时，标签在回车前显示“备忘”（D06）；首页没有第二个主输入框。",
+    "acceptance": "contracts/vectors/mode_detect.json 的全部用例（含 secret 模式与 prompt_encrypt）在两份实现上逐字段通过；contracts/vectors/secret_detect.json 的 detect 与 live_search 用例在两份实现上通过，连续输入允许搜索的普通关键词、不按回车，等过 250 毫秒恰好发出一次带最终文字的 keyword 请求，并显示预置资源的匹配结果；live_search 不允许的输入等过防抖窗口都没有自动请求；回车按当前模式执行：弱信号设为“只提示”、短文本回车设为搜索时，邮箱回车恰好发出一次 keyword 请求；弱信号“只提示”、短文本回车设为备忘时，标签显示“备忘”、没有搜索请求（这样存入的备忘由 T043 验收）；显式 /加密 与默认设置下的邮箱是加密模式，回车没有搜索请求；模式为加密时回车不发出任何请求、文字留在命令栏，保险箱在 T045 接入；按回车之前，命令栏左侧的模式标签已经显示将要执行的动作，Tab 可在当前模式与搜索之间切换；设置为短文本回车存为备忘时，标签在回车前显示“备忘”（D06）；搜索模式回车后，POST /search 的 keyword 模式按标题与保存的原始输入找到已存的资源，只命中标题、只命中原始输入各有用例（M1 的最小搜索；T012 扩充关键词检索，混合检索在 T013，问答在 T014）；在命令栏输入未提交的文字后切换语言，文字仍在；首页没有第二个主输入框；首页与命令菜单两页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内。",
     "reads": [
       "docs/31_COMMAND_BAR.md",
       "docs/14_UI_UX.md"
@@ -1175,7 +1182,8 @@
       "contracts/openapi.yaml"
     ],
     "vectors": [
-      "contracts/vectors/mode_detect.json"
+      "contracts/vectors/mode_detect.json",
+      "contracts/vectors/secret_detect.json"
     ],
     "design": [
       "w01-home"
@@ -1185,10 +1193,12 @@
       "J13"
     ],
     "steps": [
-      "实现 detect_mode：命令优先，其次加密规则、文件或链接、问号、长度，最后短文本默认搜索。",
+      "实现 detect_secret 与 detect_mode（两份实现，逐字段过 secret_detect.json 与 mode_detect.json）：命令优先，其次加密规则、文件或链接、问号、长度，最后短文本默认搜索。",
       "命令栏组件：模式标签随输入实时变化；粘贴图片与文件、拖放、多行（Shift+Enter）。",
-      "短文本搜索带 250 毫秒防抖的边输边搜；命中敏感规则时暂停并提示（见 R045）。",
-      "快捷键：/ 聚焦命令栏，Ctrl/⌘+K 同效。"
+      "短文本搜索带 250 毫秒防抖的边输边搜，先用 keyword 模式；live_search_allowed 为假时不发请求，命中敏感规则时暂停并提示（见 R045）。",
+      "快捷键：/ 聚焦命令栏，Ctrl/⌘+K 同效。",
+      "实现 POST /search 的 keyword 模式：先做权限过滤，再按标题与保存的原始输入（raw_input）匹配，不调用模型；T012 扩充关键词检索，hybrid 在 T013，回答在 T014。",
+      "E2E：中文与英文各走一遍搜索；抓包断言 live_search 不允许的输入在防抖窗口后没有自动请求，回车时按偏好与模式分开断言（“只提示”加搜索的邮箱恰好一次 keyword 请求，“只提示”加备忘的邮箱与 /加密、默认加密的邮箱都没有搜索请求）；输入未提交时切换语言，文字仍在。"
     ]
   },
   {
@@ -1372,7 +1382,7 @@
       "R043"
     ],
     "status": "planned",
-    "acceptance": "/备忘 加文字即存，类型 note、子类型 memo；备忘页按时间倒序，可直接点开修改；备忘没有提醒功能；从别处复制的一小段可存为片段（snippet）。",
+    "acceptance": "/备忘 加文字即存，类型 note、子类型 memo；备忘页按时间倒序，可直接点开修改；备忘没有提醒功能；从别处复制的一小段可存为片段（snippet）；弱信号设为“只提示”、短文本回车设为备忘时，在命令栏直接输入一个合成邮箱回车，刷新后能读到正文相同的唯一一条 note/memo，且没有搜索请求（D06，从 T037 移来）。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md"
     ],
@@ -1441,7 +1451,7 @@
       "R045"
     ],
     "status": "planned",
-    "acceptance": "contracts/vectors/secret_detect.json 全部通过；短输入命中规则时模式标签变为“加密”，回车后密文入库并可一键撤销；生成的标签不含任何被加密的值；命中敏感规则的输入不会被边输边搜发到服务器；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏；接口与 MCP 收到短输入里的强信号明文时返回 422 secret_in_plaintext 且不保存。",
+    "acceptance": "保险箱接入命令栏的加密模式（敏感识别与发送前拦截在 T037）：短输入命中规则时回车后密文入库并可一键撤销；实际保存的标签与资源标题不含任何被加密的值（自动识别的复用 T037 的脱敏 label 与 fallback_kind；显式 /加密 的标签生成规则由 T045 开工前的安全 ADR 定下，并满足 contracts/commands.json 与 VaultItemWrite.label）；保险箱还没设置时，设置完成前不发出任何请求，取消设置则什么都不存、文字留在命令栏（接口的 422 在 T001，MCP 一侧在 T016）。",
     "reads": [
       "docs/32_VAULT_ENCRYPTION.md"
     ],
@@ -1460,11 +1470,11 @@
       "J14"
     ],
     "steps": [
-      "在客户端实现 detect_secret 与标签生成，逐条过向量。",
-      "边输边搜的防护：live_search_allowed 为假时不发请求。",
+      "detect_secret（含脱敏的 label 与 fallback_kind）与发送前拦截已在 T037；自动识别时用它的结果，不另写一套；显式 /加密 的标签按开工前的安全 ADR 实现（长正文、跨行内容、第一行本身是密码都要覆盖）。",
+      "加密模式回车后走保险箱：未设置时先引导设置，取消则什么都不存。",
       "撤销：解密后按普通内容重新存入并删除密文。",
       "弱信号（单独的 IP、邮箱）按用户偏好加密或只提示。",
-      "测试：抓包断言敏感输入阶段没有搜索请求。"
+      "回归：抓包断言保险箱流程中没有明文请求。"
     ]
   },
   {
@@ -1559,7 +1569,8 @@
     "steps": [
       "图片安全处理：重编码、去元数据、尺寸上限。",
       "本机 OCR 任务（中英文）。",
-      "识别文字入检索；图片详情页显示原图与识别结果。"
+      "识别文字入检索；图片详情页显示原图与识别结果。",
+      "E2E：在命令栏粘贴图片存入（从 T001 移来）。"
     ]
   },
   {
@@ -1751,7 +1762,7 @@
       "R054"
     ],
     "status": "planned",
-    "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面、不丢输入；日期、数字按语言格式化。",
+    "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面（命令栏里未提交的文字不丢，由 T037 验收）；日期、数字按语言格式化。",
     "reads": [
       "docs/37_I18N.md"
     ],
@@ -1769,7 +1780,7 @@
       "引入国际化库，把 contracts/i18n 两份目录接入构建；新增文案必须两份同时加。",
       "写 lint 规则禁止 JSX 里出现裸字符串文案。",
       "个人偏好接口：语言、时区、回车行为、弱信号加密方式。",
-      "E2E：中文与英文各走一遍存入与搜索。"
+      "组件测试：切换语言时应用外壳不刷新、状态保留；真实浏览器的双语外壳 E2E 在 T061（建立 G4 入口后的第一个用例），存入与搜索的双语 E2E 由 T001、T037 覆盖。"
     ]
   },
   {
@@ -1964,7 +1975,7 @@
     "design": [],
     "journeys": [],
     "steps": [
-      "实现 classify_url。",
+      "复用 T001 的 classify_url，补上视频子类型。",
       "视频站点只取公开元数据。",
       "测试断言没有对视频文件地址的请求。"
     ]
@@ -1981,7 +1992,7 @@
       "R061"
     ],
     "status": "planned",
-    "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；首页、命令菜单、存入回执三页与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内；明暗两套主题都通过 AA 对比度。",
+    "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；截图比对的设施建好（Playwright，基准图取自 design/screenshots，阈值按 docs/39），各页面的比对由实现该页的任务加上；明暗两套主题都通过 AA 对比度。",
     "reads": [
       "docs/39_DESIGN_SYSTEM.md",
       "docs/14_UI_UX.md"
@@ -1997,8 +2008,9 @@
     "steps": [
       "把 design/tokens.css 复制为前端的令牌源，并写一个测试比对它与 contracts/design-tokens.json。",
       "实现基础组件：命令栏、模式标签、类型标记、行式列表、标签、按钮、输入、对话框、提示条、状态栏。",
-      "建立截图比对测试（Playwright），基准图取自 design/screenshots。",
-      "键盘焦点可见；尊重 prefers-reduced-motion。"
+      "建立截图比对设施（Playwright），基准图取自 design/screenshots；首页与命令菜单的比对在 T037，存入回执在 T001。",
+      "键盘焦点可见；尊重 prefers-reduced-motion。",
+      "建立 G4 的 E2E 入口（tests/e2e 与 npm run test:e2e，ADR-020）后，第一个用例：中文与英文各走一遍应用外壳，切换语言不刷新页面（从 T054 移来）。"
     ]
   },
   {
@@ -2013,7 +2025,7 @@
       "R062"
     ],
     "status": "done",
-    "acceptance": "CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对 contracts/ 的修改都必须同时更新 decisions.json 或 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。",
+    "acceptance": "CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对合同（contracts/、database/001_initial.sql、design/tokens.css）的修改都必须同时追加 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。",
     "reads": [
       "docs/40_AUTONOMOUS_DEV_VM.md",
       "docs/20_DEVELOPMENT_GUIDE.md"
@@ -2163,7 +2175,7 @@
       "R062"
     ],
     "status": "planned",
-    "acceptance": "G0–G9 在同一个候选提交上连续三轮通过；独立审计者（新的上下文、只读权限）核对原始证据并签字；未经授权不做生产发布。",
+    "acceptance": "G0–G9 在同一个候选提交上连续三轮通过；独立审计者（新的上下文、只读权限）核对原始证据并签字；存入回执页（w03-receipts，各类回执都已可操作）与 design/web 整页截图比对，差异在 docs/39 规定的阈值内；未经授权不做生产发布。",
     "reads": [
       "docs/27_RELEASE_CHECKLIST.md",
       "docs/18_TEST_PLAN.md"
