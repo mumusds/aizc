@@ -123,3 +123,22 @@
 | R8-02 | 中 | 引用块 A、quote 只在块 B 时也会被接受 | 成立（validation/reference.py 的 valid_quote 按块匹配） | quote 必须属于所引版本的那一块，错配也丢弃整份回答 |
 
 没有误报。修复带进来的新问题：两条都来自第 7 轮。高、中级条数：7、6、6、3、2、3、2、2。到 8 轮上限，对第 8 轮的修复做收口复核。
+
+## 收口复核（到上限之后）
+
+- 审核的差异：`ee3047f..28bff5a`（第 8 轮的修复）
+- 结论：pass；高 0、中 0、低 0；后续待办 0 条
+- 原始结果：`reports/runtime/codex-review-20261130T074904Z-rclosing.ryy3i6/review.json`，SHA-256 `0bf6517bc2dcc40deb84ae93ab049cd70a25642a36c52328580cbfd1d46e05ed`
+
+**结论：收口复核通过。** 受审提交之后只有这份记录与状态文件的提交。
+
+在 `28bff5a`、干净工作区上的验证（原始结果不入库）：docs、reference、design 三档与 manifest 全部 PASS。
+
+```
+d84fe37189c608dc6c9655b4e374dd3746cc334a28c84ae415e15d2020cc12c9  a025r8-docs/result.json
+5e4c9e79ba092048f565746dad1b8ad832137afb6a5df02aaffbfc246b3dff2f  a025r8-reference/result.json
+2e63aa1202697b712d44f4fd8ecee169b4c172b30cbce14bdeda95a0a3bc824f  a025r8-design/result.json
+90ecd8e8eb8078299e6604ad6ed0ad26367bc8192dd85da1373448d2768ad48a  a025r8-manifest/result.json
+```
+
+**回顾**：八轮加收口复核，高、中级 7、6、6、3、2、3、2、2、收口 0，全部成立、没有误报。第 3 轮把 T099 收回到不变式后，高级问题清零；之后几轮都是一两条开发期可判定的确定性规则（精确命中、零泄漏、引文校验）。教训再次验证：任务表 ADR 只写归属与不变式。
