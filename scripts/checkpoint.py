@@ -140,9 +140,11 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     out.update(decide(root, gates_result, approvals_report, milestones, head))
     # 返回继续或完成之前再读一次：运行期间合入了撤回批准、改了预算之类，就不能按旧的记录放行（R4-02、R5-03）
     digest = getattr(approvals_report, 'digest', None)
+    main_ref, main_sha = getattr(approvals_report, 'main_ref', None), getattr(approvals_report, 'main_sha', None)
     if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones
-                                      or (digest and load_approvals_module().authority_digest(root) != digest)):
-        out.update(decision='stop', reason='检查点运行期间 HEAD 或授权内容变了：重新运行检查点', allowed_tasks=[])
+                                      or (digest and load_approvals_module().authority_digest(root) != digest)
+                                      or (main_ref and git_out(root, 'rev-parse', '--verify', '-q', main_ref) != f'{main_sha}\n')):
+        out.update(decision='stop', reason='检查点运行期间 HEAD、授权内容或核验时的 main 变了：重新运行检查点', allowed_tasks=[])
     return out
 
 

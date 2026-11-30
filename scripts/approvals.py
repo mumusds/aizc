@@ -75,6 +75,8 @@ class Report:
     approved: dict[str, bool] = field(default_factory=dict)  # 里程碑 → 批准是否有效
     checkpoints: list[dict] = field(default_factory=list)  # 核验时读到的里程碑记录；检查点只用这一份（R3-01）
     digest: str = ''  # 核验时读到的全部授权内容的摘要；检查点返回之前再比一次（R5-03）
+    main_ref: str | None = None  # 核验时选定的 main 引用与提交号；检查点返回之前再比一次（ADR-026）
+    main_sha: str | None = None
 
     def as_dict(self) -> dict:
         return {'mode': self.mode, 'ok': not self.violations, 'violations': self.violations, 'approvals': self.approvals,
@@ -315,9 +317,12 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
         report.violations.append('已配置签名人，但这里没有 git 历史，无法核验')
     else:
         try:
-            report.violations += _check_history(git, current, env, root_commit, line, worktree=rev is None)
+            report.violations += _check_history(git, current, env, root_commit, line)
         except ValueError as exc:  # 历史里某个提交的授权文件结构不对
             report.violations.append(f'授权内容无法解析：{exc}')
+    if rev is None and history == 'ok':  # 两种模式都要：工作区等于 HEAD，HEAD 等于 main（ADR-026，R1-01）
+        report.violations += _check_worktree(git, current, line)
+        report.main_ref, report.main_sha = line
 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
@@ -327,8 +332,17 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     return report
 
 
-def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, line: tuple[str, str],
-                   worktree: bool) -> list[str]:
+def _check_worktree(git: Git, current: dict, line: tuple[str, str]) -> list[str]:
+    head = authority(git.reader('HEAD'), strict=False)
+    if canon(current) != canon(head):
+        return ['工作区里有未提交的授权改动；授权内容只认人签名的提交']
+    ref, tip = line
+    if canon(head) != canon(authority(git.reader(tip), strict=False)):
+        return [f'当前分支的授权内容与 {ref}（{tip[:12]}）不同：代理不改授权文件；先合入 main（必要时先 git fetch）']
+    return []
+
+
+def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, line: tuple[str, str]) -> list[str]:
     out: list[str] = []
     pinned = {f.strip() for f in env.get('ZC_APPROVER_FINGERPRINTS', '').split(',') if f.strip()}
     if pinned:
@@ -354,11 +368,6 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         if canon(auth(sha)) != canon(auth(parents[0])) and not git.verified(sha, restrict(git.show(parents[0], APPROVERS), pinned)):
             kind = '合并提交' if len(parents) > 1 else '提交'
             out.append(f'{ref} 第一父链上的{kind} {sha[:12]} 改了授权内容，但没有由签名人签名（人直接在 main 上签名提交，或自己签名合并）')
-    if worktree:
-        if canon(current) != canon(auth('HEAD')):
-            out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
-        elif canon(auth('HEAD')) != canon(auth(tip)):
-            out.append(f'当前分支的授权内容与 {ref}（{tip[:12]}）不同：代理不改授权文件；先合入 main（必要时先 git fetch）')
     return out
 
 

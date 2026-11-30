@@ -349,6 +349,7 @@ def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_p
     assert repo.check().approvals['extra_billable_test_api_calls'] is False
     report = run('reverted')
     assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
+    assert 'origin 上 main' in report['gates']['G5']['reason']  # 拒绝来自对 origin/main 的核验，不只是本地（R1-04）
 
 
 @pytest.mark.parametrize('text', ['null\n', '[]\n', '{"milestones": "M1"}\n', '{"milestones": [1]}\n',
@@ -561,3 +562,28 @@ def test_side_branch_commits_count_only_where_they_land_on_main(repo, keys):
     repo.git('switch', '-q', 'main')
     repo.git('merge', '-q', '--no-ff', '-m', 'merge the side branch', 'side')
     assert repo.check().violations == []
+
+
+def test_an_unconfigured_branch_cannot_keep_a_switch_main_turned_off(repo):
+    """未配置签名人时，main 关掉 merge_to_main 之后，没合入 main 的旧分支也不能再报告它有效（R1-01）。"""
+    repo.write('.ai/approvals.json', {**APPROVALS, 'merge_to_main': True})
+    repo.commit('merge switch on')
+    repo.git('switch', '-q', '-c', 'work')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    repo.commit('agent work')
+    repo.git('switch', '-q', 'main')
+    repo.write('.ai/approvals.json', APPROVALS)
+    repo.commit('merge switch off')
+    repo.git('switch', '-q', 'work')
+    report = repo.check()
+    assert report.mode == 'unconfigured' and any('先合入 main' in v for v in report.violations)
+    assert report.approvals['merge_to_main'] is False
+    repo.git('merge', '-q', '--no-ff', '-m', 'agent merges main', 'main')
+    report = repo.check()
+    assert report.violations == [] and report.approvals['merge_to_main'] is False
+
+
+def test_the_report_names_the_main_it_checked(repo, keys):
+    """核验结果带上所选的 main 引用与提交号，检查点返回前可以再比一次（R1-02）。"""
+    report = repo.check()
+    assert report.main_ref == 'refs/heads/main' and report.main_sha == repo.git('rev-parse', 'main')
