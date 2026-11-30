@@ -78,3 +78,22 @@
 ## 人的决定（2026-11-30）与收尾
 
 人选择：收回第 4 轮的基准（本机的 `zc-verified-main`、CI 里“上一次全绿的 main”），保留每次推送核对“推送前的 main 在第一父链上”；“之后的推送会掩盖这项违规”记为已知限制，由服务端保护兜底（只有人能推送 main，轮换密钥时在代码托管上同时撤掉旧密钥，main 上授权核验报红时人先处理）；按提交核验不做这项检查（C-04）。R4-02 的测试与 R4-03 的规则集说明保留。再请 Codex 只复核这一处差异一次（超出每个 PR 九次审核的上限，由人授权）。
+
+## 收口复核（人授权的额外一次）
+
+- 审核的差异：`08b7391..823cc83`（收回第 4 轮的基准）
+- 结论：pass；高 0、中 0、低 0；后续待办 1 条：CI 里授权核验排在 G0、文件清单与合同检查之后，前面任一步失败就跳过当次推送的第一父链核验；改成前面失败也照样运行（下一个护栏 PR）
+- 原始结果：`reports/runtime/codex-review-20261130T130720Z-rclosing.WO25G3/review.json`，SHA-256 `70ad16b77586fff2f58faaa966f6eb2b3502284ab9a1985d5e624b0933a19458`
+
+**结论：收口复核通过。** 受审提交之后只有这份记录与状态文件的提交。
+
+在 `823cc83`、干净工作区上的验证（原始结果不入库）：docs、reference、design 三档与 manifest 全部 PASS；`validation/test_approvals.py`、`test_guardrails.py`、`test_contracts.py` 共 404 个用例通过。
+
+```
+12af0326d6bfcf00903fb6bdf0d16788ed42613ac3df1320a5823353e2bcb079  chainn-docs/result.json
+fda43f88de3afaecfd74e80329c74d19e17bcdc6697f7f19292625472cbf8b4c  chainn-reference/result.json
+7dc543c834fe8c0112479a84ef961ffeb2cd4a450a0863d541df4a85295b3221  chainn-design/result.json
+8a5368b135077300dc42a01ea3529854d72c46bc3b8192ac06baa960875c83c9  chainn-manifest/result.json
+```
+
+**回顾**：四轮加两次收口复核，高、中级 4、3、3、3、收口 5、再复核 0。和 ADR-023、ADR-025 一样，最后靠收回到不变式、把剩下的一层交给服务端保护才收敛。
