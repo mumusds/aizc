@@ -3,6 +3,8 @@
 
     python scripts/approvals.py           输出 JSON；有违规时退出码 1
 
+check(root, rev=提交) 核验另一个提交（例如刚取到的 origin/main）与它的历史，不看工作区（PR #7 收口复核 C-02）。
+
 “授权内容”是这几样：.ai/approvals.json 与 .ai/budget.json 除 notes 以外的值，.ai/checkpoints.json 的全部里程碑
 （检查点类型、gates、退出条件、批准字段），.ai/approvers 里的签名人，以及 contracts/decisions.json。
 
@@ -121,15 +123,15 @@ class Git:
     def parents(self, sha: str) -> list[str]:
         return self.lines('rev-list', '--parents', '-n', '1', sha)[0].split()[1:]
 
-    def state(self) -> str:
-        """none：不是 git 仓库或还没有提交；shallow：浅克隆；ok：完整历史。"""
-        if self.run('rev-parse', '--verify', '-q', 'HEAD', check=False).returncode != 0:
+    def state(self, tip: str = 'HEAD') -> str:
+        """none：不是 git 仓库、还没有提交或没有 tip 这个提交；shallow：浅克隆；ok：完整历史。"""
+        if self.run('rev-parse', '--verify', '-q', f'{tip}^{{commit}}', check=False).returncode != 0:
             return 'none'
         return 'shallow' if self.run('rev-parse', '--is-shallow-repository').stdout.strip() == 'true' else 'ok'
 
-    def trust_root(self) -> str | None:
-        """历史里第一个让签名人文件有签名人行的非合并提交。"""
-        touching = self.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', 'HEAD', '--', APPROVERS)
+    def trust_root(self, tip: str = 'HEAD') -> str | None:
+        """tip 的历史里第一个让签名人文件有签名人行的非合并提交。"""
+        touching = self.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', tip, '--', APPROVERS)
         return next((sha for sha in touching if signer_lines(self.show(sha, APPROVERS))), None)
 
     def is_ancestor(self, a: str, b: str) -> bool:
@@ -185,17 +187,19 @@ def restrict(approvers_text: str | None, pinned: set[str]) -> str:
     return '\n'.join(ln for ln in lines if not pinned or line_fingerprint(ln) in pinned)
 
 
-def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
+def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None = None) -> Report:
+    """核验工作区与 HEAD 的历史；给了 rev 时改为核验 rev 这个提交与它的历史，工作区不参与。"""
     env = dict(os.environ if env is None else env)
 
     def disk(path: str) -> str | None:
         p = root / path
         return p.read_text(encoding='utf-8') if p.is_file() else None
 
-    current = authority(disk)
     git = Git(root)
-    history = git.state()
-    root_commit = git.trust_root() if history == 'ok' else None
+    tip = rev or 'HEAD'
+    current = authority(disk if rev is None else git.reader(rev))
+    history = git.state(tip)
+    root_commit = git.trust_root(tip) if history == 'ok' else None
     configured = bool(current['approvers']) or root_commit is not None
     report = Report(mode='configured' if configured else 'unconfigured', violations=structural_violations(current))
 
@@ -209,7 +213,7 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
     elif history == 'none':
         report.violations.append('已配置签名人，但这里没有 git 历史，无法核验')
     else:
-        report.violations += _check_history(git, current, env, root_commit)
+        report.violations += _check_history(git, current, env, root_commit, tip)
 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
@@ -217,7 +221,7 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None) -> Report:
     return report
 
 
-def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None) -> list[str]:
+def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, tip: str = 'HEAD') -> list[str]:
     out: list[str] = []
     pinned = {f.strip() for f in env.get('ZC_APPROVER_FINGERPRINTS', '').split(',') if f.strip()}
     if pinned:
@@ -237,16 +241,16 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         return auth_of[sha]
 
     # 只核验签名根的后代：根之前分出去的旁支，在它合进来的那个合并上按“等于已核验的父提交”核对（R6-04）
-    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--ancestry-path', '--format=%H', f'{root}..HEAD',
+    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--ancestry-path', '--format=%H', f'{root}..{tip}',
                          '--', *FILES):
         parent = git.parents(sha)[0]
         if auth(sha) != auth(parent) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
             out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
-    for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..HEAD'):
+    for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..{tip}'):
         trusted = [p for p in git.parents(sha) if git.is_ancestor(root, p)]
         if not any(auth(sha) == auth(p) for p in trusted):
             out.append(f'合并提交 {sha[:12]} 的授权内容不等于任何已核验的父提交')
-    if current != auth('HEAD'):
+    if current != auth(tip):
         out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
     return out
 

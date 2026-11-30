@@ -15,14 +15,17 @@
 - 缺 required_paths 的门禁是 NOT_RUN。真实模型门禁以被测仓库的 quality/gates.json 为准（调试用的门禁文件漏写
   requires_live 也照样受约束，R3-01）。requires_live 的门禁（G5，真实模型、会产生费用）要同时有
   TECHVAULT_RUN_LIVE_TESTS=1 与 scripts/approvals.py 核验有效的 extra_billable_test_api_calls，否则不启动、记 NOT_RUN（R2-01）。
-  启动前一刻再核对一次：受测内容没变、授权仍有效（R6-03），并且 origin 上 main 的最新授权里它也是 true，人撤回授权、
-  合入 main 之后，没合入 main 的旧分支不能再启动；取不到 main 也不启动（R7-02）。
+  启动前还要取 origin 上的 main，按 ADR-018 核验它的授权历史，那里的计费授权也必须有效：人撤回授权、合入 main 之后，
+  没合入 main 的旧分支不能再启动（R7-02），撤回之后误合入的未签名回退也不算（C-02）；取不到或核验不了 main 就不启动。
+  取 main 可能要等，所以先取 main，再紧贴启动核对受测内容没变、本地授权仍有效（R6-03、C-03）。
 - pytest 命令必须退出码 0、至少一个用例、没有失败、错误与跳过。
 - scripts/verify.py 命令必须退出码 0，且它的 result.json 状态是 PASS（PARTIAL、NOT_RUN 都不算）。
 - npm test、npm run test:* 是测试：要有机器可读的 junit 用例报告，逐个用例计数，至少一个用例，没有跳过；没有报告就是
   FAIL（R2-03）。Node 测试运行器的 junit 由执行器经 NODE_OPTIONS 加上（终端输出照旧）；Playwright 写到
   PLAYWRIGHT_JUNIT_OUTPUT_NAME。没有注册任何用例的测试文件，Node 会把文件本身记成一个通过的用例，执行器把它认出来，
-  判这条命令 FAIL（R7-03）。每个工作区单独一条命令，各自至少一个用例。npm run check 之类的检查只看退出码。
+  判这条命令 FAIL（R7-03）。Node 的 junit 末尾还有它自己的汇总，也要至少一个用例、没有失败、取消、跳过与待办：
+  空的 describe、父用例调用 t.skip() 在逐例计数里看不出来（C-01）。每个工作区单独一条命令，各自至少一个用例。
+  npm run check 之类的检查只看退出码。
 - junit 报告损坏（测试进程写到一半被终止）时这条命令记 FAIL，整次运行照样写出报告（R7-06）。
 - 里程碑门禁证据只用被测仓库自己的 quality/gates.json，记下它的 SHA-256（R2-06）。执行的命令与记下的摘要出自同一次
   读取；先取受测内容的指纹再读配置，读完之后工作区再变，运行就不算通过（R7-04）。
@@ -36,6 +39,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -46,6 +50,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_FILE_SUFFIXES = ('.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx')
+NODE_SUMMARY = re.compile(r'^\s*(tests|fail|cancelled|skipped|todo)\s+(\d+)\s*$')
+MAIN_REF = 'refs/remotes/origin/main'
 
 
 def now() -> str:
@@ -106,11 +112,19 @@ def judge(kind: str, exit_code: int, counts: dict[str, int] | None, verify_statu
             return 'FAIL', '报告里有失败或错误'
         if counts.get('file_only', 0):
             return 'FAIL', f"{counts['file_only']} 个测试文件没有注册任何用例"
+        summary = counts.get('summary')
+        if summary is not None:  # Node 自己的汇总（C-01）
+            if summary.get('fail', 0) or summary.get('cancelled', 0):
+                return 'FAIL', 'Node 汇总里有失败或取消的用例'
+            if summary.get('skipped', 0) or summary.get('todo', 0):
+                return 'FAIL', 'Node 汇总里有跳过或待办的用例'
+            if summary.get('tests', 0) == 0:
+                return 'FAIL', 'Node 汇总里没有用例'
         if counts.get('tests', 0) == 0:
             return 'FAIL', '没有用例'
         if counts.get('skipped', 0):
             return 'FAIL', '有跳过或待办的用例'
-        return 'PASS', f"{counts['tests']} 个用例通过"
+        return 'PASS', f"{summary['tests'] if summary is not None else counts['tests']} 个用例通过"
     return 'PASS', '退出码 0'
 
 
@@ -126,11 +140,16 @@ def case_counts(path: Path) -> dict[str, int] | None:
     """逐个用例计数（Node 的 junit 把顶层用例直接放在 testsuites 下）。
 
     没有注册任何用例的测试文件，Node 以文件路径为名记一个通过的用例：这样的用例记为 file_only，不算用例（R7-03）。
+    Node 写在末尾注释里的汇总记为 summary（用例、失败、取消、跳过、待办），没有这组注释（别的运行器）时为 None（C-01）。
     """
     if not path.is_file():
         return None
-    counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0}
-    for case in ET.parse(path).getroot().iter('testcase'):
+    root = ET.parse(path, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))).getroot()
+    found = [NODE_SUMMARY.match(c.text or '') for c in root if c.tag is ET.Comment]
+    summary = {m.group(1): int(m.group(2)) for m in found if m}
+    counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+              'summary': {k: summary.get(k, 0) for k in ('tests', 'fail', 'cancelled', 'skipped', 'todo')} if summary else None}
+    for case in root.iter('testcase'):
         name = (case.get('name') or '').replace('\\', '/')
         file = (case.get('file') or '').replace('\\', '/')
         if file:  # 名字就是它所在文件的路径
@@ -197,35 +216,35 @@ def run_command(root: Path, argv: list[str], out: Path, tag: str, run_id: str, t
             'log': log.relative_to(root).as_posix(), 'log_sha256': sha256(log)}
 
 
-def load_approvals(root: Path):
+def load_approvals(root: Path, rev: str | None = None):
+    """scripts/approvals.py 的核验结果：默认是受测工作区，给了 rev 时是那个提交。"""
     import importlib.util
     spec = importlib.util.spec_from_file_location('approvals', Path(__file__).resolve().parent / 'approvals.py')
     module = sys.modules.setdefault('approvals', importlib.util.module_from_spec(spec))
     spec.loader.exec_module(module)
-    return module.check(root)
+    return module.check(root, rev=rev)
 
 
 def main_billing(root: Path) -> str | None:
-    """origin 上 main 的最新授权里，extra_billable_test_api_calls 也必须是 true；不是或取不到时返回不启动的理由（R7-02）。
+    """origin 上 main 核验后的授权里，extra_billable_test_api_calls 也必须有效；否则返回不启动的理由（R7-02、C-02）。
 
-    人在自己的机器上签名撤回授权、经 PR 合入 main；受测分支没合入 main 时，它自己的授权仍是旧的。这里只比对值，
-    签名由受测仓库的 approvals.py 核验。
+    人在自己的机器上签名撤回授权、经 PR 合入 main；受测分支没合入 main 时，它自己的授权仍是旧的。main 的授权同样
+    按 ADR-018 核验整段历史：撤回之后误合入的未签名回退，把原值改回 true 也不算。
     """
     env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
     try:
-        fetched = subprocess.run(['git', 'fetch', '--quiet', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main'],
+        fetched = subprocess.run(['git', 'fetch', '--quiet', '--no-tags', 'origin', f'+refs/heads/main:{MAIN_REF}'],
                                  cwd=root, capture_output=True, timeout=120, env=env)
     except subprocess.TimeoutExpired:
         fetched = None
     if fetched is None or fetched.returncode != 0:
         return '取不到 origin 上 main 的最新授权，不启动真实模型测试'
-    shown = subprocess.run(['git', 'show', 'refs/remotes/origin/main:.ai/approvals.json'], cwd=root, capture_output=True)
     try:
-        latest = json.loads(shown.stdout) if shown.returncode == 0 else None
-    except ValueError:
-        latest = None
-    if not isinstance(latest, dict) or latest.get('extra_billable_test_api_calls') is not True:
-        return 'origin 上 main 的最新授权里没有 extra_billable_test_api_calls（可能已撤回）：先合入 main'
+        latest = load_approvals(root, rev=MAIN_REF)
+    except (RuntimeError, ValueError) as exc:  # git 失败，或授权文件不是合法的 JSON
+        return f'origin 上 main 的授权无法核验（{exc}），不启动真实模型测试'
+    if latest.violations or latest.approvals.get('extra_billable_test_api_calls') is not True:
+        return 'origin 上 main 核验后的授权里没有有效的 extra_billable_test_api_calls（可能已撤回）：先合入 main'
     return None
 
 
@@ -293,12 +312,16 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         return source.approvals.get('extra_billable_test_api_calls') is True
 
     def live_check() -> str | None:
-        """真实模型会产生费用：启动前一刻核对受测内容没变、签名授权仍有效（R6-03）、main 上也没有撤回（R7-02）。"""
+        """真实模型会产生费用：先取 main 并核验它的授权（R7-02、C-02），可能要等；
+        然后紧贴启动核对受测内容没变、本地签名授权仍有效（R6-03、C-03）。"""
+        blocked = main_billing(root)
+        if blocked:
+            return blocked
         if report['changed_during_run'] or tree_fingerprint(root) != start:
             return '受测内容在运行期间变了，不启动真实模型测试'
         if not billing_approved():
             return '没有人签名的 extra_billable_test_api_calls 授权（ADR-018）'
-        return main_billing(root)
+        return None
 
     report['billable_at_start'] = billing_approved() if live & set(gate_ids) else False
     report['changed_during_run'] = False

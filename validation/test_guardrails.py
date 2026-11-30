@@ -166,6 +166,16 @@ def test_product_code_needs_no_adr(repo):
     ('node-test', 0, {'tests': 3, 'failures': 0, 'errors': 1, 'skipped': 0}, None, 'FAIL'),
     ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 1}, None, 'FAIL'),  # R7-03
     ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0}, None, 'PASS'),
+    ('node-test', 0, {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 0, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0}}, None, 'FAIL'),  # 空 describe（C-01）
+    ('node-test', 0, {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 0, 'skipped': 1, 'todo': 0}}, None, 'FAIL'),  # 父用例跳过（C-01）
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 1, 'skipped': 0, 'todo': 0}}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 1}}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 4, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0}}, None, 'PASS'),
     ('check', 2, None, None, 'FAIL'),
     ('check', 0, None, None, 'PASS'),
 ])
@@ -214,6 +224,14 @@ NODE_JUNIT = """<?xml version="1.0" encoding="utf-8"?>
 		<testcase name="x" classname="group" file="/w/t/real.test.mjs"/>
 		<testcase name="y" classname="group" file="/w/t/real.test.mjs"><failure type="testCodeFailure" message="x"/></testcase>
 	</testsuite>
+	<!-- tests 5 -->
+	<!-- suites 1 -->
+	<!-- pass 3 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 1 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 12.5 -->
 </testsuites>
 """
 
@@ -222,7 +240,12 @@ def test_node_junit_counts_every_case_and_flags_files_without_cases(tmp_path):
     """Node 的 junit 把顶层用例直接放在 testsuites 下；没注册用例的文件以文件路径为名单独成一例（R7-03）。"""
     report = tmp_path / 'junit.xml'
     report.write_text(NODE_JUNIT, encoding='utf-8')
-    assert gates_runner.case_counts(report) == {'tests': 4, 'failures': 1, 'errors': 0, 'skipped': 1, 'file_only': 1}
+    assert gates_runner.case_counts(report) == {'tests': 4, 'failures': 1, 'errors': 0, 'skipped': 1, 'file_only': 1,
+                                                'summary': {'tests': 5, 'fail': 1, 'cancelled': 0, 'skipped': 1, 'todo': 0}}
+    # 别的运行器（Playwright）的 junit 没有 Node 的汇总
+    report.write_text('<testsuites><testsuite name="e2e"><testcase name="opens" classname="a.spec.ts"/></testsuite></testsuites>',
+                      encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] is None
 
 
 REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('adds', () => assert.equal(1 + 1, 2));\n"
@@ -231,6 +254,9 @@ REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert
 @pytest.mark.parametrize('files,want', [
     ({'only_imports.test.mjs': 'export const x = 1;\n'}, 'FAIL'),                                  # 只加载、没注册用例
     ({'only_imports.test.mjs': 'export const x = 1;\n', 'real.test.mjs': REAL_NODE_TEST}, 'FAIL'),  # 混进一个空文件
+    ({'empty_suite.test.mjs': "import { describe } from 'node:test';\n\ndescribe('vectors', () => {});\n"}, 'FAIL'),  # C-01
+    ({'parent_skip.test.mjs': "import test from 'node:test';\n\ntest('parent', async (t) => {\n  await t.test('child', () => {});\n"
+                              "  t.skip();\n});\n"}, 'FAIL'),                                     # 父用例跳过（C-01）
     ({'real.test.mjs': REAL_NODE_TEST}, 'PASS'),
 ])
 def test_node_tests_count_registered_cases_not_loaded_files(tmp_path, files, want):
@@ -245,7 +271,7 @@ def test_node_tests_count_registered_cases_not_loaded_files(tmp_path, files, wan
     result = gates_runner.run_command(ws, ['npm', 'test'], ws / 'out', 'g1', 'node', timeout=300)
     assert result['status'] == want, result
     if want == 'PASS':
-        assert result['counts']['tests'] == 1 and result['counts']['file_only'] == 0
+        assert result['counts']['tests'] == 1 and result['counts']['file_only'] == 0 and result['counts']['summary']['tests'] == 1
 
 
 @pytest.fixture
@@ -277,6 +303,16 @@ def billable(on):
     return SimpleNamespace(approvals={'extra_billable_test_api_calls': on})
 
 
+@pytest.fixture
+def main_as_committed(monkeypatch):
+    """这些用例没有签名密钥：main 上的授权按提交里的原值算。签名核验由 test_approvals.py 用真实密钥演练（C-02）。"""
+    def check_at(root, rev=None):
+        assert rev is not None, '只替换对 main 的核验'
+        shown = subprocess.run(['git', 'show', f'{rev}:.ai/approvals.json'], cwd=root, capture_output=True, text=True)
+        return SimpleNamespace(violations=[], approvals=json.loads(shown.stdout) if shown.returncode == 0 else {})
+    monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
+
+
 def published(root, base, billing=True):
     """root 成为仓库并推到 base 下的裸仓库 origin 的 main；授权文件里的计费授权为 billing。"""
     (root / '.ai').mkdir(exist_ok=True)
@@ -306,7 +342,8 @@ def test_gate_runner_judges_real_runs(gate_world):
 
 
 @pytest.mark.parametrize('flag,approved,ran', [('1', False, False), ('', True, False), ('1', True, True)])
-def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_world, tmp_path_factory, flag, approved, ran):
+def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_world, tmp_path_factory, main_as_committed, flag,
+                                                                       approved, ran):
     """G5 会产生费用：环境开关与人签名的 extra_billable_test_api_calls 缺一不可，缺了就不启动（PR #7 审核 R2-01）。"""
     published(gate_world, tmp_path_factory.mktemp('remote'))
     env = {'TECHVAULT_RUN_LIVE_TESTS': flag} if flag else {}
@@ -316,7 +353,7 @@ def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_worl
     assert report['results']['G5'] == ('NOT_RUN' if not ran else 'PASS')
 
 
-def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world, tmp_path_factory):
+def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
     """授权在前面的门禁运行期间被撤回，G5 不能启动（R6-03）。"""
     published(gate_world, tmp_path_factory.mktemp('remote'))
     answers = iter([True, False, False, False])
@@ -325,7 +362,7 @@ def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world, tm
     assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
 
 
-def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tmp_path_factory):
+def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
     """人在另一台机器上撤回计费授权并推到 main，受测分支没动、本地核验仍说有授权：G5 不能启动（R7-02）。"""
     base = tmp_path_factory.mktemp('remote')
     git, origin = published(gate_world, base)
@@ -344,6 +381,20 @@ def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tm
     assert 'main' in report['gates']['G5']['reason']
     git('remote', 'remove', 'origin')  # 取不到 main 的最新授权，同样不启动
     report = gates_runner.run(gate_world, ['G5'], gates_file, 'offline', env=env, approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_the_local_approval_is_checked_again_after_fetching_main(gate_world, tmp_path_factory, monkeypatch):
+    """取 main 可能要等：等的期间本地授权被撤回，G5 也不能启动（C-03）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
+    local = {'on': True}
+
+    def slow_main(root):
+        local['on'] = False  # 取 main 的这段时间里，本地授权被撤回
+        return None
+    monkeypatch.setattr(gates_runner, 'main_billing', slow_main)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'fetch-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=lambda: billable(local['on']))
     assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
 
 
@@ -927,6 +978,35 @@ def test_an_approval_merged_without_other_changes_is_accepted(tmp_path):
     git('checkout', '-q', 'main')
     git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_an_approval_signed_again_on_new_code_survives_merging_the_old_branch(tmp_path):
+    """人在 A 上签过批准，返工后又在 B 上亲自签了同一个批准；之后把 A 的旧分支合回来，B 的批准仍然有效（C-04）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval-a')
+    approve_in_file(root, 'M1')
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    approve_in_file(root, 'M1')  # 同一个批准，人在 B 上亲自签（相当于 cherry-pick -S）
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    git('merge', '-q', '--no-ff', '-m', 'merge the old approval branch', 'approval-a')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert out['current_milestone'] == 'M2', out['reason']
 
 
 def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):

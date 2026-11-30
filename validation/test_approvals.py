@@ -14,6 +14,9 @@ spec = importlib.util.spec_from_file_location('approvals', R / 'scripts/approval
 approvals = importlib.util.module_from_spec(spec)
 sys.modules['approvals'] = approvals  # dataclass 需要模块已登记
 spec.loader.exec_module(approvals)
+spec_gates = importlib.util.spec_from_file_location('run_gates', R / 'scripts/run_gates.py')
+gates_runner = importlib.util.module_from_spec(spec_gates)
+spec_gates.loader.exec_module(gates_runner)
 
 pytestmark = pytest.mark.skipif(not (shutil.which('git') and shutil.which('ssh-keygen')), reason='需要 git 与 ssh-keygen')
 
@@ -284,3 +287,54 @@ def test_malformed_approval_fields_are_rejected(repo):
     repo.write('.ai/checkpoints.json', cp)
     violations = repo.check().violations
     assert any('同时为空或同时填写' in v for v in violations) and any('不是 UTC 时间' in v for v in violations)
+
+
+def billing(on: bool) -> dict:
+    return {**APPROVALS, 'extra_billable_test_api_calls': on}
+
+
+def test_another_revision_is_checked_on_its_own_history(repo, keys):
+    """核验指定的提交（如刚取到的 origin/main），不看工作区：签名撤回之后，未签名的回退不能恢复授权（C-02）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    granted = repo.commit('owner allows billable test calls', keys['owner'])
+    repo.write('.ai/approvals.json', billing(False))
+    repo.commit('owner withdraws it', keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    reverted = repo.commit('unsigned revert')
+    at_revert = approvals.check(repo.path, env={}, rev=reverted)
+    assert any('没有由签名人签名' in v for v in at_revert.violations)
+    assert at_revert.approvals['extra_billable_test_api_calls'] is False
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 400})  # 工作区的改动不影响对别的提交的核验
+    at_grant = approvals.check(repo.path, env={}, rev=granted)
+    assert at_grant.violations == [] and at_grant.approvals['extra_billable_test_api_calls'] is True
+
+
+def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_path):
+    """G5 启动前对 origin 上的 main 做签名核验：撤回之后误合入的未签名回退，把原值改回 true 也不算（C-02）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('quality/gates.json', {'gates': [{'id': 'G5', 'commands': [[sys.executable, '-c', 'open("live-ran", "w").write("x")']],
+                                                 'required_paths': ['.ai'], 'requires_live': True}]})
+    (repo.path / '.gitignore').write_text('reports/runtime/\nlive-ran\n', encoding='utf-8')
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('owner allows billable test calls', keys['owner'])
+    origin = tmp_path / 'origin.git'
+    repo.git('clone', '-q', '--bare', str(repo.path), str(origin))
+    repo.git('remote', 'add', 'origin', str(origin))
+    env = {'TECHVAULT_RUN_LIVE_TESTS': '1'}
+
+    def run(run_id: str) -> dict:
+        return gates_runner.run(repo.path, ['G5'], repo.path / 'quality/gates.json', run_id, env=env)
+
+    assert run('granted')['results'] == {'G5': 'PASS'}
+    (repo.path / 'live-ran').unlink()
+    repo.git('branch', 'work')  # 工作分支停在授权有效的提交上
+    repo.write('.ai/approvals.json', billing(False))
+    repo.commit('owner withdraws it', keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('unsigned revert merged by mistake')
+    repo.git('push', '-q', 'origin', 'main')
+    repo.git('switch', '-q', 'work')
+    assert repo.check().approvals['extra_billable_test_api_calls'] is True  # 工作分支自己的授权仍然有效
+    report = run('reverted')
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
