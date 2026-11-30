@@ -77,3 +77,22 @@
 | R5-04 | 中 | 按正文词命中证明不了离线时嵌入仍然完成 | 成立（T013 关键词兜底） | 核对正文块已有当前 profile 的向量 |
 
 后续待办：M1、M3 的范围说明由人更新 `.ai/checkpoints.json`；幂等键长度的合同冲突；R053 的“remote_allowed 的内容走云端模型”与 docs/12 第 4 节、模型设置原型的差异（generation_public 可以选本机或连接器），T053 开工前定下按配置选路的口径。没有误报。修复带进来的新问题：R5-01 来自 R4-01，R5-02 来自 R4-02，R5-03 来自 R4-03，R5-04 来自 R4-04。高、中级条数：5、4、3、4、4。第 4、5 轮连续两轮没有减少，按第 5 条停审，对第 5 轮的修复做收口复核。
+
+## 收口复核（停审之后）
+
+- 审核的差异：`8792847..51dfdb2`（第 5 轮的修复）
+- 结论：pass；高 0、中 0、低 0；后续待办 3 条（同第 5 轮）
+- 原始结果：`reports/runtime/codex-review-20261130T064102Z-rclosing.22SESB/review.json`，SHA-256 `ccf2f72a69f1677139a6f9b0a6020da1c1e306fe0576fb78f3ae59088f5671af`
+
+**结论：收口复核通过。** 受审提交之后只有这份记录与状态文件的提交。
+
+在 `51dfdb2`、干净工作区上的验证（原始结果不入库）：docs、reference、design 三档与 manifest 全部 PASS。
+
+```
+b188523c17d8265890e1ff7549c8ecb9090f0c3d20c3593cd50f259fa03cb981  a024r5-docs/result.json
+73fca5968ff574d4232adae04c79dae5277b4e33e863e8276f031831fe2e6c79  a024r5-reference/result.json
+aa9bfb7ef88cef7c221c89d2b94b4d9e6c2fa5c1a17db346cd4dee75a2b3d30d  a024r5-design/result.json
+abe38521d8c1539d33e731240d6020fac6ffcf505182ac126ccc3f874f1d5181  a024r5-manifest/result.json
+```
+
+**回顾**：五轮加收口复核，高、中级 5、4、3、4、4、收口 0，全部成立、没有误报。第 4、5 轮多是前一轮新加用例的漏洞（每加一条反向对照，审核就指出它还漏了哪一种情况）。按 ADR-023 的教训，修复只写不变式和最关键的一两个用例，收口复核一次通过。
