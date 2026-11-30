@@ -43,7 +43,7 @@
       "R001"
     ],
     "status": "planned",
-    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到按 contracts/vectors/url_kind.json 识别出的类型（classify_url 在本任务实现，T060 复用）；刷新后仍在，并能用命令栏搜索找到；直接调用 POST /ingestions、短输入里含强信号明文时返回 422 secret_in_plaintext，不落库、不入队、日志里没有正文（检测复用 T037 的 Python 实现）；在原型与产品上做同一次普通链接存入，回执区域截图比对，差异在 docs/39 规定的阈值内（含备忘、提醒、加密、失败回执的整页比对在 T099）。",
+    "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到按 contracts/vectors/url_kind.json 识别出的类型（classify_url 在本任务实现，T060 复用）；刷新后仍在，并能用命令栏搜索找到；直接调用 POST /ingestions、短输入里含强信号明文时返回 422 secret_in_plaintext，不落库、不入队、日志里没有正文（检测复用 T037 的 Python 实现）；在原型与产品上做同一次普通链接存入，回执区域截图比对，差异在 docs/39 规定的阈值内（含备忘、提醒、加密、失败回执的整页比对在 T099）；同一幂等键加同一载荷再次提交 POST /ingestions 返回同一收据，同键不同载荷返回 409（幂等层在 T020）。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md",
       "docs/09_INGESTION_PIPELINE.md",
@@ -78,7 +78,8 @@
     "milestone": "M1",
     "priority": "P0",
     "depends_on": [
-      "T001"
+      "T001",
+      "T053"
     ],
     "requirements": [
       "R002"
@@ -238,7 +239,8 @@
     "milestone": "M2",
     "priority": "P0",
     "depends_on": [
-      "T006"
+      "T006",
+      "T053"
     ],
     "requirements": [
       "R007"
@@ -507,7 +509,7 @@
       "R015"
     ],
     "status": "planned",
-    "acceptance": "外部程序用带 ingest:write 的令牌提交 Markdown 得到 202；来源标为 ai_generated；只读令牌得到 403；引用的资源不属于本工作区时拒绝。",
+    "acceptance": "外部程序用带 ingest:write 的令牌提交 Markdown 得到 202；来源标为 ai_generated；只读令牌得到 403；引用的资源不属于本工作区时拒绝；设置的“访问令牌”分区能创建令牌（明文只显示一次）、列出与撤销令牌、列出与撤销已登录的设备；撤销后用它的请求得到 401（接口在 T025）。",
     "reads": [
       "docs/07_API.md"
     ],
@@ -515,14 +517,17 @@
       "contracts/openapi.yaml"
     ],
     "vectors": [],
-    "design": [],
+    "design": [
+      "w18-settings"
+    ],
     "journeys": [
       "J07"
     ],
     "steps": [
       "generated_content 走与手动存入相同的管线，版本作者标为 ai。",
       "校验 source_resource_ids 的归属。",
-      "合同测试覆盖 examples.json 的相关样例。"
+      "合同测试覆盖 examples.json 的相关样例。",
+      "设置页“访问令牌”分区：个人访问令牌（选权限范围、明文只显示一次）与已登录设备，扩展（T028）与 MCP（T016）用这里创建的令牌。"
     ]
   },
   {
@@ -656,7 +661,7 @@
       "R020"
     ],
     "status": "planned",
-    "acceptance": "同一幂等键加同一载荷返回同一收据；同键不同载荷返回 409；If-Match 不符返回 412；所有错误符合 Error 结构且不泄露内部信息。",
+    "acceptance": "幂等层对带幂等键的写操作通用：同一幂等键加同一载荷重放首个响应，同键不同载荷返回 409（用测试专用的路由验收，不依赖具体接口）；If-Match 不符返回 412；所有错误符合 Error 结构且不泄露内部信息。",
     "reads": [
       "docs/07_API.md"
     ],
@@ -669,7 +674,7 @@
       "J07"
     ],
     "steps": [
-      "幂等键按工作区唯一，保存载荷哈希与首个响应。",
+      "幂等键按工作区唯一，保存载荷哈希与首个响应；先用只在测试里挂载的路由验收，createIngestion 的收据由 T001 验收。",
       "统一错误处理：错误码表、trace_id、retryable。",
       "合同测试：对每个操作用 OpenAPI 校验请求与响应。"
     ]
@@ -923,7 +928,7 @@
   {
     "id": "T029",
     "title": "模型可插拔与预算",
-    "milestone": "M3",
+    "milestone": "M1",
     "priority": "P0",
     "depends_on": [
       "T018"
@@ -932,7 +937,7 @@
       "R029"
     ],
     "status": "planned",
-    "acceptance": "可以配置多个模型条目并分别测试；每日预算用尽后停止远程调用并提示；费用未知时记为未知而不是零。",
+    "acceptance": "可以配置多个模型条目并分别测试；每日预算用尽后停止远程调用并提示；费用未知时记为未知而不是零；提供替身模型（fake provider），其他任务的测试都走它，测试里不发出真实模型请求、不产生费用。",
     "reads": [
       "docs/12_AI_PROVIDERS_PROMPTS.md"
     ],
@@ -947,7 +952,7 @@
     "steps": [
       "OpenAI 兼容适配器与能力探测。",
       "预算预留与结算。",
-      "真实模型测试需要授权，未授权时该项记为 BLOCKED。"
+      "替身模型实现同一适配接口，按固定规则返回，供 T002、T007、T009 等任务的测试使用；真实模型测试（G5）需要人签名的计费授权，未授权时记 NOT_RUN，不影响开发期的任务。"
     ]
   },
   {
@@ -1719,7 +1724,7 @@
   {
     "id": "T053",
     "title": "三处模型路由",
-    "milestone": "M3",
+    "milestone": "M1",
     "priority": "P0",
     "depends_on": [
       "T029"
@@ -1992,7 +1997,7 @@
       "R061"
     ],
     "status": "planned",
-    "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；截图比对的设施建好（Playwright，基准图取自 design/screenshots，阈值按 docs/39），各页面的比对由实现该页的任务加上；明暗两套主题都通过 AA 对比度。",
+    "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；截图比对的设施建好（Playwright，基准图取自 design/screenshots，阈值按 docs/39），各页面的比对由实现该页的任务加上；明暗两套主题都通过 AA 对比度；登录页（w19-auth 的登录部分）与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内，登录成功进入首页，失败的提示不透露账号是否存在；设置的“偏好”分区里能修改登录密码、退出登录（接口在 T025）。",
     "reads": [
       "docs/39_DESIGN_SYSTEM.md",
       "docs/14_UI_UX.md"
@@ -2002,7 +2007,9 @@
     "design": [
       "w01-home",
       "w02-command-menu",
-      "w03-receipts"
+      "w03-receipts",
+      "w19-auth",
+      "w18-settings"
     ],
     "journeys": [],
     "steps": [
@@ -2010,7 +2017,8 @@
       "实现基础组件：命令栏、模式标签、类型标记、行式列表、标签、按钮、输入、对话框、提示条、状态栏。",
       "建立截图比对设施（Playwright），基准图取自 design/screenshots；首页与命令菜单的比对在 T037，存入回执在 T001。",
       "键盘焦点可见；尊重 prefers-reduced-motion。",
-      "建立 G4 的 E2E 入口（tests/e2e 与 npm run test:e2e，ADR-020）后，第一个用例：中文与英文各走一遍应用外壳，切换语言不刷新页面（从 T054 移来）。"
+      "建立 G4 的 E2E 入口（tests/e2e 与 npm run test:e2e，ADR-020）后，第一个用例：中文与英文各走一遍应用外壳，切换语言不刷新页面（从 T054 移来）。",
+      "登录页与“偏好 → 账号”（修改登录密码、退出登录），文案走 contracts/i18n；凭邀请码注册在 T055。"
     ]
   },
   {

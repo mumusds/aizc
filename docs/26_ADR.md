@@ -409,3 +409,29 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、向量文件存在；`validation/test_drift.py`；`scripts/gen_docs.py` 的 --check。
 
 **影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-024｜登录、账号与令牌界面有任务负责；模型适配与路由前移到 M1；幂等层与存入收据分开验收｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 P-H4、P-M1）与 ADR-023 的审核发现三处：
+
+1. 登录页（`w19-auth` 的登录部分）、设置“偏好”里的账号（修改登录密码、退出登录）、“访问令牌”分区（个人访问令牌、已登录设备）都没有任务的 design、步骤或验收认领。后端接口在 T025 已经交付。M1 的硬检查点要人“实际用一用”却进不去；扩展（T028）与 MCP（T016）没有地方创建令牌。
+2. 模型适配器 T029 与路由 T053 在 M3，而 T002（M1）、T007（M2）已经要调用模型。T018（M0）要证明“任何路径下不外发”，那时还没有调用模型的路径。
+3. T020（M1）的验收要“同一幂等键加同一载荷返回同一收据”，收据来自 `createIngestion`，而交付它的 T001 依赖 T020。
+
+**选项。** 登录与令牌界面：另开新任务，或并入已有任务。模型：在 T002、T007 里各写一个临时的模型调用，或把适配器与路由前移。幂等：T001 不依赖 T020，或把通用的幂等层与具体接口的收据分开验收。
+
+**决定。** 人在 2026-11-29 决定：登录与账号并入 T061，令牌与设备并入 T015，T029、T053 前移到 M1。
+
+- T061 加上登录页（与 `w19-auth` 的登录部分做截图比对；失败的提示不透露账号是否存在）与“偏好 → 账号”（修改登录密码、退出登录）。凭邀请码注册仍在 T055。
+- T015 加上设置的“访问令牌”分区：创建令牌（明文只显示一次）、列出与撤销令牌、列出与撤销已登录的设备；撤销后用它的请求得到 401。扩展与 MCP 用这里创建的令牌。
+- T029、T053 与 R029、R053 改到 M1。T029 提供替身模型（fake provider），其他任务的测试都走它，测试里不发出真实模型请求、不产生费用；真实模型测试（G5）仍要人签名的计费授权。T002、T007 增加对 T053 的依赖，模型调用一律先过隐私路由。
+- T020 的幂等层用只在测试里挂载的路由验收，不依赖具体接口；`createIngestion` 的“同键同载荷返回同一收据、同键不同载荷返回 409”归 T001。
+- `docs/01_PRD.md` 的里程碑表同步：R029、R053 从 M3 移到 M1。
+
+**代价。** M1 变大：多了登录页、账号与令牌界面、模型适配器、隐私路由与本机嵌入服务。`.ai/checkpoints.json` 里 M1 与 M3 的范围说明要由人同步改（这个文件只认人签名的提交）。
+
+**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 T001、T002、T007、T015、T020、T029、T053、T061 与对应需求的验收、步骤、设计页、接口、依赖或里程碑，`docs/01_PRD.md` 的里程碑表，以及生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md`。
+
+**测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、依赖满足 ADR-014、设计页与接口存在；`validation/test_drift.py`：PRD 的里程碑表与需求的里程碑一致；`scripts/gen_docs.py` 的 --check。
+
+**影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`docs/01_PRD.md`、`tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
