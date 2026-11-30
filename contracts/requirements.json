@@ -280,7 +280,7 @@
     ],
     "gate": "G5",
     "task_id": "T012",
-    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；评测集上的指标达到 docs/19 第 4 节的检索门槛（Recall@10、nDCG@10、MRR 与分语言下限，must_not_return 为零）。",
+    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；开发评测集（合成或有权使用的样本）上按 docs/19 第 4 节计算指标并记录基线，must_not_return 为零；Recall@10、nDCG@10、MRR 与分语言下限的门槛在人提供的评测集（T099 的发布评测，G5）上验收。",
     "status": "planned",
     "journeys": [
       "J06"
@@ -303,7 +303,7 @@
     ],
     "gate": "G5",
     "task_id": "T013",
-    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回；评测集上混合检索的 nDCG@10 显著高于只用关键词（配对 bootstrap 95% 置信区间下界大于 0，见 docs/19 第 4 节）。",
+    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回；开发评测集上记录混合检索与只用关键词的 nDCG@10 对比；“显著高于”（配对 bootstrap 95% 置信区间下界大于 0，见 docs/19 第 4 节）在人提供的评测集（T099 的发布评测，G5）上验收。",
     "status": "planned",
     "journeys": [
       "J06"
@@ -328,7 +328,7 @@
     ],
     "gate": "G5",
     "task_id": "T014",
-    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型；连接器离线时可以选只用允许云端的内容回答（answer_sources=remote_allowed_only），disabled 的内容从不进入回答；拒答与引用达到 docs/19 第 4 节的门槛。",
+    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型；连接器离线时可以选只用允许云端的内容回答（answer_sources=remote_allowed_only），disabled 的内容从不进入回答；开发评测集上记录拒答与引用指标；docs/19 第 4 节的门槛在人提供的评测集（T099 的发布评测，G5）上验收。",
     "status": "planned",
     "journeys": [
       "J06"
@@ -384,7 +384,7 @@
     ],
     "gate": "G4",
     "task_id": "T016",
-    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
+    "acceptance": "contracts/mcp-tools.json 列出的工具用 MCP 官方 SDK 的客户端经 stdio 全部调通（在人使用的桌面 MCP 客户端里实测归 T099 的发布验收）；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
     "status": "planned",
     "journeys": [
       "J07"
@@ -706,7 +706,7 @@
     "operation_ids": [],
     "gate": "G7",
     "task_id": "T030",
-    "acceptance": "主流程只用键盘可以完成；中文输入法组词时不触发快捷键；在 360、768、1440、2560 像素宽度与 200% 缩放下可用；性能基准按 docs/18 报告 p95。",
+    "acceptance": "主流程只用键盘可以完成；中文输入法组词时不触发快捷键（用组词事件自动化验收；真实输入法与真机由人在 T099 的发布验收里核对）；在 360、768、1440、2560 像素宽度与 200% 缩放下可用；性能基准按 docs/18 报告 p95。",
     "status": "planned",
     "journeys": [
       "J12"
@@ -844,7 +844,7 @@
     ],
     "gate": "G8",
     "task_id": "T036",
-    "acceptance": "在一台干净的境外云主机上按文档用 Docker Compose 部署成功：Caddy 提供 HTTPS，数据库不对外，worker 无入站端口；镜像与依赖锁定版本；升级与回滚各演练一次。",
+    "acceptance": "在一台干净的主机上（开发期用本机全新的虚拟机或容器环境，代理不部署到真实云主机）按文档用 Docker Compose 部署成功：Caddy 提供 HTTPS，数据库不对外，worker 无入站端口；镜像与依赖锁定版本；升级与回滚各演练一次；在真实境外云主机上的部署与回滚由人执行或授权，归 T099 的发布验收。",
     "status": "planned",
     "journeys": [],
     "decisions": [

@@ -435,3 +435,34 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、依赖满足 ADR-014、设计页与接口存在；`validation/test_drift.py`：PRD 的里程碑表与需求的里程碑一致；`scripts/gen_docs.py` 的 --check。
 
 **影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`design/pages.json`、`docs/01_PRD.md`、`docs/39_DESIGN_SYSTEM.md`、`tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-025｜开发期验收与发布验收分开；评测集由人提供；独立审计由 Codex 只读核对、人签名确认｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 P-H5、P-H6、P-H7）发现：
+
+1. 需要授权、真人或真实外部环境的条件写在单个任务的验收里，一旦受阻会沿依赖链扩散。T012、T013、T014 要在评测集上达到门槛；T007 的保真评测要有授权的真实网页；T016 要真实的 MCP 客户端；T030 要真实的输入法与真机；T036 要在境外云主机上部署，而代理被禁止部署。
+2. `docs/19_EVALUATION_DATA.md` 要求至少 100 条查询、20% 保留集、至少 50 篇有授权的真实网页，却没有任何任务负责这些语料。代理自己出题、标注、判分，检索门槛就成了自己给自己打分。
+3. T099 的“独立审计者（新的上下文、只读权限）”，代理开一个只读的子代理就能满足。
+
+**选项。** 一是保持原样，等人把这些条件一一补齐。二是把每个任务的验收分成两层：开发期验收决定任务是否完成；需要授权、真人或真实环境的部分作为发布验收，集中到 T099。
+
+**决定。** 取第二种。人在 2026-11-29 决定：独立审计由 Codex 只读核对、人签名确认。
+
+- 开发期验收决定任务是否完成，只用代理能在开发虚拟机里取得的证据。
+  - T012、T013、T014：在开发评测集（合成的或有权使用的样本）上计算并记录指标。T012 的 must_not_return 在开发期就必须为零。
+  - T016：用 MCP 官方 SDK 的客户端经 stdio 调通全部工具。
+  - T030：用组词事件自动化验收中文输入法。
+  - T036：在本机全新的虚拟机或容器环境里按文档部署，并演练升级与回滚。
+- 发布验收集中到 T099（M7），由人参与。
+  - G5 用人提供、并签名确认来源与标注的评测集：至少 100 条查询，含 20% 保留集；至少 50 篇有授权的真实网页。代理不出题、不标注、不判分。T012、T013、T014 的门槛，以及 T007 在真实网页上的保真评测，都在这里验收。
+  - 人核对：真实的桌面 MCP 客户端、真实中文输入法与真机、在真实境外云主机上按文档部署与回滚。
+- 独立审计：Codex 在新会话里只读核对原始证据，写出 `reports/evidence/independent-audit.json`，人核对后签名确认。代理自己开的子代理不算独立审计。
+- 需求的门禁（gate）不变。G5、G9 本来就只在 M7 出关时要求（ADR-017），里程碑出关不受发布验收影响。
+
+**代价。** M7 之前，检索、问答的质量门槛与几项真实环境检查都只有开发期的证据，要到发布前由人补齐语料、核对环境。
+
+**迁移方式。** 不涉及数据。改动的是 `tasks/BACKLOG.json` 与 `contracts/requirements.json` 里 T012、T013、T014、T016、T030、T036 与对应需求的验收，T007 与 T099 的步骤，T099 的验收，以及生成的 `tasks/TASKS.md`。
+
+**测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、任务图与里程碑；`scripts/gen_docs.py` 的 --check。
+
+**影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
