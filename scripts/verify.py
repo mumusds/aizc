@@ -11,7 +11,7 @@
     python scripts/verify.py --profile release     产品发布门禁；应用实现并通过全部门禁之前一定是 BLOCKED
 
 结果状态：PASS 全部通过；FAIL 有失败；PARTIAL 有用例被跳过（缺依赖），不算通过；NOT_RUN 一个用例都没跑成。
-结果写到 reports/runtime/<run_id>/（与 goal.md 的证据目录一致，不进版本库）。
+结果写到 reports/runtime/<run_id>/（与 goal.md 的原始日志目录一致，不进版本库）；入库的证据摘要在 reports/evidence/（ADR-017）。
 这些档位验证的是规格与原型本身，不代表产品完成。release 档不会因为前六档通过而放行。
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
 PROFILES = {
-    'docs': ['validation/test_contracts.py', 'validation/test_drift.py'],
+    'docs': ['validation/test_contracts.py', 'validation/test_drift.py', 'validation/test_approvals.py', 'validation/test_guardrails.py'],
     'reference': ['validation/test_reference.py', 'validation/test_reference_v2.py', 'validation/test_http_probe.py',
                   'validation/test_vault.py', 'validation/test_connector.py'],
     'design': ['validation/test_design.py'],
@@ -40,6 +40,12 @@ PROFILES = {
 EXIT = {'PASS': 0, 'FAIL': 1, 'BLOCKED': 2, 'PARTIAL': 3, 'NOT_RUN': 3}
 SKIP_DIRS = {'.git', '__pycache__', 'node_modules', '.pytest_cache', '.claude',  # .claude 是本机编程代理的配置，不属于开发包
              'dist', '.mypy_cache', '.ruff_cache'}  # 构建产物与工具缓存，不进版本库（ADR-014）
+# 产品工程、构建配置与随每轮前进的代理状态不属于开发包，不进清单（ADR-017）：否则每个任务都改清单，并行的工作分支必然冲突。
+PRODUCT_DIRS = {'backend', 'frontend', 'extension', 'tests', '.github'}
+PRODUCT_FILES = {'package.json', 'package-lock.json', 'pyproject.toml', 'uv.lock', 'eslint.config.mjs', '.prettierrc.json', '.npmrc', '.nvmrc',
+                 '.python-version', '.ai/state.json'}
+# 人掌握的设置由 scripts/approvals.py 按签名核验（ADR-018），不进清单：否则人签名批准还要重新生成清单。
+AUTHORITY_FILES = {'.ai/approvals.json', '.ai/approvers', '.ai/budget.json', '.ai/checkpoints.json'}
 
 
 def write(path: Path, obj) -> None:
@@ -48,13 +54,15 @@ def write(path: Path, obj) -> None:
 
 
 def manifest_files() -> list[Path]:
-    """清单覆盖开发包的全部文件，不含清单自身、运行时产生的报告与缓存。"""
+    """清单覆盖开发包的全部文件，不含清单自身、运行时产生的报告与证据摘要、缓存、产品工程与代理状态。"""
     out = []
     for p in sorted(R.rglob('*')):
         rel = p.relative_to(R)
         if not p.is_file() or rel.as_posix() == 'MANIFEST.json':
             continue
         if SKIP_DIRS & set(rel.parts) or rel.parts[0].startswith('.venv'):
+            continue
+        if rel.parts[0] in PRODUCT_DIRS or rel.as_posix() in PRODUCT_FILES | AUTHORITY_FILES:
             continue
         if rel.parts[0] == 'reports' and not rel.as_posix().startswith(('reports/v1-2026-09-14/', 'reports/v2-2026-11-23/', 'reports/v2.1-2026-11-24/')):
             continue
@@ -79,6 +87,20 @@ def check_manifest() -> dict:
     return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed}
 
 
+def classify(returncode: int, counts: dict) -> str:
+    """一档的结果。pytest 非零退出（中断、内部错误）一律不算通过，哪怕已写出的用例都通过（PR #7 审核 R4-02）。"""
+    passed = counts['tests'] - counts['failures'] - counts['errors'] - counts['skipped']
+    if returncode == 5:  # pytest：没有收集到用例
+        return 'NOT_RUN'
+    if returncode != 0 or counts['failures'] or counts['errors']:  # 包括没写出 junit 的内部错误与参数错误（收口复核 C-04）
+        return 'FAIL'
+    if not counts['tests'] or passed == 0:
+        return 'NOT_RUN'
+    if counts['skipped']:
+        return 'PARTIAL'
+    return 'PASS'
+
+
 def run_pytest(profile: str, out: Path) -> dict:
     junit = out / f'junit-{profile}.xml'
     command = [sys.executable, '-m', 'pytest', *PROFILES[profile], '-q', '-p', 'no:cacheprovider', '-W', 'ignore', f'--junitxml={junit}']
@@ -90,16 +112,10 @@ def run_pytest(profile: str, out: Path) -> dict:
         suite = suite if suite.tag == 'testsuite' else suite.find('testsuite')
         counts = {k: int(suite.get(k, 0)) for k in counts}
     passed = counts['tests'] - counts['failures'] - counts['errors'] - counts['skipped']
-    if proc.returncode != 0 and (counts['failures'] or counts['errors'] or not counts['tests']):
-        status = 'FAIL'
-    elif passed == 0:
-        status = 'NOT_RUN'
-    elif counts['skipped']:
-        status = 'PARTIAL'
-    else:
-        status = 'PASS'
+    status = classify(proc.returncode, counts)
     tail = '\n'.join(proc.stdout.strip().splitlines()[-6:])
-    return {'status': status, 'passed': passed, **counts, 'command': command, 'log': f'pytest-{profile}.log', 'tail': tail}
+    return {'status': status, 'passed': passed, **counts, 'returncode': proc.returncode, 'command': command,
+            'log': f'pytest-{profile}.log', 'tail': tail}
 
 
 def main() -> int:

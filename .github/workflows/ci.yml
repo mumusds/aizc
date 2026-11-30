@@ -1,0 +1,141 @@
+# 门禁 CI（T062、T032，docs/40 第 7 节，ADR-017、ADR-018）。
+# 第一步是规格验证（G0：docs、reference、design 三档），其余作业等它通过；然后核对改合同必须写 ADR、授权内容只认人签名的提交。
+# 门禁由 scripts/run_gates.py 按 quality/gates.json 执行与判定，原始结果作为构件保存 30 天。
+# prototype 档要浏览器、约 6 分钟，留在开发虚拟机与发布前跑；G4、G5、G7、G8、G9 的测试目录建起来以后再接进来。
+# 第三方 Action 固定到提交号，版本发布满两周（与 uv 的 exclude-newer 同一原则）。
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.12.19"
+
+jobs:
+  spec:
+    name: G0 规格、合同与授权
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # 授权核验与合同检查要完整历史
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc # design 档用 Node 跑命令核心的向量
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: 规格验证环境
+        run: |
+          uv venv .venv-docs --python 3.12
+          uv pip install --python .venv-docs/bin/python -r validation/requirements.txt
+      - name: G0 docs、reference、design
+        env:
+          ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
+        run: .venv-docs/bin/python scripts/run_gates.py --gates G0 --run-id ci-g0
+      - name: 文件清单
+        run: .venv-docs/bin/python scripts/verify.py --profile manifest
+      - name: 改合同必须写 ADR
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: .venv-docs/bin/python scripts/check_contract_adr.py --base "$BASE"
+      - name: 授权内容只认人签名的提交
+        env:
+          ZC_APPROVER_FINGERPRINTS: ${{ vars.ZC_APPROVER_FINGERPRINTS }}
+        run: .venv-docs/bin/python scripts/approvals.py
+      - name: 检查点状态
+        run: .venv-docs/bin/python scripts/checkpoint.py --summary
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-spec
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn
+
+  app:
+    name: G1 构建与前端测试，G2 单元与契约
+    needs: spec # 规格三档先过，失败时后面的作业不跑
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: npm ci
+      - run: uv sync --frozen
+      - name: G1 与 G2
+        run: python3 scripts/run_gates.py --gates G1,G2 --run-id ci-g1-g2
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-app
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn
+
+  db:
+    name: G3 PostgreSQL 17 与 G6 安全
+    needs: spec
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        # pgvector 的 pg17 镜像，与开发虚拟机的 tv-pg17 是同一个摘要；密码只用于这个一次性容器
+        image: pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_PASSWORD: dev
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TECHVAULT_TEST_DATABASE_URL: postgresql://postgres:dev@127.0.0.1:55432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --frozen
+      - name: 规格验证环境
+        run: |
+          uv venv .venv-docs --python 3.12
+          uv pip install --python .venv-docs/bin/python -r validation/requirements.txt
+      - name: G3 与 G6
+        run: .venv-docs/bin/python scripts/run_gates.py --gates G3,G6 --run-id ci-g3-g6
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-db
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn

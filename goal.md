@@ -76,7 +76,7 @@ python scripts/verify.py --profile db        # 需要 PostgreSQL 17 加 pgvector
 5. 有没有为了让测试通过而改测试、删断言、降阈值、加跳过？
 6. 有没有顺手做了任务没要求的功能？（有就回退，想法写进 `tasks/IDEAS.md`）
 
-**检查点。** 一个里程碑的任务全部完成后，运行 `.ai/checkpoints.json` 里它的退出条件，写里程碑报告。标为 hard 的检查点（默认 M1、M4、M7）必须停下，等人在文件里填上批准时间再继续。不得自己填。
+**检查点。** 一个里程碑的任务全部完成后，运行 `.ai/checkpoints.json` 里它的退出条件，写里程碑报告。标为 hard 的检查点（默认 M1、M4、M7）必须停下，等人在文件里填上批准时间再继续。不得自己填。批准、授权、预算与检查点设置只在人签名的提交里有效，由 `scripts/approvals.py` 核验（ADR-018）。
 
 **CI 护栏。** 流水线第一步是 docs、reference、design 三档验证；合同文件有改动而 `docs/26_ADR.md` 没有改动时流水线失败。
 
@@ -120,6 +120,8 @@ python scripts/verify.py --profile db        # 需要 PostgreSQL 17 加 pgvector
 ## 证据
 
 每一轮在 `reports/runtime/<run_id>/` 记录：命令、开始与结束时间（UTC）、退出码、提交号与工作区是否干净、运行环境、用例数与跳过数、日志路径与哈希、截图或跟踪（适用时）、偏航自检的答案、发现与修复。敏感内容脱敏，不写密钥。缺失的证据写 NOT_RUN，不猜。
+
+`reports/runtime/` 放原始日志，不进版本库。每个任务、里程碑报告与独立审计的摘要放在 `reports/evidence/` 并随提交入库：任务写 `reports/evidence/<任务号>/README.md`，里程碑写 `reports/evidence/milestone-M?.md`，审计写 `reports/evidence/independent-audit.json`；摘要列出它引用的原始日志的 SHA-256（ADR-017）。
 
 ## 恢复时的提示词
 

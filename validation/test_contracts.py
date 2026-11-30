@@ -1,6 +1,8 @@
 """合同、示例、需求、任务、文案目录之间的静态一致性检查。建表脚本在这里只做静态检查，真实执行见 test_database_live.py。"""
+import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,9 @@ import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 
 R = Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location('approvals', R / 'scripts/approvals.py')
+APPROVALS = sys.modules.setdefault('approvals', importlib.util.module_from_spec(_spec))
+_spec.loader.exec_module(APPROVALS)
 
 
 def read(path):
@@ -329,16 +334,25 @@ def test_task_graph():
     assert set(TASKS['T099']['requirements']) == {r['id'] for r in REQS}
 
 
+def test_task_acceptance_is_the_requirement_acceptance():
+    """需求与任务的验收逐字相同：代理拿到的完成标准就是机器合同里的那一份（ADR-020，PR #7 审核 R3-10）。"""
+    for r in REQS:
+        assert TASKS[r['task_id']]['acceptance'] == r['acceptance'], (r['id'], r['task_id'])
+
+
 def test_checkpoints_and_agent_state():
     cp = load('.ai/checkpoints.json')
     assert [m['id'] for m in cp['milestones']] == ['M0', 'M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7']
-    assert {m['id'] for m in cp['milestones'] if m['checkpoint'] == 'hard'} == {'M1', 'M4', 'M7'}
-    assert all(m['approved_at'] is None and m['approved_by'] is None for m in cp['milestones']), '批准只能由人填写'
+    # 人可以把 soft 改成 hard，默认的三个硬检查点不能少（改动要人签名，ADR-018）
+    assert {'M1', 'M4', 'M7'} <= {m['id'] for m in cp['milestones'] if m['checkpoint'] == 'hard'}
+    assert all(m['checkpoint'] in {'hard', 'soft'} for m in cp['milestones'])
     assert set(TASKS[t]['milestone'] for t in TASKS) == {m['id'] for m in cp['milestones']}
     approvals = load('.ai/approvals.json')
-    # merge_to_main 是人掌握的合并开关，人可以打开（ADR-015）；其余授权默认全部为否
-    assert isinstance(approvals['merge_to_main'], bool)
-    assert all(v is False for k, v in approvals.items() if k not in {'notes', 'merge_to_main'})
+    assert set(approvals) == {'production_changes', 'public_deployment', 'extra_billable_test_api_calls',
+                              'external_private_content_transfer', 'merge_to_main', 'notes'}
+    # 批准与授权只认人签名的提交；未配置签名人时，除 merge_to_main（ADR-015）外都必须为否、检查点不能批准（ADR-018）
+    report = APPROVALS.check(R)
+    assert report.violations == [], report.violations
     # 代理状态必须与任务表一致，而不是停在开发包交付时的样子（ADR-014）
     state = load('.ai/state.json')
     done = sorted(t for t in TASKS if TASKS[t]['status'] == 'done')
@@ -351,6 +365,39 @@ def test_checkpoints_and_agent_state():
         current = state['current_task']
         assert current in TASKS and current not in done, current
         assert all(TASKS[d]['status'] == 'done' for d in TASKS[current]['depends_on']), current
+
+
+def test_each_milestone_names_the_gates_it_must_pass():
+    """里程碑出关的门禁写在检查点里，不从需求的发布门禁推导；只有发布候选要求真实模型与独立审计（ADR-017）。"""
+    milestones = load('.ai/checkpoints.json')['milestones']
+    every = [f'G{i}' for i in range(10)]
+    for m in milestones:
+        assert m['gates'] == sorted(set(m['gates']), key=every.index) and set(m['gates']) <= set(every), m['id']
+        assert {'G0', 'G1', 'G2', 'G3', 'G6'} <= set(m['gates']), m['id']
+        assert '本里程碑 gates 列出的门禁在当前提交上真实通过' in m['exit_criteria'], m['id']
+        assert f"里程碑报告写入 reports/evidence/milestone-{m['id']}.md" in m['exit_criteria'], m['id']
+    for earlier, later in zip(milestones, milestones[1:]):
+        assert set(earlier['gates']) <= set(later['gates']), later['id']
+    assert milestones[-1]['gates'] == every
+    assert all({'G5', 'G9'}.isdisjoint(m['gates']) for m in milestones[:-1])
+
+
+def test_gate_commands_run_in_this_repository():
+    """门禁命令用仓库约定的解释器（系统里不一定有 python），pytest 把警告当错误（ADR-017）。"""
+    for gate in load('quality/gates.json')['gates']:
+        assert gate['commands'], gate['id']
+        for command in gate['commands']:
+            assert command[0] in {'.venv-docs/bin/python', 'uv', 'npm'}, (gate['id'], command)
+            if command[0] == 'uv':
+                assert command[:4] == ['uv', 'run', '--frozen', 'python'], (gate['id'], command)
+            if 'pytest' in command:
+                assert command[-2:] == ['-W', 'error'], (gate['id'], command)
+    g1 = next(g for g in load('quality/gates.json')['gates'] if g['id'] == 'G1')
+    # 前端那一份向量实现的测试分工作区跑：合在一起时，一个工作区一个用例都没跑也看不出来（PR #7 审核 R4-03）
+    workspaces = json.loads((R / 'package.json').read_text(encoding='utf-8'))['workspaces']
+    for ws in workspaces:
+        assert ['npm', 'test', '--workspace', ws] in g1['commands'], ws
+    assert ['npm', 'test'] not in g1['commands']
 
 
 def test_production_is_not_claimed():
@@ -459,7 +506,7 @@ def test_markdown_local_links():
 def test_paths_mentioned_in_docs_exist():
     """文档与规则文件里用反引号写出的仓库内路径都必须存在。"""
     roots = ('contracts/', 'database/', 'design/', 'docs/', 'fixtures/', 'validation/', 'connector/', 'prompts/', 'ops/', 'tasks/', 'quality/', 'scripts/', '.ai/')
-    future = {'scripts/checkpoint.py', 'scripts/audit_release.py', 'ops/secrets/', 'ops/.env', 'reports/runtime/independent-audit.json'}
+    future = {'scripts/checkpoint.py', 'scripts/audit_release.py', 'ops/secrets/', 'ops/.env', 'reports/evidence/independent-audit.json'}
     missing = []
     for p in list((R / 'docs').glob('*.md')) + [R / n for n in ('README.md', 'START_HERE.md', 'goal.md', 'AGENTS.md')] + list(R.glob('*/README.md')):
         for name in re.findall(r'`([A-Za-z0-9_./\-一-鿿 ]+)`', p.read_text(encoding='utf-8')):

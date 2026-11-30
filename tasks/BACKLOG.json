@@ -1014,8 +1014,8 @@
     "requirements": [
       "R032"
     ],
-    "status": "planned",
-    "acceptance": "quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过；release 档在产品完成前保持 BLOCKED。",
+    "status": "done",
+    "acceptance": "quality/gates.json 的 G0–G9 各登记了真实命令，由门禁执行器 scripts/run_gates.py 判定：缺测试目录或入口、没有用例、有跳过、未运行、没有人签名授权的真实模型门禁，都判为未通过。各门禁的测试入口由负责该能力的任务建立（G4：T061；G5：T029；G7：T030；G8：T021；G9：T099），建立之前对应门禁是 NOT_RUN，挡住列了它的里程碑出关。release 档在产品完成前保持 BLOCKED。",
     "reads": [
       "docs/18_TEST_PLAN.md",
       "docs/20_DEVELOPMENT_GUIDE.md"
@@ -1025,8 +1025,9 @@
     "design": [],
     "journeys": [],
     "steps": [
-      "建立 tests/unit、contract、integration、e2e、security、evaluation、performance、operations 目录与真实入口命令。",
-      "每个门禁的结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数。",
+      "实现门禁执行器 scripts/run_gates.py：按 quality/gates.json 执行，缺入口、没有用例、有跳过、未运行、没有签名授权的真实模型门禁都判为未通过（ADR-020）。",
+      "每个门禁的结果写入 reports/runtime/<run_id>/，含命令、退出码、提交号、用例数与跳过数；里程碑出关时写入 reports/evidence/milestone-M?.gates.json。",
+      "各门禁的测试入口由负责该能力的任务建立并接入 CI：G4 归 T061，G5 归 T029，G7 归 T030，G8 归 T021，G9 归 T099。",
       "禁止在门禁脚本里出现无条件成功的分支；为此写一个自检测试。"
     ]
   },
@@ -2011,7 +2012,7 @@
     "requirements": [
       "R062"
     ],
-    "status": "planned",
+    "status": "done",
     "acceptance": "CI 的第一步运行 scripts/verify.py 的 docs、reference、design 三档并全部通过；任何对 contracts/ 的修改都必须同时更新 decisions.json 或 ADR，否则 CI 失败；.ai/checkpoints.json 规定的硬检查点会让代理停下等待人确认。",
     "reads": [
       "docs/40_AUTONOMOUS_DEV_VM.md",
@@ -2173,8 +2174,8 @@
     "journeys": [],
     "steps": [
       "冻结候选提交。",
-      "连续三轮完整门禁，证据入 reports/runtime。",
-      "独立审计并出具 reports/runtime/independent-audit.json。",
+      "连续三轮完整门禁，证据摘要入 reports/evidence，原始日志在 reports/runtime。",
+      "独立审计并出具 reports/evidence/independent-audit.json。",
       "写发布说明与已知限制；等待人决定是否部署。"
     ]
   }

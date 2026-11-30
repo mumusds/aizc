@@ -1,0 +1,22 @@
+# 动护栏、合同与授权的改动要仓库所有者审批（审核报告 A2，docs/reviews/2026-11-29-plan-config-autonomy-review.md）。
+# 在规则集里打开“需要代码所有者审批”之后才生效（私有仓库要 GitHub Pro）。
+# 代理还在用所有者的账号时这个文件不起作用：PR 作者不会被请求审批自己的 PR。代理改用独立账号后，这里写人的账号。
+# .ai/state.json 由代理每轮更新，不在这里（PR #7 审核 R09）。
+/.ai/approvals.json         @mumusds
+/.ai/approvers              @mumusds
+/.ai/budget.json            @mumusds
+/.ai/checkpoints.json       @mumusds
+/.claude/                   @mumusds
+/.github/                   @mumusds
+/.mcp.json                  @mumusds
+/AGENTS.md                  @mumusds
+/CLAUDE.md                  @mumusds
+/goal.md                    @mumusds
+/contracts/                 @mumusds
+/database/001_initial.sql   @mumusds
+/database/roles.example.sql @mumusds
+/design/tokens.css          @mumusds
+/docs/26_ADR.md             @mumusds
+/quality/                   @mumusds
+/scripts/                   @mumusds
+/validation/                @mumusds

@@ -1,0 +1,1391 @@
+"""T062 的护栏：改合同必须写 ADR（scripts/check_contract_adr.py），里程碑检查点让代理在该停的地方停下（scripts/checkpoint.py）。"""
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+R = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, R / f'scripts/{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+adr_check = load('check_contract_adr')
+checkpoint = load('checkpoint')
+gates_runner = load('run_gates')
+
+ADR_TEXT = '# ADR\n\n## ADR-001｜甲｜接受\n\n正文。\n\n<!-- BEGIN:decisions -->\n| D01 | 旧 |\n<!-- END:decisions -->\n'
+
+
+# ---------------------------------------------------------------- 改合同必须写 ADR
+
+
+@pytest.fixture
+def repo(tmp_path):
+    if not shutil.which('git'):
+        pytest.fail('需要 git')
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': str(tmp_path / 'gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def git(*args):
+        return subprocess.run(['git', *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(rel, text):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding='utf-8')
+
+    def commit(msg):
+        git('add', '-A')
+        git('commit', '-q', '-m', msg)
+        return git('rev-parse', 'HEAD')
+
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 't')
+    git('config', 'user.email', 't@example.invalid')
+    write('docs/26_ADR.md', ADR_TEXT)
+    write('contracts/enums.json', '{}\n')
+    write('database/001_initial.sql', 'CREATE TABLE a();\n')
+    write('design/tokens.css', ':root{}\n')
+    write('backend/app.py', 'x = 1\n')
+    base = commit('baseline')
+    old_env = os.environ.copy()
+    os.environ.update(env)
+    yield SimpleNamespace(path=tmp_path, write=write, commit=commit, base=base,
+                          check=lambda: adr_check.violations(tmp_path, base))
+    os.environ.clear()
+    os.environ.update(old_env)
+
+
+@pytest.mark.parametrize('path', ['contracts/enums.json', 'database/001_initial.sql', 'design/tokens.css'])
+def test_contract_change_without_adr_fails(repo, path):
+    repo.write(path, '变了\n')
+    repo.commit('change contract')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check())
+
+
+def test_contract_change_with_a_new_adr_passes(repo):
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT + '\n## ADR-002｜乙｜接受\n\n原因。\n')
+    repo.commit('ADR-002')
+    assert repo.check() == []
+
+
+def test_regenerated_table_alone_is_not_an_adr(repo):
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT.replace('| D01 | 旧 |', '| D01 | 新 |\n| D02 | 加 |'))
+    repo.commit('only the generated block')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check())
+
+
+def test_existing_adr_text_cannot_be_edited(repo):
+    repo.write('docs/26_ADR.md', ADR_TEXT.replace('正文。', '改写过的正文。') + '\n## ADR-002｜乙｜接受\n')
+    repo.commit('rewrite history')
+    assert any('只追加' in v for v in repo.check())
+
+
+@pytest.mark.parametrize('appended', [
+    '\n## ADR-001｜甲｜接受\n\n重复的编号。\n',   # 已有编号
+    '\n## ADR-002\n',                              # 没有标题与状态
+    '\n## ADR-002｜乙｜接受\n',                     # 没有正文
+    '\n## ADR-002｜乙｜接受\n\n<!-- TODO -->\n',      # 正文只有 HTML 注释（R3-08）
+    '\n## ADR-002｜ ｜接受\n\n有正文。\n',            # 标题只有空白
+])
+def test_a_contract_change_needs_a_real_new_record(repo, appended):
+    """重复编号、空标题、没有正文都不算新的决定记录（PR #7 审核 R06）。"""
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT + appended)
+    repo.commit('fake ADR')
+    assert repo.check(), appended
+
+
+@pytest.mark.parametrize('appended', [
+    '\n```markdown\n## ADR-002｜示例｜接受\n\n示例正文。\n```\n',      # 代码块里的格式示例
+    '\n~~~\n## ADR-002｜示例｜接受\n\n示例正文。\n~~~\n',
+    '\n<!--\n## ADR-002｜注释｜接受\n\n注释里的正文。\n-->\n',          # HTML 注释
+    '\n    ## ADR-002｜缩进代码｜接受\n\n    缩进代码块。\n',             # 缩进代码块
+])
+def test_examples_and_comments_are_not_records(repo, appended):
+    """只有渲染出来的二级标题才算决定记录（PR #7 审核 R2-07）。"""
+    repo.write('contracts/enums.json', '{"a": 1}\n')
+    repo.write('docs/26_ADR.md', ADR_TEXT + appended)
+    repo.commit('example only')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check()), appended
+
+
+def test_inserting_into_an_old_record_is_not_appending(repo):
+    """往已有记录中间插入段落也是改写历史（PR #7 审核 R06）。"""
+    repo.write('docs/26_ADR.md', ADR_TEXT.replace('正文。\n', '正文。\n\n补一段新理由。\n') + '\n## ADR-002｜乙｜接受\n\n原因。\n')
+    repo.commit('insert into ADR-001')
+    assert any('只追加' in v for v in repo.check())
+
+
+def test_contract_paths_with_non_ascii_names_are_seen(repo):
+    """git 默认给中文路径加引号，检查不能因此漏掉合同文件（PR #7 审核 R07）。"""
+    repo.write('contracts/vectors/中文向量.json', '{}\n')
+    repo.commit('add a contract file with a Chinese name')
+    assert any('没有在 docs/26_ADR.md 追加决定记录' in v for v in repo.check())
+
+
+def test_product_code_needs_no_adr(repo):
+    repo.write('backend/app.py', 'x = 2\n')
+    repo.commit('code')
+    assert repo.check() == []
+
+
+# ---------------------------------------------------------------- 门禁执行器（T032）
+
+
+@pytest.mark.parametrize('kind,exit_code,counts,verify_status,want', [
+    ('pytest', 1, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, None, 'FAIL'),
+    ('pytest', 0, None, None, 'FAIL'),                                            # 没有 junit：不当作通过
+    ('pytest', 0, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, None, 'FAIL'),
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 3}, None, 'FAIL'),  # 全部跳过
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 1}, None, 'FAIL'),  # 有跳过
+    ('pytest', 0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, None, 'PASS'),
+    ('verify', 0, None, 'PARTIAL', 'FAIL'),
+    ('verify', 0, None, 'NOT_RUN', 'FAIL'),
+    ('verify', 0, None, None, 'FAIL'),
+    ('verify', 0, None, 'PASS', 'PASS'),
+    ('node-test', 0, None, None, 'FAIL'),                                         # 没有用例报告（R2-03）
+    ('node-test', 0, {'tests': 0}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 4, 'skipped': 1}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, None, 'FAIL'),  # junit 里有失败（R3-05）
+    ('node-test', 0, {'tests': 3, 'failures': 0, 'errors': 1, 'skipped': 0}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 1}, None, 'FAIL'),  # R7-03
+    ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0}, None, 'PASS'),
+    ('node-test', 0, {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 0, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0}}, None, 'FAIL'),  # 空 describe（C-01）
+    ('node-test', 0, {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 0, 'skipped': 1, 'todo': 0}}, None, 'FAIL'),  # 父用例跳过（C-01）
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 1, 'skipped': 0, 'todo': 0}}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 1}}, None, 'FAIL'),
+    ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 4, 'fail': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0}}, None, 'PASS'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0,
+                      'summary': {'tests': 2, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}}, None, 'FAIL'),
+    ('check', 2, None, None, 'FAIL'),
+    ('check', 0, None, None, 'PASS'),
+])
+def test_gate_judgement_has_no_unconditional_pass(kind, exit_code, counts, verify_status, want):
+    assert gates_runner.judge(kind, exit_code, counts, verify_status)[0] == want
+
+
+verify_script = load('verify')
+
+
+@pytest.mark.parametrize('returncode,counts,want', [
+    (0, {'tests': 5, 'failures': 0, 'errors': 0, 'skipped': 0}, 'PASS'),
+    (2, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 中途中断，已写出的用例都通过（R4-02）
+    (3, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),
+    (1, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, 'FAIL'),
+    (5, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'NOT_RUN'),
+    (3, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 内部错误，没写出 junit（收口复核 C-04）
+    (4, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'FAIL'),  # 参数错误
+    (0, {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}, 'NOT_RUN'),
+    (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 3}, 'NOT_RUN'),
+    (0, {'tests': 3, 'failures': 0, 'errors': 0, 'skipped': 1}, 'PARTIAL'),
+])
+def test_verify_counts_an_interrupted_pytest_as_failed(returncode, counts, want):
+    assert verify_script.classify(returncode, counts) == want
+
+
+@pytest.mark.parametrize('argv,kind', [
+    (['npm', 'test'], 'node-test'),
+    (['npm', 'run', 'test:e2e'], 'node-test'),
+    (['npm', 'run', 'test:quality'], 'node-test'),
+    (['npm', 'run', 'check'], 'check'),
+    (['uv', 'run', '--frozen', 'python', '-m', 'pytest', 'tests/unit'], 'pytest'),
+    (['.venv-docs/bin/python', 'scripts/verify.py', '--profile', 'docs'], 'verify'),
+])
+def test_test_entry_points_are_judged_as_tests(argv, kind):
+    """G4、G7 的 npm 测试入口也要用例报告，不能只看退出码（PR #7 审核 R2-03）。"""
+    assert gates_runner.kind_of(argv) == kind
+
+
+NODE_JUNIT = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="t/empty.test.mjs" classname="test" file="/w/t/empty.test.mjs"/>
+	<testcase name="a" classname="test" file="/w/t/real.test.mjs"/>
+	<testcase name="s" classname="test" file="/w/t/real.test.mjs"><skipped type="skipped" message="true"/></testcase>
+	<testsuite name="group" tests="2" failures="1" errors="0" skipped="0">
+		<testcase name="x" classname="group" file="/w/t/real.test.mjs"/>
+		<testcase name="y" classname="group" file="/w/t/real.test.mjs"><failure type="testCodeFailure" message="x"/></testcase>
+	</testsuite>
+	<!-- tests 5 -->
+	<!-- suites 1 -->
+	<!-- pass 3 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 1 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 12.5 -->
+</testsuites>
+"""
+
+
+def test_node_junit_counts_every_case_and_flags_files_without_cases(tmp_path):
+    """Node 的 junit 把顶层用例直接放在 testsuites 下；没注册用例的文件以文件路径为名单独成一例（R7-03）。"""
+    report = tmp_path / 'junit.xml'
+    report.write_text(NODE_JUNIT, encoding='utf-8')
+    assert gates_runner.case_counts(report) == {'tests': 4, 'failures': 1, 'errors': 0, 'skipped': 1, 'file_only': 1,
+                                                'summary': {'tests': 5, 'fail': 1, 'cancelled': 0, 'skipped': 1, 'todo': 0}}
+    # 别的运行器（Playwright）的 junit 没有 Node 的汇总
+    report.write_text('<testsuites><testsuite name="e2e"><testcase name="opens" classname="a.spec.ts"/></testsuite></testsuites>',
+                      encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] is None
+    # 汇总不完整：缺的计数是 None，不是 0（R1-06）
+    report.write_text('<testsuites><testcase name="a" file="/w/a.test.mjs"/><!-- tests 1 --></testsuites>', encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] == {'tests': 1, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}
+    report.write_text('<testsuites><testcase name="a" file="/w/a.test.mjs"/><!-- suites 1 --><!-- pass 0 --></testsuites>', encoding='utf-8')
+    assert gates_runner.case_counts(report)['summary'] == {'tests': None, 'fail': None, 'cancelled': None, 'skipped': None, 'todo': None}
+
+
+REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('adds', () => assert.equal(1 + 1, 2));\n"
+
+
+@pytest.mark.parametrize('files,want', [
+    ({'only_imports.test.mjs': 'export const x = 1;\n'}, 'FAIL'),                                  # 只加载、没注册用例
+    ({'only_imports.test.mjs': 'export const x = 1;\n', 'real.test.mjs': REAL_NODE_TEST}, 'FAIL'),  # 混进一个空文件
+    ({'empty_suite.test.mjs': "import { describe } from 'node:test';\n\ndescribe('vectors', () => {});\n"}, 'FAIL'),  # C-01
+    ({'parent_skip.test.mjs': "import test from 'node:test';\n\ntest('parent', async (t) => {\n  await t.test('child', () => {});\n"
+                              "  t.skip();\n});\n"}, 'FAIL'),                                     # 父用例跳过（C-01）
+    ({'real.test.mjs': REAL_NODE_TEST}, 'PASS'),
+])
+def test_node_tests_count_registered_cases_not_loaded_files(tmp_path, files, want):
+    """Node 把没有注册用例的测试文件本身算作一个通过的用例；G1 只认真正注册的用例（R7-03）。"""
+    ws = tmp_path / 'ws'
+    (ws / 't').mkdir(parents=True)
+    (ws / 'package.json').write_text(json.dumps({'name': 'ws', 'private': True, 'scripts': {'test': 'node --test "t/*.test.mjs"'}}),
+                                     encoding='utf-8')
+    for name, body in files.items():
+        (ws / 't' / name).write_text(body, encoding='utf-8')
+    (ws / 'out').mkdir()
+    result = gates_runner.run_command(ws, ['npm', 'test'], ws / 'out', 'g1', 'node', timeout=300)
+    assert result['status'] == want, result
+    if want == 'PASS':
+        assert result['counts']['tests'] == 1 and result['counts']['file_only'] == 0 and result['counts']['summary']['tests'] == 1
+
+
+@pytest.fixture
+def gate_world(tmp_path):
+    (tmp_path / 'ok').mkdir()
+    (tmp_path / 'ok/test_ok.py').write_text('def test_ok():\n    assert 1 + 1 == 2\n', encoding='utf-8')
+    (tmp_path / 'skipped').mkdir()
+    (tmp_path / 'skipped/test_skip.py').write_text('import pytest\n\n\n@pytest.mark.skip(reason="x")\ndef test_skip():\n    pass\n',
+                                                   encoding='utf-8')
+    (tmp_path / 'empty').mkdir()
+    (tmp_path / 'empty/README.md').write_text('没有用例\n', encoding='utf-8')
+    py = [sys.executable, '-m', 'pytest']
+    marker = [sys.executable, '-c', 'open("live-ran", "w").write("x")']
+    gates = {'gates': [
+        {'id': 'G2', 'commands': [py + ['ok', '-q']], 'required_paths': ['ok'], 'requires_live': False},
+        {'id': 'G3', 'commands': [py + ['skipped', '-q']], 'required_paths': ['skipped'], 'requires_live': False},
+        {'id': 'G4', 'commands': [py + ['empty', '-q']], 'required_paths': ['empty'], 'requires_live': False},
+        {'id': 'G5', 'commands': [marker], 'required_paths': ['ok'], 'requires_live': True},
+        {'id': 'G6', 'commands': [py + ['missing', '-q']], 'required_paths': ['missing'], 'requires_live': False},
+        {'id': 'G7', 'commands': [py + ['ok', '-q'], [sys.executable, '-c', 'raise SystemExit(3)']], 'required_paths': ['ok'],
+         'requires_live': False},
+    ]}
+    (tmp_path / 'quality').mkdir()
+    (tmp_path / 'quality/gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    return tmp_path
+
+
+def billable(on):
+    return SimpleNamespace(approvals={'extra_billable_test_api_calls': on})
+
+
+@pytest.fixture
+def main_as_committed(monkeypatch):
+    """这些用例没有签名密钥：main 上的授权按提交里的原值算。签名核验由 test_approvals.py 用真实密钥演练（C-02）。"""
+    def check_at(root, rev=None):
+        assert rev is not None, '只替换对 main 的核验'
+        shown = subprocess.run(['git', 'show', f'{rev}:.ai/approvals.json'], cwd=root, capture_output=True, text=True)
+        return SimpleNamespace(violations=[], approvals=json.loads(shown.stdout) if shown.returncode == 0 else {})
+    monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
+
+
+def push_to_main(git, origin, base, name):
+    """另一台机器（独立克隆）往 origin 的 main 推一个提交。"""
+    other = base / name
+    git('clone', '-q', str(origin), str(other))
+    other_git = git_repo_existing(other)
+    (other / 'note.txt').write_text(f'{name}\n', encoding='utf-8')
+    other_git('add', '-A')
+    other_git('commit', '-q', '-m', f'{name} pushes to main')
+    other_git('push', '-q', 'origin', 'main')
+
+
+def published(root, base, billing=True):
+    """root 成为仓库并推到 base 下的裸仓库 origin 的 main；授权文件里的计费授权为 billing。"""
+    (root / '.ai').mkdir(exist_ok=True)
+    (root / '.ai/approvals.json').write_text(json.dumps({'extra_billable_test_api_calls': billing}), encoding='utf-8')
+    (root / '.gitignore').write_text('reports/runtime/\n__pycache__/\nlive-ran\n', encoding='utf-8')
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'base')
+    origin = base / 'origin.git'
+    git('clone', '-q', '--bare', str(root), str(origin))
+    git('remote', 'add', 'origin', str(origin))
+    git('fetch', '-q', 'origin')
+    return git, origin
+
+
+def test_gate_runner_judges_real_runs(gate_world):
+    gates_file = gate_world / 'quality/gates.json'
+    report = gates_runner.run(gate_world, ['G2', 'G3', 'G4', 'G5', 'G6', 'G7'], gates_file, 'test-run', env={},
+                              approvals_report=billable(False))
+    assert report['results'] == {'G2': 'PASS', 'G3': 'FAIL', 'G4': 'FAIL', 'G5': 'NOT_RUN', 'G6': 'NOT_RUN', 'G7': 'FAIL'}
+    assert report['ok'] is False
+    g2 = report['gates']['G2']['commands'][0]
+    assert g2['counts'] == {'tests': 1, 'failures': 0, 'errors': 0, 'skipped': 0} and len(g2['log_sha256']) == 64
+    saved = json.loads((gate_world / 'reports/runtime/test-run/gates.json').read_text(encoding='utf-8'))
+    assert saved['results'] == report['results'] and 'commit' in saved and saved['gates_file'] == 'quality/gates.json'
+
+
+@pytest.mark.parametrize('flag,approved,ran', [('1', False, False), ('', True, False), ('1', True, True)])
+def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_world, tmp_path_factory, main_as_committed, flag,
+                                                                       approved, ran):
+    """G5 会产生费用：环境开关与人签名的 extra_billable_test_api_calls 缺一不可，缺了就不启动（PR #7 审核 R2-01）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
+    env = {'TECHVAULT_RUN_LIVE_TESTS': flag} if flag else {}
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', f'live-{flag}-{approved}', env=env,
+                              approvals_report=billable(approved))
+    assert (gate_world / 'live-ran').exists() is ran
+    assert report['results']['G5'] == ('NOT_RUN' if not ran else 'PASS')
+
+
+def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """授权在前面的门禁运行期间被撤回，G5 不能启动（R6-03）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
+    answers = iter([True, False, False, False])
+    report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'withdrawn',
+                              env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=lambda: billable(next(answers)))
+    assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """人在另一台机器上撤回计费授权并推到 main，受测分支没动、本地核验仍说有授权：G5 不能启动（R7-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+    env = {'TECHVAULT_RUN_LIVE_TESTS': '1'}
+    gates_file = gate_world / 'quality/gates.json'
+    assert gates_runner.run(gate_world, ['G5'], gates_file, 'before', env=env, approvals_report=billable(True))['results'] == {'G5': 'PASS'}
+    (gate_world / 'live-ran').unlink()
+    owner = base / 'owner'
+    git('clone', '-q', str(origin), str(owner))
+    (owner / '.ai/approvals.json').write_text(json.dumps({'extra_billable_test_api_calls': False}), encoding='utf-8')
+    owner_git = git_repo_existing(owner)
+    owner_git('commit', '-q', '-am', 'owner withdraws the billing approval')
+    owner_git('push', '-q', 'origin', 'main')
+    report = gates_runner.run(gate_world, ['G5'], gates_file, 'after', env=env, approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+    assert 'main' in report['gates']['G5']['reason']
+    git('remote', 'remove', 'origin')  # 取不到 main 的最新授权，同样不启动
+    report = gates_runner.run(gate_world, ['G5'], gates_file, 'offline', env=env, approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_the_local_approval_is_checked_again_after_fetching_main(gate_world, tmp_path_factory, monkeypatch):
+    """取 main 可能要等：等的期间本地授权被撤回，G5 也不能启动（C-03）。"""
+    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
+    local = {'on': True}
+
+    def slow_main(root):
+        local['on'] = False  # 取 main 的这段时间里，本地授权被撤回
+        return None, git('rev-parse', 'refs/remotes/origin/main')
+    monkeypatch.setattr(gates_runner, 'main_billing', slow_main)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'fetch-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=lambda: billable(local['on']))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_code_changed_while_the_local_approval_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """本地验签要遍历签名历史，期间受测代码被改了：G5 不能启动（R1-03）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
+    calls = []
+
+    def local_approval():
+        calls.append(True)
+        if len(calls) == 2:  # 第一次是开跑时的记录，第二次是启动前的核对
+            (gate_world / 'ok/test_ok.py').write_text('def test_ok():\n    assert True\n', encoding='utf-8')
+        return billable(True)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'verify-wait', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=local_approval)
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_main_moving_while_it_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, monkeypatch):
+    """核验 main 的授权期间，另一台机器往 main 推了新提交：核验的不是最新的 main，G5 不启动（R1-04、R3-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+
+    def check_at(root, rev=None):
+        push_to_main(git, origin, base, 'other')
+        return SimpleNamespace(violations=[], approvals={'extra_billable_test_api_calls': True})
+    monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_main_moving_while_the_local_approval_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
+    """核验完 main、正在本地验签时，人在另一台机器上把撤权推到 main，本机没有再抓取：G5 不启动（R2-03、R3-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+    calls = []
+
+    def local_approval():
+        calls.append(True)
+        if len(calls) == 2:  # 第一次是开跑时的记录，第二次是启动前的核对
+            push_to_main(git, origin, base, 'owner')
+        return billable(True)
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved-late', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=local_approval)
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+
+
+def test_malformed_approvals_on_main_do_not_abort_the_run(gate_world, tmp_path_factory):
+    """main 上误合入结构不对的授权文件（null）：G5 不启动，其余门禁照跑，整轮报告照样写出（R1-05）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+    owner = base / 'owner'
+    git('clone', '-q', str(origin), str(owner))
+    (owner / '.ai/approvals.json').write_text('null\n', encoding='utf-8')
+    (owner / '.ai/checkpoints.json').write_text('{"milestones": [{"id": ["M1"]}]}\n', encoding='utf-8')
+    owner_git = git_repo_existing(owner)
+    owner_git('add', '-A')
+    owner_git('commit', '-q', '-m', 'malformed approvals')
+    owner_git('push', '-q', 'origin', 'main')
+    report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'malformed-main',
+                              env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=billable(True))
+    assert report['results'] == {'G2': 'PASS', 'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+    assert (gate_world / 'reports/runtime/malformed-main/gates.json').is_file()
+
+
+def test_live_gate_reads_the_signed_approvals_by_default(gate_world):
+    """不传授权结果时读仓库自己的授权：这里未配置签名人，计费授权为否。"""
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'live-default', env={'TECHVAULT_RUN_LIVE_TESTS': '1'})
+    assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_milestone_evidence_needs_a_clean_passing_run_of_the_repository_gates(gate_world):
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    gates_file = gate_world / 'quality/gates.json'
+    failing = gates_runner.run(gate_world, ['G2', 'G3'], gates_file, 'm-fail', env={})
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', failing)
+    (gate_world / 'ok/dirty.txt').write_text('未提交\n', encoding='utf-8')
+    dirty = gates_runner.run(gate_world, ['G2'], gates_file, 'm-dirty', env={})
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', dirty)
+    (gate_world / 'ok/dirty.txt').unlink()
+    custom = gate_world / 'custom-gates.json'
+    custom.write_text(gates_file.read_text(encoding='utf-8'), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'a debugging copy of the gates')
+    other = gates_runner.run(gate_world, ['G2'], custom, 'm-custom', env={})
+    with pytest.raises(ValueError):  # 自定义门禁文件的结果不能当里程碑证据（R2-06）
+        gates_runner.record_milestone(gate_world, 'M0', other)
+    clean = gates_runner.run(gate_world, ['G2'], gates_file, 'm-clean', env={})
+    path = gates_runner.record_milestone(gate_world, 'M0', clean)
+    evidence = json.loads(path.read_text(encoding='utf-8'))
+    assert evidence['commit'] == git('rev-parse', 'HEAD') and evidence['results'] == {'G2': 'PASS'} and evidence['logs']
+    assert evidence['gates_sha256'] == hashlib.sha256(gates_file.read_bytes()).hexdigest()
+
+
+def test_a_debug_gates_file_cannot_drop_the_live_guard(gate_world):
+    """调试用的门禁文件漏写 requires_live，G5 也不能在没有签名授权时启动（PR #7 审核 R3-01）。"""
+    debug = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    for gate in debug['gates']:
+        gate.pop('requires_live', None)
+    (gate_world / 'debug-gates.json').write_text(json.dumps(debug), encoding='utf-8')
+    report = gates_runner.run(gate_world, ['G5'], gate_world / 'debug-gates.json', 'debug-live', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
+                              approvals_report=billable(False))
+    assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_gate_commands_and_their_digest_come_from_one_read(gate_world):
+    """门禁配置在执行器读完之后被换成新版：记下的摘要必须是实际执行的那一版，这次运行也不能算通过（R7-04）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates')
+    gates_file = gate_world / 'quality/gates.json'
+    old = gates_file.read_bytes()
+    newer = json.loads(old)
+    newer['gates'][0]['commands'].append([sys.executable, '-c', 'raise SystemExit(9)'])
+    updated = []
+
+    class UpdatedAfterFirstRead(type(gates_file)):
+        def _after(self, data):
+            if not updated:
+                updated.append(True)
+                Path(gates_file).write_text(json.dumps(newer), encoding='utf-8')
+            return data
+
+        def read_bytes(self):
+            return self._after(super().read_bytes())
+
+        def read_text(self, *args, **kwargs):
+            return self._after(super().read_text(*args, **kwargs))
+
+    report = gates_runner.run(gate_world, ['G2'], UpdatedAfterFirstRead(gates_file), 'updated', env={}, approvals_report=billable(False))
+    assert report['gates_sha256'] == hashlib.sha256(old).hexdigest()
+    assert report['changed_during_run'] is True and report['ok'] is False
+
+
+def test_a_truncated_junit_report_fails_its_command_and_the_run_still_reports(gate_world):
+    """测试进程写 junit 写到一半就退出：这条命令记 FAIL，后面的门禁照跑，整次运行照样写出报告（R7-06）。"""
+    gates_file = gate_world / 'quality/gates.json'
+    gates = json.loads(gates_file.read_text(encoding='utf-8'))
+    truncate = [sys.executable, '-c', 'import sys; p = next(a[11:] for a in sys.argv if a.startswith("--junitxml=")); '
+                'open(p, "w").write("<testsuites><testsuite")', 'pytest']
+    gates['gates'].append({'id': 'G8', 'commands': [truncate], 'required_paths': ['ok'], 'requires_live': False})
+    gates_file.write_text(json.dumps(gates), encoding='utf-8')
+    report = gates_runner.run(gate_world, ['G8', 'G2'], gates_file, 'truncated', env={}, approvals_report=billable(False))
+    assert report['results'] == {'G8': 'FAIL', 'G2': 'PASS'}
+    assert 'junit' in report['gates']['G8']['reason']
+    assert (gate_world / 'reports/runtime/truncated/gates.json').is_file()
+
+
+def test_merge_tier_and_review_scope_see_both_sides_of_a_rename():
+    """git 识别重命名时 --name-only 只给新路径：移出受保护目录的文件会被漏掉（R7-05）。"""
+    text = (R / '.claude/skills/merge-pr/SKILL.md').read_text(encoding='utf-8')
+    diffs = re.findall(r'`(git diff [^`]*--name-only[^`]*)`', text)
+    assert diffs and all('--no-renames' in d for d in diffs), diffs
+
+
+def test_selecting_no_gates_is_an_error(gate_world):
+    """一个门禁都没选中不是“全部通过”（PR #7 审核 R4-06）。"""
+    with pytest.raises(ValueError):
+        gates_runner.run(gate_world, [], gate_world / 'quality/gates.json', 'none', env={})
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', ' , '],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0
+
+
+def test_a_tree_changed_during_the_run_cannot_become_evidence(gate_world):
+    """跑门禁的过程中工作区变了，结果不能当作某个提交的证据（PR #7 审核 R4-04）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    gates = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    touch = [sys.executable, '-c', 'open("ok/test_ok.py", "a").write("# changed during the run\\n")']
+    gates['gates'].append({'id': 'G8', 'commands': [touch], 'required_paths': ['ok'], 'requires_live': False})
+    (gate_world / 'quality/gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    report = gates_runner.run(gate_world, ['G8', 'G2'], gate_world / 'quality/gates.json', 'changing', env={})
+    assert report['changed_during_run'] is True and report['ok'] is False  # 跨了两个代码状态，整次运行不算通过（收口复核 C-02）
+    with pytest.raises(ValueError):
+        gates_runner.record_milestone(gate_world, 'M0', report)
+    git('checkout', '-q', '--', 'ok/test_ok.py')
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', 'G8,G2',
+                           '--run-id', 'changing-cli'], capture_output=True, text=True)
+    assert proc.returncode != 0, proc.stdout
+
+
+def test_a_dirty_tree_changed_again_during_the_run_fails(gate_world):
+    """从有改动的工作区起跑，运行途中再改，也要发现（R6-05）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    gates = json.loads((gate_world / 'quality/gates.json').read_text(encoding='utf-8'))
+    touch = [sys.executable, '-c', 'open("ok/test_ok.py", "a").write("# changed again\\n")']
+    gates['gates'].append({'id': 'G8', 'commands': [touch], 'required_paths': ['ok'], 'requires_live': False})
+    (gate_world / 'quality/gates.json').write_text(json.dumps(gates), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'world')
+    with (gate_world / 'ok/test_ok.py').open('a', encoding='utf-8') as fh:
+        fh.write('# uncommitted before the run\n')
+    proc = subprocess.run([sys.executable, str(R / 'scripts/run_gates.py'), '--root', str(gate_world), '--gates', 'G2,G8',
+                           '--run-id', 'dirty-twice'], capture_output=True, text=True)
+    assert proc.returncode != 0, proc.stdout
+
+
+def test_review_output_directories_are_unique_per_run():
+    """并行跑两份审核时各有各的证据目录（R6-06）。"""
+    script = (R / '.claude/skills/codex-review/review.sh').read_text(encoding='utf-8')
+    assert re.search(r'out=\$\(mktemp -d "\$repo/reports/runtime/codex-review-', script), 'review.sh 要用 mktemp -d 分配输出目录'
+
+
+def test_a_run_id_is_used_once(gate_world):
+    """同一个运行编号再跑一次会读到上次留下的报告，所以直接拒绝（PR #7 审核 R3-06）。"""
+    gates_runner.run(gate_world, ['G2'], gate_world / 'quality/gates.json', 'once', env={})
+    with pytest.raises(ValueError):
+        gates_runner.run(gate_world, ['G2'], gate_world / 'quality/gates.json', 'once', env={})
+
+
+def test_established_gates_are_the_ones_with_their_paths_and_no_live_models(gate_world):
+    """合并前跑“已建立的门禁”：入口在、不需要真实模型（PR #7 审核 R3-09）。"""
+    assert gates_runner.established(gate_world, gate_world / 'quality/gates.json') == ['G2', 'G3', 'G4', 'G7']
+
+
+def test_ci_runs_every_established_gate():
+    """入口建好的门禁必须进 CI：建立 G4、G7、G8 的任务要同时把它们加进 .github/workflows/ci.yml（PR #7 审核 R3-09）。"""
+    import yaml
+
+    ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    named = set()
+    for job in ci['jobs'].values():
+        for step in job['steps']:
+            for part in re.findall(r'run_gates\.py --gates (\S+)', step.get('run', '')):
+                named |= set(part.split(','))
+    missing = set(gates_runner.established(R, R / 'quality/gates.json')) - named
+    assert not missing, missing
+
+
+# ---------------------------------------------------------------- Git 不走 SSH（ADR-019）
+
+TRANSPORT = 'ss' + 'h'  # 拆开写：这个文件的内容会出现在钩子检查的命令里
+
+
+def test_git_cannot_open_the_remote_shell_transport(tmp_path):
+    """scp 风格的远端或已配置的远端都会让 git 自己起 SSH；项目环境只放行 https 与本地文件（PR #7 审核 R3-07）。"""
+    settings = json.loads((R / '.claude/settings.json').read_text(encoding='utf-8'))
+    allowed = settings['env']['GIT_ALLOW_PROTOCOL'].split(':')
+    assert TRANSPORT not in allowed and 'https' in allowed and 'file' in allowed
+    env = {**os.environ, 'GIT_ALLOW_PROTOCOL': settings['env']['GIT_ALLOW_PROTOCOL'], 'GIT_CONFIG_GLOBAL': os.devnull,
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
+    repo = tmp_path / 'r'
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True, env=env)
+    scp_style = 'git' + '@192.0.2.1:owner/repo.git'
+    subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'other', scp_style], check=True, env=env)
+    for target in ([scp_style], ['other']):
+        proc = subprocess.run(['git', '-C', str(repo), 'ls-remote', *target], capture_output=True, text=True, env=env, timeout=20)
+        assert proc.returncode != 0 and f"transport '{TRANSPORT}' not allowed" in proc.stderr, (target, proc.stderr)
+
+
+# ---------------------------------------------------------------- CI 与代码所有者
+
+
+def test_ci_runs_the_spec_profiles_before_anything_else():
+    """T062：第一步是 docs、reference、design 三档；其余作业等它通过（PR #7 审核 R05）。"""
+    import yaml
+
+    ci = yaml.safe_load((R / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+    jobs = ci['jobs']
+    runs = [s['run'] for s in jobs['spec']['steps'] if 'run' in s]
+    gate_steps = [cmd for cmd in runs if 'scripts/' in cmd]
+    assert 'scripts/run_gates.py --gates G0 ' in gate_steps[0] + ' '  # 规格作业里第一个检查就是 G0
+    g0 = next(g for g in json.loads((R / 'quality/gates.json').read_text(encoding='utf-8'))['gates'] if g['id'] == 'G0')
+    assert [c[-1] for c in g0['commands']] == ['docs', 'reference', 'design']
+    for name, job in jobs.items():
+        if name != 'spec':
+            assert 'spec' in ([job['needs']] if isinstance(job.get('needs'), str) else job.get('needs', [])), name
+
+
+def test_codeowners_leave_agent_state_to_the_agent():
+    """人掌握的 .ai 文件要所有者审批，代理每轮更新的 .ai/state.json 不要（PR #7 审核 R09）。"""
+    owned = [line.split()[0] for line in (R / '.github/CODEOWNERS').read_text(encoding='utf-8').splitlines()
+             if line.strip() and not line.startswith('#')]
+    assert '/.ai/' not in owned and '/.ai/state.json' not in owned
+    assert {'/.ai/approvals.json', '/.ai/approvers', '/.ai/budget.json', '/.ai/checkpoints.json'} <= set(owned)
+
+
+# ---------------------------------------------------------------- 里程碑检查点
+
+
+def task(tid, milestone, status='planned', deps=()):
+    return {'id': tid, 'milestone': milestone, 'status': status, 'depends_on': list(deps)}
+
+
+def world(tmp_path, tasks, hard=('M1',), reports=()):
+    milestones = [{'id': m, 'checkpoint': 'hard' if m in hard else 'soft', 'gates': ['G0', 'G2']} for m in ('M0', 'M1', 'M2')]
+    (tmp_path / '.ai').mkdir()
+    (tmp_path / 'tasks').mkdir()
+    (tmp_path / 'reports/evidence').mkdir(parents=True)
+    (tmp_path / '.ai/checkpoints.json').write_text(json.dumps({'milestones': milestones}), encoding='utf-8')
+    (tmp_path / 'tasks/BACKLOG.json').write_text(json.dumps(tasks), encoding='utf-8')
+    (tmp_path / 'quality').mkdir()
+    (tmp_path / 'quality/gates.json').write_text('{"gates": []}\n', encoding='utf-8')
+    for m in reports:
+        (tmp_path / f'reports/evidence/milestone-{m}.md').write_text('报告\n', encoding='utf-8')
+    return tmp_path
+
+
+def approvals(approved=(), violations=(), checkpoints=None, digest=None):
+    """scripts/approvals.py 核验结果的替身；checkpoints 是核验时读到的里程碑记录，digest 是授权内容的摘要，None 表示不比较。"""
+    return SimpleNamespace(mode='configured', violations=list(violations), approved={m: m in approved for m in ('M0', 'M1', 'M2')},
+                           checkpoints=checkpoints, digest=digest)
+
+
+def passed(root):
+    """把 root 变成有一个提交的仓库，返回这个提交上全部 PASS 的门禁结果。"""
+    if checkpoint.head_commit(root) is None:
+        env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+        for args in (['init', '-q'], ['add', '-A'],
+                     ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'x']):
+            subprocess.run(['git', *args], cwd=root, env=env, check=True, capture_output=True)
+    shown = subprocess.run(['git', 'show', 'HEAD:quality/gates.json'], cwd=root, capture_output=True)
+    digest = hashlib.sha256(shown.stdout).hexdigest() if shown.returncode == 0 else None
+    return {'commit': checkpoint.head_commit(root), 'clean': True, 'changed_during_run': False, 'gates_file': 'quality/gates.json',
+            'gates_sha256': digest, 'results': {'G0': 'PASS', 'G2': 'PASS'}}
+
+
+def test_only_tasks_of_the_current_milestone_with_done_dependencies_are_allowed(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M0', deps=['T1']), task('T3', 'M0', deps=['T2']),
+                            task('T4', 'M1', deps=['T1'])])
+    out = checkpoint.evaluate(root, None, approvals())
+    assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('continue', 'M0', ['T2'])
+
+
+def test_a_finished_milestone_still_needs_gates_and_a_report(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1')])
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['current_milestone'] == 'M0' and out['decision'] == 'continue'
+    assert out['milestones'][0]['gates'] == {'G0': 'NOT_RUN', 'G2': 'NOT_RUN'} and '门禁' in out['reason'] and '里程碑报告' in out['reason']
+
+
+def test_gate_results_from_another_commit_do_not_count(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1')], reports=['M0'])
+    out = checkpoint.evaluate(root, {'commit': None, 'results': {'G0': 'PASS', 'G2': 'PASS'}}, approvals())
+    assert out['current_milestone'] == 'M0' and not out['milestones'][0]['gates_passed']  # 不是 git 仓库，无从对上提交
+    passed(root)
+    out = checkpoint.evaluate(root, {'commit': 'someothercommit', 'results': {'G0': 'PASS', 'G2': 'PASS'}}, approvals())
+    assert out['current_milestone'] == 'M0' and not out['milestones'][0]['gates_passed']
+
+
+def test_soft_checkpoint_opens_the_next_milestone(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    out = checkpoint.evaluate(root, passed(root), approvals())
+    assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
+
+
+def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z', by='owner', commit=None):
+    """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。approved_commit 默认是人批准时看到的代码（HEAD）。"""
+    git = git_repo_existing(root)
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    for m in cp['milestones']:
+        if m['id'] == milestone:
+            m.update(approved_at=at, approved_by=by, approved_commit=commit or git('rev-parse', 'HEAD'))
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', f'owner approves {milestone}')
+
+
+def test_hard_checkpoint_stops_until_a_valid_approval(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    out = checkpoint.evaluate(root, passed(root), approvals())
+    assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('stop', 'M1', [])
+    out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))  # 替身说已签名，文件里却没有批准
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1')
+    approve_in_file(root, 'M1')
+    out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('continue', 'M2', ['T5'])
+
+
+def test_authority_violations_stop_everything(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0')])
+    out = checkpoint.evaluate(root, None, approvals(violations=['代理填了批准']))
+    assert out['decision'] == 'stop' and out['allowed_tasks'] == []
+
+
+def test_nothing_startable_is_a_stop_not_a_loop(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'blocked'), task('T2', 'M0', deps=['T1'])])
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['decision'] == 'stop' and out['allowed_tasks'] == []
+
+
+def test_all_milestones_exited_is_done(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], reports=['M0', 'M1', 'M2'])
+    passed(root)
+    approve_in_file(root, 'M1')
+    out = checkpoint.evaluate(root, passed(root), approvals(approved=['M1']))
+    assert out['decision'] == 'done'
+
+
+def git_repo_existing(root):
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def git(*args):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=root, env=env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+    return git
+
+
+def git_repo(root):
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+    def git(*args):
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args], cwd=root, env=env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+    git('init', '-q')
+    return git
+
+
+def record_gates(root, milestone, commit, results=None, gates_sha256=None):
+    shown = subprocess.run(['git', 'show', f'{commit}:quality/gates.json'], cwd=root, capture_output=True)
+    digest = gates_sha256 or (hashlib.sha256(shown.stdout).hexdigest() if shown.returncode == 0 else 'none')
+    path = root / f'reports/evidence/milestone-{milestone}.gates.json'
+    path.write_text(json.dumps({'milestone': milestone, 'commit': commit, 'gates_sha256': digest,
+                                'results': results or {'G0': 'PASS', 'G2': 'PASS'}}), encoding='utf-8')
+
+
+def run_checkpoint_cli(root):
+    return subprocess.run([sys.executable, str(R / 'scripts/checkpoint.py'), '--root', str(root)], capture_output=True, text=True)
+
+
+def test_cli_stops_at_an_unapproved_hard_checkpoint_from_recorded_evidence(tmp_path):
+    """不传 --gates-result 的实际入口，也要靠入库的里程碑门禁证据认出 M0 已出关、M1 停在硬检查点（PR #7 审核 R03）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'milestones closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gate evidence')
+    proc = run_checkpoint_cli(root)
+    out = json.loads(proc.stdout)
+    assert proc.returncode == checkpoint.STOP and out['current_milestone'] == 'M1', (proc.returncode, out.get('reason'))
+
+
+def test_recorded_evidence_must_pass_and_come_from_this_history(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 closed')
+    record_gates(root, 'M0', '0' * 40)  # 不在历史里的提交
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['current_milestone'] == 'M0'
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'), {'G0': 'PASS', 'G2': 'NOT_RUN'})
+    out = checkpoint.evaluate(root, None, approvals())
+    assert out['current_milestone'] == 'M0'
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'))
+    out = checkpoint.evaluate(root, None, approvals())
+    assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
+
+
+def closed_m0(tmp_path):
+    """M0 任务完成、报告与证据都在、出关于受测提交的仓库。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 closed')
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'))
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record M0 gates')
+    return root, git
+
+
+def test_a_current_failure_is_not_hidden_by_an_older_pass(tmp_path):
+    """当前提交的 FAIL 不能被历史证据里的 PASS 盖过（PR #7 审核 R2-02）。"""
+    root, git = closed_m0(tmp_path)
+    assert checkpoint.evaluate(root, None, approvals())['current_milestone'] == 'M1'
+    failing = {**passed(root), 'results': {'G0': 'PASS', 'G2': 'FAIL'}}
+    assert checkpoint.evaluate(root, failing, approvals())['current_milestone'] == 'M0'
+
+
+def test_gate_results_from_a_dirty_tree_are_ignored(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    result = passed(root)
+    assert checkpoint.evaluate(root, result, approvals())['current_milestone'] == 'M1'
+    assert checkpoint.evaluate(root, {**result, 'clean': False}, approvals())['current_milestone'] == 'M0'
+    assert checkpoint.evaluate(root, {**result, 'changed_during_run': True}, approvals())['current_milestone'] == 'M0'
+
+
+def test_evidence_counts_only_if_the_tested_code_is_what_closed(tmp_path):
+    """证据记下之后又改了代码才写报告，出关的就不是受测的那份代码（PR #7 审核 R2-02）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 tasks done')
+    record_gates(root, 'M0', git('rev-parse', 'HEAD'))
+    (root / 'src.py').write_text('changed = True\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'code changes after the gate run')
+    (root / 'reports/evidence/milestone-M0.md').write_text('报告\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 report')
+    assert checkpoint.evaluate(root, None, approvals())['current_milestone'] == 'M0'
+
+
+def test_evidence_must_match_the_gates_file_of_its_commit(tmp_path):
+    """用别的门禁文件跑出来的证据不算（PR #7 审核 R2-06）。"""
+    root, git = closed_m0(tmp_path)
+    record_gates(root, 'M0', git('rev-parse', 'HEAD~1'), gates_sha256='0' * 64)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'evidence from another gates file')
+    assert checkpoint.evaluate(root, None, approvals())['current_milestone'] == 'M0'
+
+
+def test_gate_results_from_a_debug_gates_file_are_ignored(tmp_path):
+    """--gates-result 也要来自被测提交自己的 quality/gates.json（PR #7 审核 R3-02）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', deps=['T1'])], reports=['M0'])
+    result = passed(root)
+    assert checkpoint.evaluate(root, result, approvals())['current_milestone'] == 'M1'
+    assert checkpoint.evaluate(root, {**result, 'gates_file': 'debug.json'}, approvals())['current_milestone'] == 'M0'
+    assert checkpoint.evaluate(root, {**result, 'gates_sha256': '0' * 64}, approvals())['current_milestone'] == 'M0'
+
+
+def hard_m1(tmp_path, change_code_before_approval):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 and m1 closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    if change_code_before_approval:  # 人验收时要求修改，代理改了代码却没有重跑门禁
+        (root / 'src.py').write_text('fixed = True\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'fix requested at the checkpoint')
+    approve_in_file(root, 'M1')
+    return root
+
+
+@pytest.mark.parametrize('changed,want', [(False, 'M2'), (True, 'M1')])
+def test_a_hard_approval_covers_only_the_tested_code(tmp_path, changed, want):
+    """受测提交到人批准之间改了产品代码，旧的门禁证据不能让硬检查点出关（PR #7 审核 R3-03）。"""
+    root = hard_m1(tmp_path, changed)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == want
+
+
+def test_an_approval_does_not_carry_over_to_code_changed_after_it(tmp_path):
+    """先批准、再改代码并重跑门禁：新证据不能沿用旧的批准（PR #7 审核 R4-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    (root / 'src.py').write_text('changed after approval\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'code change after the approval')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gate run')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
+
+
+def test_rework_at_a_hard_checkpoint_can_be_approved_again(tmp_path):
+    """人在硬检查点要求返工：改代码、重跑门禁、更新报告之后，旧批准无效，重新签名批准后能出关（收口复核 C-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework requested by the owner\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（返工后）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gates and updated report')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert out['current_milestone'] == 'M1'  # 旧批准不算
+    # 门禁证据与新版报告一致，缺的只是人的新签名：停下等人，而不是要求重跑门禁（R6-01）
+    assert out['decision'] == 'stop' and out['allowed_tasks'] == [] and out['milestones'][1]['gates_passed'], out['reason']
+    proc = run_checkpoint_cli(root)
+    assert proc.returncode == checkpoint.STOP
+    approve_in_file(root, 'M1', at='2026-12-02T10:00:00Z')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_an_approval_merged_onto_changed_code_covers_only_the_commit_it_names(tmp_path):
+    """人在分支上批准受测代码 A，批准合进来时目标分支已有产品改动 B：出关的是 A；对合并结果重跑门禁后，
+    要等人对新版重新签名（R6-02、R7-01，ADR-021）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm0 and m1 closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval')
+    approve_in_file(root, 'M1')
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('product change B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'product change lands first')
+    git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
+    # 批准写明的是 A，门禁证据也是 A：M1 以 A 出关；B 是之后的工作，由后面里程碑的门禁覆盖（ADR-021）
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    # 按返工流程对合并结果重跑门禁、更新报告：批准写明的是 A，不是 B，要等人对 B 重新签名（R7-01）
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（含 B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gates and report for B')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+    approve_in_file(root, 'M1', at='2026-12-02T10:00:00Z')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_an_approval_merged_without_other_changes_is_accepted(tmp_path):
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval')
+    approve_in_file(root, 'M1')
+    git('checkout', '-q', 'main')
+    git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_an_approval_signed_again_on_new_code_survives_merging_the_old_branch(tmp_path):
+    """人在 A 上签过批准，返工后又在 B 上亲自签了同一个批准；之后把 A 的旧分支合回来，B 的批准仍然有效（C-04）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval-a')
+    approve_in_file(root, 'M1')
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    approve_in_file(root, 'M1')  # 同一个批准，人在 B 上亲自签（相当于 cherry-pick -S）
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
+    git('merge', '-q', '--no-ff', '-X', 'ours', '-m', 'merge the old approval branch', 'approval-a')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert out['current_milestone'] == 'M2', out['reason']
+
+
+def test_a_merged_approval_record_is_traced_to_the_branch_it_came_from(tmp_path):
+    """两条分支上批准时间相同、批准人不同；合并保留 B 的代码、采用 A 那边的批准记录：签名来源是 A，B 仍要重新签名（R1-01）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T4', 'M1', 'done'), task('T5', 'M2', deps=['T4'])], reports=['M0', 'M1'])
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'closed')
+    head = git('rev-parse', 'HEAD')
+    record_gates(root, 'M0', head)
+    record_gates(root, 'M1', head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    git('checkout', '-q', '-b', 'approval-a')
+    approve_in_file(root, 'M1', by='alice')  # alice 批准的是 A
+    git('checkout', '-q', 'main')
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    approve_in_file(root, 'M1', by='bob')  # bob 在同一时间批准 B
+    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'merge', '-q', '--no-ff', '--no-commit',
+                    'approval-a'], cwd=root, capture_output=True,
+                   env={**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})
+    git('checkout', '--theirs', '.ai/checkpoints.json')  # 合并采用 A 那边的批准记录（alice）
+    git('add', '-A')
+    git('commit', '-q', '-m', 'merge keeps B code with the approval record of A')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+
+
+def test_editing_other_fields_of_an_approved_milestone_does_not_approve_new_code(tmp_path):
+    """人批准了 A；返工后的 B 重跑了门禁、更新了报告；人只签名修正这个里程碑的标题：B 仍要等人批准（R2-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates and report for B')
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1]['title'] = '最小闭环（改了措辞）'
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'owner edits the milestone title')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+    assert out['milestones'][1]['tested_commit'] in out['reason']  # 停下时告诉人 approved_commit 该填哪个提交
+
+
+def test_the_checkpoint_uses_the_records_the_signature_check_read(tmp_path):
+    """签名核验读完检查点文件之后，工作区里的批准又被改了（还没签名）：不能把旧的核验结果配上新的记录（R3-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates for B')
+    verified = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']  # 批准写的仍是 A
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1]['approved_commit'] = git('rev-parse', 'HEAD')  # 核验之后才改成 B，没有签名
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1'], checkpoints=verified))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []) and '又变了' in out['reason'], out['reason']
+
+
+def test_a_change_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
+    """核对证据期间，工作区合入了人签名撤回 M1 的批准：返回之前再读一次，发现变了就停下（R4-02）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['decision'] == 'continue'
+    original = checkpoint.recorded_results
+
+    def withdrawn_meanwhile(root_, m, head):
+        cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+        cp['milestones'][1].update(approved_at=None, approved_by=None, approved_commit=None)
+        (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+        return original(root_, m, head)
+    monkeypatch.setattr(checkpoint, 'recorded_results', withdrawn_meanwhile)
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
+
+
+def test_any_authority_change_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
+    """核对证据期间工作区里多了一份没提交的预算改动：HEAD 与里程碑记录都没变，也要停下重跑（R5-03）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    digest = checkpoint.load_approvals_module().authority_digest(root)
+    assert digest and checkpoint.evaluate(root, None, approvals(approved=['M1'], digest=digest))['decision'] == 'continue'
+    original = checkpoint.recorded_results
+
+    def budget_changed_meanwhile(root_, m, head):
+        (root / '.ai/budget.json').write_text('{"max_iterations_per_session": 400}', encoding='utf-8')
+        return original(root_, m, head)
+    monkeypatch.setattr(checkpoint, 'recorded_results', budget_changed_meanwhile)
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1'], digest=digest))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
+
+
+def test_authority_violations_stop_before_reading_the_records(tmp_path):
+    """签名核验已经判违规时，不再遍历可能损坏的里程碑记录（R4-02）。"""
+    root = world(tmp_path, [task('T1', 'M0')])
+    (root / '.ai/checkpoints.json').write_text('{"milestones": [1]}', encoding='utf-8')
+    out = checkpoint.evaluate(root, None, approvals(violations=['授权内容无法解析']))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', [])
+
+
+def test_an_approval_without_the_commit_it_approves_does_not_count(tmp_path):
+    """批准没写明 approved_commit，或写的提交不存在：都不算覆盖受测代码（ADR-021）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    for commit in (None, 'f' * 40, git('rev-parse', 'HEAD^{tree}')):  # 树对象不是提交（R3-05）
+        cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+        cp['milestones'][1]['approved_commit'] = commit
+        (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', f'approved_commit {commit}')
+        assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1', commit
+
+
+def test_the_release_candidate_must_be_the_current_code(tmp_path):
+    """最后一个里程碑出关后又合进产品改动：没有后续里程碑覆盖它，不能报告全部完成（R3-03）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], hard=(),
+                 reports=['M0', 'M1', 'M2'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'all closed')
+    head = git('rev-parse', 'HEAD')
+    for m in ('M0', 'M1', 'M2'):
+        record_gates(root, m, head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    assert checkpoint.evaluate(root, None, approvals())['decision'] == 'done'
+    (root / 'src.py').write_text('change after the release candidate\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'product change after the release candidate')
+    out = checkpoint.evaluate(root, None, approvals())
+    assert (out['decision'], out['current_milestone']) == ('continue', 'M2') and '当前提交' in out['reason'], out['reason']
+    (root / 'reports/evidence/milestone-M2.md').write_text('报告（含之后的改动）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'updated release report')
+    assert checkpoint.evaluate(root, passed(root), approvals())['decision'] == 'done'  # 更新报告、在当前提交上重跑门禁之后
+
+
+def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):
+    """出关之后接着开发，当前提交的门禁结果不再套到已出关的里程碑上。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'next.py').write_text('m2 work\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'm2 work')
+    failing = {**passed(root), 'results': {'G0': 'PASS', 'G2': 'FAIL'}}
+    assert checkpoint.evaluate(root, failing, approvals(approved=['M1']))['current_milestone'] == 'M2'
+
+
+def test_exit_codes_tell_a_driver_what_to_do():
+    assert (checkpoint.CONTINUE, checkpoint.STOP, checkpoint.DONE, checkpoint.ERROR) == (0, 2, 3, 1)
+
+
+# ---------------------------------------------------------------- SSH 私钥护栏（ADR-019）
+
+SSH_HOOK = R / '.claude/hooks/protect_ssh.py'
+# 假的 SSH 配置：仓库里不写真实的主机别名与私钥文件名，钩子运行时从配置读取
+FAKE_SSH_CONFIG = 'Host *\n    ServerAliveInterval 30\nHost backup-box bb2\n    HostName 192.0.2.10\n    IdentityFile ~/.ssh/id_fakekey9\n'
+
+
+@pytest.fixture(scope='module')
+def ssh_config(tmp_path_factory):
+    path = tmp_path_factory.mktemp('ssh') / 'config'
+    path.write_text(FAKE_SSH_CONFIG, encoding='utf-8')
+    return path
+
+
+def run_hook(event, config) -> subprocess.CompletedProcess:
+    payload = event if isinstance(event, str) else json.dumps(event)
+    env = {**os.environ, 'ZC_SSH_CONFIG': str(config)}
+    return subprocess.run([sys.executable, '-I', str(SSH_HOOK)], input=payload, capture_output=True, text=True, env=env)
+
+
+@pytest.mark.parametrize('command', [
+    'cat ~/.ssh/id_fakekey9',
+    'ls -la $HOME/.ssh',
+    'sudo cat /home/ai/.ssh/config',
+    'python3 -c "print(open(\'/home/ai/.ssh/known_hosts\').read())"',
+    'ssh backup-box uptime',
+    'ssh -V',
+    'cd /tmp && scp file host:/tmp',
+    'echo hi | sftp user@host',
+    'rsync -e ssh -a . host:/srv',
+    'git clone ssh://git@example.com/repo.git',
+    'GIT_SSH_COMMAND="ssh -i key" git fetch',
+    'git -c core.sshCommand=x fetch',
+    'ssh-add -l',
+    'ping bb2',
+    'cp /tmp/id_fakekey9 .',
+])
+def test_ssh_hook_blocks_access_to_the_key_and_ssh_connections(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2 and 'protect-ssh' in proc.stderr, command
+
+
+@pytest.mark.parametrize('command', [
+    'rsync -a . deploy@host:/srv/app',
+    'rsync -av build/ host:backup/',
+    'cd out && rsync -a ./ user@192.0.2.7:/tmp/x',
+])
+def test_ssh_hook_blocks_rsync_to_a_remote_host(command, ssh_config):
+    """rsync 的远程操作数默认走 SSH（PR #7 审核 R4-05）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+@pytest.mark.parametrize('command', [
+    'rsync -a . [2001:db8::1]:/srv/app',
+    'rsync -a . user@[2001:db8::7]:backup/',
+])
+def test_ssh_hook_blocks_rsync_to_an_ipv6_host(command, ssh_config):
+    """方括号里的 IPv6 主机同样默认走 SSH（收口复核 C-03）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+@pytest.mark.parametrize('command', [
+    'rsync -a build/ dist/',
+    'rsync -a ./src/ /tmp/copy/',
+    'rsync -a host::module/path /tmp/copy/',          # rsync 守护进程，不走 SSH（收口复核 C-03）
+    'rsync -a rsync://host/module/ /tmp/copy/',
+])
+def test_ssh_hook_allows_local_rsync(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 0, (command, proc.stderr)
+
+
+@pytest.mark.parametrize('command', [
+    'git push -u origin HEAD',
+    'ssh-keygen -q -t ed25519 -N "" -f /tmp/k',
+    'git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=/tmp/a verify-commit HEAD',
+    'apt-get install -y openssh-client',
+    'grep -n sshd_config docs/README.md',
+    'uv run --frozen python -m pytest tests/security -q',
+    'echo backup-boxes are fine',
+])
+def test_ssh_hook_lets_ordinary_work_through(command, ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 0, (command, proc.stderr)
+
+
+@pytest.mark.parametrize('tool,tool_input,blocked', [
+    ('Read', {'file_path': '/home/ai/.ssh/id_fakekey9'}, True),
+    ('Edit', {'file_path': '/home/ai/.ssh/config', 'old_string': 'a', 'new_string': 'b'}, True),
+    ('Grep', {'pattern': 'Host', 'path': '/home/ai/.ssh'}, True),
+    ('Glob', {'pattern': '**/id_fakekey9'}, True),
+    ('Read', {'file_path': '/home/ai/dev/aizc/goal.md'}, False),
+    ('Edit', {'file_path': '/home/ai/dev/aizc/docs/40_AUTONOMOUS_DEV_VM.md', 'old_string': 'x', 'new_string': '写到 .ssh 的说明'}, False),
+])
+def test_ssh_hook_checks_paths_of_file_tools_not_their_text(tool, tool_input, blocked, ssh_config):
+    proc = run_hook({'tool_name': tool, 'tool_input': tool_input}, ssh_config)
+    assert proc.returncode == (2 if blocked else 0), (tool, tool_input, proc.stderr)
+
+
+def test_ssh_hook_works_without_an_ssh_config(tmp_path):
+    missing = tmp_path / 'none'
+    assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'ls ~/.ssh'}}, missing).returncode == 2
+    assert run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'git status'}}, missing).returncode == 0
+
+
+def test_ssh_hook_is_registered_for_every_tool():
+    """未知工具的检查只有在钩子收到所有工具事件时才有意义（PR #7 审核 R2-08）。"""
+    settings = json.loads((R / '.claude/settings.json').read_text(encoding='utf-8'))
+    entries = [e for e in settings['hooks']['PreToolUse'] if any('protect_ssh.py' in h['command'] for h in e['hooks'])]
+    assert entries and all(e.get('matcher', '*') in ('*', '') for e in entries), entries
+
+
+def test_ssh_hook_fails_closed_on_unreadable_input(ssh_config):
+    assert run_hook('不是 JSON', ssh_config).returncode == 2
+
+
+@pytest.mark.parametrize('command', [
+    '/usr/bin/ssh host uptime',
+    '"/usr/bin/scp" file host:/tmp',
+    'env LANG=C /usr/bin/sftp host',
+    'cd /tmp; ./ssh host',
+])
+def test_ssh_hook_blocks_clients_called_by_path(command, ssh_config):
+    """用绝对或相对路径调用 SSH 客户端也要拦（PR #7 审核 R10）。"""
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': command}}, ssh_config)
+    assert proc.returncode == 2, command
+
+
+def test_ssh_hook_still_allows_keygen_by_path(ssh_config):
+    proc = run_hook({'tool_name': 'Bash', 'tool_input': {'command': '/usr/bin/ssh-keygen -lf /tmp/k.pub'}}, ssh_config)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize('event', [
+    {},
+    {'tool_name': 'Bash'},
+    {'tool_name': 'Bash', 'tool_input': {}},
+    {'tool_name': 'Bash', 'tool_input': {'command': ['ls']}},
+    {'tool_name': 'Read', 'tool_input': {}},
+    {'tool_name': 'Read', 'tool_input': {'file_path': 5}},
+    {'tool_name': 'Grep', 'tool_input': {'path': '/tmp'}},
+    {'tool_name': 'SomeNewTool', 'tool_input': {'target': '/home/ai/.ssh/config'}},
+])
+def test_ssh_hook_fails_closed_on_events_it_cannot_inspect(event, ssh_config):
+    """缺字段、字段类型不对、不认识的工具里带受保护路径，都按拒绝处理（PR #7 审核 R11）。"""
+    assert run_hook(event, ssh_config).returncode == 2, event

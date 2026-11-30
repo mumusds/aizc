@@ -1,24 +1,24 @@
 {
-  "version": "2.0",
+  "version": "2.1",
   "gates": [
     {
       "id": "G0",
       "title": "规格与追踪",
       "commands": [
         [
-          "python",
+          ".venv-docs/bin/python",
           "scripts/verify.py",
           "--profile",
           "docs"
         ],
         [
-          "python",
+          ".venv-docs/bin/python",
           "scripts/verify.py",
           "--profile",
           "reference"
         ],
         [
-          "python",
+          ".venv-docs/bin/python",
           "scripts/verify.py",
           "--profile",
           "design"
@@ -41,6 +41,18 @@
           "npm",
           "run",
           "check"
+        ],
+        [
+          "npm",
+          "test",
+          "--workspace",
+          "frontend/apps/web"
+        ],
+        [
+          "npm",
+          "test",
+          "--workspace",
+          "extension"
         ]
       ],
       "required_paths": [
@@ -54,12 +66,17 @@
       "title": "单元与接口契约",
       "commands": [
         [
+          "uv",
+          "run",
+          "--frozen",
           "python",
           "-m",
           "pytest",
           "tests/unit",
           "tests/contract",
-          "-q"
+          "-q",
+          "-W",
+          "error"
         ]
       ],
       "required_paths": [
@@ -73,17 +90,22 @@
       "title": "PostgreSQL与队列集成",
       "commands": [
         [
-          "python",
+          ".venv-docs/bin/python",
           "scripts/verify.py",
           "--profile",
           "db"
         ],
         [
+          "uv",
+          "run",
+          "--frozen",
           "python",
           "-m",
           "pytest",
           "tests/integration",
-          "-q"
+          "-q",
+          "-W",
+          "error"
         ]
       ],
       "required_paths": [
@@ -113,12 +135,17 @@
       "title": "真实provider与质量评测",
       "commands": [
         [
+          "uv",
+          "run",
+          "--frozen",
           "python",
           "-m",
           "pytest",
           "tests/evaluation",
           "--run-live",
-          "-q"
+          "-q",
+          "-W",
+          "error"
         ]
       ],
       "required_paths": [
@@ -131,11 +158,16 @@
       "title": "安全测试",
       "commands": [
         [
+          "uv",
+          "run",
+          "--frozen",
           "python",
           "-m",
           "pytest",
           "tests/security",
-          "-q"
+          "-q",
+          "-W",
+          "error"
         ]
       ],
       "required_paths": [
@@ -164,11 +196,16 @@
       "title": "部署与备份恢复",
       "commands": [
         [
+          "uv",
+          "run",
+          "--frozen",
           "python",
           "-m",
           "pytest",
           "tests/operations",
-          "-q"
+          "-q",
+          "-W",
+          "error"
         ]
       ],
       "required_paths": [
@@ -181,13 +218,13 @@
       "title": "独立审计与证据完整性",
       "commands": [
         [
-          "python",
+          ".venv-docs/bin/python",
           "scripts/audit_release.py"
         ]
       ],
       "required_paths": [
         "scripts/audit_release.py",
-        "reports/runtime/independent-audit.json"
+        "reports/evidence/independent-audit.json"
       ],
       "requires_live": false
     }

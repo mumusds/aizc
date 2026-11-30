@@ -13,7 +13,7 @@
 | 系统 | Ubuntu 24.04 LTS 或更新的 LTS（2026-11-29 在 26.04.1 上完成 T000，差别不影响开发） |
 | 软件 | uv（自动安装并管理项目用的 Python 3.12，系统自带的 Python 版本不影响；装依赖、生成 `uv.lock`，G1 要用）、Node 24 LTS 或更新的版本、Docker 与 Compose、Git、Playwright 装的 Chromium、Firefox、WebKit（端到端测试三种都要跑） |
 | 数据库 | 容器里的 PostgreSQL 17 加 pgvector 与 pg_trgm |
-| 账户 | 代理用普通用户运行，可以用 Docker；不需要 sudo 的地方不给 |
+| 账户 | 代理用普通用户运行，可以用 Docker；不需要 sudo 的地方不给。本仓库的开发虚拟机按用户决定给代理免密 sudo，方便安装系统包（ADR-019）；docker 组本来就等同 root，sudo 不是隔离边界，真正的边界是虚拟机本身 |
 | 快照 | 开工前打一个快照；每个里程碑通过后再打一个 |
 
 ## 2. 凭据：只给用得上的最小的
@@ -24,13 +24,15 @@
 | 模型接口（代理自己用） | 代理工具本身的密钥，在服务商那边设好消费上限 |
 | 模型接口（产品评测用） | 默认不给。需要做 G5 评测时，给一个单独的、有额度上限的测试密钥，并在 `.ai/approvals.json` 里授权 |
 | GitHub 接口（产品功能用） | 一个没有任何权限范围的只读令牌，只为提高频率限制 |
-| 其他 | 不给。虚拟机里不放云账号凭据、不放生产数据库密码、不放你的 SSH 私钥、不登录你的浏览器账号 |
+| 其他 | 不给。虚拟机里不放云账号凭据、不放生产数据库密码、不放你的 SSH 私钥、不登录你的浏览器账号。本仓库的开发虚拟机按用户决定保留一把连接用户自己服务器的 SSH 私钥，`.claude/settings.json` 的 deny 规则与钩子 `.claude/hooks/protect_ssh.py` 禁止代理读取它、发起 SSH 连接，`GIT_ALLOW_PROTOCOL=https:file` 让 git 不走 SSH 传输（ADR-019） |
 
 **绝不放进虚拟机的东西：** 生产环境的任何凭据；你真实的笔记、书签、密码。测试数据只用 `fixtures/` 与代理自己生成的合成内容。
 
 ## 3. 网络
 
-出站只放行：系统与语言的包管理源、Docker 镜像源、代码托管、代理工具与模型的接口、GitHub 接口。其余默认拒绝。入站只开你自己连接用的 SSH。
+出站只放行：系统与语言的包管理源、Docker 镜像源、代码托管、代理工具与模型的接口、GitHub 接口。其余默认拒绝。要落实就配在虚拟机之外（例如宿主机上的出网代理）：虚拟机里的代理拿到 root 也改不了。入站只开你自己连接用的 SSH。
+
+本仓库的开发虚拟机按用户决定不做域名白名单：直连外网不通，全部流量经宿主机上的代理，代理放行任意网站（ADR-019）。
 
 被测的抓取功能需要访问网页：测试用本地起的受控站点，不让代理对着真实网站跑抓取测试。
 
@@ -86,10 +88,21 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 
 任务状态只有四种：planned（未开始）、in_progress（进行中）、blocked（受阻，原因写进 `.ai/state.json` 的 blockers）、done（验收在当前提交上真实通过）。进行中与已完成的任务，依赖必须全部是 done；`.ai/state.json` 的 completed_tasks 与状态为 done 的任务一致，current_task 是一个依赖已满足、尚未完成的任务。`validation/test_contracts.py` 检查这些（ADR-014）。
 
-`.ai/checkpoints.json` 给每个里程碑定了退出条件。里程碑的任务全部完成后，代理运行 `python scripts/checkpoint.py`（T062 实现）核对退出条件，写 `reports/runtime/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划。
+`.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理在干净的工作区运行 `python scripts/run_gates.py --milestone M? --record`（T032）：按 `quality/gates.json` 跑这个里程碑的 gates，全部真实通过才写入里程碑门禁证据 `reports/evidence/milestone-M?.gates.json`（提交号、每个门禁的结果、日志哈希）；没有用例、有跳过、缺测试目录、没有授权的真实模型测试，都不算通过。然后写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划；再运行 `python scripts/checkpoint.py`（T062）核对退出条件。它读入库的门禁证据，证据的提交号必须在当前历史里；退出码 2 表示停在未批准的硬检查点或授权违规。
 
 - **软检查点**：写完报告继续。
-- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at` 与 `approved_by`。代理不得自己填。
+- **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at`、`approved_by` 与 `approved_commit`（检查点停下时在理由里给出的受测提交号，也就是你验收的那份代码），用自己的签名密钥提交。代理不得自己填（ADR-021）。
+
+### 人的签名（ADR-018）
+
+`.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它；它要完整的 git 历史。`.ai/` 下这四个文件不在文件清单里，人改它们不用重新生成清单。
+
+- **未配置签名人**（`.ai/approvers` 没有签名人行，开发包交付时的状态）：除 merge_to_main 以外的授权都必须为否，检查点不能批准。所以第一次批准硬检查点之前，人要先配置签名人。
+- **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。推到一个分支，开 PR，由你合并。
+- **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。配置过签名人以后，清空或删掉 `.ai/approvers` 不会退回未配置模式。
+- **批准只覆盖 `approved_commit` 写明的代码**（ADR-021）：之后代码改了、重跑了门禁，检查点会停下，给出新的受测提交号，等你对新版再批准一次；批准从哪个分支合进来不影响这个判断。撤回计费授权以 main 为准：撤回合入 main 后，没有合入 main 的旧分支也不能再启动 G5。
+- **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，并要求根提交与之后每个改动授权内容的提交都由这些指纹的密钥签名，代理自己生成的密钥签的一律不认。前提是代理的令牌没有改仓库变量的权限。
+- 用代码托管网页编辑提交不算人的签名：网页提交由平台的密钥签名，代理用令牌调接口也能得到同样的签名。
 
 M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就能看出来，这时纠偏最便宜。
 
@@ -100,7 +113,7 @@ M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就�
 1. 只经 PR 合并，用合并提交（`gh pr merge --merge`），保留任务的原子提交与提交号。不直接推送主分支，不强推，不删除或改写主分支历史。
 2. 合并前，在 PR 当前的最新提交上本轮实际跑过：manifest、docs、reference、design 四档；环境具备时加 db 与 prototype；`quality/gates.json` 里已经建起来的门禁。接上 CI（T062）以后，CI 也要通过。命令、退出码与提交号写进 PR 描述。合并时用 `--match-head-commit` 绑定验证过的那个提交。
 3. PR 以最新的主分支为基础，没有冲突。主分支在验证之后前进了，先更新再重新验证。
-4. 没有停在未批准的硬检查点上。硬检查点的里程碑报告写完后，人填上 `approved_at` 之前，不合并后续里程碑的工作。
+4. 没有停在未批准的硬检查点上。硬检查点的里程碑报告写完后，`scripts/approvals.py` 认定批准有效之前，不合并后续里程碑的工作。
 5. PR 不改 `.ai/approvals.json` 与检查点的批准字段，除非改动是人自己做的；这时在 PR 描述里写明是谁、什么时候、怎么改的。改 `contracts/decisions.json` 的 PR 要有用户对这次修改的明确批准，并写在对应的 ADR 里。
 
 合并不等于部署。部署仍由人完成。

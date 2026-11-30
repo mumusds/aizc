@@ -1,0 +1,4 @@
+# 签名人：只有这里列出的公钥签名的提交，才能改人掌握的设置（ADR-018）。
+# 格式是 git 的 gpg.ssh.allowedSignersFile：每行「邮箱 namespaces="git" 公钥类型 公钥」。
+# 私钥只放在人自己的机器上，不进开发虚拟机。没有签名人行时按“未配置”处理：
+# 除 merge_to_main 以外的授权都必须为否，检查点不能批准。配置方法见 docs/40_AUTONOMOUS_DEV_VM.md 第 7 节。

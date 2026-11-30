@@ -236,3 +236,137 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** db 档照旧在 PostgreSQL 17 上执行建表脚本；`tests/integration` 在按 `roles.example.sql` 建角色、由迁移角色执行 Alembic 迁移的库上重跑 `validation/test_database_live.py` 的全部用例；`tests/security` 检查设备列表的两个字段来自真实请求。
 
 **影响的文件。** `database/001_initial.sql`、`database/roles.example.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、命令、类型、枚举值。
+
+## ADR-017｜里程碑按自己的门禁出关；门禁命令可执行；证据摘要入库；清单只收开发包｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A5、A6、C1、P-H2、P-M10）发现四处让长任务按字面执行不下去：
+
+1. 每个里程碑的退出条件都写“本里程碑涉及的门禁在当前提交上真实通过”，哪些门禁算“涉及”没有定义。唯一的机器映射是需求的 gate 字段，按它推，M0 要 G9（独立审计，T099 才产出），M1 要 G5（真实模型，需要人的授权）。照字面执行，M0 要等到 M7 才能出关。
+2. `quality/gates.json` 的命令写 `python`，开发虚拟机里没有这个命令；G1 不含 `npm test`，前端那一份向量实现的测试不在任何门禁里。
+3. `.gitignore` 忽略整个 `reports/runtime/`，里程碑报告、任务证据与 G9 要求的 `independent-audit.json` 都在里面：干净检出与 CI 上 G9 永远过不了；回滚虚拟机快照时证据跟着丢；人在代码托管上看不到。
+4. `MANIFEST.json` 收录产品代码、锁文件与 `.ai/state.json`，几乎每个提交都要重写它；两个并行工作分支必然在它上面冲突。
+
+**决定。**
+
+- `.ai/checkpoints.json` 每个里程碑加 `gates`：M0 为 G0、G1、G2、G3、G6；M1–M5 加 G4；M6 再加 G7、G8；M7 为 G0–G9。退出条件改为“本里程碑 gates 列出的门禁在当前提交上真实通过”。需求的 gate 字段是发布时证明该需求的门禁，不决定里程碑何时出关；`contracts/requirements.json` 不改。
+- `quality/gates.json` 的命令用仓库约定的解释器：规格验证用 `.venv-docs/bin/python scripts/verify.py`，产品测试用 `uv run --frozen python -m pytest … -W error`；G1 加 `npm test`。测试检查这些约定。
+- 原始日志仍写 `reports/runtime/`，不进版本库。任务证据摘要写 `reports/evidence/<任务号>/README.md`，里程碑报告写 `reports/evidence/milestone-M?.md`，独立审计写 `reports/evidence/independent-audit.json`，都随提交入库，并列出所引原始日志的 SHA-256。T000、T025 的证据摘要照此补入。
+- 清单只收开发包：不再收 `backend/`、`frontend/`、`extension/`、`tests/`、`.github/`、根目录的构建与锁文件、`.ai/state.json`、`reports/evidence/`。产品工程的一致性由 G1–G8 与锁文件保证。人掌握的 `.ai/approvals.json`、`.ai/approvers`、`.ai/budget.json`、`.ai/checkpoints.json` 也不进清单，改由 ADR-018 的签名核验管（PR #7 审核 R12：否则人签名批准后还要重新生成清单）。
+- 顺带改正 `START_HERE.md` 第五步第 3 项与 ADR-015 不一致的说法。
+
+**代价。** 清单不再能发现产品代码被意外改动，这本来也不是它的用途。M0–M6 出关不再要求真实模型与独立审计，那两项全部压到发布候选，风险集中在 M7，由审核报告第 7 节的步骤 3（把需要真人与授权的验收单独列出）缓解。
+
+**迁移方式。** 不涉及数据。已有的 `reports/runtime/` 不动。
+
+**测试。** `validation/test_contracts.py` 新增两条：每个里程碑的 gates 合法、单调不减、只在 M7 要求 G5 与 G9，退出条件引用 gates 与 `reports/evidence/`；门禁命令只用 `.venv-docs/bin/python`、`uv run --frozen python`、`npm`，pytest 带 `-W error`，G1 含 `npm test`。
+
+**影响的文件。** `.ai/checkpoints.json`、`quality/gates.json`、`scripts/verify.py`、`validation/test_contracts.py`、`validation/README.md`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`tasks/BACKLOG.json`（T099 的步骤）、`.ai/state.json`、`reports/evidence/`、`MANIFEST.json`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-018｜授权内容只认人签名的提交｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A2、A3、P-H1）发现：
+
+1. `validation/test_contracts.py` 断言所有检查点的批准字段为空、除 merge_to_main 以外的授权全为否。人按 `START_HERE.md` 批准 M1 或授权真实模型之后，docs 档失败；docs 档是合并条件，之后的 PR 都合并不了。代理只剩停住，或改测试、撤回人的批准。
+2. 人与代理用同一个代码托管账号与同一个提交身份，文件也都能写，事后分不清一个批准是谁做的；免费套餐的私有仓库没有服务端保护。
+
+**选项。** 一是保留断言，人批准时临时改测试，等于每次都要人改验证工具。二是只查字段格式，不管是谁改的，代理填上批准也能通过。三是批准只认人签名的提交：签名密钥不进开发虚拟机，代理拿不到。
+
+**决定。** 取第三种。
+
+- 授权内容：`.ai/approvals.json` 与 `.ai/budget.json` 除 notes 以外的值；`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）；`.ai/approvers` 的签名人；`contracts/decisions.json`。
+- `.ai/approvers` 用 git 的 SSH 签名人文件格式。没有签名人行时按“未配置”处理，沿用原来的规则：除 merge_to_main 以外的授权必须为否，检查点不能批准。
+- 历史里只要配置过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置。配置签名人的提交必须由它自己列出的签名人签名，它证明当时的全部授权内容。此后改动授权内容的每个非合并提交都要由改动前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；工作区里不能有未提交的授权改动；浅克隆无法核验时判违规。有违规时所有授权按否处理。
+- 环境变量 `ZC_APPROVER_FINGERPRINTS` 可把签名人固定在仓库之外，CI 从仓库变量传入；设了它，签名人文件里的每把公钥、根提交与之后每个改动授权内容的提交的签名密钥，都必须在其中。
+- `scripts/approvals.py` 实现这些规则，`validation/test_contracts.py` 用它替换原来的两条断言；硬检查点集合改为“至少包含 M1、M4、M7”，与检查点文件“人可以把 soft 改成 hard”一致。人的操作写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
+
+**代价。** 人第一次批准之前要配置一把签名密钥。代码托管网页上的编辑不算签名。代理仍然可以改 `scripts/approvals.py` 本身；这样的改动会出现在 diff 里，服务端保护（审核报告 A2：独立的代理账号、CODEOWNERS）生效后由人审批。
+
+**迁移方式。** 仓库里还没有任何批准，现状（只有 merge_to_main 为 true）在未配置模式下照旧有效。人配置签名人的那个签名提交同时确认 merge_to_main。
+
+**测试。** `validation/test_approvals.py` 在临时仓库里用一次性 SSH 密钥演练：未配置时的旧规则；签名人签名的批准生效；未签名或用代理密钥签名去改批准、预算、硬改软、决定、签名人，都判违规且全部授权失效；授权内容以外的改动不需要签名；根提交必须自签；工作区未提交的改动；合并提交不能凭空改授权；固定指纹；字段格式。对检查器做了 7 处变异，测试都能抓到。该文件加入 docs 档。
+
+**影响的文件。** `scripts/approvals.py`、`.ai/approvers`、`validation/test_approvals.py`、`validation/test_contracts.py`、`scripts/verify.py`、`goal.md`、`START_HERE.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/approvals.json` 与 `contracts/decisions.json`。
+
+## ADR-019｜开发虚拟机的实际边界：免密 sudo、出网不限域名、保留一把 SSH 私钥｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A1）实测这台开发虚拟机与 `docs/40_AUTONOMOUS_DEV_VM.md` 第 1–3 节的要求有三处不符：
+
+1. 代理所用的账户有免密 sudo。
+2. 直连外网不通，全部流量经宿主机上的 HTTP 代理，但这个代理放行任意网站。
+3. `~/.ssh` 里有一把连接用户自己服务器的私钥。
+
+审核建议改成“sudo 要密码、宿主机代理上配域名白名单、私钥移出虚拟机”。
+
+**决定。** 2026-11-29 用户逐条决定：
+
+- **sudo：保留免密。** 这是专用虚拟机，代理安装系统包方便。docker 组本来就等同 root，sudo 不是隔离边界；真正的边界是虚拟机本身。
+- **出网：不做域名白名单。** 维持现状：只能经宿主机代理出网，代理不限域名。
+- **SSH 私钥：保留，但代理不能碰。** 这把私钥用户要用。本项目的 `.claude/settings.json` 加 deny 规则（`Read(~/.ssh/**)`、`Edit(~/.ssh/**)`、`ssh`、`scp`、`sftp`、`ssh-add`），并加 PreToolUse 钩子 `.claude/hooks/protect_ssh.py`：工具调用里出现 `~/.ssh` 目录、那把私钥的文件名、那台服务器的主机别名、SSH 客户端命令、`ssh://` 地址或 git 的 SSH 设置，一律拒绝；读不懂钩子输入时也拒绝。`ssh-keygen` 不拦，ADR-018 的签名核验要用它。钩子挂在全部工具上。项目环境另设 `GIT_ALLOW_PROTOCOL=https:file`：git 用 scp 风格或已配置的远端自己发起 SSH 时，在传输层就被拒绝（PR #7 审核 R2-08、R3-07）。
+- `docs/40_AUTONOMOUS_DEV_VM.md` 的要求保留为通用建议，并写明本仓库的开发虚拟机按本决定执行；`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md` 的相应说法同步修改。`docs/20_DEVELOPMENT_GUIDE.md` 里与 ADR-015 矛盾的“不自动推远端”顺带改为“只推送工作分支”。
+
+**代价（剩下的风险）。**
+
+- 被收藏的网页、文档、模型输出里的提示注入，可以让代理把虚拟机里的内容发到任意网站。能被带走的有：代码与规格、GitHub 令牌（只授权本仓库）、代理工具的凭据。
+- 钩子与 deny 规则挡的是明显的访问，挡不住拼接字符串、编码这类刻意绕过，也挡不住经 sudo 或 docker 的越权。这把私钥仍然在虚拟机里。
+- 缓解办法（由人决定是否采用）：给这把私钥设口令（`ssh-keygen -p`），代理拿到文件也用不了；或者只在人需要时用 ssh-agent 临时加载。
+
+**测试。** `validation/test_guardrails.py` 新增 43 例，用一份假的 SSH 配置（`ZC_SSH_CONFIG`），仓库里不出现真实的主机别名与私钥文件名：19 种访问私钥或发起 SSH 连接的命令被拒（包括用绝对、相对路径调用客户端），8 种日常命令（推送、生成临时密钥、签名核验、安装 openssh-client 等）放行，文件工具按路径而不是按文字内容判断，没有 SSH 配置时通用规则照样生效；读不懂输入、缺必需字段、字段类型不对时拒绝，不认识的工具检查它的全部文字参数。主机别名与私钥文件名由钩子在运行时从 `~/.ssh/config` 读取。另在真实会话里核对过：`ssh -V` 被钩子拒绝，读取 `~/.ssh/config` 被 deny 规则拒绝。
+
+**影响的文件。** `.claude/settings.json`、`.claude/hooks/protect_ssh.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`docs/17_SECURITY_PRIVACY.md`、`docs/20_DEVELOPMENT_GUIDE.md`、`START_HERE.md`、`docs/reviews/2026-11-29-plan-config-autonomy-review.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值；不改锁定的决定（D25 没有涉及 sudo、出网与私钥）。
+
+## ADR-020｜T032 交付门禁执行器；各门禁的测试入口归负责该能力的任务｜接受
+
+**背景。** R032 与 T032 的验收原文是“quality/gates.json 的 G0–G9 各有真实命令；没有用例、全部跳过、未运行都判为未通过”。PR #7 第 2 轮审核（R2-04）指出：T032 标为完成时，G4、G7 的 npm 入口、G5、G8 的测试目录、G9 的审计脚本都还不存在。照字面读，这些入口都得在 M0 建好，可它们测的能力分别在 M1–M7 才实现：G5 要真实模型与人的计费授权，G9 要发布候选的独立审计。M0 只有全部任务完成才能出关，于是 M0 要等到 M7，和 ADR-017 刚解开的死锁是同一种。
+
+**决定。**
+
+- T032 负责门禁的执行与判定：`scripts/run_gates.py` 按 `quality/gates.json` 执行；缺测试目录或入口、没有用例、有跳过、未运行、没有人签名授权的真实模型门禁，都判为未通过。
+- 各门禁的测试入口由负责该能力的任务建立：G4 由 T061（第一个界面任务）建，G5 由 T029（模型适配器）建，G7 由 T030 建，G8 由 T021 建，G9 由 T099 建。建立之前，执行器判它们为 NOT_RUN，并挡住列了它们的里程碑出关（ADR-017 的里程碑门禁清单）。
+- R032 与 T032 的验收文字改成上面的意思，两处逐字相同。T032 按新的验收已经完成。
+
+**代价。** “每个门禁都有能跑的入口”这件事分散到五个任务里，要靠里程碑门禁挡住遗漏：M1 出关时 G4 必须真实通过，M6 时 G7、G8 必须真实通过，M7 时全部门禁都必须真实通过。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 检查每条需求与它的任务验收逐字相同（PR #7 第 3 轮审核指出原来没有这条断言，R3-10，已补上）；`validation/test_guardrails.py` 检查入口已建立的门禁都在 CI 里运行，建立入口的任务要同时把门禁加进 `.github/workflows/ci.yml`（R3-09）；`validation/test_guardrails.py` 检查执行器把缺入口、没有用例、有跳过、未授权的真实模型门禁都判为未通过；在仓库上实跑，G4、G5、G7、G8、G9 为 NOT_RUN。
+
+**影响的文件。** `contracts/requirements.json`（R032 的验收）、`tasks/BACKLOG.json`（T032 的验收）、由它们生成的 `tasks/TASKS.md` 与 `docs/24_REQUIREMENTS_TRACEABILITY.md`、`reports/evidence/T032/README.md`、`docs/29_REVIEW_CHANGELOG.md`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-021｜硬检查点的批准写明它批准的提交｜接受
+
+**背景。** PR #7 第 6、7 轮审核、收口复核与后续 PR 的两轮审核（R6-02、R7-01、C-04、R1-01、R2-01、R2-02）都落在同一处：批准记录只有 `approved_at` 与 `approved_by`，`scripts/checkpoint.py` 只能沿 git 历史反推“人签名时看到的是哪份代码”。合并、同一记录在两条分支上各签一次、只改里程碑标题、签名根之前的旧提交，每种历史形状都要补一条规则，补完又出现新的形状。
+
+**选项。** 一是继续补历史推断的规则。二是批准记录写明人验收的那份代码的提交号，检查点只做一次比较。
+
+**决定。** 取第二种。
+
+- `.ai/checkpoints.json` 每个里程碑的批准字段是 `approved_at`、`approved_by`、`approved_commit`，三者同时为空或同时填写；`approved_commit` 是完整的提交号。它属于 ADR-018 的授权内容，只认人签名的提交。
+- 硬检查点停下时，`scripts/checkpoint.py` 在理由里给出受测提交号；人验收这份代码，把它填进 `approved_commit`，签名提交。
+- 批准有效的条件：签名核验通过（ADR-018），并且 `approved_commit` 与受测提交只差证据与任务状态文件。批准从哪个分支、经过怎样的合并进来，都不影响这个判断。
+- 批准只覆盖它写明的代码。批准之后改了产品代码、重跑了门禁，受测提交就变了，要人再批准一次。批准时已在目标分支上、但不在 `approved_commit` 里的产品改动属于后面的工作，由后面里程碑的门禁与检查点覆盖。
+- 最后一个里程碑例外：它之后没有里程碑，出关时受测提交必须与当前 HEAD 只差证据与任务状态，否则停在它上面，等代理在当前提交上重跑门禁、更新报告，再请人批准。
+- 检查点只用 `scripts/approvals.py` 核验时读到的那份里程碑记录；核验之后检查点文件又变了，就停下重跑。`approved_commit` 必须是提交对象。
+
+**代价。** 人批准时多填一个提交号。R6-02 原来的处理（批准合进已有产品改动的分支时，合并结果也要被验收）改为上面最后一条。
+
+**迁移方式。** 仓库里还没有任何批准，`.ai/checkpoints.json` 不用改：没有这个字段等于为空。
+
+**测试。** `validation/test_guardrails.py`：批准只覆盖写明的提交；返工后要重新批准；只改其他字段不算批准新代码；没写或写了不存在的提交都不算；分支合并、同一记录重签后合回旧分支、合并采用另一边的批准记录。`validation/test_approvals.py`：三个字段同时填写，提交号格式。
+
+**影响的文件。** `scripts/checkpoint.py`、`scripts/approvals.py`、`validation/test_guardrails.py`、`validation/test_approvals.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`START_HERE.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/checkpoints.json`。
+
+## ADR-022｜授权内容的合并按三方合并核对｜接受
+
+**背景。** ADR-018 要求合并提交的授权内容“等于某个已核验的父提交”。后续 PR 第 4 轮审核（R4-01）指出：main 上已签名撤回计费授权，合并一条旧分支时若取了旧分支的授权文件，合并结果等于旧分支那个已核验的父提交，检查照样通过，撤权就这样被一次合并撤销了，没有人重新签名。
+
+**选项。** 一是保留原规则，靠人合并时留意。二是按三方合并核对：以合并基点为准，看每一边改了什么。
+
+**决定。** 取第二种。授权内容分五项，各在一个文件里（approvals、budget、checkpoints、approvers、decisions）。两个父提交都已核验时，用 git 自己的三方合并（`git merge-tree`，交叉合并留下的多个最佳共同祖先也由它处理）：git 能干净合并的文件，合并提交里的这一项必须等于合并结果；有冲突的文件，必须等于其中一边。章鱼合并、有签名根之前的父提交时，每一项都要等于某个已核验的父提交。比较用保留 JSON 类型的规范写法，1 与 true 不相等。历史里解析不了或不是 UTF-8 的授权文件按内容摘要比较，人签名改正之后不再一直判违规；当前生效的内容不是 UTF-8 一律判违规。
+
+**代价。** 两边改了同一个文件里会冲突的地方时，合并只能取其中一边；要合成两边的改动，由人另外签名提交。依赖 git 2.38 以上的 `merge-tree --write-tree`。
+
+**迁移方式。** 仓库里还没有签名人，现有历史不受影响。
+
+**测试。** `validation/test_approvals.py`：合并取旧分支的授权文件撤销 main 上的撤权，判违规；正常合并保留撤权；交叉合并之后保留撤权通过、恢复旧值判违规；两边签名改了同一文件的不同里程碑，干净合并通过；签名的数字 1 被未签名改成 true，判违规；签名提交的损坏文件被未签名提交换成合法内容，仍要签名；签名误存 UTF-16、再签名改回 UTF-8 之后恢复；签名人文件不是 UTF-8，按提交核验也拒绝。
+
+**影响的文件。** `scripts/approvals.py`、`validation/test_approvals.py`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。

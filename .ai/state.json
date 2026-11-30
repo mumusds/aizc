@@ -1,15 +1,17 @@
 {
   "schema_version": "2.0",
-  "spec_version": "2.0",
+  "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "in_progress",
-  "last_verified_commit": "68470d0d61879af2ab73bad9a1f7e3bc6739879f",
+  "status": "planned",
+  "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
     "T000",
-    "T025"
+    "T025",
+    "T032",
+    "T062"
   ],
   "blockers": [],
-  "next_action": "T025 已完成（分支 agent/t025-auth-isolation，证据 reports/runtime/T025/）。下一步 T018：隐私与外发策略。M0 其余任务：T032、T062。T025 只做了接口与数据库；登录页（设计 w19-auth 的登录部分）还没有任务认领，见 T025 证据的遗留项。部署授权（G8）到 T036 时由人在 .ai/approvals.json 给出。"
+  "next_action": "PR #7 等人合并（护栏 PR）。不等它：做第 3 步的任务表 ADR（人已决定：命令栏先能搜标题与原文；登录与账号并入 T061、令牌与设备并入 T015；T029、T053 前移到 M1；独立审计由 Codex 只读核对、人签名确认；另统一 R062/T062 的验收措辞），同时新增一个护栏任务：把授权核验简化为只认 main 第一父链上人签名的提交，并解决 T062 后续 PR 收口复核的 C-01 至 C-03，在 M1 第一次批准之前完成。然后做 T018。都在 agent/t062-guardrails 之上开工作分支，按小 PR 审核，PR #7 合并后改基到 main。"
 }

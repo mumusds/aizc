@@ -12,7 +12,7 @@ python scripts/verify.py --profile db          # test_database_live.py，需要 
 python scripts/verify.py --profile release     # 现在一定是 BLOCKED
 ```
 
-每一档的日志、junit 与 result.json 写到 `reports/runtime/<run_id>/`，不进版本库。
+每一档的日志、junit 与 result.json 写到 `reports/runtime/<run_id>/`，不进版本库；随提交入库的证据摘要在 `reports/evidence/`（ADR-017）。
 
 | 文件 | 内容 |
 |---|---|
