@@ -264,7 +264,7 @@
     "steps": [
       "抽取 → Canonical AST → 校验（contracts/content.schema.json）。",
       "模型结构建议用 prompts/structure.md，输出过 structure_ops.schema.json 校验后才应用。",
-      "保真评测：fixtures 与 docs/19 的样本，逐块比对。"
+      "保真评测：开发期用 fixtures 与合成样本逐块比对；有授权的真实网页样本（docs/19）由人提供，归 T099 的发布评测。"
     ]
   },
   {
@@ -410,7 +410,7 @@
       "R012"
     ],
     "status": "planned",
-    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；评测集上的指标达到 docs/19 第 4 节的检索门槛（Recall@10、nDCG@10、MRR 与分语言下限，must_not_return 为零）。",
+    "acceptance": "中文技术词、英文词、代码符号、用户备注都能命中；删除或归档的内容立即退出默认结果；开发评测集（fixtures/ 与代理生成的合成样本）上按 docs/19 第 4 节计算指标并记录基线，must_not_return 为零，合成的精确名字与网址用例都首位命中；docs/19 第 4.1 节的全部检索门槛（Recall@10、nDCG@10、MRR 与分语言下限，must_not_return 为零，精确名字或网址首位命中率 100%）在人提供的评测集（T099 的发布评测，G5）上验收。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -444,7 +444,7 @@
       "R013"
     ],
     "status": "planned",
-    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回；评测集上混合检索的 nDCG@10 显著高于只用关键词（配对 bootstrap 95% 置信区间下界大于 0，见 docs/19 第 4 节）。",
+    "acceptance": "关键词与向量两路召回后融合；只用同一个 embedding profile 的向量；向量服务不可用时关键词检索照常工作；权限过滤先于召回；T012 的合成精确名字与网址用例经 hybrid 路径（省略 mode 时的默认）最终首条仍是目标，最终结果里 must_not_return 出现零次（含一个只有向量分支能命中的已删除资源）；开发评测集（fixtures/ 与代理生成的合成样本）上记录混合检索与只用关键词的 nDCG@10 对比；“显著高于”（配对 bootstrap 95% 置信区间下界大于 0，见 docs/19 第 4 节）在人提供的评测集（T099 的发布评测，G5）上验收。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/11_ALGORITHMS.md"
@@ -477,7 +477,7 @@
       "R014"
     ],
     "status": "planned",
-    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型；连接器离线时可以选只用允许云端的内容回答（answer_sources=remote_allowed_only），disabled 的内容从不进入回答；拒答与引用达到 docs/19 第 4 节的门槛。",
+    "acceptance": "回答里的每个论断都带可点击的引用，能定位到具体资源版本与块；没有证据时明确说没有，不编造，不去公网搜索；用到 local_only 内容时只用内网或本机模型；连接器离线时可以选只用允许云端的内容回答（answer_sources=remote_allowed_only），disabled 的内容从不进入回答；服务端逐条校验 quote 是本次获准上下文中所引版本的那一块的原文子串：替身模型返回真实的块编号与编造的 quote，或引用块 A 而 quote 只在同版本的块 B 里时，都丢弃整份回答、回退到检索结果；开发评测集（fixtures/ 与代理生成的合成样本）上记录拒答与引用指标（引用能否支撑论断的人工抽检归 T099）；docs/19 第 4 节的门槛在人提供的评测集（T099 的发布评测，G5）上验收。",
     "reads": [
       "docs/13_SEARCH_RECOMMENDATIONS.md",
       "docs/19_EVALUATION_DATA.md"
@@ -544,7 +544,7 @@
       "R016"
     ],
     "status": "planned",
-    "acceptance": "contracts/mcp-tools.json 列出的工具在至少一个真实 MCP 客户端里可用；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
+    "acceptance": "contracts/mcp-tools.json 列出的工具用 MCP 官方 SDK 的客户端经 stdio 全部调通（在人使用的桌面 MCP 客户端里实测归 T099 的发布验收）；读写权限分开；保险箱内容永远不出现在任何工具的返回里；save_knowledge 的 input_text 含短输入里的强信号明文时，转调 createIngestion 后原样传回 422 secret_in_plaintext，内容没有保存或入队。",
     "reads": [
       "docs/08_MCP_INTEGRATION.md"
     ],
@@ -559,7 +559,7 @@
     "steps": [
       "stdio MCP 薄适配，只转调 REST。",
       "工具返回里对 secret 类型只给标签。",
-      "在目标客户端实测并留证据。",
+      "用 MCP 官方 SDK 的客户端经 stdio 调通全部工具并留证据；人使用的桌面客户端实测在 T099。",
       "save_knowledge 转调 createIngestion，把 422 secret_in_plaintext 原样传回，不另写检测（从 T045 移来）。"
     ]
   },
@@ -971,7 +971,7 @@
       "R030"
     ],
     "status": "planned",
-    "acceptance": "主流程只用键盘可以完成；中文输入法组词时不触发快捷键；在 360、768、1440、2560 像素宽度与 200% 缩放下可用；性能基准按 docs/18 报告 p95。",
+    "acceptance": "主流程只用键盘可以完成；中文输入法组词时不触发快捷键（用组词事件自动化验收；真实输入法与真机由人在 T099 的发布验收里核对）；在 360、768、1440、2560 像素宽度与 200% 缩放下可用；性能基准按 docs/18 报告 p95。",
     "reads": [
       "docs/14_UI_UX.md"
     ],
@@ -1153,7 +1153,7 @@
       "R036"
     ],
     "status": "planned",
-    "acceptance": "在一台干净的境外云主机上按文档用 Docker Compose 部署成功：Caddy 提供 HTTPS，数据库不对外，worker 无入站端口；镜像与依赖锁定版本；升级与回滚各演练一次。",
+    "acceptance": "在本机隔离的全新虚拟机或容器环境里按 docs/21 的本机演练用 Docker Compose 部署成功，入口只能从演练环境访问（容器演练只绑定回环地址，启动后核对实际监听地址；代理不部署到真实云主机，D25）：Caddy 提供 HTTPS，数据库不对外，worker 无入站端口；镜像与依赖锁定版本；升级与回滚各演练一次；在干净的临时境外云主机上按文档部署、升级与回滚由人执行并提交证据（D25），归 T099 的发布验收。",
     "reads": [
       "docs/21_DEPLOYMENT.md"
     ],
@@ -1241,7 +1241,7 @@
       "前端把 contracts/commands.json 作为构建输入生成类型与菜单；后端提供 listCommands 原样返回注册表。",
       "实现匹配：NFKC 归一化、小写、前缀匹配、完全相等优先、其余按注册表顺序。",
       "回车、空格、Tab 选中；Esc 关闭；上下键移动；组词状态（isComposing）时全部不响应。",
-      "单元测试逐条跑向量；E2E 用真实输入法事件验证组词。"
+      "单元测试逐条跑向量；E2E 用组词事件（compositionstart 到 compositionend）验证组词；真实输入法在 T099 由人核对。"
     ]
   },
   {
@@ -2189,7 +2189,7 @@
       "R062"
     ],
     "status": "planned",
-    "acceptance": "G0–G9 在同一个候选提交上连续三轮通过；独立审计者（新的上下文、只读权限）核对原始证据并签字；存入回执页（w03-receipts，各类回执都已可操作）与 design/web 整页截图比对，差异在 docs/39 规定的阈值内；未经授权不做生产发布。",
+    "acceptance": "按 T099 开工前定下的发布流程 ADR 执行，并满足这些不变式：三轮完整门禁（G0–G9）在同一个冻结的候选提交、同一份人签名的语料与评测集清单（含保留集划分）、锁定的 prompt、model 与 embedding profile 上连续通过，任一项变化就重新计数；验证这些证据的程序（发布编排器、G9 入口）与随候选发布的说明在冻结前交付，冻结后只产生证据、签名与任务状态记录；G5 每次运行都要有效的人签名计费授权，语料与评测集由人提供并签名（材料构成按 docs/18 第 5 节，标注、保留集与指标按 docs/19），代理不出题、不标注、不判分；人对实际输出的抽检（引用，清洗正文里的数字、否定、表格行列与图注，至少 30 个技术页面的代码块逐块核对，见 docs/19 第 4 节与 docs/36 第 7 节）与自动指标都达标 G5 才算通过；独立审计由只读的 Codex 新会话直接核对当前冻结候选的全部发布证据（三轮门禁的原始证据、人的发布验收记录、发布清单要求的依赖扫描、镜像扫描与 SBOM）并给出报告，编排器原样保存为 reports/evidence/independent-audit.json，人签名确认绑定候选提交、审计报告与这些证据摘要的声明；G9 核验这份签名与审计结论，签名缺失、签名人不受信、内容对不上，或任一证据缺失、失败、与摘要不符、属于其他候选，或审计结论未通过，都失败；发布判定与 M7 出关都采用同一冻结候选经 G9 核验的三轮结果，只登记这些结果不触发新的 G5 调用；人的发布验收（真实的桌面 MCP 客户端、真实中文输入法与真机、由人在干净的临时境外云主机上按文档部署、升级与回滚，D25）按清单逐项记录，缺项不通过；存入回执页（w03-receipts，各类回执都已可操作）与 design/web 整页截图比对，差异在 docs/39 规定的阈值内；未经授权不做生产发布。",
     "reads": [
       "docs/27_RELEASE_CHECKLIST.md",
       "docs/18_TEST_PLAN.md"
@@ -2199,10 +2199,11 @@
     "design": [],
     "journeys": [],
     "steps": [
-      "冻结候选提交。",
-      "连续三轮完整门禁，证据摘要入 reports/evidence，原始日志在 reports/runtime。",
-      "独立审计并出具 reports/evidence/independent-audit.json。",
-      "写发布说明与已知限制；等待人决定是否部署。"
+      "开工前写发布流程 ADR：冻结、签名、计费授权、云主机演练的限时授权与检查点的配合，声明与汇总证据的格式，最低的设备、浏览器与输入法清单，以及 quality/release_readiness.json 与发布证据的关系。",
+      "冻结前交付发布编排器与 G9 入口，写好随候选发布的说明；人提供并签名语料与评测集清单。",
+      "冻结候选提交，收集三轮 G0–G8 的待核对证据（原始日志在 reports/runtime）；G5 运行后由人抽检实际输出；人按清单完成发布验收并记录。",
+      "只读的 Codex 新会话直接核对当前候选的全部发布证据（三轮原始证据、人的发布验收记录、依赖扫描、镜像扫描与 SBOM）并给出审计报告，编排器原样保存；人签名确认声明。",
+      "G9 逐轮核验证据、审计结论与签名，某一轮只在它的证据通过 G9 后才计数；发布判定与 M7 出关都采用这三轮结果，登记不重跑 G5；等待人决定是否部署。"
     ]
   }
 ]
