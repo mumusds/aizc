@@ -1147,7 +1147,31 @@ def test_the_checkpoint_uses_the_records_the_signature_check_read(tmp_path):
     cp['milestones'][1]['approved_commit'] = git('rev-parse', 'HEAD')  # 核验之后才改成 B，没有签名
     (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
     out = checkpoint.evaluate(root, None, approvals(approved=['M1'], checkpoints=verified))
-    assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('stop', 'M1', []), out['reason']
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []) and '又变了' in out['reason'], out['reason']
+
+
+def test_a_change_while_the_checkpoint_runs_is_a_stop(tmp_path, monkeypatch):
+    """核对证据期间，工作区合入了人签名撤回 M1 的批准：返回之前再读一次，发现变了就停下（R4-02）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['decision'] == 'continue'
+    original = checkpoint.recorded_results
+
+    def withdrawn_meanwhile(root_, m, head):
+        cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+        cp['milestones'][1].update(approved_at=None, approved_by=None, approved_commit=None)
+        (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+        return original(root_, m, head)
+    monkeypatch.setattr(checkpoint, 'recorded_results', withdrawn_meanwhile)
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', []), out['reason']
+
+
+def test_authority_violations_stop_before_reading_the_records(tmp_path):
+    """签名核验已经判违规时，不再遍历可能损坏的里程碑记录（R4-02）。"""
+    root = world(tmp_path, [task('T1', 'M0')])
+    (root / '.ai/checkpoints.json').write_text('{"milestones": [1]}', encoding='utf-8')
+    out = checkpoint.evaluate(root, None, approvals(violations=['授权内容无法解析']))
+    assert (out['decision'], out['allowed_tasks']) == ('stop', [])
 
 
 def test_an_approval_without_the_commit_it_approves_does_not_count(tmp_path):

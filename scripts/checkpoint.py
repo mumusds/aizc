@@ -24,7 +24,8 @@
   只改这个里程碑的其他字段不会让旧批准覆盖新代码（R2-01）。批准从哪个分支、经过怎样的合并进来都不影响这个判断
   （R6-02、C-04、R1-01）；批准之后才合进来的产品改动属于后面的工作，由后面里程碑的门禁与检查点覆盖。
   门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。批准记录只取签名核验时读到的那一份：
-  核验之后检查点文件又变了，就停下要求重跑（R3-01）。approved_commit 必须是提交，不能是树（R3-05）。
+  核验之后检查点文件又变了，就停下要求重跑（R3-01）；签名核验已判违规时不再读里程碑记录；返回继续或完成之前再读一次
+  HEAD 与检查点文件，运行期间变了也停下（R4-02）。approved_commit 必须是提交，不能是树（R3-05）。
 - 最后一个里程碑之后没有里程碑覆盖新的改动，所以它出关时，受测提交必须与当前 HEAD 只差证据与任务状态（R3-03）。
 - 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
@@ -117,11 +118,35 @@ def approval_covers(root: Path, m: dict, tested: str | None) -> bool:
     return same_code(root, tested, approved)
 
 
+def read_milestones(root: Path):
+    try:
+        return json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
-    milestones = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
+    head = head_commit(root)
+    out = {'head': head, 'gates_result_commit': (gates_result or {}).get('commit'), 'approvals_mode': approvals_report.mode,
+           'approval_violations': approvals_report.violations, 'milestones': [], 'current_milestone': None, 'allowed_tasks': []}
+    if approvals_report.violations:  # 先看违规：违规时不再遍历可能损坏的记录（R4-02）
+        out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规')
+        return out
+    milestones = read_milestones(root)
+    verified = getattr(approvals_report, 'checkpoints', None)
+    if milestones is None or (verified is not None and verified != milestones):  # 签名核验之后检查点文件又变了（R3-01）
+        out.update(decision='stop', reason='签名核验之后 .ai/checkpoints.json 又变了或读不了：重新运行检查点')
+        return out
+    out.update(decide(root, gates_result, approvals_report, milestones, head))
+    # 返回继续或完成之前再读一次：运行期间合入了撤回批准之类的改动，就不能按旧的记录放行（R4-02）
+    if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones):
+        out.update(decision='stop', reason='检查点运行期间 HEAD 或 .ai/checkpoints.json 变了：重新运行检查点', allowed_tasks=[])
+    return out
+
+
+def decide(root: Path, gates_result: dict | None, approvals_report, milestones: list[dict], head: str | None) -> dict:
     tasks = json.loads((root / 'tasks/BACKLOG.json').read_text(encoding='utf-8'))
     by_id = {t['id']: t for t in tasks}
-    head = head_commit(root)
     current_results = {}
     head_gates = subprocess.run(['git', 'show', 'HEAD:quality/gates.json'], cwd=root, capture_output=True)
     head_digest = hashlib.sha256(head_gates.stdout).hexdigest() if head_gates.returncode == 0 else None
@@ -159,17 +184,9 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
         row['exited'] = row['ready_for_review'] and (m['checkpoint'] == 'soft' or row['approved'])
         rows.append(row)
 
-    out = {'head': head, 'gates_result_commit': (gates_result or {}).get('commit'), 'approvals_mode': approvals_report.mode,
-           'approval_violations': approvals_report.violations, 'milestones': rows}
+    out = {'milestones': rows}
     current = next((r for r in rows if not r['exited']), None)
     out['current_milestone'] = current['id'] if current else None
-    if approvals_report.violations:
-        out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规', allowed_tasks=[])
-        return out
-    verified = getattr(approvals_report, 'checkpoints', None)
-    if verified is not None and verified != milestones:  # 签名核验之后检查点文件又变了（R3-01）
-        out.update(decision='stop', reason='签名核验之后 .ai/checkpoints.json 又变了：重新运行检查点', allowed_tasks=[])
-        return out
     if current is None:
         out.update(decision='done', reason='全部里程碑已出关', allowed_tasks=[])
         return out

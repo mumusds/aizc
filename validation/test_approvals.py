@@ -407,3 +407,47 @@ def test_the_report_carries_the_records_it_verified(repo):
     """核验结果带着它读到的里程碑记录，检查点只用这一份（R3-01）。"""
     report = repo.check()
     assert report.checkpoints == checkpoints()['milestones']
+
+
+def test_a_merge_cannot_undo_a_signed_change_from_the_other_side(repo, keys):
+    """main 上签名撤回了计费授权；合并旧分支时取了旧分支的授权文件，等于撤销了撤权：判违规（R4-01）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('owner allows billable test calls', keys['owner'])
+    repo.git('branch', 'old')
+    repo.write('.ai/approvals.json', billing(False))
+    repo.commit('owner withdraws it', keys['owner'])
+    repo.git('switch', '-q', 'old')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    repo.commit('work on the old branch')
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '--no-commit', 'old')
+    repo.write('.ai/approvals.json', billing(True))  # 误选了旧分支的授权文件
+    repo.git('add', '-A')
+    repo.git('commit', '-q', '-m', 'merge the old branch, keeping its approvals')
+    report = repo.check()
+    assert any('合并提交' in v for v in report.violations) and report.approvals['extra_billable_test_api_calls'] is False
+    repo.git('reset', '-q', '--hard', 'HEAD^')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge the old branch', 'old')  # 正常合并保留撤权
+    assert repo.check().violations == []
+
+
+def test_a_broken_signed_file_replaced_without_a_signature_is_caught(repo, keys):
+    """人签名提交了一份损坏的检查点文件，之后未签名的提交把它换成合法的空列表：这次改动仍要签名（R4-03）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    (repo.path / '.ai/checkpoints.json').write_text('{\n', encoding='utf-8')
+    repo.commit('owner saves a broken file', keys['owner'])
+    repo.write('.ai/checkpoints.json', {'milestones': []})
+    repo.commit('unsigned replacement')
+    assert any('没有由签名人签名' in v for v in repo.check().violations)
+
+
+def test_a_signed_file_in_another_encoding_can_be_fixed(repo, keys):
+    """人签名提交了 UTF-16 的检查点文件，又签名改回 UTF-8：错的那一版判违规，改正之后恢复（R4-04）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    (repo.path / '.ai/checkpoints.json').write_bytes(json.dumps(checkpoints(), ensure_ascii=False).encode('utf-16'))
+    repo.commit('owner saves the file as UTF-16', keys['owner'])
+    assert any('无法解析' in v for v in repo.check().violations)
+    repo.write('.ai/checkpoints.json', checkpoints())
+    repo.commit('owner saves it as UTF-8 again', keys['owner'])
+    assert repo.check().violations == []

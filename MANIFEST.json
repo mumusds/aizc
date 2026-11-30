@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T00:45:21Z",
+  "created_at": "2026-11-30T00:55:50Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14130770,
+  "total_bytes": 14139794,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 53176,
-      "sha256": "2c06d1a489d9bc95b472b9fd85d1054a6d61cc29f938fe96ddd427a943c62c4b"
+      "bytes": 54906,
+      "sha256": "53424d735726c66290c1b8c47c3bf8737c24aee7bef173b4473fc27ae94806cf"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1289,8 +1289,8 @@
     },
     {
       "path": "scripts/approvals.py",
-      "bytes": 16500,
-      "sha256": "c5e890b583cc47919e7810ccef6f087b3dfb93a1b7e092b9199ef5eabe24fe29"
+      "bytes": 18659,
+      "sha256": "0c6e0c95bd2dd189ec70a9ebf1d6eee8e0856279f371ef80f4e49940fec99738"
     },
     {
       "path": "scripts/check_contract_adr.py",
@@ -1299,8 +1299,8 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 13994,
-      "sha256": "afbda071f8c868c34af12f45295629fe70cc001cfafe0440703a982598363469"
+      "bytes": 15070,
+      "sha256": "695c4f0b9363b471720736c1f1e7535a55ed7cd8472dc7c9a2ca5242139b7be2"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/test_approvals.py",
-      "bytes": 21880,
-      "sha256": "10ef1ad8d92b87cb12ed6b9b74123eb68ea14bd9ccdcc42b11e0e8e4486b6a1d"
+      "bytes": 24462,
+      "sha256": "ad99f6a4cc1ececec84bb9b0dfeca81da02e9b2ff1eafb070493401cd93ba61a"
     },
     {
       "path": "validation/test_connector.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 75018,
-      "sha256": "b7532c834c83acc3fb22c85af5373d4dff02144b4d5826605b7b59a5c94940c5"
+      "bytes": 76495,
+      "sha256": "ff4e2b27c0f0a2c6496474d6d4d31fce7ca36a323ffed7a22cc846e3e8b26260"
     },
     {
       "path": "validation/test_http_probe.py",

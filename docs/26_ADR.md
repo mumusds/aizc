@@ -354,3 +354,19 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_guardrails.py`：批准只覆盖写明的提交；返工后要重新批准；只改其他字段不算批准新代码；没写或写了不存在的提交都不算；分支合并、同一记录重签后合回旧分支、合并采用另一边的批准记录。`validation/test_approvals.py`：三个字段同时填写，提交号格式。
 
 **影响的文件。** `scripts/checkpoint.py`、`scripts/approvals.py`、`validation/test_guardrails.py`、`validation/test_approvals.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`START_HERE.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/checkpoints.json`。
+
+## ADR-022｜授权内容的合并按三方合并核对｜接受
+
+**背景。** ADR-018 要求合并提交的授权内容“等于某个已核验的父提交”。后续 PR 第 4 轮审核（R4-01）指出：main 上已签名撤回计费授权，合并一条旧分支时若取了旧分支的授权文件，合并结果等于旧分支那个已核验的父提交，检查照样通过，撤权就这样被一次合并撤销了，没有人重新签名。
+
+**选项。** 一是保留原规则，靠人合并时留意。二是按三方合并核对：以合并基点为准，看每一边改了什么。
+
+**决定。** 取第二种。授权内容分五项（approvals、budget、checkpoints、approvers、decisions），合并提交的每一项：只有一个已核验的父提交相对合并基点改过，就必须取那一边；两边都改过，就必须等于其中一边；都没改过，就保持合并基点的值。没有共同祖先时沿用原规则。历史里解析不了或不是 UTF-8 的授权文件按内容摘要比较，人签名改正之后不再一直判违规。
+
+**代价。** 两边都改过同一项时，合并只能取其中一边；要合成两边的改动，由人另外签名提交。
+
+**迁移方式。** 仓库里还没有签名人，现有历史不受影响。
+
+**测试。** `validation/test_approvals.py`：合并取旧分支的授权文件撤销 main 上的撤权，判违规；正常合并保留撤权；签名提交的损坏文件被未签名提交换成合法内容，仍要签名；签名误存 UTF-16、再签名改回 UTF-8 之后恢复。
+
+**影响的文件。** `scripts/approvals.py`、`validation/test_approvals.py`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。

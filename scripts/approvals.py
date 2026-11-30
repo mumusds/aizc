@@ -17,7 +17,9 @@ rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-0
   检查点的批准字段都必须为空。这时谁也批准不了检查点，人要先配置签名人。
 - 已配置：历史里只要有过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置（R01）。
   配置签名人的那个提交（根）必须由它自己列出的签名人签名，它证明当时的全部授权内容。
-  此后每个改动了授权内容的非合并提交，都要由改动之前的签名人签名；合并提交的授权内容必须等于某个已核验的父提交；
+  此后每个改动了授权内容的非合并提交，都要由改动之前的签名人签名；合并提交的授权内容按三方合并核对（ADR-022）：
+  每一项（approvals、budget、checkpoints、approvers、decisions）只有一边相对合并基点改过，就取改过的那一边，
+  两边都改过，就等于其中一边，都没改过就保持原样，所以合并撤销不了另一边签名的改动（R4-01）；
   工作区里不能有未提交的授权改动。签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
 
 签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
@@ -42,6 +44,8 @@ APPROVERS = '.ai/approvers'
 FILES = ('.ai/approvals.json', '.ai/budget.json', '.ai/checkpoints.json', APPROVERS, 'contracts/decisions.json')
 TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$')
 COMMIT = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
+UNPARSED = '\x00unparsed'  # 历史里解析不了的授权文件：按内容摘要比较（R3-04、R4-03）
+UNDECODABLE = '\x00undecodable:'  # 历史里不是 UTF-8 的文件：不是 JSON、按字节摘要区分的占位（R4-04）
 KEY_TYPES = ('ssh-', 'ecdsa-', 'sk-')
 
 Reader = Callable[[str], 'str | None']
@@ -71,6 +75,9 @@ def authority(read: Reader, strict: bool = True) -> dict:
     都抛 ValueError（R1-05、R2-04）。历史提交用 strict=False：结构不对的版本照原样保留，只求能与前后版本比较，
     人签名改正之后不会一直判违规（R3-04）。
     """
+    def unparsed(text: str) -> dict:
+        return {UNPARSED: hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()}
+
     def js(path: str) -> dict:
         text = read(path)
         try:
@@ -78,18 +85,19 @@ def authority(read: Reader, strict: bool = True) -> dict:
         except ValueError:
             if strict:
                 raise
-            return {'unparsed': text}
+            return unparsed(text)
         if not isinstance(data, dict):
             if strict:
                 raise ValueError(f'{path} 的顶层不是 JSON 对象')
-            return {'unparsed': text}
+            return unparsed(text)
         return data
 
-    milestones = js('.ai/checkpoints.json').get('milestones', [])
+    checkpoints_file = js('.ai/checkpoints.json')
+    milestones = [checkpoints_file] if UNPARSED in checkpoints_file else checkpoints_file.get('milestones', [])
     if not isinstance(milestones, list) or not all(isinstance(m, dict) for m in milestones):
         if strict:
             raise ValueError('.ai/checkpoints.json 的 milestones 不是对象数组')
-        milestones = [{'unparsed': milestones}]
+        milestones = [{UNPARSED: json.dumps(milestones, sort_keys=True, ensure_ascii=False)}]
     if strict and not all(isinstance(m.get('id'), str) and m['id'] for m in milestones):
         raise ValueError('.ai/checkpoints.json 的里程碑编号必须是非空字符串')
     decisions = read('contracts/decisions.json')
@@ -97,7 +105,7 @@ def authority(read: Reader, strict: bool = True) -> dict:
         try:
             json.loads(decisions)
         except ValueError:
-            decisions = json.dumps({'unparsed': decisions})
+            decisions = json.dumps(unparsed(decisions))
     return {
         'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
         'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
@@ -148,9 +156,19 @@ class Git:
     def show(self, sha: str, path: str) -> str | None:
         key = (sha, path)
         if key not in self._show:
-            proc = self.run('show', f'{sha}:{path}', check=False)
-            self._show[key] = proc.stdout if proc.returncode == 0 else None
+            proc = subprocess.run(['git', 'show', f'{sha}:{path}'], cwd=self.root, capture_output=True)
+            if proc.returncode != 0:
+                self._show[key] = None
+            else:
+                try:
+                    self._show[key] = proc.stdout.decode('utf-8')
+                except UnicodeDecodeError:  # 存成了别的编码（R4-04）
+                    self._show[key] = UNDECODABLE + hashlib.sha256(proc.stdout).hexdigest()
         return self._show[key]
+
+    def merge_base(self, commits: list[str]) -> str | None:
+        proc = self.run('merge-base', '--octopus', *commits, check=False)
+        return proc.stdout.split()[0] if proc.returncode == 0 and proc.stdout.split() else None
 
     def reader(self, sha: str) -> Reader:
         return lambda path: self.show(sha, path)
@@ -268,6 +286,18 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     return report
 
 
+def merge_allowed(merged: dict, parents: list[dict], base: dict | None) -> bool:
+    """合并的授权内容是不是三方合并的结果（ADR-022）：每一项只有一边改过就取那一边，两边都改过就等于其中一边，
+    都没改过就保持原样。没有共同祖先时退回“等于某个已核验的父提交”。"""
+    if base is None:
+        return any(merged == p for p in parents)
+    for key, value in merged.items():
+        changed = [p[key] for p in parents if p[key] != base[key]]
+        if value not in (changed or [base[key]]):
+            return False
+    return True
+
+
 def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, tip: str = 'HEAD') -> list[str]:
     out: list[str] = []
     pinned = {f.strip() for f in env.get('ZC_APPROVER_FINGERPRINTS', '').split(',') if f.strip()}
@@ -294,9 +324,12 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         if auth(sha) != auth(parent) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
             out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
     for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..{tip}'):
-        trusted = [p for p in git.parents(sha) if git.is_ancestor(root, p)]
-        if not any(auth(sha) == auth(p) for p in trusted):
-            out.append(f'合并提交 {sha[:12]} 的授权内容不等于任何已核验的父提交')
+        parents = git.parents(sha)
+        trusted = [p for p in parents if git.is_ancestor(root, p)]
+        base = git.merge_base(parents)
+        if not merge_allowed(auth(sha), [auth(p) for p in trusted], auth(base) if base else None):
+            out.append(f'合并提交 {sha[:12]} 的授权内容不是三方合并的结果：只有一边改过的项要取改过的那一边，'
+                       '两边都改过的项要等于其中一边（ADR-022）')
     if current != auth(tip):
         out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
     return out
