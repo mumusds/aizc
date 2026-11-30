@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-29T23:45:15Z",
+  "created_at": "2026-11-30T00:04:36Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14082307,
+  "total_bytes": 14096365,
   "files": [
     {
       "path": ".gitignore",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 13653,
-      "sha256": "65cb12011bf61fd32192086658f06a9eb23854503f4844044391e5784e19c6f7"
+      "bytes": 14029,
+      "sha256": "e6b1298b9b1b47e98ec113d54f4e2af9edf3b1e95785c19b4b34bdfcc0aa97ab"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1299,8 +1299,8 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 13008,
-      "sha256": "1221f9661deca9186ae2c1f57407ca68f99b6f5eea1ceae8bc889b3b2ed75996"
+      "bytes": 14082,
+      "sha256": "56a2bf95280fae0cc1bcefa8a2e49c6431d8b01e6a5c79ba36dc2b9773d4a56d"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1314,8 +1314,8 @@
     },
     {
       "path": "scripts/run_gates.py",
-      "bytes": 17899,
-      "sha256": "5bb949e06309cbf42ee3a7e894f810250cc7bc57abe90f74177c4312463f70c8"
+      "bytes": 22357,
+      "sha256": "026e693757982f059374be97d5703c3de9e0b06e3def8c090265427eda7cd92c"
     },
     {
       "path": "scripts/verify.py",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 50315,
-      "sha256": "1ad50cd69e537d9dade3717216e408fef2ae055dd011fd817d215324161a99d3"
+      "bytes": 58465,
+      "sha256": "6deb7d333f06fb2a67609506438d749d77ec617f8b7ee64c5fc8ae3b8665dd84"
     },
     {
       "path": "validation/test_http_probe.py",

@@ -18,11 +18,12 @@
 - --gates-result 指向的门禁执行器结果（reports/runtime/<run_id>/gates.json）：提交号必须正好是当前 HEAD，运行时工作区
   干净，用的是 HEAD 里的 quality/gates.json（路径与摘要都对上，R3-02）。它列出的门禁以它为准，当前的 FAIL、NOT_RUN
   不会被历史证据里的 PASS 盖过。
-- 硬检查点的批准另算：受测提交与“批准在当前分支上生效的那个提交”之间只能差证据与任务状态的改动，不论哪个在前。
-  批准在当前分支上生效的提交，是沿第一父提交往回看、approved_at 变成当前值的那个提交：直接提交批准时是它本身，
-  从别的分支合进来时是那次合并，合并时目标分支多出来的产品改动因此也要被验收（R6-02）。验收时或批准之后改了产品
-  代码，就要重跑门禁、重新记证据，再批准一次（R3-03、R4-01）。门禁证据有效、只差新签名时，检查点返回“停下等人”，
-  不要求重跑门禁（R6-01）。
+- 硬检查点的批准另算：受测提交与下面两种提交都只能差证据与任务状态的改动，不论哪个在前。
+  一是人签名的提交：历史里（任一分支上）把 approved_at 改成当前值的非合并提交，人签名时看到的是它的代码（R7-01）。
+  二是批准在当前分支上生效的提交：沿第一父提交往回看、approved_at 变成当前值的那个提交；直接提交批准时是它本身，
+  从别的分支合进来时是那次合并，合并时目标分支多出来的产品改动因此也要被验收（R6-02），之后对合并结果重跑门禁也
+  替代不了人对它的签名（R7-01）。验收时或批准之后改了产品代码，就要重跑门禁、重新记证据，再批准一次（R3-03、R4-01）。
+  门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。
 - 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
 退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
@@ -85,20 +86,33 @@ def report_commit(root: Path, milestone: str) -> str | None:
     return latest[0] if latest else None
 
 
+def approved_at_in(root: Path, rev: str, milestone: str) -> str | None:
+    """rev 里这个里程碑的 approved_at；没有这个文件、内容不是检查点 JSON 时为 None。"""
+    shown = git_out(root, 'show', f'{rev}:.ai/checkpoints.json')
+    try:
+        ms = json.loads(shown) if shown else {}
+    except ValueError:
+        return None
+    if not isinstance(ms, dict):
+        return None
+    return next((m.get('approved_at') for m in ms.get('milestones', []) if isinstance(m, dict) and m.get('id') == milestone), None)
+
+
 def approval_commit(root: Path, milestone: str, value: str) -> str | None:
     """批准在当前分支上生效的提交：沿第一父提交往回看，approved_at 变成当前值的那个提交；工作区里还没提交时为 None。"""
     found = None
     for sha in (git_out(root, 'log', '--first-parent', '--format=%H', '--', '.ai/checkpoints.json') or '').split():
-        shown = git_out(root, 'show', f'{sha}:.ai/checkpoints.json')
-        try:
-            ms = json.loads(shown) if shown else {}
-        except ValueError:
-            break
-        at = next((m.get('approved_at') for m in ms.get('milestones', []) if m.get('id') == milestone), None)
-        if at != value:
+        if approved_at_in(root, sha, milestone) != value:
             break
         found = sha
     return found
+
+
+def signing_commits(root: Path, milestone: str, value: str) -> list[str]:
+    """人签名的提交：历史里（任一分支上）把 approved_at 改成当前值的非合并提交（R7-01）。"""
+    shas = (git_out(root, 'log', '--full-history', '--no-merges', '--format=%H', '--', '.ai/checkpoints.json') or '').split()
+    return [sha for sha in shas
+            if approved_at_in(root, sha, milestone) == value and approved_at_in(root, f'{sha}^', milestone) != value]
 
 
 def recorded_results(root: Path, m: dict, head: str | None) -> tuple[dict[str, str], str | None]:
@@ -120,10 +134,12 @@ def recorded_results(root: Path, m: dict, head: str | None) -> tuple[dict[str, s
 
 
 def approval_covers(root: Path, m: dict, tested: str | None) -> bool:
-    """硬检查点的批准覆盖受测代码：批准在当前分支上生效的提交与受测提交只差证据与任务状态。"""
+    """硬检查点的批准覆盖受测代码：人签名的提交、批准在当前分支上生效的提交，都与受测提交只差证据与任务状态。"""
     if tested is None or not m.get('approved_at'):
         return False
-    return same_code(root, tested, approval_commit(root, m['id'], m['approved_at']))
+    value = m['approved_at']
+    anchors = [approval_commit(root, m['id'], value), *signing_commits(root, m['id'], value)]
+    return all(same_code(root, tested, anchor) for anchor in anchors)
 
 
 def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
@@ -147,7 +163,8 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
         for g in m['gates']:
             gates[g] = current_results[g] if applies_now and g in current_results else recorded.get(g, 'NOT_RUN')
         tested = head if applies_now and all(g in current_results for g in m['gates']) else recorded_commit
-        signed = bool(approvals_report.approved.get(m['id']))
+        signed = m['checkpoint'] == 'hard' and bool(approvals_report.approved.get(m['id']))
+        covered = signed and approval_covers(root, m, tested)
         row = {
             'id': m['id'],
             'checkpoint': m['checkpoint'],
@@ -155,8 +172,8 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
             'tasks_total': len(mine),
             'gates': gates,
             'report': (root / f"reports/evidence/milestone-{m['id']}.md").is_file(),
-            'approved': m['checkpoint'] == 'hard' and signed and approval_covers(root, m, tested),
-            'approval_stale': m['checkpoint'] == 'hard' and signed and not approval_covers(root, m, tested),
+            'approved': covered,
+            'approval_stale': signed and not covered,
         }
         row['tasks_complete'] = row['tasks_done'] == row['tasks_total']
         row['gates_passed'] = all(v == 'PASS' for v in gates.values())

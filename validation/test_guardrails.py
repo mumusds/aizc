@@ -164,8 +164,8 @@ def test_product_code_needs_no_adr(repo):
     ('node-test', 0, {'tests': 4, 'skipped': 1}, None, 'FAIL'),
     ('node-test', 0, {'tests': 3, 'failures': 1, 'errors': 0, 'skipped': 0}, None, 'FAIL'),  # junit 里有失败（R3-05）
     ('node-test', 0, {'tests': 3, 'failures': 0, 'errors': 1, 'skipped': 0}, None, 'FAIL'),
-    ('node-test', 0, {'tests': 3, 'pass': 2, 'fail': 1, 'skipped': 0}, None, 'FAIL'),        # node 汇总里有失败
-    ('node-test', 0, {'tests': 4, 'skipped': 0, 'todo': 0, 'cancelled': 0}, None, 'PASS'),
+    ('node-test', 0, {'tests': 2, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 1}, None, 'FAIL'),  # R7-03
+    ('node-test', 0, {'tests': 4, 'failures': 0, 'errors': 0, 'skipped': 0, 'file_only': 0}, None, 'PASS'),
     ('check', 2, None, None, 'FAIL'),
     ('check', 0, None, None, 'PASS'),
 ])
@@ -205,9 +205,47 @@ def test_test_entry_points_are_judged_as_tests(argv, kind):
     assert gates_runner.kind_of(argv) == kind
 
 
-def test_node_test_counts_add_up_across_workspaces():
-    output = 'ℹ tests 4\nℹ pass 4\nℹ skipped 0\n...\nℹ tests 2\nℹ pass 2\nℹ skipped 1\n'
-    assert gates_runner.node_counts(output) == {'tests': 6, 'pass': 6, 'skipped': 1}
+NODE_JUNIT = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="t/empty.test.mjs" classname="test" file="/w/t/empty.test.mjs"/>
+	<testcase name="a" classname="test" file="/w/t/real.test.mjs"/>
+	<testcase name="s" classname="test" file="/w/t/real.test.mjs"><skipped type="skipped" message="true"/></testcase>
+	<testsuite name="group" tests="2" failures="1" errors="0" skipped="0">
+		<testcase name="x" classname="group" file="/w/t/real.test.mjs"/>
+		<testcase name="y" classname="group" file="/w/t/real.test.mjs"><failure type="testCodeFailure" message="x"/></testcase>
+	</testsuite>
+</testsuites>
+"""
+
+
+def test_node_junit_counts_every_case_and_flags_files_without_cases(tmp_path):
+    """Node 的 junit 把顶层用例直接放在 testsuites 下；没注册用例的文件以文件路径为名单独成一例（R7-03）。"""
+    report = tmp_path / 'junit.xml'
+    report.write_text(NODE_JUNIT, encoding='utf-8')
+    assert gates_runner.case_counts(report) == {'tests': 4, 'failures': 1, 'errors': 0, 'skipped': 1, 'file_only': 1}
+
+
+REAL_NODE_TEST = "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\ntest('adds', () => assert.equal(1 + 1, 2));\n"
+
+
+@pytest.mark.parametrize('files,want', [
+    ({'only_imports.test.mjs': 'export const x = 1;\n'}, 'FAIL'),                                  # 只加载、没注册用例
+    ({'only_imports.test.mjs': 'export const x = 1;\n', 'real.test.mjs': REAL_NODE_TEST}, 'FAIL'),  # 混进一个空文件
+    ({'real.test.mjs': REAL_NODE_TEST}, 'PASS'),
+])
+def test_node_tests_count_registered_cases_not_loaded_files(tmp_path, files, want):
+    """Node 把没有注册用例的测试文件本身算作一个通过的用例；G1 只认真正注册的用例（R7-03）。"""
+    ws = tmp_path / 'ws'
+    (ws / 't').mkdir(parents=True)
+    (ws / 'package.json').write_text(json.dumps({'name': 'ws', 'private': True, 'scripts': {'test': 'node --test "t/*.test.mjs"'}}),
+                                     encoding='utf-8')
+    for name, body in files.items():
+        (ws / 't' / name).write_text(body, encoding='utf-8')
+    (ws / 'out').mkdir()
+    result = gates_runner.run_command(ws, ['npm', 'test'], ws / 'out', 'g1', 'node', timeout=300)
+    assert result['status'] == want, result
+    if want == 'PASS':
+        assert result['counts']['tests'] == 1 and result['counts']['file_only'] == 0
 
 
 @pytest.fixture
@@ -239,6 +277,22 @@ def billable(on):
     return SimpleNamespace(approvals={'extra_billable_test_api_calls': on})
 
 
+def published(root, base, billing=True):
+    """root 成为仓库并推到 base 下的裸仓库 origin 的 main；授权文件里的计费授权为 billing。"""
+    (root / '.ai').mkdir(exist_ok=True)
+    (root / '.ai/approvals.json').write_text(json.dumps({'extra_billable_test_api_calls': billing}), encoding='utf-8')
+    (root / '.gitignore').write_text('reports/runtime/\n__pycache__/\nlive-ran\n', encoding='utf-8')
+    git = git_repo(root)
+    git('checkout', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'base')
+    origin = base / 'origin.git'
+    git('clone', '-q', '--bare', str(root), str(origin))
+    git('remote', 'add', 'origin', str(origin))
+    git('fetch', '-q', 'origin')
+    return git, origin
+
+
 def test_gate_runner_judges_real_runs(gate_world):
     gates_file = gate_world / 'quality/gates.json'
     report = gates_runner.run(gate_world, ['G2', 'G3', 'G4', 'G5', 'G6', 'G7'], gates_file, 'test-run', env={},
@@ -252,8 +306,9 @@ def test_gate_runner_judges_real_runs(gate_world):
 
 
 @pytest.mark.parametrize('flag,approved,ran', [('1', False, False), ('', True, False), ('1', True, True)])
-def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_world, flag, approved, ran):
+def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_world, tmp_path_factory, flag, approved, ran):
     """G5 会产生费用：环境开关与人签名的 extra_billable_test_api_calls 缺一不可，缺了就不启动（PR #7 审核 R2-01）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
     env = {'TECHVAULT_RUN_LIVE_TESTS': flag} if flag else {}
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', f'live-{flag}-{approved}', env=env,
                               approvals_report=billable(approved))
@@ -261,12 +316,35 @@ def test_live_gate_needs_both_the_switch_and_a_signed_billing_approval(gate_worl
     assert report['results']['G5'] == ('NOT_RUN' if not ran else 'PASS')
 
 
-def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world):
+def test_a_billing_approval_withdrawn_mid_run_stops_the_live_gate(gate_world, tmp_path_factory):
     """授权在前面的门禁运行期间被撤回，G5 不能启动（R6-03）。"""
+    published(gate_world, tmp_path_factory.mktemp('remote'))
     answers = iter([True, False, False, False])
     report = gates_runner.run(gate_world, ['G2', 'G5'], gate_world / 'quality/gates.json', 'withdrawn',
                               env={'TECHVAULT_RUN_LIVE_TESTS': '1'}, approvals_report=lambda: billable(next(answers)))
     assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_a_billing_approval_withdrawn_on_main_stops_the_live_gate(gate_world, tmp_path_factory):
+    """人在另一台机器上撤回计费授权并推到 main，受测分支没动、本地核验仍说有授权：G5 不能启动（R7-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
+    env = {'TECHVAULT_RUN_LIVE_TESTS': '1'}
+    gates_file = gate_world / 'quality/gates.json'
+    assert gates_runner.run(gate_world, ['G5'], gates_file, 'before', env=env, approvals_report=billable(True))['results'] == {'G5': 'PASS'}
+    (gate_world / 'live-ran').unlink()
+    owner = base / 'owner'
+    git('clone', '-q', str(origin), str(owner))
+    (owner / '.ai/approvals.json').write_text(json.dumps({'extra_billable_test_api_calls': False}), encoding='utf-8')
+    owner_git = git_repo_existing(owner)
+    owner_git('commit', '-q', '-am', 'owner withdraws the billing approval')
+    owner_git('push', '-q', 'origin', 'main')
+    report = gates_runner.run(gate_world, ['G5'], gates_file, 'after', env=env, approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
+    assert 'main' in report['gates']['G5']['reason']
+    git('remote', 'remove', 'origin')  # 取不到 main 的最新授权，同样不启动
+    report = gates_runner.run(gate_world, ['G5'], gates_file, 'offline', env=env, approvals_report=billable(True))
+    assert report['results'] == {'G5': 'NOT_RUN'} and not (gate_world / 'live-ran').exists()
 
 
 def test_live_gate_reads_the_signed_approvals_by_default(gate_world):
@@ -312,6 +390,57 @@ def test_a_debug_gates_file_cannot_drop_the_live_guard(gate_world):
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'debug-gates.json', 'debug-live', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
                               approvals_report=billable(False))
     assert report['results']['G5'] == 'NOT_RUN' and not (gate_world / 'live-ran').exists()
+
+
+def test_gate_commands_and_their_digest_come_from_one_read(gate_world):
+    """门禁配置在执行器读完之后被换成新版：记下的摘要必须是实际执行的那一版，这次运行也不能算通过（R7-04）。"""
+    git = git_repo(gate_world)
+    (gate_world / '.gitignore').write_text('reports/runtime/\n__pycache__/\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates')
+    gates_file = gate_world / 'quality/gates.json'
+    old = gates_file.read_bytes()
+    newer = json.loads(old)
+    newer['gates'][0]['commands'].append([sys.executable, '-c', 'raise SystemExit(9)'])
+    updated = []
+
+    class UpdatedAfterFirstRead(type(gates_file)):
+        def _after(self, data):
+            if not updated:
+                updated.append(True)
+                Path(gates_file).write_text(json.dumps(newer), encoding='utf-8')
+            return data
+
+        def read_bytes(self):
+            return self._after(super().read_bytes())
+
+        def read_text(self, *args, **kwargs):
+            return self._after(super().read_text(*args, **kwargs))
+
+    report = gates_runner.run(gate_world, ['G2'], UpdatedAfterFirstRead(gates_file), 'updated', env={}, approvals_report=billable(False))
+    assert report['gates_sha256'] == hashlib.sha256(old).hexdigest()
+    assert report['changed_during_run'] is True and report['ok'] is False
+
+
+def test_a_truncated_junit_report_fails_its_command_and_the_run_still_reports(gate_world):
+    """测试进程写 junit 写到一半就退出：这条命令记 FAIL，后面的门禁照跑，整次运行照样写出报告（R7-06）。"""
+    gates_file = gate_world / 'quality/gates.json'
+    gates = json.loads(gates_file.read_text(encoding='utf-8'))
+    truncate = [sys.executable, '-c', 'import sys; p = next(a[11:] for a in sys.argv if a.startswith("--junitxml=")); '
+                'open(p, "w").write("<testsuites><testsuite")', 'pytest']
+    gates['gates'].append({'id': 'G8', 'commands': [truncate], 'required_paths': ['ok'], 'requires_live': False})
+    gates_file.write_text(json.dumps(gates), encoding='utf-8')
+    report = gates_runner.run(gate_world, ['G8', 'G2'], gates_file, 'truncated', env={}, approvals_report=billable(False))
+    assert report['results'] == {'G8': 'FAIL', 'G2': 'PASS'}
+    assert 'junit' in report['gates']['G8']['reason']
+    assert (gate_world / 'reports/runtime/truncated/gates.json').is_file()
+
+
+def test_merge_tier_and_review_scope_see_both_sides_of_a_rename():
+    """git 识别重命名时 --name-only 只给新路径：移出受保护目录的文件会被漏掉（R7-05）。"""
+    text = (R / '.claude/skills/merge-pr/SKILL.md').read_text(encoding='utf-8')
+    diffs = re.findall(r'`(git diff [^`]*--name-only[^`]*)`', text)
+    assert diffs and all('--no-renames' in d for d in diffs), diffs
 
 
 def test_selecting_no_gates_is_an_error(gate_world):
@@ -507,12 +636,12 @@ def test_soft_checkpoint_opens_the_next_milestone(tmp_path):
     assert (out['current_milestone'], out['allowed_tasks']) == ('M1', ['T4'])
 
 
-def approve_in_file(root, milestone):
+def approve_in_file(root, milestone, at='2026-12-01T09:30:00Z'):
     """人在检查点文件里填上批准并提交（签名由 approvals 的替身代表）。"""
     cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
     for m in cp['milestones']:
         if m['id'] == milestone:
-            m.update(approved_at='2026-12-01T09:30:00Z', approved_by='owner')
+            m.update(approved_at=at, approved_by='owner')
     (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
     git = git_repo_existing(root)
     git('add', '-A')
@@ -767,6 +896,15 @@ def test_an_approval_merged_onto_changed_code_does_not_cover_it(tmp_path):
     git('commit', '-q', '-m', 'product change lands first')
     git('merge', '-q', '--no-ff', '-m', 'merge the approval', 'approval')
     assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1'
+    # 按返工流程对合并结果重跑门禁、更新报告：人签名时看到的是 A，不是 B，仍要等人重新签名（R7-01）
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    (root / 'reports/evidence/milestone-M1.md').write_text('报告（含 B）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'fresh gates and report for B')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1']))
+    assert (out['decision'], out['current_milestone']) == ('stop', 'M1') and out['milestones'][1]['approval_stale'], out['reason']
+    approve_in_file(root, 'M1', at='2026-12-02T10:00:00Z')
+    assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M2'
 
 
 def test_an_approval_merged_without_other_changes_is_accepted(tmp_path):
