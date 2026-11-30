@@ -387,3 +387,23 @@ def test_an_approval_names_the_commit_it_approves(repo):
     cp['milestones'][1]['approved_commit'] = 'HEAD'
     repo.write('.ai/checkpoints.json', cp)
     assert any('approved_commit' in v and '提交号' in v for v in repo.check().violations)
+
+
+def test_a_signed_typo_in_history_does_not_lock_the_authority(repo, keys):
+    """人签名写错了里程碑编号，又签名改回来：错的那一版判违规，改正之后授权恢复（R3-04）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    cp = checkpoints()
+    cp['milestones'][1]['id'] = 1
+    repo.write('.ai/checkpoints.json', cp)
+    typo = repo.commit('owner mistypes a milestone id', keys['owner'])
+    assert any('无法解析' in v for v in repo.check().violations)
+    repo.write('.ai/checkpoints.json', checkpoints())
+    repo.commit('owner fixes the milestone id', keys['owner'])
+    assert repo.check().violations == []
+    assert any('无法解析' in v for v in approvals.check(repo.path, env={}, rev=typo).violations)
+
+
+def test_the_report_carries_the_records_it_verified(repo):
+    """核验结果带着它读到的里程碑记录，检查点只用这一份（R3-01）。"""
+    report = repo.check()
+    assert report.checkpoints == checkpoints()['milestones']

@@ -18,7 +18,8 @@
   启动前还要取 origin 上的 main，按 ADR-018 核验它的授权历史，那里的计费授权也必须有效：人撤回授权、合入 main 之后，
   没合入 main 的旧分支不能再启动（R7-02），撤回之后误合入的未签名回退也不算（C-02）；取不到或核验不了 main 就不启动。
   取 main 可能要等，所以先取 main，再核对本地授权仍有效，最后一步核对受测内容没变（R6-03、C-03、R1-03）。
-  核验的是取到的那个提交；从取到它到启动之前 origin/main 又被更新，就不启动（R1-04、R2-03）。
+  核验的是取到的那个提交；验签结束后再问一次远端（git ls-remote）：main 已经不是那个提交、或问不到，就不启动，
+  另一台机器在核验期间推上去的撤权也能看到（R1-04、R2-03、R3-02）。
 - pytest 命令必须退出码 0、至少一个用例、没有失败、错误与跳过。
 - scripts/verify.py 命令必须退出码 0，且它的 result.json 状态是 PASS（PARTIAL、NOT_RUN 都不算）。
 - npm test、npm run test:* 是测试：要有机器可读的 junit 用例报告，逐个用例计数，至少一个用例，没有跳过；没有报告就是
@@ -260,6 +261,17 @@ def main_billing(root: Path) -> tuple[str | None, str | None]:
     return None, fetched_sha
 
 
+def remote_main(root: Path) -> str | None:
+    """远端此刻 main 的提交号，不更新本地引用；问不到时为 None（R3-02）。"""
+    try:
+        proc = subprocess.run(['git', 'ls-remote', 'origin', 'refs/heads/main'], cwd=root, capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+    except subprocess.TimeoutExpired:
+        return None
+    fields = proc.stdout.split() if proc.returncode == 0 else []
+    return fields[0] if fields else None
+
+
 def run_gate(root: Path, gate: dict, out: Path, run_id: str, env: dict[str, str], timeout: int,
              live_check: Callable[[], str | None]) -> dict:
     missing = [p for p in gate['required_paths'] if not (root / p).exists()]
@@ -324,8 +336,8 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
         return source.approvals.get('extra_billable_test_api_calls') is True
 
     def live_check() -> str | None:
-        """真实模型会产生费用：先取 main 并核验它的授权（R7-02、C-02），可能要等；再核对本地签名授权仍有效（R6-03、C-03），
-        验签也要时间，所以受测内容没变放在最后一步、紧贴启动（R1-03）。"""
+        """真实模型会产生费用：先取 main 并核验它的授权（R7-02、C-02），可能要等；再核对本地签名授权仍有效（R6-03、C-03）；
+        再问远端 main 没有新提交（R3-02）；最后一步、紧贴启动核对受测内容没变（R1-03）。"""
         blocked, main_sha = main_billing(root)
         if blocked:
             return blocked
@@ -335,10 +347,10 @@ def run(root: Path, gate_ids: list[str], gates_file: Path, run_id: str, env: dic
             return f'本地授权无法核验（{exc}），不启动真实模型测试'
         if not local:
             return '没有人签名的 extra_billable_test_api_calls 授权（ADR-018）'
+        if remote_main(root) != main_sha:  # 验签期间远端 main 又有新提交，或问不到（R1-04、R2-03、R3-02）
+            return 'origin 上的 main 在核验之后又有新提交（或查询失败），不启动真实模型测试；重跑一次'
         if report['changed_during_run'] or tree_fingerprint(root) != start:
             return '受测内容在运行期间变了，不启动真实模型测试'
-        if git(root, 'rev-parse', MAIN_REF) != main_sha:  # 核验以来又被抓取更新：核验的不是最新的 main（R1-04、R2-03）
-            return 'origin/main 在核验之后更新了，不启动真实模型测试；重跑一次'
         return None
 
     report['billable_at_start'] = billing_approved() if live & set(gate_ids) else False

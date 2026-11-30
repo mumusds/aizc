@@ -53,6 +53,7 @@ class Report:
     violations: list[str] = field(default_factory=list)
     approvals: dict[str, bool] = field(default_factory=dict)
     approved: dict[str, bool] = field(default_factory=dict)  # 里程碑 → 批准是否有效
+    checkpoints: list[dict] = field(default_factory=list)  # 核验时读到的里程碑记录；检查点只用这一份（R3-01）
 
     def as_dict(self) -> dict:
         return {'mode': self.mode, 'ok': not self.violations, 'violations': self.violations, 'approvals': self.approvals,
@@ -63,21 +64,40 @@ def signer_lines(text: str | None) -> list[str]:
     return [ln.strip() for ln in (text or '').splitlines() if ln.strip() and not ln.lstrip().startswith('#')]
 
 
-def authority(read: Reader) -> dict:
-    """授权内容；文件不是合法 JSON、顶层不是对象、milestones 不是对象数组时抛 ValueError。"""
+def authority(read: Reader, strict: bool = True) -> dict:
+    """授权内容。
+
+    strict（当前生效的内容）：文件不是合法 JSON、顶层不是对象、milestones 不是对象数组、里程碑编号不是非空字符串，
+    都抛 ValueError（R1-05、R2-04）。历史提交用 strict=False：结构不对的版本照原样保留，只求能与前后版本比较，
+    人签名改正之后不会一直判违规（R3-04）。
+    """
     def js(path: str) -> dict:
         text = read(path)
-        data = json.loads(text) if text is not None else {}
+        try:
+            data = json.loads(text) if text is not None else {}
+        except ValueError:
+            if strict:
+                raise
+            return {'unparsed': text}
         if not isinstance(data, dict):
-            raise ValueError(f'{path} 的顶层不是 JSON 对象')
+            if strict:
+                raise ValueError(f'{path} 的顶层不是 JSON 对象')
+            return {'unparsed': text}
         return data
 
     milestones = js('.ai/checkpoints.json').get('milestones', [])
     if not isinstance(milestones, list) or not all(isinstance(m, dict) for m in milestones):
-        raise ValueError('.ai/checkpoints.json 的 milestones 不是对象数组')
-    if not all(isinstance(m.get('id'), str) and m['id'] for m in milestones):
+        if strict:
+            raise ValueError('.ai/checkpoints.json 的 milestones 不是对象数组')
+        milestones = [{'unparsed': milestones}]
+    if strict and not all(isinstance(m.get('id'), str) and m['id'] for m in milestones):
         raise ValueError('.ai/checkpoints.json 的里程碑编号必须是非空字符串')
     decisions = read('contracts/decisions.json')
+    if decisions is not None and not strict:
+        try:
+            json.loads(decisions)
+        except ValueError:
+            decisions = json.dumps({'unparsed': decisions})
     return {
         'approvals': {k: v for k, v in js('.ai/approvals.json').items() if k != 'notes'},
         'budget': {k: v for k, v in js('.ai/budget.json').items() if k != 'notes'},
@@ -244,6 +264,7 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
     report.approved = {m.get('id'): bool(ok and m.get('approved_at')) for m in current['checkpoints']}
+    report.checkpoints = current['checkpoints']
     return report
 
 
@@ -263,7 +284,7 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
 
     def auth(sha: str) -> dict:
         if sha not in auth_of:
-            auth_of[sha] = authority(git.reader(sha))
+            auth_of[sha] = authority(git.reader(sha), strict=False)
         return auth_of[sha]
 
     # 只核验签名根的后代：根之前分出去的旁支，在它合进来的那个合并上按“等于已核验的父提交”核对（R6-04）

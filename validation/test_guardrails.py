@@ -320,6 +320,17 @@ def main_as_committed(monkeypatch):
     monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
 
 
+def push_to_main(git, origin, base, name):
+    """另一台机器（独立克隆）往 origin 的 main 推一个提交。"""
+    other = base / name
+    git('clone', '-q', str(origin), str(other))
+    other_git = git_repo_existing(other)
+    (other / 'note.txt').write_text(f'{name}\n', encoding='utf-8')
+    other_git('add', '-A')
+    other_git('commit', '-q', '-m', f'{name} pushes to main')
+    other_git('push', '-q', 'origin', 'main')
+
+
 def published(root, base, billing=True):
     """root 成为仓库并推到 base 下的裸仓库 origin 的 main；授权文件里的计费授权为 billing。"""
     (root / '.ai').mkdir(exist_ok=True)
@@ -421,12 +432,12 @@ def test_code_changed_while_the_local_approval_is_checked_stops_the_live_gate(ga
 
 
 def test_main_moving_while_it_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, monkeypatch):
-    """核验 main 的授权期间，origin/main 又被另一次抓取更新：核验的不是最新的 main，G5 不启动（R1-04）。"""
-    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
-    newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'newer main')
+    """核验 main 的授权期间，另一台机器往 main 推了新提交：核验的不是最新的 main，G5 不启动（R1-04、R3-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
 
     def check_at(root, rev=None):
-        git('update-ref', 'refs/remotes/origin/main', newer)
+        push_to_main(git, origin, base, 'other')
         return SimpleNamespace(violations=[], approvals={'extra_billable_test_api_calls': True})
     monkeypatch.setattr(gates_runner, 'load_approvals', check_at)
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
@@ -435,15 +446,15 @@ def test_main_moving_while_it_is_checked_stops_the_live_gate(gate_world, tmp_pat
 
 
 def test_main_moving_while_the_local_approval_is_checked_stops_the_live_gate(gate_world, tmp_path_factory, main_as_committed):
-    """核验完 main、正在本地验签时，另一次抓取把 origin/main 更新到别的提交：G5 不启动（R2-03）。"""
-    git, _ = published(gate_world, tmp_path_factory.mktemp('remote'))
-    newer = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'newer main')
+    """核验完 main、正在本地验签时，人在另一台机器上把撤权推到 main，本机没有再抓取：G5 不启动（R2-03、R3-02）。"""
+    base = tmp_path_factory.mktemp('remote')
+    git, origin = published(gate_world, base)
     calls = []
 
     def local_approval():
         calls.append(True)
         if len(calls) == 2:  # 第一次是开跑时的记录，第二次是启动前的核对
-            git('update-ref', 'refs/remotes/origin/main', newer)
+            push_to_main(git, origin, base, 'owner')
         return billable(True)
     report = gates_runner.run(gate_world, ['G5'], gate_world / 'quality/gates.json', 'main-moved-late', env={'TECHVAULT_RUN_LIVE_TESTS': '1'},
                               approvals_report=local_approval)
@@ -711,8 +722,10 @@ def world(tmp_path, tasks, hard=('M1',), reports=()):
     return tmp_path
 
 
-def approvals(approved=(), violations=()):
-    return SimpleNamespace(mode='configured', violations=list(violations), approved={m: m in approved for m in ('M0', 'M1', 'M2')})
+def approvals(approved=(), violations=(), checkpoints=None):
+    """scripts/approvals.py 核验结果的替身；checkpoints 是核验时读到的里程碑记录，None 表示不比较。"""
+    return SimpleNamespace(mode='configured', violations=list(violations), approved={m: m in approved for m in ('M0', 'M1', 'M2')},
+                           checkpoints=checkpoints)
 
 
 def passed(root):
@@ -1119,17 +1132,59 @@ def test_editing_other_fields_of_an_approved_milestone_does_not_approve_new_code
     assert out['milestones'][1]['tested_commit'] in out['reason']  # 停下时告诉人 approved_commit 该填哪个提交
 
 
+def test_the_checkpoint_uses_the_records_the_signature_check_read(tmp_path):
+    """签名核验读完检查点文件之后，工作区里的批准又被改了（还没签名）：不能把旧的核验结果配上新的记录（R3-01）。"""
+    root = hard_m1(tmp_path, change_code_before_approval=False)
+    git = git_repo_existing(root)
+    (root / 'src.py').write_text('rework B\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'rework B')
+    record_gates(root, 'M1', git('rev-parse', 'HEAD'))
+    git('add', '-A')
+    git('commit', '-q', '-m', 'gates for B')
+    verified = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']  # 批准写的仍是 A
+    cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
+    cp['milestones'][1]['approved_commit'] = git('rev-parse', 'HEAD')  # 核验之后才改成 B，没有签名
+    (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
+    out = checkpoint.evaluate(root, None, approvals(approved=['M1'], checkpoints=verified))
+    assert (out['decision'], out['current_milestone'], out['allowed_tasks']) == ('stop', 'M1', []), out['reason']
+
+
 def test_an_approval_without_the_commit_it_approves_does_not_count(tmp_path):
     """批准没写明 approved_commit，或写的提交不存在：都不算覆盖受测代码（ADR-021）。"""
     root = hard_m1(tmp_path, change_code_before_approval=False)
     git = git_repo_existing(root)
-    for commit in (None, 'f' * 40):
+    for commit in (None, 'f' * 40, git('rev-parse', 'HEAD^{tree}')):  # 树对象不是提交（R3-05）
         cp = json.loads((root / '.ai/checkpoints.json').read_text(encoding='utf-8'))
         cp['milestones'][1]['approved_commit'] = commit
         (root / '.ai/checkpoints.json').write_text(json.dumps(cp), encoding='utf-8')
         git('add', '-A')
         git('commit', '-q', '-m', f'approved_commit {commit}')
         assert checkpoint.evaluate(root, None, approvals(approved=['M1']))['current_milestone'] == 'M1', commit
+
+
+def test_the_release_candidate_must_be_the_current_code(tmp_path):
+    """最后一个里程碑出关后又合进产品改动：没有后续里程碑覆盖它，不能报告全部完成（R3-03）。"""
+    root = world(tmp_path, [task('T1', 'M0', 'done'), task('T2', 'M1', 'done'), task('T3', 'M2', 'done')], hard=(),
+                 reports=['M0', 'M1', 'M2'])
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'all closed')
+    head = git('rev-parse', 'HEAD')
+    for m in ('M0', 'M1', 'M2'):
+        record_gates(root, m, head)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'record gates')
+    assert checkpoint.evaluate(root, None, approvals())['decision'] == 'done'
+    (root / 'src.py').write_text('change after the release candidate\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'product change after the release candidate')
+    out = checkpoint.evaluate(root, None, approvals())
+    assert (out['decision'], out['current_milestone']) == ('continue', 'M2') and '当前提交' in out['reason'], out['reason']
+    (root / 'reports/evidence/milestone-M2.md').write_text('报告（含之后的改动）\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'updated release report')
+    assert checkpoint.evaluate(root, passed(root), approvals())['decision'] == 'done'  # 更新报告、在当前提交上重跑门禁之后
 
 
 def test_current_results_do_not_reopen_a_finished_milestone(tmp_path):

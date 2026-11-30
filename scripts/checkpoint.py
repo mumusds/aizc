@@ -23,7 +23,9 @@
   验收时或批准之后改了产品代码、重跑了门禁，受测提交就变了，要人对新版再批准一次（R3-03、R4-01、R7-01）；
   只改这个里程碑的其他字段不会让旧批准覆盖新代码（R2-01）。批准从哪个分支、经过怎样的合并进来都不影响这个判断
   （R6-02、C-04、R1-01）；批准之后才合进来的产品改动属于后面的工作，由后面里程碑的门禁与检查点覆盖。
-  门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。
+  门禁证据有效、只差新签名时，检查点返回“停下等人”，不要求重跑门禁（R6-01）。批准记录只取签名核验时读到的那一份：
+  核验之后检查点文件又变了，就停下要求重跑（R3-01）。approved_commit 必须是提交，不能是树（R3-05）。
+- 最后一个里程碑之后没有里程碑覆盖新的改动，所以它出关时，受测提交必须与当前 HEAD 只差证据与任务状态（R3-03）。
 - 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
 退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
@@ -110,6 +112,8 @@ def approval_covers(root: Path, m: dict, tested: str | None) -> bool:
     approved = m.get('approved_commit')
     if tested is None or not m.get('approved_at') or not isinstance(approved, str) or not approved:
         return False
+    if (git_out(root, 'cat-file', '-t', approved) or '').strip() != 'commit':  # 树对象号也能比较内容，但它不是提交（R3-05）
+        return False
     return same_code(root, tested, approved)
 
 
@@ -149,7 +153,9 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
         }
         row['tasks_complete'] = row['tasks_done'] == row['tasks_total']
         row['gates_passed'] = all(v == 'PASS' for v in gates.values())
-        row['ready_for_review'] = row['tasks_complete'] and row['gates_passed'] and row['report']
+        # 最后一个里程碑之后没有里程碑覆盖新改动：受测的发布候选必须就是当前代码（R3-03）
+        row['current_candidate'] = m is not milestones[-1] or (tested is not None and head is not None and same_code(root, head, tested))
+        row['ready_for_review'] = row['tasks_complete'] and row['gates_passed'] and row['report'] and row['current_candidate']
         row['exited'] = row['ready_for_review'] and (m['checkpoint'] == 'soft' or row['approved'])
         rows.append(row)
 
@@ -159,6 +165,10 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     out['current_milestone'] = current['id'] if current else None
     if approvals_report.violations:
         out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规', allowed_tasks=[])
+        return out
+    verified = getattr(approvals_report, 'checkpoints', None)
+    if verified is not None and verified != milestones:  # 签名核验之后检查点文件又变了（R3-01）
+        out.update(decision='stop', reason='签名核验之后 .ai/checkpoints.json 又变了：重新运行检查点', allowed_tasks=[])
         return out
     if current is None:
         out.update(decision='done', reason='全部里程碑已出关', allowed_tasks=[])
@@ -173,7 +183,8 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
                                            f"批准时 approved_commit 填 {current['tested_commit']}（ADR-018、ADR-021）")
         out['allowed_tasks'] = []
     elif current['tasks_complete']:
-        missing = [k for k, v in (('门禁', current['gates_passed']), ('里程碑报告', current['report'])) if not v]
+        missing = [k for k, v in (('门禁', current['gates_passed']), ('里程碑报告', current['report']),
+                                  ('当前提交上的门禁（发布候选必须就是当前代码）', current['current_candidate'])) if not v]
         out.update(decision='continue', reason=f"{current['id']} 的任务已全部完成，还差：{'、'.join(missing)}")
     elif out['allowed_tasks']:
         out.update(decision='continue', reason=f"{current['id']} 还有可以开工的任务")
