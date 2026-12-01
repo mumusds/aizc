@@ -16,6 +16,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import event
 
 from app.config import AppConfig, HostModel
@@ -347,7 +348,8 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
     first = [next(entry for entry in saved if entry["role"] == role) for role in ("embedding", "generation")]
     entries = [as_written(entry) for entry in first]
     routed = NO_ROUTING | {"embedding": first[0]["id"], "generation_private": first[1]["id"]}
-    assert put(page, csrf, settings(entries, routed)).status_code == 200  # routed and on, the workspace off
+    # Routed and on, egress allowed, generation switched off.
+    assert put(page, csrf, settings(entries, routed, remote_content_policy="public_only")).status_code == 200
     add_profile(live_db, account, first[0]["id"])
     # The instance dropped both; EMBED_B is still there to try turning the profiled entry into.
     retired = create_app(live_config.model_copy(update={"host_models": (RERANK, EMBED_B)}))
@@ -358,11 +360,16 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         assert refused(put(page, csrf, settings(entries, routed, enabled=True)), contract) == both
         assert contract.check("getAISettings", page.get(AI))["enabled"] is False
         assert refused(put(page, csrf, settings(entries, routed)), contract) == both
+        assert contract.check("getAISettings", page.get(AI))["remote_content_policy"] == "public_only"
         # Switched off they no longer block the rest of the settings, and the slots may keep naming them.
         off = [as_written(entry, enabled=False) for entry in first]
         kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
         assert sorted(kept["providers"], key=lambda e: e["role"]) == [entry | {"enabled": False} for entry in first]
         assert kept["routing"] == routed
+        # That same request turned egress off (R1-03); another session reads it back with the slots unchanged.
+        other, _ = signed_in(retired, account)
+        read = contract.check("getAISettings", other.get(AI))
+        assert (read["remote_content_policy"], read["routing"]) == ("disabled", routed)
         # ADR-030: an optional field left out compares as null, so leaving out connector_id keeps them too.
         omitted = [{key: value for key, value in entry.items() if key != "connector_id"} for entry in off]
         assert put(page, csrf, settings(omitted, routed)).status_code == 200
@@ -561,16 +568,18 @@ def test_an_accepted_budget_is_stored_as_that_amount_and_reads_back_exactly(
         assert row.fetchone() == (stored,)
 
 
+@pytest.mark.parametrize(("literal", "amount"), [("9.9999999999999999", 10), ("1000000.00000000001", 1000000)])
 def test_a_budget_literal_finer_than_a_double_is_judged_by_the_double_it_reads_as(
-    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+    literal: str, amount: float, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
 ) -> None:
-    """ADR-030: JSON numbers are read as doubles first; 9.9999999999999999 reads as 10, which is a valid amount."""
+    """ADR-030: JSON numbers are read as doubles first, range included; 9.9999999999999999 reads as 10 and
+    1000000.00000000001 as 1000000, both valid amounts (R1-05)."""
     page, csrf = signed_in(ai_app, make_account())
-    body = json.dumps(settings(daily_budget=0)).replace('"daily_budget": 0', '"daily_budget": 9.9999999999999999')
-    assert "9.9999999999999999" in body
+    body = json.dumps(settings(daily_budget=0)).replace('"daily_budget": 0', f'"daily_budget": {literal}')
+    assert literal in body
     response = page.put(AI, content=body, headers=writes(csrf) | {"Content-Type": "application/json"})
     assert response.status_code == 200, response.text
-    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == 10
+    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == amount
 
 
 def test_a_budget_the_database_would_round_is_refused_before_it_is_bound(
@@ -601,3 +610,98 @@ def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(
         assert [f.result(timeout=30).status_code for f in futures] == [200, 200]
     names = [e["name"] for e in contract.check("getAISettings", sessions[0][0].get(AI))["providers"]]
     assert len(names) == 1  # the later write replaced the earlier list rather than adding to it
+
+
+@pytest.mark.parametrize("referenced", [True, False])
+def test_a_retired_host_entry_may_become_a_remote_entry_unless_a_run_refers_to_it(
+    referenced: bool,
+    live_config: AppConfig,
+    ai_app: FastAPI,
+    make_account: Callable[..., Account],
+    live_db: LiveDatabase,
+    contract: Contract,
+) -> None:
+    """ADR-030 (R1-03): the location in the request picks the rules, so an enabled retired host entry, routing empty,
+    turned into a valid enabled remote entry under the same id is judged as remote: 409 when a run refers to it
+    (model identity), saved otherwise."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(LOCAL_GEN)])))["providers"]
+    if referenced:
+        record_run(live_db, account, entry["id"])
+    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,)}))
+    try:
+        page, csrf = signed_in(retired, account)
+        moved = as_written(entry) | {
+            key: REMOTE[key] for key in ("location", "provider_type", "base_url", "model_name")
+        }
+        response = put(page, csrf, settings([moved | {"enabled": True}]))
+        if referenced:
+            assert refused(response, contract, status=409) == []
+            assert page.get(AI).json()["providers"] == [entry]
+        else:
+            got = contract.check("setAISettings", response)["providers"]
+            assert [(e["id"], e["location"], e["enabled"]) for e in got] == [(entry["id"], "remote", True)]
+    finally:
+        retired.state.engine.dispose()
+
+
+def test_a_retried_entry_without_an_id_maps_to_the_earliest_identical_stored_entry(
+    live_config: AppConfig,
+    ai_app: FastAPI,
+    make_account: Callable[..., Account],
+    live_db: LiveDatabase,
+    contract: Contract,
+) -> None:
+    """ADR-030 (R1-04): two identical switched-off retired entries, the earlier one (by created_at, id) referred to by a
+    run; one identical entry without an id maps to the earlier one, which stays, and the other is removed."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    off = host(LOCAL_GEN, enabled=False)
+    assert put(page, csrf, settings([off, off])).status_code == 200
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT id FROM provider_configs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
+        ).fetchall()
+    earliest, _later = (str(row[0]) for row in rows)
+    record_run(live_db, account, earliest)
+    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,)}))
+    try:
+        page, csrf = signed_in(retired, account)
+        response = put(page, csrf, settings([off]))
+        assert response.status_code == 200, response.text
+        assert [e["id"] for e in contract.check("getAISettings", page.get(AI))["providers"]] == [earliest]
+    finally:
+        retired.state.engine.dispose()
+
+
+def test_a_revocation_in_flight_is_seen_before_an_entry_is_bound(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R1-01: a revocation that holds the connector row when the PUT reads it is waited for, and its outcome counts."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    lan = add_connector(live_db, account)
+    entry = REMOTE | {"location": "connector", "base_url": "", "connector_id": lan}
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
+        future = pool.submit(put, page, csrf, settings([entry]))
+        assert wait_for_lock_waiters(live_db, 1) and not future.done()
+        holder.commit()
+        response = future.result(timeout=30)
+    assert refused(response, contract) == ["body.providers.0.connector_id"]
+    assert page.get(AI).json()["providers"] == []
+
+
+@pytest.mark.parametrize(
+    "url", ["https://model server.example/v1", "https://models.example/v1\n", "https://models.example/v\t1"]
+)
+def test_an_address_with_whitespace_or_control_characters_is_refused(
+    url: str, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """R1-02: urlsplit would drop or keep such characters while the stored text keeps them all; refused for a remote
+    entry (422) and for a host model in the instance configuration."""
+    page, csrf = signed_in(ai_app, make_account())
+    assert refused(put(page, csrf, settings([REMOTE | {"base_url": url}])), contract) == ["body.providers.0.base_url"]
+    with pytest.raises(ValidationError):
+        HostModel(base_url=url, provider_type="local_tei", role="embedding", model_name="e")

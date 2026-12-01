@@ -30,7 +30,11 @@ def _check_database_url(value: str) -> str:
 
 def plain_http_url(url: str) -> bool:
     """An http(s) address with a host and a usable port, and nothing that could hold a secret: no credentials, query
-    or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6)."""
+    or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6).
+    Whitespace and control characters are refused before parsing: urlsplit drops some of them and keeps the rest in a
+    host name, while the stored text keeps them all."""
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return False
     try:
         parts = urlsplit(url)
         port = parts.port  # raises ValueError when not a number from 0 to 65535
