@@ -5,6 +5,7 @@ Every refusal is shown against a local recording endpoint that would have receiv
 endpoint also gets a positive control, so "zero requests" cannot come from an endpoint nobody could reach.
 """
 
+import http.client
 import ipaddress
 import shutil
 import socket
@@ -547,7 +548,7 @@ def test_a_literal_address_does_not_wait_for_lookups_that_fill_the_resolver_pool
     monkeypatch.setattr(socket, "getaddrinfo", stuck)
     cfg = config(offline_config, egress_test_allow=allow(endpoint))
     try:
-        for i in range(outbound._RESOLVERS._max_workers):
+        for i in range(outbound._RESOLVERS["remote"]._max_workers):
             with pytest.raises(Unavailable, match="timed_out"):
                 outbound.post_json(cfg, target(f"http://slow{i}.test:1/v1", "remote"), "/x", PAYLOAD, timeout=0.05)
         with pytest.raises(Unavailable, match="timed_out"):  # control: the pool is full
@@ -578,3 +579,76 @@ def test_a_malformed_header_is_refused_without_repeating_its_value(
     assert "s3cret" not in str(refused.value) and "s3cret" not in repr(refused.value.args)
     assert endpoint.requests == []
     assert outbound.post_json(cfg, to, "/x", PAYLOAD, headers={"Authorization": "Bearer ok"}, timeout=5).status == 200
+
+
+def test_slow_names_of_remote_models_do_not_hold_up_a_host_model_name(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-01: only remote names are slow; they fill the remote resolver pool (control: a remote name that would
+    answer at once now waits in the queue and times out), and a host model reached by name still answers in time."""
+    local = recorders()
+    release = threading.Event()
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(host).startswith("stuck"):
+            release.wait(10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    url = f"http://models.internal:{local.port}/v1"
+    cfg = config(offline_config, host_models=(host_model(url),), egress_test_allow=allow(local))
+    try:
+        for i in range(outbound._RESOLVERS["remote"]._max_workers):
+            with pytest.raises(Unavailable, match="timed_out"):
+                outbound.post_json(cfg, target(f"http://stuck{i}.test:1/v1", "remote"), "/x", PAYLOAD, timeout=0.05)
+        with pytest.raises(Unavailable, match="timed_out"):  # control: the remote pool is full
+            fast = target(f"http://fast.test:{local.port}/v1", "remote")
+            outbound.post_json(cfg, fast, "/x", PAYLOAD, timeout=0.3)
+        assert local.requests == []
+        started = time.monotonic()
+        assert outbound.post_json(cfg, target(url), "/x", PAYLOAD, timeout=1).status == 200
+        assert time.monotonic() - started < 1 and len(local.requests) == 1
+    finally:
+        release.set()
+
+
+def test_a_reply_cut_off_as_too_large_leaves_no_open_socket_behind(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-02: the peer keeps sending; the reply is cut off at MAX_REPLY and the response that owned the socket is
+    closed, even while the caller keeps the exception (whose traceback holds the call's locals)."""
+    endpoint = recorders(trickle=True)
+    monkeypatch.setattr(outbound, "MAX_REPLY", 1)
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    with pytest.raises(Unavailable, match="reply_too_large") as caught:
+        post(cfg, target(f"http://127.0.0.1:{endpoint.port}/v1", "remote"))
+    responses = []
+    tb = caught.value.__traceback__
+    while tb is not None:
+        responses += [v for v in tb.tb_frame.f_locals.values() if isinstance(v, http.client.HTTPResponse)]
+        tb = tb.tb_next
+    assert responses and all(response.isclosed() for response in responses)
+
+
+@pytest.mark.parametrize(
+    ("family", "sockaddr"),
+    [(socket.AF_INET, ("8.8.8.8", 443)), (socket.AF_INET6, ("2001:4860:4860::8888", 443, 0, 0))],
+)
+def test_a_public_address_reaches_the_connection_with_the_default_configuration(
+    family: int, sockaddr: tuple[Any, ...], offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6-03: with egress_test_allow left empty, as in production, a remote name that resolves to a public address
+    goes on to the connection, to exactly that address (nothing leaves this machine: the connection is refused)."""
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(family, socket.SOCK_STREAM, 6, "", sockaddr)])
+    tried: list[Any] = []
+
+    class Recording(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "socket", Recording)
+    assert config(offline_config).egress_test_allow == ()
+    with pytest.raises(Unavailable, match="connection_failed"):
+        post(config(offline_config), target("https://llm.example.com/v1", "remote"))
+    assert tried == [sockaddr]

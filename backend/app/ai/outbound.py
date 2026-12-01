@@ -52,9 +52,13 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 MAX_REPLY = 8 * 1024 * 1024
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
-# Lookups that outlive their caller's deadline keep a thread until the system resolver gives up; the pool bounds how
+# Lookups that outlive their caller's deadline keep a thread until the system resolver gives up; a pool bounds how
 # many such threads there can be, and a caller whose lookup waits in the queue still gets its answer by its deadline.
-_RESOLVERS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="resolve")
+# Host models get a pool of their own, so slow names of remote models never hold up the models on this machine.
+_RESOLVERS = {
+    "host": concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="resolve-host"),
+    "remote": concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="resolve-remote"),
+}
 
 
 class Refused(Exception):
@@ -107,7 +111,7 @@ class Candidate:
     sockaddr: tuple[Any, ...]  # an IPv6 one carries its flow info and scope id
 
 
-def resolve(host: str, port: int, end: float) -> list[Candidate]:
+def resolve(host: str, port: int, end: float, pool: str = "remote") -> list[Candidate]:
     """The lookup's answers, or Unavailable("timed_out") once `end` (monotonic) passes; nothing is sent either way.
     An IP literal is its own answer, so slow lookups of other names never hold up a call to a literal address."""
     try:
@@ -118,7 +122,7 @@ def resolve(host: str, port: int, end: float) -> list[Candidate]:
         if isinstance(literal, ipaddress.IPv4Address):
             return [Candidate(literal, socket.AF_INET, (str(literal), port))]
         return [Candidate(literal, socket.AF_INET6, (str(literal), port, 0, 0))]
-    lookup = _RESOLVERS.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    lookup = _RESOLVERS[pool].submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     try:
         infos = lookup.result(timeout=max(0.0, end - time.monotonic()))
     except concurrent.futures.TimeoutError:
@@ -274,7 +278,7 @@ def post_json(
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
         raise Refused("bad_header")
-    candidates = resolve(host, port, end)
+    candidates = resolve(host, port, end, "host" if target.location == "host" else "remote")
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
@@ -298,8 +302,11 @@ def post_json(
                 body=body,
                 headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
             )
-            response = conn.getresponse()
-            data = response.read(MAX_REPLY + 1)
+            # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
+            # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
+            with conn.getresponse() as response:
+                data = response.read(MAX_REPLY + 1)
+                status, missing = response.status, response.length
     except (OSError, http.client.HTTPException):
         raise Unavailable("timed_out" if deadline.expired.is_set() else "connection_failed") from None
     finally:
@@ -308,6 +315,6 @@ def post_json(
         raise Unavailable("timed_out")
     if len(data) > MAX_REPLY:
         raise Unavailable("reply_too_large")
-    if response.length:  # bytes the Content-Length announced that never came
+    if missing:  # bytes the Content-Length announced that never came
         raise Unavailable("incomplete_reply")
-    return Reply(response.status, data)
+    return Reply(status, data)
