@@ -22,6 +22,7 @@ class SafeMessage(Exception):
 _LIBRARY_PATHS = tuple({sysconfig.get_paths()[key] for key in ("stdlib", "platstdlib", "purelib", "platlib")})
 
 
+_MAX_EXCEPTIONS = 12
 _APP_ROOT = str(Path(__file__).resolve().parent)  # the app package, wherever it is installed (source tree or wheel)
 
 
@@ -38,24 +39,35 @@ def exception_summary(exc: BaseException) -> str:
     be note text or vault ciphertext, so messages never reach the log (S-M7, ADR-028). The innermost frames of our own
     code come first so the call site that issued the query survives; the trace id ties the line to the request.
     """
-    parts, seen = [], set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
+    parts: list[str] = []
+    seen: set[int] = set()
+    queue: list[BaseException] = [exc]
+    while queue and len(parts) < _MAX_EXCEPTIONS:  # causes, contexts and exception-group members, bounded and deduped
+        current = queue.pop(0)
+        if id(current) in seen:
+            continue
         seen.add(id(current))
-        frames = traceback.extract_tb(current.__traceback__)
-        own = [i for i, frame in enumerate(frames) if _is_own(frame.filename)][-3:]
-        library = [i for i, frame in enumerate(frames) if not _is_own(frame.filename)][-2:]
-        where = "; ".join(
-            f"{frames[i].filename.rsplit('/', 1)[-1]}:{frames[i].lineno} {frames[i].name}"
-            for i in sorted(own + library)
-        )
-        sqlstate = getattr(getattr(current, "orig", None), "sqlstate", None) or getattr(current, "sqlstate", None)
-        label = f"{type(current).__module__}.{type(current).__qualname__}"
-        if isinstance(current, SafeMessage):
-            label += f": {current}"
-        parts.append(label + (f" sqlstate={sqlstate}" if sqlstate else "") + (f" at {where}" if where else ""))
-        current = current.__cause__ or current.__context__
+        parts.append(_describe(current))
+        if isinstance(current, BaseExceptionGroup):
+            queue.extend(current.exceptions)
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                queue.append(linked)
     return " <- ".join(parts)
+
+
+def _describe(current: BaseException) -> str:
+    frames = traceback.extract_tb(current.__traceback__)
+    own = [i for i, frame in enumerate(frames) if _is_own(frame.filename)][-3:]
+    library = [i for i, frame in enumerate(frames) if not _is_own(frame.filename)][-2:]
+    where = "; ".join(
+        f"{frames[i].filename.rsplit('/', 1)[-1]}:{frames[i].lineno} {frames[i].name}" for i in sorted(own + library)
+    )
+    sqlstate = getattr(getattr(current, "orig", None), "sqlstate", None) or getattr(current, "sqlstate", None)
+    label = f"{type(current).__module__}.{type(current).__qualname__}"
+    if isinstance(current, SafeMessage):
+        label += f": {current}"
+    return label + (f" sqlstate={sqlstate}" if sqlstate else "") + (f" at {where}" if where else "")
 
 
 _redaction_installed = False

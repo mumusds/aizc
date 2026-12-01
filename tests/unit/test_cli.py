@@ -108,6 +108,18 @@ def test_configuration_errors_name_the_field_but_never_print_its_value(tmp_path:
     assert "public_origin" in err and secret not in err
 
 
+def test_a_malformed_database_url_never_prints_its_password(tmp_path: Path) -> None:
+    """S-M7 (slice 1 R3-01): a URL parse error repeats the whole netloc; only the field and error type are shown."""
+    secret = "zc-sentinel-" + "c" * 32
+    config = write_config(
+        tmp_path, database_url=f"postgresql://nobody:{secret}@127.0.0.1\uff1a5432/db", public_origin="https://localhost"
+    )
+    proc = techvault("migrate", config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "database_url" in err and secret not in err
+
+
 def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
     config = write_config(
         tmp_path,

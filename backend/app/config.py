@@ -67,8 +67,9 @@ def load[T: BaseModel](model: type[T]) -> T:
     try:
         return model.model_validate(data)
     except ValidationError as exc:
-        # Field paths and pydantic's messages only: the input values include the database password (S-M7).
-        problems = "; ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" for err in exc.errors())
+        # Field paths and error types only: the values, and validator messages that may quote them (a URL parse error
+        # repeats the whole netloc), can include the database password (S-M7).
+        problems = "; ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['type']}" for err in exc.errors())
         raise ConfigError(f"invalid {CONFIG_ENV}: {problems}") from None
 
 

@@ -160,6 +160,42 @@ def test_our_frames_survive_a_wheel_install(monkeypatch: pytest.MonkeyPatch) -> 
     assert "db.py:" in summary and "create_db_engine" in summary
 
 
+def test_exception_groups_keep_each_members_diagnosis(live_config: AppConfig) -> None:
+    """Slice 1 R3-02: concurrent failures arrive as an ExceptionGroup; each member keeps its type, SQLSTATE and call
+    site, and no member's text appears."""
+    secret = sentinel()
+    exc = failing_query(live_config.database_url, secret)
+    summary = exception_summary(ExceptionGroup("two jobs failed", [exc, ValueError(secret)]))
+    assert "sqlalchemy.exc.DataError sqlstate=22P02" in summary and "failing_query" in summary
+    assert "builtins.ValueError" in summary and secret not in summary
+
+
+THREAD_SCRIPT = """
+import sys, threading
+from app.logsafe import install_log_redaction
+
+install_log_redaction()
+
+def worker_job():
+    raise RuntimeError(sys.argv[1])
+
+thread = threading.Thread(target=worker_job, name="job-runner")
+thread.start()
+thread.join()
+"""
+
+
+def test_an_uncaught_thread_exception_prints_only_the_summary(tmp_path: Path) -> None:
+    """Slice 1 R3-03: threading.excepthook prints the summary, not the exception text."""
+    secret = sentinel()
+    script = tmp_path / "thread.py"
+    script.write_text(THREAD_SCRIPT, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "backend")}
+    run = subprocess.run([sys.executable, str(script), secret], env=env, capture_output=True, text=True, timeout=60)
+    assert "builtins.RuntimeError" in run.stderr and "worker_job" in run.stderr and "job-runner" in run.stderr
+    assert secret not in run.stderr + run.stdout
+
+
 def test_a_failed_migration_prints_no_echoed_value(live_db: LiveDatabase, tmp_path: Path) -> None:
     """R2-01: an uncaught error in `techvault migrate` goes through the summarising excepthook, not Python's own."""
     secret = sentinel()
