@@ -21,3 +21,13 @@
 后续待办：
 - T019：worker 接任务处理时，先屏蔽停止信号，再领取任务。
 - T036、T021：部署时核对容器日志驱动在日志端变慢时不会让进程长时间阻塞。
+
+## 第 2 轮
+
+- 审核的提交：`7cb68c8...5b864f1`，重点是 `fd7ac44..5b864f1`；送审合同改为 worker 的实际约定（启动之后收到 SIGTERM 或 SIGINT 干净退出，信号落在写日志途中也一样）
+- 结论：changes_requested；高 0、中 1、低 0；没有后续待办；审核意见确认 worker 本身在本轮检查中能干净退出
+- 原始结果：`reports/runtime/codex-review-20261201T215417Z-r2.aN1kxv/review.json`，SHA-256 `ce0ba4226a42c21519495fb41535ec0a70c104af05fddd1e2e0b2371c9d1c42e`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`650bd60`） |
+|---|---|---|---|---|
+| R2-01 | 中 | 子进程继承 `PYTHONUNBUFFERED=1` 时 stderr 不经缓冲层，旧实现也能通过新用例 | 成立 | 这个用例的子进程环境去掉 `PYTHONUNBUFFERED`；在设了 `PYTHONUNBUFFERED=1` 的父进程里复验：旧实现超时失败，新实现通过 |
