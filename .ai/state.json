@@ -12,12 +12,6 @@
     "T032",
     "T062"
   ],
-  "blockers": [
-    {
-      "task": "land-pr11-15",
-      "reason": "PR #11、#12、#14、#15 合进了各自叠放的上游分支，没有进 main；PR #17 把同一份内容（树与 #15 的头 d4d2dd4 相同）送进 main，验证全部通过",
-      "needs": "人合并 PR #17（护栏与合同 PR）"
-    }
-  ],
-  "next_action": "PR #17 合并后：#16（T018 第 1 片，收口再复核已通过）改以 main 为基础，跟上 main、验证后由代理合并；#13 收口再复核已通过，跟上 main 后由代理合并。然后做 T018 第 2 片：ai_settings 的读写接口与唯一出口（ADR-028）。人按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明。"
+  "blockers": [],
+  "next_action": "T018 第 1 片（日志与错误不带 SQL 参数与回显值）随 PR #16 合入 main。下一步：从 main 新建 agent/t018-<主题> 分支，做 T018 第 2 片：ai_settings 的读写接口与唯一出口（ADR-028），每个 PR 手写代码不超过 400 行。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
 }
