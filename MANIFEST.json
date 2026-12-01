@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T12:18:17Z",
+  "created_at": "2026-12-01T16:58:01Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14327062,
+  "total_bytes": 14367686,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 94946,
-      "sha256": "9fd5f21aec8078884cb0edf205424eab67a7a9fe7b9754750c5a760de651da3d"
+      "bytes": 102396,
+      "sha256": "8506fb1e788bf094b56450f051d7236964502edfbf8497ac611c528d36ecc232"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 18268,
-      "sha256": "94e59cfca9f48e596f53d53ac308579be55d84a682aa98ac5ff5ef56542c3aa7"
+      "bytes": 18606,
+      "sha256": "7aa8568da89fd06234b804aa7add6d8e9d3372eb90f6b6ec2a0975dbb6d5f4dc"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1304,8 +1304,8 @@
     },
     {
       "path": "scripts/drive.py",
-      "bytes": 28689,
-      "sha256": "739cf93b75723e930eb03f8f972f6435570ae61d26a8d6793e76f9a23cdfadc2"
+      "bytes": 37540,
+      "sha256": "c08221d46d54d93cf0aded46a4eaf8e60e852bd4ad14e18d8afc22f0eaea1ef0"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1404,8 +1404,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 127071,
-      "sha256": "4986cf8cd6d0da0f175d2c6d255d7ee4b79fdf80d83811163190162244997dfe"
+      "bytes": 151056,
+      "sha256": "a8592aed16df8f931e27923aad5857ad52356b799e5dad11805ba0c3f29511b2"
     },
     {
       "path": "validation/test_http_probe.py",

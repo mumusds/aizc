@@ -15,12 +15,15 @@
    停下时把检查点的结论原样写进 stop.json。
 3. 预算只用检查点核验过的版本：驱动读一次授权内容，摘要与检查点输出的 authority_digest 一致，才按其中的预算办；
    不一致就停。按它判断总时长 max_wall_clock_hours、无进展轮数 max_consecutive_no_progress_rounds、同一根因的失败
-   与同一受阻项的次数 max_same_root_cause_attempts、单轮会话的轮数 max_iterations_per_session。
-4. 启动一次会话：claude -p <恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session>
-   --output-format json。会话在自己的进程组里运行；超时、正常结束、人叫停或驱动收到终止信号时，整组终止并回收，
+   与同一受阻项的次数 max_same_root_cause_attempts、单个会话的迭代数 max_iterations_per_session。
+4. 启动一次会话：claude -p <恢复提示词> --permission-mode bypassPermissions
+   --max-turns <max_iterations_per_session × TURNS_PER_ITERATION> --output-format json。迭代是 goal.md 的一整轮
+   开发循环，不是一次工具调用（ADR-029）；单个会话实际受 --session-timeout-minutes 与总时长约束。会话在自己的进程组
+   里运行；超时、正常结束、人叫停或驱动收到终止信号时，整组终止并回收，
    下一轮不会与上一轮留下的进程同时改工作树。用完本轮的轮数（error_max_turns）是正常结束；非零退出、超时或启动
    失败算失败，根因是退出码加结果的 subtype，失败之间按指数退避。
-5. 进展看 .ai/state.json：last_verified_commit 变了，或 completed_tasks 多了任务。HEAD 与状态文件的摘要只作记录。
+5. 进展看三样（ADR-029）：.ai/state.json 的 last_verified_commit 变了；completed_tasks 多了任务；会话期间本地分支上
+   多了非合并提交，而且改到 .ai/state.json 以外的文件。只改状态文件、只合并已有的提交、没提交的改动都不算。
    受阻项（blockers 的 task 与 reason）在没有进展的轮次里重复出现才计数；其他任务有进展时，受阻的任务不让驱动停下
    （受阻的任务记为 BLOCKED，代理转做别的独立任务）。
 6. 记录写到 reports/runtime/drive/<运行编号>/（不入库）：round-NN.json（检查点结论、会话结果、前后的快照、所用预算），
@@ -34,12 +37,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -56,11 +61,20 @@ RESUME_PROMPT = ('读取 AGENTS.md、goal.md、.ai/state.json、.ai/checkpoints.
 CONTINUE, STOP, DONE = 0, 2, 3
 DECISIONS = {'continue': CONTINUE, 'stop': STOP, 'done': DONE}
 CHECKPOINT_TIMEOUT_S = 300.0
-SNAPSHOT_TIMEOUT_S = 20.0
+SNAPSHOT_TIMEOUT_S = 20.0  # 一次快照（会话之后连同新增提交的查询）的全部 git 命令共用这么长时间（ADR-029 R1-03）
 KILL_WAIT_S = 10.0
 POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
-TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
+TURNS_PER_ITERATION = 25  # 一个迭代（goal.md 的一整轮开发循环）给会话的工具调用步数（ADR-029）
+ROUTINE_FILES = frozenset({b'.ai/state.json'})  # 只改这些文件的提交是例行更新，不算进展（R2-02、ADR-029）
+monotonic = time.monotonic  # git 查询的截止时间按真实时间；单独取出，测试可以替换
+SHA = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
+GIT = 'git'  # 测试可以换成慢的替身
+# 不受用户 git 配置影响的固定口径：重命名拆成删与增、根提交与空树比较、不夹带签名与颜色（R2-02、R2-03）
+LOG_ARGS = ('log', '--no-merges', '--no-renames', '--root', '--no-show-signature', '--no-color', '-z', '--format=',
+            '--name-only', '--stdin')
+TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 会话与检查点的进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）。
+# 驱动自己的只读 git 查询不带（见 git_out）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
 
@@ -93,7 +107,7 @@ def parse_budget(budget) -> Budget:
     if not math.isfinite(wall):
         raise ValueError('max_wall_clock_hours 换算成秒后不是有限数')
     return Budget(wall_clock_s=wall, no_progress_rounds=positive('max_consecutive_no_progress_rounds', (int,)),
-                  max_turns=positive('max_iterations_per_session', (int,)),
+                  max_turns=positive('max_iterations_per_session', (int,)) * TURNS_PER_ITERATION,
                   same_cause_attempts=positive('max_same_root_cause_attempts', (int,)))
 
 
@@ -122,14 +136,75 @@ def verified_budget(root: Path, digest: str | None) -> Budget:
     return parse_budget(auth.get('budget'))
 
 
-def snapshot(root: Path) -> dict:
-    """进展看 last_verified_commit 与 completed_tasks；HEAD 与状态文件的摘要只作记录（R2-02）。"""
-    try:
-        head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True, timeout=SNAPSHOT_TIMEOUT_S)
-        head_sha = head.stdout.strip() if head.returncode == 0 else None
-    except subprocess.TimeoutExpired:
-        head_sha = None
-    shot = {'head': head_sha, 'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
+def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None,
+            interrupted: Callable[[], str | None] = lambda: None) -> bytes | None:
+    """按共用的截止时间（monotonic）运行一条 git 命令，等待期间每 POLL_S 秒问一次叫停（R3-02）。没时间了、被叫停、
+    出错、超时，或退出码为 0 却有诊断输出（例如跳过了读不了的引用），都返回 None（ADR-029 R1-03、R2-01）。"""
+    if interrupted() or deadline - monotonic() <= 0:
+        return None
+    try:  # 自己的进程组：叫停或超时时整组终止，git 运行期间还在组里的子进程一并终止（收口复核 F3）。驱动的四种只读查询
+        # 本来不派生子进程（用例用 GIT_TRACE 核对），离开进程组或比 git 活得更久的进程不另外追踪（ADR-029“代价”）
+        proc = subprocess.Popen([GIT, *args], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
+    except OSError:
+        return None
+    out = err = None
+    with proc:
+        data = stdin or b''
+        while out is None:
+            left = deadline - monotonic()
+            if interrupted() or left <= 0:  # 组长还没被回收，进程组号不会被别的进程重用
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                return None
+            try:
+                out, err = proc.communicate(data, timeout=min(POLL_S, left))
+            except subprocess.TimeoutExpired:
+                data = None  # 输入在第一次调用时已交给 communicate，重试时不再传
+    return out if proc.returncode == 0 and not err.strip() else None
+
+
+def read_refs(raw: bytes) -> list[tuple[str, bytes]] | None:
+    """for-each-ref 的输出按 LF 字节切分（引用名可以含 U+2028 等字符，R3-03），每一行都必须是“提交号 空格 refs/…”，
+    有一行不合格（含空行）就整份作废（R2-01、收口复核 F4）。没有输出表示没有引用。"""
+    if not raw:
+        return []
+    if not raw.endswith(b'\n'):
+        return None
+    pairs = [line.split(b' ', 1) for line in raw[:-1].split(b'\n')]
+    if not all(len(p) == 2 and SHA.fullmatch(p[0].decode('ascii', 'replace')) and p[1].startswith(b'refs/') for p in pairs):
+        return None
+    return [(sha.decode('ascii'), ref) for sha, ref in pairs]
+
+
+def objects_present(root: Path, deadline: float, shas: list[str], interrupted: Callable[[], str | None]) -> bool:
+    """快照记下的每个对象号都必须在对象库里（四种对象都可以：引用可以指向 blob 或 tree，收口复核 F2）；
+    引用指向缺失的对象时快照作废（R3-01）。"""
+    out = git_out(root, deadline, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
+                  stdin=''.join(f'{sha}\n' for sha in shas).encode(), interrupted=interrupted)
+    lines = out.decode('ascii', 'replace').splitlines() if out is not None else None
+    return lines is not None and len(lines) == len(shas) and all(
+        line in {f'{sha} {kind}' for kind in ('commit', 'tag', 'tree', 'blob')} for sha, line in zip(shas, lines, strict=True))
+
+
+def snapshot(root: Path, deadline: float, interrupted: Callable[[], str | None] = lambda: None) -> dict:
+    """进展看 last_verified_commit、completed_tasks 与本地分支上新增的提交（ADR-029）。tips 是本地分支与 HEAD 的提交
+    （会话后的候选），known 是全部引用与 HEAD 的提交（会话前的排除基线，R3-04）；读不全、对象缺失时两者都为 None，
+    不当成空集合（R1-01、R1-02、R3-01）。HEAD 与状态文件的摘要只作记录（R2-02）。"""
+    head = git_out(root, deadline, 'rev-parse', '--verify', 'HEAD', interrupted=interrupted)
+    refs = git_out(root, deadline, 'for-each-ref', '--format=%(objectname) %(refname)', interrupted=interrupted) \
+        if head else None
+    head_sha = head.decode('ascii', 'replace').strip() if head else None
+    head_sha = head_sha if head_sha and SHA.fullmatch(head_sha) else None
+    pairs = read_refs(refs) if refs is not None else None
+    tips = known = None
+    if head_sha and pairs is not None:
+        everything = sorted({sha for sha, _ in pairs} | {head_sha})
+        if objects_present(root, deadline, everything, interrupted):
+            tips = sorted({sha for sha, ref in pairs if ref.startswith(b'refs/heads/')} | {head_sha})
+            known = everything
+    shot = {'head': head_sha, 'tips': tips, 'known': known,
+            'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
     try:
         raw = (root / '.ai/state.json').read_bytes()
         shot['state_sha256'] = hashlib.sha256(raw).hexdigest()
@@ -146,9 +221,54 @@ def snapshot(root: Path) -> dict:
     return shot
 
 
-def made_progress(before: dict, after: dict) -> bool:
+def path_record(raw: bytes) -> str | dict:
+    """合法 UTF-8 的路径记成字符串，其余记成 {'bytes_hex': …}，写进 JSON 后仍能无歧义还原（R2-04）。"""
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return {'bytes_hex': raw.hex()}
+
+
+def new_work(root: Path, before: dict, after: dict, deadline: float,
+             interrupted: Callable[[], str | None] = lambda: None) -> list[str | dict] | None:
+    """会话后本地分支与 HEAD 上、会话前任何引用都够不到的非合并提交改到的文件，例行文件除外（ADR-029）。
+    前后任一快照不全、git 出错或超时，返回 None，按没有新提交处理（R1-01）。提交经标准输入传给 git，不受命令行长度
+    限制；路径用 -z 按字节取，不经 git 的引号转义（R1-04）。"""
+    if before.get('known') is None or after.get('tips') is None:
+        return None
+    revs = ''.join(f'{sha}\n' for sha in after['tips']) + ''.join(f'^{sha}\n' for sha in before['known'])
+    out = git_out(root, deadline, *LOG_ARGS, stdin=revs.encode(), interrupted=interrupted)
+    if out is None:
+        return None
+    names = {raw for raw in out.split(b'\0') if raw and raw not in ROUTINE_FILES}  # 按原始字节去重（R2-04）
+    return [path_record(raw) for raw in sorted(names)]
+
+
+def latch(interrupted: Callable[[], str | None]) -> Callable[[], str | None]:
+    """记住第一次看到的叫停原因：STOP 随后被删也照样算叫停（ADR-027 R3-01、收口复核 F1）。"""
+    seen: list[str] = []
+
+    def check() -> str | None:
+        if not seen and (why := interrupted()):
+            seen.append(why)
+        return seen[0] if seen else None
+    return check
+
+
+def observe(root: Path, before: dict, interrupted: Callable[[], str | None], *,
+            work: bool = True) -> tuple[dict, list[str | dict] | None, str | None]:
+    """会话之后的快照与新增提交共用一个 SNAPSHOT_TIMEOUT_S（R1-03）；work 为假（叫停已生效）时不查新增提交。
+    查询期间人叫停或驱动收到信号，就不再运行 git，返回第一次看到的叫停原因（R3-02）。"""
+    deadline = monotonic() + SNAPSHOT_TIMEOUT_S
+    stop_seen = latch(interrupted)
+    after = snapshot(root, deadline, stop_seen)
+    work_files = new_work(root, before, after, deadline, stop_seen) if work and not stop_seen() else None
+    return after, work_files, stop_seen()
+
+
+def made_progress(before: dict, after: dict, work: list[str | dict] | None = None) -> bool:
     return ((after['last_verified_commit'] is not None and after['last_verified_commit'] != before['last_verified_commit'])
-            or bool(set(after['completed_tasks']) - set(before['completed_tasks'])))
+            or bool(set(after['completed_tasks']) - set(before['completed_tasks'])) or bool(work))
 
 
 def run_checkpoint(root: Path, timeout_s: float, stop_requested: Callable[[], str | None], prefix: Path) -> dict:
@@ -358,6 +478,10 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             return 'signal'
         return 'wall_clock' if remaining() <= GRACE_S else None
 
+    def interrupted() -> str | None:
+        """会话之后的快照只问人叫停与信号：总时长的余量正是留给回收与快照的（GRACE_S）。"""
+        return 'manual' if stop_file_present(stop_file) else ('signal' if _signal_name else None)
+
     def halt(why: str) -> dict:
         if why == 'manual':
             return stop('manual', f'人放了 STOP 文件（{RUNTIME}/STOP）', True)
@@ -382,7 +506,8 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         if limits is None:
             return None
         if no_progress >= limits.no_progress_rounds:
-            return 'no_progress', f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变）', False
+            return 'no_progress', (f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变，'
+                                   '本地分支上也没有改到状态文件以外的新提交）'), False
         if failure and failure[1] >= limits.same_cause_attempts:
             return 'same_failure', f'会话因同一根因（{failure[0]}）连续失败 {failure[1]} 次', False
         if blocked and max(blocked.values()) >= limits.same_cause_attempts:
@@ -432,7 +557,10 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
                 return stop('dry_run', '检查点允许继续；--dry-run 不启动会话', True, checkpoint=verdict)
             if hit := exhausted():
                 return stop(*hit)
-            before = snapshot(root)
+            watch = latch(interrupted)
+            before = snapshot(root, monotonic() + SNAPSHOT_TIMEOUT_S, watch)
+            if why := watch():  # 会话前的快照期间看到叫停，不再开会话（收口复核 F1）
+                return halt(why)
             timeout = min(opts.session_timeout_s, remaining() - GRACE_S)
             if timeout <= 0:
                 return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)
@@ -440,14 +568,15 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             prefix = log_dir / f'round-{rounds:02d}'
             t0 = clock()
             result = session(root, timeout, limits.max_turns, prefix, stop_requested)
-            after = snapshot(root)
-            progress = made_progress(before, after)
+            after, work, seen_stop = observe(root, before, interrupted, work=not result['stopped'])
+            result['stopped'] = result['stopped'] or seen_stop  # 快照期间生效的叫停与会话里的一样处理
+            progress = made_progress(before, after, work)
             cause = None if result['stopped'] else failure_cause(result)
             failure = None if cause is None else (cause, failure[1] + 1 if failure and failure[0] == cause else 1)
             no_progress = 0 if progress else no_progress + 1
             blocked = {} if progress else {item: blocked.get(item, 0) + 1 for item in after['blockers']}
             record = {'round': rounds, 'checkpoint': {'decision': decision, 'reason': reason}, **result,
-                      'failure_cause': cause, 'progress': progress, 'duration_s': round(clock() - t0, 3),
+                      'failure_cause': cause, 'progress': progress, 'new_work_files': work, 'duration_s': round(clock() - t0, 3),
                       'session_timeout_s': timeout, 'budget': asdict(limits), 'before': before, 'after': after,
                       'finished_at': now()}
             prefix.with_suffix('.json').write_text(json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
