@@ -21,7 +21,7 @@ import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from fastapi import FastAPI
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, create_engine, event
 from test_ai_policy import add_resource
 from test_ai_settings_api import AI, add_connector, as_written, put, signed_in, wait_for_lock_waiters
 from test_ai_settings_api import settings as settings_body
@@ -30,7 +30,7 @@ from test_outbound import LOOPBACK, Recorder, allow, own_private_address
 from app.ai import outbound
 from app.ai.egress import Blocked, Call, send
 from app.config import AppConfig, HostModel
-from app.db import create_db_engine
+from app.db import create_db_engine, sqlalchemy_url
 from app.main import create_app
 
 ADAPTER = "ollama"
@@ -462,10 +462,13 @@ def test_the_call_is_decided_again_right_before_it_is_written(
         with live_db.admin() as su:
             su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
 
+    recreated: list[bool] = []
+
     def recreate_after_the_lock(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if "allow_remote_providers' FOR SHARE" in statement:  # it found no row to lock
             with live_db.admin() as su:
                 su.execute("INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')")
+            recreated.append(True)
 
     with live_db.admin() as su:
         su.execute("UPDATE instance_settings SET value = 'true' WHERE key = 'allow_remote_providers'")
@@ -475,6 +478,9 @@ def test_the_call_is_decided_again_right_before_it_is_written(
         assert refused(engine, config, call(account, to_remote)) == "instance_remote_disabled"
     finally:
         event.remove(engine, "after_cursor_execute", recreate_after_the_lock)
+    with live_db.admin() as su:
+        switch = su.execute("SELECT value FROM instance_settings WHERE key = 'allow_remote_providers'").fetchone()
+    assert recreated == [True] and switch == (True,)
     assert len(remote.requests) == 1
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "entry_changed"), ("failed", "instance_remote_disabled"),
@@ -643,11 +649,16 @@ def test_every_wait_of_a_call_shares_its_deadline(
     to_remote = entry(live_db, account, "remote", url(remote))
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (to_remote,))
+        let_go = threading.Timer(3.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
         started = time.monotonic()
-        with pytest.raises(Blocked, match="timed_out"):
-            send(engine, config, call(account, to_remote), timeout=1)
-        assert time.monotonic() - started < 2.5
-    assert runs(live_db, account) == []
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, config, call(account, to_remote), timeout=1)
+            took = time.monotonic() - started
+        finally:
+            let_go.cancel()
+    assert took < 2.5 and runs(live_db, account) == []
     with psycopg.connect(live_db.admin_url) as first, psycopg.connect(live_db.admin_url) as second:
         first.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
         second.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR NO KEY UPDATE", (to_remote,))
@@ -692,3 +703,72 @@ def test_local_embedding_does_not_wait_for_the_instance_remote_switch(
         holder.execute("SELECT 1 FROM instance_settings WHERE key = 'allow_remote_providers' FOR UPDATE")
         reply = send(engine, cfg(live_config, host(local, "e", "embedding")), call(account, embedding), timeout=2)
     assert reply.status == 200 and len(local.requests) == 1
+
+
+def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """A local_only document goes to a remote model while another transaction holds the document's row: the refusal
+    is decided, and recorded with its own reason (without the resource, whose key share does not come in time) within
+    the call's deadline; the remote model gets nothing."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    to_remote = entry(live_db, account, "remote", url(remote))
+    document = add_resource(live_db, account, "document")
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (document,))
+        started = time.monotonic()
+        with pytest.raises(Blocked, match="policy_forbids_remote"):
+            send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote, document), timeout=1)
+        assert time.monotonic() - started < 2.5
+    assert remote.requests == []
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+        )
+        assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
+
+
+def test_a_connection_the_pool_cannot_give_in_time_ends_the_call(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """With every pooled connection taken, the call ends once the pool gives up (its pool_timeout): timed out, nothing
+    written, no run."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    to_remote = entry(live_db, account, "remote", url(remote))
+    tight = create_engine(sqlalchemy_url(live_config.database_url), pool_size=1, max_overflow=0, pool_timeout=0.5)
+    try:
+        with tight.connect(), pytest.raises(Blocked, match="timed_out"):  # holding the pool's only connection
+            send(tight, cfg(live_config, allowed=allow(remote)), call(account, to_remote), timeout=5)
+    finally:
+        tight.dispose()
+    assert remote.requests == [] and runs(live_db, account) == []
+
+
+def test_a_held_workspace_row_ends_the_call_in_time(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """The entry is locked together with its workspace, the other row a run must reference: while another transaction
+    holds the workspace row, the call ends at its deadline with no run, instead of the run's record waiting on it."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    to_remote = entry(live_db, account, "remote", url(remote))
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM workspaces WHERE id = %s FOR UPDATE", (account.workspace_id,))
+        let_go = threading.Timer(3.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote), timeout=1)
+            took = time.monotonic() - started
+        finally:
+            let_go.cancel()
+    assert took < 2.5 and remote.requests == [] and runs(live_db, account) == []

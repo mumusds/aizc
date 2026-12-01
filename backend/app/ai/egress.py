@@ -14,9 +14,11 @@ generation. It keeps them locked until the request is written, so turning one of
 once it has returned, nothing more is written on the old decision. A change of a resource's own policy or of a
 member's preference is read the same way but not locked, as their writers come with later tasks. Every wait of the
 call shares its one deadline: the database waits get what is left of it (lock_timeout, statement_timeout, set
-before each), and a call that cannot be decided in time leaves no run when the entry itself could not be read. The
-call is copied when it is handed over: what was checked, hashed and sent is one body, whatever the caller does with
-its own objects meanwhile.
+before each). A call whose entry could not be locked in time leaves no run, as a run must name its entry; once the
+entry and its workspace are held, a decision is always recorded, without its resource if that resource's row does
+not come in time. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call; a
+connection not given in time counts as running out of time. The call is copied when it is handed over: what was
+checked, hashed and sent is one body, whatever the caller does with its own objects meanwhile.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
 OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
@@ -53,6 +55,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import outbound, policy
 from app.config import AppConfig
@@ -60,7 +63,14 @@ from app.db import set_context
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 
-LOCK_ENTRY = "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR KEY SHARE"
+# The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
+# nothing but the key share of its resource.
+LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.workspace_id
+                WHERE p.workspace_id = :ws AND p.id = :id FOR KEY SHARE"""
+RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash, prompt_version,
+                                   model_version, state, result)
+                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
+                RETURNING id"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
 SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
 ENTRY_FOR_SHARE = """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
@@ -159,7 +169,7 @@ def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Tar
     """Decides and records the call in one transaction; returns its ai_runs id, where it goes and the body."""
     try:
         return _decide_and_record(engine, call, end)
-    except _OutOfTime:
+    except (_OutOfTime, PoolTimeout):
         raise Blocked("timed_out") from None
     except DBAPIError as exc:
         if not _timed_out(exc):
@@ -177,29 +187,33 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
         if entry is None:
             raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
         body = {**call.payload, "model": entry.model_name}
-        _bound(conn, end)
-        run_id: UUID = conn.execute(
-            text(
-                """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash,
-                                       prompt_version, model_version, state, result)
-                   VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
-                   RETURNING id"""
-            ),
-            {
-                "ws": call.workspace_id,
-                # the one resource of the call, if it has one and it is this workspace's
-                "resource": call.resource_ids[0]
-                if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
-                else None,
-                "entry": call.provider_config_id,
-                "purpose": call.purpose,
-                "hash": _request_hash(body),
-                "prompt": call.prompt_version,
-                "model": entry.model_name,
-                "state": "failed" if reason else "running",
-                "result": json.dumps({"error": reason} if reason else {}),
-            },
-        ).scalar_one()
+        run = {
+            "ws": call.workspace_id,
+            # the one resource of the call, if it has one and it is this workspace's
+            "resource": call.resource_ids[0]
+            if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
+            else None,
+            "entry": call.provider_config_id,
+            "purpose": call.purpose,
+            "hash": _request_hash(body),
+            "prompt": call.prompt_version,
+            "model": entry.model_name,
+            "state": "failed" if reason else "running",
+            "result": json.dumps({"error": reason} if reason else {}),
+        }
+        try:
+            with conn.begin_nested():
+                _bound(conn, end)
+                run_id: UUID = conn.execute(text(RECORD_RUN), run).scalar_one()
+        except (_OutOfTime, DBAPIError) as exc:
+            if isinstance(exc, DBAPIError) and not _timed_out(exc):
+                raise
+            # The resource's key share did not come in time (its row is being deleted, say). The decision stands and
+            # is recorded without the resource: with the entry and the workspace held, this waits for nothing.
+            conn.execute(
+                text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
+            )
+            run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
     if reason is not None:
         raise Blocked(reason)  # after the commit, so the failed row stays
     return run_id, _target(entry), body
@@ -231,7 +245,7 @@ def _decided_again(
                 resources = conn.execute(
                     text(policy.READ_POLICIES), {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
                 ).all()
-            except _OutOfTime:
+            except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
                 if not _timed_out(exc):
