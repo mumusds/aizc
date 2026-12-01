@@ -164,3 +164,16 @@ R2-01 的修复（摘要化的 excepthook）一开始把配置错误的提示也
 | R1-05 | 中 | 改了 docs/12，没重新生成 `MANIFEST.json` | 成立 | 重新生成（`55d3d55`） |
 
 变异检验：首次提交 9 处变异抓到 8 处（漏掉的是去掉资源查询的工作区过滤，被行级安全兜住，对外行为不变）；本轮修复 5 处变异全部被抓到。高、中级条数：5。
+
+### 第 2 轮
+
+- 审核的提交：`f4e5753...7a325b2`，重点是 `a06fef2..7a325b2`
+- 结论：changes_requested；高 0、中 2、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261201T121854Z-r2.qhBB56/review.json`（在工作树 `aizc-wt-policy` 下），SHA-256 `47f88dc074c78ffeb91071c760466403b61fa14a68edc402d103e718351ab24b`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 中 | 解析器若把成员偏好得到的 remote_allowed 标成显式，用例抓不到 | 成立 | 全员放宽后的文档用解析出的结果去问 `refusal`：public_only 放行，explicit_per_resource 拒绝（`efcbe46`） |
+| R2-02 | 中 | 没有 disabled 与 local_only 直接冲突的用例 | 成立 | 图片：所有者 local_only，成员 disabled，结果 disabled（`efcbe46`） |
+
+变异检验：对调 disabled 与 local_only 的严格程度、把继承结果标成显式，都被抓到。高、中级条数：5、2。
