@@ -761,3 +761,63 @@ def test_a_request_that_binds_no_connector_waits_for_no_connector(
         holder.rollback()
     assert response.status_code == 200, response.text
     assert contract.check("getAISettings", page.get(AI))["remote_content_policy"] == "disabled"
+
+
+def test_a_retired_host_entry_with_an_api_key_is_not_kept_as_stored(
+    live_config: AppConfig, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-030 (R3-01): "unchanged" includes api_key null or absent; with a key it is a write of a host entry, refused
+    with the entry's own path. Controls: null and absent keep it."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(LOCAL_GEN, enabled=False)])))["providers"]
+    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,)}))
+    try:
+        page, csrf = signed_in(retired, account)
+        kept = as_written(entry)
+        fields = refused(put(page, csrf, settings([kept | {"api_key": "sk-synthetic"}])), contract)
+        assert "body.providers.0" in fields and "body.providers.0.api_key" in fields
+        assert page.get(AI).json()["providers"] == [entry]
+        for control in (kept | {"api_key": None}, kept):
+            assert put(page, csrf, settings([control])).status_code == 200
+    finally:
+        retired.state.engine.dispose()
+
+
+def test_turning_egress_off_does_not_wait_for_a_reference_being_added(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R3-02: a run being recorded against an entry (its foreign key check holds the entry) does not hold up a request
+    that keeps every entry's model and only turns egress off. Changing that entry's model still waits for it (see the
+    concurrency test above)."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    saved = put(page, csrf, settings([host(EMBED)], remote_content_policy="public_only"))
+    (entry,) = contract.check("setAISettings", saved)["providers"]
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute(RUN_SQL, (account.workspace_id, entry["id"], "0" * 64))  # not committed
+        future = pool.submit(put, page, csrf, settings([as_written(entry)]))
+        response = future.result(timeout=5)
+        holder.rollback()
+    assert response.status_code == 200, response.text
+    assert contract.check("getAISettings", page.get(AI))["remote_content_policy"] == "disabled"
+
+
+def test_an_entry_with_an_explicit_id_is_reserved_before_retries_are_mapped(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-030 (R3-03): entries with an id take their stored entries first; an identical entry without an id, listed
+    before them, maps to the other identical entry instead of taking the reserved one."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    off = host(LOCAL_GEN, enabled=False)
+    assert put(page, csrf, settings([off, off])).status_code == 200
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT id FROM provider_configs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
+        ).fetchall()
+    earliest, later = (str(row[0]) for row in rows)
+    response = put(page, csrf, settings([off, off | {"id": earliest}]))
+    assert response.status_code == 200, response.text
+    ids = {e["id"] for e in contract.check("getAISettings", page.get(AI))["providers"]}
+    assert ids == {earliest, later}

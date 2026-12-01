@@ -31,9 +31,12 @@ An entry that AI runs or an embedding profile refer to cannot be removed (409, d
 into another model (location, role, adapter, address, model name or connector; 409; ADR-030): each run and each
 profile keeps pointing at the model it used, and a new model gets a new entry (and a new profile, docs/13). Its name
 and its switch may change. Every 422 comes before any 409: the request is checked as a whole first, routing included.
-The stored entries are locked FOR UPDATE first, which waits for any transaction that is adding a profile or a run (its
-foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen. Whoever adds one must
-read the entry it records in the same transaction, after its own lock.
+Writers of a workspace's settings queue on its settings row. Only the entries that would become another model are
+locked FOR UPDATE, right before their references are checked: that waits for any transaction adding a profile or a run
+(its foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen, while a request
+that changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a
+foreign key check does not wait for, and removing an entry meets its references through the foreign keys. Whoever adds
+a reference must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
@@ -121,7 +124,7 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
     rows = conn.execute(
         text(
             """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled
-               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id FOR UPDATE"""
+               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
         ),
         {"ws": ws},
     )
@@ -154,7 +157,7 @@ def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
     if entry is None:
         return False
     if item.location == "host":
-        return not item.enabled and _unchanged(item, stored, ("name", *IDENTITY))
+        return not item.enabled and item.api_key is None and _unchanged(item, stored, ("name", *IDENTITY))
     return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
 
 
@@ -225,9 +228,13 @@ def _refuse_model_changes_of_referenced(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
     """409 when an entry that AI runs or an embedding profile refer to would become another model (ADR-030)."""
-    changed = [item.id for item in items if item.id is not None and not _unchanged(item, stored)]
+    changed = sorted(item.id for item in items if item.id is not None and not _unchanged(item, stored))
     if not changed:
         return
+    conn.execute(
+        text("SELECT id FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+        {"ws": ws, "ids": changed},
+    )
     referenced = conn.execute(
         text(
             """SELECT EXISTS (SELECT 1 FROM embedding_profiles
