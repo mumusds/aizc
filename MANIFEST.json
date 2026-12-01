@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T17:36:36Z",
+  "created_at": "2026-12-01T17:45:30Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14383078,
+  "total_bytes": 14383126,
   "files": [
     {
       "path": ".gitignore",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 9824,
-      "sha256": "0d83df43f2be1551d64592993bc9284b42a75e5cf031d2c2caef0eddd0e444b6"
+      "bytes": 9872,
+      "sha256": "86337fa589cf1784b70b9fa73309341430d981a3efec543d070b32c838a8fd47"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
