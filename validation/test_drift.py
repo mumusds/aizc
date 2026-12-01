@@ -88,7 +88,7 @@ def test_numbers_quoted_in_docs_match_reality():
         'journeys': len(set(re.findall(r'\bJ(\d\d) —', read('docs/03_USER_JOURNEYS.md')))),
         'vector_files': len(list((R / 'contracts/vectors').glob('*.json'))),
     }
-    assert actual == {'operations': 112, 'tables': 45, 'requirements': 62, 'tasks': 64, 'pages': 31, 'docs': 41, 'decisions': 28,
+    assert actual == {'operations': 112, 'tables': 46, 'requirements': 62, 'tasks': 64, 'pages': 31, 'docs': 41, 'decisions': 28,
                       'commands': 15, 'journeys': 26, 'vector_files': 9}, actual
     patterns = {
         'operations': r'(\d+) 个(?:接口)?操作', 'tables': r'(\d+) 张表', 'requirements': r'(\d+) 条需求', 'tasks': r'(\d+) 个任务',

@@ -51,6 +51,12 @@
 
 全局总开关有两个，任何一个关闭都压过资源自己的设置：工作区的 `remote_content_policy=disabled`；实例的 `allow_remote_providers=false`。资源的设置只能更严，不能绕过总开关。
 
+工作区的 `enabled=false` 时不发起任何生成调用（远程、本机、连接器都不发，已入队的也不发），本机的嵌入与重排照常；停用的模型条目同样不再收到任何请求，已入队的也不发（[ADR-028](26_ADR.md)）。
+
+工作区的 `remote_content_policy` 三个取值：`disabled` 不外发任何内容；`public_only` 让有效策略为 remote_allowed 的内容外发，不论这个值来自资源自己、偏好还是类型默认；`explicit_per_resource` 只让资源自己写明 remote_allowed 的内容外发，靠偏好或类型默认得到的 remote_allowed 按 local_only 处理。资源上的 remote_allowed 只能来自使用者对确定资源的设置（逐条，或导入与批量操作的整批选择）；自动规则只能让有效策略不变或更严，不能让内容比规则执行前更容易外发；使用者选了不外发，只有使用者自己明确放宽才恢复。细则由 T058 开工前的 ADR 定。没有设置过时为 `disabled`。
+
+“使用者在偏好里按类型设的默认”取这个工作区全体成员里最严的一个（disabled 严于 local_only 严于 remote_allowed）；成员没有设这个类型时，按出厂默认参与比较；个人工作区就是本人的。
+
 策略在**内容第一次被任何模型读取之前**就生效：存入请求可以直接带 `options.ai_policy`。
 
 ## 4. 路由
@@ -67,6 +73,7 @@
 硬性规定：
 
 - **所有模型调用只经过一个出口模块。** 出口在发送前重新计算有效策略并核对目标条目的位置，不符就拒绝，并写入 `ai_runs`。业务代码不得直接调用模型客户端。
+- **位置看实际目的地，不只看标注**（[ADR-028](26_ADR.md)）。location=host 的条目整条由实例部署配置定义（地址、适配器、角色、模型名），工作区只能选用，不能自己加或改，每次发送时实际连接的对端都必须落在部署配置写明的本机地址范围里（回环与本机模型容器的网段），别的私网地址也不行；location=remote 的地址解析后不能是回环、私有、链路本地或云元数据地址（与 [安全](17_SECURITY_PRIVACY.md) 第 2 节同一套判定）；两者都连接绑定校验过的地址，不跟随重定向。location=connector 不直连，只走连接器的请求队列，连接器每次发送时实际连接的对端都必须是本机或内网地址。部署配置可以另列放行的地址（默认为空），只给开发与测试里的记录端点用。
 - **local_only 的内容，连接器离线时排队等待，绝不改发云端。**（决定 D16）
 - 一次问答如果检索到的片段里有 local_only 的内容，整个回答走 generation_private。连接器离线、而回答需要 local_only 内容时：先返回检索结果，answer 为 null，degraded_reasons 带 `connector_offline`；界面提示并给出“只用公开内容回答”（界面文案；公开内容指 ai_policy=remote_allowed 的内容），用 `SearchRequest.answer_sources=remote_allowed_only` 重问（默认是 `all`）。
 - ai_policy=disabled 的内容（含全部密文）在任何情况下都不进入回答的上下文，只出现在结果列表里。

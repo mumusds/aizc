@@ -469,3 +469,117 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py`：需求与任务的验收逐字相同、任务图与里程碑；`scripts/gen_docs.py` 的 --check。
 
 **影响的文件。** `contracts/requirements.json`、`tasks/BACKLOG.json`、`tasks/TASKS.md`、`docs/21_DEPLOYMENT.md`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-026｜授权内容只认 main 第一父链上人签名的提交｜接受
+
+**背景。** ADR-018 在任意 git 历史上核验“授权内容只认人签名的提交”：旁支上的每个非合并提交都要签名，合并提交先要“等于某个已核验的父提交”，后来又改成按三方合并核对（ADR-022）。T062 的两个 PR 审了十几轮，不收敛的意见几乎都落在这里：签名根之前的旁支、合并撤销另一边的撤权、交叉合并的多个基点、`git merge-tree` 失败时的退路、只有说明文字冲突时整份文件被取走。每补一条规则，就会出现新的历史形状。2026-11-30 人决定：按现状合并 PR #7，把核验简化为只认 main 第一父链上人签名的提交，在 M1 第一次批准之前完成。
+
+**选项。** 一是继续在任意历史上补规则。二是只认一条线：main 的第一父链。
+
+**决定。** 取第二种。
+
+- 授权以 main 为准：`origin/main`，没有就本地 `main`，都没有就 `HEAD`。
+- main 第一父链上第一个让签名人文件有签名人行的提交是信任根，必须由它自己列出的签名人签名。
+- 此后第一父链上每个改动了授权内容的提交，不论是不是合并，都要由改动之前的签名人签名。人直接在 main 上签名提交，或者在本机的 main 上用 `git -c gpg.format=ssh -c user.signingkey=<签名密钥> merge --no-ff -S <分支>` 签名合并（一定要 `--no-ff`，能快进时不加它就不会生成合并提交）；网页上的合并提交不是人签的，带进授权改动就是违规。
+- 旁支上的提交不检查，只看它落到第一父链上的结果。
+- 不在 main 上的分支（代理的工作分支、PR 的合并预览），授权内容必须与 main 相同，否则判为违规，提示先合入 main；未配置签名人时也一样。代理不改授权文件。核验结果带上所选的 main 引用与提交号，检查点返回继续或完成之前重新选一次 main 再比，变了就停下。
+- 推送不能改写第一父链：CI 的 push 事件把推送前的 main 传给 `scripts/approvals.py`（`ZC_PREVIOUS_MAIN`），它必须还在新 main 的第一父链上，否则判违规（否则旧密钥可以把签名人的轮换挤到旁支上，或把签名人配置挤走、退回未配置模式）；未配置签名人时同样核对。main 的每次推送单独跑完 CI，后一次推送取消不了前一次的核验。已知限制：这项检查只在那一次推送的 CI 里发现改写，之后的推送与没有这个变量的核验不再报告（收口复核 C-01 至 C-05 说明，用本机或 CI 的基准去补，会带来新的时序漏洞）。这一层由服务端保护兜底：只有人能推送 main，轮换签名密钥时在代码托管上同时撤掉旧密钥，main 上的授权核验报红时人先处理。按提交核验（`rev`）不做这项检查。人推送前先 fetch，在最新的 main 上签名提交或合并。
+- `check(root, rev=提交)` 只核验那个提交自己的第一父链，工作区不参与（G5 启动前核验 origin/main 用它）。
+- ADR-022 的三方合并核对取消；ADR-018 的其余规则不变：未配置模式、固定指纹、浅克隆判违规、工作区未提交的授权改动判违规、比较用保留 JSON 类型的规范写法。
+
+**代价。** 人批准与授权时要在自己的机器上签名后直接推到 main，或者签名合并；不能再在网页上合并带授权改动的 PR。main 设了“必须走 PR”的规则集时，绕过权限只能给与代理令牌分开的人的身份；共用一个账号时，改授权前临时停用规则集。分支落后于 main 的授权时，代理要先合入 main 才能继续。
+
+**迁移方式。** 仓库里还没有签名人，现有历史不受影响。
+
+**测试。** `validation/test_approvals.py`：
+- 未签名的合并带进授权改动判违规，人签名的合并通过；
+- 合并进来的未签名签名人配置不能当信任根，在 main 上签名配置之后合进普通 PR 通过；
+- 落后于 main 授权的分支判违规，合入 main 后通过；
+- 旁支上未签名、又被撤回的授权改动，合并后不算违规；
+- 两边签名改了同一文件的不同里程碑，人签名合并通过；
+- 原有的签名、固定指纹、格式与编码用例照旧通过。
+
+修改前的实现有 6 条新用例不通过。
+
+**影响的文件。** `scripts/approvals.py`、`scripts/checkpoint.py`、`.github/workflows/ci.yml`、`validation/test_approvals.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-027｜外部驱动与会话上下文钩子｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A4）指出没有执行器：一次 Claude Code 会话有上限（用量、终端关掉），会话结束工作就停了，要人手动重开；上下文压缩之后，代理可能凭记忆而不是凭状态文件接着做。
+
+**选项。** 一是人每次手动开会话。二是外部驱动脚本一轮一轮启动无人值守的会话，加一个会话开始时注入状态的钩子。
+
+**决定。** 取第二种。人在 2026-11-30 决定两部分都做，无人值守会话沿用人在这台虚拟机上给代理的权限模式。
+
+- `scripts/drive.py`：每个工作树同时只有一个驱动（运行目录里的进程锁）。每轮：
+  - 先看停止条件：人放了 `reports/runtime/drive/STOP` 或驱动收到终止信号；到了 `--rounds`；总时长超过 `max_wall_clock_hours`；连续 `max_consecutive_no_progress_rounds` 轮没有进展；会话因同一根因（退出码加结果的 subtype）连续失败，或同一受阻项在没有进展的轮次里连续出现，达到 `max_same_root_cause_attempts` 次。
+  - 进展看 `.ai/state.json`：`last_verified_commit` 变了，或 `completed_tasks` 多了任务；只改迭代号之类的例行更新不算。HEAD 与状态文件的摘要只作记录。其他任务有进展时，受阻的任务不让驱动停下：受阻的任务记为 BLOCKED，代理转做别的独立任务（AGENTS.md、`codex-review` 技能）；当前里程碑全部受阻时由检查点停下。
+  - 再跑 `scripts/checkpoint.py`，解析它的 JSON，结论与退出码一致才算数。要求停下、全部完成都停；解析不了、对不上、超时按出错停下。检查点的结论原样写进 `stop.json`。
+  - 预算只用检查点核验过的版本：检查点输出它核验的授权摘要，驱动读一次授权内容，摘要一致才用其中的预算，不一致就停。预算的值必须是有限的正数。
+  - 然后启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session> --output-format json`。会话与检查点都在自己的进程组里运行，环境里带着工作树标记；驱动在会话、检查点与退避期间每秒问一次叫停：STOP、终止信号、总时长到了（含运行中收紧的预算）；超时、结束、叫停时整组终止，并回收所有带标记的进程（另开会话的也算），检查点的进程没回收干净也不开会话。启动命令之前先原子地记下“启动中”，启动之后记下进程组号与组长的启动时刻；驱动被强行终止后，新驱动启动时只回收能核实归属的进程：带标记的进程，以及组长还在、启动时刻一致的进程组。记录损坏、还在“启动中”、没记下启动时刻，或组还在而组长已不在，都无法核实：只回收带标记的进程，保留记录、停下等人，不向可能无关的进程组发信号。叫停一旦生效，就不会因 STOP 随后被删而再开一轮。信号处理器只记下信号，由主流程在这些位置处理。用完轮数（`error_max_turns`）是正常结束，非零退出、超时与启动失败算失败，失败之间按指数退避，退避期间照样响应叫停。
+  - 检查点、会话与退避都按同一个截止时间的剩余时间限时，截止时间由核验过的预算定下，每次查询时工作区的预算更严就把它提前；看到过的最早截止时间一直有效，工作区随后改回去也不推迟，推迟要等检查点核验。会话之后的回收与快照，用截止时间之前预留的一段时间。
+
+  每轮的记录与停下的原因写到 `reports/runtime/drive/`，驱动自身出错也先写 `stop.json` 再退出。驱动与钩子运行检查点时不写字节码，驱动本身不改仓库文件。
+- `.claude/hooks/session_context.py`（SessionStart，匹配 startup、resume、compact）：把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话；读不到时只说明，不阻塞会话。只用标准库，用系统的 `python3 -I` 运行。
+- 用法写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
+
+**代价。** 无人值守的会话权限与人给代理的一致，护栏靠项目的 deny 规则、钩子、检查点与 CI；既清掉了环境变量、又另开会话的进程找不到，要整体兜底就用 systemd 运行驱动（KillMode=control-group）。钩子只等检查点 10 秒，超时只注明没有结论，完整核验由驱动在开会话前做。遇到用量限流时，驱动按同一根因的失败退避，到次数上限就停下等人，不在额度窗口里一直重试。驱动停下后要人看记录决定下一步。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_guardrails.py`：
+- 检查点要求停下时不启动会话，`stop.json` 保留检查点的结论；结论与退出码对不上、输出解析不了、脚本缺失、超时都算出错；检查点输出它核验的授权摘要；
+- 全部完成、连续没有进展（失败的轮也算，只改迭代号不算进展）、同一根因的失败次数（取自预算，根因不同重新计数）、同一受阻项、`error_max_turns` 不算失败；
+- 会话的时限与退避按剩余时间截短，第一次检查点按预算缩短；检查点之后重读预算，收紧后按新值停下；检查点之后预算被换掉不启动会话；预算不是有限的正数（含 NaN、Infinity、换算溢出）与命令行时限不是有限正数都停下；
+- STOP 文件与终止信号在启动前、检查点与会话运行中都生效，叫停后 STOP 被删也不再开一轮；`--dry-run` 与 `--rounds`；
+- 驱动被 SIGKILL 后，新驱动先回收遗留的会话（另开会话但带标记的子进程、留在进程组里但清掉环境变量的子进程），进程号被重用、组长已不在或记录不完整时不误杀，保留记录等人；预算收紧后，正在运行的会话、退避与每轮的轮数上限都按新值，工作区随后改回去也不推迟；退避不睡负数；退避期间读到的 STOP 直接生效；检查点的进程没回收干净时不开会话；
+- 会话超时、正常结束与被叫停之后，它派生的子进程都已终止；命令不能执行时按启动失败计；检查点与钩子不写字节码；
+- 同一工作树的第二个驱动不启动；驱动收到 SIGTERM 时整组终止会话、记下原因；
+- 恢复提示词与 goal.md 一字不差，权限模式与轮数上限正确；
+- 钩子注入状态与检查点结论，没有状态文件、状态字段类型不对、检查点慢时都不阻塞，其余字段照常注入；
+- 钩子在 startup、resume、compact 时注册。
+
+**影响的文件。** `scripts/drive.py`、`scripts/checkpoint.py`（输出核验的授权摘要）、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-028｜T018 开工前：日志不带 SQL 参数、工作区 AI 设置的存储、模型条目的信任边界与出口判定｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md`）第 4 节的三条，按 2026-11-30 的分配归 T018，要在它开工前定下：
+- S-M7：数据库引擎没开 `hide_parameters`，异常日志会带 SQL 参数，以后就是正文与密文。
+- S-M14 的存储部分：`AISettings` 的 `enabled`、`remote_content_policy`、`daily_budget`、`output_locale`、`routing` 在数据库里没有地方存；`remote_content_policy` 的 `public_only`、`explicit_per_resource` 两个取值、`enabled=false` 的效力在文档里没有说。
+- S-H4 的信任边界与出口判定：`AIProviderWrite.location` 由使用者随意填写，填 `host` 却指向云端，就绕过了 local_only、disabled 与总开关；出口只看标注、不看实际目的地。
+
+另有一处文档缺口：docs/12 第 3 节的“使用者在偏好里按类型设的默认”，在多人工作区里没有说用谁的偏好（资源没有创建者一列）。
+
+**决定。**
+
+1. **日志不带 SQL 参数（S-M7）。** 数据库引擎以 `hide_parameters=True` 创建。数据库自己的诊断文字也可能带回输入值（例如类型转换失败时），所以 T018 的验收用会被数据库回显的哨兵值，经实际的异常处理路径检查：日志与对外的错误里都没有哨兵。脱敏的具体做法留给实现。
+2. **工作区 AI 设置的存储（S-M14）。** 新表 `ai_settings`，每个工作区至多一行，与其他工作区表一样启用并强制行级安全。列：`enabled`、`remote_content_policy`（默认 `disabled`）、`daily_budget`、`output_locale`、四个路由槽位（各以 `(workspace_id, 槽位)` 外键指向 `provider_configs`）、`updated_at`。
+   - 没有这一行时，`getAISettings` 照样返回符合 `AISettings` 合同的完整对象：`enabled=false`、`remote_content_policy=disabled`、`daily_budget` 与 `output_locale` 为 null、`embedding_dimension=1024`、`routing` 四个槽位都为 null、`providers` 是这个工作区的模型条目（没有时为空数组）。
+   - `setAISettings` 在一个事务里写设置行与模型条目；路由槽位只能指向本工作区、角色与位置都符合 docs/12 第 4 节的条目，否则 422。
+   - 出口只读这张表的开关，不读 `provider_configs` 的 `remote_policy` 与 `daily_budget` 两列（它们不在接口里）；这两列的去留归 T029。
+3. **两个工作区开关的含义。**
+   - `enabled=false`：这个工作区不发起任何生成调用（远程、本机、连接器都不发，已入队的也不发）；本机的嵌入与重排照常，检索不受影响。
+   - `remote_content_policy=disabled`：不外发任何内容。`public_only`：有效策略为 `remote_allowed` 的内容可以外发，不论这个值来自资源自己、偏好还是类型默认。`explicit_per_resource`：只有资源自己的 `ai_policy` 写明 `remote_allowed` 才外发；靠偏好或类型默认得到的 `remote_allowed` 按 `local_only` 处理。资源上的 `remote_allowed` 只能来自使用者对确定资源的设置（逐条设置，或 ADR-013 的导入整批选项与批量操作）。不变量：自动规则只能让资源的有效策略不变或更严，不能让它比规则执行前更容易外发（写入 `remote_allowed`，或写入 `inherit` 撤销使用者选的 `local_only`、`disabled`，都不行）；使用者对资源或确定批次选择了不外发，只有使用者随后对同一资源或批次明确放宽才恢复。规则的取值、执行时序（隐私规则要在首次可能外发之前生效）与 `RuleWrite` 的约束，由 T058 开工前的 ADR 定。
+4. **偏好用谁的。** 资源的 `ai_policy` 为 `inherit` 时，按类型的默认取这个工作区全体成员里最严的一个（`disabled` 严于 `local_only` 严于 `remote_allowed`）。成员没有偏好行、或偏好里没有这个类型，就按 `contracts/enums.json` 的出厂默认参与比较。个人工作区就是本人的。这样任何成员都不会因为别人放宽了偏好，让自己认为是私人的那类内容外发。
+5. **模型条目的信任边界（S-H4）。** `location=host` 的条目整条由实例部署配置定义：地址、适配器、角色与模型名。工作区只能从中选用、启停与放进路由；`setAISettings` 写入的 host 条目与实例配置里的某一条不完全一致（新造的地址，或地址相同而适配器、角色、模型不同），返回 422。`location=connector` 的条目 `base_url` 为空。`location=remote` 的条目由工作区自己填写，受第 6 条约束。
+6. **出口判定（S-H4 的出口部分）。** 所有模型调用只经过一个出口模块（docs/12 第 4 节）。每次发送前，出口重新计算并核对下面三项，任何一项不符就不发送，写一条 `ai_runs`（`state=failed`，记原因，不记正文）：
+   - 工作区的 `enabled`、目标模型条目自己的 `enabled`、有效策略与两个总开关（docs/12 第 3 节的顺序，加上第 3、4 条）；
+   - 目标条目的位置是否允许：发往 `remote` 要求有效策略为 `remote_allowed` 且工作区与实例的开关都允许；`local_only` 只能发往 `connector` 或 `host`；`disabled` 不发给任何生成模型；
+   - 最后一跳与标注相符：`host` 只连实例配置里那条的地址，每次发送时实际连接的对端都必须是这台云主机上的模型服务：落在部署配置写明的本机地址范围里（回环，以及本机模型容器所在的网段）；名单里的名称解析到范围以外，即使是别的私网地址，也不发（D15：嵌入与重排在云主机本机完成）；`remote` 的地址解析后不能是回环、私有、链路本地或云元数据地址（与 docs/17 第 2 节同一套判定）。两者都连接绑定校验过的地址，不跟随重定向。`connector` 不直连，只走连接器的请求队列；连接器那一跳由连接器负责：每次发送正文时，实际连接的对端都必须是本机或内网地址（回环、私有、链路本地），连接绑定校验过的地址，不跟随重定向；指向公网地址的配置拒绝启动（参考实现 `connector/zhicang_connector.py` 的这项改动与验收归 T052，验收包括启动之后解析结果变成公网地址的情形）。
+
+   部署配置可以另列放行的地址（默认为空），只给开发与测试里的记录端点用。
+7. **验收归属。** T018 用本机受控的记录端点验收第 1、2、3、5、6 条：
+   - 允许外发的合成请求到达记录端点（阳性对照）；local_only、disabled 夹具的任何片段都不出现；
+   - 同一条已入队的请求，只关掉工作区的 `enabled`、或只停用目标模型条目时，记录端点新增的请求数都为零；
+   - 没有设置行时，`getAISettings` 逐项返回第 2 条的默认值；用 `setAISettings` 保存非默认的设置后，另一次读取逐项读回五项设置与四个路由槽位；两次响应都通过 OpenAPI 校验；
+   - 第 3 条用一篇 `ai_policy=inherit` 的文章、所有成员都没设偏好来验收：`public_only` 下按出厂默认请求到达（阳性对照）；只把工作区切换为 `explicit_per_resource` 后新增零次；再只把这篇文章显式设为 remote_allowed，请求到达；另用一篇 `inherit` 的文档、所有成员都把文档类型设为 remote_allowed：`public_only` 下请求到达，只切换为 `explicit_per_resource` 后新增零次（成员偏好不算逐资源授权）；
+   - 第 4 条单独验收，角色固定：同一篇 `inherit` 的文章在 `public_only` 下由所有者发起请求、远端收到；只由另一名普通成员把文章类型收紧为 local_only 后，所有者再次发起，远端新增零次。另由所有者把文档类型放宽为 remote_allowed、普通成员不设，所有者发起的 `inherit` 文档按 local_only 处理（远端零次）；
+   - host 条目与实例配置不一致时 422；名单里的 host 收到一次请求并返回重定向时，第二个端点收到零次，这次调用记为失败；同一个名单名称指向受信的本机服务时收到请求、改为指向本机范围以外的受控私网端点时，那个端点收到零次；标注为 remote 而地址落在私有网段时，目标收到零次。
+
+   T029 的探测与 T053 的正式适配器在各自调用路径上复用同一个出口复验，T052 复验连接器那一跳。
+
+**代价。** 多一张表；多人工作区里，一个成员把某类内容设为 local_only（或没有设、而出厂默认是 local_only），工作区里这个类型、`ai_policy=inherit` 的资源都不外发。本机模型要在部署时配置，工作区不能自己加。连接器不能再转发到公网上的模型。
+
+**迁移方式。** 改 `database/001_initial.sql`（新表与行级安全）；产品还没有发布，没有既有数据。
+
+**影响的文件。** `backend/app/migrate.py`（注释里的表数）、`database/001_initial.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`docs/34_MODEL_CONNECTOR.md`、`README.md`、`START_HERE.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_drift.py`、`MANIFEST.json`。新增一张表 `ai_settings`；不新增接口、命令、类型、枚举值。

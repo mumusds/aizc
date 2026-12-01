@@ -15,13 +15,18 @@ rev 先解析成提交号，授权文件与历史都取自同一个提交（R1-0
 
 - 未配置签名人（.ai/approvers 没有签名人行）：沿用 2.1 的规则，除 merge_to_main 以外的授权都必须为否，
   检查点的批准字段都必须为空。这时谁也批准不了检查点，人要先配置签名人。
-- 已配置：历史里只要有过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置（R01）。
-  配置签名人的那个提交（根）必须由它自己列出的签名人签名，它证明当时的全部授权内容。
-  此后每个改动了授权内容的非合并提交，都要由改动之前的签名人签名；合并提交的授权内容按三方合并核对（ADR-022）：
-  两个父提交都已核验时，每个授权文件 git 自己能干净合并的（git merge-tree，多个最佳共同祖先也由 git 处理，R5-01），
-  合并结果就得是那个结果，有冲突的就得等于其中一边，所以合并撤销不了另一边签名的改动（R4-01）；其他合并的每一项
-  都要等于某个已核验的父提交。比较用保留 JSON 类型的规范写法，1 与 true 不相等（R5-02）；
-  工作区里不能有未提交的授权改动。签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
+- 已配置：只认 main 第一父链（ADR-026）。main 取 origin/main，没有就取本地 main，都没有就取 HEAD。
+  main 第一父链上只要有过签名人，就一直按已配置核验，清空或删掉签名人文件不会退回未配置（R01）。
+  第一父链上第一个让签名人文件有签名人行的提交（根）必须由它自己列出的签名人签名，它证明当时的全部授权内容。
+  此后第一父链上每个改动了授权内容的提交，不论是不是合并，都要由改动之前的签名人签名：人直接在 main 上签名提交，
+  或者自己签名合并；网页上的合并不是人签的，带进授权改动就是违规。旁支上的提交不检查，只看它落到第一父链上的结果。
+  不在 main 上的分支（代理的工作分支、PR 的合并预览）的授权内容必须与 main 相同，否则先合入 main。
+  比较用保留 JSON 类型的规范写法，1 与 true 不相等（R5-02）；工作区里不能有未提交的授权改动。
+  签名用 git 的 SSH 签名，签名人文件即 gpg.ssh.allowedSignersFile 的格式。
+  推送不能改写第一父链：CI 的 push 事件用 ZC_PREVIOUS_MAIN 传入推送前的 main，它必须在新 main 的第一父链上，否则
+  判违规，旧密钥可以把签名人的轮换挤到旁支上（R2-01）。已知限制：这只在那一次推送的 CI 里发现；之后的推送与没有这个
+  变量的核验不再报告。持有旧密钥又能推送 main 这一层，由服务端保护兜底（只有人能推送 main，轮换密钥时在代码托管上
+  同时撤掉旧密钥），main 上授权核验报红时人先处理（ADR-026）。只核验当前 main 时做这项检查，按提交核验（rev）不做。
 
 签名私钥只在人自己的机器上，不进开发虚拟机。环境变量 ZC_APPROVER_FINGERPRINTS（逗号分隔的 SHA256 指纹）可以把签名人
 固定在仓库之外，CI 从代码托管的仓库变量传入：设了它，签名人文件里每把公钥都必须在其中，根提交与之后每个改动授权
@@ -47,8 +52,7 @@ TIMESTAMP = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$')
 COMMIT = re.compile(r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')
 UNPARSED = '\x00unparsed'  # 历史里解析不了的授权文件：按内容摘要比较（R3-04、R4-03）
 UNDECODABLE = '\x00undecodable:'  # 历史里不是 UTF-8 的文件：不是 JSON、按字节摘要区分的占位（R4-04）
-ITEM_FILES = {'approvals': '.ai/approvals.json', 'budget': '.ai/budget.json', 'checkpoints': '.ai/checkpoints.json',
-              'approvers': APPROVERS, 'decisions': 'contracts/decisions.json'}
+MAIN_REFS = ('refs/remotes/origin/main', 'refs/heads/main')  # 授权以 main 为准（ADR-026）
 
 
 class Undecodable(str):
@@ -75,6 +79,8 @@ class Report:
     approved: dict[str, bool] = field(default_factory=dict)  # 里程碑 → 批准是否有效
     checkpoints: list[dict] = field(default_factory=list)  # 核验时读到的里程碑记录；检查点只用这一份（R3-01）
     digest: str = ''  # 核验时读到的全部授权内容的摘要；检查点返回之前再比一次（R5-03）
+    main_ref: str | None = None  # 核验时选定的 main 引用与提交号；检查点返回之前再比一次（ADR-026）
+    main_sha: str | None = None
 
     def as_dict(self) -> dict:
         return {'mode': self.mode, 'ok': not self.violations, 'violations': self.violations, 'approvals': self.approvals,
@@ -189,13 +195,17 @@ class Git:
                     self._show[key] = Undecodable(UNDECODABLE + hashlib.sha256(proc.stdout).hexdigest())
         return self._show[key]
 
-    def merged_tree(self, a: str, b: str) -> tuple[str, set[str]] | None:
-        """git 自己的三方合并（多个最佳共同祖先也由它处理）：结果树与有冲突的文件；做不了时为 None。"""
-        proc = self.run('merge-tree', '--write-tree', '--name-only', '--no-messages', a, b, check=False)
-        lines = proc.stdout.splitlines()
-        if proc.returncode not in (0, 1) or not lines:
-            return None
-        return lines[0], {ln for ln in lines[1:] if ln}
+    def resolve(self, rev: str) -> str | None:
+        proc = self.run('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    def main_line(self) -> tuple[str, str] | None:
+        """授权以哪条线为准：origin/main，没有就本地 main，都没有就 HEAD（引用名，提交号）。"""
+        for ref in (*MAIN_REFS, 'HEAD'):
+            sha = self.resolve(ref)
+            if sha:
+                return ref, sha
+        return None
 
     def reader(self, sha: str) -> Reader:
         return lambda path: self.show(sha, path)
@@ -210,12 +220,9 @@ class Git:
         return 'shallow' if self.run('rev-parse', '--is-shallow-repository').stdout.strip() == 'true' else 'ok'
 
     def trust_root(self, tip: str = 'HEAD') -> str | None:
-        """tip 的历史里第一个让签名人文件有签名人行的非合并提交。"""
-        touching = self.lines('log', '--full-history', '--no-merges', '--reverse', '--format=%H', tip, '--', APPROVERS)
-        return next((sha for sha in touching if signer_lines(self.show(sha, APPROVERS))), None)
-
-    def is_ancestor(self, a: str, b: str) -> bool:
-        return self.run('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
+        """tip 的第一父链上第一个让签名人文件有签名人行的提交（ADR-026）。"""
+        line = self.lines('rev-list', '--first-parent', '--reverse', tip)
+        return next((sha for sha in line if signer_lines(self.show(sha, APPROVERS))), None)
 
     def verified(self, sha: str, approvers_text: str | None) -> bool:
         """提交带 SSH 签名，签名有效，且签名密钥的指纹在签名人名单里。
@@ -283,20 +290,21 @@ def authority_digest(root: Path) -> str | None:
 
 
 def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None = None) -> Report:
-    """核验工作区与 HEAD 的历史；给了 rev 时改为核验 rev 这个提交与它的历史，工作区不参与。"""
+    """核验工作区：main 的第一父链，加上当前分支与 main 一致；给了 rev 时只核验 rev 自己的第一父链，工作区不参与（ADR-026）。"""
     env = dict(os.environ if env is None else env)
     disk = disk_reader(root)
     git = Git(root)
-    tip = 'HEAD'
     if rev is not None:  # 先解析成提交号：引用在核验期间移动，文件与历史也取自同一个提交（R1-04）
-        resolved = git.run('rev-parse', '--verify', '-q', f'{rev}^{{commit}}', check=False)
-        if resolved.returncode != 0:
+        tip = git.resolve(rev)
+        if tip is None:
             return Report(mode='unconfigured', violations=[f'找不到要核验的提交：{rev}'])
-        tip = resolved.stdout.strip()
-    history = git.state(tip)
-    root_commit = git.trust_root(tip) if history == 'ok' else None
+        line = (rev, tip)
+    else:
+        line = git.main_line()
+    history = git.state(line[1]) if line else 'none'
+    root_commit = git.trust_root(line[1]) if history == 'ok' else None
     try:
-        current = authority(disk if rev is None else git.reader(tip))
+        current = authority(disk if rev is None else git.reader(line[1]))
     except ValueError as exc:
         return Report(mode='configured' if root_commit else 'unconfigured', violations=[f'授权内容无法解析：{exc}'])
     configured = bool(current['approvers']) or root_commit is not None
@@ -313,9 +321,14 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
         report.violations.append('已配置签名人，但这里没有 git 历史，无法核验')
     else:
         try:
-            report.violations += _check_history(git, current, env, root_commit, tip)
+            report.violations += _check_history(git, current, env, root_commit, line)
         except ValueError as exc:  # 历史里某个提交的授权文件结构不对
             report.violations.append(f'授权内容无法解析：{exc}')
+    if rev is None and history == 'ok':  # 两种模式都要：推送前的 main 还在第一父链上（R2-01、R3-01）；按提交核验不做（C-04）
+        report.violations += _check_previous_main(git, env, line)
+    if rev is None and history == 'ok':  # 两种模式都要：工作区等于 HEAD，HEAD 等于 main（ADR-026，R1-01）
+        report.violations += _check_worktree(git, current, line)
+        report.main_ref, report.main_sha = line
 
     ok = not report.violations
     report.approvals = {k: bool(ok and v is True) for k, v in current['approvals'].items()}
@@ -325,7 +338,27 @@ def check(root: Path = ROOT, env: dict[str, str] | None = None, rev: str | None 
     return report
 
 
-def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, tip: str = 'HEAD') -> list[str]:
+def _check_previous_main(git: Git, env: dict[str, str], line: tuple[str, str]) -> list[str]:
+    previous = env.get('ZC_PREVIOUS_MAIN', '').strip()
+    if not previous or set(previous) == {'0'}:  # 没传，或新建分支时的全零提交号
+        return []
+    ref, tip = line
+    if git.resolve(previous) not in set(git.lines('rev-list', '--first-parent', tip)):
+        return [f'推送前的 main（{previous[:12]}）不在 {ref} 的第一父链上：第一父链被改写，要人从最新的 main 重新签名提交或合并']
+    return []
+
+
+def _check_worktree(git: Git, current: dict, line: tuple[str, str]) -> list[str]:
+    head = authority(git.reader('HEAD'), strict=False)
+    if canon(current) != canon(head):
+        return ['工作区里有未提交的授权改动；授权内容只认人签名的提交']
+    ref, tip = line
+    if canon(head) != canon(authority(git.reader(tip), strict=False)):
+        return [f'当前分支的授权内容与 {ref}（{tip[:12]}）不同：代理不改授权文件；先合入 main（必要时先 git fetch）']
+    return []
+
+
+def _check_history(git: Git, current: dict, env: dict[str, str], root: str | None, line: tuple[str, str]) -> list[str]:
     out: list[str] = []
     pinned = {f.strip() for f in env.get('ZC_APPROVER_FINGERPRINTS', '').split(',') if f.strip()}
     if pinned:
@@ -333,7 +366,7 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
         if unknown:
             out.append(f'签名人文件里有不在 ZC_APPROVER_FINGERPRINTS 里的公钥：{sorted(unknown)}')
     if root is None:
-        return out + ['工作区配置了签名人，但还没有提交：配置签名人的提交本身要签名']
+        return out + ['工作区配置了签名人，但 main 上还没有：配置签名人的提交要在 main 上由人签名']
     if not git.verified(root, restrict(git.show(root, APPROVERS), pinned)):
         out.append(f'配置签名人的提交 {root[:12]} 没有由它列出的（且在固定指纹内的）签名人签名')
 
@@ -344,27 +377,13 @@ def _check_history(git: Git, current: dict, env: dict[str, str], root: str | Non
             auth_of[sha] = authority(git.reader(sha), strict=False)
         return auth_of[sha]
 
-    # 只核验签名根的后代：根之前分出去的旁支，在它合进来的那个合并上按“等于已核验的父提交”核对（R6-04）
-    for sha in git.lines('log', '--full-history', '--no-merges', '--reverse', '--ancestry-path', '--format=%H', f'{root}..{tip}',
-                         '--', *FILES):
-        parent = git.parents(sha)[0]
-        if canon(auth(sha)) != canon(auth(parent)) and not git.verified(sha, restrict(git.show(parent, APPROVERS), pinned)):
-            out.append(f'提交 {sha[:12]} 改了授权内容，但没有由签名人签名')
-    for sha in git.lines('rev-list', '--merges', '--ancestry-path', f'{root}..{tip}'):
+    ref, tip = line
+    # 只认 main 第一父链：改动授权内容的每个提交（合并也一样）都要由改动之前的签名人签名；旁支不检查（ADR-026）
+    for sha in git.lines('rev-list', '--first-parent', '--reverse', f'{root}..{tip}'):
         parents = git.parents(sha)
-        trusted = [p for p in parents if git.is_ancestor(root, p)]
-        merged = auth(sha)
-        result = git.merged_tree(*parents) if len(parents) == 2 and len(trusted) == 2 else None
-        for key, path in ITEM_FILES.items():
-            if result is not None and path not in result[1]:  # git 能干净合并：合并结果就得是它（R4-01、R5-01）
-                ok = canon(merged[key]) == canon(auth(result[0])[key])
-            else:  # 有冲突、章鱼合并或有根之前的父提交：等于某个已核验的父提交
-                ok = any(canon(merged[key]) == canon(auth(p)[key]) for p in trusted)
-            if not ok:
-                out.append(f'合并提交 {sha[:12]} 的 {path} 不是三方合并的结果，也不等于有冲突时的任何一边（ADR-022）')
-                break
-    if canon(current) != canon(auth(tip)):
-        out.append('工作区里有未提交的授权改动；授权内容只认人签名的提交')
+        if canon(auth(sha)) != canon(auth(parents[0])) and not git.verified(sha, restrict(git.show(parents[0], APPROVERS), pinned)):
+            kind = '合并提交' if len(parents) > 1 else '提交'
+            out.append(f'{ref} 第一父链上的{kind} {sha[:12]} 改了授权内容，但没有由签名人签名（人直接在 main 上签名提交，或自己签名合并）')
     return out
 
 
