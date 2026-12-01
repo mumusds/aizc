@@ -512,13 +512,14 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **决定。** 取第二种。人在 2026-11-30 决定两部分都做，无人值守会话沿用人在这台虚拟机上给代理的权限模式。
 
 - `scripts/drive.py`：每个工作树同时只有一个驱动（运行目录里的进程锁）。每轮：
-  - 先看停止条件：人放了 `reports/runtime/drive/STOP`；到了 `--rounds`；总时长超过 `max_wall_clock_hours`；连续 `max_consecutive_no_progress_rounds` 轮没有进展（HEAD 与 `.ai/state.json` 都没变，失败的轮也算）；会话因同一根因（退出码加结果的 subtype）连续失败 `max_same_root_cause_attempts` 次。
+  - 先看停止条件：人放了 `reports/runtime/drive/STOP` 或驱动收到终止信号；到了 `--rounds`；总时长超过 `max_wall_clock_hours`；连续 `max_consecutive_no_progress_rounds` 轮没有进展；会话因同一根因（退出码加结果的 subtype）连续失败，或同一受阻项在没有进展的轮次里连续出现，达到 `max_same_root_cause_attempts` 次。
+  - 进展看 `.ai/state.json`：`last_verified_commit` 变了，或 `completed_tasks` 多了任务；只改迭代号之类的例行更新不算。HEAD 与状态文件的摘要只作记录。其他任务有进展时，受阻的任务不让驱动停下：受阻的任务记为 BLOCKED，代理转做别的独立任务（AGENTS.md、`codex-review` 技能）；当前里程碑全部受阻时由检查点停下。
   - 再跑 `scripts/checkpoint.py`，解析它的 JSON，结论与退出码一致才算数。要求停下、全部完成都停；解析不了、对不上、超时按出错停下。检查点的结论原样写进 `stop.json`。
-  - 检查点通过之后才读 `.ai/budget.json`。这时工作区的授权内容已核验为 main 上人签名的版本，预算中途收紧，下一轮就按新值比较。
-  - 然后启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session> --output-format json`。会话在自己的进程组里运行，超时、结束或驱动收到终止信号时整组终止并回收。用完轮数（`error_max_turns`）是正常结束，非零退出与超时算失败，失败之间按指数退避。
-  - 检查点、会话与退避都按同一个截止时间的剩余时间限时；会话之后的回收与快照，用截止时间之前预留的一段时间。
+  - 预算只用检查点核验过的版本：检查点输出它核验的授权摘要，驱动读一次授权内容，摘要一致才用其中的预算，不一致就停。预算的值必须是有限的正数。
+  - 然后启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session> --output-format json`。会话在自己的进程组里运行，驱动每秒看一次 STOP 与终止信号；超时、结束、叫停时整组终止并回收。信号处理器只记下信号，由主流程在这些位置处理。用完轮数（`error_max_turns`）是正常结束，非零退出、超时与启动失败算失败，失败之间按指数退避，退避期间照样响应叫停。
+  - 检查点、会话与退避都按同一个截止时间的剩余时间限时；第一次检查点按未核验的预算只缩短、不放宽。会话之后的回收与快照，用截止时间之前预留的一段时间。
 
-  每轮的记录与停下的原因写到 `reports/runtime/drive/`。驱动本身不改仓库文件。
+  每轮的记录与停下的原因写到 `reports/runtime/drive/`，驱动自身出错也先写 `stop.json` 再退出。驱动与钩子运行检查点时不写字节码，驱动本身不改仓库文件。
 - `.claude/hooks/session_context.py`（SessionStart，匹配 startup、resume、compact）：把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话；读不到时只说明，不阻塞会话。只用标准库，用系统的 `python3 -I` 运行。
 - 用法写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
 
@@ -527,14 +528,14 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **迁移方式。** 不涉及数据。
 
 **测试。** `validation/test_guardrails.py`：
-- 检查点要求停下时不启动会话，`stop.json` 保留检查点的结论；结论与退出码对不上、输出解析不了、脚本缺失、超时都算出错；
-- 全部完成、连续没有进展（失败的轮也算）、同一根因的失败次数（取自预算，根因不同重新计数）、`error_max_turns` 不算失败；
-- 会话的时限与退避按剩余时间截短；检查点之后重读预算，收紧后按新值停下；预算的值不是正数就停下；
-- STOP 文件在启动前与运行中都生效；`--dry-run` 与 `--rounds`；
-- 会话超时与正常结束之后，它派生的子进程都已终止；
+- 检查点要求停下时不启动会话，`stop.json` 保留检查点的结论；结论与退出码对不上、输出解析不了、脚本缺失、超时都算出错；检查点输出它核验的授权摘要；
+- 全部完成、连续没有进展（失败的轮也算，只改迭代号不算进展）、同一根因的失败次数（取自预算，根因不同重新计数）、同一受阻项、`error_max_turns` 不算失败；
+- 会话的时限与退避按剩余时间截短，第一次检查点按预算缩短；检查点之后重读预算，收紧后按新值停下；检查点之后预算被换掉不启动会话；预算不是有限的正数（含 NaN、Infinity、换算溢出）与命令行时限不是有限正数都停下；
+- STOP 文件与终止信号在启动前、会话运行中都生效；`--dry-run` 与 `--rounds`；
+- 会话超时、正常结束与被叫停之后，它派生的子进程都已终止；命令不能执行时按启动失败计；检查点与钩子不写字节码；
 - 同一工作树的第二个驱动不启动；驱动收到 SIGTERM 时整组终止会话、记下原因；
 - 恢复提示词与 goal.md 一字不差，权限模式与轮数上限正确；
 - 钩子注入状态与检查点结论，没有状态文件、状态字段类型不对时不阻塞，其余字段照常注入；
 - 钩子在 startup、resume、compact 时注册。
 
-**影响的文件。** `scripts/drive.py`、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+**影响的文件。** `scripts/drive.py`、`scripts/checkpoint.py`（输出核验的授权摘要）、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。

@@ -128,7 +128,8 @@ def read_milestones(root: Path):
 def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     head = head_commit(root)
     out = {'head': head, 'gates_result_commit': (gates_result or {}).get('commit'), 'approvals_mode': approvals_report.mode,
-           'approval_violations': approvals_report.violations, 'milestones': [], 'current_milestone': None, 'allowed_tasks': []}
+           'approval_violations': approvals_report.violations, 'milestones': [], 'current_milestone': None, 'allowed_tasks': [],
+           'authority_digest': getattr(approvals_report, 'digest', None) or None}  # 外部驱动只用与它一致的预算（ADR-027）
     if approvals_report.violations:  # 先看违规：违规时不再遍历可能损坏的记录（R4-02）
         out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规')
         return out

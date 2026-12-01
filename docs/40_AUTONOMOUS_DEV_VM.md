@@ -97,10 +97,10 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 
 一次会话有上限（用量、终端关掉），会话结束工作就停了。`scripts/drive.py` 在虚拟机里一轮一轮启动无人值守的会话，按 goal.md 的恢复提示词续做。在 tmux 里运行：`tmux new -s drive 'python3 scripts/drive.py'`（只试一轮加 `--rounds 1`，只看检查点加 `--dry-run`）。
 
-- 同一个工作树同时只能有一个驱动；要叫停就 `touch reports/runtime/drive/STOP`，驱动在下一次检查时停下（再启动前删掉它）。
+- 同一个工作树同时只能有一个驱动；要叫停就 `touch reports/runtime/drive/STOP` 或给驱动发 SIGTERM，驱动在一秒左右停下，正在运行的会话整组终止（再启动前删掉 STOP）。
 - 每轮先跑 `scripts/checkpoint.py`：要求停下（未批准的硬检查点、授权违规、当前里程碑的任务全部受阻）、全部完成、出错，驱动都停，检查点的结论写进 `stop.json`。
 - 会话用 `claude -p … --permission-mode bypassPermissions --max-turns <max_iterations_per_session>`，与人在这台虚拟机上给代理的权限一致（人 2026-11-30 决定）；单轮有时长上限（默认 120 分钟），会话在自己的进程组里运行，结束或超时时整组终止。
-- `.ai/budget.json` 的上限在每次检查点通过后重读：总时长 `max_wall_clock_hours`、连续没有进展 `max_consecutive_no_progress_rounds` 轮（HEAD 与 `.ai/state.json` 都没变）、同一根因连续失败 `max_same_root_cause_attempts` 次（失败之间退避），到了就停。
+- `.ai/budget.json` 的上限只用检查点核验过的版本，每轮重读：总时长 `max_wall_clock_hours`、连续没有进展 `max_consecutive_no_progress_rounds` 轮（`.ai/state.json` 的 `last_verified_commit` 与 `completed_tasks` 都没变）、同一根因连续失败或同一受阻项在没有进展时连续出现 `max_same_root_cause_attempts` 次（失败之间退避），到了就停。
 - 每轮的记录与停下的原因在 `reports/runtime/drive/<运行编号>/`。驱动停下后，人看 `stop.json` 与 `.ai/state.json` 决定下一步。用 systemd 运行（KillMode=control-group）时，会话另开的进程也会在停下时一并结束。
 
 `.claude/hooks/session_context.py`（SessionStart，会话启动、恢复、上下文压缩之后）把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话，压缩之后不靠记忆接着做。

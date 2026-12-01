@@ -1471,7 +1471,7 @@ DRIVE_BUDGET = {'max_iterations_per_session': 40, 'max_wall_clock_hours': 6, 'ma
 def drive_repo(tmp_path, **budget):
     root = tmp_path / 'repo'
     (root / '.ai').mkdir(parents=True)
-    (root / '.ai/state.json').write_text('{"current_task": "T018"}\n', encoding='utf-8')
+    (root / '.ai/state.json').write_text('{"current_task": "T018", "last_verified_commit": "c0", "iteration": 1}\n', encoding='utf-8')
     (root / '.ai/budget.json').write_text(json.dumps({**DRIVE_BUDGET, **budget}) + '\n', encoding='utf-8')
     git = git_repo(root)
     git('add', '-A')
@@ -1479,10 +1479,15 @@ def drive_repo(tmp_path, **budget):
     return root, git
 
 
-def cp(decision, code=None):
+def write_state(root, **fields):
+    state = json.loads((root / '.ai/state.json').read_text(encoding='utf-8'))
+    (root / '.ai/state.json').write_text(json.dumps({**state, **fields}), encoding='utf-8')
+
+
+def cp(decision, code=None, digest='d'):
     """检查点的一次结果：输出这个结论，退出码默认与结论一致。"""
     return (drive.DECISIONS[decision] if code is None else code,
-            json.dumps({'decision': decision, 'reason': f'{decision} 的原因', 'approved_commit': 'abc'}), '')
+            json.dumps({'decision': decision, 'reason': f'{decision} 的原因', 'approved_commit': 'abc', 'authority_digest': digest}), '')
 
 
 def checkpoints(*results):
@@ -1491,6 +1496,11 @@ def checkpoints(*results):
 
 
 ALWAYS = checkpoints(*[cp('continue')] * 50)
+
+
+def file_budget(root, digest):
+    """单元测试里不核验签名：直接读工作区的预算文件。绑定检查点摘要另有用例。"""
+    return drive.parse_budget(json.loads((root / '.ai/budget.json').read_text(encoding='utf-8')))
 
 
 class FakeClock:
@@ -1506,29 +1516,30 @@ class FakeClock:
 
 
 class FakeSession:
-    """每一步是 (退出码, subtype, 是否有进展)；有进展就提交一次。cost 是每轮在假时钟上花掉的秒数。"""
+    """每一步是 (退出码, subtype, 是否有进展)；有进展就提交一次并推进 last_verified_commit。cost 是每轮花掉的假时钟秒数。"""
     def __init__(self, root, git, steps, clock=None, cost=0.0, during=None):
         self.root, self.git, self.steps, self.clock, self.cost, self.during = root, git, iter(steps), clock, cost, during
         self.calls = []
 
-    def __call__(self, root, timeout_s, max_turns, prefix):
-        self.calls.append({'timeout': timeout_s, 'max_turns': max_turns})
+    def __call__(self, root, timeout_s, max_turns, prefix, stop_requested):
+        self.calls.append({'timeout': timeout_s, 'max_turns': max_turns, 'stop': stop_requested()})
         code, subtype, progress = next(self.steps)
+        write_state(self.root, iteration=len(self.calls) + 1)  # 例行的状态更新不算进展（R2-02）
         if progress:
-            (self.root / 'work.txt').write_text(f'{len(self.calls)}\n', encoding='utf-8')
+            write_state(self.root, last_verified_commit=f'c{len(self.calls)}')
             self.git('add', '-A')
             self.git('commit', '-q', '-m', f'progress {len(self.calls)}')
         if self.during:
             self.during(len(self.calls))
         if self.clock:
             self.clock.t += self.cost
-        return {'exit_code': code, 'timed_out': code == 124, 'reaped': True, 'subtype': subtype}
+        return {'exit_code': code, 'timed_out': code == 124, 'reaped': True, 'stopped': None, 'subtype': subtype}
 
 
-def run_drive(root, session, checkpoint=ALWAYS, clock=None, **opts):
+def run_drive(root, session, checkpoint=ALWAYS, clock=None, budget=file_budget, **opts):
     clock = clock or FakeClock()
     return drive.drive(root, drive.Options(backoff_s=opts.pop('backoff_s', 1), **opts), root.parent / 'log',
-                       checkpoint=checkpoint, session=session, clock=clock, sleep=clock.sleep)
+                       checkpoint=checkpoint, session=session, budget=budget, clock=clock, sleep=clock.sleep)
 
 
 def stop_json(root):
@@ -1563,6 +1574,16 @@ def test_drive_reports_a_missing_checkpoint_script_as_an_error(tmp_path):
     assert (out['reason'], out['ok']) == ('checkpoint_error', False) and 'checkpoint.py' in stop_json(root)['checkpoint_output']
 
 
+def test_checkpoint_and_hook_do_not_write_bytecode(monkeypatch, tmp_path):
+    """R2-08：驱动与钩子启动检查点时带 -B，只检查不写文件。"""
+    seen = []
+    monkeypatch.setattr(drive.subprocess, 'run', lambda cmd, **kw: seen.append(cmd) or SimpleNamespace(returncode=0, stdout='', stderr=''))
+    drive.run_checkpoint(tmp_path, 5)
+    assert seen[0][1:3] == ['-I', '-B']
+    hook = (R / '.claude/hooks/session_context.py').read_text(encoding='utf-8')
+    assert "[sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py')" in hook
+
+
 def test_drive_ends_when_the_checkpoint_says_done(tmp_path):
     root, git = drive_repo(tmp_path)
     out = run_drive(root, FakeSession(root, git, [(0, None, True)]), checkpoint=checkpoints(cp('continue'), cp('done')))
@@ -1572,19 +1593,33 @@ def test_drive_ends_when_the_checkpoint_says_done(tmp_path):
 
 
 def test_drive_counts_failed_rounds_toward_no_progress(tmp_path):
-    """R1-04：失败与成功交替、HEAD 与状态始终不变，也按无进展停下。"""
+    """R1-04：失败与成功交替、没有进展，也按无进展停下；R2-02：只改 iteration 不算进展。"""
     root, git = drive_repo(tmp_path)
     out = run_drive(root, FakeSession(root, git, [(1, None, False), (0, None, False), (1, None, False)]))
     assert (out['reason'], out['rounds']) == ('no_progress', 3)
-    # 失败轮做出了进展，计数照样清零
-    root, git = drive_repo(tmp_path / 'b')
+    root, git = drive_repo(tmp_path / 'b')  # 失败轮做出了进展，计数照样清零
     steps = [(0, None, False), (1, None, True), (0, None, False), (0, None, False), (0, None, False)]
     out = run_drive(root, FakeSession(root, git, steps))
     assert (out['reason'], out['rounds']) == ('no_progress', 5)
+    root, git = drive_repo(tmp_path / 'c')  # 完成的任务多了一个也算进展
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 5, during=lambda n: n == 2 and write_state(root, completed_tasks=['T018'])))
+    assert (out['reason'], out['rounds']) == ('no_progress', 5) and json.loads((root.parent / 'log/round-02.json').read_text())['progress']
 
 
-def test_drive_stops_on_the_same_root_cause_from_the_budget(tmp_path):
+def test_drive_stops_when_the_same_blocker_repeats_without_progress(tmp_path):
+    """同一受阻项在没有进展的轮次里连续出现，次数取自预算；其他任务有进展时不停（受阻的任务记为 BLOCKED，转做别的）。"""
+    blocker = [{'task': 'T018', 'reason': '缺授权', 'needs': '人'}]
+    root, git = drive_repo(tmp_path, max_same_root_cause_attempts=2, max_consecutive_no_progress_rounds=10)
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 3, during=lambda n: write_state(root, blockers=blocker)))
+    assert (out['reason'], out['rounds']) == ('same_blocker', 2) and 'T018：缺授权' in out['detail']
+    root, git = drive_repo(tmp_path / 'b', max_same_root_cause_attempts=2)
+    out = run_drive(root, FakeSession(root, git, [(0, None, True)] * 3, during=lambda n: write_state(root, blockers=blocker)), rounds=3)
+    assert (out['reason'], out['rounds']) == ('rounds', 3)
+
+
+def test_drive_stops_on_the_same_root_cause_from_the_budget(tmp_path, monkeypatch):
     """R1-03：同一根因的失败次数取自预算；根因不同就重新计数；失败之间按指数退避。"""
+    monkeypatch.setattr(drive, 'POLL_S', 1000.0)  # 退避不分段，便于核对等待时长
     root, git = drive_repo(tmp_path, max_same_root_cause_attempts=2, max_consecutive_no_progress_rounds=10)
     clock = FakeClock()
     out = run_drive(root, FakeSession(root, git, [(1, None, False), (2, None, False), (1, None, False), (1, None, False)]),
@@ -1609,14 +1644,14 @@ def test_drive_passes_the_turn_budget_to_each_session(tmp_path, monkeypatch):
     run_drive(root, session, rounds=1)
     assert session.calls[0]['max_turns'] == 7
     seen = {}
-    monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix: seen.update(cmd=cmd, timeout=timeout) or
-                        {'exit_code': 0, 'timed_out': False, 'reaped': True})
-    drive.run_session(root, 42, 7, tmp_path / 'r')
+    monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix, stop: seen.update(cmd=cmd, timeout=timeout) or
+                        {'exit_code': 0, 'timed_out': False, 'reaped': True, 'stopped': None})
+    drive.run_session(root, 42, 7, tmp_path / 'r', lambda: None)
     cmd = seen['cmd']
     assert cmd[cmd.index('--max-turns') + 1] == '7' and seen['timeout'] == 42
 
 
-def test_drive_keeps_every_step_inside_the_wall_clock(tmp_path):
+def test_drive_keeps_every_step_inside_the_wall_clock(tmp_path, monkeypatch):
     """R1-01：会话的时限按剩余时间截短，退避也一样；只剩预留的回收时间时不再开新会话。"""
     root, git = drive_repo(tmp_path, max_wall_clock_hours=0.1)  # 360 秒
     clock = FakeClock()
@@ -1627,11 +1662,47 @@ def test_drive_keeps_every_step_inside_the_wall_clock(tmp_path):
     root, git = drive_repo(tmp_path / 'b', max_wall_clock_hours=0.1)
     clock = FakeClock()
     out = run_drive(root, FakeSession(root, git, [(1, None, False)] * 5, clock=clock, cost=100), clock=clock, backoff_s=1000)
-    assert clock.waits == [360 - 100 - drive.GRACE_S] and out['reason'] == 'wall_clock'
+    assert sum(clock.waits) == 360 - 100 - drive.GRACE_S and max(clock.waits) <= drive.POLL_S and out['reason'] == 'wall_clock'
+
+
+def test_drive_bounds_the_first_checkpoint_by_the_budget(tmp_path):
+    """R2-06：第一次检查点还没有核验过的预算，按工作区的预算缩短时限，不能独自用掉整次运行的时间。"""
+    root, git = drive_repo(tmp_path, max_wall_clock_hours=0.05)  # 180 秒
+    seen = []
+    out = run_drive(root, FakeSession(root, git, []), checkpoint=lambda r, timeout: seen.append(timeout) or cp('stop'))
+    assert seen == [180 - drive.GRACE_S] and out['reason'] == 'checkpoint_stop'
+
+
+def test_drive_uses_only_the_budget_the_checkpoint_verified(tmp_path):
+    """R2-03：预算取自摘要与检查点一致的那一次读取；检查点之后预算被换掉，本轮不启动会话。"""
+    root, git = drive_repo(tmp_path, max_iterations_per_session=9)
+    approvals = drive.load_approvals()
+    digest = approvals.digest_of(approvals.authority(approvals.disk_reader(root)))
+    session = FakeSession(root, git, [(0, None, True)])
+    run_drive(root, session, checkpoint=checkpoints(cp('continue', digest=digest)), budget=drive.verified_budget, rounds=1)
+    assert session.calls[0]['max_turns'] == 9
+
+    def swapped(r, timeout):
+        (root / '.ai/budget.json').write_text(json.dumps({**DRIVE_BUDGET, 'max_iterations_per_session': 400}), encoding='utf-8')
+        return cp('continue', digest=digest)
+    root2 = root.parent / 'log'
+    shutil.rmtree(root2)
+    session = FakeSession(root, git, [(0, None, True)])
+    out = run_drive(root, session, checkpoint=swapped, budget=drive.verified_budget)
+    assert (out['reason'], session.calls) == ('budget_error', [])
+
+
+def test_checkpoint_reports_the_authority_digest_it_verified():
+    """驱动拿检查点输出的摘要去比对预算；检查点必须输出它核验的那一份（R2-03）。"""
+    proc = subprocess.run([sys.executable, '-I', '-B', str(R / 'scripts/checkpoint.py'), '--summary', '--root', str(R)],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    digest = json.loads(proc.stdout)['authority_digest']
+    assert digest and digest == drive.load_approvals().authority_digest(R)
 
 
 def test_drive_rereads_the_budget_after_each_checkpoint(tmp_path):
-    """R1-05：检查点核验之后重读预算；总时长收紧，已用的时间按新值比较。"""
+    """R1-05：每次检查点之后重读预算；总时长收紧，已用的时间按新值比较。"""
     root, git = drive_repo(tmp_path)
     clock = FakeClock()
 
@@ -1641,16 +1712,30 @@ def test_drive_rereads_the_budget_after_each_checkpoint(tmp_path):
     assert (out['reason'], out['rounds']) == ('wall_clock', 1)
 
 
-@pytest.mark.parametrize('bad', [{'max_iterations_per_session': True}, {'max_wall_clock_hours': 0}, {'max_same_root_cause_attempts': 1.5}])
+@pytest.mark.parametrize('bad', ['{"max_iterations_per_session": true}', '{"max_wall_clock_hours": 0}',
+                                 '{"max_same_root_cause_attempts": 1.5}', '{"max_wall_clock_hours": NaN}',
+                                 '{"max_wall_clock_hours": Infinity}', '{"max_wall_clock_hours": 1e308}',
+                                 '{"max_wall_clock_hours": 1' + '0' * 400 + '}'])
 def test_drive_stops_on_an_invalid_budget(tmp_path, bad):
-    root, git = drive_repo(tmp_path, **bad)
+    """R2-05：预算不是有限的正数（含 NaN、Infinity、换算成秒后溢出）就停下。"""
+    root, git = drive_repo(tmp_path)
+    budget = {**DRIVE_BUDGET, **json.loads(bad)}
+    (root / '.ai/budget.json').write_text(json.dumps(budget, allow_nan=True), encoding='utf-8')
     session = FakeSession(root, git, [])
     out = run_drive(root, session)
     assert (out['reason'], out['ok'], session.calls) == ('budget_error', False, [])
 
 
-def test_drive_honours_the_stop_file(tmp_path):
-    """R1-06：启动前已有 STOP 不开会话；运行中放下 STOP，下一次检查时停下。"""
+@pytest.mark.parametrize('minutes', ['nan', 'inf', '0', '-5'])
+def test_drive_rejects_a_non_finite_session_timeout(tmp_path, minutes):
+    root, _ = drive_repo(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        drive.main(['--root', str(root), '--session-timeout-minutes', minutes, '--dry-run'])
+    assert exc.value.code == 2 and not (root / drive.RUNTIME / 'lock').exists()
+
+
+def test_drive_honours_the_stop_file_and_signals(tmp_path, monkeypatch):
+    """R1-06、R2-01、R2-04：启动前已有 STOP 或已收到信号，不开会话；会话把叫停交回驱动时，记下原因停下。"""
     root, git = drive_repo(tmp_path)
     stop_file = root / drive.RUNTIME / 'STOP'
     stop_file.parent.mkdir(parents=True)
@@ -1660,11 +1745,19 @@ def test_drive_honours_the_stop_file(tmp_path):
     assert (out['reason'], out['ok'], session.calls) == ('manual', True, [])
     stop_file.unlink()
     root, git = drive_repo(tmp_path / 'b')
+    monkeypatch.setattr(drive, '_signal_name', 'SIGTERM')
+    out = run_drive(root, FakeSession(root, git, []), checkpoint=checkpoints())
+    assert (out['reason'], out['ok']) == ('signal', False) and 'SIGTERM' in out['detail']
+    monkeypatch.setattr(drive, '_signal_name', None)
+    root, git = drive_repo(tmp_path / 'c')
     stop_file = root / drive.RUNTIME / 'STOP'
-    session = FakeSession(root, git, [(0, None, True)] * 3,
-                          during=lambda n: stop_file.parent.mkdir(parents=True, exist_ok=True) or stop_file.write_text(''))
-    out = run_drive(root, session)
-    assert (out['reason'], out['rounds']) == ('manual', 1) and stop_json(root)['reason'] == 'manual'
+
+    def stopped_session(r, timeout_s, max_turns, prefix, stop_requested):
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text('', encoding='utf-8')
+        return {'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': stop_requested(), 'subtype': None}
+    out = run_drive(root, stopped_session)
+    assert (out['reason'], out['ok'], out['rounds']) == ('manual', True, 1) and stop_json(root)['reason'] == 'manual'
 
 
 def test_drive_dry_run_and_round_limit(tmp_path):
@@ -1706,12 +1799,44 @@ def test_run_command_reaps_the_whole_process_group(tmp_path, parent_sleeps, time
     assert process_gone(int(pid_file.read_text(encoding='utf-8')))
 
 
+def test_run_command_stops_a_running_session_when_asked(tmp_path):
+    """R2-01：会话运行期间放下 STOP，驱动在 POLL_S 秒内整组终止它；启动前已叫停就不启动。"""
+    pid_file = tmp_path / 'child.pid'
+    t0 = time.monotonic()
+    result = drive.run_command([sys.executable, '-c', SPAWNER, str(pid_file), '300'], tmp_path, 20, tmp_path / 'r',
+                               lambda: 'manual' if pid_file.exists() else None)
+    assert (result['stopped'], result['reaped'], result['timed_out']) == ('manual', True, False)
+    assert time.monotonic() - t0 < 30 and process_gone(int(pid_file.read_text(encoding='utf-8')))
+    marker = tmp_path / 'started'
+    result = drive.run_command([sys.executable, '-c', f'open({str(marker)!r}, "w")'], tmp_path, 60, tmp_path / 's', lambda: 'signal')
+    assert result['stopped'] == 'signal' and not marker.exists()
+
+
+def test_run_command_reports_a_command_that_cannot_start(tmp_path):
+    """R2-07：命令存在但不能执行，按启动失败（126）计入失败，由驱动按同一根因停下并写 stop.json。"""
+    script = tmp_path / 'claude'
+    script.write_text('#!/bin/sh\n', encoding='utf-8')
+    script.chmod(0o644)
+    result = drive.run_command([str(script)], tmp_path, 10, tmp_path / 'r')
+    assert result['exit_code'] == 126 and 'Permission' in (tmp_path / 'r.err').read_text(encoding='utf-8')
+    assert drive.failure_cause({**result, 'subtype': None}) == 'exit 126'
+
+
+FAKE_CHECKPOINT = '''import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('a', {approvals!r})
+m = sys.modules.setdefault('a', importlib.util.module_from_spec(spec))
+spec.loader.exec_module(m)
+root = Path(sys.argv[sys.argv.index('--root') + 1])
+print(json.dumps({{'decision': 'continue', 'reason': '假的', 'authority_digest': m.digest_of(m.authority(m.disk_reader(root)))}}))
+'''
+
+
 def test_drive_main_holds_a_lock_and_reaps_the_session_on_sigterm(tmp_path):
-    """R1-02、R1-08：同一工作树的第二个驱动不启动；驱动收到 SIGTERM 时整组终止会话并记下原因。"""
+    """R1-02、R1-08、R2-04：同一工作树的第二个驱动不启动；驱动收到 SIGTERM 时整组终止会话并记下原因。"""
     root, git = drive_repo(tmp_path)
     (root / 'scripts').mkdir()
-    (root / 'scripts/checkpoint.py').write_text('import json\nprint(json.dumps({"decision": "continue", "reason": "假的"}))\n',
-                                                encoding='utf-8')
+    (root / 'scripts/checkpoint.py').write_text(FAKE_CHECKPOINT.format(approvals=str(R / 'scripts/approvals.py')), encoding='utf-8')
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     fake = bin_dir / 'claude'
@@ -1738,6 +1863,7 @@ def test_drive_main_holds_a_lock_and_reaps_the_session_on_sigterm(tmp_path):
     assert first.returncode == 1
     assert json.loads((root / drive.RUNTIME / runs[0] / 'stop.json').read_text(encoding='utf-8'))['reason'] == 'signal'
     assert process_gone(int((tmp_path / 'child.pid').read_text(encoding='utf-8')))
+    assert not list(root.rglob('__pycache__'))  # R2-08：只写 reports/runtime/drive/
 
 
 def test_drive_starts_sessions_with_the_resume_prompt_of_goal(monkeypatch, tmp_path):
@@ -1745,9 +1871,9 @@ def test_drive_starts_sessions_with_the_resume_prompt_of_goal(monkeypatch, tmp_p
     goal = (R / 'goal.md').read_text(encoding='utf-8')
     assert f'“{drive.RESUME_PROMPT}”' in goal
     seen = {}
-    monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix: seen.update(cmd=cmd) or
-                        {'exit_code': 0, 'timed_out': False, 'reaped': True})
-    drive.run_session(tmp_path, 42, 40, tmp_path / 'r')
+    monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix, stop: seen.update(cmd=cmd) or
+                        {'exit_code': 0, 'timed_out': False, 'reaped': True, 'stopped': None})
+    drive.run_session(tmp_path, 42, 40, tmp_path / 'r', lambda: None)
     assert seen['cmd'][:3] == ['claude', '-p', drive.RESUME_PROMPT]
     assert seen['cmd'][seen['cmd'].index('--permission-mode') + 1] == 'bypassPermissions'
 

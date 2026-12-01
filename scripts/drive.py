@@ -4,28 +4,31 @@
     python3 scripts/drive.py              按 .ai/budget.json 的上限一直跑，直到下面任一停止条件
     python3 scripts/drive.py --rounds 1   只跑一轮（试运行）
     python3 scripts/drive.py --dry-run    只做检查点判断，不启动会话
-    touch reports/runtime/drive/STOP      人叫停：驱动在下一次检查时停下；删掉这个文件才能再启动
+    touch reports/runtime/drive/STOP      人叫停：驱动在 POLL_S 秒内停下，正在运行的会话整组终止；删掉它才能再启动
 
 建议在 tmux 或 systemd 里运行（docs/40_AUTONOMOUS_DEV_VM.md 第 7 节）。同一个工作树同时只能有一个驱动
 （reports/runtime/drive/lock 上的进程锁）。每一轮：
 
-1. 有 STOP 文件、轮数或总时长用完、连续没有进展、同一根因的失败次数到上限，就停。
+1. 有 STOP 文件或收到终止信号、轮数或总时长用完、连续没有进展、同一根因的失败或同一受阻项的次数到上限，就停。
 2. 运行 scripts/checkpoint.py，解析它输出的 JSON，结论与退出码一致才算数：continue 继续；stop 停下等人（未批准的
    硬检查点、授权违规、当前里程碑的任务全部受阻或互相等待）；done 全部完成。解析不了、对不上或超时，按检查点出错停下。
    停下时把检查点的结论原样写进 stop.json。
-3. 检查点通过时，工作区的授权内容就是 main 上人签名的版本（scripts/approvals.py 的核验），驱动这时才读 .ai/budget.json，
-   本轮按它判断：总时长 max_wall_clock_hours、无进展轮数 max_consecutive_no_progress_rounds、同一根因的失败次数
-   max_same_root_cause_attempts、单轮会话的轮数 max_iterations_per_session。预算中途收紧，下一轮按新值比较已用的量。
+3. 预算只用检查点核验过的版本：驱动读一次授权内容，摘要与检查点输出的 authority_digest 一致，才按其中的预算办；
+   不一致就停。按它判断总时长 max_wall_clock_hours、无进展轮数 max_consecutive_no_progress_rounds、同一根因的失败
+   与同一受阻项的次数 max_same_root_cause_attempts、单轮会话的轮数 max_iterations_per_session。
 4. 启动一次会话：claude -p <恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session>
-   --output-format json。会话在自己的进程组里运行；超时、正常结束或驱动收到终止信号时，整组终止并回收，下一轮不会与
-   上一轮留下的进程同时改工作树。用完本轮的轮数（error_max_turns）是正常结束；非零退出或超时算失败，根因是退出码加
-   结果的 subtype，失败之间按指数退避。
-5. 记录写到 reports/runtime/drive/<运行编号>/（不入库）：round-NN.json（检查点结论、会话退出码、前后的 HEAD 与
-   .ai/state.json 摘要、所用预算），round-NN.out 与 round-NN.err 是会话的输出，stop.json 是停下的原因。
+   --output-format json。会话在自己的进程组里运行；超时、正常结束、人叫停或驱动收到终止信号时，整组终止并回收，
+   下一轮不会与上一轮留下的进程同时改工作树。用完本轮的轮数（error_max_turns）是正常结束；非零退出、超时或启动
+   失败算失败，根因是退出码加结果的 subtype，失败之间按指数退避。
+5. 进展看 .ai/state.json：last_verified_commit 变了，或 completed_tasks 多了任务。HEAD 与状态文件的摘要只作记录。
+   受阻项（blockers 的 task 与 reason）在没有进展的轮次里重复出现才计数；其他任务有进展时，受阻的任务不让驱动停下
+   （受阻的任务记为 BLOCKED，代理转做别的独立任务）。
+6. 记录写到 reports/runtime/drive/<运行编号>/（不入库）：round-NN.json（检查点结论、会话结果、前后的快照、所用预算），
+   round-NN.out 与 round-NN.err 是会话的输出，stop.json 是停下的原因。
 
-所有步骤共用一个截止时间：检查点、会话与退避都按剩余时间限时，会话结束后的回收与快照用截止时间之前预留的 GRACE_S 秒。
-已知限制：会话里自己另开会话（setsid）的进程不在进程组里，要整体兜底就用 systemd 运行（KillMode=control-group）。
-驱动本身不改仓库里的文件，只写 reports/runtime/drive/。
+所有步骤共用一个截止时间：检查点、会话与退避都按剩余时间限时，第一次检查点按未核验的预算只缩短不放宽；会话结束后
+的回收与快照用截止时间之前预留的 GRACE_S 秒。已知限制：会话里自己另开会话（setsid）的进程不在进程组里，要整体兜底
+就用 systemd 运行（KillMode=control-group）。驱动本身不改仓库里的文件，只写 reports/runtime/drive/。
 退出码：检查点要求停下、全部完成、人叫停或 --dry-run 为 0；其他原因停下、或已有驱动在运行为 1；用法错误为 2。
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -54,11 +58,9 @@ DECISIONS = {'continue': CONTINUE, 'stop': STOP, 'done': DONE}
 CHECKPOINT_TIMEOUT_S = 300.0
 SNAPSHOT_TIMEOUT_S = 20.0
 KILL_WAIT_S = 10.0
+POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
-
-
-class Interrupted(Exception):
-    """驱动收到 SIGTERM、SIGHUP 或 SIGINT。"""
+_signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
 
 @dataclass
@@ -77,35 +79,81 @@ class Options:
     dry_run: bool = False
 
 
-def read_budget(root: Path) -> Budget:
-    budget = json.loads((root / '.ai/budget.json').read_text(encoding='utf-8'))
-
+def parse_budget(budget) -> Budget:
     def positive(key: str, kinds: tuple[type, ...]):
         value = budget.get(key) if isinstance(budget, dict) else None
-        if isinstance(value, bool) or not isinstance(value, kinds) or value <= 0:
-            raise ValueError(f'{key} 必须是正数，实际是 {value!r}')
+        if isinstance(value, bool) or not isinstance(value, kinds) or not 0 < value < math.inf:
+            raise ValueError(f'{key} 必须是有限的正数，实际是 {value!r}')
         return value
-    return Budget(wall_clock_s=positive('max_wall_clock_hours', (int, float)) * 3600,
-                  no_progress_rounds=positive('max_consecutive_no_progress_rounds', (int,)),
+    try:
+        wall = positive('max_wall_clock_hours', (int, float)) * 3600.0
+    except OverflowError as exc:
+        raise ValueError(f'max_wall_clock_hours 太大：{exc}') from exc
+    if not math.isfinite(wall):
+        raise ValueError('max_wall_clock_hours 换算成秒后不是有限数')
+    return Budget(wall_clock_s=wall, no_progress_rounds=positive('max_consecutive_no_progress_rounds', (int,)),
                   max_turns=positive('max_iterations_per_session', (int,)),
                   same_cause_attempts=positive('max_same_root_cause_attempts', (int,)))
 
 
+def unverified_budget(root: Path) -> Budget | None:
+    """未经核验的预算，只用来缩短第一次检查点的时限（R2-06）。"""
+    try:
+        return parse_budget(json.loads((root / '.ai/budget.json').read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        return None
+
+
+def load_approvals():
+    sys.dont_write_bytecode = True  # 驱动只写 reports/runtime/drive/（R2-08）
+    spec = importlib.util.spec_from_file_location('zc_approvals', ROOT / 'scripts/approvals.py')
+    module = sys.modules.setdefault('zc_approvals', importlib.util.module_from_spec(spec))
+    spec.loader.exec_module(module)
+    return module
+
+
+def verified_budget(root: Path, digest: str | None) -> Budget:
+    """读一次授权内容；摘要与检查点核验过的一致，才用其中的预算（R2-03）。"""
+    approvals = load_approvals()
+    auth = approvals.authority(approvals.disk_reader(root))
+    if not digest or approvals.digest_of(auth) != digest:
+        raise ValueError('检查点没有给出授权摘要，或核验之后授权内容变了')
+    return parse_budget(auth.get('budget'))
+
+
 def snapshot(root: Path) -> dict:
-    """判断有没有进展用的快照：HEAD 与 .ai/state.json 的摘要。"""
+    """进展看 last_verified_commit 与 completed_tasks；HEAD 与状态文件的摘要只作记录（R2-02）。"""
     try:
         head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True, timeout=SNAPSHOT_TIMEOUT_S)
         head_sha = head.stdout.strip() if head.returncode == 0 else None
     except subprocess.TimeoutExpired:
         head_sha = None
-    state = root / '.ai/state.json'
-    return {'head': head_sha, 'state_sha256': hashlib.sha256(state.read_bytes()).hexdigest() if state.is_file() else None}
+    shot = {'head': head_sha, 'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
+    try:
+        raw = (root / '.ai/state.json').read_bytes()
+        shot['state_sha256'] = hashlib.sha256(raw).hexdigest()
+        state = json.loads(raw)
+    except (OSError, ValueError):
+        return shot
+    if not isinstance(state, dict):
+        return shot
+    lvc, done, blockers = state.get('last_verified_commit'), state.get('completed_tasks'), state.get('blockers')
+    shot['last_verified_commit'] = lvc if isinstance(lvc, str) and lvc else None
+    shot['completed_tasks'] = sorted({t for t in done if isinstance(t, str)}) if isinstance(done, list) else []
+    shot['blockers'] = sorted({f"{b.get('task')}：{b.get('reason')}" for b in blockers if isinstance(b, dict)}) \
+        if isinstance(blockers, list) else []
+    return shot
+
+
+def made_progress(before: dict, after: dict) -> bool:
+    return ((after['last_verified_commit'] is not None and after['last_verified_commit'] != before['last_verified_commit'])
+            or bool(set(after['completed_tasks']) - set(before['completed_tasks'])))
 
 
 def run_checkpoint(root: Path, timeout_s: float) -> tuple[int | None, str, str]:
     """返回 (退出码, 标准输出, 标准错误)；超时时退出码为 None。"""
     try:
-        proc = subprocess.run([sys.executable, '-I', str(root / 'scripts/checkpoint.py'), '--root', str(root)],
+        proc = subprocess.run([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--root', str(root)],
                               cwd=root, capture_output=True, text=True, timeout=max(timeout_s, 1.0))
     except subprocess.TimeoutExpired:
         return None, '', f'检查点运行超过 {timeout_s:.0f} 秒'
@@ -150,32 +198,43 @@ def kill_group(proc: subprocess.Popen) -> bool:
     return not group_alive(proc.pid)
 
 
-def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path) -> dict:
-    """在独立的进程组里运行命令，输出写到 prefix.out 与 prefix.err；不论超时、正常结束还是被打断，都终止并回收整组。"""
+def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
+                stop_requested: Callable[[], str | None] = lambda: None) -> dict:
+    """在独立的进程组里运行命令，输出写到 prefix.out 与 prefix.err。每隔 POLL_S 秒看一次叫停；超时、正常结束或叫停时，
+    都终止并回收整组。退出码：超时 124，找不到命令 127，其他启动失败 126，叫停时为 None。"""
+    result = {'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': stop_requested()}
     with open(f'{prefix}.out', 'wb') as out, open(f'{prefix}.err', 'wb') as err:
+        if result['stopped']:  # 启动前最后再看一次（R2-01）
+            return result
         try:
             proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-        except FileNotFoundError:
-            err.write(f'找不到命令 {cmd[0]}\n'.encode())
-            return {'exit_code': 127, 'timed_out': False, 'reaped': True}
-        timed_out = False
+        except OSError as exc:  # 找不到或不能执行（R2-07）
+            err.write(f'启动 {cmd[0]} 失败：{exc!r}\n'.encode())
+            return {**result, 'exit_code': 127 if isinstance(exc, FileNotFoundError) else 126}
+        deadline = time.monotonic() + timeout_s
         try:
-            proc.wait(timeout=max(timeout_s, 0.0))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        finally:  # 回收期间先挡住终止信号，回收完再处理，免得整组只杀了一半
-            masked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
-            try:
-                reaped = kill_group(proc)
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, masked)
-    return {'exit_code': 124 if timed_out else proc.returncode, 'timed_out': timed_out, 'reaped': reaped}
+            while True:
+                try:
+                    proc.wait(timeout=max(0.0, min(POLL_S, deadline - time.monotonic())))
+                    result['exit_code'] = proc.returncode
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                result['stopped'] = stop_requested()
+                if result['stopped']:
+                    break
+                if time.monotonic() >= deadline:
+                    result.update(exit_code=124, timed_out=True)
+                    break
+        finally:
+            result['reaped'] = kill_group(proc)
+    return result
 
 
-def run_session(root: Path, timeout_s: float, max_turns: int, prefix: Path) -> dict:
+def run_session(root: Path, timeout_s: float, max_turns: int, prefix: Path, stop_requested: Callable[[], str | None]) -> dict:
     cmd = ['claude', '-p', RESUME_PROMPT, '--permission-mode', 'bypassPermissions', '--max-turns', str(max_turns),
            '--output-format', 'json']
-    result = run_command(cmd, root, timeout_s, prefix)
+    result = run_command(cmd, root, timeout_s, prefix, stop_requested)
     try:
         subtype = json.loads(Path(f'{prefix}.out').read_text(encoding='utf-8')).get('subtype')
     except (OSError, ValueError, AttributeError):
@@ -194,28 +253,38 @@ def failure_cause(result: dict) -> str | None:
 
 def drive(root: Path, opts: Options, log_dir: Path, *,
           checkpoint: Callable[[Path, float], tuple[int | None, str, str]] = run_checkpoint,
-          session: Callable[[Path, float, int, Path], dict] = run_session,
-          budget: Callable[[Path], Budget] = read_budget,
+          session: Callable[..., dict] = run_session,
+          budget: Callable[[Path, str | None], Budget] = verified_budget,
           clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> dict:
     log_dir.mkdir(parents=True, exist_ok=False)
     stop_file = root / RUNTIME / 'STOP'
     started = clock()
     rounds = no_progress = 0
     failure: tuple[str, int] | None = None  # 连续失败的根因与次数
+    blocked: dict[str, int] = {}  # 没有进展的轮次里，每个受阻项连续出现的次数
     backoff = 0.0
-    limits: Budget | None = None  # 只用检查点核验之后读到的预算
+    limits: Budget | None = None  # 会话只用检查点核验过的预算
 
     def stop(reason: str, detail: str, ok: bool, **extra) -> dict:
         result = {'reason': reason, 'detail': detail, 'ok': ok, 'rounds': rounds, 'stopped_at': now(), **extra}
         (log_dir / 'stop.json').write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
         return result
 
-    def remaining() -> float:
-        return math.inf if limits is None else started + limits.wall_clock_s - clock()
+    def stop_requested() -> str | None:
+        if stop_file.exists():
+            return 'manual'
+        return 'signal' if _signal_name else None
+
+    def halt(why: str) -> dict:
+        if why == 'manual':
+            return stop('manual', f'人放了 STOP 文件（{RUNTIME}/STOP）', True)
+        return stop('signal', f'驱动收到 {_signal_name}；正在运行的会话已整组终止', False)
+
+    def remaining(bound: Budget | None = None) -> float:
+        bound = bound or limits
+        return math.inf if bound is None else started + bound.wall_clock_s - clock()
 
     def exhausted() -> tuple[str, str, bool] | None:
-        if stop_file.exists():
-            return 'manual', f'人放了 STOP 文件（{RUNTIME}/STOP）', True
         if opts.rounds is not None and rounds >= opts.rounds:
             return 'rounds', f'已跑满 {opts.rounds} 轮', False
         if limits is None:
@@ -223,20 +292,30 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         if remaining() <= GRACE_S:
             return 'wall_clock', '总时长到了 max_wall_clock_hours', False
         if no_progress >= limits.no_progress_rounds:
-            return 'no_progress', f'连续 {no_progress} 轮没有进展（HEAD 与 .ai/state.json 都没变）', False
+            return 'no_progress', f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变）', False
         if failure and failure[1] >= limits.same_cause_attempts:
             return 'same_failure', f'会话因同一根因（{failure[0]}）连续失败 {failure[1]} 次', False
+        if blocked and max(blocked.values()) >= limits.same_cause_attempts:
+            item = max(blocked, key=blocked.get)
+            return 'same_blocker', f'受阻项（{item}）在没有进展的轮次里连续出现 {blocked[item]} 次', False
         return None
 
     try:
         while True:
+            if why := stop_requested():
+                return halt(why)
             if hit := exhausted():
                 return stop(*hit)
-            if backoff:
-                sleep(max(0.0, min(backoff, remaining() - GRACE_S)))
+            if backoff:  # 分段等待，期间照样响应 STOP 与终止信号
+                end = clock() + max(0.0, min(backoff, remaining() - GRACE_S))
                 backoff = 0.0
-                continue  # 退避之后重新检查 STOP 与上限
-            code, out, err = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining() - GRACE_S))
+                while clock() < end and not stop_requested():
+                    sleep(min(POLL_S, end - clock()))
+                continue
+            bound = limits or unverified_budget(root)
+            if bound is not None and remaining(bound) <= GRACE_S:
+                return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)
+            code, out, err = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining(bound) - GRACE_S))
             decision, reason, verdict = interpret(code, out, err)
             if decision == 'stop':
                 return stop('checkpoint_stop', reason, True, checkpoint=verdict)
@@ -245,9 +324,9 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             if decision == 'error':
                 return stop('checkpoint_error', reason, False, checkpoint=verdict, checkpoint_output=(out + err)[-4000:])
             try:
-                limits = budget(root)
+                limits = budget(root, verdict.get('authority_digest'))
             except (OSError, ValueError) as exc:
-                return stop('budget_error', f'读不了 .ai/budget.json：{exc}', False)
+                return stop('budget_error', f'预算不可用：{exc}', False)
             if opts.dry_run:
                 return stop('dry_run', '检查点允许继续；--dry-run 不启动会话', True, checkpoint=verdict)
             if hit := exhausted():
@@ -259,22 +338,25 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             rounds += 1
             prefix = log_dir / f'round-{rounds:02d}'
             t0 = clock()
-            result = session(root, timeout, limits.max_turns, prefix)
+            result = session(root, timeout, limits.max_turns, prefix, stop_requested)
             after = snapshot(root)
-            cause = failure_cause(result)
+            progress = made_progress(before, after)
+            cause = None if result['stopped'] else failure_cause(result)
             failure = None if cause is None else (cause, failure[1] + 1 if failure and failure[0] == cause else 1)
-            no_progress = 0 if after != before else no_progress + 1
+            no_progress = 0 if progress else no_progress + 1
+            blocked = {} if progress else {item: blocked.get(item, 0) + 1 for item in after['blockers']}
             record = {'round': rounds, 'checkpoint': {'decision': decision, 'reason': reason}, **result,
-                      'failure_cause': cause, 'duration_s': round(clock() - t0, 3), 'session_timeout_s': timeout,
-                      'budget': asdict(limits), 'before': before, 'after': after, 'progress': after != before,
+                      'failure_cause': cause, 'progress': progress, 'duration_s': round(clock() - t0, 3),
+                      'session_timeout_s': timeout, 'budget': asdict(limits), 'before': before, 'after': after,
                       'finished_at': now()}
             prefix.with_suffix('.json').write_text(json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             if not result['reaped']:
                 return stop('session_leftover', '会话的进程组没能全部终止，不能再开下一轮：先查看并结束遗留进程', False)
             if failure:
                 backoff = opts.backoff_s * 2 ** (failure[1] - 1)
-    except Interrupted as exc:
-        return stop('signal', f'驱动收到 {exc}；正在运行的会话已整组终止', False)
+    except Exception as exc:  # 驱动自身出错：留下记录再抛出，人从 stop.json 看到停在哪一轮
+        stop('driver_error', repr(exc), False)
+        raise
 
 
 def now() -> str:
@@ -294,8 +376,9 @@ def acquire_lock(root: Path):
     return handle
 
 
-def _interrupt(signum, frame):
-    raise Interrupted(signal.Signals(signum).name)
+def _on_signal(signum, frame):
+    global _signal_name
+    _signal_name = signal.Signals(signum).name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -307,15 +390,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.rounds is not None and args.rounds < 1:
         parser.error('--rounds 至少为 1')
-    if args.session_timeout_minutes <= 0:
-        parser.error('--session-timeout-minutes 必须大于 0')
+    if not 0 < args.session_timeout_minutes * 60 < math.inf:  # 也挡住 nan 与 inf（R2-05）
+        parser.error('--session-timeout-minutes 必须是有限的正数')
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, _on_signal)
     root = args.root.resolve()
     lock = acquire_lock(root)
     if lock is None:
         print(f'这个工作树上已经有驱动在运行（{RUNTIME}/lock）：先停掉它', file=sys.stderr)
         return 1
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(sig, _interrupt)
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
     opts = Options(session_timeout_s=args.session_timeout_minutes * 60, rounds=args.rounds, dry_run=args.dry_run)
     try:

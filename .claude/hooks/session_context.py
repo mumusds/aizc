@@ -35,7 +35,7 @@ def state_lines(root: Path) -> list[str]:
 
 def checkpoint_line(root: Path) -> str:
     try:
-        proc = subprocess.run([sys.executable, '-I', str(root / 'scripts/checkpoint.py'), '--summary', '--root', str(root)],
+        proc = subprocess.run([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--summary', '--root', str(root)],
                               cwd=root, capture_output=True, text=True, timeout=60)
         out = json.loads(proc.stdout)
         return (f"检查点：{out.get('decision')}；当前里程碑 {out.get('current_milestone')}；可做任务 {out.get('allowed_tasks')}；"

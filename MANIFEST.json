@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T02:37:28Z",
+  "created_at": "2026-12-01T02:59:36Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14262193,
+  "total_bytes": 14277073,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 82535,
-      "sha256": "31574a4a8d13344dd97d28f09aa4e45f4f1a4fe179d4d494bc10cbc24bb29a0f"
+      "bytes": 83748,
+      "sha256": "0eb177ebbda669e94207499c9ab59d9992a18d8e357b805380b2ab504d05930f"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 17977,
-      "sha256": "805923b286aecbffcc8392c737efb5f6bd1fefa0693b70060068495ef1f11a2f"
+      "bytes": 18136,
+      "sha256": "91fef6e98d68758da54ac8def1d6ac2c80b80c4fb3d1f5d837396360153ec7c9"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1299,13 +1299,13 @@
     },
     {
       "path": "scripts/checkpoint.py",
-      "bytes": 15537,
-      "sha256": "5f655a479b7a5de059a4e90c29b94f0b4a635e94306ad84f5737052b3b07de0f"
+      "bytes": 15675,
+      "sha256": "76330b13abbba7ebf1d6cb63dadc96291ae9a24d3c4fc90235285e9d55f9388a"
     },
     {
       "path": "scripts/drive.py",
-      "bytes": 16927,
-      "sha256": "8b24c2df61df272e38d4b5c7839ac2d5350363c695e066b49393cc5deec408c3"
+      "bytes": 21918,
+      "sha256": "a3ac24c550e01d581a8836c78db7522a1f9834e1e82dc835a1e63cba2ac07755"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1404,8 +1404,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 100157,
-      "sha256": "2f7ffcb575cfc2154908b3d1631118f92fdf3cccc9a0783216438fc243ab145f"
+      "bytes": 108536,
+      "sha256": "5fcae3983cf32fcbc5083182514eba3ae2439710cda6c34467c96c91081da23d"
     },
     {
       "path": "validation/test_http_probe.py",
