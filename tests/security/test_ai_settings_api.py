@@ -13,7 +13,7 @@ from typing import Any
 import httpx2 as httpx
 import psycopg
 import pytest
-from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -703,6 +703,9 @@ def test_a_revocation_in_flight_is_seen_before_an_entry_is_bound(
         "https://models.example/v\t1",
         "https://mod\u0080el.example/v1",  # C1 controls that are not whitespace (R2-02)
         "https://models.example\u009f/v1",
+        "https://{model-host}/v1",  # host names that are not names (R5-01)
+        "https://models|backup.example/v1",
+        "https://-bad.example/v1",
     ],
 )
 def test_an_address_with_whitespace_or_control_characters_is_refused(
@@ -888,3 +891,40 @@ def test_a_slot_newly_naming_a_connector_entry_waits_for_a_revocation_in_flight(
         response = future.result(timeout=30)
     assert refused(response, contract) == ["body.routing.generation_private"]
     assert contract.check("getAISettings", page.get(AI))["routing"] == NO_ROUTING
+
+
+@pytest.mark.parametrize(
+    "url", ["http://ollama_gpu:11434/v1", "http://[::1]:8080/v1", "http://10.89.0.5:8000/v1", "https://模型.example/v1"]
+)
+def test_container_names_ip_literals_and_international_names_are_accepted(url: str) -> None:
+    """R5-01, control: the host syntax check keeps container and service names (underscores), IP literals in either
+    family and internationalized names."""
+    HostModel(base_url=url, provider_type="local_tei", role="embedding", model_name="e")
+
+
+def test_both_operations_need_the_settings_admin_scope(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """R5-02: with an access token and no cookie, getAISettings and setAISettings refuse a token without
+    settings:admin (403, the settings unchanged) and serve one with it."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    tokens = {}
+    for scope in ("resource:read", "settings:admin"):
+        made = page.post(
+            "/api/v1/tokens", json={"name": scope, "scopes": [scope], "expires_at": "2099-01-01T00:00:00Z"},
+            headers=writes(csrf),
+        )  # fmt: skip
+        assert made.status_code == 201, made.text
+        tokens[scope] = made.json()["token"]
+    cli = browser(ai_app)  # no cookies
+    body = json.dumps(settings(remote_content_policy="public_only"))
+    json_type = {"Content-Type": "application/json"}
+    reader = bearer(tokens["resource:read"])
+    assert cli.get(AI, headers=reader).status_code == 403
+    assert cli.put(AI, content=body, headers=reader | json_type).status_code == 403
+    assert page.get(AI).json()["remote_content_policy"] == "disabled"
+    admin = bearer(tokens["settings:admin"])
+    assert contract.check("getAISettings", cli.get(AI, headers=admin))["remote_content_policy"] == "disabled"
+    assert contract.check("setAISettings", cli.put(AI, content=body, headers=admin | json_type))["enabled"] is False
+    assert page.get(AI).json()["remote_content_policy"] == "public_only"

@@ -4,8 +4,10 @@ The API and the worker read app_config.json; the one-off migrate job reads migra
 Unknown keys are rejected so that a typo cannot silently drop a setting.
 """
 
+import ipaddress
 import json
 import os
+import re
 import unicodedata
 from pathlib import Path
 from typing import Literal
@@ -29,6 +31,24 @@ def _check_database_url(value: str) -> str:
     return value
 
 
+HOST_LABEL = re.compile(r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?")
+
+
+def _host_ok(host: str) -> bool:
+    """An IP literal, or a name whose labels are letters, digits, hyphens and underscores (container and service names
+    use them), internationalized names taken in their ASCII form (R5-01)."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        name = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in name.lower().removesuffix(".").split("."))
+
+
 def plain_http_url(url: str) -> bool:
     """An http(s) address with a host and a usable port, and nothing that could hold a secret: no credentials, query
     or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6).
@@ -44,6 +64,7 @@ def plain_http_url(url: str) -> bool:
     return (
         parts.scheme in ("http", "https")
         and bool(parts.hostname)
+        and _host_ok(parts.hostname or "")
         and "@" not in parts.netloc  # credentials; an "@" in the path is fine
         and port != 0
         and not any(c in url for c in "?#")  # a bare "?" or "#" leaves query and fragment empty
