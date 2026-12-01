@@ -22,7 +22,7 @@ import pytest
 from conftest import Account, LiveDatabase
 from fastapi import FastAPI
 from sqlalchemy import Engine, create_engine, event
-from test_ai_policy import add_member, add_resource
+from test_ai_policy import add_member, add_resource, prefer
 from test_ai_settings_api import AI, add_connector, as_written, put, signed_in, wait_for_lock_waiters
 from test_ai_settings_api import settings as settings_body
 from test_outbound import LOOPBACK, Recorder, allow, own_private_address
@@ -144,6 +144,12 @@ def bodies(*endpoints: Recorder) -> str:
     return "".join(body.decode() for endpoint in endpoints for _, body in endpoint.requests)
 
 
+def set_policy(live_db: LiveDatabase, resource: uuid.UUID, ai_policy: str) -> None:
+    """The user's own setting on one resource (updateResource comes with a later task)."""
+    with live_db.admin() as su:
+        su.execute("UPDATE resources SET ai_policy = %s WHERE id = %s", (ai_policy, resource))
+
+
 def test_content_reaches_only_the_models_its_policy_allows(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
@@ -185,6 +191,90 @@ def test_content_reaches_only_the_models_its_policy_allows(
     sent = {**carrying(to_remote, article).payload, "model": "m"}
     canonical = json.dumps(sent, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert stored == (article, hashlib.sha256(canonical).hexdigest())
+
+
+def test_the_workspace_mode_decides_which_inherited_content_may_go_remote(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """Point 7, third item (ADR-028 point 3). No member set a preference: an inherit article goes remote under
+    public_only by its factory default (positive control) and gets nothing once only the mode is switched to
+    explicit_per_resource; set to remote_allowed on the article itself, it goes again. An inherit document whose type
+    every member set to remote_allowed goes under public_only and gets nothing once only the mode is switched to
+    explicit_per_resource: a preference is not a per-resource grant."""
+    account = make_account()
+    member = add_member(live_db, account)
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    article, document = add_resource(live_db, account, "article"), add_resource(live_db, account, "document")
+    mark = {article: f"ARTICLE-{secrets.token_hex(4)}", document: f"DOCUMENT-{secrets.token_hex(4)}"}
+
+    def carrying(resource: uuid.UUID) -> Call:
+        return call(account, to_remote, resource, text=mark[resource])
+
+    assert send(engine, config, carrying(article), timeout=5).status == 200
+    assert len(remote.requests) == 1
+    settings(live_db, account, remote="explicit_per_resource")
+    assert refused(engine, config, carrying(article)) == "policy_forbids_remote"
+    assert len(remote.requests) == 1
+    set_policy(live_db, article, "remote_allowed")
+    assert send(engine, config, carrying(article), timeout=5).status == 200
+    assert len(remote.requests) == 2
+
+    for user in (account.user_id, member):
+        prefer(live_db, account.workspace_id, user, document="remote_allowed")
+    settings(live_db, account)
+    assert send(engine, config, carrying(document), timeout=5).status == 200
+    assert len(remote.requests) == 3
+    settings(live_db, account, remote="explicit_per_resource")
+    assert refused(engine, config, carrying(document)) == "policy_forbids_remote"
+    assert len(remote.requests) == 3
+    assert (bodies(remote).count(mark[article]), bodies(remote).count(mark[document])) == (2, 1)
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "policy_forbids_remote"), ("succeeded", None),
+        ("succeeded", None), ("failed", "policy_forbids_remote"),
+    ]  # fmt: skip
+
+
+def test_an_inherited_policy_follows_the_strictest_member_whoever_sends(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """Point 7, fourth item (ADR-028 point 4), roles fixed. Under public_only the owner sends an inherit article and
+    the remote model gets it (positive control); once only an ordinary member tightens the article type to local_only,
+    the owner's next send gets nothing. The owner relaxing the document type to remote_allowed while the member sets
+    nothing leaves the owner's inherit document local_only: it gets nothing either."""
+    account = make_account()
+    member = add_member(live_db, account)
+    with live_db.admin() as su:
+        roles = dict(
+            su.execute("SELECT user_id, role FROM memberships WHERE workspace_id = %s", (account.workspace_id,))
+        )
+    assert roles == {account.user_id: "owner", member: "member"}
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    article, document = add_resource(live_db, account, "article"), add_resource(live_db, account, "document")
+    mark = {article: f"ARTICLE-{secrets.token_hex(4)}", document: f"DOCUMENT-{secrets.token_hex(4)}"}
+
+    def by_owner(resource: uuid.UUID) -> Call:
+        return call(account, to_remote, resource, text=mark[resource])
+
+    assert send(engine, config, by_owner(article), timeout=5).status == 200
+    assert len(remote.requests) == 1
+    prefer(live_db, account.workspace_id, member, article="local_only")
+    assert refused(engine, config, by_owner(article)) == "policy_forbids_remote"
+    assert len(remote.requests) == 1
+    prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed")
+    assert refused(engine, config, by_owner(document)) == "policy_forbids_remote"
+    assert len(remote.requests) == 1
+    assert (bodies(remote).count(mark[article]), bodies(remote).count(mark[document])) == (1, 0)
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "policy_forbids_remote"), ("failed", "policy_forbids_remote"),
+    ]  # fmt: skip
 
 
 def test_a_queued_call_is_decided_again_when_it_is_sent(
