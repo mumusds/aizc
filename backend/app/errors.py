@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.db import RuntimeRoleError
+from app.logsafe import exception_summary, install_log_redaction
 
 log = logging.getLogger("techvault.api")
 
@@ -77,6 +78,8 @@ _HTTP_CODES = {
 
 
 def install(app: FastAPI) -> None:
+    install_log_redaction()
+
     @app.middleware("http")
     async def assign_trace_id(request: Request, call_next: Any) -> Any:
         request.state.trace_id = uuid.uuid4().hex
@@ -109,5 +112,5 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unexpected(request: Request, exc: Exception) -> JSONResponse:
-        log.exception("unhandled error (trace %s)", trace_id(request))
+        log.error("unhandled error (trace %s): %s", trace_id(request), exception_summary(exc))
         return _response(request, ApiError(500, "internal_error", "服务出错了。", retryable=True))

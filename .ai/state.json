@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "planned",
+  "status": "in_progress",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -12,22 +12,6 @@
     "T032",
     "T062"
   ],
-  "blockers": [
-    {
-      "task": "ADR-027",
-      "reason": "驱动 PR 审了 5 轮（高、中级 9、7、5、5、5）后停审，收口复核仍有高 1、中 1（F1、F2），已按建议修好",
-      "needs": "人决定：授权再复核一次，或直接合并（护栏 PR，本来就由人合并）"
-    },
-    {
-      "task": "report-roadmap-status",
-      "reason": "PR #13 收口复核有中 1（C-01），已按建议修好",
-      "needs": "人决定：授权再复核一次（通过后代理合并），或直接合并"
-    },
-    {
-      "task": "ADR-028",
-      "reason": "T018 开工前的合同 PR 审了 7 轮（高、中级 7、5、3、2、1、2、2）后停审，收口复核有高 1（R8-01：规则写 inherit 可撤销使用者选的不外发），已按建议修好",
-      "needs": "人决定：授权再复核一次，或直接合并（合同 PR，本来就由人合并）"
-    }
-  ],
-  "next_action": "PR #9（ADR-024、ADR-025）、#11（ADR-026）、#12（CI 授权核验独立作业）、第 5 步的驱动 PR（ADR-027）与 T018 开工前的 ADR-028 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明；PR #13（路线图状态）收口复核未过，等人决定。不等它们：ADR-028 审核通过后按它实现 T018。T018 的安全条目见 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 4 节的 S-M7、S-M14、S-H4，决定见 docs/26_ADR.md 的 ADR-028。"
+  "blockers": [],
+  "next_action": "T018 第 1 片（日志与错误不带 SQL 参数与回显值）随 PR #16 合入 main。下一步：从 main 新建 agent/t018-<主题> 分支，做 T018 第 2 片：ai_settings 的读写接口与唯一出口（ADR-028），每个 PR 手写代码不超过 400 行。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
 }

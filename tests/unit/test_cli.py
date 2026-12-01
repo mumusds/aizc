@@ -98,6 +98,28 @@ def test_commands_refuse_to_start_without_configuration(command: str) -> None:
     assert "TECHVAULT_CONFIG_FILE is not set" in err
 
 
+def test_configuration_errors_name_the_field_but_never_print_its_value(tmp_path: Path) -> None:
+    """S-M7: the configuration holds the database password; a rejected value is named, not echoed."""
+    secret = "zc-sentinel-" + "b" * 32
+    config = write_config(tmp_path, database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin=secret)
+    proc = techvault("serve", "--port", str(free_port()), config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "public_origin" in err and secret not in err
+
+
+def test_a_malformed_database_url_never_prints_its_password(tmp_path: Path) -> None:
+    """S-M7 (slice 1 R3-01): a URL parse error repeats the whole netloc; only the field and error type are shown."""
+    secret = "zc-sentinel-" + "c" * 32
+    config = write_config(
+        tmp_path, database_url=f"postgresql://nobody:{secret}@127.0.0.1\uff1a5432/db", public_origin="https://localhost"
+    )
+    proc = techvault("migrate", config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "database_url" in err and secret not in err
+
+
 def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
     config = write_config(
         tmp_path,
@@ -108,4 +130,22 @@ def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
     proc = techvault("serve", "--port", str(free_port()), config=config)
     _, err = proc.communicate(timeout=START_TIMEOUT)
     assert proc.returncode != 0
-    assert "pubilc_origin" in err
+    # Rejected with a fixed label: a key is free text, and a misplaced connection string must not come back (S-M7).
+    assert "unknown key: extra_forbidden" in err and "pubilc_origin" not in err
+
+
+def test_configuration_read_errors_and_unknown_keys_never_echo_their_text(tmp_path: Path) -> None:
+    """S-M7 (slice 1 R4-01): a connection string pasted as a key or as the file path is not printed back."""
+    secret = "postgresql://nobody:zc-sentinel-" + "d" * 32 + "@db/none"
+    config = write_config(
+        tmp_path,
+        database_url="postgresql://nobody:nothing@127.0.0.1:9/none",
+        public_origin="https://localhost",
+        **{secret: "x"},
+    )
+    proc = techvault("migrate", config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0 and "unknown key" in err and "zc-sentinel" not in err
+    proc = techvault("migrate", config=tmp_path / secret.replace("/", "_"))
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0 and "FileNotFoundError" in err and "zc-sentinel" not in err

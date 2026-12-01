@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from app.logsafe import SafeMessage
 
 CONFIG_ENV = "TECHVAULT_CONFIG_FILE"
 DATABASE_SCHEMES = ("postgresql", "postgres")
 
 
-class ConfigError(Exception):
+class ConfigError(SafeMessage):
     pass
 
 
@@ -61,8 +63,22 @@ def load[T: BaseModel](model: type[T]) -> T:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ConfigError(f"cannot read {CONFIG_ENV}: {exc}") from exc
-    return model.model_validate(data)
+        # Type and errno only: a misplaced connection string as the path would otherwise come back in the message.
+        raise ConfigError(
+            f"cannot read {CONFIG_ENV}: {type(exc).__name__} errno={getattr(exc, 'errno', None)}"
+        ) from None
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        # Field paths and error types only: the values, and validator messages that may quote them (a URL parse error
+        # repeats the whole netloc), can include the database password (S-M7).
+        fields = set(model.model_fields)
+
+        def where(loc: tuple[int | str, ...]) -> str:  # a key the model does not declare is shown by a fixed label
+            return str(loc[0]) if loc and loc[0] in fields else "unknown key"
+
+        problems = "; ".join(f"{where(err['loc'])}: {err['type']}" for err in exc.errors())
+        raise ConfigError(f"invalid {CONFIG_ENV}: {problems}") from None
 
 
 def load_app_config() -> AppConfig:

@@ -41,6 +41,8 @@ def create_db_engine(database_url: str, *, check_runtime_role: bool = True, pool
         pool_size=pool_size,
         max_overflow=pool_size,
         pool_pre_ping=True,
+        # SQL parameters will carry note text and vault ciphertext: keep them out of exception messages (S-M7).
+        hide_parameters=True,
         # The reset listener below replaces the default rollback-on-return with a fuller reset.
         pool_reset_on_return=None,
     )
