@@ -55,3 +55,11 @@
 | R4-01 | 中 | 去掉全部 `PYTHON*` 也去掉了 `PYTHONPATH`，依赖它找到代码的环境里，子进程可能启动不了当前工作树的 worker | 成立 | 保留决定运行哪份代码的几项（`PYTHONPATH`、`PYTHONHOME`、`PYTHONSAFEPATH`、`PYTHONNOUSERSITE`、`PYTHONUSERBASE`、`PYTHONPLATLIBDIR`），其余 `PYTHON*` 仍去掉；在父进程分别设 `PYTHONPROFILEIMPORTTIME=1`、`PYTHONUNBUFFERED=1`、`PYTHONPATH=backend` 复验，新用例都通过；设 `PYTHONPROFILEIMPORTTIME=1` 时旧实现仍失败（原有的 `test_worker_stops_cleanly_on_signal` 在这个变量下本来就失败，与本次改动无关，即第 3 轮记下的后续待办） |
 
 高、中级条数：3、1、1、1。第 2–4 轮连续没有减少，按规则不再加轮，对第 4 轮之后的修复做收口复核。
+
+## 收口复核：通过
+
+- 审核的差异：`211fb1b..945d080`（R4-01 的修复与第 4 轮记录）
+- 结论：pass；高 0、中 0、低 0；后续待办 1 条（原有用例要求 stderr 第一行就是 worker started，已记）；审核意见抽查：worker 启动后收到 SIGTERM、SIGINT 都记下信号与已停止并以 0 退出
+- 原始结果：`reports/runtime/codex-review-20261201T222032Z-rclosing.vpWmGs/review.json`，SHA-256 `cfdab36278f21eed5a3e87a7af966bd34d01807cc4b36e4895fbcfe97c095fad`
+
+**结论：收口复核通过（受审提交 `945d080`）。**
