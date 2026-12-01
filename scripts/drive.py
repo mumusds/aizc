@@ -151,16 +151,19 @@ def made_progress(before: dict, after: dict) -> bool:
             or bool(set(after['completed_tasks']) - set(before['completed_tasks'])))
 
 
-def run_checkpoint(root: Path, timeout_s: float, stop_requested: Callable[[], str | None],
-                   prefix: Path) -> tuple[int | None, str, str, str | None]:
-    """返回 (退出码, 标准输出, 标准错误, 叫停原因)。与会话一样在独立进程组里运行，等待期间照样响应叫停（R3-03）；
-    超时时退出码为 None。"""
+def run_checkpoint(root: Path, timeout_s: float, stop_requested: Callable[[], str | None], prefix: Path) -> dict:
+    """与会话一样在独立进程组里运行，等待期间照样响应叫停（R3-03）。返回退出码（超时为 None）、输出、叫停原因与回收结果。"""
     result = run_command([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--root', str(root)],
-                         root, max(timeout_s, 1.0), prefix, stop_requested, tag=str(root))
+                         root, max(timeout_s, 1.0), prefix, stop_requested, tag=str(root), record=session_record(root))
     read = lambda suffix: Path(f'{prefix}{suffix}').read_text(encoding='utf-8', errors='replace')
-    code = None if result['timed_out'] else result['exit_code']
     err = read('.err') + (f'\n检查点运行超过 {timeout_s:.0f} 秒' if result['timed_out'] else '')
-    return code, read('.out'), err, result['stopped']
+    return {'exit_code': None if result['timed_out'] else result['exit_code'], 'stdout': read('.out'), 'stderr': err,
+            'stopped': result['stopped'], 'reaped': result['reaped']}
+
+
+def session_record(root: Path) -> Path:
+    return root / RUNTIME / 'session.json'
+
 
 
 def interpret(code: int | None, stdout: str, stderr: str) -> tuple[str, str, dict | None]:
@@ -198,16 +201,24 @@ def tagged(tag: str) -> list[int]:
     return pids
 
 
-def terminate(proc: subprocess.Popen | None, tag: str | None) -> bool:
-    """终止并回收：会话的进程组，加上所有带工作树标记的进程。先 SIGTERM，等 KILL_WAIT_S 秒，再 SIGKILL。返回是否都已不在。"""
+def start_time(pid: int) -> str | None:
+    """进程的启动时刻（/proc/<pid>/stat 第 22 项），用来确认进程号没有被别的进程重用。"""
+    try:
+        return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').rsplit(')', 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def terminate(pgid: int | None, tag: str | None, poll: Callable[[], object] = lambda: None) -> bool:
+    """终止并回收：进程组 pgid，加上所有带工作树标记的进程。先 SIGTERM，等 KILL_WAIT_S 秒，再 SIGKILL。返回是否都已不在。
+    poll 回收组长，免得它的僵尸让整组看起来还在。"""
     def alive() -> bool:
-        if proc is not None:
-            proc.poll()  # 回收组长，免得它的僵尸让整组看起来还在
-        return (proc is not None and group_alive(proc.pid)) or bool(tag and tagged(tag))
+        poll()
+        return (pgid is not None and group_alive(pgid)) or bool(tag and tagged(tag))
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if not alive():
             break
-        targets = [] if proc is None else [-proc.pid]
+        targets = [] if pgid is None else [-pgid]
         for pid in targets + (tagged(tag) if tag else []):
             try:
                 os.kill(pid, sig)  # 负数是整个进程组
@@ -219,8 +230,29 @@ def terminate(proc: subprocess.Popen | None, tag: str | None) -> bool:
     return not alive()
 
 
+def reap_recorded(record: Path, tag: str | None) -> bool:
+    """回收上一个驱动留下的进程：记录文件里的进程组（组长还在时要启动时刻一致，免得误杀重用了进程号的进程），
+    加上带工作树标记的进程。回收干净才删掉记录（R3-02、R4-03）。"""
+    pgid = None
+    try:
+        info = json.loads(record.read_text(encoding='utf-8'))
+        pgid = int(info['pgid'])
+        now_start = start_time(pgid)
+        if now_start is not None and now_start != info.get('start_time'):
+            pgid = None  # 组长的进程号已被别的进程重用；原来的组若还有成员，组号不会被重用，所以此时原组已不在
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        pgid = None
+    if not terminate(pgid, tag):
+        return False
+    record.unlink(missing_ok=True)
+    return True
+
+
 def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
-                stop_requested: Callable[[], str | None] = lambda: None, tag: str | None = None) -> dict:
+                stop_requested: Callable[[], str | None] = lambda: None, tag: str | None = None,
+                record: Path | None = None) -> dict:
     """在独立的进程组里运行命令，输出写到 prefix.out 与 prefix.err，环境里带上工作树标记 tag。每隔 POLL_S 秒看一次叫停；
     超时、正常结束或叫停时，都终止并回收整组与带标记的进程。退出码：超时 124，找不到命令 127，其他启动失败 126，叫停时为 None。"""
     result = {'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': stop_requested()}
@@ -235,6 +267,9 @@ def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
             return {**result, 'exit_code': 127 if isinstance(exc, FileNotFoundError) else 126}
         deadline = time.monotonic() + timeout_s
         try:
+            if record is not None:  # 驱动被强行终止时，下一个驱动凭它回收这个进程组（R4-03）
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.write_text(json.dumps({'pgid': proc.pid, 'start_time': start_time(proc.pid)}), encoding='utf-8')
             while True:
                 try:
                     proc.wait(timeout=max(0.0, min(POLL_S, deadline - time.monotonic())))
@@ -249,14 +284,16 @@ def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
                     result.update(exit_code=124, timed_out=True)
                     break
         finally:
-            result['reaped'] = terminate(proc, tag)
+            result['reaped'] = terminate(proc.pid, tag, proc.poll)
+            if result['reaped'] and record is not None:
+                record.unlink(missing_ok=True)
     return result
 
 
 def run_session(root: Path, timeout_s: float, max_turns: int, prefix: Path, stop_requested: Callable[[], str | None]) -> dict:
     cmd = ['claude', '-p', RESUME_PROMPT, '--permission-mode', 'bypassPermissions', '--max-turns', str(max_turns),
            '--output-format', 'json']
-    result = run_command(cmd, root, timeout_s, prefix, stop_requested, tag=str(root))
+    result = run_command(cmd, root, timeout_s, prefix, stop_requested, tag=str(root), record=session_record(root))
     try:
         subtype = json.loads(Path(f'{prefix}.out').read_text(encoding='utf-8')).get('subtype')
     except (OSError, ValueError, AttributeError):
@@ -274,7 +311,7 @@ def failure_cause(result: dict) -> str | None:
 
 
 def drive(root: Path, opts: Options, log_dir: Path, *,
-          checkpoint: Callable[..., tuple[int | None, str, str, str | None]] = run_checkpoint,
+          checkpoint: Callable[..., dict] = run_checkpoint,
           session: Callable[..., dict] = run_session,
           budget: Callable[[Path, str | None], Budget] = verified_budget,
           clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> dict:
@@ -293,13 +330,18 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         return result
 
     def stop_requested() -> str | None:
-        if stop_file.exists():
+        """会话、检查点与退避每秒问一次：人叫停、收到信号、总时长到了（含运行中收紧的预算，R4-02）。"""
+        if stop_file_present(stop_file):
             return 'manual'
-        return 'signal' if _signal_name else None
+        if _signal_name:
+            return 'signal'
+        return 'wall_clock' if remaining() <= GRACE_S else None
 
     def halt(why: str) -> dict:
         if why == 'manual':
             return stop('manual', f'人放了 STOP 文件（{RUNTIME}/STOP）', True)
+        if why == 'wall_clock':
+            return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)
         return stop('signal', f'驱动收到 {_signal_name}；正在运行的会话已整组终止', False)
 
     def remaining() -> float:
@@ -324,24 +366,28 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         return None
 
     try:
-        if not terminate(None, str(root)):  # 上一个驱动被强行终止时留下的会话，先回收再开始（R3-02）
+        if not reap_recorded(session_record(root), str(root)):  # 上一个驱动被强行终止时留下的进程，先回收再开始（R3-02、R4-03）
             return stop('session_leftover', '上一个驱动留下的会话进程没能全部终止：先查看并结束遗留进程', False)
         while True:
             if why := stop_requested():
                 return halt(why)
             if hit := exhausted():
                 return stop(*hit)
-            if backoff:  # 分段等待，期间照样响应 STOP 与终止信号
-                end = clock() + max(0.0, min(backoff, remaining() - GRACE_S))
+            if backoff:  # 分段等待，每秒问一次叫停（含总时长），读到的叫停原因直接生效（R4-01、R4-02）
+                end = clock() + backoff
                 backoff = 0.0
-                while clock() < end and not stop_requested():
+                while clock() < end:
+                    if why := stop_requested():
+                        return halt(why)
                     sleep(min(POLL_S, end - clock()))
                 continue
             checks += 1
-            code, out, err, why = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining() - GRACE_S), stop_requested,
-                                             log_dir / f'checkpoint-{checks:02d}')
-            if why:
-                return halt(why)
+            ran = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining() - GRACE_S), stop_requested, log_dir / f'checkpoint-{checks:02d}')
+            if not ran['reaped']:  # 回收失败先于结论：遗留进程还在时不开会话（R4-04）
+                return stop('session_leftover', '检查点的进程没能全部终止，不能开会话：先查看并结束遗留进程', False)
+            if ran['stopped']:
+                return halt(ran['stopped'])
+            code, out, err = ran['exit_code'], ran['stdout'], ran['stderr']
             decision, reason, verdict = interpret(code, out, err)
             if decision == 'stop':
                 return stop('checkpoint_stop', reason, True, checkpoint=verdict)
@@ -385,6 +431,10 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
     except Exception as exc:  # 驱动自身出错：留下记录再抛出，人从 stop.json 看到停在哪一轮
         stop('driver_error', repr(exc), False)
         raise
+
+
+def stop_file_present(path: Path) -> bool:
+    return path.exists()
 
 
 def now() -> str:
