@@ -197,7 +197,23 @@ def test_the_group_walk_never_reads_past_its_budget() -> None:
     for group in (WideGroup("wide", [ValueError(str(i)) for i in range(5_000)]), nested):
         CountedMembers.reads = 0
         assert exception_summary(group).endswith("…(truncated)")
-        assert CountedMembers.reads <= logsafe._MAX_VISITS
+        # The root's cause and context are read first and count against the same budget.
+        assert CountedMembers.reads <= logsafe._MAX_VISITS - 2
+
+
+class SerializationFailure(Exception):
+    sqlstate = "40001"
+
+
+def test_repeated_members_do_not_crowd_out_the_direct_cause() -> None:
+    """Slice 1 R7-02: the cause explaining a batch failure keeps its SQLSTATE however many duplicates there are."""
+    member = ValueError("x")
+    group = WideGroup("batch", [member] * 200)
+    group.__cause__ = SerializationFailure()
+    CountedMembers.reads = 0
+    summary = exception_summary(group)
+    assert "sqlstate=40001" in summary and summary.count("builtins.ValueError") == 1
+    assert CountedMembers.reads <= logsafe._MAX_VISITS
 
 
 def test_the_group_walk_stays_bounded_however_wide_the_group() -> None:
@@ -316,6 +332,7 @@ def test_the_production_server_logs_no_echoed_value(live_config: AppConfig, tmp_
     finally:
         server.terminate()
         output, _ = server.communicate(timeout=30)
+        config.unlink()
     assert response.status_code == 500 and secret not in response.text
     assert secret not in output, output
     assert "sqlstate=22P02" in output and response.json()["error"]["trace_id"] in output
@@ -328,6 +345,40 @@ def test_the_app_factory_leaves_process_hooks_alone(live_config: AppConfig) -> N
     create_app(live_config)
     hooks = (sys.excepthook, threading.excepthook, sys.unraisablehook)
     assert hooks == before and all(getattr(hook, "__module__", "") != "app.logsafe" for hook in hooks)
+
+
+MIGRATE_WITH_FAILING_RESET = """
+import sys
+from sqlalchemy import event
+from sqlalchemy.pool import Pool
+from app import cli
+
+@event.listens_for(Pool, "reset")
+def failing_reset(dbapi_connection, record, state):
+    dbapi_connection.cursor().execute("SELECT CAST(%s AS uuid)", (sys.argv[1],))
+
+sys.exit(cli.main(["migrate"]))
+"""
+
+
+def test_the_migrate_command_redacts_what_the_pool_logs(live_db: LiveDatabase, tmp_path: Path) -> None:
+    """Slice 1 R7-03: in `techvault migrate` the pool logs and handles a failed reset itself (no uncaught exception
+    reaches sys.excepthook), so only the CLI's log redaction keeps the echoed value out of the output."""
+    secret = sentinel()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"database_url": live_db.migrator_url}))
+    script = tmp_path / "migrate.py"
+    script.write_text(MIGRATE_WITH_FAILING_RESET, encoding="utf-8")
+    env = {**os.environ, "TECHVAULT_CONFIG_FILE": str(config), "PYTHONPATH": str(ROOT / "backend")}
+    try:
+        run = subprocess.run(
+            [sys.executable, str(script), secret], env=env, capture_output=True, text=True, timeout=120
+        )
+    finally:
+        config.unlink()
+    output = run.stdout + run.stderr
+    assert "sqlalchemy.pool" in output and "sqlstate=22P02" in output, output
+    assert secret not in output, output
 
 
 UNRAISABLE_SCRIPT = """

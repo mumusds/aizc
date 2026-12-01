@@ -56,8 +56,9 @@ def exception_summary(exc: BaseException) -> str:
         current = queue.popleft()
         parts.append(_describe(current))
         members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
-        # Lazily, against one budget for the whole walk: nested groups do not each get a fresh one.
-        pending = chain(members, (current.__cause__, current.__context__))
+        # Lazily, against one budget for the whole walk: nested groups do not each get a fresh one. The direct cause and
+        # context come before the members, so repeated members cannot crowd out the error that explains the group.
+        pending = chain((current.__cause__, current.__context__), members)
         while True:
             # Checked before reading; what is already queued is still described, up to the cap.
             if visits >= _MAX_VISITS:

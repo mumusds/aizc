@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx2 as httpx
 import psycopg
@@ -98,12 +98,18 @@ class LiveDatabase:
 
 
 def _url(base: str, *, dbname: str, user: str | None = None, password: str | None = None) -> str:
+    """The base URL with another database and, optionally, another role. Credentials and the database name can also
+    come as query parameters (`?user=...&password=...`); those are dropped too, so a derived role URL never carries
+    the superuser's password (it ends up in temporary config files). Other options such as sslmode are kept."""
     parts = urlsplit(base)
     netloc = parts.netloc
+    dropped = {"dbname"}
     if user is not None:
         host = netloc.rsplit("@", 1)[-1]
         netloc = f"{quote(user)}:{quote(password or '')}@{host}"
-    return urlunsplit(parts._replace(netloc=netloc, path="/" + dbname))
+        dropped |= {"user", "password"}
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in dropped])
+    return urlunsplit(parts._replace(netloc=netloc, path="/" + dbname, query=query))
 
 
 def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str, app_password: str) -> tuple[str, str]:
