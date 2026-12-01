@@ -197,6 +197,8 @@ def decide(contents: list[Effective], location: str, role: str = "generation", *
         role=role,
         remote_content_policy=switches.get("mode", "public_only"),
         remote_providers_allowed=switches.get("instance", True),
+        workspace_enabled=switches.get("enabled", True),
+        entry_enabled=switches.get("entry", True),
     )
 
 
@@ -233,3 +235,36 @@ def test_embedding_and_rerank_stay_on_this_host_and_skip_secrets(role: str) -> N
     assert decide([SECRET], "host", role) == "secret"
     assert decide([EXPLICIT], "remote", role) == "location_not_allowed"
     assert decide([EXPLICIT], "connector", role) == "location_not_allowed"
+
+
+@pytest.mark.parametrize("location", ["remote", "host", "connector"])
+def test_a_workspace_with_ai_switched_off_starts_no_generation_anywhere(location: str) -> None:
+    """ADR-028 point 3 (R3-01): enabled=false stops every generation call, remote, host and connector alike; the same
+    call goes through when only that switch is on."""
+    assert decide([EXPLICIT], location) is None
+    assert decide([EXPLICIT], location, enabled=False) == "workspace_ai_disabled"
+
+
+@pytest.mark.parametrize("role", ["embedding", "rerank"])
+def test_embedding_and_rerank_on_this_host_go_on_while_generation_is_off(role: str) -> None:
+    assert decide([LOCAL, DISABLED], "host", role, enabled=False) is None
+
+
+@pytest.mark.parametrize(
+    ("location", "role"),
+    [("remote", "generation"), ("host", "generation"), ("connector", "generation"), ("host", "embedding"),
+     ("host", "rerank")],
+)
+def test_a_switched_off_model_entry_receives_nothing(location: str, role: str) -> None:
+    """ADR-028 point 6: the target entry's own enabled is part of the decision, for every role."""
+    assert decide([EXPLICIT], location, role) is None
+    assert decide([EXPLICIT], location, role, entry=False) == "entry_disabled"
+
+
+def test_the_global_switches_come_before_the_resource_setting() -> None:
+    """docs/12 section 3 (R3-02): the global switches > secret > the resource's own ai_policy, so a call refused by a
+    switch says so even when the content is disabled too."""
+    assert decide([DISABLED], "remote", instance=False) == "instance_remote_disabled"
+    assert decide([DISABLED], "remote", mode="disabled") == "workspace_remote_disabled"
+    assert decide([SECRET], "remote", mode="disabled") == "workspace_remote_disabled"
+    assert decide([DISABLED], "remote") == "policy_disabled"

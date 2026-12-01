@@ -4,12 +4,15 @@ The effective policy of a resource, strongest first: a secret is always disabled
 for `inherit`, the strictest per-type preference among all members of the workspace, where a member without a
 preference for the type counts with the factory default (contracts/enums.json default_ai_policy_by_type).
 
-Whether content may go to a target is decided by `refusal`, which the egress asks before every send:
+Whether content may go to a target is decided by `refusal`, which the egress asks before every send (ADR-028
+point 6, first item), in the order of docs/12 section 3:
 
-- remote: the instance's allow_remote_providers and the workspace's remote_content_policy must allow it, and every
-  resource in the call must be remote_allowed. Under explicit_per_resource that value must be the resource's own;
-  one that comes from a preference or a factory default counts as local_only.
-- generation: nothing disabled goes to any generation model; local_only goes to host or connector only.
+- a switched-off model entry receives nothing, whatever its role;
+- generation: none while the workspace's `enabled` is false (embedding and rerank on this host go on); remote needs
+  the instance's allow_remote_providers and the workspace's remote_content_policy first, since the global switches
+  come before any resource setting; then nothing disabled goes to any generation model, local_only goes to host or
+  connector only, and remote takes only remote_allowed content. Under explicit_per_resource that value must be the
+  resource's own; one that comes from a preference or a factory default counts as local_only.
 - embedding and rerank: on this host only (D15), never for a secret; disabled content is still embedded so that it
   can be found.
 """
@@ -104,15 +107,22 @@ def refusal(
     role: str,
     remote_content_policy: str,
     remote_providers_allowed: bool,
+    workspace_enabled: bool,
+    entry_enabled: bool,
 ) -> str | None:
-    """Why content with these effective policies may not go to a model of this location and role; None if it may."""
+    """Why content with these effective policies may not go to a model of this location and role; None if it may.
+    workspace_enabled is the workspace's ai_settings.enabled, entry_enabled the target entry's own enabled."""
     contents = list(contents)
     if role != "generation":
+        if not entry_enabled:
+            return "entry_disabled"
         if location != "host":
             return "location_not_allowed"
         return "secret" if any(c.secret for c in contents) else None
-    if any(c.policy == "disabled" for c in contents):
-        return "policy_disabled"
+    if not workspace_enabled:
+        return "workspace_ai_disabled"
+    if not entry_enabled:
+        return "entry_disabled"
     if location not in ("remote", "host", "connector"):
         return "location_not_allowed"
     if location == "remote":
@@ -120,6 +130,9 @@ def refusal(
             return "instance_remote_disabled"
         if remote_content_policy not in ("public_only", "explicit_per_resource"):
             return "workspace_remote_disabled"
+    if any(c.policy == "disabled" for c in contents):
+        return "policy_disabled"
+    if location == "remote":
         explicit_only = remote_content_policy == "explicit_per_resource"
         if any(c.policy != "remote_allowed" or (explicit_only and not c.explicit) for c in contents):
             return "policy_forbids_remote"
