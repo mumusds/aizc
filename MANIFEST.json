@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T02:22:54Z",
+  "created_at": "2026-12-01T02:26:29Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14172173,
+  "total_bytes": 14172545,
   "files": [
     {
       "path": ".gitignore",
@@ -814,8 +814,8 @@
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
-      "bytes": 29960,
-      "sha256": "904226348763a0f5fea3a0a9973cd90b65332eebb74809319b06a4c7621a36fa"
+      "bytes": 30332,
+      "sha256": "2f6e2666655da17462bcaa943f4afe469cb184f14cf2a7b1c1b85db749f3aefb"
     },
     {
       "path": "fixtures/bookmarks.expected.json",
