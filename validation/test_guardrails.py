@@ -1808,22 +1808,92 @@ def test_drive_skips_the_new_work_query_once_a_stop_took_effect(tmp_path, monkey
     assert calls.count('for-each-ref') == 2  # 会话前后的快照照常记录
 
 
+def slow_git(tmp_path, monkeypatch, delay):
+    """把驱动的 git 换成先等 delay 秒再执行真 git 的替身；返回读取调用记录（子命令名）的函数。"""
+    log, script = tmp_path / 'git-calls.log', tmp_path / 'slowgit'
+    script.write_text(f'#!/bin/sh\necho "$1" >> "{log}"\nsleep {delay}\nexec git "$@"\n', encoding='utf-8')
+    script.chmod(0o755)
+    monkeypatch.setattr(drive, 'GIT', str(script))
+    return lambda: log.read_text(encoding='utf-8').split() if log.exists() else []
+
+
 def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
-    """R1-03：会话之后的快照与新增提交的查询共用 SNAPSHOT_TIMEOUT_S，不是每条命令各占一份；时间用完就不再运行 git。"""
+    """R1-03：会话之后的快照与新增提交的查询共用 SNAPSHOT_TIMEOUT_S，不是每条命令各占一份；时间用完就终止并不再运行 git。"""
     root, git = drive_repo(tmp_path)
     before = drive.snapshot(root, drive.monotonic() + 20)
-    now, seen, real = [0.0], [], subprocess.run
+    calls = slow_git(tmp_path, monkeypatch, 1.5)
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 2.5)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert time.monotonic() - t0 < 3.5 and calls() == ['rev-parse', 'for-each-ref']  # 第二条在截止时间被终止
+    assert after['tips'] is None and work is None and seen_stop is None
 
-    def slow(cmd, **kw):  # 每条 git 命令花掉 15 秒
-        seen.append((cmd[1], kw['timeout']))
-        now[0] += 15
-        return real(cmd, **kw)
-    monkeypatch.setattr(drive, 'monotonic', lambda: now[0])
-    monkeypatch.setattr(drive.subprocess, 'run', slow)
-    after, work = drive.observe(root, before)
+
+def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monkeypatch):
+    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内终止，不再运行后面的查询，返回叫停原因；
+    驱动按叫停处理，STOP 随后被删也不再开一轮。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    calls = slow_git(tmp_path, monkeypatch, 5)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: 'manual' if time.monotonic() - t0 > 0.5 else None)
+    assert time.monotonic() - t0 < 2.5 and calls() == ['rev-parse']
+    assert (seen_stop, work, after['tips']) == ('manual', None, None)
     monkeypatch.undo()
-    assert seen == [('rev-parse', drive.SNAPSHOT_TIMEOUT_S), ('for-each-ref', drive.SNAPSHOT_TIMEOUT_S - 15)]
-    assert after['tips'] is not None and work is None  # 轮到 git log 时已经没有时间
+    root, git = drive_repo(tmp_path / 'b')
+    stop_file = root / drive.RUNTIME / 'STOP'
+
+    def stop_at_end(n):  # 会话正常结束的那一刻人放了 STOP
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text('', encoding='utf-8')
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 3, during=stop_at_end), checkpoint=fresh())
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert (out['reason'], out['rounds'], record['stopped'], record['new_work_files']) == ('manual', 1, 'manual', None)
+
+
+def test_new_work_is_unknown_when_a_ref_points_at_a_missing_object(tmp_path):
+    """R3-01：会话后新出现的引用指向对象库里没有的对象，快照作废，即使本地确有新提交也按没有新提交处理。"""
+    root, git = drive_repo(tmp_path)
+
+    def ghost(n):
+        commit_files(root, git, 'backend/real.py')
+        (root / '.git/refs/remotes/origin').mkdir(parents=True, exist_ok=True)
+        (root / '.git/refs/remotes/origin/ghost').write_text('1' * 40 + '\n', encoding='utf-8')
+    record = one_round(root, git, ghost)
+    assert record['after']['tips'] is None and record['new_work_files'] is None and not record['progress']
+
+
+def test_snapshot_reads_ref_names_with_unicode_line_separators(tmp_path):
+    """R3-03：合法的引用名可以含 U+2028、U+0085，不能把它当成记录边界、让整份快照作废。"""
+    root, git = drive_repo(tmp_path)
+    git('tag', 'v\u2028x')
+    git('tag', 'w\u0085y')
+    record = one_round(root, git, lambda n: commit_files(root, git, 'backend/m1.py'))
+    assert record['before']['known'] is not None and record['progress'] and record['new_work_files'] == ['backend/m1.py']
+
+
+def test_new_work_baseline_covers_every_ref_before_the_session(tmp_path):
+    """R3-04：会话前只由其他命名空间的引用（如 refs/prefetch、自定义引用）持有的提交，会话里进了本地分支也不算新提交。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'tmp')
+    commit_files(root, git, 'backend/kept.py')
+    git('update-ref', 'refs/prefetch/remotes/origin/main', 'tmp')
+    git('switch', '-q', '-')
+    git('branch', '-q', '-D', 'tmp')
+    record = one_round(root, git, lambda n: git('switch', '-q', '-c', 'agent/x', 'refs/prefetch/remotes/origin/main'))
+    assert record['new_work_files'] == [] and not record['progress']
+
+
+def test_new_work_sees_every_commit_of_the_session_not_just_the_last(tmp_path):
+    """R3-05：先提交代码、最后只提交迭代号的状态文件（常见的收尾），代码那次提交照样算进展。"""
+    root, git = drive_repo(tmp_path)
+
+    def code_then_state(n):
+        commit_files(root, git, 'backend/code.py')
+        write_state(root, iteration=99)
+        git('commit', '-q', '-am', 'state only')
+    record = one_round(root, git, code_then_state)
+    assert record['progress'] and record['new_work_files'] == ['backend/code.py']
 
 
 def test_drive_stops_when_the_same_blocker_repeats_without_progress(tmp_path):
