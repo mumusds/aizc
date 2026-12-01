@@ -1,11 +1,11 @@
-"""Request and response bodies of the auth and token operations, mirroring contracts/openapi.yaml.
+"""Request and response bodies of the served operations, mirroring contracts/openapi.yaml.
 
 tests/contract compares each model with its contract schema (fields, required, lengths, enums), and the API tests
 validate every response body against the contract.
 """
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
@@ -105,3 +105,69 @@ class TokenCreated(Body):
 
 class Tokens(Body):
     items: list[TokenInfo]
+
+
+Location = Literal["remote", "host", "connector"]
+ModelRole = Literal["generation", "embedding", "rerank"]
+RemoteContentPolicy = Literal["disabled", "public_only", "explicit_per_resource"]
+# The contract writes this as type [string, null] with null among the enum values.
+OutputLocale = Annotated[Literal["zh-CN", "en", None], Field(json_schema_extra={"type": ["string", "null"]})]
+# JSON parsing lets NaN and Infinity through, and PostgreSQL's numeric would store NaN despite CHECK (>= 0).
+Budget = Annotated[float | None, Field(ge=0, allow_inf_nan=False)]
+
+
+class Routing(Body):
+    generation_public: UUID | None
+    generation_private: UUID | None
+    embedding: UUID | None
+    rerank: UUID | None
+
+
+class AIProvider(Body):
+    id: UUID
+    name: str = Field(min_length=1, max_length=100)
+    location: Location
+    role: ModelRole
+    provider_type: str = Field(min_length=1, max_length=50)
+    base_url: str = Field(min_length=0, max_length=2000)
+    model_name: str = Field(min_length=1, max_length=200)
+    connector_id: UUID | None
+    enabled: bool
+    api_key_configured: bool
+    healthy: bool | None
+    last_checked_at: datetime | None
+
+
+class AIProviderWrite(Body):
+    id: UUID | None = None  # absent: a new entry; present: an entry of this workspace to replace
+    name: str = Field(min_length=1, max_length=100)
+    location: Location
+    role: ModelRole
+    provider_type: str = Field(min_length=1, max_length=50)
+    base_url: str = Field(default="", min_length=0, max_length=2000)
+    model_name: str = Field(min_length=1, max_length=200)
+    connector_id: UUID | None = None
+    enabled: bool
+    api_key: str | None = None
+
+
+class AISettings(Body):
+    enabled: bool
+    remote_content_policy: RemoteContentPolicy
+    daily_budget: Budget
+    embedding_dimension: Literal[1024]
+    output_locale: OutputLocale
+    routing: Routing
+    providers: list[AIProvider] = Field(max_length=20)
+
+
+class AISettingsWrite(Body):
+    """Replaces the settings as a whole: providers is the complete list of the workspace's model entries."""
+
+    enabled: bool
+    remote_content_policy: RemoteContentPolicy
+    daily_budget: Budget
+    embedding_dimension: Literal[1024]
+    output_locale: OutputLocale
+    routing: Routing
+    providers: list[AIProviderWrite] = Field(max_length=20)

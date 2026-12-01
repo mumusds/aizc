@@ -7,6 +7,7 @@ Unknown keys are rejected so that a typo cannot silently drop a setting.
 import json
 import os
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -35,6 +36,18 @@ class MigratorConfig(BaseModel):
     _database_url = field_validator("database_url")(_check_database_url)
 
 
+class HostModel(BaseModel):
+    """A model served on this cloud host (location=host). Workspaces may pick, enable and route these entries but
+    cannot add or alter one (ADR-028 point 5): setAISettings refuses a host entry that matches none of them."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base_url: str = Field(min_length=1, max_length=2000)
+    provider_type: str = Field(min_length=1, max_length=50)
+    role: Literal["generation", "embedding", "rerank"]
+    model_name: str = Field(min_length=1, max_length=200)
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -44,6 +57,8 @@ class AppConfig(BaseModel):
     public_origin: str
     # One-time secret for creating the first administrator; useless once a user exists.
     bootstrap_secret: str | None = Field(default=None, min_length=32, max_length=256)
+    # Models deployed on this host for embedding, rerank and private generation (D14, D15, ADR-028).
+    host_models: tuple[HostModel, ...] = ()
 
     _database_url = field_validator("database_url")(_check_database_url)
 
