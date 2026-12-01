@@ -176,8 +176,8 @@ def test_a_queued_call_is_decided_again_when_it_is_sent(
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
     """Point 7, second item: the same queued call reaches the model (positive control), then gets nothing once only
-    the workspace's enabled is turned off, or only its model entry is switched off. Embedding on this host goes on
-    while generation is off (point 3)."""
+    the workspace's enabled is turned off, only the instance's allow_remote_providers, or only its model entry is
+    switched off. Embedding on this host goes on while generation is off (point 3)."""
     account = make_account()
     settings(live_db, account)
     remote, local = recorders(), recorders()
@@ -190,6 +190,11 @@ def test_a_queued_call_is_decided_again_when_it_is_sent(
     assert refused(engine, config, queued) == "workspace_ai_disabled"
     assert send(engine, config, call(account, embedding), timeout=5).status == 200
     settings(live_db, account)
+    with live_db.admin() as su:
+        su.execute("UPDATE instance_settings SET value = 'false' WHERE key = 'allow_remote_providers'")
+    assert refused(engine, config, queued) == "instance_remote_disabled"
+    with live_db.admin() as su:
+        su.execute("UPDATE instance_settings SET value = 'true' WHERE key = 'allow_remote_providers'")
     switch_off(live_db, to_remote)
     assert refused(engine, config, queued) == "entry_disabled"
     assert len(remote.requests) == len(local.requests) == 1
