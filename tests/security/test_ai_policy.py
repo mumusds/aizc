@@ -1,0 +1,199 @@
+"""Effective ai_policy and the egress decision (docs/12 section 3; ADR-028 points 3 and 4), on the live database as
+the runtime role inside a workspace context, the way the egress reads them.
+
+The recording-endpoint acceptance of ADR-028 point 7 runs through the egress itself, which comes with the next slice
+of T018; this file pins the rules one by one.
+"""
+
+import json
+import secrets
+import uuid
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+from conftest import Account, LiveDatabase
+from sqlalchemy import Engine
+
+from app.ai.policy import FACTORY_DEFAULTS, Effective, effective_policies, instance_allows_remote, refusal
+from app.config import AppConfig
+from app.db import create_db_engine, set_context
+from app.security.passwords import hash_password
+
+TYPES = tuple(FACTORY_DEFAULTS)
+
+
+@pytest.fixture
+def engine(live_config: AppConfig) -> Iterator[Engine]:
+    engine = create_db_engine(live_config.database_url, pool_size=2)
+    yield engine
+    engine.dispose()
+
+
+def add_member(live_db: LiveDatabase, account: Account) -> uuid.UUID:
+    """Another user with the member role in the account's workspace."""
+    with live_db.admin() as su:
+        row = su.execute(
+            "INSERT INTO users(username, password_hash) VALUES (%s, %s) RETURNING id",
+            (f"member-{uuid.uuid4().hex[:8]}", hash_password(secrets.token_urlsafe(18))),
+        ).fetchone()
+        assert row is not None
+        su.execute("INSERT INTO memberships VALUES (%s, %s, 'member')", (account.workspace_id, row[0]))
+    return uuid.UUID(str(row[0]))
+
+
+def prefer(live_db: LiveDatabase, workspace_id: uuid.UUID, user_id: uuid.UUID, **by_type: str) -> None:
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)"
+            " ON CONFLICT (workspace_id, user_id) DO UPDATE SET default_ai_policy = EXCLUDED.default_ai_policy",
+            (workspace_id, user_id, json.dumps(by_type)),
+        )
+
+
+def add_resource(live_db: LiveDatabase, account: Account, kind: str, ai_policy: str = "inherit") -> uuid.UUID:
+    with live_db.admin() as su:
+        row = su.execute(
+            "INSERT INTO resources(workspace_id, type, title, source_kind, ai_policy)"
+            " VALUES (%s, %s, 'synthetic', 'manual', %s) RETURNING id",
+            (account.workspace_id, kind, "disabled" if kind == "secret" else ai_policy),
+        ).fetchone()
+    assert row is not None
+    return uuid.UUID(str(row[0]))
+
+
+def effective(engine: Engine, account: Account, *ids: uuid.UUID) -> dict[uuid.UUID, Effective]:
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+        return effective_policies(conn, account.workspace_id, ids)
+
+
+def test_factory_defaults_apply_when_nobody_set_a_preference(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    ids = {kind: add_resource(live_db, account, kind) for kind in TYPES}
+    got = effective(engine, account, *ids.values())
+    assert {kind: got[i].policy for kind, i in ids.items()} == FACTORY_DEFAULTS
+    assert [kind for kind, i in ids.items() if got[i].explicit] == ["secret"]
+    assert [kind for kind, i in ids.items() if got[i].secret] == ["secret"]
+
+
+def test_the_resource_setting_wins_over_preferences_and_defaults(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    prefer(live_db, account.workspace_id, account.user_id, note="disabled", article="disabled")
+    note = add_resource(live_db, account, "note", "remote_allowed")
+    article = add_resource(live_db, account, "article", "local_only")
+    got = effective(engine, account, note, article)
+    assert got[note] == Effective("remote_allowed", explicit=True, secret=False)
+    assert got[article] == Effective("local_only", explicit=True, secret=False)
+
+
+def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    member = add_member(live_db, account)
+    article, document, image = (add_resource(live_db, account, kind) for kind in ("article", "document", "image"))
+    before = effective(engine, account, article)[article]
+    assert before == Effective("remote_allowed", explicit=False, secret=False)
+    # Only the member tightens articles: the owner's own call sees it too.
+    prefer(live_db, account.workspace_id, member, article="local_only")
+    # Only the owner loosens documents: the member without a preference counts with the factory local_only.
+    prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed", image="remote_allowed")
+    prefer(live_db, account.workspace_id, member, article="local_only", image="disabled")
+    got = effective(engine, account, article, document, image)
+    assert [got[i].policy for i in (article, document, image)] == ["local_only", "local_only", "disabled"]
+    # Control: once every member loosens documents, the inherited value follows.
+    prefer(live_db, account.workspace_id, member, article="local_only", image="disabled", document="remote_allowed")
+    assert effective(engine, account, document)[document].policy == "remote_allowed"
+
+
+def test_an_unknown_preference_value_counts_as_disabled(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    prefer(live_db, account.workspace_id, account.user_id, article="everywhere")
+    article = add_resource(live_db, account, "article")
+    assert effective(engine, account, article)[article].policy == "disabled"
+
+
+def test_resources_of_another_workspace_are_not_read(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    owner, other = make_account(), make_account()
+    theirs = add_resource(live_db, other, "article")
+    mine = add_resource(live_db, owner, "article")
+    assert set(effective(engine, owner, mine, theirs)) == {mine}
+
+
+@pytest.mark.parametrize(("stored", "expected"), [(None, False), (False, False), (True, True), ("true", False)])
+def test_remote_providers_are_allowed_only_once_the_instance_says_so(
+    stored: Any, expected: bool, engine: Engine, live_db: LiveDatabase
+) -> None:
+    with live_db.admin() as su:
+        su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+        if stored is not None:
+            su.execute(
+                "INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', %s)", (json.dumps(stored),)
+            )
+    try:
+        with engine.begin() as conn:
+            assert instance_allows_remote(conn) is expected
+    finally:
+        with live_db.admin() as su:
+            su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+
+
+EXPLICIT = Effective("remote_allowed", explicit=True, secret=False)
+INHERITED = Effective("remote_allowed", explicit=False, secret=False)
+LOCAL = Effective("local_only", explicit=False, secret=False)
+DISABLED = Effective("disabled", explicit=True, secret=False)
+SECRET = Effective("disabled", explicit=True, secret=True)
+
+
+def decide(contents: list[Effective], location: str, role: str = "generation", **switches: Any) -> str | None:
+    return refusal(
+        contents,
+        location=location,
+        role=role,
+        remote_content_policy=switches.get("mode", "public_only"),
+        remote_providers_allowed=switches.get("instance", True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "contents", "expected"),
+    [
+        ("public_only", [EXPLICIT, INHERITED], None),
+        ("explicit_per_resource", [EXPLICIT], None),
+        ("explicit_per_resource", [EXPLICIT, INHERITED], "policy_forbids_remote"),  # a default is not consent
+        ("public_only", [EXPLICIT, LOCAL], "policy_forbids_remote"),
+        ("disabled", [EXPLICIT], "workspace_remote_disabled"),
+        ("public_only", [EXPLICIT, DISABLED], "policy_disabled"),
+    ],
+)
+def test_what_may_go_to_a_remote_model(mode: str, contents: list[Effective], expected: str | None) -> None:
+    assert decide(contents, "remote", mode=mode) == expected
+
+
+@pytest.mark.parametrize("mode", ["public_only", "explicit_per_resource"])
+def test_the_instance_switch_overrides_every_workspace(mode: str) -> None:
+    assert decide([EXPLICIT], "remote", mode=mode, instance=False) == "instance_remote_disabled"
+
+
+@pytest.mark.parametrize("location", ["host", "connector"])
+def test_local_generation_takes_local_only_content_but_never_disabled_content(location: str) -> None:
+    assert decide([EXPLICIT, INHERITED, LOCAL], location, mode="disabled", instance=False) is None
+    assert decide([LOCAL, DISABLED], location) == "policy_disabled"
+    assert decide([SECRET], location) == "policy_disabled"
+
+
+@pytest.mark.parametrize("role", ["embedding", "rerank"])
+def test_embedding_and_rerank_stay_on_this_host_and_skip_secrets(role: str) -> None:
+    assert decide([LOCAL, DISABLED], "host", role, mode="disabled", instance=False) is None
+    assert decide([SECRET], "host", role) == "secret"
+    assert decide([EXPLICIT], "remote", role) == "location_not_allowed"
+    assert decide([EXPLICIT], "connector", role) == "location_not_allowed"
