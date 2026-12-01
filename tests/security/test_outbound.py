@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler
-from ipaddress import IPv4Network
+from ipaddress import IPv4Network, IPv6Network
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ import pytest
 
 from app.ai import outbound
 from app.ai.outbound import Refused, Reply, Target, Unavailable
-from app.config import AppConfig, HostModel
+from app.config import AppConfig, HostModel, RecordingEndpoint
 
 OPENSSL = shutil.which("openssl") or ""
 PAYLOAD = {"model": "m", "messages": [{"role": "user", "content": "synthetic public text"}]}
@@ -148,6 +148,11 @@ def config(offline_config: AppConfig, **changes: Any) -> AppConfig:
     return offline_config.model_copy(update={"host_networks": (LOOPBACK,)} | changes)
 
 
+def allow(*endpoints: Recorder, ip: str = "127.0.0.1") -> tuple[RecordingEndpoint, ...]:
+    """egress_test_allow listing exactly these recording endpoints."""
+    return tuple(RecordingEndpoint(ip=ip, port=endpoint.port) for endpoint in endpoints)  # type: ignore[arg-type]
+
+
 def host_model(base_url: str, model_name: str = "g") -> HostModel:
     return HostModel(base_url=base_url, provider_type="ollama", role="generation", model_name=model_name)
 
@@ -237,7 +242,7 @@ def test_a_remote_entry_at_a_private_or_loopback_address_gets_nothing(
             post(config(offline_config), target(url, "remote"))
     assert endpoint.requests == []
     # Control: listed in egress_test_allow, the same endpoint receives the request.
-    allowed = config(offline_config, egress_test_allow=(IPv4Network(f"{private}/32"),))
+    allowed = config(offline_config, egress_test_allow=allow(endpoint, ip=private))
     post(allowed, target(f"http://llm.example.test:{endpoint.port}/v1", "remote"))
     assert len(endpoint.requests) == 1
 
@@ -251,7 +256,7 @@ def test_tls_checks_the_certificate_against_the_name_while_connecting_to_the_che
     cert, _ = certificate
     endpoint = recorders(tls=certificate)
     outside = recorders(OTHER_LOOPBACK, endpoint.port, tls=certificate)  # same name and certificate, not allowed
-    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
     trusting = ssl.create_default_context(cafile=str(cert))
     dns["models.test"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
     assert post(cfg, target(f"https://models.test:{endpoint.port}/v1", "remote"), tls=trusting).status == 200
@@ -275,7 +280,7 @@ def test_addresses_that_are_not_plain_urls_are_refused(
     base_url: str, path: str, offline_config: AppConfig, recorders: Callable[..., Recorder]
 ) -> None:
     endpoint = recorders()
-    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
     with pytest.raises(Refused, match="bad_url"):
         outbound.post_json(cfg, target(base_url.format(port=endpoint.port), "remote"), path, PAYLOAD, timeout=5)
     assert endpoint.requests == []
@@ -284,7 +289,7 @@ def test_addresses_that_are_not_plain_urls_are_refused(
 def test_a_connector_entry_is_never_connected_to(offline_config: AppConfig, recorders: Callable[..., Recorder]) -> None:
     endpoint = recorders()
     url = f"http://127.0.0.1:{endpoint.port}/v1"
-    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
     with pytest.raises(Refused, match="not_a_direct_target"):
         post(cfg, target(url, "connector"))
     assert endpoint.requests == []
@@ -342,3 +347,80 @@ def test_the_timeout_bounds_the_whole_exchange(offline_config: AppConfig, record
 )  # fmt: skip
 def test_which_addresses_count_as_public(address: str, public: bool) -> None:
     assert outbound.is_public(ipaddress.ip_address(address)) is public
+
+
+def test_a_listed_recording_endpoint_lets_through_only_its_own_port(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    """R2-01: the test exception is the endpoint's address and port, not every service on that address."""
+    listed, other = recorders(), recorders()
+    cfg = config(offline_config, egress_test_allow=allow(listed))
+    with pytest.raises(Refused, match="address_not_allowed"):
+        post(cfg, target(f"http://127.0.0.1:{other.port}/v1", "remote"))
+    post(cfg, target(f"http://127.0.0.1:{listed.port}/v1", "remote"))
+    assert (len(listed.requests), len(other.requests)) == (1, 0)
+
+
+def test_time_spent_connecting_is_not_given_again_to_the_next_address(
+    offline_config: AppConfig,
+    recorders: Callable[..., Recorder],
+    dns: dict[str, list[list[str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-02: one deadline from before the lookup; once a slow first address has used it up, the second address,
+    reachable, receives nothing. Control: with time left, the second address gets the request."""
+    local = recorders()
+    url = f"http://models.internal:{local.port}/v1"
+    dns["models.internal"] = [[OTHER_LOOPBACK, "127.0.0.1"]]
+    cfg = config(offline_config, host_models=(host_model(url),), host_networks=(IPv4Network("127.0.0.0/8"),))
+    stall: list[float | None] = [None]  # None: the whole time the socket is given
+
+    class SlowFirst(socket.socket):
+        def connect(self, address: Any) -> None:
+            if address[0] == OTHER_LOOPBACK:
+                time.sleep(stall[0] if stall[0] is not None else (self.gettimeout() or 0))
+                raise TimeoutError("timed out")
+            super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", SlowFirst)
+    with pytest.raises(Unavailable, match="timed_out"):
+        outbound.post_json(cfg, target(url), "/chat/completions", PAYLOAD, timeout=1)
+    assert local.requests == []
+    stall[0] = 0.2
+    assert outbound.post_json(cfg, target(url), "/chat/completions", PAYLOAD, timeout=5).status == 200
+    assert len(local.requests) == 1
+
+
+def test_ipv6_answers_keep_their_scope_and_are_connected_exactly_as_resolved(
+    offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-03: the same link-local address on two interfaces is two candidates, each connected with its scope id."""
+    answers = [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1", 8080, 0, scope)) for scope in (1, 2)
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
+    tried: list[Any] = []
+
+    class Refusing(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "socket", Refusing)
+    url = "http://models.internal:8080/v1"
+    cfg = config(offline_config, host_models=(host_model(url),), host_networks=(IPv6Network("fe80::/10"),))
+    with pytest.raises(Unavailable, match="connection_failed"):
+        post(cfg, target(url))
+    assert tried == [("fe80::1", 8080, 0, 1), ("fe80::1", 8080, 0, 2)]
+
+
+def test_a_path_with_non_ascii_characters_is_sent_percent_encoded(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    """R2-04: http.client writes the request line as ASCII; the path goes out as UTF-8 percent-encoding, and a path
+    already encoded is left as it is."""
+    endpoint = recorders()
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    for base in (f"http://127.0.0.1:{endpoint.port}/模型", f"http://127.0.0.1:{endpoint.port}/%E6%A8%A1%E5%9E%8B"):
+        post(cfg, target(base, "remote"))
+    assert [path for path, _ in endpoint.requests] == ["/%E6%A8%A1%E5%9E%8B/chat/completions"] * 2

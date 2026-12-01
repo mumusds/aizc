@@ -8,15 +8,19 @@ section 2). Only the egress module calls this; policy has been decided before.
   from the global unicast block 2000::/3, global there and not embedding a non-public IPv4 address (6to4, Teredo).
   Loopback, private, shared, reserved, site-local, link-local (cloud metadata included), unspecified and the
   IPv4-mapped, -compatible and NAT64 forms all fail this.
-  Addresses in egress_test_allow are let through; that list is empty except for recording endpoints in development
-  and tests.
+  The address and port of a recording endpoint in egress_test_allow are let through; that list is empty except in
+  development and tests.
 - A connector entry is never connected to: its requests go through the connector queue (docs/34).
 
-The name is resolved once, every address is checked, and the connection goes to the checked addresses in order until
-one accepts (no second lookup, so a rebinding name cannot swap the address); the request is written only after that.
-TLS still verifies the certificate against the name. Redirects are not followed and no proxy from the environment is
-used. `timeout` bounds the whole exchange: when it runs out the socket is shut down, so a peer that trickles bytes
-cannot hold the caller longer.
+The name is resolved once, every address is checked, and the connection goes to the checked addresses (each exactly as
+resolved, IPv6 scope included) in order until one accepts; no second lookup, so a rebinding name cannot swap the
+address. TLS still verifies the certificate against the name. Redirects are not followed and no proxy from the
+environment is used. Non-ASCII characters of the path are sent percent-encoded as UTF-8.
+
+`timeout` starts before the lookup. The system resolver is not interrupted, but the time it takes is gone. Every
+connection attempt and the TLS handshake take only what is left; nothing is written once it runs out; after the
+request is written, a timer shuts the socket down when it runs out, so a peer that trickles bytes cannot hold the
+caller longer.
 """
 
 import contextlib
@@ -26,10 +30,11 @@ import json
 import socket
 import ssl
 import threading
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from app.config import AppConfig
 
@@ -80,56 +85,84 @@ def is_public(ip: IPAddress) -> bool:
     return ip in GLOBAL_UNICAST and (inner is None or is_public(inner))
 
 
-def resolve(host: str, port: int) -> list[IPAddress]:
+@dataclass(frozen=True)
+class Candidate:
+    """One answer of the lookup: the address to check, and the socket address to connect to exactly as resolved."""
+
+    ip: IPAddress
+    family: int
+    sockaddr: tuple[Any, ...]  # an IPv6 one carries its flow info and scope id
+
+
+def resolve(host: str, port: int) -> list[Candidate]:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
         raise Refused("unresolvable") from None
-    # sockaddr[0] of an IPv6 link-local address may carry a %scope suffix.
-    return [ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]) for info in infos]
+    # sockaddr[0] of an IPv6 link-local address may carry a %scope suffix; the scope id stays in sockaddr.
+    return [
+        Candidate(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]), info[0], tuple(info[4])) for info in infos
+    ]
 
 
 def _within(ip: IPAddress, networks: Iterable[IPNetwork]) -> bool:
     return any(ip.version == net.version and ip in net for net in networks)
 
 
-def _address_allowed(config: AppConfig, target: Target, ip: IPAddress) -> bool:
+def _address_allowed(config: AppConfig, target: Target, ip: IPAddress, port: int) -> bool:
     if target.location == "host":
         return _within(ip, config.host_networks)
-    return is_public(ip) or _within(ip, config.egress_test_allow)
+    return is_public(ip) or any(ep.ip == ip and ep.port == port for ep in config.egress_test_allow)
 
 
-def _connect(addresses: list[str], port: int, timeout: float | None) -> socket.socket:
-    """A TCP connection to the first checked address that accepts; nothing has been sent yet."""
-    for address in addresses:
+def _left(end: float) -> float:
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out before anything was written")
+    return left
+
+
+def _connect(candidates: list[Candidate], end: float) -> socket.socket:
+    """A TCP connection to the first checked candidate that accepts within the time left; nothing is sent yet."""
+    for candidate in candidates:
+        left = _left(end)
+        sock = socket.socket(candidate.family, socket.SOCK_STREAM)
+        sock.settimeout(left)
         try:
-            return socket.create_connection((address, port), timeout)
+            sock.connect(candidate.sockaddr)
         except OSError:
+            sock.close()
             continue
+        return sock
     raise OSError("no checked address accepted the connection")
 
 
 # `pinned` keeps the socket: http.client clears `sock` once a Connection: close response takes the socket over.
 class _PinnedHTTP(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, addresses: list[str], timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout)
-        self._addresses = addresses
+    def __init__(self, host: str, port: int, candidates: list[Candidate], end: float) -> None:
+        super().__init__(host, port)
+        self._candidates, self._end = candidates, end
         self.pinned: socket.socket | None = None
 
     def connect(self) -> None:
-        self.sock = self.pinned = _connect(self._addresses, self.port, self.timeout)
+        self.sock = self.pinned = _connect(self._candidates, self._end)
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, host: str, port: int, addresses: list[str], timeout: float, context: ssl.SSLContext) -> None:
-        super().__init__(host, port, timeout=timeout, context=context)
-        self._addresses = addresses
+    def __init__(self, host: str, port: int, candidates: list[Candidate], end: float, context: ssl.SSLContext) -> None:
+        super().__init__(host, port, context=context)
+        self._candidates, self._end = candidates, end
         self._tls = context
         self.pinned: socket.socket | None = None
 
     def connect(self) -> None:
-        raw = _connect(self._addresses, self.port, self.timeout)
-        self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host)
+        raw = _connect(self._candidates, self._end)
+        try:
+            raw.settimeout(_left(self._end))  # the handshake gets only what is left
+            self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
 
 
 class _Deadline:
@@ -175,7 +208,8 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
         raise Refused("bad_url") from None
     if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
         raise Refused("bad_url")
-    return parts.scheme, parts.hostname, port, parts.path
+    # http.client writes the request line as ASCII; existing %-escapes are kept.
+    return parts.scheme, parts.hostname, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
 
 
 def post_json(
@@ -190,18 +224,24 @@ def post_json(
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails."""
+    end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
-    addresses = resolve(host, port)
-    if not addresses or not all(_address_allowed(config, target, ip) for ip in addresses):
+    candidates = resolve(host, port)
+    if not candidates or not all(_address_allowed(config, target, c.ip, port) for c in candidates):
         raise Refused("address_not_allowed")
-    checked = list(dict.fromkeys(str(ip) for ip in addresses))
+    checked = list(dict.fromkeys(candidates))
     conn: _PinnedHTTP | _PinnedHTTPS = (
-        _PinnedHTTPS(host, port, checked, timeout, tls or ssl.create_default_context())
+        _PinnedHTTPS(host, port, checked, end, tls or ssl.create_default_context())
         if scheme == "https"
-        else _PinnedHTTP(host, port, checked, timeout)
+        else _PinnedHTTP(host, port, checked, end)
     )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    deadline = _Deadline(conn, timeout)
+    try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
+        conn.connect()
+        deadline = _Deadline(conn, _left(end))
+    except OSError:  # TimeoutError and ssl errors included; nothing has been written
+        conn.close()
+        raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed") from None
     try:
         with deadline:
             conn.request(

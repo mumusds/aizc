@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyNetwork, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, IPvAnyNetwork, ValidationError, field_validator
 
 from app.logsafe import SafeMessage
 
@@ -49,6 +49,16 @@ class HostModel(BaseModel):
     model_name: str = Field(min_length=1, max_length=200)
 
 
+class RecordingEndpoint(BaseModel):
+    """A recording endpoint a remote entry may reach although its address is not public, for development and tests
+    only (ADR-028 point 6). Exact address and port, so other services on the same address stay out of reach."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ip: IPvAnyAddress
+    port: int = Field(ge=1, le=65535)
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -62,9 +72,9 @@ class AppConfig(BaseModel):
     host_models: tuple[HostModel, ...] = ()
     # Where host models may be connected to: loopback and the model containers' network (ADR-028 point 6).
     host_networks: tuple[IPvAnyNetwork, ...] = (IPv4Network("127.0.0.0/8"), IPv6Network("::1/128"))
-    # Non-public addresses remote entries may reach anyway. Empty in production; only for recording endpoints in
-    # development and tests (ADR-028 point 6).
-    egress_test_allow: tuple[IPvAnyNetwork, ...] = ()
+    # Recording endpoints remote entries may reach although not public. Empty in production; only for development
+    # and tests (ADR-028 point 6).
+    egress_test_allow: tuple[RecordingEndpoint, ...] = ()
 
     _database_url = field_validator("database_url")(_check_database_url)
 
