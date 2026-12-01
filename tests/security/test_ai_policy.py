@@ -13,9 +13,16 @@ from typing import Any
 
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 
-from app.ai.policy import FACTORY_DEFAULTS, Effective, effective_policies, instance_allows_remote, refusal
+from app.ai.policy import (
+    FACTORY_DEFAULTS,
+    Effective,
+    ResourceNotFound,
+    effective_policies,
+    instance_allows_remote,
+    refusal,
+)
 from app.config import AppConfig
 from app.db import create_db_engine, set_context
 from app.security.passwords import hash_password
@@ -42,7 +49,7 @@ def add_member(live_db: LiveDatabase, account: Account) -> uuid.UUID:
     return uuid.UUID(str(row[0]))
 
 
-def prefer(live_db: LiveDatabase, workspace_id: uuid.UUID, user_id: uuid.UUID, **by_type: str) -> None:
+def prefer(live_db: LiveDatabase, workspace_id: uuid.UUID, user_id: uuid.UUID, **by_type: Any) -> None:
     with live_db.admin() as su:
         su.execute(
             "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)"
@@ -99,10 +106,10 @@ def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
     article, document, image = (add_resource(live_db, account, kind) for kind in ("article", "document", "image"))
     before = effective(engine, account, article)[article]
     assert before == Effective("remote_allowed", explicit=False, secret=False)
-    # Only the member tightens articles: the owner's own call sees it too.
-    prefer(live_db, account.workspace_id, member, article="local_only")
-    # Only the owner loosens documents: the member without a preference counts with the factory local_only.
+    # Only the owner loosens documents: the member, without any preference row, counts with the factory local_only.
     prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed", image="remote_allowed")
+    assert effective(engine, account, document)[document].policy == "local_only"
+    # Only the member tightens articles: the owner's own call sees it too.
     prefer(live_db, account.workspace_id, member, article="local_only", image="disabled")
     got = effective(engine, account, article, document, image)
     assert [got[i].policy for i in (article, document, image)] == ["local_only", "local_only", "disabled"]
@@ -111,22 +118,47 @@ def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
     assert effective(engine, account, document)[document].policy == "remote_allowed"
 
 
-def test_an_unknown_preference_value_counts_as_disabled(
-    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+@pytest.mark.parametrize("value", ["everywhere", None, [], {}, ["remote_allowed"], 1])
+def test_a_preference_value_other_than_a_policy_counts_as_disabled(
+    value: Any, engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
 ) -> None:
     account = make_account()
-    prefer(live_db, account.workspace_id, account.user_id, article="everywhere")
+    prefer(live_db, account.workspace_id, account.user_id, article=value)
     article = add_resource(live_db, account, "article")
     assert effective(engine, account, article)[article].policy == "disabled"
 
 
-def test_resources_of_another_workspace_are_not_read(
+def test_a_call_with_a_resource_the_workspace_does_not_have_is_refused_whole(
     engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
 ) -> None:
     owner, other = make_account(), make_account()
     theirs = add_resource(live_db, other, "article")
     mine = add_resource(live_db, owner, "article")
-    assert set(effective(engine, owner, mine, theirs)) == {mine}
+    assert set(effective(engine, owner, mine)) == {mine}
+    for ids in ((mine, theirs), (theirs,), (mine, uuid.uuid4())):
+        with pytest.raises(ResourceNotFound):
+            effective(engine, owner, *ids)
+
+
+def test_resources_and_preferences_are_read_by_one_statement(
+    engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """One statement reads one snapshot: a resource tightened and then a preference loosened by others in between
+    two reads could otherwise combine into a policy that never held."""
+    account = make_account()
+    article = add_resource(live_db, account, "article")
+    seen: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "resources" in statement or "user_settings" in statement:
+            seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        effective(engine, account, article)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize(("stored", "expected"), [(None, False), (False, False), (True, True), ("true", False)])

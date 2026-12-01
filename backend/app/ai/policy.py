@@ -16,10 +16,19 @@ Whether content may go to a target is decided by `refusal`, which the egress ask
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import Connection, text
+
+# One statement, so the resources and the members' preferences come from one snapshot: two statements could pair a
+# resource still on inherit with a preference loosened after the resource itself was tightened.
+READ_POLICIES = """
+    SELECT r.id, r.type, r.ai_policy,
+           (SELECT json_agg(s.default_ai_policy) FROM memberships m
+            LEFT JOIN user_settings s ON s.workspace_id = m.workspace_id AND s.user_id = m.user_id
+            WHERE m.workspace_id = :ws) AS preferences
+    FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(:ids)"""
 
 Policy = Literal["remote_allowed", "local_only", "disabled"]
 STRICTNESS: Mapping[str, int] = {"remote_allowed": 0, "local_only": 1, "disabled": 2}
@@ -35,6 +44,10 @@ FACTORY_DEFAULTS: Mapping[str, Policy] = {
 }
 
 
+class ResourceNotFound(LookupError):
+    """A resource of the call is not one of the workspace's; the whole call is refused."""
+
+
 @dataclass(frozen=True)
 class Effective:
     policy: Policy
@@ -47,31 +60,22 @@ def _strictest(values: Iterable[Policy]) -> Policy:
 
 
 def _preference(prefs: Any, resource_type: str) -> Policy:
-    """A member's default for the type. An unknown value (the API never writes one) counts as disabled."""
-    value = prefs.get(resource_type) if isinstance(prefs, dict) else None
-    if value is None:
+    """A member's default for the type: the factory default without a preference row or without the type; any value
+    other than the three policies (the API never writes one; JSON null, arrays and objects included) is disabled."""
+    if prefs is None or resource_type not in prefs:
         return FACTORY_DEFAULTS[resource_type]
-    return value if value in STRICTNESS else "disabled"
+    value = prefs[resource_type]
+    return cast(Policy, value) if isinstance(value, str) and value in STRICTNESS else "disabled"
 
 
 def effective_policies(conn: Connection, ws: UUID, resource_ids: Sequence[UUID]) -> dict[UUID, Effective]:
-    """Effective policies of the workspace's resources among `resource_ids`; ids of other workspaces are absent."""
-    resources = conn.execute(
-        text("SELECT id, type, ai_policy FROM resources WHERE workspace_id = :ws AND id = ANY(:ids)"),
-        {"ws": ws, "ids": list(resource_ids)},
-    ).all()
-    members = (
-        conn.execute(
-            text(
-                """SELECT s.default_ai_policy FROM memberships m
-               LEFT JOIN user_settings s ON s.workspace_id = m.workspace_id AND s.user_id = m.user_id
-               WHERE m.workspace_id = :ws"""
-            ),
-            {"ws": ws},
-        )
-        .scalars()
-        .all()
-    )
+    """Effective policies of the resources whose content a call carries. Raises ResourceNotFound when any of them is
+    not a resource of the workspace, rather than leaving it out of the decision; the error does not say which, nor
+    whether it exists elsewhere. No ids means no resource content (a synthetic probe, say)."""
+    wanted = set(resource_ids)
+    resources = conn.execute(text(READ_POLICIES), {"ws": ws, "ids": list(wanted)}).all()
+    if {r.id for r in resources} != wanted:
+        raise ResourceNotFound
     out = {}
     for r in resources:
         if r.type == "secret":
@@ -79,7 +83,8 @@ def effective_policies(conn: Connection, ws: UUID, resource_ids: Sequence[UUID])
         elif r.ai_policy != "inherit":
             out[r.id] = Effective(r.ai_policy, explicit=True, secret=False)
         else:
-            inherited = _strictest([_preference(prefs, r.type) for prefs in members] or [FACTORY_DEFAULTS[r.type]])
+            members = r.preferences or [None]  # json_agg gives one null per member without a preference row
+            inherited = _strictest([_preference(prefs, r.type) for prefs in members])
             out[r.id] = Effective(inherited, explicit=False, secret=False)
     return out
 
