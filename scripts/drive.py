@@ -59,12 +59,13 @@ RESUME_PROMPT = ('读取 AGENTS.md、goal.md、.ai/state.json、.ai/checkpoints.
 CONTINUE, STOP, DONE = 0, 2, 3
 DECISIONS = {'continue': CONTINUE, 'stop': STOP, 'done': DONE}
 CHECKPOINT_TIMEOUT_S = 300.0
-SNAPSHOT_TIMEOUT_S = 20.0
+SNAPSHOT_TIMEOUT_S = 20.0  # 一次快照（会话之后连同新增提交的查询）的全部 git 命令共用这么长时间（ADR-029 R1-03）
 KILL_WAIT_S = 10.0
 POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
 TURNS_PER_ITERATION = 25  # 一个迭代（goal.md 的一整轮开发循环）给会话的工具调用步数（ADR-029）
 ROUTINE_FILES = frozenset({'.ai/state.json'})  # 只改这些文件的提交是例行更新，不算进展（R2-02、ADR-029）
+monotonic = time.monotonic  # git 查询的截止时间按真实时间；单独取出，测试可以替换
 TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
@@ -127,21 +128,31 @@ def verified_budget(root: Path, digest: str | None) -> Budget:
     return parse_budget(auth.get('budget'))
 
 
-def git_out(root: Path, *args: str) -> str | None:
+def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None) -> bytes | None:
+    """按共用的截止时间（monotonic）运行一条 git 命令；没时间了、出错、超时都返回 None（ADR-029 R1-03）。"""
+    left = deadline - monotonic()
+    if left <= 0:
+        return None
     try:
-        proc = subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, timeout=SNAPSHOT_TIMEOUT_S)
+        proc = subprocess.run(['git', *args], cwd=root, input=stdin, capture_output=True, timeout=left)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout if proc.returncode == 0 else None
 
 
-def snapshot(root: Path) -> dict:
-    """进展看 last_verified_commit、completed_tasks 与本地分支上新增的提交（tips 是会话前后各分支与 HEAD 的提交，
-    ADR-029）；HEAD 与状态文件的摘要只作记录（R2-02）。"""
-    head = git_out(root, 'rev-parse', 'HEAD')
-    head_sha = head.strip() if head else None
-    tips = git_out(root, 'for-each-ref', '--format=%(objectname)', 'refs/heads')
-    shot = {'head': head_sha, 'tips': sorted(set((tips or '').split()) | ({head_sha} if head_sha else set())),
+def snapshot(root: Path, deadline: float) -> dict:
+    """进展看 last_verified_commit、completed_tasks 与本地分支上新增的提交（ADR-029）。tips 是本地分支与 HEAD 的提交
+    （会话后的候选），known 是全部引用（含远端跟踪分支、标签）与 HEAD 的提交（会话前的排除基线）；读不全时两者都为
+    None，不当成空集合（R1-01、R1-02）。HEAD 与状态文件的摘要只作记录（R2-02）。"""
+    head = git_out(root, deadline, 'rev-parse', '--verify', 'HEAD')
+    refs = git_out(root, deadline, 'for-each-ref', '--format=%(objectname) %(refname)') if head else None
+    head_sha = head.decode('ascii', 'replace').strip() if head else None
+    tips = known = None
+    if head_sha and refs is not None:
+        pairs = [line.split(' ', 1) for line in refs.decode('utf-8', 'replace').splitlines() if ' ' in line]
+        tips = sorted({sha for sha, ref in pairs if ref.startswith('refs/heads/')} | {head_sha})
+        known = sorted({sha for sha, _ in pairs} | {head_sha})
+    shot = {'head': head_sha, 'tips': tips, 'known': known,
             'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
     try:
         raw = (root / '.ai/state.json').read_bytes()
@@ -159,14 +170,25 @@ def snapshot(root: Path) -> dict:
     return shot
 
 
-def new_work(root: Path, before: dict, after: dict) -> list[str] | None:
-    """会话期间本地分支上新增的非合并提交改到的文件，例行文件除外（ADR-029）。查不了时返回 None，按没有新提交处理。"""
-    if not after['tips']:
-        return []
-    out = git_out(root, 'log', '--no-merges', '--format=', '--name-only', *after['tips'], '--not', *before['tips'], '--')
+def new_work(root: Path, before: dict, after: dict, deadline: float) -> list[str] | None:
+    """会话后本地分支与 HEAD 上、会话前任何引用都够不到的非合并提交改到的文件，例行文件除外（ADR-029）。
+    前后任一快照不全、git 出错或超时，返回 None，按没有新提交处理（R1-01）。提交经标准输入传给 git，不受命令行长度
+    限制；路径用 -z 按字节取，不经 git 的引号转义（R1-04）。"""
+    if before.get('known') is None or after.get('tips') is None:
+        return None
+    revs = ''.join(f'{sha}\n' for sha in after['tips']) + ''.join(f'^{sha}\n' for sha in before['known'])
+    out = git_out(root, deadline, 'log', '--no-merges', '-z', '--format=', '--name-only', '--stdin', stdin=revs.encode())
     if out is None:
         return None
-    return sorted({name for name in out.splitlines() if name and name not in ROUTINE_FILES})
+    names = {raw.decode('utf-8', 'backslashreplace') for raw in out.split(b'\0')}
+    return sorted(name for name in names if name and name not in ROUTINE_FILES)
+
+
+def observe(root: Path, before: dict, *, work: bool = True) -> tuple[dict, list[str] | None]:
+    """会话之后的快照与新增提交共用一个 SNAPSHOT_TIMEOUT_S（R1-03）；work 为假（叫停已生效）时不查新增提交。"""
+    deadline = monotonic() + SNAPSHOT_TIMEOUT_S
+    after = snapshot(root, deadline)
+    return after, new_work(root, before, after, deadline) if work else None
 
 
 def made_progress(before: dict, after: dict, work: list[str] | None = None) -> bool:
@@ -456,7 +478,7 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
                 return stop('dry_run', '检查点允许继续；--dry-run 不启动会话', True, checkpoint=verdict)
             if hit := exhausted():
                 return stop(*hit)
-            before = snapshot(root)
+            before = snapshot(root, monotonic() + SNAPSHOT_TIMEOUT_S)
             timeout = min(opts.session_timeout_s, remaining() - GRACE_S)
             if timeout <= 0:
                 return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)
@@ -464,8 +486,7 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             prefix = log_dir / f'round-{rounds:02d}'
             t0 = clock()
             result = session(root, timeout, limits.max_turns, prefix, stop_requested)
-            after = snapshot(root)
-            work = new_work(root, before, after)
+            after, work = observe(root, before, work=not result['stopped'])
             progress = made_progress(before, after, work)
             cause = None if result['stopped'] else failure_cause(result)
             failure = None if cause is None else (cause, failure[1] + 1 if failure and failure[0] == cause else 1)

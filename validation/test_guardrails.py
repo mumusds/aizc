@@ -1650,18 +1650,30 @@ def test_drive_counts_new_commits_outside_the_state_file_as_progress(tmp_path):
         git('switch', '-q', '-')
     out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 4, during=on_branch), checkpoint=fresh(), rounds=4)
     assert (out['reason'], out['rounds']) == ('rounds', 4)
+    root, git = drive_repo(tmp_path / 'c')  # 中文与换行的路径原样记录，不经 git 的引号转义（R1-04）
+    odd = 'docs/方案 对比\n.md'
+    run_drive(root, FakeSession(root, git, [(0, None, False)], during=lambda n: commit_files(root, git, odd)),
+              checkpoint=fresh(), rounds=1)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert record['progress'] and record['new_work_files'] == [odd]
 
 
-@pytest.mark.parametrize('case', ['state_only', 'merge_existing', 'uncommitted'])
+@pytest.mark.parametrize('case', ['state_only', 'merge_local', 'merge_remote', 'merge_tag', 'uncommitted'])
 def test_drive_does_not_count_routine_commits_merges_or_uncommitted_changes(tmp_path, case):
-    """ADR-029：只提交状态文件、只把已有的提交合并进来、改了没提交，都不算进展，照样连续 3 轮后停下。"""
+    """ADR-029：只提交状态文件、只把会话前已有的提交合并进来（不论它当时由本地分支、远端跟踪分支还是附注标签引用，
+    R1-02）、改了没提交，都不算进展，照样连续 3 轮后停下。"""
     root, git = drive_repo(tmp_path)
-    git('switch', '-q', '-c', 'agent/old')
-    commit_files(root, git, 'backend/old.py')
-    git('switch', '-q', '-')
+    for branch, name in (('agent/old', 'backend/old.py'), ('topic', 'backend/remote.py'), ('tagged', 'backend/tag.py')):
+        git('switch', '-q', '-c', branch)
+        commit_files(root, git, name)
+        git('switch', '-q', '-')
+    git('update-ref', 'refs/remotes/origin/topic', 'topic')  # 只剩远端跟踪分支引用它
+    git('tag', '-a', '-m', 'v1', 'v1', 'tagged')  # 只剩附注标签引用它
+    git('branch', '-q', '-D', 'topic', 'tagged')
+    merge = lambda ref: lambda n: n == 1 and git('merge', '--no-ff', '-q', '-m', f'merge {ref}', ref)
     during = {
         'state_only': lambda n: git('commit', '-q', '-am', f'state {n}'),
-        'merge_existing': lambda n: n == 1 and git('merge', '--no-ff', '-q', '-m', 'merge old', 'agent/old'),
+        'merge_local': merge('agent/old'), 'merge_remote': merge('origin/topic'), 'merge_tag': merge('v1'),
         'uncommitted': lambda n: (root / f'backend/u{n}.py').parent.mkdir(exist_ok=True) or
                                  (root / f'backend/u{n}.py').write_text('x\n', encoding='utf-8'),
     }[case]
@@ -1671,12 +1683,56 @@ def test_drive_does_not_count_routine_commits_merges_or_uncommitted_changes(tmp_
     assert record['new_work_files'] == [] and not record['progress']
 
 
-def test_new_work_that_cannot_be_read_counts_as_no_new_commits(tmp_path):
-    """ADR-029：查不了新增的提交（例如记录的分支提交已不存在）时返回 None，按没有新提交处理。"""
+def test_new_work_is_unknown_when_a_snapshot_is_incomplete(tmp_path, monkeypatch):
+    """R1-01：会话前列不出引用时不当成空集合：其他分支上原有的提交不能算成本轮的新提交；查不了按没有新提交处理。"""
     root, git = drive_repo(tmp_path)
-    after = drive.snapshot(root)
-    assert drive.new_work(root, {'tips': ['0' * 40]}, after) is None
+    git('switch', '-q', '-c', 'agent/old')
+    commit_files(root, git, 'backend/old.py')
+    git('switch', '-q', '-')
+    real, calls = drive.git_out, []
+
+    def flaky(root_, deadline, *args, **kw):  # 只有会话前的那一次 for-each-ref 失败
+        calls.append(args[0])
+        return None if args[0] == 'for-each-ref' and calls.count('for-each-ref') == 1 else real(root_, deadline, *args, **kw)
+    monkeypatch.setattr(drive, 'git_out', flaky)
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)]), checkpoint=fresh(), rounds=1)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert out['rounds'] == 1 and record['before']['known'] is None and record['after']['tips'] is not None
+    assert record['new_work_files'] is None and not record['progress']
+    monkeypatch.setattr(drive, 'git_out', real)
+    after = drive.snapshot(root, drive.monotonic() + 20)
+    assert drive.new_work(root, {'known': ['0' * 40]}, after, drive.monotonic() + 20) is None  # 记录的提交已不存在
     assert not drive.made_progress(after, after, None)
+
+
+def test_drive_skips_the_new_work_query_once_a_stop_took_effect(tmp_path, monkeypatch):
+    """R1-03：会话已被叫停时不再查新增的提交，记录写不可用（None），尽快写出停下的结论。"""
+    root, git = drive_repo(tmp_path)
+    real, calls = drive.git_out, []
+    monkeypatch.setattr(drive, 'git_out', lambda r, d, *args, **kw: calls.append(args[0]) or real(r, d, *args, **kw))
+    out = run_drive(root, lambda r, timeout_s, max_turns, prefix, stop_requested: {
+        'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': 'manual', 'subtype': None}, checkpoint=fresh())
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert out['reason'] == 'manual' and record['new_work_files'] is None and 'log' not in calls
+    assert calls.count('for-each-ref') == 2  # 会话前后的快照照常记录
+
+
+def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
+    """R1-03：会话之后的快照与新增提交的查询共用 SNAPSHOT_TIMEOUT_S，不是每条命令各占一份；时间用完就不再运行 git。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    now, seen, real = [0.0], [], subprocess.run
+
+    def slow(cmd, **kw):  # 每条 git 命令花掉 15 秒
+        seen.append((cmd[1], kw['timeout']))
+        now[0] += 15
+        return real(cmd, **kw)
+    monkeypatch.setattr(drive, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(drive.subprocess, 'run', slow)
+    after, work = drive.observe(root, before)
+    monkeypatch.undo()
+    assert seen == [('rev-parse', drive.SNAPSHOT_TIMEOUT_S), ('for-each-ref', drive.SNAPSHOT_TIMEOUT_S - 15)]
+    assert after['tips'] is not None and work is None  # 轮到 git log 时已经没有时间
 
 
 def test_drive_stops_when_the_same_blocker_repeats_without_progress(tmp_path):
