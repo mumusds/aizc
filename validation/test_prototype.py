@@ -509,25 +509,34 @@ def test_settings_sections_work(app):
 
 
 def test_the_daily_budget_takes_an_amount_with_at_most_two_decimals(app):
-    """ADR-030：预算是 0 到 1,000,000 美元、至多两位小数的金额；不合规的提示错误，原来的预算不变。"""
+    """ADR-030：预算是 0 到 1,000,000 美元、至多两位小数的金额，或者不设（null）；不合规的提示错误，原来的预算不变。
+    回车与点“保存”走同一条校验；留空就是不设，界面显示“未设置”而不是 $0.00。"""
     pg = app.open('web', '/settings/models')
     assert app.web()['prefs']['budget'] == 2
 
-    def enter(value):
+    def enter(value, by_key=False):
         pg.locator('[data-act="budget"]').first.click()
         pg.fill('.dialog [name="v"]', value)
-        pg.click('.dialog [data-dialog="ok"]')
+        if by_key:
+            pg.press('.dialog [name="v"]', 'Enter')
+        else:
+            pg.click('.dialog [data-dialog="ok"]')
         pg.wait_for_timeout(100)
 
-    for bad in ('0.295', '1000001', '-1', ''):
+    for bad in ('0.295', '1000001', '-1', '1e3', '0.29.1'):
         enter(bad)
         assert pg.locator('.dialog__err').inner_text().strip(), bad
         pg.click('.dialog [data-dialog=""]')
         assert app.web()['prefs']['budget'] == 2, bad
-    for good, want in (('0.29', 0.29), ('1000000', 1000000)):
-        enter(good)
-        assert not pg.locator('.dialog').count(), good
-        assert app.web()['prefs']['budget'] == want
+    for value, by_key, want in (('0.29', True, 0.29), ('1000000', False, 1000000), ('0', True, 0)):
+        enter(value, by_key)
+        assert not pg.locator('.dialog').count(), value
+        assert app.web()['prefs']['budget'] == want, value
+    enter('', True)
+    assert app.web()['prefs']['budget'] is None
+    assert '未设置' in pg.inner_text('.page') and '$0.00' not in pg.inner_text('.page').replace('$0.42', '')
+    pg.locator('[data-act="budget"]').first.click()
+    assert pg.input_value('.dialog [name="v"]') == ''
 
 
 def test_import_wizard_runs_to_the_end(app, tmp_path):

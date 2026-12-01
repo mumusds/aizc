@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T16:34:08Z",
+  "created_at": "2026-12-01T16:46:44Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14378309,
+  "total_bytes": 14380328,
   "files": [
     {
       "path": ".gitignore",
@@ -84,8 +84,8 @@
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
-      "bytes": 114883,
-      "sha256": "7b6f4d2b726c91ee7cc6c34ca8d549182106c9ce3c7fd079307a1bab9b30685f"
+      "bytes": 115028,
+      "sha256": "ccfd93349b18c1faa1ec083c0a136dbfeb70f6b5582c641883c7271a1211346f"
     },
     {
       "path": "contracts/i18n/zh-CN.json",
@@ -599,8 +599,8 @@
     },
     {
       "path": "design/web/app2.js",
-      "bytes": 65539,
-      "sha256": "7c9652243b1d3163023af827aa257370e528371c896bf63076170aaad285a699"
+      "bytes": 65734,
+      "sha256": "df2e7a552590ecc123ded9e071563b98b295632712939912ed3be1795fead6d1"
     },
     {
       "path": "design/web/index.html",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 9706,
-      "sha256": "5e2ebd999c613094fb0088b06c76646cc1123875c82de18fcc4ae7e400e726e8"
+      "bytes": 9809,
+      "sha256": "f2b56ecb2bbbba035f91228d3bc0ea58cf8a05fee5bba7443cab1fcb04a35441"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 109548,
-      "sha256": "f95e30c3c676cc4ea0e182a27d9dfbc6232713e1341f6820d1635ab4a0aad699"
+      "bytes": 110526,
+      "sha256": "6698a080829263e367b1ccdcb88a4deaf8e08368719c029783422c63ec2109d9"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_prototype.py",
-      "bytes": 40850,
-      "sha256": "a3c1ff602f13c1cfa9c39a0c7ef31d6f076d63b6d35e4bae47606516a0fefc58"
+      "bytes": 41448,
+      "sha256": "1da5ce0d9853591f00579e56937f2a610b6f6521156b21094e818db0075989d8"
     },
     {
       "path": "validation/test_reference.py",

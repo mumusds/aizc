@@ -636,19 +636,21 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
    - 范围内至多两位小数的数，不超过 9 位有效数字。不超过 15 位有效数字的十进制数转成双精度、再按 15 位有效数字输出，得到的是原数，所以这样的金额能经双精度精确往返。服务端写入的是这个十进制数本身，读出后转成 JSON 数字原样返回。请求、存储、响应与浏览器里看到的是同一个金额。
    - 数据库：`ai_settings.daily_budget numeric CHECK(daily_budget>=0 AND daily_budget<=1000000 AND daily_budget=round(daily_budget,2))`，不合规的值被拒绝，不会被悄悄舍入。
    - OpenAPI：`AISettings.daily_budget` 加 `maximum: 1000000`，在说明里写明“美元，至多两位小数”。不用 `multipleOf: 0.01` 表达两位小数：常见的 JSON Schema 校验器用浮点除法判断倍数，会把合法的 0.29 判为不合格（0.29 / 0.01 = 28.999999999999996）。
-   - 设计原型的预算对话框同步：只收 0 到 1,000,000、至多两位小数的金额，否则提示错误、保留原来的预算。
+   - 设计原型的预算对话框同步：只收 0 到 1,000,000、至多两位小数的金额，留空表示不设（null，显示为“未设置”），否则提示错误、保留原来的预算；按回车与点保存走同一条校验。
    - `provider_configs.daily_budget` 不在接口里，去留仍归 T029（ADR-028 第 2 条）。`max_cost` 等其他金额的精度，由 T029 开工前另定。
 2. **实例撤下的本机模型。** 工作区里还存着、而实例部署配置里已经没有的 host 条目，下面叫“撤下的条目”。
    - 出口不向它发送：ADR-028 第 6 条要求每次发送前按当前实例配置核对，这一点不变。
    - 它不会被自动删除：AI 运行记录与嵌入档案还引用它。没有被引用的，工作区可以删除；被引用的，删除照旧返回 409。
+   - 被 AI 运行记录或嵌入档案引用的条目（不论是否撤下）不能改模型身份：`location`、`role`、`provider_type`、`base_url`、`model_name`、`connector_id` 任何一项变了就返回 409。名称与启停可以改（撤下的 host 条目另受下一条限制）。要换模型就新加一条。这样每条运行记录与嵌入档案指向的，始终是它当时用的那个模型。
    - ADR-028 第 5 条说的“写入 host 条目”，指新增 host 条目，或者改动已存 host 条目。`setAISettings` 的请求原样带上一条撤下的条目，不算写入，放行。“原样”指：`id` 是这条的；`name`、`location`、`role`、`provider_type`、`base_url`、`model_name`、`connector_id` 都与已存的相同；`api_key` 为 null 或不写；`enabled` 为 false（不论原来是不是启用的）。不满足其中任何一项（例如只改了名称，或者要启用它），就照第 5 条核对，与实例配置不一致就 422。
    - 原来就指向撤下的条目的路由槽位，可以保持不变；用到它的调用在发送前被出口拒绝，记一条失败的 `ai_runs`。把槽位改成指向撤下的条目，返回 422。
+   - 不合规的条目在 422 的 `error.details.fields` 里以 `body.providers.<序号>` 指出，客户端据此定位到那一条。设置页怎么标出撤下的条目、提示先停用，归 T029（ADR-024 让它认领模型设置界面），由它开工前补进设计原型。
 3. 其余照 ADR-028。
 
 **代价。**
 - 每日预算只能精确到 0.01 美元，最大 1,000,000 美元。
 - 实例撤下的条目如果还是启用的，工作区下一次保存任何设置之前，都要先停用它（请求里把它的 `enabled` 设为 false），界面要提示这一点。
-- 撤下的条目仍占模型条目的名额（`providers` 至多 20 条）。名额满了要换新模型时，可以把一条只被 AI 运行记录引用的撤下条目改成实例配置里的另一条本机模型（照第 5 条核对）。改了以后，引用它的旧运行记录跟着指向改后的条目，各条运行记录自己的 `model_version` 不变。被嵌入档案引用的条目不能改也不能删；全部 20 条都被嵌入档案引用时，加不了新模型。
+- 被引用的条目（撤下的也一样）一直占着模型条目的名额（`providers` 至多 20 条），既删不掉，也不能改成别的模型；名额满了就加不了新模型。怎么腾出名额（例如给 AI 运行记录定保留期），归 T029。
 - 实例在工作区换好嵌入模型之前撤下正在使用的嵌入模型，向量检索会停到工作区按 docs/13 建好新配置、切换完成为止（关键词检索照常）。部署时应先换好、再撤下。
 
 **迁移方式。** 改 `database/001_initial.sql` 里 `ai_settings.daily_budget` 的约束。产品还没有发布，没有既有数据。
@@ -656,7 +658,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。**
 - `validation/test_database_live.py`：`ai_settings.daily_budget` 接受 0、0.29、1000000；拒绝 0.295、1000000.01、负数。
 - `validation/test_contracts.py`：OpenAPI 里 `daily_budget` 的上限是 1000000，没有 `multipleOf`。
-- `validation/test_prototype.py`：原型的预算对话框存得下 0.29 与 1000000；0.295、1000001 提示错误，预算不变。
-- 接口层的检查与撤下条目的规则，由 T018 第 2 片实现并验收。
+- `validation/test_prototype.py`：原型的预算对话框存得下 0.29（按回车）、0 与 1000000；0.295、1000001、-1、1e3 提示错误，预算不变；留空存为 null，显示“未设置”。
+- 接口层的检查与撤下条目的规则，由 T018 第 2 片实现并验收，至少包括：撤下的条目被嵌入档案引用且仍启用时，`enabled=true` 的请求被 422，`body.providers.<序号>` 指向它；停用它、同时关闭外发的请求成功，原来的槽位不变；随后改它的模型身份返回 409；只被 AI 运行记录引用的条目改模型身份也返回 409。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/prototype-strings.json`（生成）、`database/001_initial.sql`、`design/web/app2.js`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_prototype.py`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。

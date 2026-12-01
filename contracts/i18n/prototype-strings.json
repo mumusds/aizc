@@ -1,6 +1,6 @@
 {
  "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
- "count": 936,
+ "count": 937,
  "strings": [
   {
    "zh": "${E().queue.length} 项排队",
@@ -4171,6 +4171,13 @@
    ]
   },
   {
+   "zh": "未设置",
+   "en": "not set",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "未连接",
    "en": "Not connected",
    "in": [
@@ -5030,8 +5037,8 @@
    ]
   },
   {
-   "zh": "用完后当天停止调用云端模型。",
-   "en": "Once spent, cloud calls stop for the day.",
+   "zh": "用完后当天停止调用云端模型。留空就是不设预算。",
+   "en": "Once spent, cloud calls stop for the day. Leave it empty to set no budget.",
    "in": [
     "web/app2.js"
    ]
