@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "in_progress",
+  "status": "blocked",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -12,6 +12,8 @@
     "T032",
     "T062"
   ],
-  "blockers": [],
-  "next_action": "T018 第 2 片（ai_settings 读写接口，分支 agent/t018-ai-settings）在 Codex 审核中：第 1–7 轮已处理，记录在 reports/evidence/T018/review.md；下一步第 8 轮（最后一轮），有高、中级问题就修复后做收口复核，通过就按 merge-pr 开 PR、合并。待人决定：ADR-028 没有定义实例撤下仍被引用的本机模型之后怎么办（本片做法：只能原名、原身份、停用保留），是否另写 ADR。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
+  "blockers": [
+    "T018 第 2 片（分支 agent/t018-ai-settings，ai_settings 读写接口）：8 轮审核加收口复核后仍有高 1、中 1（reports/evidence/T018/review.md 收口复核一节），按 codex-review 规则不合并。需要人定两份 ADR：(1) daily_budget 的精度与范围（合同只写非负数，请求解析与 float8 转 numeric 都有损）；(2) 实例撤下仍被引用的本机模型时，host 条目、嵌入配置与路由的退役规则（ADR-028 第 5 条字面要求与 R2-02 冲突）。"
+  ],
+  "next_action": "T018 第 2 片 BLOCKED，等人决定两份 ADR（见 blockers）。M0 里没有其他依赖已满足的任务。ADR 合并后：第 2 片按新合同修改，审核从第 1 轮开始，通过后按 merge-pr 合并；然后做 T018 第 3 片（唯一出口，ADR-028 第 3、4、6 条）。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
 }

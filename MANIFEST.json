@@ -1,7 +1,7 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T12:15:49Z",
+  "created_at": "2026-12-01T13:06:50Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
@@ -1330,7 +1330,7 @@
     {
       "path": "tasks/BACKLOG.json",
       "bytes": 77569,
-      "sha256": "11ab5c77b20869d2cac62c3f32445a85e193dc369f6851ebfef0c712c6a4073c"
+      "sha256": "16db2c176cef7ea53751871f911049a67821b0c0ee6c825edd1c132c795ee39b"
     },
     {
       "path": "tasks/IDEAS.md",
