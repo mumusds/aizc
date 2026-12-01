@@ -207,11 +207,11 @@
 
 | 任务 | 开工前要定下的条目 |
 |---|---|
-| T018（M0） | S-M7（数据库引擎 `hide_parameters=True`，异常日志不带 SQL 参数）；S-M14 中工作区外发总开关的来源与读取规则（T018 的统一出口要按它判断） |
+| T018（M0） | S-M7（数据库引擎 `hide_parameters=True`，异常日志不带 SQL 参数）；S-M14 中工作区 AI 设置的存储与读回（外发总开关 `remote_content_policy`、`routing`、`daily_budget`：R018 已列 getAISettings、setAISettings）；S-H4 中可写模型条目的信任边界（host 条目只由实例配置定义） |
 | T019（M1） | S-M8（worker 跨工作区的合法路径：迁移角色拥有的 SECURITY DEFINER 函数，不给 worker 迁移角色或 BYPASSRLS）；低级：`dedupe_key` 永久唯一让周期任务入不了队、`_refuse_privileged_role` 不查角色成员关系、审计表可被运行角色 UPDATE/DELETE |
 | T020（M1） | 幂等键长度的合同冲突（OpenAPI 上限 200，数据库 varchar(128)，ADR-024 审核的后续待办） |
-| T025 的后续修复（认证后端，在 T015 或 T061 开工前做，先写 ADR） | S-M6（令牌最长有效期、令牌不能签发新令牌、改登录密码吊销令牌）；低级：令牌主体的 `is_admin`、`tv_session` 没有 `__Host-` 前缀。ADR-024（PR #9）合并后，T015 与 T061 分别在令牌与登录界面里联调、验收这些规则 |
-| T029、T053（ADR-024 合并后在 M1，之前在 M3） | S-H4（host 条目只由实例配置定义，出口按真实地址判断）；S-M14 的其余部分：工作区路由（`AISettings.routing`）的存储与读回、预算归 T029（它最先实现 getAISettings、setAISettings），按用途选路（查询改写、提醒、周报）与 R053 的表述（对齐 `docs/12_AI_PROVIDERS_PROMPTS.md` 第 4 节）归 T053，都沿用 T018 定下的外发总开关 |
+| T061、T015 中先开工的那个（第一步） | 写 ADR 并完成认证后端的修复（代码在 T025 的认证后端，T025 已完成）：S-M6（令牌最长有效期、令牌不能签发新令牌、改登录密码吊销令牌）；低级：令牌主体的 `is_admin`、`tv_session` 没有 `__Host-` 前缀。另一个任务引用这份 ADR 验收。T015 管令牌界面、T061 管登录页，以 ADR-024（PR #9）合并为前提 |
+| T029、T053（ADR-024 合并后在 M1，之前在 M3） | S-H4 的出口部分（按真实地址判断出口，沿用 T018 定下的信任边界）；S-M14 的其余部分：模型配置、探测与预算执行归 T029，按用途选路（查询改写、提醒、周报）与 R053 的表述（对齐 `docs/12_AI_PROVIDERS_PROMPTS.md` 第 4 节）归 T053，都沿用 T018 定下的设置存储与外发总开关 |
 | T037（M1） | S-M4（边输边搜的拦截补上密钥前缀与连接串片段，例如 `sk-abcdefgh12`、`postgres://app:pw@`，先补向量） |
 | T006（M2） | S-M10（对象存储键按工作区隔开，回收任务不删别人的文件）；低级：下载响应不带 CSP |
 | T028（M2） | S-H3 的一半：扩展后台只接受自己扩展页面的消息（消息来源校验） |
