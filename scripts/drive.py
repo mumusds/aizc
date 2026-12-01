@@ -218,7 +218,7 @@ def terminate(pgid: int | None, tag: str | None, poll: Callable[[], object] = la
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if not alive():
             break
-        targets = [] if pgid is None else [-pgid]
+        targets = [-pgid] if pgid is not None and group_alive(pgid) else []  # 组已不在就不再按组号发信号（收口复核的后续待办）
         for pid in targets + (tagged(tag) if tag else []):
             try:
                 os.kill(pid, sig)  # 负数是整个进程组
@@ -242,16 +242,22 @@ def reap_recorded(record: Path, tag: str | None) -> bool:
     """回收上一个驱动留下的进程，只回收能核实归属的：带工作树标记的进程；记录里的进程组，要组长还在、启动时刻一致。
     记录读不了、还在“启动中”，或组还在而组长已不在（组号可能已被无关的进程组重用），都无法核实：保留记录、返回 False，
     由人查看（R3-02、R4-03、R5-02、R5-03）。回收干净才删掉记录。"""
+    def unverifiable() -> bool:  # 带标记的进程归属明确，照样回收；归属未明的进程组不碰，保留记录等人（收口复核 F1）
+        terminate(None, tag)
+        return False
+
     pgid = None
     if record.exists():
         try:
             info = json.loads(record.read_text(encoding='utf-8'))
-            pgid, recorded_start = int(info['pgid']), str(info['start_time'])
+            pgid, recorded_start = int(info['pgid']), info['start_time']
         except (OSError, ValueError, KeyError, TypeError):
-            return False
+            return unverifiable()
+        if not (isinstance(recorded_start, str) and recorded_start.isdigit()):
+            return unverifiable()  # 没记下启动时刻，就核实不了组长身份（收口复核 F2）
         current = start_time(pgid)
         if current is None and group_alive(pgid):
-            return False
+            return unverifiable()
         if current != recorded_start:
             pgid = None  # 组长不在且组已空，或组长的进程号已被重用（原组还有成员时组号不会被重用）：原组已不在
     if not terminate(pgid, tag):
@@ -281,8 +287,9 @@ def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
             return {**result, 'exit_code': 127 if isinstance(exc, FileNotFoundError) else 126}
         deadline = time.monotonic() + timeout_s
         try:
-            if record is not None:  # 驱动被强行终止时，下一个驱动凭它回收这个进程组（R4-03）
-                write_record(record, {'pgid': proc.pid, 'start_time': start_time(proc.pid)})
+            started_at = start_time(proc.pid)
+            if record is not None and started_at is not None:  # 驱动被强行终止时，下一个驱动凭它回收这个进程组（R4-03）
+                write_record(record, {'pgid': proc.pid, 'start_time': started_at})  # 读不到启动时刻就保持“启动中”（F2）
             while True:
                 try:
                     proc.wait(timeout=max(0.0, min(POLL_S, deadline - time.monotonic())))

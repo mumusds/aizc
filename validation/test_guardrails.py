@@ -1963,7 +1963,7 @@ def test_reap_recorded_spares_a_reused_process_id(tmp_path):
     assert os.getpgid(pid) == pid
     try:
         record = tmp_path / 'session.json'
-        record.write_text(json.dumps({'pgid': pid, 'start_time': 'not-the-same'}), encoding='utf-8')
+        record.write_text(json.dumps({'pgid': pid, 'start_time': '1'}), encoding='utf-8')  # 有效的启动时刻，但不是这个进程的
         assert drive.reap_recorded(record, None) and not process_gone(pid, wait=0.5) and not record.exists()
         record.write_text(json.dumps({'pgid': pid, 'start_time': drive.start_time(pid)}), encoding='utf-8')
         assert drive.reap_recorded(record, None) and process_gone(pid)
@@ -1998,6 +1998,45 @@ def test_reap_recorded_keeps_what_it_cannot_verify(tmp_path):
     drive.session_record(root).write_text('{"state": "starting"}', encoding='utf-8')
     out = run_drive(root, FakeSession(root, git, []), checkpoint=checkpoints())
     assert out['reason'] == 'session_leftover' and drive.session_record(root).exists()
+
+
+def detached(*prefix):
+    """起一个孤儿进程（由 init 回收）并让它自成一组，返回进程号。"""
+    pid = int(subprocess.run(['sh', '-c', ' '.join([*prefix, 'setsid sleep 300 >/dev/null 2>&1 & echo $!'])],
+                             capture_output=True, text=True, check=True).stdout)
+    deadline = time.monotonic() + 10
+    while os.getpgid(pid) != pid and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return pid
+
+
+def test_unverifiable_records_still_reap_tagged_processes(tmp_path):
+    """收口复核 F1、F2：归属未明时，带工作树标记的进程照样回收，无标记的不碰，记录保留；没记下启动时刻也算归属未明。"""
+    tag = str(tmp_path / 'wt')
+    tagged_pid = detached(f'{drive.TAG_ENV}={tag}')
+    plain_pid = detached()
+    try:
+        record = tmp_path / 'session.json'
+        for content in ('{"state": "starting"}', json.dumps({'pgid': plain_pid, 'start_time': None})):
+            record.write_text(content, encoding='utf-8')
+            assert not drive.reap_recorded(record, tag) and record.read_text(encoding='utf-8') == content
+        assert process_gone(tagged_pid) and not process_gone(plain_pid, wait=0.5)
+    finally:
+        for pid in (tagged_pid, plain_pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_run_command_keeps_the_record_pending_without_a_start_time(tmp_path, monkeypatch):
+    """收口复核 F2：读不到组长的启动时刻，就不写进程组记录，保持“启动中”。"""
+    written = []
+    real_write = drive.write_record
+    monkeypatch.setattr(drive, 'start_time', lambda pid: None)
+    monkeypatch.setattr(drive, 'write_record', lambda record, data: written.append(data) or real_write(record, data))
+    drive.run_command([sys.executable, '-c', 'pass'], tmp_path, 30, tmp_path / 'r', record=tmp_path / 'session.json')
+    assert written == [{'state': 'starting'}]
 
 
 def test_run_command_records_a_pending_session_before_starting(tmp_path, monkeypatch):
