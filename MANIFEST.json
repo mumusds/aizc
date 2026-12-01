@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T03:59:49Z",
+  "created_at": "2026-12-01T04:20:08Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14293882,
+  "total_bytes": 14301456,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 84932,
-      "sha256": "ff9dff01c6328388062566cfdb9b66e6506926edc6c9143355bef40358543f95"
+      "bytes": 85307,
+      "sha256": "0f4437b91ce3e1408d23a0ebcf03f34a7e1aaedc034ebdb77558ee0bde671dd4"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1304,8 +1304,8 @@
     },
     {
       "path": "scripts/drive.py",
-      "bytes": 26688,
-      "sha256": "b668c674f2d626c8d324819913c39b10857fc8416eae4d0e183db8a9ec3a0b64"
+      "bytes": 28058,
+      "sha256": "8a0883bd4e4851fba74a699f8e81725f9974b8f15121cc336be135723b8ac32c"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1404,8 +1404,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 119211,
-      "sha256": "591cf6c29796dd678ba903550a0adc17f5110b531ac58705f0dee1be8adbbaba"
+      "bytes": 125040,
+      "sha256": "401cbf7670a569afd379a4a79d58560d3aba1adae1bf983d87a51aacce9477ce"
     },
     {
       "path": "validation/test_http_probe.py",

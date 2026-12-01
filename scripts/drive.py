@@ -230,20 +230,30 @@ def terminate(pgid: int | None, tag: str | None, poll: Callable[[], object] = la
     return not alive()
 
 
+def write_record(record: Path, data: dict) -> None:
+    """原子写入：读到的记录要么是旧的，要么是完整的新记录（R5-03）。"""
+    record.parent.mkdir(parents=True, exist_ok=True)
+    tmp = record.with_name(record.name + '.tmp')
+    tmp.write_text(json.dumps(data), encoding='utf-8')
+    os.replace(tmp, record)
+
+
 def reap_recorded(record: Path, tag: str | None) -> bool:
-    """回收上一个驱动留下的进程：记录文件里的进程组（组长还在时要启动时刻一致，免得误杀重用了进程号的进程），
-    加上带工作树标记的进程。回收干净才删掉记录（R3-02、R4-03）。"""
+    """回收上一个驱动留下的进程，只回收能核实归属的：带工作树标记的进程；记录里的进程组，要组长还在、启动时刻一致。
+    记录读不了、还在“启动中”，或组还在而组长已不在（组号可能已被无关的进程组重用），都无法核实：保留记录、返回 False，
+    由人查看（R3-02、R4-03、R5-02、R5-03）。回收干净才删掉记录。"""
     pgid = None
-    try:
-        info = json.loads(record.read_text(encoding='utf-8'))
-        pgid = int(info['pgid'])
-        now_start = start_time(pgid)
-        if now_start is not None and now_start != info.get('start_time'):
-            pgid = None  # 组长的进程号已被别的进程重用；原来的组若还有成员，组号不会被重用，所以此时原组已不在
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError, KeyError, TypeError):
-        pgid = None
+    if record.exists():
+        try:
+            info = json.loads(record.read_text(encoding='utf-8'))
+            pgid, recorded_start = int(info['pgid']), str(info['start_time'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        current = start_time(pgid)
+        if current is None and group_alive(pgid):
+            return False
+        if current != recorded_start:
+            pgid = None  # 组长不在且组已空，或组长的进程号已被重用（原组还有成员时组号不会被重用）：原组已不在
     if not terminate(pgid, tag):
         return False
     record.unlink(missing_ok=True)
@@ -259,17 +269,20 @@ def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
     with open(f'{prefix}.out', 'wb') as out, open(f'{prefix}.err', 'wb') as err:
         if result['stopped']:  # 启动前最后再看一次（R2-01）
             return result
+        if record is not None:  # 先记下“启动中”：驱动在记下进程组之前被强行终止，下一个驱动也知道有一个会话归属未明（R5-03）
+            write_record(record, {'state': 'starting'})
         try:
             proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
                                     env={**os.environ, TAG_ENV: tag} if tag else None)
         except OSError as exc:  # 找不到或不能执行（R2-07）
+            if record is not None:
+                record.unlink(missing_ok=True)
             err.write(f'启动 {cmd[0]} 失败：{exc!r}\n'.encode())
             return {**result, 'exit_code': 127 if isinstance(exc, FileNotFoundError) else 126}
         deadline = time.monotonic() + timeout_s
         try:
             if record is not None:  # 驱动被强行终止时，下一个驱动凭它回收这个进程组（R4-03）
-                record.parent.mkdir(parents=True, exist_ok=True)
-                record.write_text(json.dumps({'pgid': proc.pid, 'start_time': start_time(proc.pid)}), encoding='utf-8')
+                write_record(record, {'pgid': proc.pid, 'start_time': start_time(proc.pid)})
             while True:
                 try:
                     proc.wait(timeout=max(0.0, min(POLL_S, deadline - time.monotonic())))
@@ -323,6 +336,7 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
     blocked: dict[str, int] = {}  # 没有进展的轮次里，每个受阻项连续出现的次数
     backoff = 0.0
     limits: Budget | None = None  # 会话只用检查点核验过的预算
+    deadline = math.inf  # 两次核验之间只会提前：工作区的预算只能把它提前，推迟要等核验（R3-04、R5-01）
 
     def stop(reason: str, detail: str, ok: bool, **extra) -> dict:
         result = {'reason': reason, 'detail': detail, 'ok': ok, 'rounds': rounds, 'stopped_at': now(), **extra}
@@ -345,9 +359,13 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         return stop('signal', f'驱动收到 {_signal_name}；正在运行的会话已整组终止', False)
 
     def remaining() -> float:
-        """按核验过的与工作区当前的预算中更严的总时长算：工作区的预算只能收紧，放宽要等检查点核验（R2-06、R3-04）。"""
-        walls = [b.wall_clock_s for b in (limits, unverified_budget(root)) if b is not None]
-        return started + min(walls) - clock() if walls else math.inf
+        """到截止时间还剩多久。每次都看一眼工作区的预算，更严就把截止时间提前；看到过的最早截止时间一直有效，
+        工作区随后改回去也不推迟（R2-06、R3-04、R5-01）。"""
+        nonlocal deadline
+        current = unverified_budget(root)
+        if current is not None:
+            deadline = min(deadline, started + current.wall_clock_s)
+        return deadline - clock()
 
     def exhausted() -> tuple[str, str, bool] | None:
         if opts.rounds is not None and rounds >= opts.rounds:
@@ -367,7 +385,7 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
 
     try:
         if not reap_recorded(session_record(root), str(root)):  # 上一个驱动被强行终止时留下的进程，先回收再开始（R3-02、R4-03）
-            return stop('session_leftover', '上一个驱动留下的会话进程没能全部终止：先查看并结束遗留进程', False)
+            return stop('session_leftover', f'上一个驱动留下的进程没能全部终止，或归属无法核实：查看 {RUNTIME}/session.json 与遗留进程，处理后删掉这个文件', False)
         while True:
             if why := stop_requested():
                 return halt(why)
@@ -376,10 +394,13 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             if backoff:  # 分段等待，每秒问一次叫停（含总时长），读到的叫停原因直接生效（R4-01、R4-02）
                 end = clock() + backoff
                 backoff = 0.0
-                while clock() < end:
+                while True:
                     if why := stop_requested():
                         return halt(why)
-                    sleep(min(POLL_S, end - clock()))
+                    left = end - clock()  # 叫停查询之后再算，只睡正数（R5-04）
+                    if left <= 0:
+                        break
+                    sleep(min(POLL_S, left))
                 continue
             checks += 1
             ran = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining() - GRACE_S), stop_requested, log_dir / f'checkpoint-{checks:02d}')
@@ -399,6 +420,7 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
                 limits = budget(root, verdict.get('authority_digest'))
             except (OSError, ValueError) as exc:
                 return stop('budget_error', f'预算不可用：{exc}', False)
+            deadline = started + limits.wall_clock_s  # 核验过的预算可以推迟截止时间
             if opts.dry_run:
                 return stop('dry_run', '检查点允许继续；--dry-run 不启动会话', True, checkpoint=verdict)
             if hit := exhausted():
