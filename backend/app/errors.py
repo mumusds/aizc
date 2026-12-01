@@ -5,6 +5,7 @@ errors list only the offending field paths, never the submitted values, so passw
 """
 
 import logging
+import traceback
 import uuid
 from typing import Any
 
@@ -17,6 +18,26 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.db import RuntimeRoleError
 
 log = logging.getLogger("techvault.api")
+
+
+def exception_summary(exc: BaseException) -> str:
+    """Exception types, SQLSTATE and code locations for the log, without any exception text.
+
+    Database diagnostics can echo the offending value (`invalid input syntax for type uuid: "..."`), and that value may
+    be note text or vault ciphertext, so messages never reach the log (S-M7, ADR-028). The trace id ties the line to
+    the request for replay.
+    """
+    parts, seen = [], set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        frames = traceback.extract_tb(current.__traceback__)[-5:]
+        where = "; ".join(f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno} {frame.name}" for frame in frames)
+        sqlstate = getattr(getattr(current, "orig", None), "sqlstate", None) or getattr(current, "sqlstate", None)
+        label = f"{type(current).__module__}.{type(current).__qualname__}"
+        parts.append(label + (f" sqlstate={sqlstate}" if sqlstate else "") + (f" at {where}" if where else ""))
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
 
 
 class ApiError(Exception):
@@ -109,5 +130,5 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unexpected(request: Request, exc: Exception) -> JSONResponse:
-        log.exception("unhandled error (trace %s)", trace_id(request))
+        log.error("unhandled error (trace %s): %s", trace_id(request), exception_summary(exc))
         return _response(request, ApiError(500, "internal_error", "服务出错了。", retryable=True))

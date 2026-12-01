@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "planned",
+  "status": "in_progress",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -29,5 +29,5 @@
       "needs": "人决定：授权再复核一次，或直接合并（合同 PR，本来就由人合并）"
     }
   ],
-  "next_action": "PR #9（ADR-024、ADR-025）、#11（ADR-026）、#12（CI 授权核验独立作业）、第 5 步的驱动 PR（ADR-027）与 T018 开工前的 ADR-028 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明；PR #13（路线图状态）收口复核未过，等人决定。不等它们：ADR-028 审核通过后按它实现 T018。T018 的安全条目见 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 4 节的 S-M7、S-M14、S-H4，决定见 docs/26_ADR.md 的 ADR-028。"
+  "next_action": "T018 分片实现，叠在 ADR-028（PR #15）之上，ADR-028 合并之前不合并：第 1 片（S-M7，日志与错误不带 SQL 参数与数据库回显的值）在 agent/t018-log-redaction；下一片：ai_settings 的读写接口（getAISettings、setAISettings，默认值与读回），再下一片：ai_policy 解析与唯一出口模块（受控记录端点验收）。PR #9、#11、#12、#13、#14、#15 等人处理（见 blockers）；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。"
 }
