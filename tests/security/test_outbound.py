@@ -45,6 +45,7 @@ class Recorder:
         trickle: bool = False,
         announce: int = 2,
         chunks: int = 0,
+        chunk: int = 1,
     ) -> None:
         self.requests: list[tuple[str, bytes]] = []
         recorder = self
@@ -59,7 +60,8 @@ class Recorder:
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(b"1\r\nx\r\n" * chunks + b"0\r\n\r\n")
+                    piece = f"{chunk:x}\r\n".encode() + b"x" * chunk + b"\r\n"
+                    self.wfile.write(piece * chunks + b"0\r\n\r\n")
                     return
                 self.send_response(status)
                 if location:
@@ -711,9 +713,13 @@ def test_a_reply_read_after_the_deadline_is_not_taken(
     assert len(endpoint.requests) == 1
 
 
-@pytest.mark.parametrize(("chunks", "outcome"), [(1000, "ok"), (1001, "reply_too_large")])
+@pytest.mark.parametrize(
+    ("chunks", "chunk", "outcome"),
+    [(1000, 1, "ok"), (1, 1000, "ok"), (1001, 1, "reply_too_large"), (1, 1001, "reply_too_large")],
+)
 def test_a_chunked_reply_is_read_in_bounded_pieces(
     chunks: int,
+    chunk: int,
     outcome: str,
     offline_config: AppConfig,
     recorders: Callable[..., Recorder],
@@ -721,7 +727,7 @@ def test_a_chunked_reply_is_read_in_bounded_pieces(
 ) -> None:
     """R7-02: a reply of many small chunks is read READ_CHUNK at a time, never in one call that gathers it all; up to
     MAX_REPLY it is returned whole, one byte more is refused."""
-    endpoint = recorders(chunks=chunks)
+    endpoint = recorders(chunks=chunks, chunk=chunk)
     monkeypatch.setattr(outbound, "MAX_REPLY", 1000)
     monkeypatch.setattr(outbound, "READ_CHUNK", 64)
     sizes: list[Any] = []
@@ -742,9 +748,12 @@ def test_a_chunked_reply_is_read_in_bounded_pieces(
     assert sizes and all(size is not None and size <= 64 for size in sizes)
 
 
-@pytest.mark.parametrize("size", [b"-1", b"-ffff", b"7fffffffffffffff"])
+@pytest.mark.parametrize(
+    ("size", "reason"),
+    [(b"-1", "connection_failed"), (b"-ffff", "connection_failed"), (b"7fffffffffffffff", "reply_too_large")],
+)
 def test_a_bad_chunk_size_ends_the_call_at_once_without_reading_on(
-    size: bytes, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+    size: bytes, reason: str, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R8-01: http.client (CPython 3.12) takes a negative chunk size and then reads until the peer closes; the size is
     refused before the chunk is read. The peer sends a burst and keeps the connection open, so reading on would last
@@ -766,7 +775,7 @@ def test_a_bad_chunk_size_ends_the_call_at_once_without_reading_on(
     cfg = config(offline_config, egress_test_allow=(endpoint,))
     started = time.monotonic()
     try:
-        with pytest.raises(Unavailable, match="connection_failed"):
+        with pytest.raises(Unavailable, match=reason):
             post(cfg, target(f"http://127.0.0.1:{port}/v1", "remote"))
         assert time.monotonic() - started < 2
     finally:

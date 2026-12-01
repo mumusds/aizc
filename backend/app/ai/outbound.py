@@ -184,16 +184,20 @@ def _connect(candidates: list[Candidate], end: float) -> socket.socket:
     raise OSError("no checked address accepted the connection")
 
 
+class _ReplyTooLarge(http.client.HTTPException):
+    """A single chunk announced more than MAX_REPLY bytes: the same outcome as a reply that grows past it."""
+
+
 class _BoundedResponse(http.client.HTTPResponse):
-    """Refuses a chunk size that is negative or larger than MAX_REPLY + 1 before reading the chunk. http.client takes
-    int(size, 16) as it comes, and with a negative size it reads until the peer closes (CPython 3.12), before any
-    cap on the reply could act."""
+    """Checks a chunk size before the chunk is read. http.client takes int(size, 16) as it comes, and with a negative
+    size it reads until the peer closes (CPython 3.12), before any cap on the reply could act: a negative size is a
+    protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks."""
 
     def _read_next_chunk_size(self) -> int:
         size: int = super()._read_next_chunk_size()  # type: ignore[misc]
-        if size < 0 or size > MAX_REPLY + 1:
+        if size < 0 or size > MAX_REPLY:
             self._close_conn()  # type: ignore[attr-defined]
-            raise http.client.HTTPException("bad chunk size")
+            raise _ReplyTooLarge("chunk too large") if size > 0 else http.client.HTTPException("bad chunk size")
         return size
 
 
@@ -345,6 +349,8 @@ def post_json(
             with conn.getresponse() as response:
                 data = _read_capped(response)
                 status, missing = response.status, response.length
+    except _ReplyTooLarge:
+        raise Unavailable("timed_out" if deadline.passed() else "reply_too_large") from None
     except (OSError, http.client.HTTPException):
         raise Unavailable("timed_out" if deadline.passed() else "connection_failed") from None
     finally:
