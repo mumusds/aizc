@@ -119,3 +119,27 @@ T018 第 2 片的两处合同空白：每日预算的取值，实例撤下的本
 | manifest | 286 个文件 | `reports/runtime/20261201T173031-manifest/result.json` `e5fdc6d96f5fd3e24a9368ea2e4d05a9ba98329bc200bdbc29f49a55afdb1493` | （不跑 pytest） |
 
 `check_contract_adr.py --base origin/main` 退出码 0。之前几轮表里的哈希是 `verify.py` 打印的摘要，不是原始日志；那几轮的原始目录还在 `reports/runtime/` 下（按时间戳），以这一版为准。
+
+## 收口复核
+
+- 审核的差异：`790341c..b7c5241`（第 5 轮的修复与记录）
+- 结论：changes_requested；高 0、中 2；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261201T173059Z-rclosing.rU37vV/review.json`，SHA-256 `d1798e954e7f46eed545ae8706a77f003078f152ececd0dfc4629618889088c5`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`5fcb6c1`，未经复核） |
+|---|---|---|---|---|
+| C-01 | 中 | 不带 id 的重发可能对应到几条字段完全相同的已存条目，没说选哪条 | 成立 | 写明第 2 片的对应顺序：带 id 的先占住各自的条目，不带 id 的按请求先后对应到还没被占用、写入字段相同的已存条目中 `(created_at, id)` 最早的一条，每条至多对应一次；补 A、B 两条相同撤下条目的验收 |
+| C-02 | 中 | 同一个 id 改成启用的 remote 可以成功，“代价”与 docs/12 却说下次保存必须先停用撤下的条目 | 成立 | “必须停用”限定为这次保存还要留着这条撤下的 host 条目；“代价”、docs/12、docs/29 同步；转换验收写明 remote 条目 `enabled=true` |
+
+验证（提交 `5fcb6c11a0bc39d958f5563d9b62f216113cdf5a`，同上环境；各档退出码 0、PASS、没有跳过）：
+
+| 档 | 用例 | `result.json` 的 SHA-256 | pytest 日志 |
+|---|---|---|---|
+| docs | 537 | `reports/runtime/20261201T173644-docs/result.json` `2e37a8238edf83deedcde073557331c2a69e1d8a0e4bbddc71ba0bf2e18be398` | `pytest-docs.log` `dfedcd0dd58a715f903bb0b70494f27c4a50b007c26065f23320379f73e7e025` |
+| reference | 364 | `reports/runtime/20261201T173715-reference/result.json` `e308e4061c3491c2bf9a5f67f977231ea057907d90fc8aa214b8c888c129befe` | `pytest-reference.log` `02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0` |
+| design | 50 | `reports/runtime/20261201T173723-design/result.json` `8200d71af98c8a8e8e3d39acee267f1df4fcbb5031165d2fb0e5304be7ad3ab3` | `pytest-design.log` `64620d6323e9ad05d54c9d9dfdbd8b63b13f26422bba5803058c5bdca0d76b8c` |
+| db | 30 | `reports/runtime/20261201T173724-db/result.json` `53d8caf9edbb1e534109b45782707bff9bc19d39e1c936f6a75b59dbc2b54c7b` | `pytest-db.log` `51a6585d74352765f63b195ebaeab26fc623ca9ac0055632ab993ff3740d254f` |
+| prototype | 38 | `reports/runtime/20261201T173726-prototype/result.json` `b1d6d81413cf625ace80f761068744dc11caec962457fa385883cdce1319ce8a` | `pytest-prototype.log` `5a617d39d896636fc0d78212102bd2734c476abd0922febf87e213a6d2a6ad4e` |
+| manifest | 286 个文件 | `reports/runtime/20261201T174156-manifest/result.json` `6474f43594cdb72c57767f3bb588da9282a9e7d7952905eae39c0f89b704879a` | （不跑 pytest） |
+
+**结论：收口复核未通过（中 2），按规则这个 PR 不合并，记为 BLOCKED，等人决定：授权再做一次收口复核（只审 `b7c5241..` 的修复），或者直接合并。** 两条意见都落在第 5 轮新补的文字上，已按建议修好，判定规则本身没有再变。高、中级条数：第 1–5 轮 4、6、3、3、3，收口复核 2。
