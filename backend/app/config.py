@@ -46,7 +46,11 @@ def _host_ok(host: str) -> bool:
         name = host.encode("idna").decode("ascii")
     except UnicodeError:
         return False
-    return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in name.lower().removesuffix(".").split("."))
+    labels = name.lower().removesuffix(".").split(".")
+    # A host that ends in a number is an IPv4 address to browsers (WHATWG URL), so it must be a valid one (R6-01).
+    if labels[-1].isdigit() or labels[-1].startswith("0x"):
+        return False
+    return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in labels)
 
 
 def plain_http_url(url: str) -> bool:

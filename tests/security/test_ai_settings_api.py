@@ -32,6 +32,9 @@ EMBED, RERANK, LOCAL_GEN = HOST_MODELS = (
 EMBED_B = HostModel(base_url="http://127.0.0.1:8083/v1", provider_type="local_tei", role="embedding", model_name="e-b")
 # Another model at EMBED's own address and adapter: only the model name differs (R2-04).
 EMBED_C = HostModel(base_url=EMBED.base_url, provider_type=EMBED.provider_type, role="embedding", model_name="e-c")
+# EMBED's own model at another address: only the address differs (R6-02).
+EMBED_D = HostModel(base_url="http://127.0.0.1:8084/v1", provider_type=EMBED.provider_type, role="embedding",
+                    model_name=EMBED.model_name)  # fmt: skip
 REMOTE = {
     "name": "cloud",
     "location": "remote",
@@ -47,7 +50,7 @@ WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "mo
 
 @pytest.fixture
 def ai_app(live_config: AppConfig) -> Iterator[FastAPI]:
-    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B, EMBED_C)}))
+    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B, EMBED_C, EMBED_D)}))
     yield app
     app.state.engine.dispose()
 
@@ -313,7 +316,12 @@ def test_an_entry_a_run_or_a_profile_refers_to_cannot_become_another_model(
     assert swapped.status_code == 200, swapped.text
     after = contract.check("setAISettings", swapped)["providers"]
     free_now = next(entry for entry in after if entry["id"] == free["id"])
-    for other in (host(EMBED_B), {"model_name": EMBED_C.model_name}, REMOTE | {"role": "embedding"}):
+    for other in (
+        host(EMBED_B),
+        {"model_name": EMBED_C.model_name},
+        {"base_url": EMBED_D.base_url},
+        REMOTE | {"role": "embedding"},
+    ):
         response = put(page, csrf, settings([as_written(used) | other, as_written(free_now)]))
         assert refused(response, contract, status=409) == []
     assert page.get(AI).json()["providers"] == after
@@ -706,6 +714,8 @@ def test_a_revocation_in_flight_is_seen_before_an_entry_is_bound(
         "https://{model-host}/v1",  # host names that are not names (R5-01)
         "https://models|backup.example/v1",
         "https://-bad.example/v1",
+        "http://192.168.1.256/v1",  # ends in a number, so an IPv4 address to browsers, and not a valid one (R6-01)
+        "http://1.2.3/v1",
     ],
 )
 def test_an_address_with_whitespace_or_control_characters_is_refused(
@@ -894,7 +904,14 @@ def test_a_slot_newly_naming_a_connector_entry_waits_for_a_revocation_in_flight(
 
 
 @pytest.mark.parametrize(
-    "url", ["http://ollama_gpu:11434/v1", "http://[::1]:8080/v1", "http://10.89.0.5:8000/v1", "https://模型.example/v1"]
+    "url",
+    [
+        "http://ollama_gpu:11434/v1",
+        "http://[::1]:8080/v1",
+        "http://10.89.0.5:8000/v1",
+        "http://192.168.1.255/v1",
+        "https://模型.example/v1",
+    ],
 )
 def test_container_names_ip_literals_and_international_names_are_accepted(url: str) -> None:
     """R5-01, control: the host syntax check keeps container and service names (underscores), IP literals in either
