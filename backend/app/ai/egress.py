@@ -1,27 +1,31 @@
 """The single egress: every model call goes through `send` (docs/12 section 4; ADR-028 point 6).
 
-Business code never calls a model client, nor `outbound`, itself. Right before each send the egress reads the
-entry, the workspace's switches and the resources again and sends nothing unless `policy.refusal` lets the content
-go: the workspace's ai_settings.enabled for generation, the entry's own enabled, both switches for a remote entry,
-and the effective policy of every resource whose content the request carries, each of them a resource of this
-workspace (ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision
-never pairs values that were never in force together. The decision is made when the call is recorded and made
-again, in full, once the connection is ready and right before anything is written, so a switch turned off while the
-name was looked up or the connection made still stops the request. That last decision locks the rows it rests on
-(FOR SHARE, in the order setAISettings locks them) and decides on the values those locks return, a missing row
-counting as off: the entry always; for generation also the workspace's settings row, the instance switch (remote
-generation only), the workspace row and the call's resources. It keeps them locked until the request is written, so
-a change to one of them (a switch turned off, a resource's own policy tightened) waits for that write and, once it
-has returned, nothing more is written on the old decision. Members' preferences and memberships are read in the same
-statement as the resources; their writers, which come with later tasks, take the workspace row FOR NO KEY UPDATE
-first and so are ordered the same way (ADR-031 point 2). Every wait of the call shares its one deadline: the
-database waits get what is left of it (lock_timeout, statement_timeout, set before each). A call whose entry could
-not be locked in time leaves no run, as a run must name its entry; once the entry and its workspace are held, a
-decision is always recorded, without its resource if that resource's row does not come in time or is deleted
-meanwhile. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call: before the
-run is recorded it ends the call with no run, at the last decision it is a refusal, and when the outcome is written
-back the run stays `running` (ADR-031 points 3 and 4). The call is copied when it is handed over: what was
-checked, hashed and sent is one body, whatever the caller does with its own objects meanwhile.
+Business code never calls a model client, nor `outbound`, itself. Right before each send the egress reads the entry,
+the workspace's switches and the resources again and sends nothing unless `policy.refusal` lets the content go: the
+workspace's ai_settings.enabled for generation, the entry's own enabled, both switches for a remote entry, and the
+effective policy of every resource whose content the request carries, each of them a resource of this workspace
+(ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision never pairs
+values that were never in force together. The decision is made when the call is recorded and made again, in full,
+once the connection is ready and right before anything is written, so a switch turned off while the name was looked
+up or the connection made still stops the request. That last decision locks the rows it rests on (FOR SHARE, in the
+order setAISettings locks them) and decides on the values those locks return, a missing row counting as off: the
+entry always; for generation also the workspace's settings row, the instance switch (remote generation only), the
+workspace row and the call's resources. It keeps them locked until the request is written, so a change to one of
+them (a switch turned off, a resource's own policy tightened) waits for that write and, once it has returned,
+nothing more is written on the old decision. Members' preferences and memberships are read in the same statement as
+the resources; their writers, which come with later tasks, take the workspace row FOR NO KEY UPDATE first and so are
+ordered the same way (ADR-031 point 2); both decisions run in READ COMMITTED, so a read after a lock sees what was
+committed before the lock came. If the database session holding the locks ends while the request is being written,
+the locks go with it and this ordering does not hold. Every wait of the call shares its one deadline: the database
+waits get what is left of it (lock_timeout, statement_timeout, set before each). A call whose entry could not be
+locked in time leaves no run, as a run must name its entry; once the entry and its workspace are held, a decision is
+always recorded: if writing the record times out (the resource's row held, say) or its resource was deleted
+meanwhile, it is written again without the resource and with no time limit, waiting at most for a lock on ai_runs
+itself. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call: before the run
+is recorded it ends the call with no run, at the last decision it is a refusal, and a write-back that fails leaves
+the run `running`, unless only the acknowledgement of its commit was lost (ADR-031 points 3 and 4). The call is
+copied when it is handed over: what was checked, hashed and sent is one body, whatever the caller does with its own
+objects meanwhile; a body that cannot be sent as UTF-8 JSON is refused before anything is decided, with no run.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
 OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
@@ -85,6 +89,9 @@ INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_rem
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
 POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
 LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "23503"
+# Both decisions lock, then read: each statement must see what was committed before its lock came (ADR-031 point 2),
+# whatever the server's or role's default isolation is. The first statement of the transaction.
+READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
@@ -191,6 +198,7 @@ def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Tar
 
 def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
     with engine.begin() as conn:
+        conn.execute(text(READ_COMMITTED))
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         _bound(conn, end)
         conn.execute(text(LOCK_ENTRY), {"ws": call.workspace_id, "id": call.provider_config_id})
@@ -246,6 +254,7 @@ def _decided_again(
         with ExitStack() as held:
             try:
                 conn = held.enter_context(engine.begin())  # a pooled connection not given in time is a refusal
+                conn.execute(text(READ_COMMITTED))
                 set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
                 settings = allow_remote = None  # a row not locked counts as off
                 if generation:
@@ -300,7 +309,12 @@ def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mappin
 def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
     """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
-    call = replace(call, resource_ids=tuple(call.resource_ids), payload=json.loads(json.dumps(call.payload)))
+    try:  # one copy is checked, hashed and sent; a body that cannot be sent as UTF-8 JSON is refused before deciding
+        payload = json.loads(json.dumps(call.payload, allow_nan=False))
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError):  # not JSON, NaN or infinity, a lone surrogate (UnicodeEncodeError)
+        raise Blocked("bad_payload") from None
+    call = replace(call, resource_ids=tuple(call.resource_ids), payload=payload)
     run_id, target, body = _prepare(engine, call, end)
     try:
         reply = outbound.post_json(

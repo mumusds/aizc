@@ -611,6 +611,87 @@ def test_tightening_what_a_request_carries_waits_until_it_is_written(
     assert len(remote.requests) == 1
 
 
+def test_a_preference_committed_while_the_last_decision_waits_for_the_workspace_row_is_seen(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-031 point 2, the other order. A preference writer holds the workspace row (FOR NO KEY UPDATE) and has
+    written, not yet committed, a member's first preference that makes an inherit article local_only. The call is
+    recorded on the old preferences, then its last decision waits for the workspace row; once the writer commits, the
+    decision sees the new preference (READ COMMITTED, whatever the default) and nothing is written."""
+    account = make_account()
+    member = add_member(live_db, account)
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    article = add_resource(live_db, account, "article")
+    assert send(engine, config, call(account, to_remote, article), timeout=5).status == 200  # positive control
+    with psycopg.connect(live_db.admin_url) as writer, ThreadPoolExecutor(1) as pool:
+        writer.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+        writer.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)",
+            (account.workspace_id, member, json.dumps({"article": "local_only"})),
+        )
+        sending = pool.submit(refused, engine, config, call(account, to_remote, article))
+        assert waiting_on_a_lock(live_db, "FROM workspaces WHERE id")
+        writer.commit()
+        assert sending.result(timeout=10) == "policy_forbids_remote"
+    assert len(remote.requests) == 1
+    assert runs(live_db, account)[-1] == ("failed", {"error": "policy_forbids_remote"})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"text": "\ud800"}, {"temperature": float("nan")}, {"stop": {"a", "b"}}],
+    ids=["surrogate", "nan", "set"],
+)
+def test_a_body_that_cannot_be_sent_as_json_is_refused_before_anything_is_decided(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], payload: dict[str, Any],
+) -> None:  # fmt: skip
+    """ADR-031 point 4. A body the egress could not send as UTF-8 JSON (a lone surrogate, NaN, a value JSON does not
+    have) is refused when it is handed over: no decision, no run, nothing sent (a plain body afterwards goes)."""
+    account = make_account()
+    settings(live_db, account)
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
+    bad = Call(account.workspace_id, account.user_id, to_host, (), "summarize", "p1", payload)
+    assert refused(engine, config, bad) == "bad_payload"
+    assert local.requests == [] and runs(live_db, account) == []
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200  # positive control
+
+
+@pytest.mark.parametrize(
+    ("over", "outcome"),
+    [(0, ("succeeded", {"status": 200})), (1, ("unknown", {"error": "reply_too_large"}))],
+    ids=["at-the-cap", "one-byte-over"],
+)
+def test_a_2xx_reply_counts_only_within_the_size_cap(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    over: int, outcome: tuple[str, dict[str, Any]],
+) -> None:  # fmt: skip
+    """ADR-031 point 4. A complete 200 read in time succeeds when it is at most MAX_REPLY bytes; one byte more and the
+    reply is not taken: the model ran, so the run is unknown."""
+    account = make_account()
+    settings(live_db, account)
+    size = outbound.MAX_REPLY + over
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size
+    server = socket.create_server(("127.0.0.1", 0))
+    address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
+    with server, ThreadPoolExecutor(1) as pool:
+        answering = pool.submit(answer_once, server, reply, reset=False)
+        capped = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="z")
+        to_host = entry(live_db, account, "host", address, model="z")
+        if over:
+            assert refused(engine, cfg(live_config, capped), call(account, to_host)) == "reply_too_large"
+        else:
+            assert len(send(engine, cfg(live_config, capped), call(account, to_host), timeout=5).body) == size
+        answering.result(timeout=10)
+    assert runs(live_db, account) == [outcome]
+
+
 def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhile(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
