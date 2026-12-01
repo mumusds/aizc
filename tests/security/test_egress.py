@@ -612,14 +612,17 @@ def answer_once(server: socket.socket, reply: bytes, *, reset: bool) -> None:
          ("failed", {"error": "http_status", "status": 302})),
         # only a 100 Continue before the connection ends: no final status, and the model may have run
         (b"HTTP/1.1 100 Continue\r\n\r\n", False, ("unknown", {"error": "connection_failed"})),
+        # the same for 103 Early Hints, which http.client by itself would take as the final status
+        (b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n", False,
+         ("unknown", {"error": "connection_failed"})),
     ],
 )  # fmt: skip
 def test_a_reply_cut_off_before_its_final_status_is_complete(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     reply: bytes, reset: bool, outcome: tuple[str, dict[str, Any]],
 ) -> None:  # fmt: skip
-    """A final status line already read is kept when the connection then breaks; an interim 100 Continue is not a
-    final status."""
+    """A final status line already read is kept when the connection then breaks; an interim 1xx is not a final status
+    (ADR-031 point 4)."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
@@ -632,6 +635,29 @@ def test_a_reply_cut_off_before_its_final_status_is_complete(
             send(engine, cfg(live_config, cut), call(account, to_host), timeout=5)
         answering.result(timeout=10)
     assert runs(live_db, account)[-1] == outcome
+
+
+def test_the_final_status_is_the_one_after_interim_responses(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
+) -> None:
+    """A 200 that follows 103 Early Hints and 100 Continue is the reply, and the run succeeded (ADR-031 point 4)."""
+    account = make_account()
+    settings(live_db, account)
+    server = socket.create_server(("127.0.0.1", 0))
+    address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
+    reply = (
+        b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n"
+        b"HTTP/1.1 100 Continue\r\n\r\n"
+        b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{"ok": true}'
+    )
+    with server, ThreadPoolExecutor(1) as pool:
+        answering = pool.submit(answer_once, server, reply, reset=False)
+        hinted = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="h")
+        to_host = entry(live_db, account, "host", address, model="h")
+        answer = send(engine, cfg(live_config, hinted), call(account, to_host), timeout=5)
+        answering.result(timeout=10)
+    assert (answer.status, answer.body) == (200, b'{"ok": true}')
+    assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
 
 
 def test_every_wait_of_a_call_shares_its_deadline(

@@ -197,17 +197,21 @@ class _BoundedResponse(http.client.HTTPResponse):
     """Checks a chunk size before the chunk is read. http.client takes int(size, 16) as it comes, and with a negative
     size it reads until the peer closes (CPython 3.12), before any cap on the reply could act: a negative size is a
     protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks.
-    Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status."""
+    Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status.
+    Interim 1xx responses (100 Continue, 103 Early Hints, ...) are skipped with their headers: the final status is the
+    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100."""
 
     def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
         super().__init__(sock, *args, **kwargs)
         self._seen = seen
 
     def _read_status(self) -> tuple[str, int, str]:
-        version, status, reason = super()._read_status()  # type: ignore[misc]
-        if status >= 200:  # a final status; 100 Continue only says the request may go on
-            self._seen(status)
-        return version, status, reason
+        while True:  # a stream of interim responses ends at the call's deadline, which shuts the socket down
+            version, status, reason = super()._read_status()  # type: ignore[misc]
+            if status >= 200:
+                self._seen(status)
+                return version, status, reason
+            http.client._read_headers(self.fp)  # type: ignore[attr-defined]  # bounded in count and line length
 
     def _read_next_chunk_size(self) -> int:
         size: int = super()._read_next_chunk_size()  # type: ignore[misc]
