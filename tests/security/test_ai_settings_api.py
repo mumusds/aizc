@@ -1003,3 +1003,70 @@ def test_a_stored_address_that_holds_a_key_is_never_read_back(
     moved = [as_written(e, base_url="https://other.example.com/v1") if e["name"] == "query" else as_written(e)
              for e in shown.values()]  # fmt: skip
     assert refused(put(page, csrf, settings(moved)), contract, status=409) == []
+
+
+ODD_ROW_SQL = (
+    "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name, enabled)"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id"
+)
+
+
+def stored_rows(live_db: LiveDatabase, account: Account) -> dict[str, tuple[str, str, bool]]:
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT name, location, base_url, enabled FROM provider_configs WHERE workspace_id = %s",
+            (account.workspace_id,),
+        )
+        return {name: (location, address, enabled) for name, location, address, enabled in rows}
+
+
+def test_a_host_row_that_reads_as_a_configured_model_is_checked_as_stored(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """Re-check C2-01: a host row (written around the API) at a configured model's address plus a query reads as that
+    model, but is not it: like a model the instance dropped, it is kept only as stored and switched off, so switching
+    it on or newly routing to it is refused and the row stays as it was."""
+    account, raw = make_account(), EMBED.base_url + "?key=k3y"
+    with live_db.admin() as su:
+        su.execute(
+            ODD_ROW_SQL,
+            (account.workspace_id, "odd", "host", EMBED.role, EMBED.provider_type, raw, EMBED.model_name, False),
+        )
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("getAISettings", page.get(AI))["providers"]
+    assert entry["base_url"] == EMBED.base_url
+    assert put(page, csrf, settings([as_written(entry)])).status_code == 200
+    assert refused(put(page, csrf, settings([as_written(entry, enabled=True)])), contract) == ["body.providers.0"]
+    routed = settings([as_written(entry)], routing=NO_ROUTING | {"embedding": entry["id"]})
+    assert refused(put(page, csrf, routed), contract) == ["body.routing.embedding"]
+    assert stored_rows(live_db, account) == {"odd": ("host", raw, False)}
+    assert page.get(AI).json()["routing"] == NO_ROUTING
+
+
+def test_an_address_the_api_cannot_show_is_kept_only_switched_off_and_never_carried_over(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """Re-check C2-02: remote rows (written around the API) whose address reads as empty. One a run refers to is kept
+    switched off as stored, so the rest of the settings can still be saved; switched on it is refused. One turned into
+    a connector entry holds the empty address a connector entry has, not the old one."""
+    account, raw = make_account(), "ftp://models.example/v1"
+    lan = add_connector(live_db, account)
+    with live_db.admin() as su:
+        for name, enabled in (("used", True), ("spare", False)):
+            su.execute(
+                ODD_ROW_SQL,
+                (account.workspace_id, name, "remote", "generation", "openai_compatible", raw, "m", enabled),
+            )
+    page, csrf = signed_in(ai_app, account)
+    shown = {e["name"]: e for e in contract.check("getAISettings", page.get(AI))["providers"]}
+    assert [e["base_url"] for e in shown.values()] == ["", ""]
+    record_run(live_db, account, shown["used"]["id"])
+    used, spare = as_written(shown["used"]), as_written(shown["spare"])
+    assert refused(put(page, csrf, settings([used, spare])), contract) == ["body.providers.0.base_url"]
+    off = used | {"enabled": False}
+    kept = put(page, csrf, settings([off, spare], remote_content_policy="public_only"))
+    assert kept.status_code == 200, kept.text
+    assert stored_rows(live_db, account) == {"used": ("remote", raw, False), "spare": ("remote", raw, False)}
+    moved = put(page, csrf, settings([off, spare | {"location": "connector", "connector_id": lan}]))
+    assert moved.status_code == 200, moved.text
+    assert stored_rows(live_db, account) == {"used": ("remote", raw, False), "spare": ("connector", "", False)}
