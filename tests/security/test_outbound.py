@@ -44,13 +44,23 @@ class Recorder:
         location: str = "",
         trickle: bool = False,
         announce: int = 2,
+        chunks: int = 0,
     ) -> None:
         self.requests: list[tuple[str, bytes]] = []
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1" if chunks else "HTTP/1.0"
+
             def do_POST(self) -> None:
                 recorder.requests.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                if chunks:  # a chunked reply of `chunks` one-byte chunks
+                    self.send_response(status)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"1\r\nx\r\n" * chunks + b"0\r\n\r\n")
+                    return
                 self.send_response(status)
                 if location:
                     self.send_header("Location", location)
@@ -652,3 +662,81 @@ def test_a_public_address_reaches_the_connection_with_the_default_configuration(
     with pytest.raises(Unavailable, match="connection_failed"):
         post(config(offline_config), target("https://llm.example.com/v1", "remote"))
     assert tried == [sockaddr]
+
+
+def paused_clock(monkeypatch: pytest.MonkeyPatch, after: str) -> None:
+    """outbound's monotonic clock jumps 100 s once `after` (a function of outbound) returns: the calling thread was
+    suspended right there. The timer threads keep the real clock."""
+    offset = [0.0]
+
+    class Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return time.monotonic() + offset[0]
+
+    real = getattr(outbound, after)
+
+    def then_pause(*args: Any, **kwargs: Any) -> Any:
+        result = real(*args, **kwargs)
+        offset[0] = 100.0
+        return result
+
+    monkeypatch.setattr(outbound, "time", Clock)
+    monkeypatch.setattr(outbound, after, then_pause)
+
+
+def test_a_pause_between_connecting_and_writing_past_the_deadline_sends_nothing(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7-01: the deadline is absolute; a thread suspended after connecting finds it passed and writes nothing. The
+    timer is kept from cutting the socket, so the check right before writing is what is shown."""
+    endpoint = recorders()
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    paused_clock(monkeypatch, "_connect")
+    monkeypatch.setattr(outbound._Deadline, "_cut_off", lambda self: None)
+    with pytest.raises(Unavailable, match="timed_out"):
+        post(cfg, target(f"http://127.0.0.1:{endpoint.port}/v1", "remote"))
+    assert endpoint.requests == []
+
+
+def test_a_reply_read_after_the_deadline_is_not_taken(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R7-01: the clock is checked again before a reply is accepted."""
+    endpoint = recorders()
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    paused_clock(monkeypatch, "_read_capped")
+    with pytest.raises(Unavailable, match="timed_out"):
+        post(cfg, target(f"http://127.0.0.1:{endpoint.port}/v1", "remote"))
+    assert len(endpoint.requests) == 1
+
+
+@pytest.mark.parametrize(("chunks", "outcome"), [(1000, "ok"), (1001, "reply_too_large")])
+def test_a_chunked_reply_is_read_in_bounded_pieces(
+    chunks: int,
+    outcome: str,
+    offline_config: AppConfig,
+    recorders: Callable[..., Recorder],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7-02: a reply of many small chunks is read READ_CHUNK at a time, never in one call that gathers it all; up to
+    MAX_REPLY it is returned whole, one byte more is refused."""
+    endpoint = recorders(chunks=chunks)
+    monkeypatch.setattr(outbound, "MAX_REPLY", 1000)
+    monkeypatch.setattr(outbound, "READ_CHUNK", 64)
+    sizes: list[Any] = []
+    real_read = http.client.HTTPResponse.read
+
+    def counted(self: http.client.HTTPResponse, amt: int | None = None) -> bytes:
+        sizes.append(amt)
+        return real_read(self, amt)
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read", counted)
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    to = target(f"http://127.0.0.1:{endpoint.port}/v1", "remote")
+    if outcome == "ok":
+        assert post(cfg, to).body == b"x" * 1000
+    else:
+        with pytest.raises(Unavailable, match=outcome):
+            post(cfg, to)
+    assert sizes and all(size is not None and size <= 64 for size in sizes)

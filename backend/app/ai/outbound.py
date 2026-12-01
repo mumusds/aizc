@@ -51,6 +51,7 @@ from app.config import AppConfig
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 MAX_REPLY = 8 * 1024 * 1024
+READ_CHUNK = 64 * 1024  # a chunked reply is read piece by piece, so memory stays near MAX_REPLY
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 # Lookups that outlive their caller's deadline keep a thread until the system resolver gives up; a pool bounds how
 # many such threads there can be, and a caller whose lookup waits in the queue still gets its answer by its deadline.
@@ -212,15 +213,19 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
 
 
 class _Deadline:
-    """Ends the exchange from a timer thread when `seconds` run out: shutting the socket down unblocks the reading
+    """Ends the exchange from a timer thread at `end` (monotonic): shutting the socket down unblocks the reading
     thread. The plain socket method also suits a TLS socket, whose own shutdown would clear its state under the
-    reading thread. A read that then sees end of file may return a partial body, so the caller checks `expired`."""
+    reading thread. A read that then sees end of file may return a partial body, so the caller checks `passed()`.
+    The timer's delay is worked out when it starts, from the absolute deadline, so a pause before that costs nothing."""
 
-    def __init__(self, conn: "_PinnedHTTP | _PinnedHTTPS", seconds: float) -> None:
+    def __init__(self, conn: "_PinnedHTTP | _PinnedHTTPS", end: float) -> None:
         self.conn = conn
+        self.end = end
         self.expired = threading.Event()
-        self._timer = threading.Timer(seconds, self._cut_off)
-        self._timer.daemon = True
+        self._timer: threading.Timer | None = None
+
+    def passed(self) -> bool:
+        return self.expired.is_set() or time.monotonic() >= self.end
 
     def _cut_off(self) -> None:
         self.expired.set()
@@ -230,11 +235,25 @@ class _Deadline:
                 socket.socket.shutdown(sock, socket.SHUT_RDWR)
 
     def __enter__(self) -> "_Deadline":
+        self._timer = threading.Timer(max(0.0, self.end - time.monotonic()), self._cut_off)
+        self._timer.daemon = True
         self._timer.start()
         return self
 
     def __exit__(self, *_: object) -> None:
-        self._timer.cancel()
+        if self._timer is not None:
+            self._timer.cancel()
+
+
+def _read_capped(response: http.client.HTTPResponse) -> bytes:
+    """At most MAX_REPLY + 1 bytes, read READ_CHUNK at a time."""
+    data = bytearray()
+    while len(data) <= MAX_REPLY:
+        piece = response.read(min(READ_CHUNK, MAX_REPLY + 1 - len(data)))
+        if not piece:
+            break
+        data += piece
+    return bytes(data)
 
 
 def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, str]:
@@ -290,12 +309,14 @@ def post_json(
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
         conn.connect()
-        deadline = _Deadline(conn, _left(end))
     except OSError:  # TimeoutError and ssl errors included; nothing has been written
         conn.close()
         raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed") from None
+    deadline = _Deadline(conn, end)
     try:
         with deadline:
+            if deadline.passed():  # checked right before anything is written
+                raise TimeoutError("timed out before anything was written")
             conn.request(
                 "POST",
                 request_path,
@@ -305,13 +326,13 @@ def post_json(
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
-                data = response.read(MAX_REPLY + 1)
+                data = _read_capped(response)
                 status, missing = response.status, response.length
     except (OSError, http.client.HTTPException):
-        raise Unavailable("timed_out" if deadline.expired.is_set() else "connection_failed") from None
+        raise Unavailable("timed_out" if deadline.passed() else "connection_failed") from None
     finally:
         conn.close()
-    if deadline.expired.is_set():
+    if deadline.passed():  # a reply that arrived after the deadline is not taken
         raise Unavailable("timed_out")
     if len(data) > MAX_REPLY:
         raise Unavailable("reply_too_large")
