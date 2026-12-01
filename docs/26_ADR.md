@@ -565,15 +565,16 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 6. **出口判定（S-H4 的出口部分）。** 所有模型调用只经过一个出口模块（docs/12 第 4 节）。每次发送前，出口重新计算并核对下面三项，任何一项不符就不发送，写一条 `ai_runs`（`state=failed`，记原因，不记正文）：
    - 工作区的 `enabled`、目标模型条目自己的 `enabled`、有效策略与两个总开关（docs/12 第 3 节的顺序，加上第 3、4 条）；
    - 目标条目的位置是否允许：发往 `remote` 要求有效策略为 `remote_allowed` 且工作区与实例的开关都允许；`local_only` 只能发往 `connector` 或 `host`；`disabled` 不发给任何生成模型；
-   - 最后一跳与标注相符：`host` 只连实例配置里那条的地址，每次发送时实际连接的对端都必须是本机或内网地址（回环、私有、链路本地），名单里的名称解析到公网地址时不发；`remote` 的地址解析后不能是回环、私有、链路本地或云元数据地址（与 docs/17 第 2 节同一套判定）。两者都连接绑定校验过的地址，不跟随重定向。`connector` 不直连，只走连接器的请求队列；连接器那一跳由连接器负责：每次发送正文时，实际连接的对端都必须是本机或内网地址（回环、私有、链路本地），连接绑定校验过的地址，不跟随重定向；指向公网地址的配置拒绝启动（参考实现 `connector/zhicang_connector.py` 的这项改动与验收归 T052，验收包括启动之后解析结果变成公网地址的情形）。
+   - 最后一跳与标注相符：`host` 只连实例配置里那条的地址，每次发送时实际连接的对端都必须是这台云主机上的模型服务：落在部署配置写明的本机地址范围里（回环，以及本机模型容器所在的网段）；名单里的名称解析到范围以外，即使是别的私网地址，也不发（D15：嵌入与重排在云主机本机完成）；`remote` 的地址解析后不能是回环、私有、链路本地或云元数据地址（与 docs/17 第 2 节同一套判定）。两者都连接绑定校验过的地址，不跟随重定向。`connector` 不直连，只走连接器的请求队列；连接器那一跳由连接器负责：每次发送正文时，实际连接的对端都必须是本机或内网地址（回环、私有、链路本地），连接绑定校验过的地址，不跟随重定向；指向公网地址的配置拒绝启动（参考实现 `connector/zhicang_connector.py` 的这项改动与验收归 T052，验收包括启动之后解析结果变成公网地址的情形）。
 
    部署配置可以另列放行的地址（默认为空），只给开发与测试里的记录端点用。
 7. **验收归属。** T018 用本机受控的记录端点验收第 1、2、3、5、6 条：
    - 允许外发的合成请求到达记录端点（阳性对照）；local_only、disabled 夹具的任何片段都不出现；
    - 同一条已入队的请求，只关掉工作区的 `enabled`、或只停用目标模型条目时，记录端点新增的请求数都为零；
    - 没有设置行时，`getAISettings` 逐项返回第 2 条的默认值；用 `setAISettings` 保存非默认的设置后，另一次读取逐项读回五项设置与四个路由槽位；两次响应都通过 OpenAPI 校验；
-   - 第 3、4 条用 `ai_policy=inherit` 的文章验收：`public_only` 下按出厂默认可以外发（阳性对照）；一名成员把文章收紧为 local_only 后零请求；只把工作区切换为 `explicit_per_resource` 后零请求；再把这条资源显式设为 remote_allowed，请求到达。另用“一名成员没设偏好、另一名成员把文档放宽为 remote_allowed”的用例验收，文档按 local_only 处理；
-   - host 条目与实例配置不一致时 422；名单里的 host 收到一次请求并返回重定向时，第二个端点收到零次，这次调用记为失败；名单里的 host 名称解析到非本机地址时，发送正文之前就拒绝；标注为 remote 而地址落在私有网段时，目标收到零次。
+   - 第 3 条用一篇 `ai_policy=inherit` 的文章、所有成员都没设偏好来验收：`public_only` 下按出厂默认请求到达（阳性对照）；只把工作区切换为 `explicit_per_resource` 后新增零次；再只把这篇文章显式设为 remote_allowed，请求到达；
+   - 第 4 条单独验收：同一篇 `inherit` 的文章在 `public_only` 下，一名成员把文章收紧为 local_only 后新增零次；另用“一名成员没设偏好、另一名成员把文档放宽为 remote_allowed”的用例，文档按 local_only 处理；
+   - host 条目与实例配置不一致时 422；名单里的 host 收到一次请求并返回重定向时，第二个端点收到零次，这次调用记为失败；同一个名单名称指向受信的本机服务时收到请求、改为指向本机范围以外的受控私网端点时，那个端点收到零次；标注为 remote 而地址落在私有网段时，目标收到零次。
 
    T029 的探测与 T053 的正式适配器在各自调用路径上复用同一个出口复验，T052 复验连接器那一跳。
 
@@ -581,4 +582,4 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **迁移方式。** 改 `database/001_initial.sql`（新表与行级安全）；产品还没有发布，没有既有数据。
 
-**影响的文件。** `database/001_initial.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`docs/34_MODEL_CONNECTOR.md`、`README.md`、`START_HERE.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_drift.py`、`MANIFEST.json`。新增一张表 `ai_settings`；不新增接口、命令、类型、枚举值。
+**影响的文件。** `backend/app/migrate.py`（注释里的表数）、`database/001_initial.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`docs/34_MODEL_CONNECTOR.md`、`README.md`、`START_HERE.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_drift.py`、`MANIFEST.json`。新增一张表 `ai_settings`；不新增接口、命令、类型、枚举值。
