@@ -6,6 +6,7 @@ Unknown keys are rejected so that a typo cannot silently drop a setting.
 
 import json
 import os
+import unicodedata
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -33,7 +34,7 @@ def plain_http_url(url: str) -> bool:
     or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6).
     Whitespace and control characters are refused before parsing: urlsplit drops some of them and keeps the rest in a
     host name, while the stored text keeps them all."""
-    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+    if any(c.isspace() or unicodedata.category(c) == "Cc" for c in url):  # C0, DEL and C1 controls (R2-02)
         return False
     try:
         parts = urlsplit(url)

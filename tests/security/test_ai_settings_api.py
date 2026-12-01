@@ -30,6 +30,8 @@ EMBED, RERANK, LOCAL_GEN = HOST_MODELS = (
 )
 # Another embedding model the instance runs, to try swapping an entry to.
 EMBED_B = HostModel(base_url="http://127.0.0.1:8083/v1", provider_type="local_tei", role="embedding", model_name="e-b")
+# Another model at EMBED's own address and adapter: only the model name differs (R2-04).
+EMBED_C = HostModel(base_url=EMBED.base_url, provider_type=EMBED.provider_type, role="embedding", model_name="e-c")
 REMOTE = {
     "name": "cloud",
     "location": "remote",
@@ -45,7 +47,7 @@ WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "mo
 
 @pytest.fixture
 def ai_app(live_config: AppConfig) -> Iterator[FastAPI]:
-    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B)}))
+    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B, EMBED_C)}))
     yield app
     app.state.engine.dispose()
 
@@ -311,7 +313,7 @@ def test_an_entry_a_run_or_a_profile_refers_to_cannot_become_another_model(
     assert swapped.status_code == 200, swapped.text
     after = contract.check("setAISettings", swapped)["providers"]
     free_now = next(entry for entry in after if entry["id"] == free["id"])
-    for other in (host(EMBED_B), REMOTE | {"role": "embedding"}):
+    for other in (host(EMBED_B), {"model_name": EMBED_C.model_name}, REMOTE | {"role": "embedding"}):
         response = put(page, csrf, settings([as_written(used) | other, as_written(free_now)]))
         assert refused(response, contract, status=409) == []
     assert page.get(AI).json()["providers"] == after
@@ -694,7 +696,14 @@ def test_a_revocation_in_flight_is_seen_before_an_entry_is_bound(
 
 
 @pytest.mark.parametrize(
-    "url", ["https://model server.example/v1", "https://models.example/v1\n", "https://models.example/v\t1"]
+    "url",
+    [
+        "https://model server.example/v1",
+        "https://models.example/v1\n",
+        "https://models.example/v\t1",
+        "https://mod\u0080el.example/v1",  # C1 controls that are not whitespace (R2-02)
+        "https://models.example\u009f/v1",
+    ],
 )
 def test_an_address_with_whitespace_or_control_characters_is_refused(
     url: str, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
@@ -705,3 +714,50 @@ def test_an_address_with_whitespace_or_control_characters_is_refused(
     assert refused(put(page, csrf, settings([REMOTE | {"base_url": url}])), contract) == ["body.providers.0.base_url"]
     with pytest.raises(ValidationError):
         HostModel(base_url=url, provider_type="local_tei", role="embedding", model_name="e")
+
+
+def test_a_retried_entry_maps_by_creation_time_before_id(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-030 (R2-03): two identical switched-off retired entries made at different times, the earlier one with the
+    larger id and a run referring to it; a retry without an id keeps the earlier one, so ordering by id alone fails."""
+    account = make_account()
+    earlier = uuid.UUID("ffffffff-ffff-4fff-8fff-" + secrets.token_hex(6))
+    later = uuid.UUID("00000000-0000-4000-8000-" + secrets.token_hex(6))
+    with live_db.admin() as su:
+        for entry_id, age in ((earlier, "1 hour"), (later, "0 hours")):
+            su.execute(
+                "INSERT INTO provider_configs(id, workspace_id, name, location, role, provider_type, base_url,"
+                " model_name, enabled, created_at) VALUES (%s, %s, %s, 'host', %s, %s, %s, %s, false,"
+                " now() - %s::interval)",
+                (entry_id, account.workspace_id, LOCAL_GEN.model_name, LOCAL_GEN.role, LOCAL_GEN.provider_type,
+                 LOCAL_GEN.base_url, LOCAL_GEN.model_name, age),
+            )  # fmt: skip
+    record_run(live_db, account, str(earlier))
+    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,)}))
+    try:
+        page, csrf = signed_in(retired, account)
+        response = put(page, csrf, settings([host(LOCAL_GEN, enabled=False)]))
+        assert response.status_code == 200, response.text
+        assert [e["id"] for e in contract.check("getAISettings", page.get(AI))["providers"]] == [str(earlier)]
+    finally:
+        retired.state.engine.dispose()
+
+
+def test_a_request_that_binds_no_connector_waits_for_no_connector(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R2-01: turning egress off with only remote entries goes through while another transaction holds an unrelated
+    connector of the workspace."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    saved = put(page, csrf, settings([REMOTE], remote_content_policy="public_only"))
+    (cloud,) = contract.check("setAISettings", saved)["providers"]
+    lan = add_connector(live_db, account)
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("UPDATE model_connectors SET name = 'busy' WHERE id = %s", (lan,))  # holds the row
+        future = pool.submit(put, page, csrf, settings([as_written(cloud)]))
+        response = future.result(timeout=5)
+        holder.rollback()
+    assert response.status_code == 200, response.text
+    assert contract.check("getAISettings", page.get(AI))["remote_content_policy"] == "disabled"

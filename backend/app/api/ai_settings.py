@@ -187,12 +187,20 @@ def _check_entries(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], hosts: set[HostKey]
 ) -> tuple[list[str], set[UUID]]:
     """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
-    # FOR SHARE, in id order: a revocation in flight (it updates the row) finishes first and its state is what is read,
-    # and a revocation that starts later waits for this write (R1-01).
-    rows = conn.execute(
-        text("SELECT id, state FROM model_connectors WHERE workspace_id = :ws ORDER BY id FOR SHARE"), {"ws": ws}
-    )
-    connectors = {row.id: row.state for row in rows}
+    # Only the connectors the request binds, FOR SHARE in id order: a revocation in flight (it updates the row)
+    # finishes first and its state is what is read, and a revocation that starts later waits for this write (R1-01).
+    # A request that binds none waits for no connector (R2-01).
+    bound = sorted({item.connector_id for item in items if item.location == "connector" and item.connector_id})
+    connectors: dict[UUID, str] = {}
+    if bound:
+        rows = conn.execute(
+            text(
+                """SELECT id, state FROM model_connectors WHERE workspace_id = :ws AND id = ANY(:ids)
+                   ORDER BY id FOR SHARE"""
+            ),
+            {"ws": ws, "ids": bound},
+        )
+        connectors = {row.id: row.state for row in rows}
     problems: list[str] = []
     stale: set[UUID] = set()
     seen: set[UUID] = set()
