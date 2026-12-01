@@ -13,24 +13,44 @@ import sys
 from pathlib import Path
 
 
-def context(root: Path) -> str:
-    lines = ['【知藏 · 会话上下文（.claude/hooks/session_context.py）】']
+def state_lines(root: Path) -> list[str]:
+    """当前任务、下一步与受阻项；字段损坏时说明哪一项坏了，其余照常给出。"""
     try:
         state = json.loads((root / '.ai/state.json').read_text(encoding='utf-8'))
-        lines.append(f"当前任务：{state.get('current_task')}（{state.get('status')}）")
-        lines.append(f"下一步：{state.get('next_action')}")
-        for blocker in state.get('blockers') or []:
+    except (OSError, ValueError) as exc:
+        return [f'读不到 .ai/state.json：{exc}']
+    if not isinstance(state, dict):
+        return [f'.ai/state.json 不是 JSON 对象（是 {type(state).__name__}），按损坏处理']
+    lines = [f"当前任务：{state.get('current_task')}（{state.get('status')}）", f"下一步：{state.get('next_action')}"]
+    blockers = state.get('blockers') or []
+    if not isinstance(blockers, list):
+        return lines + [f'.ai/state.json 的 blockers 应为列表，实际是 {type(blockers).__name__}：已跳过']
+    for blocker in blockers:
+        if isinstance(blocker, dict):
             lines.append(f"受阻：{blocker.get('task')}：{blocker.get('reason')}；需要：{blocker.get('needs')}")
-    except (OSError, ValueError, AttributeError) as exc:
-        lines.append(f'读不到 .ai/state.json：{exc}')
+        else:
+            lines.append(f'受阻（格式不对）：{blocker!r}')
+    return lines
+
+
+def checkpoint_line(root: Path) -> str:
     try:
         proc = subprocess.run([sys.executable, '-I', str(root / 'scripts/checkpoint.py'), '--summary', '--root', str(root)],
                               cwd=root, capture_output=True, text=True, timeout=60)
         out = json.loads(proc.stdout)
-        lines.append(f"检查点：{out.get('decision')}；当前里程碑 {out.get('current_milestone')}；可做任务 {out.get('allowed_tasks')}；"
-                     f"{out.get('reason')}")
+        return (f"检查点：{out.get('decision')}；当前里程碑 {out.get('current_milestone')}；可做任务 {out.get('allowed_tasks')}；"
+                f"{out.get('reason')}")
     except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError) as exc:
-        lines.append(f'检查点没有给出结论：{exc}')
+        return f'检查点没有给出结论：{exc!r}'
+
+
+def context(root: Path) -> str:
+    lines = ['【知藏 · 会话上下文（.claude/hooks/session_context.py）】']
+    for part in (lambda: state_lines(root), lambda: [checkpoint_line(root)]):
+        try:
+            lines += part()
+        except Exception as exc:  # 不让一处意外丢掉其余的上下文；原因写进注入的文字
+            lines.append(f'这一段没能生成：{exc!r}')
     lines.append('按 AGENTS.md 与 goal.md 继续：先读当前任务在 tasks/BACKLOG.json 里的 reads、vectors、design；检查点要求停下时停下。')
     return '\n'.join(lines)
 

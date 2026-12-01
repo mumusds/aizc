@@ -511,26 +511,30 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **决定。** 取第二种。人在 2026-11-30 决定两部分都做，无人值守会话沿用人在这台虚拟机上给代理的权限模式。
 
-- `scripts/drive.py`：每轮先跑 `scripts/checkpoint.py`，要求停下、全部完成、出错就停；否则启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --output-format json`，单轮有时长上限。停止条件：
-  - 连续 `max_consecutive_no_progress_rounds` 轮没有进展（HEAD 与 `.ai/state.json` 都没变）；
-  - 会话连续失败 3 次，失败之间按指数退避；
-  - 总时长超过 `max_wall_clock_hours`；
-  - 到了 `--rounds`。
+- `scripts/drive.py`：每个工作树同时只有一个驱动（运行目录里的进程锁）。每轮：
+  - 先看停止条件：人放了 `reports/runtime/drive/STOP`；到了 `--rounds`；总时长超过 `max_wall_clock_hours`；连续 `max_consecutive_no_progress_rounds` 轮没有进展（HEAD 与 `.ai/state.json` 都没变，失败的轮也算）；会话因同一根因（退出码加结果的 subtype）连续失败 `max_same_root_cause_attempts` 次。
+  - 再跑 `scripts/checkpoint.py`，解析它的 JSON，结论与退出码一致才算数。要求停下、全部完成都停；解析不了、对不上、超时按出错停下。检查点的结论原样写进 `stop.json`。
+  - 检查点通过之后才读 `.ai/budget.json`。这时工作区的授权内容已核验为 main 上人签名的版本，预算中途收紧，下一轮就按新值比较。
+  - 然后启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session> --output-format json`。会话在自己的进程组里运行，超时、结束或驱动收到终止信号时整组终止并回收。用完轮数（`error_max_turns`）是正常结束，非零退出与超时算失败，失败之间按指数退避。
+  - 检查点、会话与退避都按同一个截止时间的剩余时间限时；会话之后的回收与快照，用截止时间之前预留的一段时间。
 
   每轮的记录与停下的原因写到 `reports/runtime/drive/`。驱动本身不改仓库文件。
 - `.claude/hooks/session_context.py`（SessionStart，匹配 startup、resume、compact）：把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话；读不到时只说明，不阻塞会话。只用标准库，用系统的 `python3 -I` 运行。
 - 用法写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
 
-**代价。** 无人值守的会话权限与人给代理的一致，护栏靠项目的 deny 规则、钩子、检查点与 CI；每轮会话的轮数预算（`max_iterations_per_session`）没有命令行参数可以强制，由单轮时长上限兜底。驱动停下后要人看记录决定下一步。
+**代价。** 无人值守的会话权限与人给代理的一致，护栏靠项目的 deny 规则、钩子、检查点与 CI；会话里另开会话（setsid）的进程不在进程组里，要整体兜底就用 systemd 运行驱动（KillMode=control-group）。遇到用量限流时，驱动按同一根因的失败退避，到次数上限就停下等人，不在额度窗口里一直重试。驱动停下后要人看记录决定下一步。
 
 **迁移方式。** 不涉及数据。
 
 **测试。** `validation/test_guardrails.py`：
-- 检查点要求停下时不启动会话；
-- 全部完成与检查点出错时停下；
-- 连续没有进展、连续失败（含退避）、总时长与轮数上限；
-- 恢复提示词与 goal.md 一字不差，权限模式正确；
-- 钩子注入状态与检查点结论，没有状态文件时不阻塞；
+- 检查点要求停下时不启动会话，`stop.json` 保留检查点的结论；结论与退出码对不上、输出解析不了、脚本缺失、超时都算出错；
+- 全部完成、连续没有进展（失败的轮也算）、同一根因的失败次数（取自预算，根因不同重新计数）、`error_max_turns` 不算失败；
+- 会话的时限与退避按剩余时间截短；检查点之后重读预算，收紧后按新值停下；预算的值不是正数就停下；
+- STOP 文件在启动前与运行中都生效；`--dry-run` 与 `--rounds`；
+- 会话超时与正常结束之后，它派生的子进程都已终止；
+- 同一工作树的第二个驱动不启动；驱动收到 SIGTERM 时整组终止会话、记下原因；
+- 恢复提示词与 goal.md 一字不差，权限模式与轮数上限正确；
+- 钩子注入状态与检查点结论，没有状态文件、状态字段类型不对时不阻塞，其余字段照常注入；
 - 钩子在 startup、resume、compact 时注册。
 
 **影响的文件。** `scripts/drive.py`、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
