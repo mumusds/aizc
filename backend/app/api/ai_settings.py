@@ -83,8 +83,11 @@ READ_SETTINGS = """
     SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
-                     FROM (SELECT created_at, id, name, location, role, provider_type, base_url, model_name,
-                                  connector_id, enabled, secret_ciphertext IS NOT NULL AS api_key_configured
+                     FROM (SELECT created_at, id, name, location, role, provider_type,
+                                  -- the server does not know a connector's model address (AIProvider.base_url)
+                                  CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
+                                  model_name, connector_id, enabled,
+                                  secret_ciphertext IS NOT NULL AS api_key_configured
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers
     FROM (SELECT CAST(:ws AS uuid) AS id) w LEFT JOIN ai_settings s ON s.workspace_id = w.id"""

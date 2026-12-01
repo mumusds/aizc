@@ -365,26 +365,31 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         retired.state.engine.dispose()
 
 
-def test_a_kept_connector_binding_still_meets_the_field_rules(
+def test_a_connector_entry_never_shows_or_keeps_a_model_address(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
-    """Only the connector's state is exempt for a kept binding. A connector entry stored with an address (the database
-    allows one) is refused until the address is cleared, and clearing it binds nothing new."""
-    account = make_account()
+    """The server neither knows nor stores a connector's model address (AIProvider.base_url). A row stored with one
+    (the database allows it) reads with an empty address; sending one is refused even for a kept binding, whose only
+    exemption is the connector's state; the next save clears the stored one."""
+    account, address = make_account(), "http://10.0.0.9/v1"
     lan = add_connector(live_db, account)
     with live_db.admin() as su:
         su.execute(
             "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
-            " connector_id, enabled) VALUES (%s, 'lan', 'connector', 'generation', 'ollama', 'http://10.0.0.9/v1',"
-            " 'g', %s, true)",
-            (account.workspace_id, lan),
+            " connector_id, enabled) VALUES (%s, 'lan', 'connector', 'generation', 'ollama', %s, 'g', %s, true)",
+            (account.workspace_id, address, lan),
         )
         su.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
     page, csrf = signed_in(ai_app, account)
-    (stored,) = contract.check("getAISettings", page.get(AI))["providers"]
-    assert refused(put(page, csrf, settings([as_written(stored)])), contract) == ["body.providers.0.base_url"]
-    cleared = contract.check("setAISettings", put(page, csrf, settings([as_written(stored, base_url="")])))
-    assert cleared["providers"] == [stored | {"base_url": ""}]
+    read = page.get(AI)
+    assert address not in read.text
+    (stored,) = contract.check("getAISettings", read)["providers"]
+    assert stored["base_url"] == ""
+    sent = put(page, csrf, settings([as_written(stored, base_url=address)]))
+    assert refused(sent, contract) == ["body.providers.0.base_url"]
+    assert contract.check("setAISettings", put(page, csrf, settings([as_written(stored)])))["providers"] == [stored]
+    with live_db.admin() as su:
+        assert su.execute("SELECT base_url FROM provider_configs WHERE id = %s", (stored["id"],)).fetchone() == ("",)
 
 
 def test_repeating_a_put_keeps_the_entries_and_their_ids(
