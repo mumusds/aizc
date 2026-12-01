@@ -1855,7 +1855,7 @@ def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
 
 
 def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monkeypatch):
-    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内整组终止（派生的子进程也不留下，收口复核 F3），
+    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内整组终止（同组的子进程也不留下，收口复核 F3），
     不再运行后面的查询，返回叫停原因；驱动按叫停处理，STOP 随后被删也不再开一轮。"""
     root, git = drive_repo(tmp_path)
     before = drive.snapshot(root, drive.monotonic() + 20)
@@ -1876,6 +1876,36 @@ def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monk
     out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 3, during=stop_at_end), checkpoint=fresh())
     record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
     assert (out['reason'], out['rounds'], record['stopped'], record['new_work_files']) == ('manual', 1, 'manual', None)
+
+
+def test_drive_opens_the_next_round_when_a_post_session_query_runs_out_of_time(tmp_path, monkeypatch):
+    """再复核 F2：查询到点只让这一轮的新增提交按查不了处理，不算叫停，驱动照常开下一轮。"""
+    root, git = drive_repo(tmp_path)
+    calls = slow_git(tmp_path, monkeypatch, 3, only='log')
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 1.5)
+    session = FakeSession(root, git, [(0, None, False)] * 2, during=lambda n: commit_files(root, git, f'backend/m{n}.py'))
+    out = run_drive(root, session, checkpoint=fresh(), rounds=2)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert (out['reason'], out['rounds'], len(session.calls)) == ('rounds', 2, 2) and calls().count('log') == 2
+    assert (record['stopped'], record['new_work_files'], record['progress']) == (None, None, False)
+
+
+def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
+    """再复核 F1：整组终止只管到 git 运行期间还在它进程组里的进程，所以驱动的四种只读查询不能派生子进程。
+    打开容易让 git 派生进程的配置，用 GIT_TRACE 核对会话之后的快照与新增提交查询：没有 run_command 与 start_command。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    commit_files(root, git, 'backend/m1.py')
+    for key, value in (('core.fsmonitor', 'true'), ('gc.auto', '1'), ('maintenance.auto', 'true'),
+                       ('log.showSignature', 'true'), ('core.pager', 'cat'), ('color.ui', 'always')):
+        git('config', key, value)
+    trace = tmp_path / 'git-trace.log'
+    monkeypatch.setenv('GIT_TRACE', str(trace))
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert (work, seen_stop) == (['backend/m1.py'], None) and after['tips'] is not None
+    text = trace.read_text(encoding='utf-8')
+    assert all(f'built-in: git {name}' in text for name in ('rev-parse', 'for-each-ref', 'cat-file', 'log'))
+    assert 'run_command:' not in text and 'start_command:' not in text
 
 
 def test_drive_halts_on_a_stop_seen_during_the_snapshot_before_a_session(tmp_path, monkeypatch):

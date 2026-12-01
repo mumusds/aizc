@@ -141,7 +141,8 @@ def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None,
     出错、超时，或退出码为 0 却有诊断输出（例如跳过了读不了的引用），都返回 None（ADR-029 R1-03、R2-01）。"""
     if interrupted() or deadline - monotonic() <= 0:
         return None
-    try:  # 自己的进程组：叫停或超时时整组终止，git 派生的子进程也不留下（收口复核 F3）
+    try:  # 自己的进程组：叫停或超时时整组终止，git 运行期间还在组里的子进程一并终止（收口复核 F3）。驱动的四种只读查询
+        # 本来不派生子进程（用例用 GIT_TRACE 核对），离开进程组或比 git 活得更久的进程不另外追踪（ADR-029“代价”）
         proc = subprocess.Popen([GIT, *args], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
