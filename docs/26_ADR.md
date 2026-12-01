@@ -502,3 +502,35 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 修改前的实现有 6 条新用例不通过。
 
 **影响的文件。** `scripts/approvals.py`、`scripts/checkpoint.py`、`.github/workflows/ci.yml`、`validation/test_approvals.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-027｜外部驱动与会话上下文钩子｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md` 的 A4）指出没有执行器：一次 Claude Code 会话有上限（用量、终端关掉），会话结束工作就停了，要人手动重开；上下文压缩之后，代理可能凭记忆而不是凭状态文件接着做。
+
+**选项。** 一是人每次手动开会话。二是外部驱动脚本一轮一轮启动无人值守的会话，加一个会话开始时注入状态的钩子。
+
+**决定。** 取第二种。人在 2026-11-30 决定两部分都做，无人值守会话沿用人在这台虚拟机上给代理的权限模式。
+
+- `scripts/drive.py`：每轮先跑 `scripts/checkpoint.py`，要求停下、全部完成、出错就停；否则启动 `claude -p <goal.md 的恢复提示词> --permission-mode bypassPermissions --output-format json`，单轮有时长上限。停止条件：
+  - 连续 `max_consecutive_no_progress_rounds` 轮没有进展（HEAD 与 `.ai/state.json` 都没变）；
+  - 会话连续失败 3 次，失败之间按指数退避；
+  - 总时长超过 `max_wall_clock_hours`；
+  - 到了 `--rounds`。
+
+  每轮的记录与停下的原因写到 `reports/runtime/drive/`。驱动本身不改仓库文件。
+- `.claude/hooks/session_context.py`（SessionStart，匹配 startup、resume、compact）：把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话；读不到时只说明，不阻塞会话。只用标准库，用系统的 `python3 -I` 运行。
+- 用法写进 `docs/40_AUTONOMOUS_DEV_VM.md` 第 7 节。
+
+**代价。** 无人值守的会话权限与人给代理的一致，护栏靠项目的 deny 规则、钩子、检查点与 CI；每轮会话的轮数预算（`max_iterations_per_session`）没有命令行参数可以强制，由单轮时长上限兜底。驱动停下后要人看记录决定下一步。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_guardrails.py`：
+- 检查点要求停下时不启动会话；
+- 全部完成与检查点出错时停下；
+- 连续没有进展、连续失败（含退避）、总时长与轮数上限；
+- 恢复提示词与 goal.md 一字不差，权限模式正确；
+- 钩子注入状态与检查点结论，没有状态文件时不阻塞；
+- 钩子在 startup、resume、compact 时注册。
+
+**影响的文件。** `scripts/drive.py`、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。

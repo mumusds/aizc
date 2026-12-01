@@ -1457,3 +1457,116 @@ def test_ssh_hook_still_allows_keygen_by_path(ssh_config):
 def test_ssh_hook_fails_closed_on_events_it_cannot_inspect(event, ssh_config):
     """缺字段、字段类型不对、不认识的工具里带受保护路径，都按拒绝处理（PR #7 审核 R11）。"""
     assert run_hook(event, ssh_config).returncode == 2, event
+
+
+# ---------------------------------------------------------------- 外部驱动与会话上下文（ADR-027）
+
+drive = load('drive')
+
+
+def drive_repo(tmp_path):
+    root = tmp_path / 'repo'
+    (root / '.ai').mkdir(parents=True)
+    (root / '.ai/state.json').write_text('{"current_task": "T018"}\n', encoding='utf-8')
+    git = git_repo(root)
+    git('add', '-A')
+    git('commit', '-q', '-m', 'state')
+    return root, git
+
+
+def drive_limits(**kw):
+    return drive.Limits(wall_clock_s=kw.get('wall', 3600), no_progress_rounds=kw.get('no_progress', 3), session_timeout_s=60,
+                        rounds=kw.get('rounds'), backoff_s=1)
+
+
+def scripted(values):
+    it = iter(values)
+    return lambda *args: next(it)
+
+
+def test_drive_stops_at_a_checkpoint_without_starting_a_session(tmp_path):
+    root, _ = drive_repo(tmp_path)
+    sessions = []
+    out = drive.drive(root, drive_limits(), tmp_path / 'log', checkpoint=lambda r: drive.STOP,
+                      session=lambda r, t: sessions.append(1) or (0, ''))
+    assert (out['reason'], out['ok'], out['rounds'], sessions) == ('checkpoint_stop', True, 0, [])
+    assert json.loads((tmp_path / 'log/stop.json').read_text(encoding='utf-8'))['reason'] == 'checkpoint_stop'
+
+
+@pytest.mark.parametrize('code,reason,ok', [(drive.DONE, 'done', True), (1, 'checkpoint_error', False)])
+def test_drive_ends_on_done_or_a_checkpoint_error(tmp_path, code, reason, ok):
+    root, git = drive_repo(tmp_path)
+
+    def work(r, t):
+        (root / 'work.txt').write_text('x\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-q', '-m', 'progress')
+        return 0, '{"result": "ok"}'
+    out = drive.drive(root, drive_limits(), tmp_path / 'log', checkpoint=scripted([drive.CONTINUE, code]), session=work)
+    assert (out['reason'], out['ok'], out['rounds']) == (reason, ok, 1)
+    record = json.loads((tmp_path / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert record['before']['head'] != record['after']['head'] and record['exit_code'] == 0
+
+
+def test_drive_stops_after_rounds_without_progress(tmp_path):
+    root, _ = drive_repo(tmp_path)
+    out = drive.drive(root, drive_limits(no_progress=3), tmp_path / 'log', checkpoint=lambda r: drive.CONTINUE,
+                      session=lambda r, t: (0, ''))
+    assert (out['reason'], out['ok'], out['rounds']) == ('no_progress', False, 3)
+
+
+def test_drive_backs_off_and_stops_after_repeated_failures(tmp_path):
+    root, _ = drive_repo(tmp_path)
+    waits = []
+    out = drive.drive(root, drive_limits(), tmp_path / 'log', checkpoint=lambda r: drive.CONTINUE,
+                      session=lambda r, t: (124, 'timeout'), sleep=waits.append)
+    assert (out['reason'], out['ok'], out['rounds'], waits) == ('failures', False, drive.MAX_FAILURES, [1, 2])
+
+
+def test_drive_respects_the_wall_clock_and_the_round_limit(tmp_path):
+    root, _ = drive_repo(tmp_path)
+    ticks = iter(range(0, 10_000, 100))
+    out = drive.drive(root, drive_limits(wall=150), tmp_path / 'a', checkpoint=lambda r: drive.CONTINUE,
+                      session=lambda r, t: (0, ''), clock=lambda: next(ticks))
+    assert out['reason'] == 'wall_clock' and not out['ok']
+    out = drive.drive(root, drive_limits(rounds=1), tmp_path / 'b', checkpoint=lambda r: drive.CONTINUE, session=lambda r, t: (0, ''))
+    assert (out['reason'], out['rounds']) == ('rounds', 1)
+
+
+def test_drive_starts_sessions_with_the_resume_prompt_of_goal(monkeypatch, tmp_path):
+    """恢复提示词与 goal.md 的一字不差；无人值守会话沿用人给代理的权限模式（人 2026-11-30 决定）。"""
+    goal = (R / 'goal.md').read_text(encoding='utf-8')
+    assert f'“{drive.RESUME_PROMPT}”' in goal
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(cmd=cmd, timeout=kwargs.get('timeout'))
+        return SimpleNamespace(returncode=0, stdout='{}', stderr='')
+    monkeypatch.setattr(drive.subprocess, 'run', fake_run)
+    assert drive.run_session(tmp_path, 42)[0] == 0
+    assert seen['cmd'][:3] == ['claude', '-p', drive.RESUME_PROMPT] and seen['timeout'] == 42
+    assert seen['cmd'][seen['cmd'].index('--permission-mode') + 1] == 'bypassPermissions'
+
+
+def test_session_context_hook_injects_state_and_checkpoint():
+    proc = subprocess.run([sys.executable, '-I', str(R / '.claude/hooks/session_context.py')], capture_output=True, text=True,
+                          env={**os.environ, 'CLAUDE_PROJECT_DIR': str(R)}, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)['hookSpecificOutput']
+    state = json.loads((R / '.ai/state.json').read_text(encoding='utf-8'))
+    assert out['hookEventName'] == 'SessionStart'
+    assert f"当前任务：{state['current_task']}" in out['additionalContext'] and '检查点：' in out['additionalContext']
+
+
+def test_session_context_hook_does_not_block_without_state(tmp_path):
+    proc = subprocess.run([sys.executable, '-I', str(R / '.claude/hooks/session_context.py')], capture_output=True, text=True,
+                          env={**os.environ, 'CLAUDE_PROJECT_DIR': str(tmp_path)}, timeout=120)
+    assert proc.returncode == 0 and '读不到 .ai/state.json' in json.loads(proc.stdout)['hookSpecificOutput']['additionalContext']
+
+
+def test_session_context_hook_runs_on_startup_resume_and_compact():
+    settings = json.loads((R / '.claude/settings.json').read_text(encoding='utf-8'))
+    entries = settings['hooks']['SessionStart']
+    assert any(set(e['matcher'].split('|')) >= {'startup', 'resume', 'compact'}
+               and any('session_context.py' in h['command'] and h['command'].startswith('python3 -I') for h in e['hooks'])
+               for e in entries), entries

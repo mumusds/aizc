@@ -93,6 +93,17 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 - **软检查点**：写完报告继续。
 - **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at`、`approved_by` 与 `approved_commit`（检查点停下时在理由里给出的受测提交号，也就是你验收的那份代码），用自己的签名密钥提交。代理不得自己填（ADR-021）。
 
+### 外部驱动与会话上下文（ADR-027）
+
+一次会话有上限（用量、终端关掉），会话结束工作就停了。`scripts/drive.py` 在虚拟机里一轮一轮启动无人值守的会话，按 goal.md 的恢复提示词续做。在 tmux 里运行：`tmux new -s drive 'python3 scripts/drive.py'`（只试一轮加 `--rounds 1`，只看检查点加 `--dry-run`）。
+
+- 每轮先跑 `scripts/checkpoint.py`：要求停下（未批准的硬检查点、授权违规）、全部完成、出错，驱动都停。
+- 会话用 `claude -p … --permission-mode bypassPermissions`，与人在这台虚拟机上给代理的权限一致（人 2026-11-30 决定）；单轮有时长上限（默认 120 分钟）。
+- 连续 `max_consecutive_no_progress_rounds` 轮没有进展（HEAD 与 `.ai/state.json` 都没变）、会话连续失败 3 次（失败之间退避）、总时长超过 `max_wall_clock_hours`（`.ai/budget.json`），驱动停下。
+- 每轮的记录与停下的原因在 `reports/runtime/drive/<运行编号>/`。驱动停下后，人看 `stop.json` 与 `.ai/state.json` 决定下一步。
+
+`.claude/hooks/session_context.py`（SessionStart，会话启动、恢复、上下文压缩之后）把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话，压缩之后不靠记忆接着做。
+
 ### 人的签名（ADR-018、ADR-026）
 
 `.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它；它要完整的 git 历史。`.ai/` 下这四个文件不在文件清单里，人改它们不用重新生成清单。

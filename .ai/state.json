@@ -13,5 +13,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "PR #8、#9、#10 与 ADR-026 的 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。不等它们：下一个护栏 PR 先把 CI 的授权核验改成前面步骤失败也照样运行（ADR-026 的后续待办），然后做第 4 步的安全 ADR（含显式 /加密 的标签规则、R053 按配置选路的口径、幂等键长度的合同冲突），第 5 步的外部驱动脚本，然后做 T018。"
+  "next_action": "PR #9（ADR-024、ADR-025）、#11（ADR-026）、#12（CI 授权核验独立作业）与第 5 步的驱动 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。不等它们：做 T018。T018 开工前先按改合同流程写 ADR，定下 S-M7（数据库引擎 hide_parameters）与 S-M14 中工作区外发总开关的来源和读取规则（见 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 7 节的安全条目表）。"
 }
