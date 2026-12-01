@@ -540,3 +540,38 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 钩子在 startup、resume、compact 时注册。
 
 **影响的文件。** `scripts/drive.py`、`scripts/checkpoint.py`（输出核验的授权摘要）、`.claude/hooks/session_context.py`、`.claude/settings.json`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`.ai/state.json`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值。
+
+## ADR-028｜T018 开工前：日志不带 SQL 参数、工作区 AI 设置的存储、模型条目的信任边界与出口判定｜接受
+
+**背景。** 2026-11-29 的审核（`docs/reviews/2026-11-29-plan-config-autonomy-review.md`）第 7 节把三件事分给 T018，要在它开工前定下：
+- S-M7：数据库引擎没开 `hide_parameters`，异常日志会带 SQL 参数，以后就是正文与密文。
+- S-M14 的存储部分：`AISettings` 的 `enabled`、`remote_content_policy`、`daily_budget`、`output_locale`、`routing` 在数据库里没有地方存；`remote_content_policy` 的 `public_only`、`explicit_per_resource` 两个取值在文档里没有含义。
+- S-H4 的信任边界与出口判定：`AIProviderWrite.location` 由使用者随意填写，填 `host` 却指向云端，就绕过了 local_only、disabled 与总开关；出口只看标注、不看实际目的地。
+
+另有一处文档缺口：docs/12 第 3 节的“使用者在偏好里按类型设的默认”，在多人工作区里没有说用谁的偏好（资源没有创建者一列）。
+
+**决定。**
+
+1. **日志不带 SQL 参数（S-M7）。** 数据库引擎以 `hide_parameters=True` 创建。T018 用一条带哨兵参数、必然出错的语句验收：异常文字与日志里都没有哨兵。
+2. **工作区 AI 设置的存储（S-M14）。** 新表 `ai_settings`，每个工作区至多一行，与其他工作区表一样启用并强制行级安全。列：`enabled`、`remote_content_policy`（默认 `disabled`）、`daily_budget`、`output_locale`、四个路由槽位（各以 `(workspace_id, 槽位)` 外键指向 `provider_configs`）、`updated_at`。
+   - 没有这一行时，`getAISettings` 返回默认值：`enabled=false`、`remote_content_policy=disabled`，其余为 null；`embedding_dimension` 是常量，不存。
+   - `setAISettings` 在一个事务里写设置行与模型条目；路由槽位只能指向本工作区、角色与位置都符合 docs/12 第 4 节的条目，否则 422。
+   - 出口只读这张表的开关，不读 `provider_configs` 的 `remote_policy` 与 `daily_budget` 两列（它们不在接口里）；这两列的去留归 T029。
+3. **`remote_content_policy` 的含义。**
+   - `disabled`：不外发任何内容。
+   - `public_only`：有效策略为 `remote_allowed` 的内容可以外发，不论这个值来自资源自己、偏好还是类型默认。
+   - `explicit_per_resource`：只有资源自己的 `ai_policy` 写明 `remote_allowed` 才外发；靠偏好或类型默认得到的 `remote_allowed` 按 `local_only` 处理。
+4. **偏好用谁的。** 按类型的默认取这个工作区全体成员偏好里最严的一个（`disabled` 严于 `local_only` 严于 `remote_allowed`）；个人工作区就是本人的。这样任何成员都不会因为别人的偏好，让自己认为是私人的那类内容外发。
+5. **模型条目的信任边界（S-H4）。** `location=host` 的条目只能指向实例部署配置里列出的本机模型地址；接口改不了这份名单，`setAISettings` 写入名单以外的 host 地址返回 422。`location=connector` 的条目 `base_url` 为空。`location=remote` 的条目由工作区自己填写，受第 6 条的出口判定约束。
+6. **出口判定（S-H4 的出口部分）。** 所有模型调用只经过一个出口模块（docs/12 第 4 节）。每次发送前，出口重新计算并核对下面三项，任何一项不符就不发送，写一条 `ai_runs`（`state=failed`，记原因，不记正文）：
+   - 有效策略与两个总开关（docs/12 第 3 节的顺序，加上第 3、4 条）；
+   - 目标条目的位置是否允许：发往 `remote` 要求有效策略为 `remote_allowed` 且工作区与实例的开关都允许；`local_only` 只能发往 `connector` 或 `host`；`disabled` 不发给任何生成模型；
+   - 实际目的地与标注相符：`host` 的地址必须在实例名单里；`remote` 的地址解析后不能是回环、私有、链路本地或云元数据地址（与 docs/17 第 2 节同一套判定），连接绑定校验过的地址，不跟随重定向；`connector` 不直连，只走连接器的请求队列。
+   部署配置可以另列放行的地址（默认为空），只给开发与测试里的记录端点用。
+7. **验收归属。** T018 用本机受控的记录端点验收第 1、2、5、6 条：允许外发的合成请求到达记录端点（阳性对照）；local_only、disabled 夹具的任何片段都不出现；标注为 host 而地址不在名单里、标注为 remote 而地址落在私有网段的条目，都一个请求不发。T029 的探测与 T053 的正式适配器在各自调用路径上复用同一个出口复验。
+
+**代价。** 多一张表；多人工作区里，一个成员把某类内容设为 local_only，全工作区的这类内容都不外发。本机模型地址要在部署时配置。
+
+**迁移方式。** 改 `database/001_initial.sql`（新表与行级安全）；产品还没有发布，没有既有数据。
+
+**影响的文件。** `database/001_initial.sql`、`docs/06_DATABASE.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`MANIFEST.json`。新增一张表 `ai_settings`；不新增接口、命令、类型、枚举值。

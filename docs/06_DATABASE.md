@@ -161,6 +161,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 | `annotations` | 工作区 | — |
 | `model_connectors` | 工作区 | 是 |
 | `provider_configs` | 工作区 | — |
+| `ai_settings` | 工作区 | — |
 | `embedding_profiles` | 工作区 | — |
 | `search_chunks` | 工作区 | — |
 | `chunk_embeddings` | 工作区 | — |
@@ -181,7 +182,7 @@ jobs的item必须属于同一ingestion：使用`(workspace_id,ingestion_id,item_
 | `import_sessions` | 工作区 | 是 |
 | `import_files` | 工作区 | — |
 
-共 45 张表。
+共 46 张表。
 <!-- END:tables -->
 
 ### 9.5 2.1 勘误补充的列（ADR-011）

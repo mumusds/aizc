@@ -270,6 +270,20 @@ CHECK(location='remote' OR remote_policy='disabled'),
 FOREIGN KEY(workspace_id,connector_id) REFERENCES model_connectors(workspace_id,id)
 );
 
+-- ADR-028：工作区的 AI 设置（AISettings 里模型条目以外的部分），每个工作区至多一行；没有这一行时按默认值。
+CREATE TABLE ai_settings (
+workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE RESTRICT,
+enabled boolean NOT NULL DEFAULT false,
+remote_content_policy text NOT NULL DEFAULT 'disabled' CHECK(remote_content_policy IN ('disabled','public_only','explicit_per_resource')),
+daily_budget numeric CHECK(daily_budget>=0), output_locale text CHECK(output_locale IN ('zh-CN','en')),
+routing_generation_public uuid, routing_generation_private uuid, routing_embedding uuid, routing_rerank uuid,
+updated_at timestamptz NOT NULL DEFAULT now(),
+FOREIGN KEY(workspace_id,routing_generation_public) REFERENCES provider_configs(workspace_id,id),
+FOREIGN KEY(workspace_id,routing_generation_private) REFERENCES provider_configs(workspace_id,id),
+FOREIGN KEY(workspace_id,routing_embedding) REFERENCES provider_configs(workspace_id,id),
+FOREIGN KEY(workspace_id,routing_rerank) REFERENCES provider_configs(workspace_id,id)
+);
+
 CREATE TABLE embedding_profiles (
 id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
@@ -672,6 +686,13 @@ WITH CHECK (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::
 ALTER TABLE provider_configs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE provider_configs FORCE ROW LEVEL SECURITY;
 CREATE POLICY workspace_isolation ON provider_configs
+USING (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid)
+WITH CHECK (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid);
+
+
+ALTER TABLE ai_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ai_settings FORCE ROW LEVEL SECURITY;
+CREATE POLICY workspace_isolation ON ai_settings
 USING (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid)
 WITH CHECK (workspace_id = NULLIF(current_setting('app.workspace_id',true),'')::uuid);
 

@@ -2,7 +2,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `001_initial.sql` | 第一个迁移：45 张表、索引、行级安全策略。Alembic 把它原样作为初始版本 |
+| `001_initial.sql` | 第一个迁移：46 张表、索引、行级安全策略。Alembic 把它原样作为初始版本 |
 | `roles.example.sql` | 迁移角色与运行角色的示例；数据库归迁移角色所有（ADR-016） |
 
 说明文档是 [docs/06_DATABASE.md](../docs/06_DATABASE.md)。

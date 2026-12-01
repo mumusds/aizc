@@ -411,7 +411,7 @@ def test_production_is_not_claimed():
 def test_sql_static_invariants():
     tables = set(re.findall(r'CREATE TABLE\s+(\w+)', SQL))
     refs = set(re.findall(r'REFERENCES\s+(\w+)', SQL))
-    assert len(tables) == 45 and refs <= tables, refs - tables
+    assert len(tables) == 46 and refs <= tables, refs - tables
     assert re.search(r'vector\(1024\)', SQL) and 'app.workspace_id' in SQL and 'app.user_id' in SQL and 'app.instance_admin' in SQL
     assert re.search(r'FOREIGN KEY\s*\(workspace_id,\s*id,\s*current_version_id\)', SQL, re.I)
     assert 'FOREIGN KEY(workspace_id,ingestion_id,item_id) REFERENCES ingestion_items(workspace_id,ingestion_id,id)' in SQL
