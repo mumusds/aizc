@@ -98,8 +98,9 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
     read_end, write_end = os.pipe()
     size = fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)  # the kernel may round up to its page size
     assert os.write(write_end, b"x" * size) == size  # full: the worker's first write blocks
-    # buffered stderr, as by default: unbuffered writes skip the layer where the old handler failed
-    env = {k: v for k, v in os.environ.items() if k not in ("TECHVAULT_CONFIG_FILE", "PYTHONUNBUFFERED")}
+    # No PYTHON* settings: stderr stays buffered (unbuffered writes skip the layer where the old handler failed), and
+    # nothing but the worker writes to it (import timing, warnings or verbose output would block on the full pipe).
+    env = {k: v for k, v in os.environ.items() if k != "TECHVAULT_CONFIG_FILE" and not k.startswith("PYTHON")}
     proc = subprocess.Popen([sys.executable, "-m", "app.cli", "worker"], stderr=write_end, env=env)
     os.close(write_end)
     out, deadline = b"", time.monotonic() + START_TIMEOUT
