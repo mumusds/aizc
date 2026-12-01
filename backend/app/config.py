@@ -85,7 +85,7 @@ class MigratorConfig(BaseModel):
 
 
 def shown_url(url: str) -> str:
-    """A stored model address as the API shows it: getAISettings never returns a key (docs/07 section 7). A plain
+    """A stored model address as the API shows it: getAISettings never returns a key (docs/07 section 6). A plain
     address is shown as it is; otherwise user info, query and fragment, which may hold one, are dropped, and an address
     that is still not plain is shown empty (R7-01)."""
     if plain_http_url(url):

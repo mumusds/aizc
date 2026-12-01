@@ -961,36 +961,45 @@ def test_both_operations_need_the_settings_admin_scope(
 def test_a_stored_address_that_holds_a_key_is_never_read_back(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
-    """R7-01: rows the database holds with user info, a query or a fragment in the address (written around the API)
-    read without them, with or without a settings row; sent back as shown they are unchanged, a run notwithstanding,
-    and the next save stores the address as shown."""
-    account, key = make_account(), "s3cretKEY"
-    rows = (
-        ("cloud", "remote", "generation", "openai_compatible", f"https://u:{key}@llm.example.com/v1?key={key}#{key}"),
-        ("local", "host", "embedding", EMBED.provider_type, f"http://u:{key}@127.0.0.1:8081/v1"),
-    )
+    """R7-01, closing check C-01 and C-02: rows the database holds (written around the API) with a key in the user
+    info, the query or the fragment read without it, before and after the workspace has a settings row. Sent back as
+    shown they are unchanged and keep the stored address, so a run still points at the address it used; another
+    address for the entry a run refers to is another model (409)."""
+    account = make_account()
+    rows = {
+        "user": ("remote", "generation", "https://u:k3y-user@llm.example.com/v1", "https://llm.example.com/v1"),
+        "query": ("remote", "generation", "https://q.example.com/v1?key=k3y-query", "https://q.example.com/v1"),
+        "fragment": ("remote", "generation", "https://f.example.com/v1#k3y-fragment", "https://f.example.com/v1"),
+        "local": ("host", "embedding", "http://u:k3y-host@127.0.0.1:8081/v1", "http://127.0.0.1:8081/v1"),
+    }
     with live_db.admin() as su:
-        for name, location, role, adapter, url in rows:
+        for name, (location, role, raw, _) in rows.items():
             su.execute(
                 "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
-                " enabled) VALUES (%s, %s, %s, %s, %s, %s, 'm', false)",
-                (account.workspace_id, name, location, role, adapter, url),
+                " enabled) VALUES (%s, %s, %s, %s, 'openai_compatible', %s, 'm', false)",
+                (account.workspace_id, name, location, role, raw),
             )
     page, csrf = signed_in(ai_app, account)
-    read = page.get(AI)
-    assert key not in read.text
-    shown = {e["name"]: e for e in contract.check("getAISettings", read)["providers"]}
-    assert (shown["cloud"]["base_url"], shown["local"]["base_url"]) == (
-        "https://llm.example.com/v1",
-        "http://127.0.0.1:8081/v1",
-    )
-    record_run(live_db, account, shown["cloud"]["id"])
-    # Sent back as shown: the remote entry keeps its model (a run refers to it), the retired host entry is kept
-    # switched off, and egress is turned on and off again.
+
+    def read_without_keys() -> dict[str, Any]:
+        response = page.get(AI)
+        assert "k3y-" not in response.text
+        shown = {e["name"]: e for e in contract.check("getAISettings", response)["providers"]}
+        assert {name: e["base_url"] for name, e in shown.items()} == {name: row[3] for name, row in rows.items()}
+        return shown
+
+    shown = read_without_keys()  # no settings row yet
+    record_run(live_db, account, shown["query"]["id"])
     for policy in ("public_only", "disabled"):
         kept = put(page, csrf, settings([as_written(e) for e in shown.values()], remote_content_policy=policy))
         assert kept.status_code == 200, kept.text
-        assert key not in kept.text
+        assert "k3y-" not in kept.text
+        shown = read_without_keys()  # with a settings row now
     with live_db.admin() as su:
-        stored = su.execute("SELECT base_url FROM provider_configs WHERE id = %s", (shown["cloud"]["id"],)).fetchone()
-    assert stored == ("https://llm.example.com/v1",)
+        stored = dict(
+            su.execute("SELECT name, base_url FROM provider_configs WHERE workspace_id = %s", (account.workspace_id,))
+        )
+    assert stored == {name: row[2] for name, row in rows.items()}  # nothing was rewritten
+    moved = [as_written(e, base_url="https://other.example.com/v1") if e["name"] == "query" else as_written(e)
+             for e in shown.values()]  # fmt: skip
+    assert refused(put(page, csrf, settings(moved)), contract, status=409) == []

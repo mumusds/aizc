@@ -138,8 +138,15 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
         ),
         {"ws": ws},
     )
-    # Compared as getAISettings shows them (R4-01, R7-01): an entry sent back as shown is unchanged.
-    return {row.id: SimpleNamespace(**{**row._asdict(), "base_url": shown_url(row.base_url)}) for row in rows}
+    # Compared as getAISettings shows them (R4-01, R7-01): an entry sent back as shown is unchanged. `stored_base_url`
+    # is what is written back for it, so saving never alters the address a run or a profile points at (closing check
+    # C-01); a connector entry's old address is cleared, as the server does not know one.
+    return {
+        row.id: SimpleNamespace(
+            **{**row._asdict(), "base_url": shown_url(row.base_url), "stored_base_url": row.base_url}
+        )
+        for row in rows
+    }
 
 
 def _claim_stored(items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]) -> list[schemas.AIProviderWrite]:
@@ -276,10 +283,15 @@ def _refuse_model_changes_of_referenced(
         raise ApiError(409, "provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
 
 
-def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
-    """Adds or replaces the listed entries and returns them by id."""
+def _save_entries(
+    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
+) -> dict[UUID, Any]:
+    """Adds or replaces the listed entries and returns them by id.
+    An address sent back as shown keeps the stored one."""
     saved = {}
     for item in items:
+        entry = stored.get(item.id) if item.id is not None else None
+        address = entry.stored_base_url if entry is not None and item.base_url == entry.base_url else item.base_url
         row = conn.execute(
             text(
                 """INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url,
@@ -296,7 +308,7 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
                         WHERE id = :id AND workspace_id = :ws
                         RETURNING id, role, location"""
             ),
-            item.model_dump(exclude={"api_key"}) | {"ws": ws},
+            item.model_dump(exclude={"api_key"}) | {"ws": ws, "base_url": address},
         ).one()
         saved[row.id] = row
     return saved
@@ -360,7 +372,7 @@ def set_ai_settings(
     problems, stale = _check_entries(items, stored, hosts, connectors)
     saved: dict[UUID, Any] = {}
     if not problems:
-        saved = _save_entries(conn, ws, items)
+        saved = _save_entries(conn, ws, items, stored)
         problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
