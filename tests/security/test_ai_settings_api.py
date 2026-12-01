@@ -200,6 +200,9 @@ def test_a_host_entry_must_match_the_instance_configuration_exactly(
         (REMOTE | {"base_url": "https://llm.example.com/v1?api_key=sk-synthetic-query"}, ["base_url"]),
         (REMOTE | {"base_url": "https://llm.example.com/v1#sk-synthetic-fragment"}, ["base_url"]),
         (REMOTE | {"base_url": "https://llm.example.com/v1?"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com:invalid/v1"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com:70000/v1"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com:0/v1"}, ["base_url"]),
         (REMOTE | {"connector_id": str(uuid.uuid4())}, ["connector_id"]),
         (REMOTE | {"api_key": "sk-synthetic-not-stored"}, ["api_key"]),
         (REMOTE | {"location": "connector"}, ["base_url", "connector_id"]),
@@ -219,6 +222,32 @@ def test_entries_breaking_the_location_rules_are_refused(
     assert refused(response, contract) == [f"body.providers.1.{field}" for field in fields]
     assert "sk-synthetic" not in response.text
     assert page.get(AI).json()["providers"] == []
+
+
+def test_an_at_sign_in_the_path_of_a_remote_address_is_not_a_credential(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    page, csrf = signed_in(ai_app, make_account())
+    saved = put(page, csrf, settings([REMOTE | {"base_url": "https://llm.example.com:8443/@team/v1"}]))
+    assert contract.check("setAISettings", saved)["providers"][0]["base_url"] == "https://llm.example.com:8443/@team/v1"
+
+
+def test_a_remote_entry_with_a_stored_remote_policy_can_become_a_host_entry(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """provider_configs.remote_policy is not in the API; a non-default value must not make the change fail."""
+    account = make_account()
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+            " enabled, remote_policy) VALUES (%s, 'cloud', 'remote', 'embedding', 'openai_compatible',"
+            " 'https://llm.example.com/v1', 'cloud-embed', false, 'public_only')",
+            (account.workspace_id,),
+        )
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("getAISettings", page.get(AI))["providers"]
+    changed = put(page, csrf, settings([as_written(entry) | host(EMBED)]))
+    assert contract.check("setAISettings", changed)["providers"] == [entry | host(EMBED) | {"id": entry["id"]}]
 
 
 def test_a_connector_entry_needs_a_connector_of_the_workspace_active_while_the_entry_is_enabled(
@@ -243,20 +272,16 @@ def test_a_connector_entry_needs_a_connector_of_the_workspace_active_while_the_e
     assert off["providers"] == [saved | {"enabled": False}]
 
 
-@pytest.mark.parametrize("reference", [add_profile, record_run])
-def test_an_entry_that_runs_or_profiles_refer_to_cannot_become_another_model(
-    reference: Callable[[LiveDatabase, Account, str], None],
-    ai_app: FastAPI,
-    make_account: Callable[..., Account],
-    live_db: LiveDatabase,
-    contract: Contract,
+def test_an_entry_an_embedding_profile_uses_cannot_become_another_model(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(EMBED, name="spare")])))
     (used,), (spare,) = ([e for e in saved["providers"] if e["name"] == name] for name in ("e-1024", "spare"))
-    reference(live_db, account, used["id"])
-    # Control: an entry nothing refers to can be pointed at another model the instance runs.
+    add_profile(live_db, account, used["id"])
+    # Control: an entry only AI runs refer to can be pointed at another model; each run records where it went.
+    record_run(live_db, account, spare["id"])
     swapped = put(page, csrf, settings([as_written(used), as_written(spare) | host(EMBED_B)]))
     assert swapped.status_code == 200, swapped.text
     after = contract.check("setAISettings", swapped)["providers"]

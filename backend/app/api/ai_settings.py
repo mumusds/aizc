@@ -18,13 +18,17 @@ and refused as a whole with 422 and the offending field paths unless:
 
 A stored entry kept unchanged and disabled is exempt from the host and connector rules: a model the instance no longer
 runs, or a revoked connector, must not keep a workspace from saving the rest of its settings (turning egress off
-included). The egress checks again before sending anyway.
+included). This adds no host entry and alters none, which is what ADR-028 point 5 refuses ("a new address, or the
+same address with another adapter, role or model"): its fields are those checked when it was written. The egress
+checks again before sending anyway.
 
-An entry that AI runs or an embedding profile refer to cannot be removed, nor turned into another model (location,
-role, adapter, address, model name or connector): 409, disable it or add a new entry instead. Records then keep
-pointing at the model they used. The stored entries are locked FOR UPDATE first, which waits for any transaction
-that is adding such a reference (a foreign key check holds FOR KEY SHARE on the entry), so a reference committed
-meanwhile is seen. Whoever adds one must read the entry it records in the same transaction, after its own lock.
+An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead). An entry an
+embedding profile uses cannot be turned into another model either (location, role, adapter, address, model name or
+connector; 409): its vectors belong to that model, and a new model gets a new profile (docs/13). An entry only AI runs
+refer to may change, since every run records the location and address it used (docs/12 section 7). The stored
+entries are locked FOR UPDATE first, which waits for any transaction that is adding a profile (its foreign key check
+holds FOR KEY SHARE on the entry), so a profile committed meanwhile is seen. Whoever adds one must read the entry it
+records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
@@ -128,10 +132,16 @@ def _claim_stored(items: list[schemas.AIProviderWrite], stored: Mapping[UUID, An
 def _remote_url_ok(url: str) -> bool:
     try:
         parts = urlsplit(url)
-        # A bare "?" or "#" leaves query and fragment empty, so look at the text itself.
-        return parts.scheme in ("http", "https") and bool(parts.hostname) and not any(c in url for c in "@?#")
+        port = parts.port  # raises ValueError when not a number from 0 to 65535
     except ValueError:
         return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and "@" not in parts.netloc  # credentials; an "@" in the path is fine
+        and port != 0
+        and not any(c in url for c in "?#")  # a bare "?" or "#" leaves query and fragment empty
+    )
 
 
 def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
@@ -181,22 +191,21 @@ def _check_entries(
     return problems
 
 
-def _refuse_used_model_changes(
+def _refuse_profile_model_changes(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
     changed = [item.id for item in items if item.id is not None and not _unchanged(item, stored)]
     if not changed:
         return
-    used = conn.execute(
+    profiled = conn.execute(
         text(
             """SELECT EXISTS (SELECT 1 FROM embedding_profiles
-                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
-                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
         ),
         {"ws": ws, "ids": changed},
     ).scalar_one()
-    if used:
-        raise ApiError(409, "provider_in_use", "模型条目已有使用记录，不能改成别的模型，可以停用后另加一个条目。")
+    if profiled:
+        raise ApiError(409, "provider_in_use", "模型条目已被嵌入配置使用，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -213,7 +222,9 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
                           provider_type = :provider_type, base_url = :base_url, model_name = :model_name,
-                          connector_id = :connector_id, enabled = :enabled
+                          connector_id = :connector_id, enabled = :enabled,
+                          -- not in the API, T029 decides its fate; a non-remote entry must keep it disabled
+                          remote_policy = CASE WHEN :location = 'remote' THEN remote_policy ELSE 'disabled' END
                         WHERE id = :id AND workspace_id = :ws
                         RETURNING id, role, location"""
             ),
@@ -266,7 +277,7 @@ def set_ai_settings(
     problems = _check_entries(conn, ws, items, stored, hosts)
     saved: dict[UUID, Any] = {}
     if not problems:
-        _refuse_used_model_changes(conn, ws, items, stored)
+        _refuse_profile_model_changes(conn, ws, items, stored)
         saved = _save_entries(conn, ws, items)
         problems = _routing_problems(body.routing, saved)
     if problems:
