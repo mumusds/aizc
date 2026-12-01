@@ -10,16 +10,21 @@ nothing. The write is one transaction, queued behind other writes of the same wo
 and refused as a whole with 422 and the offending field paths unless:
 
 - a host entry equals one of the instance's host_models in address, adapter, role and model name;
-- a connector entry has an empty base_url, the generation role and a connector of this workspace, which must be
-  active while the entry is enabled (an entry of a revoked connector can stay, disabled, so that the rest of the
-  settings can still be saved);
+- a connector entry has an empty base_url, the generation role and an active connector of this workspace;
 - a remote entry has an http(s) base_url without credentials, query or fragment (keys go in api_key), and no
   connector;
 - an id names a stored entry of this workspace, at most once;
 - each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows.
 
-An entry still referenced (by AI runs or an embedding profile) cannot be removed, and an entry an embedding profile
-uses cannot be turned into another model: 409, disable it or add a new entry instead.
+A stored entry kept unchanged and disabled is exempt from the host and connector rules: a model the instance no longer
+runs, or a revoked connector, must not keep a workspace from saving the rest of its settings (turning egress off
+included). The egress checks again before sending anyway.
+
+An entry that AI runs or an embedding profile refer to cannot be removed, nor turned into another model (location,
+role, adapter, address, model name or connector): 409, disable it or add a new entry instead. Records then keep
+pointing at the model they used. The stored entries are locked FOR UPDATE first, which waits for any transaction
+that is adding such a reference (a foreign key check holds FOR KEY SHARE on the entry), so a reference committed
+meanwhile is seen. Whoever adds one must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
@@ -98,7 +103,7 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
     rows = conn.execute(
         text(
             """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled
-               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
+               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id FOR UPDATE"""
         ),
         {"ws": ws},
     )
@@ -129,6 +134,11 @@ def _remote_url_ok(url: str) -> bool:
         return False
 
 
+def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    entry = stored.get(item.id) if item.id is not None else None
+    return entry is not None and all(getattr(item, f) == getattr(entry, f) for f in IDENTITY)
+
+
 def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]) -> list[str]:
     """Sub-paths of one entry that break the location rules; "" stands for the entry as a whole."""
     if item.location == "host":
@@ -141,7 +151,7 @@ def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connecto
             for field, bad in (
                 ("base_url", item.base_url != ""),
                 ("role", item.role != "generation"),
-                ("connector_id", state is None or (item.enabled and state != "active")),
+                ("connector_id", state != "active"),
             )
             if bad
         ]
@@ -165,25 +175,28 @@ def _check_entries(
             seen.add(item.id)
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
+        if item.location != "remote" and not item.enabled and _unchanged(item, stored):
+            continue  # a retired host model or a revoked connector, kept disabled
         problems += [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
     return problems
 
 
-def _refuse_profile_model_changes(
+def _refuse_used_model_changes(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
-    """An embedding profile names its entry by id; changing which model the entry is would swap the profile's model
-    underneath its vectors (docs/13: a new model gets a new profile and a rebuild)."""
-    profiled = set(
-        conn.execute(
-            text("SELECT provider_config_id FROM embedding_profiles WHERE workspace_id = :ws"), {"ws": ws}
-        ).scalars()
-    )
-    for item in items:
-        if item.id is None or item.id not in profiled:
-            continue
-        if any(getattr(item, f) != getattr(stored[item.id], f) for f in IDENTITY):
-            raise ApiError(409, "provider_in_use", "模型条目已被嵌入配置使用，不能改成别的模型，可以另加一个条目。")
+    changed = [item.id for item in items if item.id is not None and not _unchanged(item, stored)]
+    if not changed:
+        return
+    used = conn.execute(
+        text(
+            """SELECT EXISTS (SELECT 1 FROM embedding_profiles
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
+                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+        ),
+        {"ws": ws, "ids": changed},
+    ).scalar_one()
+    if used:
+        raise ApiError(409, "provider_in_use", "模型条目已有使用记录，不能改成别的模型，可以停用后另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -253,7 +266,7 @@ def set_ai_settings(
     problems = _check_entries(conn, ws, items, stored, hosts)
     saved: dict[UUID, Any] = {}
     if not problems:
-        _refuse_profile_model_changes(conn, ws, items, stored)
+        _refuse_used_model_changes(conn, ws, items, stored)
         saved = _save_entries(conn, ws, items)
         problems = _routing_problems(body.routing, saved)
     if problems:

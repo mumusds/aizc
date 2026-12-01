@@ -88,6 +88,17 @@ def record_run(live_db: LiveDatabase, account: Account, entry_id: str) -> None:
         )
 
 
+PROFILE_SQL = (
+    "INSERT INTO embedding_profiles(workspace_id, provider_config_id, model_name, model_version, normalization,"
+    " status) VALUES (%s, %s, %s, 'v1', 'l2', 'active')"
+)
+
+
+def add_profile(live_db: LiveDatabase, account: Account, entry_id: str) -> None:
+    with live_db.admin() as su:
+        su.execute(PROFILE_SQL, (account.workspace_id, entry_id, EMBED.model_name))
+
+
 def add_connector(live_db: LiveDatabase, account: Account) -> str:
     with live_db.admin() as su:
         row = su.execute(
@@ -97,6 +108,20 @@ def add_connector(live_db: LiveDatabase, account: Account) -> str:
         ).fetchone()
     assert row is not None
     return str(row[0])
+
+
+def wait_for_lock_waiters(live_db: LiveDatabase, count: int) -> bool:
+    """Polls until `count` sessions of the runtime role wait on a lock (at most ten seconds)."""
+    with live_db.admin() as watcher:
+        for _ in range(200):
+            row = watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE usename = %s AND wait_event_type = 'Lock'",
+                (live_db.app_role,),
+            ).fetchone()
+            if row is not None and row[0] == count:
+                return True
+            time.sleep(0.05)
+    return False
 
 
 def refused(response: httpx.Response, contract: Contract, status: int = 422) -> list[str]:
@@ -218,28 +243,68 @@ def test_a_connector_entry_needs_a_connector_of_the_workspace_active_while_the_e
     assert off["providers"] == [saved | {"enabled": False}]
 
 
-def test_an_entry_an_embedding_profile_uses_cannot_become_another_model(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+@pytest.mark.parametrize("reference", [add_profile, record_run])
+def test_an_entry_that_runs_or_profiles_refer_to_cannot_become_another_model(
+    reference: Callable[[LiveDatabase, Account, str], None],
+    ai_app: FastAPI,
+    make_account: Callable[..., Account],
+    live_db: LiveDatabase,
+    contract: Contract,
 ) -> None:
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(EMBED, name="spare")])))
     (used,), (spare,) = ([e for e in saved["providers"] if e["name"] == name] for name in ("e-1024", "spare"))
-    with live_db.admin() as su:
-        su.execute(
-            "INSERT INTO embedding_profiles(workspace_id, provider_config_id, model_name, model_version,"
-            " normalization, status) VALUES (%s, %s, %s, 'v1', 'l2', 'active')",
-            (account.workspace_id, used["id"], EMBED.model_name),
-        )
-    # Control: an entry no profile uses can be pointed at another model the instance runs.
+    reference(live_db, account, used["id"])
+    # Control: an entry nothing refers to can be pointed at another model the instance runs.
     swapped = put(page, csrf, settings([as_written(used), as_written(spare) | host(EMBED_B)]))
     assert swapped.status_code == 200, swapped.text
     after = contract.check("setAISettings", swapped)["providers"]
-    response = put(page, csrf, settings([as_written(used) | host(EMBED_B), as_written(spare)]))
-    assert refused(response, contract, status=409) == []
+    for other in (host(EMBED_B), REMOTE | {"role": "embedding"}):
+        response = put(page, csrf, settings([as_written(used) | other, as_written(spare)]))
+        assert refused(response, contract, status=409) == []
     assert page.get(AI).json()["providers"] == after
     renamed = put(page, csrf, settings([as_written(used, name="kept", enabled=False), as_written(spare)]))
     assert renamed.status_code == 200, renamed.text
+
+
+def test_a_reference_added_while_a_put_runs_is_seen_before_the_entry_changes(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(EMBED)])))["providers"]
+    # The holder is the inner context: on a failed assertion it rolls back before the pool waits for its worker.
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute(PROFILE_SQL, (account.workspace_id, entry["id"], EMBED.model_name))  # not committed yet
+        future = pool.submit(put, page, csrf, settings([as_written(entry) | host(EMBED_B)]))
+        assert wait_for_lock_waiters(live_db, 1) and not future.done()
+        holder.commit()
+        response = future.result(timeout=30)
+    assert refused(response, contract, status=409) == []
+    assert page.get(AI).json()["providers"] == [entry]
+
+
+def test_a_retired_host_model_still_in_use_can_stay_disabled_while_egress_is_turned_off(
+    live_config: AppConfig, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase,
+    contract: Contract,
+) -> None:  # fmt: skip
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    on = put(page, csrf, settings([host(EMBED)], enabled=True, remote_content_policy="public_only"))
+    (entry,) = contract.check("setAISettings", on)["providers"]
+    add_profile(live_db, account, entry["id"])
+    retired = create_app(live_config.model_copy(update={"host_models": (RERANK,)}))  # the instance dropped EMBED
+    try:
+        page, csrf = signed_in(retired, account)
+        assert refused(put(page, csrf, settings([as_written(entry)])), contract) == ["body.providers.0"]
+        off = contract.check("setAISettings", put(page, csrf, settings([as_written(entry, enabled=False)])))
+        assert (off["enabled"], off["remote_content_policy"]) == (False, "disabled")
+        assert off["providers"] == [entry | {"enabled": False}]
+        again = put(page, csrf, settings([as_written(entry)]))  # enabling it again needs the model back
+        assert refused(again, contract) == ["body.providers.0"]
+    finally:
+        retired.state.engine.dispose()
 
 
 def test_repeating_a_put_keeps_the_entries_and_their_ids(
@@ -280,13 +345,20 @@ def test_settings_and_entries_are_read_by_one_statement(
         ("embedding", "g"),
         ("rerank", "e-1024"),
         ("embedding", "unknown"),
+        ("embedding", "cloud-embed"),  # embedding and rerank stay on this host (D15)
+        ("rerank", "cloud-rerank"),
     ],
 )
 def test_routing_slots_take_only_entries_their_role_and_location_allow(
     slot: str, target: str, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
 ) -> None:
     page, csrf = signed_in(ai_app, make_account())
-    saved = put(page, csrf, settings([*map(host, HOST_MODELS), REMOTE]))
+    remotes = [
+        REMOTE,
+        REMOTE | {"role": "embedding", "model_name": "cloud-embed"},
+        REMOTE | {"role": "rerank", "model_name": "cloud-rerank"},
+    ]
+    saved = put(page, csrf, settings([*map(host, HOST_MODELS), *remotes]))
     entries = contract.check("setAISettings", saved)["providers"]
     ids = {e["model_name"]: e["id"] for e in entries} | {"unknown": str(uuid.uuid4())}
     renamed = [as_written(e, name="renamed") for e in entries]
@@ -363,16 +435,7 @@ def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(
             pool.submit(put, page, csrf, settings([REMOTE | {"name": f"writer-{i}"}]))
             for i, (page, csrf) in enumerate(sessions)
         ]
-        with live_db.admin() as watcher:
-            for _ in range(200):
-                (waiting,) = watcher.execute(
-                    "SELECT count(*) FROM pg_stat_activity WHERE usename = %s AND wait_event_type = 'Lock'",
-                    (live_db.app_role,),
-                ).fetchone() or (0,)
-                if waiting == 2:
-                    break
-                time.sleep(0.05)
-        assert waiting == 2 and not any(f.done() for f in futures)
+        assert wait_for_lock_waiters(live_db, 2) and not any(f.done() for f in futures)
         holder.rollback()
         assert [f.result(timeout=30).status_code for f in futures] == [200, 200]
     names = [e["name"] for e in contract.check("getAISettings", sessions[0][0].get(AI))["providers"]]
