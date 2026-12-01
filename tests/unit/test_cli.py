@@ -130,4 +130,22 @@ def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
     proc = techvault("serve", "--port", str(free_port()), config=config)
     _, err = proc.communicate(timeout=START_TIMEOUT)
     assert proc.returncode != 0
-    assert "pubilc_origin" in err
+    # Rejected with a fixed label: a key is free text, and a misplaced connection string must not come back (S-M7).
+    assert "unknown key: extra_forbidden" in err and "pubilc_origin" not in err
+
+
+def test_configuration_read_errors_and_unknown_keys_never_echo_their_text(tmp_path: Path) -> None:
+    """S-M7 (slice 1 R4-01): a connection string pasted as a key or as the file path is not printed back."""
+    secret = "postgresql://nobody:zc-sentinel-" + "d" * 32 + "@db/none"
+    config = write_config(
+        tmp_path,
+        database_url="postgresql://nobody:nothing@127.0.0.1:9/none",
+        public_origin="https://localhost",
+        **{secret: "x"},
+    )
+    proc = techvault("migrate", config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0 and "unknown key" in err and "zc-sentinel" not in err
+    proc = techvault("migrate", config=tmp_path / secret.replace("/", "_"))
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0 and "FileNotFoundError" in err and "zc-sentinel" not in err

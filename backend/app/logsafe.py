@@ -9,6 +9,9 @@ import sys
 import sysconfig
 import threading
 import traceback
+from collections import deque
+from collections.abc import Mapping
+from itertools import islice
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -22,7 +25,8 @@ class SafeMessage(Exception):
 _LIBRARY_PATHS = tuple({sysconfig.get_paths()[key] for key in ("stdlib", "platstdlib", "purelib", "platlib")})
 
 
-_MAX_EXCEPTIONS = 12
+_MAX_EXCEPTIONS = 12  # described in one summary
+_MAX_VISITS = 64  # looked at, including duplicates: the walk stays bounded however wide a group is
 _APP_ROOT = str(Path(__file__).resolve().parent)  # the app package, wherever it is installed (source tree or wheel)
 
 
@@ -40,20 +44,26 @@ def exception_summary(exc: BaseException) -> str:
     code come first so the call site that issued the query survives; the trace id ties the line to the request.
     """
     parts: list[str] = []
-    seen: set[int] = set()
-    queue: list[BaseException] = [exc]
-    while queue and len(parts) < _MAX_EXCEPTIONS:  # causes, contexts and exception-group members, bounded and deduped
-        current = queue.pop(0)
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
+    seen: set[int] = {id(exc)}
+    queue: deque[BaseException] = deque([exc])
+    visits = 0
+    truncated = False
+    while queue:  # causes, contexts and exception-group members, deduped as they are queued
+        if len(parts) >= _MAX_EXCEPTIONS:
+            truncated = True
+            break
+        current = queue.popleft()
         parts.append(_describe(current))
-        if isinstance(current, BaseExceptionGroup):
-            queue.extend(current.exceptions)
-        for linked in (current.__cause__, current.__context__):
-            if linked is not None:
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        for linked in (*islice(members, _MAX_VISITS), current.__cause__, current.__context__):
+            visits += 1
+            if visits > _MAX_VISITS:  # stop adding; what is already queued is still described, up to the cap
+                truncated = True
+                break
+            if linked is not None and id(linked) not in seen:
+                seen.add(id(linked))
                 queue.append(linked)
-    return " <- ".join(parts)
+    return " <- ".join(parts) + (" <- …(truncated)" if truncated or queue else "")
 
 
 def _describe(current: BaseException) -> str:
@@ -92,8 +102,14 @@ def install_log_redaction() -> None:
 
     def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
         record = previous(*args, **kwargs)
+        if isinstance(record.msg, BaseException):  # log.error(exc)
+            record.msg = exception_summary(record.msg)
         if isinstance(record.args, tuple) and any(isinstance(arg, BaseException) for arg in record.args):
             record.args = tuple(exception_summary(a) if isinstance(a, BaseException) else a for a in record.args)
+        elif isinstance(record.args, Mapping) and any(isinstance(v, BaseException) for v in record.args.values()):
+            record.args = {
+                k: exception_summary(v) if isinstance(v, BaseException) else v for k, v in record.args.items()
+            }
         if record.exc_info and record.exc_info[1] is not None:
             where = f"{record.module}:{record.lineno}"
             record.msg = f"exception logged by {record.name} at {where} [{exception_summary(record.exc_info[1])}]"

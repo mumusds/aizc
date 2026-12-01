@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2 as httpx
+import psycopg
 import pytest
 from conftest import LiveDatabase
 from fastapi import FastAPI
@@ -30,6 +31,7 @@ from app import logsafe
 from app.config import AppConfig
 from app.db import create_db_engine
 from app.logsafe import exception_summary, install_log_redaction
+from app.main import create_app
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = """
@@ -119,13 +121,15 @@ def test_library_loggers_get_the_summary_too(live_config: AppConfig, caplog: pyt
         with caplog.at_level(logging.DEBUG):
             logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=(type(exc), exc, None))
             logging.getLogger("techvault.worker").warning("job failed: %s", exc)
+            logging.getLogger("techvault.worker").warning(exc)  # the exception as the message itself (R4-02)
+            logging.getLogger("techvault.worker").warning("job failed: %(problem)s", {"problem": exc})  # mapping args
             loop.default_exception_handler(
                 {"message": "Future exception was never retrieved", "exception": exc, "future": future}
             )
         future.exception()  # retrieved: no second report when the loop goes away
     finally:
         loop.close()
-    assert secret not in caplog.text and caplog.text.count("sqlalchemy.exc.DataError sqlstate=22P02") == 3
+    assert secret not in caplog.text and caplog.text.count("sqlalchemy.exc.DataError sqlstate=22P02") == 5
 
 
 def test_a_real_pool_reset_failure_is_logged_without_the_value(
@@ -168,6 +172,52 @@ def test_exception_groups_keep_each_members_diagnosis(live_config: AppConfig) ->
     summary = exception_summary(ExceptionGroup("two jobs failed", [exc, ValueError(secret)]))
     assert "sqlalchemy.exc.DataError sqlstate=22P02" in summary and "failing_query" in summary
     assert "builtins.ValueError" in summary and secret not in summary
+
+
+def test_the_group_walk_stays_bounded_however_wide_the_group() -> None:
+    """Slice 1 R4-03: a very wide group, or one member repeated many times, costs a bounded amount of work."""
+    member = ValueError("x")
+    for group in (
+        ExceptionGroup("dupes", [member] * 200_000),
+        ExceptionGroup("wide", [ValueError(str(i)) for i in range(5_000)]),
+    ):
+        start = time.monotonic()
+        summary = exception_summary(group)
+        assert time.monotonic() - start < 1.0
+        if group.message == "dupes":
+            assert summary.count("builtins.ValueError") == 1  # the same member is described once
+        else:
+            assert summary.endswith("…(truncated)") and summary.count("builtins.ValueError") <= 12
+
+
+def test_the_503_handlers_return_and_log_no_database_text(
+    live_db: LiveDatabase, live_config: AppConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Slice 1 R4-04: a missing database (OperationalError) and a privileged role (RuntimeRoleError) both answer the
+    fixed 503; neither the database name nor the role name, both sentinels here, reaches the response or the log."""
+    secret = sentinel()
+    admin = urlsplit(live_db.admin_url)
+    missing_db = urlunsplit(urlsplit(live_config.database_url)._replace(path="/" + secret))
+    role = secret.replace("-", "_")
+    with psycopg.connect(live_db.admin_url, autocommit=True) as su:
+        su.execute(f"CREATE ROLE \"{role}\" LOGIN SUPERUSER PASSWORD 'pw'")
+    privileged = urlunsplit(admin._replace(netloc=f"{role}:pw@{admin.hostname}:{admin.port}"))
+    try:
+        for url in (missing_db, privileged):
+            app = create_app(AppConfig(database_url=url, public_origin=live_config.public_origin))
+            with TestClient(app, raise_server_exceptions=False) as client, caplog.at_level(logging.DEBUG):
+                response = client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "someone", "password": "x" * 12},
+                    headers={"Origin": live_config.public_origin},
+                )
+            assert response.status_code == 503 and response.json()["error"]["code"] == "unavailable"
+            assert secret not in response.text and role not in response.text
+        assert secret not in caplog.text and role not in caplog.text
+        assert "OperationalError" in caplog.text and "RuntimeRoleError" in caplog.text
+    finally:
+        with psycopg.connect(live_db.admin_url, autocommit=True) as su:
+            su.execute(f'DROP ROLE IF EXISTS "{role}"')
 
 
 THREAD_SCRIPT = """
