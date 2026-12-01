@@ -306,8 +306,8 @@ def test_a_model_change_in_flight_is_waited_for_and_the_run_names_the_new_model(
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
     """setAISettings locks an entry FOR UPDATE before changing its model. A call made meanwhile waits for that change,
-    then goes to the new address and its run names the new model: the old model is never recorded against an entry
-    that no longer is it (ADR-030)."""
+    then is decided again and goes to the new address, and its run names the new model: the old model is never
+    recorded against an entry that no longer is it (ADR-030)."""
     account = make_account()
     settings(live_db, account)
     old, new = recorders(), recorders()

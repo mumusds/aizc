@@ -23,10 +23,11 @@ otherwise `running` until the reply, then `succeeded` (a 2xx reply), `failed` (a
 refused before sending anything) or `unknown` (the connection broke or the reply was unusable, after the request may
 have reached the model). A row holds codes, the request's hash and the HTTP status, never the request or the reply.
 
-The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of whoever records a reference to it: a
-change of its model identity in flight waits until this row is committed and then meets it (409), so a run always
-names the model it used. The transaction commits before the network call, so no lock is held while a model answers;
-a switch turned off after that commit does not stop a request already on its way.
+A run always names the model it used. The ai_runs row's foreign key check locks the entry (key share) and, at
+REPEATABLE READ, fails with a serialization failure when the entry was changed after the snapshot, so the call is
+decided again on the entry as it now is; once the row is in, a change of the entry's model identity waits for it and
+meets it (setAISettings answers 409). The transaction commits before the network call, so no lock is held while a
+model answers; a switch turned off after that commit does not stop a request already on its way.
 """
 
 import hashlib
@@ -109,7 +110,7 @@ def _decide_and_record(engine: Engine, call: Call) -> _Prepared:
             entry = conn.execute(
                 text(
                     """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
-                       WHERE workspace_id = :ws AND id = :id FOR KEY SHARE"""
+                       WHERE workspace_id = :ws AND id = :id"""
                 ),
                 {"ws": call.workspace_id, "id": call.provider_config_id},
             ).one_or_none()
