@@ -601,7 +601,7 @@
     "requirements": [
       "R018"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "每个资源有 ai_policy；默认值按类型取 contracts/enums.json；策略为 local_only 或 disabled 的内容在任何路径下都不会出现在发往第三方模型的请求里（用抓包式测试证明）。",
     "reads": [
       "docs/17_SECURITY_PRIVACY.md",
@@ -955,7 +955,8 @@
     "steps": [
       "OpenAI 兼容适配器与能力探测。",
       "预算预留与结算。",
-      "替身模型实现同一适配接口，按固定规则返回，供 T002、T007、T009 等任务的测试使用；真实模型测试（G5）需要人签名的计费授权，未授权时记 NOT_RUN，不影响开发期的任务。"
+      "替身模型实现同一适配接口，按固定规则返回，供 T002、T007、T009 等任务的测试使用；真实模型测试（G5）需要人签名的计费授权，未授权时记 NOT_RUN，不影响开发期的任务。",
+      "模型密钥的加密存储：用服务端加密主密钥（docs/21 第 4 节）加密写入 provider_configs.secret_ciphertext，setAISettings 接受 api_key，响应只给 api_key_configured；定下更新条目时 api_key 为 null 的含义，以及改地址时旧密钥是否保留。在此之前 setAISettings 对非空 api_key 返回 422（T018 第 2 片，审核 R1-02）。"
     ]
   },
   {

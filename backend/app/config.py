@@ -4,10 +4,14 @@ The API and the worker read app_config.json; the one-off migrate job reads migra
 Unknown keys are rejected so that a typo cannot silently drop a setting.
 """
 
+import ipaddress
 import json
 import os
+import re
+import unicodedata
 from pathlib import Path
-from urllib.parse import urlsplit
+from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -27,12 +31,94 @@ def _check_database_url(value: str) -> str:
     return value
 
 
+HOST_LABEL = re.compile(r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?")
+
+
+def _host_ok(host: str) -> bool:
+    """An IP literal, or a name whose labels are letters, digits, hyphens and underscores (container and service names
+    use them), internationalized names taken in their ASCII form (R5-01)."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        name = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    labels = name.lower().removesuffix(".").split(".")
+    # A host that ends in a number (decimal, or 0x and hex digits) is an IPv4 address to browsers (WHATWG URL), so it
+    # must be a valid one (R6-01); a name such as 0x-llm does not end in a number (R7-02).
+    if labels[-1].isdigit() or re.fullmatch(r"0x[0-9a-f]*", labels[-1]):
+        return False
+    return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in labels)
+
+
+def plain_http_url(url: str) -> bool:
+    """An http(s) address with a host and a usable port, and nothing that could hold a secret: no credentials, query
+    or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6).
+    Whitespace and control characters are refused before parsing: urlsplit drops some of them and keeps the rest in a
+    host name, while the stored text keeps them all."""
+    if any(c.isspace() or unicodedata.category(c) == "Cc" for c in url):  # C0, DEL and C1 controls (R2-02)
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # raises ValueError when not a number from 0 to 65535
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and _host_ok(parts.hostname or "")
+        and "@" not in parts.netloc  # credentials; an "@" in the path is fine
+        and port != 0
+        and not any(c in url for c in "?#")  # a bare "?" or "#" leaves query and fragment empty
+    )
+
+
 class MigratorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     database_url: str
 
     _database_url = field_validator("database_url")(_check_database_url)
+
+
+def shown_url(url: str) -> str:
+    """A stored model address as the API shows it: getAISettings never returns a key (docs/07 section 6). A plain
+    address is shown as it is; otherwise user info, query and fragment, which may hold one, are dropped, and an address
+    that is still not plain is shown empty (R7-01)."""
+    if plain_http_url(url):
+        return url
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None else "")
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return rebuilt if plain_http_url(rebuilt) else ""
+
+
+class HostModel(BaseModel):
+    """A model served on this cloud host (location=host). Workspaces may pick, enable and route these entries but
+    cannot add or alter one (ADR-028 point 5): setAISettings refuses a host entry that matches none of them."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    base_url: str = Field(min_length=1, max_length=2000)
+    provider_type: str = Field(min_length=1, max_length=50)
+    role: Literal["generation", "embedding", "rerank"]
+    model_name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("base_url")
+    @classmethod
+    def _base_url(cls, value: str) -> str:
+        if not plain_http_url(value):
+            raise ValueError("base_url must be http(s) without credentials, query or fragment")
+        return value
 
 
 class AppConfig(BaseModel):
@@ -44,6 +130,8 @@ class AppConfig(BaseModel):
     public_origin: str
     # One-time secret for creating the first administrator; useless once a user exists.
     bootstrap_secret: str | None = Field(default=None, min_length=32, max_length=256)
+    # Models deployed on this host for embedding, rerank and private generation (D14, D15, ADR-028).
+    host_models: tuple[HostModel, ...] = ()
 
     _database_url = field_validator("database_url")(_check_database_url)
 

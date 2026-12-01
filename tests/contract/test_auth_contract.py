@@ -14,9 +14,8 @@ from app.config import AppConfig
 from app.main import create_app
 from app.migrations.versions import v0001_initial
 
-R025 = next(
-    r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8")) if r["id"] == "R025"
-)
+REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
+SERVED = ("R025", "R018")  # requirements whose operations are implemented so far
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -31,9 +30,13 @@ MODELS: dict[str, type[BaseModel]] = {
         "TokenInfo",
         "TokenCreated",
         "Tokens",
+        "AISettings",
+        "AISettingsWrite",
+        "AIProvider",
+        "AIProviderWrite",
     )
 }
-CONSTRAINTS = ("format", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
+CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
 
 
 def shape(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
@@ -75,8 +78,9 @@ def served_operations(config: AppConfig) -> dict[str, APIRoute]:
     return {r.operation_id: r for r in create_app(config).routes if isinstance(r, APIRoute) and r.operation_id}
 
 
-def test_every_r025_operation_is_served(offline_config: AppConfig) -> None:
-    assert set(R025["operation_ids"]) <= set(served_operations(offline_config))
+@pytest.mark.parametrize("requirement", SERVED)
+def test_every_operation_of_a_served_requirement_is_served(requirement: str, offline_config: AppConfig) -> None:
+    assert set(REQUIREMENTS[requirement]["operation_ids"]) <= set(served_operations(offline_config))
 
 
 def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, contract: Contract) -> None:
@@ -91,7 +95,7 @@ def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, c
         assert rule.access == expected, operation_id
         assert list(rule.scopes) == op["x-required-scopes"], operation_id
         checked += 1
-    assert checked == len(R025["operation_ids"])
+    assert checked == sum(len(REQUIREMENTS[r]["operation_ids"]) for r in SERVED)
 
 
 def test_token_scopes_are_the_contract_scopes_without_instance_admin() -> None:

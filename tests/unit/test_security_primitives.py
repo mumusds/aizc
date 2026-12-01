@@ -140,6 +140,36 @@ def test_configuration_file_is_named_by_the_environment(tmp_path: Path, monkeypa
     assert load_app_config().public_origin == "https://a.b"
 
 
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://svc:{secret}@127.0.0.1:8000/v1",  # credentials
+        "http://127.0.0.1:8000/v1?key={secret}",  # a key in the query
+        "http://127.0.0.1:8000/v1#{secret}",
+        "http://127.0.0.1:8000/v1?",  # a bare "?" too: nothing may follow the path
+        "ftp://127.0.0.1/{secret}",
+        "http://127.0.0.1:0/{secret}",
+    ],
+)
+def test_host_model_addresses_hold_no_secret_and_a_refused_one_is_not_echoed(
+    address: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host entries are stored and returned by getAISettings, so their address may carry no key (docs/17 section 6)."""
+    secret = "synthetic-host-key-4f1c"
+    model = {"provider_type": "ollama", "role": "generation", "model_name": "g", "base_url": "http://127.0.0.1:8000/v1"}
+    config = {"database_url": "postgres://u:p@db/x", "public_origin": "https://a.b", "host_models": [model]}
+    path = tmp_path / "app_config.json"
+    monkeypatch.setenv("TECHVAULT_CONFIG_FILE", str(path))
+    path.write_text(json.dumps(config), "utf-8")
+    assert load_app_config().host_models[0].base_url == model["base_url"]
+    path.write_text(
+        json.dumps(config | {"host_models": [model | {"base_url": address.format(secret=secret)}]}), "utf-8"
+    )
+    with pytest.raises(ConfigError) as refused:
+        load_app_config()
+    assert "host_models" in str(refused.value) and secret not in str(refused.value)
+
+
 def test_database_urls_use_the_psycopg_driver() -> None:
     assert (
         sqlalchemy_url("postgresql://u:p@db:5432/x?sslmode=require")

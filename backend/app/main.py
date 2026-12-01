@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine
 
 from app import errors
-from app.api import auth, tokens
+from app.api import ai_settings, auth, tokens
 from app.config import AppConfig, load_app_config
 from app.db import create_db_engine
 
@@ -45,7 +45,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
-        routes=[*auth.router.routes, *tokens.router.routes],
+        routes=[*auth.router.routes, *tokens.router.routes, *ai_settings.router.routes],
     )
     app.state.config = config
     app.state.engine = engine

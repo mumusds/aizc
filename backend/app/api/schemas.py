@@ -1,14 +1,23 @@
-"""Request and response bodies of the auth and token operations, mirroring contracts/openapi.yaml.
+"""Request and response bodies of the served operations, mirroring contracts/openapi.yaml.
 
 tests/contract compares each model with its contract schema (fields, required, lengths, enums), and the API tests
 validate every response body against the contract.
 """
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    field_validator,
+)
 
 Scope = Literal[
     "ingest:write",
@@ -105,3 +114,95 @@ class TokenCreated(Body):
 
 class Tokens(Body):
     items: list[TokenInfo]
+
+
+Location = Literal["remote", "host", "connector"]
+ModelRole = Literal["generation", "embedding", "rerank"]
+RemoteContentPolicy = Literal["disabled", "public_only", "explicit_per_resource"]
+# The contract writes this as type [string, null] with null among the enum values.
+OutputLocale = Annotated[Literal["zh-CN", "en", None], Field(json_schema_extra={"type": ["string", "null"]})]
+
+
+BUDGET_MAX = 1_000_000
+
+
+def _amount(value: float | None) -> float | None:
+    """ADR-030: a daily budget is an amount of at most two decimals. JSON numbers arrive as IEEE 754 doubles (RFC 8259
+    section 6), so the double must be the one nearest to such an amount; with at most 9 significant digits it then
+    round-trips exactly. Negative zero is 0."""
+    if value is None:
+        return None
+    if round(value, 2) != value:
+        raise ValueError("at most two decimal places")
+    return value + 0.0  # -0.0 + 0.0 is 0.0
+
+
+# Strict: lax parsing would read "12" or true as a number. JSON parsing lets NaN and Infinity through, and
+# PostgreSQL's numeric would store NaN despite its CHECK.
+Budget = Annotated[StrictFloat | None, Field(ge=0, le=BUDGET_MAX, allow_inf_nan=False), AfterValidator(_amount)]
+
+
+class Routing(Body):
+    generation_public: UUID | None
+    generation_private: UUID | None
+    embedding: UUID | None
+    rerank: UUID | None
+
+
+class AIProvider(Body):
+    id: UUID
+    name: str = Field(min_length=1, max_length=100)
+    location: Location
+    role: ModelRole
+    provider_type: str = Field(min_length=1, max_length=50)
+    base_url: str = Field(min_length=0, max_length=2000)
+    model_name: str = Field(min_length=1, max_length=200)
+    connector_id: UUID | None
+    enabled: bool
+    api_key_configured: bool
+    healthy: bool | None
+    last_checked_at: datetime | None
+
+
+def _no_nul(value: str | None) -> str | None:
+    """PostgreSQL text cannot hold U+0000: refuse it as a field error rather than fail in the database."""
+    if value is not None and "\x00" in value:
+        raise ValueError("U+0000 is not allowed")
+    return value
+
+
+class AIProviderWrite(Body):
+    id: UUID | None = None  # absent: a new entry; present: an entry of this workspace to replace
+    name: str = Field(min_length=1, max_length=100)
+    location: Location
+    role: ModelRole
+    provider_type: str = Field(min_length=1, max_length=50)
+    base_url: str = Field(default="", min_length=0, max_length=2000)
+    model_name: str = Field(min_length=1, max_length=200)
+    connector_id: UUID | None = None
+    enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
+    api_key: str | None = None
+
+    _text = field_validator("name", "provider_type", "base_url", "model_name", "api_key")(_no_nul)
+
+
+class AISettings(Body):
+    enabled: bool
+    remote_content_policy: RemoteContentPolicy
+    daily_budget: Budget
+    embedding_dimension: Literal[1024]
+    output_locale: OutputLocale
+    routing: Routing
+    providers: list[AIProvider] = Field(max_length=20)
+
+
+class AISettingsWrite(Body):
+    """Replaces the settings as a whole: providers is the complete list of the workspace's model entries."""
+
+    enabled: StrictBool
+    remote_content_policy: RemoteContentPolicy
+    daily_budget: Budget
+    embedding_dimension: Literal[1024]
+    output_locale: OutputLocale
+    routing: Routing
+    providers: list[AIProviderWrite] = Field(max_length=20)
