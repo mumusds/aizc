@@ -13,7 +13,8 @@
     "T062"
   ],
   "blockers": [
-    "T018 第 2 片（分支 agent/t018-ai-settings，ai_settings 读写接口）：8 轮审核加收口复核后仍有高 1、中 1（reports/evidence/T018/review.md 收口复核一节），按 codex-review 规则不合并。需要人定两份 ADR：(1) daily_budget 的精度与范围（合同只写非负数，请求解析与 float8 转 numeric 都有损）；(2) 实例撤下仍被引用的本机模型时，host 条目、嵌入配置与路由的退役规则（ADR-028 第 5 条字面要求与 R2-02 冲突）。"
+    "ADR-030（PR #21，分支 agent/adr030-budget-host-retirement）：定下 daily_budget 的取值与实例撤下本机模型后的条目规则。5 轮审核（4、6、3、3、3）后收口复核中 2（C-01、C-02，已修，未复核），按 codex-review 规则不合并，等人决定：授权再做一次收口复核，或直接合并（改合同的 PR）。",
+    "T018 第 3 片（最后一跳，分支 agent/t018-outbound）：8 轮审核（6、4、4、3、2、3、2、2）后收口复核中 1（R8-C01，已修，未复核），按规则不合并，等人决定；它叠在第 2 片的首个提交上，要排在第 2 片之后合并。"
   ],
-  "next_action": "T018 第 2 片 BLOCKED，等人决定两份 ADR（见 blockers）。M0 里没有其他依赖已满足的任务。ADR 合并后：第 2 片按新合同修改，审核从第 1 轮开始，通过后按 merge-pr 合并；然后做 T018 第 3 片（唯一出口，ADR-028 第 3、4、6 条）。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
+  "next_action": "等人对 PR #21（ADR-030）与第 3 片的收口复核作决定。ADR-030 合并后：第 2 片按它改好的实现在分支 agent/t018-settings-adr030（已合入 ADR-030 与 main，134 个相关用例通过），审核从第 1 轮开始，通过后按 merge-pr 合并；然后第 3 片合入 main 后按决定合并；最后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、第 7 条的端到端验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。第 4 片（有效策略与外发判定）已合并（PR #20）。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
 }
