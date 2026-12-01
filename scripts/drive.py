@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -140,20 +141,22 @@ def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None,
     出错、超时，或退出码为 0 却有诊断输出（例如跳过了读不了的引用），都返回 None（ADR-029 R1-03、R2-01）。"""
     if interrupted() or deadline - monotonic() <= 0:
         return None
-    try:
-        proc = subprocess.Popen([GIT, *args], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:  # 自己的进程组：叫停或超时时整组终止，git 派生的子进程也不留下（收口复核 F3）
+        proc = subprocess.Popen([GIT, *args], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
     except OSError:
         return None
+    out = err = None
     with proc:
         data = stdin or b''
-        while True:
+        while out is None:
             left = deadline - monotonic()
-            if interrupted() or left <= 0:
-                proc.kill()
+            if interrupted() or left <= 0:  # 组长还没被回收，进程组号不会被别的进程重用
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 return None
             try:
                 out, err = proc.communicate(data, timeout=min(POLL_S, left))
-                break
             except subprocess.TimeoutExpired:
                 data = None  # 输入在第一次调用时已交给 communicate，重试时不再传
     return out if proc.returncode == 0 and not err.strip() else None
@@ -161,20 +164,25 @@ def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None,
 
 def read_refs(raw: bytes) -> list[tuple[str, bytes]] | None:
     """for-each-ref 的输出按 LF 字节切分（引用名可以含 U+2028 等字符，R3-03），每一行都必须是“提交号 空格 refs/…”，
-    有一行不合格就整份作废（R2-01）。"""
-    pairs = [line.split(b' ', 1) for line in raw.split(b'\n') if line]
+    有一行不合格（含空行）就整份作废（R2-01、收口复核 F4）。没有输出表示没有引用。"""
+    if not raw:
+        return []
+    if not raw.endswith(b'\n'):
+        return None
+    pairs = [line.split(b' ', 1) for line in raw[:-1].split(b'\n')]
     if not all(len(p) == 2 and SHA.fullmatch(p[0].decode('ascii', 'replace')) and p[1].startswith(b'refs/') for p in pairs):
         return None
     return [(sha.decode('ascii'), ref) for sha, ref in pairs]
 
 
 def objects_present(root: Path, deadline: float, shas: list[str], interrupted: Callable[[], str | None]) -> bool:
-    """快照记下的每个提交号都必须在对象库里，是提交或标签；引用指向缺失的对象时快照作废（R3-01）。"""
+    """快照记下的每个对象号都必须在对象库里（四种对象都可以：引用可以指向 blob 或 tree，收口复核 F2）；
+    引用指向缺失的对象时快照作废（R3-01）。"""
     out = git_out(root, deadline, 'cat-file', '--batch-check=%(objectname) %(objecttype)',
                   stdin=''.join(f'{sha}\n' for sha in shas).encode(), interrupted=interrupted)
     lines = out.decode('ascii', 'replace').splitlines() if out is not None else None
     return lines is not None and len(lines) == len(shas) and all(
-        line in (f'{sha} commit', f'{sha} tag') for sha, line in zip(shas, lines, strict=True))
+        line in {f'{sha} {kind}' for kind in ('commit', 'tag', 'tree', 'blob')} for sha, line in zip(shas, lines, strict=True))
 
 
 def snapshot(root: Path, deadline: float, interrupted: Callable[[], str | None] = lambda: None) -> dict:
@@ -234,17 +242,23 @@ def new_work(root: Path, before: dict, after: dict, deadline: float,
     return [path_record(raw) for raw in sorted(names)]
 
 
+def latch(interrupted: Callable[[], str | None]) -> Callable[[], str | None]:
+    """记住第一次看到的叫停原因：STOP 随后被删也照样算叫停（ADR-027 R3-01、收口复核 F1）。"""
+    seen: list[str] = []
+
+    def check() -> str | None:
+        if not seen and (why := interrupted()):
+            seen.append(why)
+        return seen[0] if seen else None
+    return check
+
+
 def observe(root: Path, before: dict, interrupted: Callable[[], str | None], *,
             work: bool = True) -> tuple[dict, list[str | dict] | None, str | None]:
     """会话之后的快照与新增提交共用一个 SNAPSHOT_TIMEOUT_S（R1-03）；work 为假（叫停已生效）时不查新增提交。
     查询期间人叫停或驱动收到信号，就不再运行 git，返回第一次看到的叫停原因（R3-02）。"""
     deadline = monotonic() + SNAPSHOT_TIMEOUT_S
-    seen: list[str] = []
-
-    def stop_seen() -> str | None:
-        if not seen and (why := interrupted()):
-            seen.append(why)
-        return seen[0] if seen else None
+    stop_seen = latch(interrupted)
     after = snapshot(root, deadline, stop_seen)
     work_files = new_work(root, before, after, deadline, stop_seen) if work and not stop_seen() else None
     return after, work_files, stop_seen()
@@ -541,7 +555,10 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
                 return stop('dry_run', '检查点允许继续；--dry-run 不启动会话', True, checkpoint=verdict)
             if hit := exhausted():
                 return stop(*hit)
-            before = snapshot(root, monotonic() + SNAPSHOT_TIMEOUT_S, interrupted)
+            watch = latch(interrupted)
+            before = snapshot(root, monotonic() + SNAPSHOT_TIMEOUT_S, watch)
+            if why := watch():  # 会话前的快照期间看到叫停，不再开会话（收口复核 F1）
+                return halt(why)
             timeout = min(opts.session_timeout_s, remaining() - GRACE_S)
             if timeout <= 0:
                 return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)

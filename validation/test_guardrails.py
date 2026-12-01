@@ -1808,13 +1808,29 @@ def test_drive_skips_the_new_work_query_once_a_stop_took_effect(tmp_path, monkey
     assert calls.count('for-each-ref') == 2  # 会话前后的快照照常记录
 
 
-def slow_git(tmp_path, monkeypatch, delay):
-    """把驱动的 git 换成先等 delay 秒再执行真 git 的替身；返回读取调用记录（子命令名）的函数。"""
-    log, script = tmp_path / 'git-calls.log', tmp_path / 'slowgit'
-    script.write_text(f'#!/bin/sh\necho "$1" >> "{log}"\nsleep {delay}\nexec git "$@"\n', encoding='utf-8')
+def slow_git(tmp_path, monkeypatch, delay, only=''):
+    """把驱动的 git 换成替身：子命令在 only（空格分隔，为空则每条都算）里时，先派生一个 sleep 等 delay 秒，再执行真 git。
+    返回读取调用记录（子命令名）的函数；派生的 sleep 进程号写在 tmp_path / 'git-children'。"""
+    log, pids, script = tmp_path / 'git-calls.log', tmp_path / 'git-children', tmp_path / 'slowgit'
+    script.write_text(f'#!/bin/sh\necho "$1" >> "{log}"\n'
+                      f'case " {only} " in "  "|*" $1 "*) sleep {delay} & echo $! >> "{pids}"; wait $!;; esac\n'
+                      'exec git "$@"\n', encoding='utf-8')
     script.chmod(0o755)
     monkeypatch.setattr(drive, 'GIT', str(script))
     return lambda: log.read_text(encoding='utf-8').split() if log.exists() else []
+
+
+def gone(pid, within=2.0):
+    """进程已经不在（或只剩等待回收的僵尸）。"""
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1].startswith('Z'):
+                return True
+        except (FileNotFoundError, IndexError):
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
@@ -1827,18 +1843,29 @@ def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
     after, work, seen_stop = drive.observe(root, before, lambda: None)
     assert time.monotonic() - t0 < 3.5 and calls() == ['rev-parse', 'for-each-ref']  # 第二条在截止时间被终止
     assert after['tips'] is None and work is None and seen_stop is None
+    monkeypatch.undo()
+    root, git = drive_repo(tmp_path / 'b')  # 收口复核 F5：快照用掉 1.2 秒后完成，git log 只拿到剩下的 0.8 秒，到点被终止
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    calls = slow_git(tmp_path / 'b', monkeypatch, 1.2, only='rev-parse log')
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 2.0)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert time.monotonic() - t0 < 2.6 and calls() == ['rev-parse', 'for-each-ref', 'cat-file', 'log']
+    assert after['tips'] is not None and work is None and seen_stop is None  # 各拿一份 2 秒的话 log 会跑完
 
 
 def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monkeypatch):
-    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内终止，不再运行后面的查询，返回叫停原因；
-    驱动按叫停处理，STOP 随后被删也不再开一轮。"""
+    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内整组终止（派生的子进程也不留下，收口复核 F3），
+    不再运行后面的查询，返回叫停原因；驱动按叫停处理，STOP 随后被删也不再开一轮。"""
     root, git = drive_repo(tmp_path)
     before = drive.snapshot(root, drive.monotonic() + 20)
-    calls = slow_git(tmp_path, monkeypatch, 5)
+    calls = slow_git(tmp_path, monkeypatch, 30)
     t0 = time.monotonic()
     after, work, seen_stop = drive.observe(root, before, lambda: 'manual' if time.monotonic() - t0 > 0.5 else None)
     assert time.monotonic() - t0 < 2.5 and calls() == ['rev-parse']
     assert (seen_stop, work, after['tips']) == ('manual', None, None)
+    children = (tmp_path / 'git-children').read_text(encoding='utf-8').split()
+    assert children and all(gone(int(pid)) for pid in children)
     monkeypatch.undo()
     root, git = drive_repo(tmp_path / 'b')
     stop_file = root / drive.RUNTIME / 'STOP'
@@ -1849,6 +1876,45 @@ def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monk
     out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 3, during=stop_at_end), checkpoint=fresh())
     record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
     assert (out['reason'], out['rounds'], record['stopped'], record['new_work_files']) == ('manual', 1, 'manual', None)
+
+
+def test_drive_halts_on_a_stop_seen_during_the_snapshot_before_a_session(tmp_path, monkeypatch):
+    """收口复核 F1：会话前的快照期间看到 STOP，即使 STOP 随后被删，也不开会话。"""
+    root, git = drive_repo(tmp_path)
+    stop_file, real, state = root / drive.RUNTIME / 'STOP', drive.git_out, {'done': False}
+
+    def stop_once(root_, deadline, *args, **kw):  # STOP 只在会话前快照的第一条 git 命令期间存在
+        if state['done']:
+            return real(root_, deadline, *args, **kw)
+        state['done'] = True
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text('', encoding='utf-8')
+        try:
+            return real(root_, deadline, *args, **kw)
+        finally:
+            stop_file.unlink()
+    monkeypatch.setattr(drive, 'git_out', stop_once)
+    session = FakeSession(root, git, [(0, None, True)] * 2)
+    out = run_drive(root, session, checkpoint=fresh())
+    assert (out['reason'], out['rounds'], session.calls) == ('manual', 0, [])
+
+
+def test_snapshot_accepts_refs_to_blobs_and_trees(tmp_path):
+    """收口复核 F2：轻量标签可以直接指向 blob 或 tree；这样的引用不能让每轮的快照都作废。"""
+    root, git = drive_repo(tmp_path)
+    git('tag', 'a-blob', git('rev-parse', 'HEAD:.ai/state.json'))
+    git('tag', 'a-tree', git('rev-parse', 'HEAD^{tree}'))
+    record = one_round(root, git, lambda n: commit_files(root, git, 'backend/m1.py'))
+    assert record['before']['known'] is not None and record['progress'] and record['new_work_files'] == ['backend/m1.py']
+
+
+@pytest.mark.parametrize('raw', [b'\n', b'\n' + b'a' * 40 + b' refs/heads/x\n', b'a' * 40 + b' refs/heads/x\n\n',
+                                 b'a' * 40 + b' refs/heads/x\n\n' + b'b' * 40 + b' refs/tags/y\n',
+                                 b'a' * 40 + b' refs/heads/x'])
+def test_read_refs_rejects_blank_lines_and_a_missing_final_newline(raw):
+    """收口复核 F4：开头、中间、多出来的空行，以及缺了末尾换行的输出，都让整份引用作废；没有输出表示没有引用。"""
+    assert drive.read_refs(raw) is None
+    assert drive.read_refs(b'') == [] and drive.read_refs(b'a' * 40 + b' refs/heads/x\n') == [('a' * 40, b'refs/heads/x')]
 
 
 def test_new_work_is_unknown_when_a_ref_points_at_a_missing_object(tmp_path):
