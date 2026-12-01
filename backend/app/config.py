@@ -28,6 +28,23 @@ def _check_database_url(value: str) -> str:
     return value
 
 
+def plain_http_url(url: str) -> bool:
+    """An http(s) address with a host and a usable port, and nothing that could hold a secret: no credentials, query
+    or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6)."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # raises ValueError when not a number from 0 to 65535
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and "@" not in parts.netloc  # credentials; an "@" in the path is fine
+        and port != 0
+        and not any(c in url for c in "?#")  # a bare "?" or "#" leaves query and fragment empty
+    )
+
+
 class MigratorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -46,6 +63,13 @@ class HostModel(BaseModel):
     provider_type: str = Field(min_length=1, max_length=50)
     role: Literal["generation", "embedding", "rerank"]
     model_name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("base_url")
+    @classmethod
+    def _base_url(cls, value: str) -> str:
+        if not plain_http_url(value):
+            raise ValueError("base_url must be http(s) without credentials, query or fragment")
+        return value
 
 
 class AppConfig(BaseModel):

@@ -99,12 +99,12 @@ def add_profile(live_db: LiveDatabase, account: Account, entry_id: str) -> None:
         su.execute(PROFILE_SQL, (account.workspace_id, entry_id, EMBED.model_name))
 
 
-def add_connector(live_db: LiveDatabase, account: Account) -> str:
+def add_connector(live_db: LiveDatabase, account: Account, name: str = "lan") -> str:
     with live_db.admin() as su:
         row = su.execute(
-            "INSERT INTO model_connectors(workspace_id, name, token_hash, created_by) VALUES (%s, 'lan', %s, %s)"
+            "INSERT INTO model_connectors(workspace_id, name, token_hash, created_by) VALUES (%s, %s, %s, %s)"
             " RETURNING id",
-            (account.workspace_id, secrets.token_hex(32), account.user_id),
+            (account.workspace_id, name, secrets.token_hex(32), account.user_id),
         ).fetchone()
     assert row is not None
     return str(row[0])
@@ -252,11 +252,15 @@ def test_a_remote_entry_with_a_stored_remote_policy_can_become_a_host_entry(
     assert contract.check("setAISettings", changed)["providers"] == [entry | host(EMBED) | {"id": entry["id"]}]
 
 
-def test_a_connector_entry_needs_an_active_connector_of_the_workspace_unless_it_is_repeated_as_stored(
+def test_a_connector_entry_needs_an_active_connector_of_the_workspace_when_bound_or_switched_on(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     account, other = make_account(), make_account()
-    lan, foreign = (add_connector(live_db, owner) for owner in (account, other))
+    lan, spare, foreign = (
+        add_connector(live_db, account),
+        add_connector(live_db, account, "spare"),
+        add_connector(live_db, other),
+    )
     page, csrf = signed_in(ai_app, account)
     entry = REMOTE | {"location": "connector", "base_url": "", "connector_id": lan}
     elsewhere = put(page, csrf, settings([entry | {"connector_id": foreign}]))
@@ -270,16 +274,20 @@ def test_a_connector_entry_needs_an_active_connector_of_the_workspace_unless_it_
     )
     record_run(live_db, account, saved["id"])
     with live_db.admin() as su:
-        su.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
+        su.execute(
+            "UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = ANY(%s)", ([lan, spare],)
+        )
     # Only the workspace switch changes: the revoked binding, repeated as stored, does not block turning egress off.
     off = put(page, csrf, settings(kept, routing, enabled=True))
     assert contract.check("setAISettings", off)["remote_content_policy"] == "disabled"
     other_page, _ = signed_in(ai_app, account)
     assert contract.check("getAISettings", other_page.get(AI))["remote_content_policy"] == "disabled"
-    # Changes are writes and are checked: enabling the entry again, or binding a new entry to the revoked connector.
+    # Bindings are checked: enabling the entry again, binding it to another revoked connector, or a new entry.
     paused = [as_written(saved, enabled=False), as_written(cloud)]
     assert put(page, csrf, settings(paused, routing)).status_code == 200
     assert refused(put(page, csrf, settings(kept, routing)), contract) == ["body.providers.0.connector_id"]
+    rebound = [as_written(saved, enabled=False, connector_id=spare), as_written(cloud)]
+    assert refused(put(page, csrf, settings(rebound, routing)), contract) == ["body.providers.0.connector_id"]
     added = put(page, csrf, settings([*paused, entry], routing))
     assert refused(added, contract) == ["body.providers.2.connector_id"]
 
@@ -322,33 +330,61 @@ def test_a_reference_added_while_a_put_runs_is_seen_before_the_entry_changes(
     assert page.get(AI).json()["providers"] == [entry]
 
 
-def test_a_retired_host_model_repeated_as_stored_does_not_block_turning_egress_off(
+def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and_switched_off(
     live_config: AppConfig, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase,
     contract: Contract,
 ) -> None:  # fmt: skip
     account = make_account()
     page, csrf = signed_in(ai_app, account)
-    (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(EMBED)])))["providers"]
-    routed = NO_ROUTING | {"embedding": entry["id"]}
-    on = put(page, csrf, settings([as_written(entry)], routed, enabled=True, remote_content_policy="public_only"))
-    assert on.status_code == 200, on.text
-    add_profile(live_db, account, entry["id"])
-    retired = create_app(live_config.model_copy(update={"host_models": (RERANK,)}))  # the instance dropped EMBED
+    saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(LOCAL_GEN)])))["providers"]
+    first = [next(entry for entry in saved if entry["role"] == role) for role in ("embedding", "generation")]
+    entries = [as_written(entry) for entry in first]
+    routed = NO_ROUTING | {"embedding": first[0]["id"], "generation_private": first[1]["id"]}
+    assert put(page, csrf, settings(entries, routed)).status_code == 200  # routed and on, the workspace off
+    add_profile(live_db, account, first[0]["id"])
+    retired = create_app(live_config.model_copy(update={"host_models": (RERANK,)}))  # the instance dropped both
     try:
         page, csrf = signed_in(retired, account)
-        off = contract.check("setAISettings", put(page, csrf, settings([as_written(entry)], routed, enabled=True)))
-        assert off["remote_content_policy"] == "disabled" and off["providers"] == [entry] and off["routing"] == routed
-        # Changes are writes and are checked against today's host_models: a new name, or enabling it again.
-        renamed = put(page, csrf, settings([as_written(entry, name="renamed")], routed))
+        both = ["body.providers.0", "body.providers.1"]
+        # Neither may stay on: not when the workspace is switched back on, and not repeated as stored either.
+        assert refused(put(page, csrf, settings(entries, routed, enabled=True)), contract) == both
+        assert contract.check("getAISettings", page.get(AI))["enabled"] is False
+        assert refused(put(page, csrf, settings(entries, routed)), contract) == both
+        # Switched off they no longer block the rest of the settings, and the slots may keep naming them.
+        off = [as_written(entry, enabled=False) for entry in first]
+        kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
+        assert sorted(kept["providers"], key=lambda e: e["role"]) == [entry | {"enabled": False} for entry in first]
+        assert kept["routing"] == routed
+        # Any change is a write and is checked: a new name, or a slot that newly names one.
+        renamed = put(page, csrf, settings([as_written(first[0], enabled=False, name="renamed"), off[1]], routed))
         assert refused(renamed, contract) == ["body.providers.0"]
-        paused = [as_written(entry, enabled=False)]
-        assert put(page, csrf, settings(paused, routed)).status_code == 200
-        assert refused(put(page, csrf, settings([as_written(entry)], routed)), contract) == ["body.providers.0"]
-        # A slot may keep pointing at it, but not newly point at it.
-        assert put(page, csrf, settings(paused)).status_code == 200
-        assert refused(put(page, csrf, settings(paused, routed)), contract) == ["body.routing.embedding"]
+        assert put(page, csrf, settings(off)).status_code == 200
+        newly = ["body.routing.generation_private", "body.routing.embedding"]
+        assert refused(put(page, csrf, settings(off, routed)), contract) == newly
     finally:
         retired.state.engine.dispose()
+
+
+def test_a_kept_connector_binding_still_meets_the_field_rules(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """Only the connector's state is exempt for a kept binding. A connector entry stored with an address (the database
+    allows one) is refused until the address is cleared, and clearing it binds nothing new."""
+    account = make_account()
+    lan = add_connector(live_db, account)
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+            " connector_id, enabled) VALUES (%s, 'lan', 'connector', 'generation', 'ollama', 'http://10.0.0.9/v1',"
+            " 'g', %s, true)",
+            (account.workspace_id, lan),
+        )
+        su.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
+    page, csrf = signed_in(ai_app, account)
+    (stored,) = contract.check("getAISettings", page.get(AI))["providers"]
+    assert refused(put(page, csrf, settings([as_written(stored)])), contract) == ["body.providers.0.base_url"]
+    cleared = contract.check("setAISettings", put(page, csrf, settings([as_written(stored, base_url="")])))
+    assert cleared["providers"] == [stored | {"base_url": ""}]
 
 
 def test_repeating_a_put_keeps_the_entries_and_their_ids(

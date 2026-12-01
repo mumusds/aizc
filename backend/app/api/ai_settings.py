@@ -17,12 +17,15 @@ and refused as a whole with 422 and the offending field paths unless:
 - each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows, and a
   slot that now names another entry names one that meets the rules above today.
 
-A stored entry repeated as it is, or only switched off, is not a write, so it is not checked against today's
-host_models and connector states: a model the instance no longer runs, or a revoked connector, must not keep a
-workspace from saving the rest of its settings, turning egress off included. It adds no host entry and alters none,
-which is what ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model");
-its fields were checked when it was written, and the egress checks again before every send. Any other change to
-such an entry (a new name, switching it on) is a write and is checked.
+Two of these rules depend on state that changes after an entry is saved: the instance's host_models and the
+connector's state. A model the instance no longer runs, or a revoked connector, must not keep a workspace from saving
+the rest of its settings, turning egress off included, so a stored entry is exempt from just that one rule (never from
+the others) when it is kept as follows:
+- a host entry with the same name and identity, switched off. It adds no host entry and alters none, which is what
+  ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model"), and switched
+  off it is never used (the egress sends only to enabled entries). Any change, switching it on included, is checked.
+- a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
+  bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
 
 An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead). An entry an
 embedding profile uses cannot be turned into another model either (location, role, adapter, address, model name or
@@ -38,7 +41,6 @@ adapters (T029). Until then a non-null api_key is refused rather than dropped.
 
 from collections.abc import Mapping
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -47,6 +49,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
+from app.config import plain_http_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -131,57 +134,50 @@ def _claim_stored(items: list[schemas.AIProviderWrite], stored: Mapping[UUID, An
     return out
 
 
-def _remote_url_ok(url: str) -> bool:
-    try:
-        parts = urlsplit(url)
-        port = parts.port  # raises ValueError when not a number from 0 to 65535
-    except ValueError:
-        return False
-    return (
-        parts.scheme in ("http", "https")
-        and bool(parts.hostname)
-        and "@" not in parts.netloc  # credentials; an "@" in the path is fine
-        and port != 0
-        and not any(c in url for c in "?#")  # a bare "?" or "#" leaves query and fragment empty
-    )
-
-
 def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any], fields: tuple[str, ...] = IDENTITY) -> bool:
     entry = stored.get(item.id) if item.id is not None else None
     return entry is not None and all(getattr(item, f) == getattr(entry, f) for f in fields)
 
 
-def _repeated(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
-    """The stored entry again, at most switched off: every other written field equal."""
+def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """Whether a stored entry is kept as the module docstring describes: exempt from the host or connector rule."""
     entry = stored.get(item.id) if item.id is not None else None
-    return _unchanged(item, stored, ("name", *IDENTITY)) and entry is not None and (entry.enabled or not item.enabled)
+    if entry is None:
+        return False
+    if item.location == "host":
+        return not item.enabled and _unchanged(item, stored, ("name", *IDENTITY))
+    return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
 
 
-def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]) -> list[str]:
-    """Sub-paths of one entry that break the location rules; "" stands for the entry as a whole."""
+def _entry_problems(
+    item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]
+) -> tuple[list[str], str | None]:
+    """Sub-paths of one entry that break the location rules, and the one (if any) that only breaks the host or
+    connector rule, which a kept entry is exempt from; "" stands for the entry as a whole."""
     if item.location == "host":
         known = (item.base_url, item.provider_type, item.role, item.model_name) in hosts
-        return ([] if known else [""]) + (["connector_id"] if item.connector_id is not None else [])
+        return (["connector_id"] if item.connector_id is not None else []), (None if known else "")
     if item.location == "connector":
         state = connectors.get(item.connector_id) if item.connector_id is not None else None
-        return [
+        fixed = [
             field
             for field, bad in (
                 ("base_url", item.base_url != ""),
                 ("role", item.role != "generation"),
-                ("connector_id", state != "active"),
+                ("connector_id", state is None),  # not a connector of this workspace
             )
             if bad
         ]
-    return (["base_url"] if not _remote_url_ok(item.base_url) else []) + (
+        return fixed, ("connector_id" if state not in (None, "active") else None)
+    return (["base_url"] if not plain_http_url(item.base_url) else []) + (
         ["connector_id"] if item.connector_id is not None else []
-    )
+    ), None
 
 
 def _check_entries(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], hosts: set[HostKey]
 ) -> tuple[list[str], set[UUID]]:
-    """Problems as field paths, and the ids of stored entries repeated exactly that today's rules would refuse."""
+    """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
     rows = conn.execute(text("SELECT id, state FROM model_connectors WHERE workspace_id = :ws"), {"ws": ws})
     connectors = {row.id: row.state for row in rows}
     problems: list[str] = []
@@ -195,11 +191,12 @@ def _check_entries(
             seen.add(item.id)
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
-        found = [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
-        if found and item.id is not None and _repeated(item, stored):
-            stale.add(item.id)  # not a write: a retired host model or a revoked connector, kept or switched off
-        else:
-            problems += found
+        fixed, live = _entry_problems(item, hosts, connectors)
+        problems += [f"{at}.{field}" for field in fixed]
+        if live is not None and item.id is not None and _kept(item, stored):
+            stale.add(item.id)  # a host model the instance dropped, or a revoked connector
+        elif live is not None:
+            problems.append(f"{at}.{live}" if live else at)
     return problems, stale
 
 
