@@ -1047,8 +1047,9 @@ def test_an_address_the_api_cannot_show_is_kept_only_switched_off_and_never_carr
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     """Re-check C2-02: remote rows (written around the API) whose address reads as empty. One a run refers to is kept
-    switched off as stored, so the rest of the settings can still be saved; switched on it is refused. One turned into
-    a connector entry holds the empty address a connector entry has, not the old one."""
+    switched off as stored, so the rest of the settings can still be saved, and may be renamed, as a name is not part
+    of the model (re-check C3-01); switched on it is refused. One turned into a connector entry holds the empty
+    address a connector entry has, not the old one."""
     account, raw = make_account(), "ftp://models.example/v1"
     lan = add_connector(live_db, account)
     with live_db.admin() as su:
@@ -1067,6 +1068,10 @@ def test_an_address_the_api_cannot_show_is_kept_only_switched_off_and_never_carr
     kept = put(page, csrf, settings([off, spare], remote_content_policy="public_only"))
     assert kept.status_code == 200, kept.text
     assert stored_rows(live_db, account) == {"used": ("remote", raw, False), "spare": ("remote", raw, False)}
-    moved = put(page, csrf, settings([off, spare | {"location": "connector", "connector_id": lan}]))
+    renamed = off | {"name": "renamed"}
+    assert put(page, csrf, settings([renamed, spare])).status_code == 200
+    on = settings([renamed | {"enabled": True}, spare])
+    assert refused(put(page, csrf, on), contract) == ["body.providers.0.base_url"]
+    moved = put(page, csrf, settings([renamed, spare | {"location": "connector", "connector_id": lan}]))
     assert moved.status_code == 200, moved.text
-    assert stored_rows(live_db, account) == {"used": ("remote", raw, False), "spare": ("connector", "", False)}
+    assert stored_rows(live_db, account) == {"renamed": ("remote", raw, False), "spare": ("connector", "", False)}

@@ -25,10 +25,11 @@ Some rules can stop holding for an entry already saved: the instance's host_mode
 and a row written around this API may hold an address it refuses. None of these must keep a workspace from saving the
 rest of its settings, turning egress off included, so a stored entry is exempt from just that one rule (never from
 the others) when it is kept as follows (ADR-030 point 2 for host entries):
-- a host or remote entry with the same name and identity, switched off. It adds no host entry and alters none, which
-  is what ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model"), and
-  switched off it is never used (the egress sends only to enabled entries). Any change, switching it on included, is
-  checked.
+- a host entry with the same name and identity, switched off. It adds no host entry and alters none, which is what
+  ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model"), and switched
+  off it is never used (the egress sends only to enabled entries). Any change, switching it on included, is checked.
+- a remote entry with the same identity, switched off: its stored address is not written anew and is never used. A
+  name is not part of the model, so it may change (closing re-check C3-01).
 - a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
   bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
 
@@ -183,7 +184,8 @@ def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
     if entry is None:
         return False
     if item.location in ("host", "remote"):
-        return not item.enabled and item.api_key is None and _unchanged(item, stored, ("name", *IDENTITY))
+        fields = ("name", *IDENTITY) if item.location == "host" else IDENTITY
+        return not item.enabled and item.api_key is None and _unchanged(item, stored, fields)
     return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
 
 
