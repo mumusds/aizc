@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "blocked",
+  "status": "in_progress",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -12,17 +12,6 @@
     "T032",
     "T062"
   ],
-  "blockers": [
-    {
-      "task": "T018 第 2 片（分支 agent/t018-ai-settings，草稿 PR #19）",
-      "reason": "人授权的第二次收口再复核（dc52cfc..）未通过：中 1（C3-01，停用的 remote 旧条目不能改名），已在 820b409 修好，未经复核；C2-01、C2-02 的修复已确认成立",
-      "needs": "人决定：再授权一次收口复核（只审 2942982..），通过就合并；或者直接合并"
-    },
-    {
-      "task": "T018 第 3 片（分支 agent/t018-outbound）",
-      "reason": "人授权的再复核（1c91f55..）已通过；分支叠在第 2 片上，第 2 片合并前不能单独合并",
-      "needs": "第 2 片先合并"
-    }
-  ],
-  "next_action": "等人对第 2 片作决定。第 2 片合并后，把 main 合进第 3 片、跑门禁后合并；然后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。"
+  "blockers": [],
+  "next_action": "第 2 片（PR #19）合并后：把 main 合进第 3 片（agent/t018-outbound，收口复核已通过，受审提交 ad6b1b3），解决冲突、跑门禁后合并；然后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。"
 }
