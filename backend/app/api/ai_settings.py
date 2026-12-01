@@ -4,17 +4,22 @@ The settings are one ai_settings row per workspace; without the row a workspace 
 nothing and send nothing out. Model entries are rows of provider_configs.
 
 setAISettings replaces the settings as a whole: `providers` is the complete list of entries (an entry with an id
-replaces that entry, one without is added, a stored entry left out is removed). The write is one transaction,
-queued behind other writes of the same workspace by the settings row's lock, and refused as a whole with 422 and
-the offending field paths unless:
+replaces that entry, one without is added, a stored entry left out is removed). An entry without an id that equals an
+unclaimed stored entry in every written field keeps that entry, so repeating a PUT whose response was lost changes
+nothing. The write is one transaction, queued behind other writes of the same workspace by the settings row's lock,
+and refused as a whole with 422 and the offending field paths unless:
 
 - a host entry equals one of the instance's host_models in address, adapter, role and model name;
-- a connector entry has an empty base_url, the generation role and an active connector of this workspace;
-- a remote entry has an http(s) base_url without credentials and no connector;
+- a connector entry has an empty base_url, the generation role and a connector of this workspace, which must be
+  active while the entry is enabled (an entry of a revoked connector can stay, disabled, so that the rest of the
+  settings can still be saved);
+- a remote entry has an http(s) base_url without credentials, query or fragment (keys go in api_key), and no
+  connector;
 - an id names a stored entry of this workspace, at most once;
 - each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows.
 
-An entry still referenced (by AI runs or an embedding profile) cannot be removed: 409, disable it instead.
+An entry still referenced (by AI runs or an embedding profile) cannot be removed, and an entry an embedding profile
+uses cannot be turned into another model: 409, disable it or add a new entry instead.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
@@ -55,32 +60,25 @@ DEFAULTS: Mapping[str, Any] = {
     "output_locale": None,
     **{f"routing_{slot}": None for slot in SLOTS},
 }
+IDENTITY = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")  # which model it is
+WRITTEN = ("name", *IDENTITY, "enabled")
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
-
-def _entries(conn: Connection, ws: UUID) -> list[Any]:
-    return list(
-        conn.execute(
-            text(
-                """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled,
-                          secret_ciphertext IS NOT NULL AS api_key_configured
-                   FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
-            ),
-            {"ws": ws},
-        )
-    )
+# One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
+READ_SETTINGS = """
+    SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
+           s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
+           COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
+                     FROM (SELECT created_at, id, name, location, role, provider_type, base_url, model_name,
+                                  connector_id, enabled, secret_ciphertext IS NOT NULL AS api_key_configured
+                           FROM provider_configs WHERE workspace_id = w.id) p),
+                    '[]') AS providers
+    FROM (SELECT CAST(:ws AS uuid) AS id) w LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
 
 
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
-    row = conn.execute(
-        text(
-            """SELECT enabled, remote_content_policy, daily_budget, output_locale, routing_generation_public,
-                      routing_generation_private, routing_embedding, routing_rerank
-               FROM ai_settings WHERE workspace_id = :ws"""
-        ),
-        {"ws": ws},
-    ).one_or_none()
-    s = row._mapping if row is not None else DEFAULTS
+    row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
+    s = row._mapping if row.stored else DEFAULTS
     return schemas.AISettings(
         enabled=s["enabled"],
         remote_content_policy=s["remote_content_policy"],
@@ -90,32 +88,60 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
         providers=[
             # healthy and last_checked_at come from probing, which T029 adds; never probed reads as null.
-            schemas.AIProvider(**e._mapping, healthy=None, last_checked_at=None)
-            for e in _entries(conn, ws)
+            schemas.AIProvider(**{k: v for k, v in e.items() if k != "created_at"}, healthy=None, last_checked_at=None)
+            for e in row.providers
         ],
     )
+
+
+def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
+    rows = conn.execute(
+        text(
+            """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled
+               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
+        ),
+        {"ws": ws},
+    )
+    return {row.id: row for row in rows}
+
+
+def _claim_stored(items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]) -> list[schemas.AIProviderWrite]:
+    """Gives an entry without an id the id of an unclaimed stored entry equal to it in every written field."""
+    claimed = {item.id for item in items if item.id is not None}
+    free = [entry for entry in stored.values() if entry.id not in claimed]
+    out = []
+    for item in items:
+        if item.id is None and item.api_key is None:
+            match = next((e for e in free if all(getattr(e, f) == getattr(item, f) for f in WRITTEN)), None)
+            if match is not None:
+                free.remove(match)
+                item = item.model_copy(update={"id": match.id})
+        out.append(item)
+    return out
 
 
 def _remote_url_ok(url: str) -> bool:
     try:
         parts = urlsplit(url)
-        return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+        # A bare "?" or "#" leaves query and fragment empty, so look at the text itself.
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and not any(c in url for c in "@?#")
     except ValueError:
         return False
 
 
-def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: set[UUID]) -> list[str]:
+def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]) -> list[str]:
     """Sub-paths of one entry that break the location rules; "" stands for the entry as a whole."""
     if item.location == "host":
         known = (item.base_url, item.provider_type, item.role, item.model_name) in hosts
         return ([] if known else [""]) + (["connector_id"] if item.connector_id is not None else [])
     if item.location == "connector":
+        state = connectors.get(item.connector_id) if item.connector_id is not None else None
         return [
             field
             for field, bad in (
                 ("base_url", item.base_url != ""),
                 ("role", item.role != "generation"),
-                ("connector_id", item.connector_id not in connectors),
+                ("connector_id", state is None or (item.enabled and state != "active")),
             )
             if bad
         ]
@@ -125,13 +151,10 @@ def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connecto
 
 
 def _check_entries(
-    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: set[UUID], hosts: set[HostKey]
+    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], hosts: set[HostKey]
 ) -> list[str]:
-    connectors = set(
-        conn.execute(
-            text("SELECT id FROM model_connectors WHERE workspace_id = :ws AND state = 'active'"), {"ws": ws}
-        ).scalars()
-    )
+    rows = conn.execute(text("SELECT id, state FROM model_connectors WHERE workspace_id = :ws"), {"ws": ws})
+    connectors = {row.id: row.state for row in rows}
     problems: list[str] = []
     seen: set[UUID] = set()
     for i, item in enumerate(items):
@@ -144,6 +167,23 @@ def _check_entries(
             problems.append(f"{at}.api_key")
         problems += [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
     return problems
+
+
+def _refuse_profile_model_changes(
+    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
+) -> None:
+    """An embedding profile names its entry by id; changing which model the entry is would swap the profile's model
+    underneath its vectors (docs/13: a new model gets a new profile and a rebuild)."""
+    profiled = set(
+        conn.execute(
+            text("SELECT provider_config_id FROM embedding_profiles WHERE workspace_id = :ws"), {"ws": ws}
+        ).scalars()
+    )
+    for item in items:
+        if item.id is None or item.id not in profiled:
+            continue
+        if any(getattr(item, f) != getattr(stored[item.id], f) for f in IDENTITY):
+            raise ApiError(409, "provider_in_use", "模型条目已被嵌入配置使用，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -207,12 +247,14 @@ def set_ai_settings(
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
     conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
     conn.execute(text("SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"), {"ws": ws})
-    stored = {e.id for e in _entries(conn, ws)}
+    stored = _stored_entries(conn, ws)
+    items = _claim_stored(body.providers, stored)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
-    problems = _check_entries(conn, ws, body.providers, stored, hosts)
+    problems = _check_entries(conn, ws, items, stored, hosts)
     saved: dict[UUID, Any] = {}
     if not problems:
-        saved = _save_entries(conn, ws, body.providers)
+        _refuse_profile_model_changes(conn, ws, items, stored)
+        saved = _save_entries(conn, ws, items)
         problems = _routing_problems(body.routing, saved)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
@@ -229,7 +271,7 @@ def set_ai_settings(
         | body.routing.model_dump()
         | {"ws": ws},
     )
-    removed = list(stored - saved.keys())
+    removed = list(stored.keys() - saved.keys())
     if removed:  # after the routing update, so the settings row no longer points at them
         _remove_entries(conn, ws, removed)
     return read_settings(conn, ws)

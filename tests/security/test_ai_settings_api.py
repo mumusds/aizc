@@ -2,6 +2,7 @@
 only from the instance configuration, routing rules, the entry list replaced as a whole, and other workspaces."""
 
 import json
+import secrets
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -14,6 +15,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from app.config import AppConfig, HostModel
 from app.main import create_app
@@ -24,6 +26,8 @@ EMBED, RERANK, LOCAL_GEN = HOST_MODELS = (
     HostModel(base_url="http://127.0.0.1:8082/v1", provider_type="local_tei", role="rerank", model_name="r-1"),
     HostModel(base_url="http://10.89.0.5:8000/v1", provider_type="ollama", role="generation", model_name="g"),
 )
+# Another embedding model the instance runs, to try swapping an entry to.
+EMBED_B = HostModel(base_url="http://127.0.0.1:8083/v1", provider_type="local_tei", role="embedding", model_name="e-b")
 REMOTE = {
     "name": "cloud",
     "location": "remote",
@@ -39,7 +43,7 @@ WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "mo
 
 @pytest.fixture
 def ai_app(live_config: AppConfig) -> Iterator[FastAPI]:
-    app = create_app(live_config.model_copy(update={"host_models": HOST_MODELS}))
+    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B)}))
     yield app
     app.state.engine.dispose()
 
@@ -72,6 +76,27 @@ def signed_in(app: FastAPI, account: Account) -> tuple[TestClient, str]:
 
 def put(page: TestClient, csrf: str, body: Any) -> httpx.Response:
     return page.put(AI, content=json.dumps(body), headers=writes(csrf) | {"Content-Type": "application/json"})
+
+
+def record_run(live_db: LiveDatabase, account: Account, entry_id: str) -> None:
+    """An AI run that used the entry, which makes the entry undeletable."""
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version, model_version,"
+            " state) VALUES (%s, %s, 'embed', %s, 'v1', 'v1', 'succeeded')",
+            (account.workspace_id, entry_id, "0" * 64),
+        )
+
+
+def add_connector(live_db: LiveDatabase, account: Account) -> str:
+    with live_db.admin() as su:
+        row = su.execute(
+            "INSERT INTO model_connectors(workspace_id, name, token_hash, created_by) VALUES (%s, 'lan', %s, %s)"
+            " RETURNING id",
+            (account.workspace_id, secrets.token_hex(32), account.user_id),
+        ).fetchone()
+    assert row is not None
+    return str(row[0])
 
 
 def refused(response: httpx.Response, contract: Contract, status: int = 422) -> list[str]:
@@ -147,6 +172,9 @@ def test_a_host_entry_must_match_the_instance_configuration_exactly(
         (host(EMBED, connector_id=str(uuid.uuid4())), ["connector_id"]),
         (REMOTE | {"base_url": "ftp://llm.example.com/v1"}, ["base_url"]),
         (REMOTE | {"base_url": "https://user:pw@llm.example.com/v1"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com/v1?api_key=sk-synthetic-query"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com/v1#sk-synthetic-fragment"}, ["base_url"]),
+        (REMOTE | {"base_url": "https://llm.example.com/v1?"}, ["base_url"]),
         (REMOTE | {"connector_id": str(uuid.uuid4())}, ["connector_id"]),
         (REMOTE | {"api_key": "sk-synthetic-not-stored"}, ["api_key"]),
         (REMOTE | {"location": "connector"}, ["base_url", "connector_id"]),
@@ -168,22 +196,80 @@ def test_entries_breaking_the_location_rules_are_refused(
     assert page.get(AI).json()["providers"] == []
 
 
-def test_a_connector_entry_needs_an_active_connector_of_the_workspace(
+def test_a_connector_entry_needs_a_connector_of_the_workspace_active_while_the_entry_is_enabled(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    account, other = make_account(), make_account()
+    lan, foreign = (add_connector(live_db, owner) for owner in (account, other))
+    page, csrf = signed_in(ai_app, account)
+    entry = REMOTE | {"location": "connector", "base_url": "", "connector_id": str(lan)}
+    elsewhere = put(page, csrf, settings([entry | {"connector_id": str(foreign)}]))
+    assert refused(elsewhere, contract) == ["body.providers.0.connector_id"]
+    on = put(page, csrf, settings([entry], enabled=True, remote_content_policy="public_only"))
+    (saved,) = contract.check("setAISettings", on)["providers"]
+    assert saved["connector_id"] == str(lan)
+    record_run(live_db, account, saved["id"])
+    with live_db.admin() as su:
+        su.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
+    assert refused(put(page, csrf, settings([as_written(saved)])), contract) == ["body.providers.0.connector_id"]
+    # The used entry of the revoked connector can neither be enabled nor removed, yet egress can still be turned off.
+    off = contract.check("setAISettings", put(page, csrf, settings([as_written(saved, enabled=False)])))
+    assert (off["enabled"], off["remote_content_policy"]) == (False, "disabled")
+    assert off["providers"] == [saved | {"enabled": False}]
+
+
+def test_an_entry_an_embedding_profile_uses_cannot_become_another_model(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     account = make_account()
-    with live_db.admin() as su:
-        row = su.execute(
-            "INSERT INTO model_connectors(workspace_id, name, token_hash, created_by) VALUES (%s, 'lan', %s, %s)"
-            " RETURNING id",
-            (account.workspace_id, "0" * 64, account.user_id),
-        ).fetchone()
-    assert row is not None
     page, csrf = signed_in(ai_app, account)
-    entry = REMOTE | {"location": "connector", "base_url": "", "connector_id": str(row[0])}
-    saved = put(page, csrf, settings([entry]))
-    assert saved.status_code == 200, saved.text
-    assert contract.check("setAISettings", saved)["providers"][0]["connector_id"] == str(row[0])
+    saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(EMBED, name="spare")])))
+    (used,), (spare,) = ([e for e in saved["providers"] if e["name"] == name] for name in ("e-1024", "spare"))
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO embedding_profiles(workspace_id, provider_config_id, model_name, model_version,"
+            " normalization, status) VALUES (%s, %s, %s, 'v1', 'l2', 'active')",
+            (account.workspace_id, used["id"], EMBED.model_name),
+        )
+    # Control: an entry no profile uses can be pointed at another model the instance runs.
+    swapped = put(page, csrf, settings([as_written(used), as_written(spare) | host(EMBED_B)]))
+    assert swapped.status_code == 200, swapped.text
+    after = contract.check("setAISettings", swapped)["providers"]
+    response = put(page, csrf, settings([as_written(used) | host(EMBED_B), as_written(spare)]))
+    assert refused(response, contract, status=409) == []
+    assert page.get(AI).json()["providers"] == after
+    renamed = put(page, csrf, settings([as_written(used, name="kept", enabled=False), as_written(spare)]))
+    assert renamed.status_code == 200, renamed.text
+
+
+def test_repeating_a_put_keeps_the_entries_and_their_ids(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    page, csrf = signed_in(ai_app, make_account())
+    body = settings([REMOTE, REMOTE, host(EMBED)])  # two equal new entries stay two entries
+    first = contract.check("setAISettings", put(page, csrf, body))["providers"]
+    second = contract.check("setAISettings", put(page, csrf, body))["providers"]
+    assert len(first) == 3 and second == first
+
+
+def test_settings_and_entries_are_read_by_one_statement(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """One statement reads one snapshot, so a concurrent setAISettings cannot pair old routing with new entries."""
+    page, csrf = signed_in(ai_app, make_account())
+    saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED)])))
+    seen: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "ai_settings" in statement or "provider_configs" in statement:
+            seen.append(statement)
+
+    event.listen(ai_app.state.engine, "before_cursor_execute", record)
+    try:
+        assert contract.check("getAISettings", page.get(AI)) == saved
+    finally:
+        event.remove(ai_app.state.engine, "before_cursor_execute", record)
+    assert len(seen) == 1
 
 
 @pytest.mark.parametrize(
@@ -215,17 +301,13 @@ def test_entries_left_out_are_removed_unless_something_still_refers_to_them(
 ) -> None:
     account = make_account()
     page, csrf = signed_in(ai_app, account)
-    cloud, embed = contract.check("setAISettings", put(page, csrf, settings([REMOTE, host(EMBED)])))["providers"]
+    saved = contract.check("setAISettings", put(page, csrf, settings([REMOTE, host(EMBED)])))["providers"]
+    (cloud,), (embed,) = ([e for e in saved if e["location"] == where] for where in ("remote", "host"))
     routed = NO_ROUTING | {"embedding": embed["id"]}
     kept = put(page, csrf, settings([as_written(embed)], routed))
     assert [e["id"] for e in contract.check("setAISettings", kept)["providers"]] == [embed["id"]]
     assert refused(put(page, csrf, settings([], routed)), contract) == ["body.routing.embedding"]
-    with live_db.admin() as su:
-        su.execute(
-            "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version, model_version,"
-            " state) VALUES (%s, %s, 'embed', %s, 'v1', 'v1', 'succeeded')",
-            (account.workspace_id, embed["id"], "0" * 64),
-        )
+    record_run(live_db, account, embed["id"])
     assert refused(put(page, csrf, settings([])), contract, status=409) == []
     after = page.get(AI).json()
     assert [e["id"] for e in after["providers"]] == [embed["id"]] and after["routing"] == routed
@@ -247,13 +329,25 @@ def test_entries_of_another_workspace_can_be_neither_changed_nor_routed_to(
     assert page.get(AI).json()["providers"] == [entry]
 
 
-@pytest.mark.parametrize("budget", [-1, float("nan"), float("inf")])
-def test_a_budget_must_be_a_finite_non_negative_number(
-    budget: float, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+@pytest.mark.parametrize(
+    ("changes", "field"),
+    [
+        ({"daily_budget": -1}, "daily_budget"),
+        ({"daily_budget": float("nan")}, "daily_budget"),
+        ({"daily_budget": float("inf")}, "daily_budget"),
+        ({"daily_budget": "12"}, "daily_budget"),
+        ({"daily_budget": True}, "daily_budget"),
+        ({"enabled": "yes"}, "enabled"),
+        ({"enabled": 1}, "enabled"),
+        ({"providers": [REMOTE | {"enabled": "true"}]}, "providers.0.enabled"),
+    ],
+)
+def test_switches_take_json_booleans_and_budgets_finite_non_negative_numbers(
+    changes: dict[str, Any], field: str, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
 ) -> None:
     page, csrf = signed_in(ai_app, make_account())
-    assert refused(put(page, csrf, settings(daily_budget=budget)), contract) == ["body.daily_budget"]
-    assert page.get(AI).json()["daily_budget"] is None
+    assert refused(put(page, csrf, settings(**changes)), contract) == [f"body.{field}"]
+    assert page.get(AI).json() == settings()
 
 
 def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(
@@ -262,7 +356,8 @@ def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(
     account = make_account()
     sessions = [signed_in(ai_app, account) for _ in range(2)]
     assert put(*sessions[0], settings()).status_code == 200  # the settings row exists from here on
-    with psycopg.connect(live_db.admin_url) as holder, ThreadPoolExecutor(2) as pool:
+    # The holder is the inner context: on a failed assertion it rolls back before the pool waits for its workers.
+    with ThreadPoolExecutor(2) as pool, psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
         futures = [
             pool.submit(put, page, csrf, settings([REMOTE | {"name": f"writer-{i}"}]))

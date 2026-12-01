@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictFloat, field_validator
 
 Scope = Literal[
     "ingest:write",
@@ -112,8 +112,9 @@ ModelRole = Literal["generation", "embedding", "rerank"]
 RemoteContentPolicy = Literal["disabled", "public_only", "explicit_per_resource"]
 # The contract writes this as type [string, null] with null among the enum values.
 OutputLocale = Annotated[Literal["zh-CN", "en", None], Field(json_schema_extra={"type": ["string", "null"]})]
-# JSON parsing lets NaN and Infinity through, and PostgreSQL's numeric would store NaN despite CHECK (>= 0).
-Budget = Annotated[float | None, Field(ge=0, allow_inf_nan=False)]
+# Strict: lax parsing would read "12" or true as a number. JSON parsing lets NaN and Infinity through, and
+# PostgreSQL's numeric would store NaN despite CHECK (>= 0).
+Budget = Annotated[StrictFloat | None, Field(ge=0, allow_inf_nan=False)]
 
 
 class Routing(Body):
@@ -147,7 +148,7 @@ class AIProviderWrite(Body):
     base_url: str = Field(default="", min_length=0, max_length=2000)
     model_name: str = Field(min_length=1, max_length=200)
     connector_id: UUID | None = None
-    enabled: bool
+    enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
     api_key: str | None = None
 
 
@@ -164,7 +165,7 @@ class AISettings(Body):
 class AISettingsWrite(Body):
     """Replaces the settings as a whole: providers is the complete list of the workspace's model entries."""
 
-    enabled: bool
+    enabled: StrictBool
     remote_content_policy: RemoteContentPolicy
     daily_budget: Budget
     embedding_dimension: Literal[1024]
