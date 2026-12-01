@@ -4,22 +4,28 @@ section 2). Only the egress module calls this; policy has been decided before.
 - A host entry is reached only at the address of the instance's host_models entry it equals, and every address the
   name resolves to must lie in host_networks (loopback and the model containers' network). Another private address
   is not enough: embedding and rerank stay on this machine (D15).
-- A remote entry's name must resolve to public addresses only: not loopback, private, shared, link-local (cloud
-  metadata included), multicast, reserved or unspecified, also when an IPv6 address embeds such an IPv4 address.
+- A remote entry's name must resolve to public addresses only: IPv4 that is global and not multicast; IPv6 only
+  from the global unicast block 2000::/3, global there and not embedding a non-public IPv4 address (6to4, Teredo).
+  Loopback, private, shared, reserved, site-local, link-local (cloud metadata included), unspecified and the
+  IPv4-mapped, -compatible and NAT64 forms all fail this.
   Addresses in egress_test_allow are let through; that list is empty except for recording endpoints in development
   and tests.
 - A connector entry is never connected to: its requests go through the connector queue (docs/34).
 
-The name is resolved once, every address is checked, and the connection goes to a checked address (no second lookup,
-so a rebinding name cannot swap the address). TLS still verifies the certificate against the name. Redirects are
-not followed and no proxy from the environment is used.
+The name is resolved once, every address is checked, and the connection goes to the checked addresses in order until
+one accepts (no second lookup, so a rebinding name cannot swap the address); the request is written only after that.
+TLS still verifies the certificate against the name. Redirects are not followed and no proxy from the environment is
+used. `timeout` bounds the whole exchange: when it runs out the socket is shut down, so a peer that trickles bytes
+cannot hold the caller longer.
 """
 
+import contextlib
 import http.client
 import ipaddress
 import json
 import socket
 import ssl
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -30,7 +36,7 @@ from app.config import AppConfig
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 MAX_REPLY = 8 * 1024 * 1024
-NAT64 = (ipaddress.IPv6Network("64:ff9b::/96"), ipaddress.IPv6Network("64:ff9b:1::/48"))
+GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 
 
 class Refused(Exception):
@@ -64,24 +70,14 @@ class Reply:
     body: bytes
 
 
-def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
-    if ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
-    if ip.sixtofour is not None:
-        return ip.sixtofour
-    if ip.teredo is not None:
-        return ip.teredo[1]
-    if int(ip) >> 32 == 0 or any(ip in net for net in NAT64):  # IPv4-compatible ::a.b.c.d, or NAT64
-        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-    return None
-
-
 def is_public(ip: IPAddress) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address):
-        inner = _embedded_ipv4(ip)
-        if inner is not None and not is_public(inner):
-            return False
-    return ip.is_global and not ip.is_multicast
+    if not ip.is_global or ip.is_multicast:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return True
+    # Outside 2000::/3 sit the mapped, compatible and NAT64 forms of IPv4, site-local fec0::/10 and reserved space.
+    inner = ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+    return ip in GLOBAL_UNICAST and (inner is None or is_public(inner))
 
 
 def resolve(host: str, port: int) -> list[IPAddress]:
@@ -103,24 +99,63 @@ def _address_allowed(config: AppConfig, target: Target, ip: IPAddress) -> bool:
     return is_public(ip) or _within(ip, config.egress_test_allow)
 
 
+def _connect(addresses: list[str], port: int, timeout: float | None) -> socket.socket:
+    """A TCP connection to the first checked address that accepts; nothing has been sent yet."""
+    for address in addresses:
+        try:
+            return socket.create_connection((address, port), timeout)
+        except OSError:
+            continue
+    raise OSError("no checked address accepted the connection")
+
+
+# `pinned` keeps the socket: http.client clears `sock` once a Connection: close response takes the socket over.
 class _PinnedHTTP(http.client.HTTPConnection):
-    def __init__(self, host: str, port: int, address: str, timeout: float) -> None:
+    def __init__(self, host: str, port: int, addresses: list[str], timeout: float) -> None:
         super().__init__(host, port, timeout=timeout)
-        self._address = address
+        self._addresses = addresses
+        self.pinned: socket.socket | None = None
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._address, self.port), self.timeout)
+        self.sock = self.pinned = _connect(self._addresses, self.port, self.timeout)
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    def __init__(self, host: str, port: int, address: str, timeout: float, context: ssl.SSLContext) -> None:
+    def __init__(self, host: str, port: int, addresses: list[str], timeout: float, context: ssl.SSLContext) -> None:
         super().__init__(host, port, timeout=timeout, context=context)
-        self._address = address
+        self._addresses = addresses
         self._tls = context
+        self.pinned: socket.socket | None = None
 
     def connect(self) -> None:
-        raw = socket.create_connection((self._address, self.port), self.timeout)
-        self.sock = self._tls.wrap_socket(raw, server_hostname=self.host)
+        raw = _connect(self._addresses, self.port, self.timeout)
+        self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host)
+
+
+class _Deadline:
+    """Ends the exchange from a timer thread when `seconds` run out: shutting the socket down unblocks the reading
+    thread. The plain socket method also suits a TLS socket, whose own shutdown would clear its state under the
+    reading thread. A read that then sees end of file may return a partial body, so the caller checks `expired`."""
+
+    def __init__(self, conn: "_PinnedHTTP | _PinnedHTTPS", seconds: float) -> None:
+        self.conn = conn
+        self.expired = threading.Event()
+        self._timer = threading.Timer(seconds, self._cut_off)
+        self._timer.daemon = True
+
+    def _cut_off(self) -> None:
+        self.expired.set()
+        sock = self.conn.pinned
+        if sock is not None:
+            with contextlib.suppress(OSError):  # already closed: the exchange ended on its own just now
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+    def __enter__(self) -> "_Deadline":
+        self._timer.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._timer.cancel()
 
 
 def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, str]:
@@ -135,10 +170,10 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
         raise Refused("bad_url")
     try:
         parts = urlsplit(target.base_url.rstrip("/") + path)
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
     except ValueError:
         raise Refused("bad_url") from None
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
         raise Refused("bad_url")
     return parts.scheme, parts.hostname, port, parts.path
 
@@ -159,26 +194,32 @@ def post_json(
     addresses = resolve(host, port)
     if not addresses or not all(_address_allowed(config, target, ip) for ip in addresses):
         raise Refused("address_not_allowed")
-    address = str(addresses[0])
-    conn: http.client.HTTPConnection = (
-        _PinnedHTTPS(host, port, address, timeout, tls or ssl.create_default_context())
+    checked = list(dict.fromkeys(str(ip) for ip in addresses))
+    conn: _PinnedHTTP | _PinnedHTTPS = (
+        _PinnedHTTPS(host, port, checked, timeout, tls or ssl.create_default_context())
         if scheme == "https"
-        else _PinnedHTTP(host, port, address, timeout)
+        else _PinnedHTTP(host, port, checked, timeout)
     )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    deadline = _Deadline(conn, timeout)
     try:
-        conn.request(
-            "POST",
-            request_path,
-            body=body,
-            headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
-        )
-        response = conn.getresponse()
-        data = response.read(MAX_REPLY + 1)
+        with deadline:
+            conn.request(
+                "POST",
+                request_path,
+                body=body,
+                headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
+            )
+            response = conn.getresponse()
+            data = response.read(MAX_REPLY + 1)
     except (OSError, http.client.HTTPException):
-        raise Unavailable("connection_failed") from None
+        raise Unavailable("timed_out" if deadline.expired.is_set() else "connection_failed") from None
     finally:
         conn.close()
+    if deadline.expired.is_set():
+        raise Unavailable("timed_out")
     if len(data) > MAX_REPLY:
         raise Unavailable("reply_too_large")
+    if response.length:  # bytes the Content-Length announced that never came
+        raise Unavailable("incomplete_reply")
     return Reply(response.status, data)

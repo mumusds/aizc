@@ -12,6 +12,7 @@ import socketserver
 import ssl
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler
 from ipaddress import IPv4Network
@@ -33,7 +34,16 @@ OTHER_LOOPBACK = "127.0.0.2"  # loopback, yet outside a host_networks of 127.0.0
 class Recorder:
     """A local HTTP(S) endpoint that records the requests it receives and answers with a fixed status."""
 
-    def __init__(self, address: str, port: int = 0, *, status: int = 200, location: str = "") -> None:
+    def __init__(
+        self,
+        address: str,
+        port: int = 0,
+        *,
+        status: int = 200,
+        location: str = "",
+        trickle: bool = False,
+        announce: int = 2,
+    ) -> None:
         self.requests: list[tuple[str, bytes]] = []
         recorder = self
 
@@ -43,9 +53,15 @@ class Recorder:
                 self.send_response(status)
                 if location:
                     self.send_header("Location", location)
-                self.send_header("Content-Length", "2")
+                self.send_header("Content-Length", "1000" if trickle else str(announce))
                 self.end_headers()
-                self.wfile.write(b"{}")
+                if not trickle:
+                    self.wfile.write(b"{}")
+                    return
+                for _ in range(30):  # one byte every 0.2 s: each read is quick, the whole reply is not
+                    time.sleep(0.2)
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
 
             def log_message(self, *_: Any) -> None:
                 pass
@@ -246,21 +262,66 @@ def test_tls_checks_the_certificate_against_the_name_while_connecting_to_the_che
 
 
 @pytest.mark.parametrize(
-    ("location", "base_url", "path"),
+    ("base_url", "path"),
     [
-        ("connector", "", "/chat/completions"),
-        ("remote", "http://user@127.0.0.1:1/v1", "/chat/completions"),
-        ("remote", "http://127.0.0.1:1/v1?key=x", "/chat/completions"),
-        ("remote", "ftp://127.0.0.1:1/v1", "/chat/completions"),
-        ("remote", "http://127.0.0.1:1/v1", "chat/completions"),
+        ("http://user@127.0.0.1:{port}/v1", "/chat/completions"),
+        ("http://127.0.0.1:{port}/v1?key=x", "/chat/completions"),
+        ("ftp://127.0.0.1:{port}/v1", "/chat/completions"),
+        ("http://127.0.0.1:{port}/v1", "chat/completions"),
+        ("http://127.0.0.1:0/v1", "/chat/completions"),
     ],
 )
-def test_targets_that_are_not_plain_direct_urls_are_refused(
-    location: str, base_url: str, path: str, offline_config: AppConfig
+def test_addresses_that_are_not_plain_urls_are_refused(
+    base_url: str, path: str, offline_config: AppConfig, recorders: Callable[..., Recorder]
 ) -> None:
+    endpoint = recorders()
     cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
-    with pytest.raises(Refused):
-        outbound.post_json(cfg, target(base_url, location), path, PAYLOAD, timeout=5)
+    with pytest.raises(Refused, match="bad_url"):
+        outbound.post_json(cfg, target(base_url.format(port=endpoint.port), "remote"), path, PAYLOAD, timeout=5)
+    assert endpoint.requests == []
+
+
+def test_a_connector_entry_is_never_connected_to(offline_config: AppConfig, recorders: Callable[..., Recorder]) -> None:
+    endpoint = recorders()
+    url = f"http://127.0.0.1:{endpoint.port}/v1"
+    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    with pytest.raises(Refused, match="not_a_direct_target"):
+        post(cfg, target(url, "connector"))
+    assert endpoint.requests == []
+    post(cfg, target(url, "remote"))  # control: the same address, as a remote entry, is reachable
+    assert len(endpoint.requests) == 1
+
+
+def test_the_next_checked_address_is_tried_when_one_does_not_accept(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], dns: dict[str, list[list[str]]]
+) -> None:
+    local = recorders()
+    url = f"http://models.internal:{local.port}/v1"
+    dns["models.internal"] = [[OTHER_LOOPBACK, "127.0.0.1"]]  # nothing listens on the first
+    cfg = config(offline_config, host_models=(host_model(url),), host_networks=(IPv4Network("127.0.0.0/8"),))
+    assert post(cfg, target(url)).status == 200
+    assert len(local.requests) == 1
+
+
+def test_a_reply_shorter_than_announced_is_not_a_reply(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    short = recorders(announce=10)  # sends two of the ten bytes, then closes
+    url = f"http://127.0.0.1:{short.port}/v1"
+    with pytest.raises(Unavailable, match="incomplete_reply"):
+        post(config(offline_config, host_models=(host_model(url),)), target(url))
+
+
+def test_the_timeout_bounds_the_whole_exchange(offline_config: AppConfig, recorders: Callable[..., Recorder]) -> None:
+    slow = recorders(trickle=True)
+    url = f"http://127.0.0.1:{slow.port}/v1"
+    started = time.monotonic()
+    with pytest.raises(Unavailable, match="timed_out"):
+        outbound.post_json(
+            config(offline_config, host_models=(host_model(url),)), target(url), "/x", PAYLOAD, timeout=1
+        )
+    assert time.monotonic() - started < 3
+    assert len(slow.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -272,10 +333,11 @@ def test_targets_that_are_not_plain_direct_urls_are_refused(
                 "10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1", "0.0.0.0", "100.100.100.200",  # noqa: S104
                 "169.254.169.254", "224.0.1.1", "198.18.0.1", "192.0.2.1", "::", "::1", "fe80::1",
                 "fd00:ec2::254", "ff02::1", "2001:db8::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",
-                "::a00:1", "2002:a00:1::", "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe",
+                "::a00:1", "2002:a00:1::", "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe", "fec0::1", "4000::1",
+                "5f00::1", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::", "240.0.0.1",
             )
         ],
-        *[(a, True) for a in ("8.8.8.8", "1.1.1.1", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808")],
+        *[(a, True) for a in ("8.8.8.8", "1.1.1.1", "2606:4700::1111", "2620:4f:8000::1")],
     ],
 )  # fmt: skip
 def test_which_addresses_count_as_public(address: str, public: bool) -> None:
