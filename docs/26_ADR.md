@@ -559,7 +559,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
    - 出口只读这张表的开关，不读 `provider_configs` 的 `remote_policy` 与 `daily_budget` 两列（它们不在接口里）；这两列的去留归 T029。
 3. **两个工作区开关的含义。**
    - `enabled=false`：这个工作区不发起任何生成调用（远程、本机、连接器都不发，已入队的也不发）；本机的嵌入与重排照常，检索不受影响。
-   - `remote_content_policy=disabled`：不外发任何内容。`public_only`：有效策略为 `remote_allowed` 的内容可以外发，不论这个值来自资源自己、偏好还是类型默认。`explicit_per_resource`：只有资源自己的 `ai_policy` 写明 `remote_allowed` 才外发；靠偏好或类型默认得到的 `remote_allowed` 按 `local_only` 处理。
+   - `remote_content_policy=disabled`：不外发任何内容。`public_only`：有效策略为 `remote_allowed` 的内容可以外发，不论这个值来自资源自己、偏好还是类型默认。`explicit_per_resource`：只有资源自己的 `ai_policy` 写明 `remote_allowed` 才外发；靠偏好或类型默认得到的 `remote_allowed` 按 `local_only` 处理。资源上的 `remote_allowed` 只能来自使用者对确定资源的设置（逐条设置，或 ADR-013 的导入整批选项与批量操作）；自动规则的 `set_ai_policy` 只能收紧（`local_only`、`disabled`），值为 `remote_allowed` 时返回 422，这条由 T058 落实并验收（含规则先执行、工作区随后切换为 `explicit_per_resource` 的情形）。
 4. **偏好用谁的。** 资源的 `ai_policy` 为 `inherit` 时，按类型的默认取这个工作区全体成员里最严的一个（`disabled` 严于 `local_only` 严于 `remote_allowed`）。成员没有偏好行、或偏好里没有这个类型，就按 `contracts/enums.json` 的出厂默认参与比较。个人工作区就是本人的。这样任何成员都不会因为别人放宽了偏好，让自己认为是私人的那类内容外发。
 5. **模型条目的信任边界（S-H4）。** `location=host` 的条目整条由实例部署配置定义：地址、适配器、角色与模型名。工作区只能从中选用、启停与放进路由；`setAISettings` 写入的 host 条目与实例配置里的某一条不完全一致（新造的地址，或地址相同而适配器、角色、模型不同），返回 422。`location=connector` 的条目 `base_url` 为空。`location=remote` 的条目由工作区自己填写，受第 6 条约束。
 6. **出口判定（S-H4 的出口部分）。** 所有模型调用只经过一个出口模块（docs/12 第 4 节）。每次发送前，出口重新计算并核对下面三项，任何一项不符就不发送，写一条 `ai_runs`（`state=failed`，记原因，不记正文）：
@@ -573,12 +573,12 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
    - 同一条已入队的请求，只关掉工作区的 `enabled`、或只停用目标模型条目时，记录端点新增的请求数都为零；
    - 没有设置行时，`getAISettings` 逐项返回第 2 条的默认值；用 `setAISettings` 保存非默认的设置后，另一次读取逐项读回五项设置与四个路由槽位；两次响应都通过 OpenAPI 校验；
    - 第 3 条用一篇 `ai_policy=inherit` 的文章、所有成员都没设偏好来验收：`public_only` 下按出厂默认请求到达（阳性对照）；只把工作区切换为 `explicit_per_resource` 后新增零次；再只把这篇文章显式设为 remote_allowed，请求到达；另用一篇 `inherit` 的文档、所有成员都把文档类型设为 remote_allowed：`public_only` 下请求到达，只切换为 `explicit_per_resource` 后新增零次（成员偏好不算逐资源授权）；
-   - 第 4 条单独验收：同一篇 `inherit` 的文章在 `public_only` 下，一名成员把文章收紧为 local_only 后新增零次；另用“一名成员没设偏好、另一名成员把文档放宽为 remote_allowed”的用例，文档按 local_only 处理；
+   - 第 4 条单独验收，角色固定：同一篇 `inherit` 的文章在 `public_only` 下由所有者发起请求、远端收到；只由另一名普通成员把文章类型收紧为 local_only 后，所有者再次发起，远端新增零次。另由所有者把文档类型放宽为 remote_allowed、普通成员不设，所有者发起的 `inherit` 文档按 local_only 处理（远端零次）；
    - host 条目与实例配置不一致时 422；名单里的 host 收到一次请求并返回重定向时，第二个端点收到零次，这次调用记为失败；同一个名单名称指向受信的本机服务时收到请求、改为指向本机范围以外的受控私网端点时，那个端点收到零次；标注为 remote 而地址落在私有网段时，目标收到零次。
 
    T029 的探测与 T053 的正式适配器在各自调用路径上复用同一个出口复验，T052 复验连接器那一跳。
 
-**代价。** 多一张表；多人工作区里，一个成员把某类内容设为 local_only（或没有设、而出厂默认是 local_only），工作区里这个类型、`ai_policy=inherit` 的资源都不外发。本机模型要在部署时配置，工作区不能自己加。连接器不能再转发到公网上的模型。
+**代价。** 多一张表；多人工作区里，一个成员把某类内容设为 local_only（或没有设、而出厂默认是 local_only），工作区里这个类型、`ai_policy=inherit` 的资源都不外发。本机模型要在部署时配置，工作区不能自己加。自动规则不能把内容放宽为可外发。连接器不能再转发到公网上的模型。
 
 **迁移方式。** 改 `database/001_initial.sql`（新表与行级安全）；产品还没有发布，没有既有数据。
 

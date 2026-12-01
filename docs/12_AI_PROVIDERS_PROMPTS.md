@@ -53,7 +53,7 @@
 
 工作区的 `enabled=false` 时不发起任何生成调用（远程、本机、连接器都不发，已入队的也不发），本机的嵌入与重排照常；停用的模型条目同样不再收到任何请求，已入队的也不发（[ADR-028](26_ADR.md)）。
 
-工作区的 `remote_content_policy` 三个取值：`disabled` 不外发任何内容；`public_only` 让有效策略为 remote_allowed 的内容外发，不论这个值来自资源自己、偏好还是类型默认；`explicit_per_resource` 只让资源自己写明 remote_allowed 的内容外发，靠偏好或类型默认得到的 remote_allowed 按 local_only 处理。没有设置过时为 `disabled`。
+工作区的 `remote_content_policy` 三个取值：`disabled` 不外发任何内容；`public_only` 让有效策略为 remote_allowed 的内容外发，不论这个值来自资源自己、偏好还是类型默认；`explicit_per_resource` 只让资源自己写明 remote_allowed 的内容外发，靠偏好或类型默认得到的 remote_allowed 按 local_only 处理。资源上的 remote_allowed 只能来自使用者对确定资源的设置（逐条，或导入与批量操作的整批选择）；自动规则的 set_ai_policy 只能收紧，不能设为 remote_allowed。没有设置过时为 `disabled`。
 
 “使用者在偏好里按类型设的默认”取这个工作区全体成员里最严的一个（disabled 严于 local_only 严于 remote_allowed）；成员没有设这个类型时，按出厂默认参与比较；个人工作区就是本人的。
 
