@@ -7,8 +7,13 @@ and the effective policy of every resource whose content the request carries, ea
 workspace (ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision
 never pairs values that were never in force together. The decision is made when the call is recorded and made
 again, in full, once the connection is ready and right before anything is written, so a switch turned off while the
-name was looked up or the connection made still stops the request. The call is copied when it is handed over: what
-was checked, hashed and sent is one body, whatever the caller does with its own objects meanwhile.
+name was looked up or the connection made still stops the request. That last decision locks the switches it rests
+on (FOR SHARE, in the order setAISettings locks them: the settings row, then the entry, then the instance switch)
+until the request is written: turning one of them off waits for that write, so once it has returned, nothing more
+is written on the old decision. A change of a resource's own policy is read the same way but not locked, as its
+writers come with later tasks. The last decision gets what is left of the call's time (lock_timeout,
+statement_timeout). The call is copied when it is handed over: what was checked, hashed and sent is one body,
+whatever the caller does with its own objects meanwhile.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
 OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
@@ -22,25 +27,29 @@ inside host_networks; a remote entry only at public addresses; a connector entry
 the connector request queue that T052 adds; no redirect followed.
 
 Each call to an entry of the workspace leaves one ai_runs row: `failed` with the reason when it is refused; otherwise
-`running` until the reply, then `succeeded` (a 2xx reply), `failed` (another status, or refused before anything was
-written) or `unknown` (the connection broke or a 2xx reply was unusable, after the request may have reached the
-model). A row holds codes, the request's hash and the HTTP status, never the request or the reply.
+`running` until the reply, then `succeeded` (a 2xx reply), `failed` (another status, even if its reply broke off; or
+nothing was written: refused, or the connection could not be made) or `unknown` (the request was being written or
+was written, and no usable 2xx reply came back: the model may have run). A row holds codes, the request's hash and
+the HTTP status, never the request or the reply.
 
 A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
 whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
 committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
-The transaction commits before the network call, so no lock is held while a model answers; a switch turned off after
-the last check does not stop a request already being written.
+The transaction commits before the network call, and the last decision's locks end once the request is written, so
+no lock is held while a model answers.
 """
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
 
 from app.ai import outbound, policy
 from app.config import AppConfig
@@ -49,6 +58,12 @@ from app.db import set_context
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 
 LOCK_ENTRY = "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR KEY SHARE"
+LOCK_SWITCHES = (  # in the order setAISettings locks them
+    "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR SHARE",
+    "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR SHARE",
+    "SELECT 1 FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE",
+)
+LOCK_NOT_AVAILABLE, QUERY_CANCELED = "55P03", "57014"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
@@ -149,19 +164,38 @@ def _prepare(engine: Engine, call: Call) -> tuple[UUID, outbound.Target, Mapping
     return run_id, _target(entry), body
 
 
-def _decided_again(engine: Engine, call: Call, target: outbound.Target) -> Callable[[], None]:
-    """The last check, right before anything is written: the same decision, read afresh, for the same model."""
+def _decided_again(
+    engine: Engine, call: Call, target: outbound.Target
+) -> Callable[[float], AbstractContextManager[None]]:
+    """The last decision, right before anything is written: the same decision, read afresh after locking the switches,
+    for the same model; the switches stay locked while the request is written."""
 
-    def check() -> None:
+    @contextmanager
+    def deciding(end: float) -> Iterator[None]:
         with engine.begin() as conn:
-            set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
-            entry, reason = _decision(conn, call)
-        if entry is not None and _target(entry) != target:
-            reason = "entry_changed"
-        if reason is not None:
-            raise outbound.Refused(reason)
+            try:
+                left = f"{max(1, int((end - time.monotonic()) * 1000))}ms"
+                conn.execute(
+                    text(
+                        "SELECT set_config('lock_timeout', :left, true), set_config('statement_timeout', :left, true)"
+                    ),
+                    {"left": left},
+                )
+                set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+                for statement in LOCK_SWITCHES:
+                    conn.execute(text(statement), {"ws": call.workspace_id, "id": call.provider_config_id})
+                entry, reason = _decision(conn, call)
+            except DBAPIError as exc:
+                if getattr(exc.orig, "sqlstate", None) not in (LOCK_NOT_AVAILABLE, QUERY_CANCELED):
+                    raise
+                raise outbound.Refused("timed_out") from None
+            if entry is not None and _target(entry) != target:
+                reason = "entry_changed"
+            if reason is not None:
+                raise outbound.Refused(reason)
+            yield  # the request is written here, under the locks
 
-    return check
+    return deciding
 
 
 def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any]) -> None:
@@ -183,7 +217,7 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
     try:
         reply = outbound.post_json(
             config, target, PATHS[target.role], body, timeout=timeout,
-            before_sending=_decided_again(engine, call, target),
+            sending=_decided_again(engine, call, target),
         )  # fmt: skip
     except outbound.Refused as exc:
         _finish(engine, call, run_id, "failed", {"error": exc.reason})
@@ -192,7 +226,7 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
             _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
             raise Blocked("http_status") from None
-        _finish(engine, call, run_id, "unknown", {"error": exc.reason})
+        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason})
         raise Blocked(exc.reason) from None
     except BaseException:
         _finish(engine, call, run_id, "unknown", {"error": "interrupted"})

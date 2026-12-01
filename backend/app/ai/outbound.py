@@ -33,6 +33,7 @@ when it runs out, so a peer that trickles bytes cannot hold the caller longer.
 
 import concurrent.futures
 import contextlib
+import functools
 import http.client
 import ipaddress
 import json
@@ -42,6 +43,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -71,12 +73,13 @@ class Refused(Exception):
 
 
 class Unavailable(Exception):
-    """The connection failed or the reply was unusable; the request may have been sent. `status` is the reply's
-    status code when its status line had arrived."""
+    """The connection failed or the reply was unusable. `sent` says whether writing the request had begun (if not,
+    nothing reached the peer); `status` is the reply's status code once its status line had arrived."""
 
-    def __init__(self, reason: str, status: int | None = None) -> None:
+    def __init__(self, reason: str, *, sent: bool, status: int | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.sent = sent
         self.status = status
 
 
@@ -130,7 +133,7 @@ def resolve(host: str, port: int, end: float, pool: str = "remote") -> list[Cand
         infos = lookup.result(timeout=max(0.0, end - time.monotonic()))
     except concurrent.futures.TimeoutError:
         lookup.cancel()
-        raise Unavailable("timed_out") from None
+        raise Unavailable("timed_out", sent=False) from None
     except (OSError, UnicodeError):
         raise Refused("unresolvable") from None
     # sockaddr[0] of an IPv6 link-local address may carry a %scope suffix; the scope id stays in sockaddr.
@@ -193,7 +196,17 @@ class _ReplyTooLarge(http.client.HTTPException):
 class _BoundedResponse(http.client.HTTPResponse):
     """Checks a chunk size before the chunk is read. http.client takes int(size, 16) as it comes, and with a negative
     size it reads until the peer closes (CPython 3.12), before any cap on the reply could act: a negative size is a
-    protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks."""
+    protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks.
+    Each status line read is handed to `seen`, so a failure while the headers are read still knows the status."""
+
+    def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self._seen = seen
+
+    def _read_status(self) -> tuple[str, int, str]:
+        version, status, reason = super()._read_status()  # type: ignore[misc]
+        self._seen(status)
+        return version, status, reason
 
     def _read_next_chunk_size(self) -> int:
         size: int = super()._read_next_chunk_size()  # type: ignore[misc]
@@ -205,25 +218,31 @@ class _BoundedResponse(http.client.HTTPResponse):
 
 # `pinned` keeps the socket: http.client clears `sock` once a Connection: close response takes the socket over.
 class _PinnedHTTP(http.client.HTTPConnection):
-    response_class = _BoundedResponse
-
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float) -> None:
         super().__init__(host, port)
         self._candidates, self._end = candidates, end
         self.pinned: socket.socket | None = None
+        self.status: int | None = None  # of the last status line read
+        self.response_class = functools.partial(_BoundedResponse, seen=self._saw)  # type: ignore[assignment]
+
+    def _saw(self, status: int) -> None:
+        self.status = status
 
     def connect(self) -> None:
         self.sock = self.pinned = _connect(self._candidates, self._end)
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    response_class = _BoundedResponse
-
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float, context: ssl.SSLContext) -> None:
         super().__init__(host, port, context=context)
         self._candidates, self._end = candidates, end
         self._tls = context
         self.pinned: socket.socket | None = None
+        self.status: int | None = None  # of the last status line read
+        self.response_class = functools.partial(_BoundedResponse, seen=self._saw)  # type: ignore[assignment]
+
+    def _saw(self, status: int) -> None:
+        self.status = status
 
     def connect(self) -> None:
         raw = _connect(self._candidates, self._end)
@@ -313,12 +332,13 @@ def post_json(
     headers: Mapping[str, str] | None = None,
     timeout: float = 60.0,
     tls: ssl.SSLContext | None = None,
-    before_sending: Callable[[], None] | None = None,
+    sending: Callable[[float], AbstractContextManager[object]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
-    address it resolves to is not allowed, and Unavailable when the exchange fails. `before_sending` is called once
-    the connection is ready and before anything is written; whatever it raises (Refused, say) ends the call with
-    nothing sent."""
+    address it resolves to is not allowed, and Unavailable when the exchange fails. `sending(end)` is entered once the
+    connection is ready, before anything is written, and left once the request is written, before the reply is read
+    (`end` is the call's monotonic deadline); whatever it raises on entry (Refused, say) ends the call with nothing
+    sent."""
     end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
@@ -337,41 +357,38 @@ def post_json(
         conn.connect()
     except OSError:  # TimeoutError and ssl errors included; nothing has been written
         conn.close()
-        raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed") from None
-    if before_sending is not None:
-        try:
-            before_sending()
-        except BaseException:
-            conn.close()
-            raise
+        raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed", sent=False) from None
     deadline = _Deadline(conn, end)
-    status: int | None = None  # known once the status line has arrived
+    writing = False
     try:
         with deadline:
-            if deadline.passed():  # checked right before anything is written
-                raise TimeoutError("timed out before anything was written")
-            conn.request(
-                "POST",
-                request_path,
-                body=body,
-                headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
-            )
+            with sending(end) if sending is not None else contextlib.nullcontext():
+                if deadline.passed():  # checked right before anything is written
+                    raise TimeoutError("timed out before anything was written")
+                writing = True
+                conn.request(
+                    "POST",
+                    request_path,
+                    body=body,
+                    headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
+                )
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
-                status = response.status
                 data = _read_capped(response)
                 missing = response.length
     except _ReplyTooLarge:
-        raise Unavailable("timed_out" if deadline.passed() else "reply_too_large", status) from None
+        reason = "timed_out" if deadline.passed() else "reply_too_large"
+        raise Unavailable(reason, sent=writing, status=conn.status) from None
     except (OSError, http.client.HTTPException):
-        raise Unavailable("timed_out" if deadline.passed() else "connection_failed", status) from None
+        reason = "timed_out" if deadline.passed() else "connection_failed"
+        raise Unavailable(reason, sent=writing, status=conn.status) from None
     finally:
         conn.close()
     if deadline.passed():  # a reply that arrived after the deadline is not taken
-        raise Unavailable("timed_out", status)
+        raise Unavailable("timed_out", sent=True, status=response.status)
     if len(data) > MAX_REPLY:
-        raise Unavailable("reply_too_large", status)
+        raise Unavailable("reply_too_large", sent=True, status=response.status)
     if missing:  # bytes the Content-Length announced that never came
-        raise Unavailable("incomplete_reply", status)
+        raise Unavailable("incomplete_reply", sent=True, status=response.status)
     return Reply(response.status, data)
