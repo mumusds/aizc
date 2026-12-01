@@ -121,3 +121,19 @@
 | RC4-02 | 中 | 构造签名提交时没有屏蔽宿主的全局配置，全局 `core.hooksPath` 的 `reference-transaction` 钩子会拦下这次更新 | 成立（全局配置指向拒绝一切的钩子时，旧用例失败） | 读写对象时屏蔽全局与系统配置，引用经夹具的 `git()` 更新；同样的钩子下通过 |
 
 变异检验：删掉 `--no-show-signature` 的变异在含空格的临时目录下照样被抓到。
+
+## 第五次收口复核：通过
+
+- 审核的差异：`a5739f2..e823db1`
+- 结论：pass；高 0、中 0、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261201T155503Z-rclosing.7iJ5AS/review.json`，SHA-256 `b402118ca0c077dc1ac2e5d55041b05376064a7e90e8b59643121e459877131d`
+
+**收口复核通过，受审的提交是 `e823db1`。** 之后只有这份记录的提交。
+
+最终验证（提交 `e823db18b987c214e25163ec594bf2a3f0e2c09b`，工作区干净，开发虚拟机 Linux，PostgreSQL 17 容器 `tv-pg17`）：
+- `verify.py` 六档：manifest 286 个文件；docs 537、reference 364、design 50、db 30、prototype 37 个用例通过，退出码都是 0
+- `check_contract_adr.py --base origin/main`：退出码 0
+- `run_gates.py --established`：退出码 0，G0、G1（4+2）、G2（49）、G3（38）、G6（42）全部 PASS；`reports/runtime/20261201T160024-gates/gates.json`，SHA-256 `fe985ac7f6cb1131ffa370e9a2897540ac5de7254ab001a9e833554efb3a7ebc`
+- `approvals.py`：退出码 0，merge_to_main 为 true；`checkpoint.py`：退出码 0，continue
+
+各次高、中级条数：第 1–3 轮 4、5、5；收口复核 5、2、1、2、0。最后两次的意见都只在新用例上。
