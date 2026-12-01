@@ -1,0 +1,282 @@
+"""The last hop of a model call (ADR-028 point 6, acceptance in point 7): host models only at their configured address
+and inside host_networks, remote entries only at public addresses, one lookup per call, no redirects followed.
+
+Every refusal is shown against a local recording endpoint that would have received the request, and each such
+endpoint also gets a positive control, so "zero requests" cannot come from an endpoint nobody could reach.
+"""
+
+import ipaddress
+import shutil
+import socket
+import socketserver
+import ssl
+import subprocess
+import threading
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler
+from ipaddress import IPv4Network
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.ai import outbound
+from app.ai.outbound import Refused, Reply, Target, Unavailable
+from app.config import AppConfig, HostModel
+
+OPENSSL = shutil.which("openssl") or ""
+PAYLOAD = {"model": "m", "messages": [{"role": "user", "content": "synthetic public text"}]}
+LOOPBACK = IPv4Network("127.0.0.1/32")
+OTHER_LOOPBACK = "127.0.0.2"  # loopback, yet outside a host_networks of 127.0.0.1/32
+
+
+class Recorder:
+    """A local HTTP(S) endpoint that records the requests it receives and answers with a fixed status."""
+
+    def __init__(self, address: str, port: int = 0, *, status: int = 200, location: str = "") -> None:
+        self.requests: list[tuple[str, bytes]] = []
+        recorder = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                recorder.requests.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_: Any) -> None:
+                pass
+
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        self.server = socketserver.ThreadingTCPServer((address, port), Handler)
+        self.server.daemon_threads = True
+        self.port: int = self.server.server_address[1]
+
+    def tls(self, cert: Path, key: Path) -> "Recorder":
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        return self
+
+    def start(self) -> "Recorder":
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def recorders() -> Iterator[Callable[..., Recorder]]:
+    made: list[Recorder] = []
+
+    def make(
+        address: str = "127.0.0.1", port: int = 0, *, tls: tuple[Path, Path] | None = None, **reply: Any
+    ) -> Recorder:
+        recorder = Recorder(address, port, **reply)
+        made.append((recorder.tls(*tls) if tls else recorder).start())
+        return recorder
+
+    yield make
+    for recorder in made:
+        recorder.close()
+
+
+@pytest.fixture
+def dns(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[list[str]]]:
+    """Names to answers: each lookup of a name takes the next answer, the last one repeats."""
+    table: dict[str, list[list[str]]] = {}
+    real = socket.getaddrinfo
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host not in table:
+            return real(host, port, *args, **kwargs)
+        answers = table[host]
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port)) for ip in answer]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    return table
+
+
+@pytest.fixture(scope="session")
+def certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A throwaway self-signed certificate for models.test."""
+    assert OPENSSL, "openssl is needed to make a test certificate"
+    where = tmp_path_factory.mktemp("tls")
+    cert, key = where / "cert.pem", where / "key.pem"
+    subprocess.run(
+        [OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=models.test",
+         "-addext", "subjectAltName=DNS:models.test"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return cert, key
+
+
+def own_private_address() -> str:
+    """This machine's address on its private network: listening there is a private endpoint the test controls."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))  # picks the outgoing interface; UDP connect sends nothing
+        address: str = probe.getsockname()[0]
+    ip = ipaddress.ip_address(address)
+    assert ip.is_private and not ip.is_loopback, address
+    return address
+
+
+def config(offline_config: AppConfig, **changes: Any) -> AppConfig:
+    return offline_config.model_copy(update={"host_networks": (LOOPBACK,)} | changes)
+
+
+def host_model(base_url: str, model_name: str = "g") -> HostModel:
+    return HostModel(base_url=base_url, provider_type="ollama", role="generation", model_name=model_name)
+
+
+def target(base_url: str, location: str = "host", model_name: str = "g") -> Target:
+    return Target(location, base_url, "ollama", "generation", model_name)
+
+
+def post(cfg: AppConfig, to: Target, **kwargs: Any) -> Reply:
+    return outbound.post_json(cfg, to, "/chat/completions", PAYLOAD, timeout=5, **kwargs)
+
+
+def test_a_host_model_receives_the_request_at_its_configured_address(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    local = recorders()
+    url = f"http://127.0.0.1:{local.port}/v1"
+    reply = post(config(offline_config, host_models=(host_model(url),)), target(url))
+    assert reply.status == 200
+    assert [path for path, _ in local.requests] == ["/v1/chat/completions"]
+    assert b"synthetic public text" in local.requests[0][1]
+
+
+@pytest.mark.parametrize("model_name", ["g", "other"])
+def test_a_host_entry_the_instance_does_not_run_gets_nothing(
+    model_name: str, offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    local = recorders()
+    url = f"http://127.0.0.1:{local.port}/v1"
+    configured = host_model(f"http://127.0.0.1:{local.port + 1}/v1") if model_name == "g" else host_model(url)
+    with pytest.raises(Refused, match="host_model_not_configured"):
+        post(config(offline_config, host_models=(configured,)), target(url, model_name=model_name))
+    assert local.requests == []
+
+
+def test_a_redirect_from_a_host_model_is_not_followed(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    second = recorders()
+    first = recorders(status=307, location=f"http://127.0.0.1:{second.port}/v1/chat/completions")
+    url = f"http://127.0.0.1:{first.port}/v1"
+    assert post(config(offline_config, host_models=(host_model(url),)), target(url)).status == 307
+    assert (len(first.requests), len(second.requests)) == (1, 0)
+
+
+def test_a_host_name_reaches_only_addresses_inside_host_networks(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], dns: dict[str, list[list[str]]]
+) -> None:
+    local = recorders()
+    outside = recorders(OTHER_LOOPBACK, local.port)
+    url = f"http://models.internal:{local.port}/v1"
+    cfg = config(offline_config, host_models=(host_model(url),))
+    dns["models.internal"] = [["127.0.0.1"]]
+    post(cfg, target(url))
+    dns["models.internal"] = [[OTHER_LOOPBACK]]
+    with pytest.raises(Refused, match="address_not_allowed"):
+        post(cfg, target(url))
+    dns["models.internal"] = [["127.0.0.1", OTHER_LOOPBACK]]  # one address outside is enough to refuse
+    with pytest.raises(Refused, match="address_not_allowed"):
+        post(cfg, target(url))
+    assert (len(local.requests), len(outside.requests)) == (1, 0)
+    # Control: the outside endpoint does receive once its address is inside host_networks.
+    dns["models.internal"] = [[OTHER_LOOPBACK]]
+    post(cfg.model_copy(update={"host_networks": (IPv4Network(f"{OTHER_LOOPBACK}/32"),)}), target(url))
+    assert len(outside.requests) == 1
+
+
+def test_the_connection_goes_to_the_address_that_was_checked(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], dns: dict[str, list[list[str]]]
+) -> None:
+    local = recorders()
+    outside = recorders(OTHER_LOOPBACK, local.port)
+    url = f"http://models.internal:{local.port}/v1"
+    dns["models.internal"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
+    post(config(offline_config, host_models=(host_model(url),)), target(url))
+    assert (len(local.requests), len(outside.requests)) == (1, 0)
+
+
+def test_a_remote_entry_at_a_private_or_loopback_address_gets_nothing(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], dns: dict[str, list[list[str]]]
+) -> None:
+    private = own_private_address()
+    endpoint = recorders("0.0.0.0")  # noqa: S104 - reachable at loopback and at the private address
+    dns["llm.example.test"] = [[private]]
+    for url in (f"http://llm.example.test:{endpoint.port}/v1", f"http://127.0.0.1:{endpoint.port}/v1"):
+        with pytest.raises(Refused, match="address_not_allowed"):
+            post(config(offline_config), target(url, "remote"))
+    assert endpoint.requests == []
+    # Control: listed in egress_test_allow, the same endpoint receives the request.
+    allowed = config(offline_config, egress_test_allow=(IPv4Network(f"{private}/32"),))
+    post(allowed, target(f"http://llm.example.test:{endpoint.port}/v1", "remote"))
+    assert len(endpoint.requests) == 1
+
+
+def test_tls_checks_the_certificate_against_the_name_while_connecting_to_the_checked_address(
+    offline_config: AppConfig,
+    recorders: Callable[..., Recorder],
+    dns: dict[str, list[list[str]]],
+    certificate: tuple[Path, Path],
+) -> None:
+    cert, _ = certificate
+    endpoint = recorders(tls=certificate)
+    outside = recorders(OTHER_LOOPBACK, endpoint.port, tls=certificate)  # same name and certificate, not allowed
+    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    trusting = ssl.create_default_context(cafile=str(cert))
+    dns["models.test"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
+    assert post(cfg, target(f"https://models.test:{endpoint.port}/v1", "remote"), tls=trusting).status == 200
+    dns["elsewhere.test"] = [["127.0.0.1"]]  # same address, a name the certificate does not cover
+    with pytest.raises(Unavailable):
+        post(cfg, target(f"https://elsewhere.test:{endpoint.port}/v1", "remote"), tls=trusting)
+    assert (len(endpoint.requests), len(outside.requests)) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("location", "base_url", "path"),
+    [
+        ("connector", "", "/chat/completions"),
+        ("remote", "http://user@127.0.0.1:1/v1", "/chat/completions"),
+        ("remote", "http://127.0.0.1:1/v1?key=x", "/chat/completions"),
+        ("remote", "ftp://127.0.0.1:1/v1", "/chat/completions"),
+        ("remote", "http://127.0.0.1:1/v1", "chat/completions"),
+    ],
+)
+def test_targets_that_are_not_plain_direct_urls_are_refused(
+    location: str, base_url: str, path: str, offline_config: AppConfig
+) -> None:
+    cfg = config(offline_config, egress_test_allow=(LOOPBACK,))
+    with pytest.raises(Refused):
+        outbound.post_json(cfg, target(base_url, location), path, PAYLOAD, timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("address", "public"),
+    [
+        *[
+            (a, False)
+            for a in (
+                "10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1", "0.0.0.0", "100.100.100.200",  # noqa: S104
+                "169.254.169.254", "224.0.1.1", "198.18.0.1", "192.0.2.1", "::", "::1", "fe80::1",
+                "fd00:ec2::254", "ff02::1", "2001:db8::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1",
+                "::a00:1", "2002:a00:1::", "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe",
+            )
+        ],
+        *[(a, True) for a in ("8.8.8.8", "1.1.1.1", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808")],
+    ],
+)  # fmt: skip
+def test_which_addresses_count_as_public(address: str, public: bool) -> None:
+    assert outbound.is_public(ipaddress.ip_address(address)) is public
