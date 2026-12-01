@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -174,11 +175,14 @@ def test_exception_groups_keep_each_members_diagnosis(live_config: AppConfig) ->
 
 
 class CountedMembers(tuple[BaseException, ...]):
-    """Fails as soon as more members are read than the walk's budget allows (slice 1 R5-03)."""
+    """Counts member reads across all groups of one walk; fails once the walk's budget is exceeded (R5-03, R6-03)."""
+
+    reads = 0
 
     def __iter__(self):  # type: ignore[no-untyped-def]
-        for read, member in enumerate(super().__iter__(), start=1):
-            assert read <= logsafe._MAX_VISITS, "the walk read past its budget"
+        for member in super().__iter__():
+            CountedMembers.reads += 1
+            assert CountedMembers.reads <= logsafe._MAX_VISITS, "the walk read past its budget"
             yield member
 
 
@@ -189,8 +193,11 @@ class WideGroup(ExceptionGroup):
 
 
 def test_the_group_walk_never_reads_past_its_budget() -> None:
-    summary = exception_summary(WideGroup("wide", [ValueError(str(i)) for i in range(5_000)]))
-    assert summary.endswith("…(truncated)")
+    nested = WideGroup("root", [WideGroup(f"g{g}", [ValueError(f"{g}-{i}") for i in range(80)]) for g in range(11)])
+    for group in (WideGroup("wide", [ValueError(str(i)) for i in range(5_000)]), nested):
+        CountedMembers.reads = 0
+        assert exception_summary(group).endswith("…(truncated)")
+        assert CountedMembers.reads <= logsafe._MAX_VISITS
 
 
 def test_the_group_walk_stays_bounded_however_wide_the_group() -> None:
@@ -232,9 +239,9 @@ def test_the_503_handlers_return_and_log_no_database_text(
 
 THREAD_SCRIPT = """
 import sys, threading
-from app.logsafe import install_log_redaction
+from app.logsafe import install_process_hooks
 
-install_log_redaction()
+install_process_hooks()
 
 def worker_job():
     raise RuntimeError(sys.argv[1])
@@ -259,12 +266,15 @@ def test_an_uncaught_thread_exception_prints_only_the_summary(tmp_path: Path) ->
 def test_a_failed_migration_prints_no_echoed_value(live_db: LiveDatabase, tmp_path: Path) -> None:
     """R2-01: an uncaught error in `techvault migrate` goes through the summarising excepthook, not Python's own."""
     secret = sentinel()
-    url = urlunsplit(urlsplit(live_db.admin_url)._replace(path="/" + secret))
+    url = urlunsplit(urlsplit(live_db.migrator_url)._replace(path="/" + secret))  # no superuser credentials on disk
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"database_url": url}))
     env = {**os.environ, "TECHVAULT_CONFIG_FILE": str(config), "PYTHONPATH": str(ROOT / "backend")}
     command = "import sys; from app.cli import main; sys.exit(main(['migrate']))"
-    run = subprocess.run([sys.executable, "-c", command], env=env, capture_output=True, text=True, timeout=120)
+    try:
+        run = subprocess.run([sys.executable, "-c", command], env=env, capture_output=True, text=True, timeout=120)
+    finally:
+        config.unlink()
     output = run.stdout + run.stderr
     assert run.returncode != 0 and "OperationalError" in output, output
     assert secret not in output, output
@@ -311,11 +321,20 @@ def test_the_production_server_logs_no_echoed_value(live_config: AppConfig, tmp_
     assert "sqlstate=22P02" in output and response.json()["error"]["trace_id"] in output
 
 
+def test_the_app_factory_leaves_process_hooks_alone(live_config: AppConfig) -> None:
+    """Slice 1 R6-01: only the `techvault` entry point replaces the process hooks; creating the app (as tests do)
+    leaves a test runner's own thread and unraisable hooks in place, so background failures still fail the run."""
+    before = (sys.excepthook, threading.excepthook, sys.unraisablehook)
+    create_app(live_config)
+    hooks = (sys.excepthook, threading.excepthook, sys.unraisablehook)
+    assert hooks == before and all(getattr(hook, "__module__", "") != "app.logsafe" for hook in hooks)
+
+
 UNRAISABLE_SCRIPT = """
 import gc, sys
-from app.logsafe import install_log_redaction
+from app.logsafe import install_process_hooks
 
-install_log_redaction()
+install_process_hooks()
 
 def request_transaction():
     try:

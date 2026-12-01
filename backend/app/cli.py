@@ -21,9 +21,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    from app.logsafe import install_log_redaction
+    from app.logsafe import install_log_redaction, install_process_hooks
 
     install_log_redaction()  # API, worker and migrations alike: no exception text in any log (S-M7)
+    install_process_hooks()
     if args.command == "serve":
         import uvicorn
 

@@ -11,7 +11,7 @@ import threading
 import traceback
 from collections import deque
 from collections.abc import Mapping
-from itertools import islice
+from itertools import chain
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -26,6 +26,7 @@ _LIBRARY_PATHS = tuple({sysconfig.get_paths()[key] for key in ("stdlib", "platst
 
 
 _MAX_EXCEPTIONS = 12  # described in one summary
+_END = object()
 _MAX_VISITS = 64  # looked at, including duplicates: the walk stays bounded however wide a group is
 _APP_ROOT = str(Path(__file__).resolve().parent)  # the app package, wherever it is installed (source tree or wheel)
 
@@ -55,12 +56,18 @@ def exception_summary(exc: BaseException) -> str:
         current = queue.popleft()
         parts.append(_describe(current))
         members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
-        for linked in (*islice(members, _MAX_VISITS), current.__cause__, current.__context__):
-            visits += 1
-            if visits > _MAX_VISITS:  # stop adding; what is already queued is still described, up to the cap
+        # Lazily, against one budget for the whole walk: nested groups do not each get a fresh one.
+        pending = chain(members, (current.__cause__, current.__context__))
+        while True:
+            # Checked before reading; what is already queued is still described, up to the cap.
+            if visits >= _MAX_VISITS:
                 truncated = True
                 break
-            if linked is not None and id(linked) not in seen:
+            linked = next(pending, _END)
+            if linked is _END:
+                break
+            visits += 1
+            if isinstance(linked, BaseException) and id(linked) not in seen:
                 seen.add(id(linked))
                 queue.append(linked)
     return " <- ".join(parts) + (" <- …(truncated)" if truncated or queue else "")
@@ -81,20 +88,17 @@ def _describe(current: BaseException) -> str:
 
 
 _redaction_installed = False
+_hooks_installed = False
 
 
 def install_log_redaction() -> None:
-    """No exception text anywhere in the process output.
+    """No exception text in any log record of the process.
 
     Not only our handlers log exceptions: Uvicorn re-logs what Starlette re-raises after the 500 response, SQLAlchemy's
-    pool logs failed connection resets, asyncio reports unretrieved exceptions, and an uncaught exception (say a failed
-    migration) is printed by Python itself. So:
-    - a record factory covers every logger, whatever handlers are configured later. A record that carries an exception
-      gets a fixed message (logger, code location, exception summary): the original text cannot be trusted, asyncio
-      for one puts the exception's repr in it. Exceptions passed as message arguments are summarised too;
-    - sys.excepthook, threading.excepthook and sys.unraisablehook (exceptions while a generator or object is being
-      finalised, a request transaction's rollback for one) print the summary instead of the traceback.
-    Idempotent.
+    pool logs failed connection resets, asyncio reports unretrieved exceptions. A record factory covers every logger,
+    whatever handlers are configured later. A record that carries an exception gets a fixed message (logger, code
+    location, exception summary): the original text cannot be trusted, asyncio for one puts the exception's repr in it.
+    Exceptions passed as the message or as arguments are summarised too. Idempotent; the app factory installs it.
     """
     global _redaction_installed
     if _redaction_installed:
@@ -119,6 +123,20 @@ def install_log_redaction() -> None:
             record.exc_text = None
         return record
 
+    logging.setLogRecordFactory(factory)
+    _redaction_installed = True
+
+
+def install_process_hooks() -> None:
+    """Uncaught exceptions print the summary instead of the traceback: sys.excepthook (a failed migration, say),
+    threading.excepthook, and sys.unraisablehook (exceptions while a generator or object is being finalised, a request
+    transaction's rollback for one). Process-wide, so only the `techvault` entry point installs them; the app factory
+    does not, which leaves a test runner's own hooks in place. Idempotent.
+    """
+    global _hooks_installed
+    if _hooks_installed:
+        return
+
     def excepthook(kind: type[BaseException], exc: BaseException, tb: TracebackType | None) -> None:
         print(f"uncaught exception [{exception_summary(exc.with_traceback(tb))}]", file=sys.stderr)
 
@@ -131,8 +149,7 @@ def install_log_redaction() -> None:
         if hook.exc_value is not None:
             print(f"unraisable exception [{exception_summary(hook.exc_value)}]", file=sys.stderr)
 
-    logging.setLogRecordFactory(factory)
     sys.excepthook = excepthook
     threading.excepthook = thread_excepthook
     sys.unraisablehook = unraisablehook
-    _redaction_installed = True
+    _hooks_installed = True
