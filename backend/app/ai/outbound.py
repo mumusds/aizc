@@ -21,7 +21,11 @@ address. TLS still verifies the certificate against the name. Redirects are not 
 environment is used. Non-ASCII characters of the path are sent percent-encoded as UTF-8; an address with an ASCII
 control character is refused before anything parses it (urlsplit would silently drop tabs and line breaks).
 
-`timeout` starts before the lookup. The lookup runs on a small pool of resolver threads and the caller waits only for
+Header names must be tokens and values printable Latin-1 (tab allowed); anything else is refused before connecting,
+with a fixed reason that never repeats the value (an API key copied with a trailing newline, say).
+
+`timeout` starts before the lookup. An IP literal needs no lookup. A name is looked up on a small pool of resolver
+threads and the caller waits only for
 what is left (a late answer is dropped, never connected to); every connection attempt and the TLS handshake take
 only what is left; nothing is written once it runs out; after the request is written, a timer shuts the socket down
 when it runs out, so a peer that trickles bytes cannot hold the caller longer.
@@ -32,6 +36,7 @@ import contextlib
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import threading
@@ -103,7 +108,16 @@ class Candidate:
 
 
 def resolve(host: str, port: int, end: float) -> list[Candidate]:
-    """The lookup's answers, or Unavailable("timed_out") once `end` (monotonic) passes; nothing is sent either way."""
+    """The lookup's answers, or Unavailable("timed_out") once `end` (monotonic) passes; nothing is sent either way.
+    An IP literal is its own answer, so slow lookups of other names never hold up a call to a literal address."""
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if isinstance(literal, ipaddress.IPv4Address):
+            return [Candidate(literal, socket.AF_INET, (str(literal), port))]
+        return [Candidate(literal, socket.AF_INET6, (str(literal), port, 0, 0))]
     lookup = _RESOLVERS.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     try:
         infos = lookup.result(timeout=max(0.0, end - time.monotonic()))
@@ -129,6 +143,15 @@ def _address_allowed(config: AppConfig, target: Target, candidate: Candidate, po
     if target.location == "host":
         return _within(ip, config.host_networks)
     return is_public(ip) or any(ep.ip == ip and ep.port == port for ep in config.egress_test_allow)
+
+
+HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def _header_ok(name: str, value: str) -> bool:
+    return bool(HEADER_NAME.fullmatch(name)) and all(
+        c == "\t" or 0x20 <= ord(c) <= 0x7E or 0xA0 <= ord(c) <= 0xFF for c in value
+    )
 
 
 def _left(end: float) -> float:
@@ -249,6 +272,8 @@ def post_json(
     address it resolves to is not allowed, and Unavailable when the exchange fails."""
     end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
+    if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
+        raise Refused("bad_header")
     candidates = resolve(host, port, end)
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")

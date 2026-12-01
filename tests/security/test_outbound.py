@@ -530,3 +530,51 @@ def test_a_slow_lookup_ends_the_call_at_its_deadline_and_its_late_answer_is_drop
         outbound.post_json(cfg, target(f"http://slow.test:{endpoint.port}/v1", "remote"), "/x", PAYLOAD, timeout=0.3)
     assert time.monotonic() - started < 1.0
     assert answered.wait(5) and endpoint.requests == []
+
+
+def test_a_literal_address_does_not_wait_for_lookups_that_fill_the_resolver_pool(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-01: slow lookups of other names hold every resolver thread; a call to a literal loopback address still gets
+    through in time. Control: while they hold it, a call that needs a lookup times out."""
+    endpoint = recorders()
+    release = threading.Event()
+
+    def stuck(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        release.wait(10)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", stuck)
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    try:
+        for i in range(outbound._RESOLVERS._max_workers):
+            with pytest.raises(Unavailable, match="timed_out"):
+                outbound.post_json(cfg, target(f"http://slow{i}.test:1/v1", "remote"), "/x", PAYLOAD, timeout=0.05)
+        with pytest.raises(Unavailable, match="timed_out"):  # control: the pool is full
+            post_to = target(f"http://named.test:{endpoint.port}/v1", "remote")
+            outbound.post_json(cfg, post_to, "/x", PAYLOAD, timeout=0.3)
+        started = time.monotonic()
+        literal = target(f"http://127.0.0.1:{endpoint.port}/v1", "remote")
+        assert outbound.post_json(cfg, literal, "/x", PAYLOAD, timeout=1).status == 200
+        assert time.monotonic() - started < 1 and len(endpoint.requests) == 1
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"Authorization": "Bearer s3cret-value\n"}, {"Authorization": "Bearer s3cret-value\r"}, {"Bad Name": "s3cret"}],
+)
+def test_a_malformed_header_is_refused_without_repeating_its_value(
+    headers: dict[str, str], offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    """R5-02: http.client would raise with the whole header value in its message; the header is checked first and the
+    refusal carries a fixed reason only. Control: a well-formed header goes through."""
+    endpoint = recorders()
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    to = target(f"http://127.0.0.1:{endpoint.port}/v1", "remote")
+    with pytest.raises(Refused, match="bad_header") as refused:
+        outbound.post_json(cfg, to, "/x", PAYLOAD, headers=headers, timeout=5)
+    assert "s3cret" not in str(refused.value) and "s3cret" not in repr(refused.value.args)
+    assert endpoint.requests == []
+    assert outbound.post_json(cfg, to, "/x", PAYLOAD, headers={"Authorization": "Bearer ok"}, timeout=5).status == 200
