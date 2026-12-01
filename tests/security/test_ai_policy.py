@@ -234,7 +234,9 @@ def decide(contents: list[Effective], location: str, role: str = "generation", *
     ],
 )
 def test_what_may_go_to_a_remote_model(mode: str, contents: list[Effective], expected: str | None) -> None:
+    """Every resource of the call counts, wherever it stands in the list (R6-01)."""
     assert decide(contents, "remote", mode=mode) == expected
+    assert decide(contents[::-1], "remote", mode=mode) == expected
 
 
 @pytest.mark.parametrize("mode", ["public_only", "explicit_per_resource"])
