@@ -9,15 +9,18 @@ never pairs values that were never in force together. The decision is made when 
 again, in full, once the connection is ready and right before anything is written, so a switch turned off while the
 name was looked up or the connection made still stops the request. That last decision locks the rows it rests on
 (FOR SHARE, in the order setAISettings locks them) and decides on the values those locks return, a missing row
-counting as off: the entry always, the workspace's settings row for generation, and the instance switch for remote
-generation. It keeps them locked until the request is written, so turning one of them off waits for that write and,
-once it has returned, nothing more is written on the old decision. A change of a resource's own policy or of a
-member's preference is read the same way but not locked, as their writers come with later tasks. Every wait of the
-call shares its one deadline: the database waits get what is left of it (lock_timeout, statement_timeout, set
-before each). A call whose entry could not be locked in time leaves no run, as a run must name its entry; once the
-entry and its workspace are held, a decision is always recorded, without its resource if that resource's row does
-not come in time. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call; a
-connection not given in time counts as running out of time. The call is copied when it is handed over: what was
+counting as off: the entry always; for generation also the workspace's settings row, the instance switch (remote
+generation only), the workspace row and the call's resources. It keeps them locked until the request is written, so
+a change to one of them (a switch turned off, a resource's own policy tightened) waits for that write and, once it
+has returned, nothing more is written on the old decision. Members' preferences and memberships are read in the same
+statement as the resources; their writers, which come with later tasks, take the workspace row FOR NO KEY UPDATE
+first and so are ordered the same way (ADR-031 point 2). Every wait of the call shares its one deadline: the
+database waits get what is left of it (lock_timeout, statement_timeout, set before each). A call whose entry could
+not be locked in time leaves no run, as a run must name its entry; once the entry and its workspace are held, a
+decision is always recorded, without its resource if that resource's row does not come in time or is deleted
+meanwhile. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call: before the
+run is recorded it ends the call with no run, at the last decision it is a refusal, and when the outcome is written
+back the run stays `running` (ADR-031 points 3 and 4). The call is copied when it is handed over: what was
 checked, hashed and sent is one body, whatever the caller does with its own objects meanwhile.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
@@ -48,7 +51,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
@@ -76,7 +79,12 @@ SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHE
 ENTRY_FOR_SHARE = """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
                      WHERE workspace_id = :ws AND id = :id FOR SHARE"""
 INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE"
-LOCK_NOT_AVAILABLE, QUERY_CANCELED = "55P03", "57014"
+# Generation also holds the workspace row and the call's resources (ADR-031 point 2): a resource's own ai_policy is
+# ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
+# first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
+WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
+POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
+LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "23503"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
@@ -132,8 +140,12 @@ def _bound(conn: Connection, end: float) -> None:
     )
 
 
+def _sqlstate(exc: DBAPIError) -> str | None:
+    return getattr(exc.orig, "sqlstate", None)
+
+
 def _timed_out(exc: DBAPIError) -> bool:
-    return getattr(exc.orig, "sqlstate", None) in (LOCK_NOT_AVAILABLE, QUERY_CANCELED)
+    return _sqlstate(exc) in (LOCK_NOT_AVAILABLE, QUERY_CANCELED)
 
 
 def _verdict(
@@ -206,10 +218,12 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
                 _bound(conn, end)
                 run_id: UUID = conn.execute(text(RECORD_RUN), run).scalar_one()
         except (_OutOfTime, DBAPIError) as exc:
-            if isinstance(exc, DBAPIError) and not _timed_out(exc):
+            if isinstance(exc, DBAPIError) and not (_timed_out(exc) or _sqlstate(exc) == FOREIGN_KEY_VIOLATION):
                 raise
-            # The resource's key share did not come in time (its row is being deleted, say). The decision stands and
-            # is recorded without the resource: with the entry and the workspace held, this waits for nothing.
+            # The resource's key share did not come in time (its row is being deleted, say), or the resource was
+            # deleted once the decision had read it: the entry and the workspace are held, so the foreign key that
+            # failed is the resource's. The decision stands and is recorded without the resource; this waits only
+            # for a lock on ai_runs itself, which nothing but a migration takes (ADR-031 point 3).
             conn.execute(
                 text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
             )
@@ -229,8 +243,9 @@ def _decided_again(
 
     @contextmanager
     def deciding(end: float) -> Iterator[None]:
-        with engine.begin() as conn:
+        with ExitStack() as held:
             try:
+                conn = held.enter_context(engine.begin())  # a pooled connection not given in time is a refusal
                 set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
                 settings = allow_remote = None  # a row not locked counts as off
                 if generation:
@@ -241,10 +256,12 @@ def _decided_again(
                 if generation and remote:
                     _bound(conn, end)
                     allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
+                ids = {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
+                if generation:
+                    _bound(conn, end)
+                    conn.execute(text(WORKSPACE_FOR_SHARE), params)
                 _bound(conn, end)
-                resources = conn.execute(
-                    text(policy.READ_POLICIES), {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
-                ).all()
+                resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_POLICIES), ids).all()
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:

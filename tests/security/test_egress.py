@@ -22,7 +22,7 @@ import pytest
 from conftest import Account, LiveDatabase
 from fastapi import FastAPI
 from sqlalchemy import Engine, create_engine, event
-from test_ai_policy import add_resource
+from test_ai_policy import add_member, add_resource
 from test_ai_settings_api import AI, add_connector, as_written, put, signed_in, wait_for_lock_waiters
 from test_ai_settings_api import settings as settings_body
 from test_outbound import LOOPBACK, Recorder, allow, own_private_address
@@ -493,8 +493,8 @@ def test_turning_a_switch_off_waits_for_a_request_being_written(
     recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """The egress has made its last decision and not yet written the request when setAISettings turns the workspace
-    off. The save waits until the request is written (here half a second later), so it never returns while a request
-    on the old decision is still to be written; the next call is refused."""
+    off. The save waits until the whole request is written (here after half a second), so it never returns while a
+    request on the old decision is still to be written; the next call is refused (ADR-031 point 2)."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -510,8 +510,8 @@ def test_turning_a_switch_off_waits_for_a_request_being_written(
 
     def slow_write(self: Any, *args: Any, **kwargs: Any) -> None:
         time.sleep(0.5)
-        times["written"] = time.monotonic()
         write(self, *args, **kwargs)
+        times["written"] = time.monotonic()  # the whole request, its body included, is handed to the system
 
     def save() -> Any:
         response = put(page, csrf, off)
@@ -538,6 +538,155 @@ def test_turning_a_switch_off_waits_for_a_request_being_written(
     assert decisions == waited == [True] and len(remote.requests) == 1 and times["saved"] > times["written"]
     assert refused(engine, config, call(account, to_remote)) == "workspace_ai_disabled"
     assert len(remote.requests) == 1
+
+
+def waiting_on_a_lock(live_db: LiveDatabase, fragment: str) -> bool:
+    """Polls until a session whose statement contains `fragment` waits on a lock (at most ten seconds)."""
+    with live_db.admin() as watcher:
+        for _ in range(200):
+            row = watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND position(%s in query) > 0",
+                (fragment,),
+            ).fetchone()
+            if row is not None and row[0] > 0:
+                return True
+            time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("tightened", ["resource", "preference"])
+def test_tightening_what_a_request_carries_waits_until_it_is_written(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, tightened: str,
+) -> None:  # fmt: skip
+    """ADR-031 point 2. The last decision has passed an inherit article for the remote model, and the request is not
+    yet written, when the article is tightened to local_only: on the article itself, or by a member's first
+    preference, written the way ADR-031 asks of preference writers (the workspace row first). The tightening commits
+    only after the whole request is written (here after half a second), and the next call is refused."""
+    account = make_account()
+    member = add_member(live_db, account)
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    article = add_resource(live_db, account, "article")
+    times: dict[str, float] = {}
+    write = outbound._PinnedHTTP.request
+
+    def slow_write(self: Any, *args: Any, **kwargs: Any) -> None:
+        time.sleep(0.5)
+        write(self, *args, **kwargs)
+        times["written"] = time.monotonic()
+
+    def tighten() -> None:
+        with psycopg.connect(live_db.admin_url) as writer:  # commits when the block ends
+            if tightened == "resource":
+                writer.execute("UPDATE resources SET ai_policy = 'local_only' WHERE id = %s", (article,))
+            else:
+                writer.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+                writer.execute(
+                    "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)",
+                    (account.workspace_id, member, json.dumps({"article": "local_only"})),
+                )
+        times["tightened"] = time.monotonic()
+
+    monkeypatch.setattr(outbound._PinnedHTTP, "request", slow_write)
+    with ThreadPoolExecutor(1) as pool:
+        tightening: list[Any] = []
+        waited: list[bool] = []
+
+        def tighten_after_the_last_decision(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            if "FROM resources r" in statement and "provider_configs" not in statement:  # the last decision's last read
+                tightening.append(pool.submit(tighten))
+                waited.append(waiting_on_a_lock(live_db, "UPDATE resources" if tightened == "resource" else "NO KEY"))
+
+        event.listen(engine, "after_cursor_execute", tighten_after_the_last_decision)
+        try:
+            assert send(engine, config, call(account, to_remote, article), timeout=5).status == 200
+        finally:
+            event.remove(engine, "after_cursor_execute", tighten_after_the_last_decision)
+        tightening[0].result(timeout=10)
+    assert waited == [True] and times["tightened"] > times["written"]
+    assert refused(engine, config, call(account, to_remote, article)) == "policy_forbids_remote"
+    assert len(remote.requests) == 1
+
+
+def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhile(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-031 point 4. A local_only document goes to a remote model and is deleted after the decision read it, before
+    the run is recorded: the refusal is still recorded with its own reason, without the resource, and the remote
+    model gets nothing (a synthetic call afterwards reaches it)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    document = add_resource(live_db, account, "document")
+    deleted: list[bool] = []
+
+    def delete_before_the_record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "INSERT INTO ai_runs" in statement and not deleted:
+            with live_db.admin() as su:
+                su.execute("DELETE FROM resources WHERE id = %s", (document,))
+            deleted.append(True)
+
+    event.listen(engine, "before_cursor_execute", delete_before_the_record)
+    try:
+        assert refused(engine, config, call(account, to_remote, document)) == "policy_forbids_remote"
+    finally:
+        event.remove(engine, "before_cursor_execute", delete_before_the_record)
+    assert deleted == [True] and remote.requests == []
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+        )
+        assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
+
+
+def test_a_connection_the_pool_cannot_give_at_the_last_decision_is_a_refusal(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-031 points 3 and 4. The run is recorded; then, while the model's name is looked up, the pool's only
+    connection is taken and held past the pool's timeout. The last decision gets no connection, so nothing is written
+    and the run fails (timed_out) once the connection is back to record it, rather than counting as unknown."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", f"http://models.test:{remote.port}/v1")
+    tight = create_engine(sqlalchemy_url(live_config.database_url), pool_size=1, max_overflow=0, pool_timeout=1)
+    taken = threading.Event()
+
+    def hold() -> None:
+        with tight.connect():
+            taken.set()
+            time.sleep(1.5)  # past the last decision's wait (1 s), within the write-back's (1 s more)
+
+    holder = threading.Thread(target=hold)
+    real = socket.getaddrinfo
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host != "models.test":
+            return real(host, port, *args, **kwargs)
+        holder.start()
+        assert taken.wait(5)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    try:
+        assert refused(tight, config, call(account, to_remote)) == "timed_out"
+        holder.join(5)
+        monkeypatch.undo()
+        direct = entry(live_db, account, "remote", url(remote))
+        assert send(tight, config, call(account, direct), timeout=5).status == 200  # positive control
+    finally:
+        tight.dispose()
+    assert len(remote.requests) == 1
+    assert runs(live_db, account)[0] == ("failed", {"error": "timed_out"})
 
 
 def test_the_last_decision_keeps_to_the_call_deadline(
