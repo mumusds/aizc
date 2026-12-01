@@ -393,8 +393,21 @@ def test_ai_settings_default_closed_and_routing_stays_in_the_workspace(db):
                      (a['ws'],)).fetchone() == (False, 'disabled', None)
     with pytest.raises(psycopg.errors.UniqueViolation):
         c.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s)', (a['ws'],))
-    with pytest.raises(psycopg.errors.ForeignKeyViolation):
-        c.execute('UPDATE ai_settings SET routing_generation_public=%s WHERE workspace_id=%s', (other, a['ws']))
+    # 四个路由槽位各自只能指向本工作区的条目：同工作区的能写入，别的工作区的触发外键违规
+    own = {}
+    for role, location in (('generation', 'remote'), ('embedding', 'host'), ('rerank', 'host')):
+        own[role] = c.execute("INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080',%s,%s) RETURNING id",
+                              (a['ws'], f'a-{role}', location, role)).fetchone()[0]
+        other_role = other if role == 'generation' else c.execute(
+            "INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080','host',%s) RETURNING id",
+            (b['ws'], f'b-{role}', role)).fetchone()[0]
+        own[f'other-{role}'] = other_role
+    for slot, role in (('routing_generation_public', 'generation'), ('routing_generation_private', 'generation'),
+                       ('routing_embedding', 'embedding'), ('routing_rerank', 'rerank')):
+        c.execute(f'UPDATE ai_settings SET {slot}=%s WHERE workspace_id=%s', (own[role], a['ws']))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            c.execute(f'UPDATE ai_settings SET {slot}=%s WHERE workspace_id=%s', (own[f'other-{role}'], a['ws']))
+    c.execute('UPDATE ai_settings SET routing_generation_public=NULL, routing_generation_private=NULL, routing_embedding=NULL, routing_rerank=NULL WHERE workspace_id=%s', (a['ws'],))
     with pytest.raises(psycopg.errors.CheckViolation):
         c.execute("UPDATE ai_settings SET remote_content_policy='everything' WHERE workspace_id=%s", (a['ws'],))
     c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
