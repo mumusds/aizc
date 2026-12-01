@@ -123,7 +123,11 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
 def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
     rows = conn.execute(
         text(
-            """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled
+            # A connector entry has no address in the API (getAISettings reads it as ""), so it is compared as ""
+            # too: an old row that still holds one is kept as GET shows it, not taken for another model (R4-01).
+            """SELECT id, name, location, role, provider_type,
+                      CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
+                      model_name, connector_id, enabled
                FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
         ),
         {"ws": ws},
@@ -186,24 +190,42 @@ def _entry_problems(
     ), None
 
 
+def _connector_states(
+    conn: Connection,
+    ws: UUID,
+    items: list[schemas.AIProviderWrite],
+    stored: Mapping[UUID, Any],
+    routing: schemas.Routing,
+    before: Mapping[str, Any],
+) -> dict[UUID, str]:
+    """States of the connectors the request binds. Only those whose state decides the outcome are read FOR SHARE, in id
+    order (R1-01): an entry bound anew, rebound or switched on, and one a routing slot newly names. A revocation in
+    flight then finishes first and its state is what is read. A binding kept as stored is read without a lock, so a
+    request that changes none waits for no connector (R2-01, R4-02)."""
+    bound = {item.connector_id for item in items if item.location == "connector" and item.connector_id}
+    if not bound:
+        return {}
+    named = {getattr(routing, slot) for slot in SLOTS if getattr(routing, slot) != before[f"routing_{slot}"]}
+    deciding = {
+        item.connector_id
+        for item in items
+        if item.location == "connector" and item.connector_id and (not _kept(item, stored) or item.id in named)
+    }
+    query = "SELECT id, state FROM model_connectors WHERE workspace_id = :ws AND id = ANY(:ids)"
+    states = {row.id: row.state for row in conn.execute(text(query), {"ws": ws, "ids": list(bound)})}
+    if deciding:
+        locked = conn.execute(text(query + " ORDER BY id FOR SHARE"), {"ws": ws, "ids": sorted(deciding)})
+        states.update({row.id: row.state for row in locked})
+    return states
+
+
 def _check_entries(
-    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], hosts: set[HostKey]
+    items: list[schemas.AIProviderWrite],
+    stored: Mapping[UUID, Any],
+    hosts: set[HostKey],
+    connectors: Mapping[UUID, str],
 ) -> tuple[list[str], set[UUID]]:
     """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
-    # Only the connectors the request binds, FOR SHARE in id order: a revocation in flight (it updates the row)
-    # finishes first and its state is what is read, and a revocation that starts later waits for this write (R1-01).
-    # A request that binds none waits for no connector (R2-01).
-    bound = sorted({item.connector_id for item in items if item.location == "connector" and item.connector_id})
-    connectors: dict[UUID, str] = {}
-    if bound:
-        rows = conn.execute(
-            text(
-                """SELECT id, state FROM model_connectors WHERE workspace_id = :ws AND id = ANY(:ids)
-                   ORDER BY id FOR SHARE"""
-            ),
-            {"ws": ws, "ids": bound},
-        )
-        connectors = {row.id: row.state for row in rows}
     problems: list[str] = []
     stale: set[UUID] = set()
     seen: set[UUID] = set()
@@ -327,7 +349,8 @@ def set_ai_settings(
     stored = _stored_entries(conn, ws)
     items = _claim_stored(body.providers, stored)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
-    problems, stale = _check_entries(conn, ws, items, stored, hosts)
+    connectors = _connector_states(conn, ws, items, stored, body.routing, before)
+    problems, stale = _check_entries(items, stored, hosts, connectors)
     saved: dict[UUID, Any] = {}
     if not problems:
         saved = _save_entries(conn, ws, items)

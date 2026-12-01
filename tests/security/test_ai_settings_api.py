@@ -821,3 +821,70 @@ def test_an_entry_with_an_explicit_id_is_reserved_before_retries_are_mapped(
     assert response.status_code == 200, response.text
     ids = {e["id"] for e in contract.check("getAISettings", page.get(AI))["providers"]}
     assert ids == {earliest, later}
+
+
+def test_an_old_connector_row_with_an_address_and_a_run_is_kept_as_get_shows_it(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R4-01: a connector entry is compared with the empty address GET shows, so an old row that still holds one and
+    has a run keeps saving as shown, egress turned on and off again; rebinding it is still another model (409)."""
+    account, address = make_account(), "http://10.0.0.9/v1"
+    lan, spare = add_connector(live_db, account), add_connector(live_db, account, "spare")
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+            " connector_id, enabled) VALUES (%s, 'lan', 'connector', 'generation', 'ollama', %s, 'g', %s, true)",
+            (account.workspace_id, address, lan),
+        )
+    page, csrf = signed_in(ai_app, account)
+    (stored,) = contract.check("getAISettings", page.get(AI))["providers"]
+    record_run(live_db, account, stored["id"])
+    assert put(page, csrf, settings([as_written(stored)], remote_content_policy="public_only")).status_code == 200
+    assert put(page, csrf, settings([as_written(stored)])).status_code == 200
+    other, _ = signed_in(ai_app, account)
+    assert contract.check("getAISettings", other.get(AI))["remote_content_policy"] == "disabled"
+    rebound = put(page, csrf, settings([as_written(stored, connector_id=spare)]))
+    assert refused(rebound, contract, status=409) == []
+
+
+def connector_entry(connector: str) -> dict[str, Any]:
+    return REMOTE | {"location": "connector", "base_url": "", "connector_id": connector}
+
+
+def test_a_kept_connector_binding_does_not_wait_for_its_connector(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R4-02: a request that keeps a connector entry as stored and only turns egress off does not wait while another
+    transaction updates that connector."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    lan = add_connector(live_db, account)
+    saved = put(page, csrf, settings([connector_entry(lan)], remote_content_policy="public_only"))
+    (entry,) = contract.check("setAISettings", saved)["providers"]
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("UPDATE model_connectors SET name = 'busy' WHERE id = %s", (lan,))  # holds the row
+        future = pool.submit(put, page, csrf, settings([as_written(entry)]))
+        response = future.result(timeout=5)
+        holder.rollback()
+    assert response.status_code == 200, response.text
+    assert contract.check("getAISettings", page.get(AI))["remote_content_policy"] == "disabled"
+
+
+def test_a_slot_newly_naming_a_connector_entry_waits_for_a_revocation_in_flight(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R4-02: when a routing slot newly names a kept connector entry, its connector's state decides, so a revocation in
+    flight is waited for and then refuses the slot."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    lan = add_connector(live_db, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([connector_entry(lan)])))["providers"]
+    routed = NO_ROUTING | {"generation_private": entry["id"]}
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (lan,))
+        future = pool.submit(put, page, csrf, settings([as_written(entry)], routed))
+        assert wait_for_lock_waiters(live_db, 1) and not future.done()
+        holder.commit()
+        response = future.result(timeout=30)
+    assert refused(response, contract) == ["body.routing.generation_private"]
+    assert contract.check("getAISettings", page.get(AI))["routing"] == NO_ROUTING
