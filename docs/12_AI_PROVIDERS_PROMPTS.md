@@ -49,7 +49,7 @@
 | 笔记、备忘与片段、图片 | local_only | 是使用者自己的东西 |
 | 密文 | disabled（不可更改） | 任何模型都不该看到，也不做嵌入 |
 
-全局总开关有两个，任何一个关闭都压过资源自己的设置：工作区的 `remote_content_policy=disabled`；实例的 `allow_remote_providers=false`。资源的设置只能更严，不能绕过总开关。
+全局总开关有两个，任何一个关闭都压过资源自己的设置：工作区的 `remote_content_policy=disabled`；实例的 `allow_remote_providers=false`（实例管理员没有设置过时按 false）。资源的设置只能更严，不能绕过总开关。
 
 工作区的 `enabled=false` 时不发起任何生成调用（远程、本机、连接器都不发，已入队的也不发），本机的嵌入与重排照常；停用的模型条目同样不再收到任何请求，已入队的也不发（[ADR-028](26_ADR.md)）。
 

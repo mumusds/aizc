@@ -1,0 +1,139 @@
+"""Which models the content of a resource may reach (docs/12 sections 3 and 4; ADR-028 points 3 and 4).
+
+The effective policy of a resource, strongest first: a secret is always disabled; then the resource's own ai_policy;
+for `inherit`, the strictest per-type preference among all members of the workspace, where a member without a
+preference for the type counts with the factory default (contracts/enums.json default_ai_policy_by_type).
+
+Whether content may go to a target is decided by `refusal`, which the egress asks before every send (ADR-028
+point 6, first item), in the order of docs/12 section 3:
+
+- a switched-off model entry receives nothing, whatever its role;
+- generation: none while the workspace's `enabled` is false (embedding and rerank on this host go on); remote needs
+  the instance's allow_remote_providers and the workspace's remote_content_policy first, since the global switches
+  come before any resource setting; then nothing disabled goes to any generation model, local_only goes to host or
+  connector only, and remote takes only remote_allowed content. Under explicit_per_resource that value must be the
+  resource's own; one that comes from a preference or a factory default counts as local_only.
+- embedding and rerank: on this host only (D15), never for a secret; disabled content is still embedded so that it
+  can be found.
+"""
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+from uuid import UUID
+
+from sqlalchemy import Connection, text
+
+# One statement, so the resources and the members' preferences come from one snapshot: two statements could pair a
+# resource still on inherit with a preference loosened after the resource itself was tightened.
+READ_POLICIES = """
+    SELECT r.id, r.type, r.ai_policy,
+           (SELECT json_agg(s.default_ai_policy) FROM memberships m
+            LEFT JOIN user_settings s ON s.workspace_id = m.workspace_id AND s.user_id = m.user_id
+            WHERE m.workspace_id = :ws) AS preferences
+    FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(:ids)"""
+
+Policy = Literal["remote_allowed", "local_only", "disabled"]
+STRICTNESS: Mapping[str, int] = {"remote_allowed": 0, "local_only": 1, "disabled": 2}
+# contracts/enums.json default_ai_policy_by_type; tests/contract compares the two.
+FACTORY_DEFAULTS: Mapping[str, Policy] = {
+    "project": "remote_allowed",
+    "article": "remote_allowed",
+    "website": "remote_allowed",
+    "document": "local_only",
+    "note": "local_only",
+    "image": "local_only",
+    "secret": "disabled",
+}
+
+
+class ResourceNotFound(LookupError):
+    """A resource of the call is not one of the workspace's; the whole call is refused."""
+
+
+@dataclass(frozen=True)
+class Effective:
+    policy: Policy
+    explicit: bool  # the resource's own ai_policy says so, not a preference or a factory default
+    secret: bool
+
+
+def _strictest(values: Iterable[Policy]) -> Policy:
+    return max(values, key=STRICTNESS.__getitem__)
+
+
+def _preference(prefs: Any, resource_type: str) -> Policy:
+    """A member's default for the type: the factory default without a preference row or without the type; any value
+    other than the three policies (the API never writes one; JSON null, arrays and objects included) is disabled."""
+    if prefs is None or resource_type not in prefs:
+        return FACTORY_DEFAULTS[resource_type]
+    value = prefs[resource_type]
+    return cast(Policy, value) if isinstance(value, str) and value in STRICTNESS else "disabled"
+
+
+def effective_policies(conn: Connection, ws: UUID, resource_ids: Sequence[UUID]) -> dict[UUID, Effective]:
+    """Effective policies of the resources whose content a call carries. Raises ResourceNotFound when any of them is
+    not a resource of the workspace, rather than leaving it out of the decision; the error does not say which, nor
+    whether it exists elsewhere. No ids means no resource content (a synthetic probe, say)."""
+    wanted = set(resource_ids)
+    resources = conn.execute(text(READ_POLICIES), {"ws": ws, "ids": list(wanted)}).all()
+    if {r.id for r in resources} != wanted:
+        raise ResourceNotFound
+    out = {}
+    for r in resources:
+        if r.type == "secret":
+            out[r.id] = Effective("disabled", explicit=True, secret=True)
+        elif r.ai_policy != "inherit":
+            out[r.id] = Effective(r.ai_policy, explicit=True, secret=False)
+        else:
+            members = r.preferences or [None]  # json_agg gives one null per member without a preference row
+            inherited = _strictest([_preference(prefs, r.type) for prefs in members])
+            out[r.id] = Effective(inherited, explicit=False, secret=False)
+    return out
+
+
+def instance_allows_remote(conn: Connection) -> bool:
+    """The instance switch allow_remote_providers; never set reads as false, so nothing leaves by default."""
+    value = conn.execute(
+        text("SELECT value FROM instance_settings WHERE key = 'allow_remote_providers'")
+    ).scalar_one_or_none()
+    return value is True
+
+
+def refusal(
+    contents: Iterable[Effective],
+    *,
+    location: str,
+    role: str,
+    remote_content_policy: str,
+    remote_providers_allowed: bool,
+    workspace_enabled: bool,
+    entry_enabled: bool,
+) -> str | None:
+    """Why content with these effective policies may not go to a model of this location and role; None if it may.
+    workspace_enabled is the workspace's ai_settings.enabled, entry_enabled the target entry's own enabled."""
+    contents = list(contents)
+    if role != "generation":
+        if not entry_enabled:
+            return "entry_disabled"
+        if location != "host":
+            return "location_not_allowed"
+        return "secret" if any(c.secret for c in contents) else None
+    if not workspace_enabled:
+        return "workspace_ai_disabled"
+    if not entry_enabled:
+        return "entry_disabled"
+    if location not in ("remote", "host", "connector"):
+        return "location_not_allowed"
+    if location == "remote":
+        if not remote_providers_allowed:
+            return "instance_remote_disabled"
+        if remote_content_policy not in ("public_only", "explicit_per_resource"):
+            return "workspace_remote_disabled"
+    if any(c.policy == "disabled" for c in contents):
+        return "policy_disabled"
+    if location == "remote":
+        explicit_only = remote_content_policy == "explicit_per_resource"
+        if any(c.policy != "remote_allowed" or (explicit_only and not c.explicit) for c in contents):
+            return "policy_forbids_remote"
+    return None
