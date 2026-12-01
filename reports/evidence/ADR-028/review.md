@@ -39,3 +39,20 @@ T018 开工前的合同 PR：日志不带 SQL 参数、`ai_settings` 表、两�
 后续待办：
 - `validation/test_database_live.py` 里连接器条目的夹具用了非空的 `base_url`（`connector://home`），而 `AIProvider.base_url` 的说明要求留空；T029 统一夹具与读回约定。
 - 设置页原型要求云端模型用 HTTPS，`AIProviderWrite.base_url` 只有长度约束；T029 接入正式适配器时核对服务端同样拒绝明文的公网地址。
+
+## 第 3 轮
+
+- 审核的提交：`2cdfe48...e6ae64f`，重点是 `86aefe5..e6ae64f`
+- 结论：changes_requested；高 1、中 2、低 1；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261201T040242Z-r3.pib9LS/review.json`，SHA-256 `d1c877bb01aa716e7c6a11ea542cc59e4b9b135b4a4969ad4d58f72981c72812`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R3-01 | 高 | host 缺少发送时对端确属本机的条件 | 成立 | 每次发送时实际对端必须是本机或内网地址；名单名称解析到非本机地址时发送前拒绝，列入 T018 验收 |
+| R3-02 | 中 | 抓包验收区分不了成员偏好、类型默认与逐资源授权 | 成立 | 用 `inherit` 的文章：出厂默认可发、成员收紧后零请求、切到 `explicit_per_resource` 后零请求、显式授权后到达 |
+| R3-03 | 中 | 私有路由的阳性对照用了云端条目 | 成立 | 私有生成、嵌入、重排都用本机条目，公开生成用云端 |
+| R3-04 | 低 | “代价”扩大了成员偏好的保证 | 成立 | 限定为该类型且 `ai_policy=inherit` 的资源 |
+
+后续待办：
+- T052：入队后停用条目或把资源改为 disabled，之后的 `connectorPoll` 不再交付正文（连接器的后台请求可排队七天）。
+- T029：设置页对停用的条目不应再显示可用或允许探测（原型 `design/web/app2.js` 目前仍可点“测试”）。

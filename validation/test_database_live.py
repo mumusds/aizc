@@ -394,15 +394,14 @@ def test_ai_settings_default_closed_and_routing_stays_in_the_workspace(db):
     with pytest.raises(psycopg.errors.UniqueViolation):
         c.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s)', (a['ws'],))
     # 四个路由槽位各自只能指向本工作区的条目：同工作区的能写入，别的工作区的触发外键违规
+    # 每个槽位都用合同允许的条目：公开生成用云端，私有生成、嵌入、重排用本机（docs/12 第 4 节）
+    insert = "INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080',%s,%s) RETURNING id"
     own = {}
-    for role, location in (('generation', 'remote'), ('embedding', 'host'), ('rerank', 'host')):
-        own[role] = c.execute("INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080',%s,%s) RETURNING id",
-                              (a['ws'], f'a-{role}', location, role)).fetchone()[0]
-        other_role = other if role == 'generation' else c.execute(
-            "INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080','host',%s) RETURNING id",
-            (b['ws'], f'b-{role}', role)).fetchone()[0]
-        own[f'other-{role}'] = other_role
-    for slot, role in (('routing_generation_public', 'generation'), ('routing_generation_private', 'generation'),
+    for key, role, location in (('public', 'generation', 'remote'), ('private', 'generation', 'host'),
+                                ('embedding', 'embedding', 'host'), ('rerank', 'rerank', 'host')):
+        own[key] = c.execute(insert, (a['ws'], f'a-{key}', location, role)).fetchone()[0]
+        own[f'other-{key}'] = other if key == 'public' else c.execute(insert, (b['ws'], f'b-{key}', location, role)).fetchone()[0]
+    for slot, role in (('routing_generation_public', 'public'), ('routing_generation_private', 'private'),
                        ('routing_embedding', 'embedding'), ('routing_rerank', 'rerank')):
         c.execute(f'UPDATE ai_settings SET {slot}=%s WHERE workspace_id=%s', (own[role], a['ws']))
         with pytest.raises(psycopg.errors.ForeignKeyViolation):
