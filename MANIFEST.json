@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T15:36:51Z",
+  "created_at": "2026-12-01T15:47:21Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14365298,
+  "total_bytes": 14367058,
   "files": [
     {
       "path": ".gitignore",
@@ -809,8 +809,8 @@
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 18474,
-      "sha256": "efc15267a3bb503d858538db64e143742d7d6f219b041d05f87c2152b5fca39a"
+      "bytes": 18606,
+      "sha256": "7aa8568da89fd06234b804aa7add6d8e9d3372eb90f6b6ec2a0975dbb6d5f4dc"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1304,8 +1304,8 @@
     },
     {
       "path": "scripts/drive.py",
-      "bytes": 37479,
-      "sha256": "b6c26c4bd69e0cf6cf3446266f453eba917260f7faa2b4f00e778f1dd98f6eb6"
+      "bytes": 37540,
+      "sha256": "c08221d46d54d93cf0aded46a4eaf8e60e852bd4ad14e18d8afc22f0eaea1ef0"
     },
     {
       "path": "scripts/extract_prototype_strings.py",
@@ -1404,8 +1404,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 148909,
-      "sha256": "2f8b887de4f490bf555d6cdc68153aae13e997b2bb16f9c16ac9e783b6299a26"
+      "bytes": 150476,
+      "sha256": "9068356d63f9dc47f0b59567ffcb25829f154a759a737ddf84054a78e096297e"
     },
     {
       "path": "validation/test_http_probe.py",

@@ -73,7 +73,8 @@ GIT = 'git'  # 测试可以换成慢的替身
 # 不受用户 git 配置影响的固定口径：重命名拆成删与增、根提交与空树比较、不夹带签名与颜色（R2-02、R2-03）
 LOG_ARGS = ('log', '--no-merges', '--no-renames', '--root', '--no-show-signature', '--no-color', '-z', '--format=',
             '--name-only', '--stdin')
-TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
+TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 会话与检查点的进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）。
+# 驱动自己的只读 git 查询不带（见 git_out）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
 

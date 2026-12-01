@@ -1890,14 +1890,31 @@ def test_drive_opens_the_next_round_when_a_post_session_query_runs_out_of_time(t
     assert (record['stopped'], record['new_work_files'], record['progress']) == (None, None, False)
 
 
+def fake_sign_head(root):
+    """把 HEAD 换成带 OpenPGP 签名头的同一提交。签名是假的，不需要密钥：git 显示签名时照样启动 gpg.program 去验证。"""
+    raw = subprocess.run(['git', 'cat-file', 'commit', 'HEAD'], cwd=root, check=True, capture_output=True).stdout
+    header, message = raw.split(b'\n\n', 1)
+    sig = (b'gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmAAAAAACgkQAAAAAAAAAAA=\n'
+           b' =AAAA\n -----END PGP SIGNATURE-----')
+    signed = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=root, check=True,
+                            capture_output=True, input=header + b'\n' + sig + b'\n\n' + message).stdout.decode().strip()
+    subprocess.run(['git', 'update-ref', 'HEAD', signed], cwd=root, check=True)
+
+
 def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
     """再复核 F1：整组终止只管到 git 运行期间还在它进程组里的进程，所以驱动的四种只读查询不能派生子进程。
-    打开容易让 git 派生进程的配置，用 GIT_TRACE 核对会话之后的快照与新增提交查询：没有 run_command 与 start_command。"""
+    打开容易让 git 派生进程的配置，用 GIT_TRACE 核对会话之后的快照与新增提交查询：没有 run_command 与 start_command。
+    新提交带签名、gpg.program 是替身：正对照里去掉 --no-show-signature，git log 就会启动替身（复核 RC-01）。"""
     root, git = drive_repo(tmp_path)
     before = drive.snapshot(root, drive.monotonic() + 20)
     commit_files(root, git, 'backend/m1.py')
+    fake_sign_head(root)
+    verifier = tmp_path / 'fake-gpg'
+    verifier.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+    verifier.chmod(0o755)
     for key, value in (('core.fsmonitor', 'true'), ('gc.auto', '1'), ('maintenance.auto', 'true'),
-                       ('log.showSignature', 'true'), ('core.pager', 'cat'), ('color.ui', 'always')):
+                       ('log.showSignature', 'true'), ('gpg.program', str(verifier)), ('core.pager', 'cat'),
+                       ('color.ui', 'always')):
         git('config', key, value)
     trace = tmp_path / 'git-trace.log'
     monkeypatch.setenv('GIT_TRACE', str(trace))
@@ -1906,6 +1923,11 @@ def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
     text = trace.read_text(encoding='utf-8')
     assert all(f'built-in: git {name}' in text for name in ('rev-parse', 'for-each-ref', 'cat-file', 'log'))
     assert 'run_command:' not in text and 'start_command:' not in text
+    control = tmp_path / 'git-trace-control.log'  # 正对照：同一个提交，去掉 --no-show-signature
+    monkeypatch.setenv('GIT_TRACE', str(control))
+    args = tuple(a for a in drive.LOG_ARGS if a != '--no-show-signature')
+    drive.git_out(root, drive.monotonic() + 20, *args, stdin=b'HEAD\n^HEAD~1\n')
+    assert f'run_command: {verifier}' in control.read_text(encoding='utf-8')
 
 
 def test_drive_halts_on_a_stop_seen_during_the_snapshot_before_a_session(tmp_path, monkeypatch):
