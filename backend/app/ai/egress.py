@@ -7,13 +7,16 @@ and the effective policy of every resource whose content the request carries, ea
 workspace (ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision
 never pairs values that were never in force together. The decision is made when the call is recorded and made
 again, in full, once the connection is ready and right before anything is written, so a switch turned off while the
-name was looked up or the connection made still stops the request. That last decision locks the switches it rests
-on (FOR SHARE, in the order setAISettings locks them: the settings row, then the entry, then the instance switch)
-until the request is written: turning one of them off waits for that write, so once it has returned, nothing more
-is written on the old decision. A change of a resource's own policy is read the same way but not locked, as its
-writers come with later tasks. The last decision gets what is left of the call's time (lock_timeout,
-statement_timeout). The call is copied when it is handed over: what was checked, hashed and sent is one body,
-whatever the caller does with its own objects meanwhile.
+name was looked up or the connection made still stops the request. That last decision locks the rows it rests on
+(FOR SHARE, in the order setAISettings locks them) and decides on the values those locks return, a missing row
+counting as off: the entry always, the workspace's settings row for generation, and the instance switch for remote
+generation. It keeps them locked until the request is written, so turning one of them off waits for that write and,
+once it has returned, nothing more is written on the old decision. A change of a resource's own policy or of a
+member's preference is read the same way but not locked, as their writers come with later tasks. Every wait of the
+call shares its one deadline: the database waits get what is left of it (lock_timeout, statement_timeout, set
+before each), and a call that cannot be decided in time leaves no run when the entry itself could not be read. The
+call is copied when it is handed over: what was checked, hashed and sent is one body, whatever the caller does with
+its own objects meanwhile.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
 OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
@@ -42,7 +45,7 @@ no lock is held while a model answers.
 import hashlib
 import json
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any
@@ -58,11 +61,11 @@ from app.db import set_context
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 
 LOCK_ENTRY = "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR KEY SHARE"
-LOCK_SWITCHES = (  # in the order setAISettings locks them
-    "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR SHARE",
-    "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR SHARE",
-    "SELECT 1 FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE",
-)
+# The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
+SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
+ENTRY_FOR_SHARE = """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
+                     WHERE workspace_id = :ws AND id = :id FOR SHARE"""
+INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE"
 LOCK_NOT_AVAILABLE, QUERY_CANCELED = "55P03", "57014"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
@@ -104,39 +107,77 @@ def _target(row: Any) -> outbound.Target:
     return outbound.Target(row.location, row.base_url, row.provider_type, row.role, row.model_name)
 
 
-def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
-    """The entry (None if the workspace has no such entry) and why the call may not go (None if it may)."""
-    wanted = set(call.resource_ids)
-    row = conn.execute(
-        text(READ_DECISION), {"ws": call.workspace_id, "id": call.provider_config_id, "ids": list(wanted)}
-    ).one_or_none()
-    if row is None:
-        return None, "entry_not_found"
-    try:
-        rows = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
-        contents = policy.effective_from_rows(rows, wanted)
-    except policy.ResourceNotFound:
-        return row, "resource_not_found"
-    return row, policy.refusal(
-        contents.values(),
-        location=row.location,
-        role=row.role,
-        remote_content_policy=row.remote_content_policy,
-        remote_providers_allowed=row.allow_remote is True,  # never set reads as false
-        workspace_enabled=row.workspace_enabled,
-        entry_enabled=row.enabled,
+class _OutOfTime(Exception):
+    pass
+
+
+def _bound(conn: Connection, end: float) -> None:
+    """Gives the next statement what is left of the call's time; raises _OutOfTime when nothing is left."""
+    left = end - time.monotonic()
+    if left <= 0:
+        raise _OutOfTime
+    conn.execute(
+        text("SELECT set_config('lock_timeout', :left, true), set_config('statement_timeout', :left, true)"),
+        {"left": f"{max(1, int(left * 1000))}ms"},
     )
 
 
-def _prepare(engine: Engine, call: Call) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
+def _timed_out(exc: DBAPIError) -> bool:
+    return getattr(exc.orig, "sqlstate", None) in (LOCK_NOT_AVAILABLE, QUERY_CANCELED)
+
+
+def _verdict(
+    call: Call, entry: Any, enabled: bool, remote_content_policy: str, allow_remote: Any, resources: Iterable[Any]
+) -> str | None:
+    """Why the call may not go to the entry, from the values read; None if it may."""
+    try:
+        contents = policy.effective_from_rows(resources, set(call.resource_ids))
+    except policy.ResourceNotFound:
+        return "resource_not_found"
+    return policy.refusal(
+        contents.values(),
+        location=entry.location,
+        role=entry.role,
+        remote_content_policy=remote_content_policy,
+        remote_providers_allowed=allow_remote is True,  # never set reads as false
+        workspace_enabled=enabled,
+        entry_enabled=entry.enabled,
+    )
+
+
+def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
+    """The entry (None if the workspace has no such entry) and why the call may not go (None if it may)."""
+    params = {"ws": call.workspace_id, "id": call.provider_config_id, "ids": list(set(call.resource_ids))}
+    row = conn.execute(text(READ_DECISION), params).one_or_none()
+    if row is None:
+        return None, "entry_not_found"
+    resources = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
+    return row, _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources)
+
+
+def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
     """Decides and records the call in one transaction; returns its ai_runs id, where it goes and the body."""
+    try:
+        return _decide_and_record(engine, call, end)
+    except _OutOfTime:
+        raise Blocked("timed_out") from None
+    except DBAPIError as exc:
+        if not _timed_out(exc):
+            raise
+        raise Blocked("timed_out") from None  # the entry could not be read or referenced in time: no run
+
+
+def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+        _bound(conn, end)
         conn.execute(text(LOCK_ENTRY), {"ws": call.workspace_id, "id": call.provider_config_id})
+        _bound(conn, end)
         entry, reason = _decision(conn, call)
         if entry is None:
             raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
         body = {**call.payload, "model": entry.model_name}
+        _bound(conn, end)
         run_id: UUID = conn.execute(
             text(
                 """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash,
@@ -167,30 +208,45 @@ def _prepare(engine: Engine, call: Call) -> tuple[UUID, outbound.Target, Mapping
 def _decided_again(
     engine: Engine, call: Call, target: outbound.Target
 ) -> Callable[[float], AbstractContextManager[None]]:
-    """The last decision, right before anything is written: the same decision, read afresh after locking the switches,
-    for the same model; the switches stay locked while the request is written."""
+    """The last decision, right before anything is written, for the same model: on the values its locks return,
+    which stay locked while the request is written."""
+    generation, remote = target.role == "generation", target.location == "remote"
+    params = {"ws": call.workspace_id, "id": call.provider_config_id}
 
     @contextmanager
     def deciding(end: float) -> Iterator[None]:
         with engine.begin() as conn:
             try:
-                left = f"{max(1, int((end - time.monotonic()) * 1000))}ms"
-                conn.execute(
-                    text(
-                        "SELECT set_config('lock_timeout', :left, true), set_config('statement_timeout', :left, true)"
-                    ),
-                    {"left": left},
-                )
                 set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
-                for statement in LOCK_SWITCHES:
-                    conn.execute(text(statement), {"ws": call.workspace_id, "id": call.provider_config_id})
-                entry, reason = _decision(conn, call)
+                settings = allow_remote = None  # a row not locked counts as off
+                if generation:
+                    _bound(conn, end)
+                    settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
+                _bound(conn, end)
+                entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                if generation and remote:
+                    _bound(conn, end)
+                    allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
+                _bound(conn, end)
+                resources = conn.execute(
+                    text(policy.READ_POLICIES), {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
+                ).all()
+            except _OutOfTime:
+                raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
-                if getattr(exc.orig, "sqlstate", None) not in (LOCK_NOT_AVAILABLE, QUERY_CANCELED):
+                if not _timed_out(exc):
                     raise
                 raise outbound.Refused("timed_out") from None
-            if entry is not None and _target(entry) != target:
+            if entry is None:
+                reason: str | None = "entry_not_found"
+            elif _target(entry) != target:
                 reason = "entry_changed"
+            else:
+                enabled, policy_name = (
+                    (settings.enabled, settings.remote_content_policy) if settings else (False, "disabled")
+                )
+                rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
+                reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
             if reason is not None:
                 raise outbound.Refused(reason)
             yield  # the request is written here, under the locks
@@ -212,11 +268,12 @@ def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mappin
 
 def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
     """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
+    end = time.monotonic() + timeout  # one deadline for every wait of the call
     call = replace(call, resource_ids=tuple(call.resource_ids), payload=json.loads(json.dumps(call.payload)))
-    run_id, target, body = _prepare(engine, call)
+    run_id, target, body = _prepare(engine, call, end)
     try:
         reply = outbound.post_json(
-            config, target, PATHS[target.role], body, timeout=timeout,
+            config, target, PATHS[target.role], body, timeout=max(0.0, end - time.monotonic()),
             sending=_decided_again(engine, call, target),
         )  # fmt: skip
     except outbound.Refused as exc:

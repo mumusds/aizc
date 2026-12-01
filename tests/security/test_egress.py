@@ -415,8 +415,9 @@ def test_the_call_is_decided_again_right_before_it_is_written(
 ) -> None:  # fmt: skip
     """While the remote model's name is looked up, the caller appends to the messages it handed over: what is sent and
     hashed is what was handed over (positive control). While it is looked up again, the instance's remote switch is
-    turned off, and another time the entry is made another model: the connection is made, yet nothing is written
-    and the run fails."""
+    turned off, another time the entry is made another model, and another time the switch is deleted and created
+    again (as true) once the last decision found no row to lock: the connection is made, yet nothing is written and
+    the run fails."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -456,9 +457,28 @@ def test_the_call_is_decided_again_right_before_it_is_written(
     assert refused(engine, config, call(account, to_remote)) == "entry_changed"
     during[:] = [instance_off]
     assert refused(engine, config, call(account, to_remote)) == "instance_remote_disabled"
+
+    def instance_gone() -> None:
+        with live_db.admin() as su:
+            su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+
+    def recreate_after_the_lock(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "allow_remote_providers' FOR SHARE" in statement:  # it found no row to lock
+            with live_db.admin() as su:
+                su.execute("INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')")
+
+    with live_db.admin() as su:
+        su.execute("UPDATE instance_settings SET value = 'true' WHERE key = 'allow_remote_providers'")
+    during[:] = [instance_gone]
+    event.listen(engine, "after_cursor_execute", recreate_after_the_lock)
+    try:
+        assert refused(engine, config, call(account, to_remote)) == "instance_remote_disabled"
+    finally:
+        event.remove(engine, "after_cursor_execute", recreate_after_the_lock)
     assert len(remote.requests) == 1
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "entry_changed"), ("failed", "instance_remote_disabled"),
+        ("failed", "instance_remote_disabled"),
     ]  # fmt: skip
 
 
@@ -498,11 +518,10 @@ def test_turning_a_switch_off_waits_for_a_request_being_written(
         saving: list[Any] = []
 
         def turn_off_after_the_last_decision(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-            if "FROM provider_configs e" in statement:
+            if "FROM resources r" in statement and "provider_configs" not in statement:  # the last decision's last read
                 decisions.append(True)
-                if len(decisions) == 2:  # the last decision, before the request is written
-                    saving.append(pool.submit(save))
-                    waited.append(wait_for_lock_waiters(live_db, 1))
+                saving.append(pool.submit(save))
+                waited.append(wait_for_lock_waiters(live_db, 1))
 
         event.listen(engine, "after_cursor_execute", turn_off_after_the_last_decision)
         try:
@@ -510,7 +529,7 @@ def test_turning_a_switch_off_waits_for_a_request_being_written(
         finally:
             event.remove(engine, "after_cursor_execute", turn_off_after_the_last_decision)
         assert saving[0].result(timeout=10).status_code == 200
-    assert waited == [True] and len(remote.requests) == 1 and times["saved"] > times["written"]
+    assert decisions == waited == [True] and len(remote.requests) == 1 and times["saved"] > times["written"]
     assert refused(engine, config, call(account, to_remote)) == "workspace_ai_disabled"
     assert len(remote.requests) == 1
 
@@ -554,36 +573,122 @@ def test_a_failure_before_anything_is_written_is_a_failed_call(
     assert runs(live_db, account)[-1] == ("failed", {"error": "connection_failed"})
 
 
-def test_a_redirect_cut_off_in_its_headers_is_still_a_failed_call(
+def answer_once(server: socket.socket, reply: bytes, *, reset: bool) -> None:
+    """Reads one request (its headers and the body they announce), sends `reply`, then resets or closes; every wait is
+    bounded and an early end of the request fails, so a regression cannot hang the test."""
+    server.settimeout(5)
+    peer, _ = server.accept()
+    with peer:
+        peer.settimeout(5)
+        received = b""
+        while b"\r\n\r\n" not in received:
+            piece = peer.recv(65536)
+            assert piece, "the request ended before its headers did"
+            received += piece
+        head, _, body = received.partition(b"\r\n\r\n")
+        lines = head.lower().split(b"\r\n")
+        length = int(next(line.split(b":")[1] for line in lines if line.startswith(b"content-length")))
+        while len(body) < length:
+            piece = peer.recv(65536)
+            assert piece, "the request ended before its body did"
+            body += piece
+        peer.sendall(reply)
+        time.sleep(0.3)  # what was sent is read before the connection ends
+        if reset:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
+@pytest.mark.parametrize(
+    ("reply", "reset", "outcome"),
+    [
+        # a 302 cut off in its headers: the status already read stands, so the call is a failed redirect
+        (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/x\r\n", True,
+         ("failed", {"error": "http_status", "status": 302})),
+        # only a 100 Continue before the connection ends: no final status, and the model may have run
+        (b"HTTP/1.1 100 Continue\r\n\r\n", False, ("unknown", {"error": "connection_failed"})),
+    ],
+)  # fmt: skip
+def test_a_reply_cut_off_before_its_final_status_is_complete(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    reply: bytes, reset: bool, outcome: tuple[str, dict[str, Any]],
 ) -> None:  # fmt: skip
-    """The model sends a 302 status line and a Location header, then resets the connection before the headers end:
-    the status already read is kept, so the call is a failed redirect, not an unknown outcome."""
+    """A final status line already read is kept when the connection then breaks; an interim 100 Continue is not a
+    final status."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
     address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
-
-    def answer() -> None:
-        peer, _ = server.accept()
-        with peer:
-            received = b""
-            while b"\r\n\r\n" not in received:
-                received += peer.recv(65536)
-            head, _, body = received.partition(b"\r\n\r\n")
-            length = int(
-                next(line.split(b":")[1] for line in head.split(b"\r\n") if line.lower().startswith(b"content-length"))
-            )
-            while len(body) < length:
-                body += peer.recv(65536)
-            peer.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/x\r\n")
-            time.sleep(0.3)  # the status line is read before the reset
-            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-
     with server, ThreadPoolExecutor(1) as pool:
-        answering = pool.submit(answer)
+        answering = pool.submit(answer_once, server, reply, reset=reset)
         cut = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="c")
         to_host = entry(live_db, account, "host", address, model="c")
-        assert refused(engine, cfg(live_config, cut), call(account, to_host)) == "http_status"
-        answering.result(timeout=5)
-    assert runs(live_db, account)[-1] == ("failed", {"error": "http_status", "status": 302})
+        with pytest.raises(Blocked):
+            send(engine, cfg(live_config, cut), call(account, to_host), timeout=5)
+        answering.result(timeout=10)
+    assert runs(live_db, account)[-1] == outcome
+
+
+def test_every_wait_of_a_call_shares_its_deadline(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """With the entry held, the first decision ends at the call's deadline (and no run is recorded, as the entry could
+    not be read). With the settings row held until 1.5 s into a 2 s call and the entry held after, the last decision
+    waits for both on one budget: the call still ends at about 2 s, not 2 s per wait. With the entry held for the
+    first second of a 2 s call to a model that never finishes its reply, the call also ends at about 2 s."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (to_remote,))
+        started = time.monotonic()
+        with pytest.raises(Blocked, match="timed_out"):
+            send(engine, config, call(account, to_remote), timeout=1)
+        assert time.monotonic() - started < 2.5
+    assert runs(live_db, account) == []
+    with psycopg.connect(live_db.admin_url) as first, psycopg.connect(live_db.admin_url) as second:
+        first.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+        second.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR NO KEY UPDATE", (to_remote,))
+        release = threading.Timer(1.5, first.commit)
+        release.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, config, call(account, to_remote), timeout=2)
+            took = time.monotonic() - started
+        finally:
+            release.cancel()
+    assert took < 2.8 and remote.requests == []
+    assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
+    slow = recorders(trickle=True)  # a reply that never finishes in time
+    to_slow = entry(live_db, account, "remote", url(slow), model="s")
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (to_slow,))
+        release = threading.Timer(1.0, holder.commit)
+        release.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, cfg(live_config, allowed=allow(slow)), call(account, to_slow), timeout=2)
+            took = time.monotonic() - started
+        finally:
+            release.cancel()
+    assert took < 2.8  # the second waited for is the network's: what the first decision left, not 2 s more
+
+
+def test_local_embedding_does_not_wait_for_the_instance_remote_switch(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """The last decision locks only what it rests on: while another transaction holds the instance's remote switch,
+    an embedding call to this host still goes through."""
+    account = make_account()
+    settings(live_db, account)
+    local = recorders()
+    embedding = entry(live_db, account, "host", url(local), role="embedding", model="e")
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM instance_settings WHERE key = 'allow_remote_providers' FOR UPDATE")
+        reply = send(engine, cfg(live_config, host(local, "e", "embedding")), call(account, embedding), timeout=2)
+    assert reply.status == 200 and len(local.requests) == 1
