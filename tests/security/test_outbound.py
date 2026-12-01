@@ -271,6 +271,9 @@ def test_tls_checks_the_certificate_against_the_name_while_connecting_to_the_che
     [
         ("http://user@127.0.0.1:{port}/v1", "/chat/completions"),
         ("http://127.0.0.1:{port}/v1?key=x", "/chat/completions"),
+        ("http://user:pw@127.0.0.1:{port}/v1", "/chat/completions"),
+        ("http://[fe80::1%25eth0]:{port}/v1", "/chat/completions"),  # an IPv6 zone (R3-02)
+        ("http://[::1%251]:{port}/v1", "/chat/completions"),
         ("ftp://127.0.0.1:{port}/v1", "/chat/completions"),
         ("http://127.0.0.1:{port}/v1", "chat/completions"),
         ("http://127.0.0.1:0/v1", "/chat/completions"),
@@ -391,27 +394,72 @@ def test_time_spent_connecting_is_not_given_again_to_the_next_address(
     assert len(local.requests) == 1
 
 
-def test_ipv6_answers_keep_their_scope_and_are_connected_exactly_as_resolved(
-    offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("location", ["host", "remote"])
+def test_link_local_answers_are_never_connected_to(
+    location: str, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2-03: the same link-local address on two interfaces is two candidates, each connected with its scope id."""
+    """R2-03, R3-01: the same link-local address can exist on several interfaces, so none is connected to, with or
+    without a scope id: not for a host entry whose host_networks covers fe80::/10, not for a recording endpoint listed
+    by that address and port."""
     answers = [
-        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1", 8080, 0, scope)) for scope in (1, 2)
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1", 8080, 0, scope)) for scope in (0, 2)
     ]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
     tried: list[Any] = []
 
-    class Refusing(socket.socket):
+    class Recording(socket.socket):
         def connect(self, address: Any) -> None:
             tried.append(address)
             raise ConnectionRefusedError
 
-    monkeypatch.setattr(socket, "socket", Refusing)
+    monkeypatch.setattr(socket, "socket", Recording)
     url = "http://models.internal:8080/v1"
-    cfg = config(offline_config, host_models=(host_model(url),), host_networks=(IPv6Network("fe80::/10"),))
-    with pytest.raises(Unavailable, match="connection_failed"):
-        post(cfg, target(url))
-    assert tried == [("fe80::1", 8080, 0, 1), ("fe80::1", 8080, 0, 2)]
+    endpoint = RecordingEndpoint(ip="fe80::1", port=8080)  # type: ignore[arg-type]
+    cfg = config(
+        offline_config,
+        host_models=(host_model(url),),
+        host_networks=(IPv6Network("fe80::/10"),),
+        egress_test_allow=(endpoint,),
+    )
+    with pytest.raises(Refused, match="address_not_allowed"):
+        post(cfg, target(url, location))
+    assert tried == []
+
+
+def test_an_address_family_the_system_lacks_moves_on_to_the_next_candidate(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-03: a candidate whose socket cannot even be created (no IPv6 here, say) does not end the call."""
+    local = recorders()
+    answers = [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", local.port, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", local.port)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
+    real = socket.socket
+
+    class NoIPv6(real):  # type: ignore[misc,valid-type]
+        def __init__(self, family: int = -1, *args: Any, **kwargs: Any) -> None:
+            if family == socket.AF_INET6:
+                raise OSError(97, "Address family not supported by protocol")
+            super().__init__(family, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", NoIPv6)
+    url = f"http://models.internal:{local.port}/v1"
+    networks = (IPv4Network("127.0.0.0/8"), IPv6Network("::1/128"))
+    cfg = config(offline_config, host_models=(host_model(url),), host_networks=networks)
+    assert post(cfg, target(url)).status == 200
+    assert len(local.requests) == 1
+
+
+def test_an_at_sign_in_the_path_is_an_ordinary_character(
+    offline_config: AppConfig, recorders: Callable[..., Recorder]
+) -> None:
+    """R3-04: only user info in the authority is refused; @ in the path reaches the endpoint as written."""
+    endpoint = recorders()
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    post(cfg, target(f"http://127.0.0.1:{endpoint.port}/@team/v1", "remote"))
+    assert [path for path, _ in endpoint.requests] == ["/@team/v1/chat/completions"]
 
 
 def test_a_path_with_non_ascii_characters_is_sent_percent_encoded(

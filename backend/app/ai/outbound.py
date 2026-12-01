@@ -11,6 +11,9 @@ section 2). Only the egress module calls this; policy has been decided before.
   The address and port of a recording endpoint in egress_test_allow are let through; that list is empty except in
   development and tests.
 - A connector entry is never connected to: its requests go through the connector queue (docs/34).
+- Link-local addresses are never connected to, for any entry: the same link-local address can exist on several
+  interfaces, and host models belong on loopback or the model containers' network, not on a link. A URL that names
+  an IPv6 zone (`%25...`) is refused as a whole.
 
 The name is resolved once, every address is checked, and the connection goes to the checked addresses (each exactly as
 resolved, IPv6 scope included) in order until one accepts; no second lookup, so a rebinding name cannot swap the
@@ -109,7 +112,10 @@ def _within(ip: IPAddress, networks: Iterable[IPNetwork]) -> bool:
     return any(ip.version == net.version and ip in net for net in networks)
 
 
-def _address_allowed(config: AppConfig, target: Target, ip: IPAddress, port: int) -> bool:
+def _address_allowed(config: AppConfig, target: Target, candidate: Candidate, port: int) -> bool:
+    ip = candidate.ip
+    if ip.is_link_local or (candidate.family == socket.AF_INET6 and candidate.sockaddr[3]):  # scope id
+        return False
     if target.location == "host":
         return _within(ip, config.host_networks)
     return is_public(ip) or any(ep.ip == ip and ep.port == port for ep in config.egress_test_allow)
@@ -126,7 +132,10 @@ def _connect(candidates: list[Candidate], end: float) -> socket.socket:
     """A TCP connection to the first checked candidate that accepts within the time left; nothing is sent yet."""
     for candidate in candidates:
         left = _left(end)
-        sock = socket.socket(candidate.family, socket.SOCK_STREAM)
+        try:  # an address family this system lacks fails here, and the next candidate is tried
+            sock = socket.socket(candidate.family, socket.SOCK_STREAM)
+        except OSError:
+            continue
         sock.settimeout(left)
         try:
             sock.connect(candidate.sockaddr)
@@ -199,14 +208,17 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
             raise Refused("host_model_not_configured")
     elif target.location != "remote":
         raise Refused("not_a_direct_target")
-    if not path.startswith("/") or any(c in target.base_url + path for c in "@?#\\"):
+    if not path.startswith("/") or any(c in target.base_url + path for c in "?#\\"):
         raise Refused("bad_url")
     try:
         parts = urlsplit(target.base_url.rstrip("/") + path)
         port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
     except ValueError:
         raise Refused("bad_url") from None
-    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0:
+    # User info is refused; an @ in the path is an ordinary character. An IPv6 zone is never connected to.
+    if parts.scheme not in ("http", "https") or not parts.hostname or port == 0 or "@" in parts.netloc:
+        raise Refused("bad_url")
+    if "%" in parts.hostname:
         raise Refused("bad_url")
     # http.client writes the request line as ASCII; existing %-escapes are kept.
     return parts.scheme, parts.hostname, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
@@ -227,7 +239,7 @@ def post_json(
     end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
     candidates = resolve(host, port)
-    if not candidates or not all(_address_allowed(config, target, c.ip, port) for c in candidates):
+    if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
     conn: _PinnedHTTP | _PinnedHTTPS = (
