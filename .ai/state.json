@@ -13,5 +13,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "T018 第 1 片（日志与错误不带 SQL 参数与回显值）随 PR #16 合入 main。下一步：从 main 新建 agent/t018-<主题> 分支，做 T018 第 2 片：ai_settings 的读写接口与唯一出口（ADR-028），每个 PR 手写代码不超过 400 行。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
+  "next_action": "T018 第 2 片（ai_settings 读写接口，分支 agent/t018-ai-settings）在 Codex 审核中：第 1–7 轮已处理，记录在 reports/evidence/T018/review.md；下一步第 8 轮（最后一轮），有高、中级问题就修复后做收口复核，通过就按 merge-pr 开 PR、合并。待人决定：ADR-028 没有定义实例撤下仍被引用的本机模型之后怎么办（本片做法：只能原名、原身份、停用保留），是否另写 ADR。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
 }
