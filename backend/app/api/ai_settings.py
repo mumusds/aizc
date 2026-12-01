@@ -14,18 +14,20 @@ and refused as a whole with 422 and the offending field paths unless:
 - a remote entry has an http(s) base_url without credentials, query or fragment (keys go in api_key), and no
   connector;
 - an id names a stored entry of this workspace, at most once;
-- each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows.
+- each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows, and a
+  slot that now names another entry names one that meets the rules above today.
 
-A stored entry kept unchanged and disabled is exempt from the host and connector rules: a model the instance no longer
-runs, or a revoked connector, must not keep a workspace from saving the rest of its settings (turning egress off
-included). This adds no host entry and alters none, which is what ADR-028 point 5 refuses ("a new address, or the
-same address with another adapter, role or model"): its fields are those checked when it was written. The egress
-checks again before sending anyway.
+A stored entry repeated as it is, or only switched off, is not a write, so it is not checked against today's
+host_models and connector states: a model the instance no longer runs, or a revoked connector, must not keep a
+workspace from saving the rest of its settings, turning egress off included. It adds no host entry and alters none,
+which is what ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model");
+its fields were checked when it was written, and the egress checks again before every send. Any other change to
+such an entry (a new name, switching it on) is a write and is checked.
 
 An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead). An entry an
 embedding profile uses cannot be turned into another model either (location, role, adapter, address, model name or
 connector; 409): its vectors belong to that model, and a new model gets a new profile (docs/13). An entry only AI runs
-refer to may change, since every run records the location and address it used (docs/12 section 7). The stored
+refer to may change, since every run records the location it used (docs/12 section 7). The stored
 entries are locked FOR UPDATE first, which waits for any transaction that is adding a profile (its foreign key check
 holds FOR KEY SHARE on the entry), so a profile committed meanwhile is seen. Whoever adds one must read the entry it
 records in the same transaction, after its own lock.
@@ -144,9 +146,15 @@ def _remote_url_ok(url: str) -> bool:
     )
 
 
-def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any], fields: tuple[str, ...] = IDENTITY) -> bool:
     entry = stored.get(item.id) if item.id is not None else None
-    return entry is not None and all(getattr(item, f) == getattr(entry, f) for f in IDENTITY)
+    return entry is not None and all(getattr(item, f) == getattr(entry, f) for f in fields)
+
+
+def _repeated(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """The stored entry again, at most switched off: every other written field equal."""
+    entry = stored.get(item.id) if item.id is not None else None
+    return _unchanged(item, stored, ("name", *IDENTITY)) and entry is not None and (entry.enabled or not item.enabled)
 
 
 def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]) -> list[str]:
@@ -172,10 +180,12 @@ def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connecto
 
 def _check_entries(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], hosts: set[HostKey]
-) -> list[str]:
+) -> tuple[list[str], set[UUID]]:
+    """Problems as field paths, and the ids of stored entries repeated exactly that today's rules would refuse."""
     rows = conn.execute(text("SELECT id, state FROM model_connectors WHERE workspace_id = :ws"), {"ws": ws})
     connectors = {row.id: row.state for row in rows}
     problems: list[str] = []
+    stale: set[UUID] = set()
     seen: set[UUID] = set()
     for i, item in enumerate(items):
         at = f"body.providers.{i}"
@@ -185,10 +195,12 @@ def _check_entries(
             seen.add(item.id)
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
-        if item.location != "remote" and not item.enabled and _unchanged(item, stored):
-            continue  # a retired host model or a revoked connector, kept disabled
-        problems += [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
-    return problems
+        found = [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
+        if found and item.id is not None and _repeated(item, stored):
+            stale.add(item.id)  # not a write: a retired host model or a revoked connector, kept or switched off
+        else:
+            problems += found
+    return problems, stale
 
 
 def _refuse_profile_model_changes(
@@ -234,12 +246,19 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
     return saved
 
 
-def _routing_problems(routing: schemas.Routing, entries: dict[UUID, Any]) -> list[str]:
+def _routing_problems(
+    routing: schemas.Routing, entries: dict[UUID, Any], before: Mapping[str, Any], stale: set[UUID]
+) -> list[str]:
     problems = []
     for slot, (role, locations) in SLOTS.items():
         target = getattr(routing, slot)
         entry = entries.get(target) if target is not None else None
-        if target is not None and (entry is None or entry.role != role or entry.location not in locations):
+        if target is not None and (
+            entry is None
+            or entry.role != role
+            or entry.location not in locations
+            or (target in stale and target != before[f"routing_{slot}"])  # newly routed to a stale entry
+        ):
             problems.append(f"body.routing.{slot}")
     return problems
 
@@ -270,16 +289,23 @@ def set_ai_settings(
     conn, ws = ctx.conn, ctx.principal.workspace_id
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
     conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
-    conn.execute(text("SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"), {"ws": ws})
+    row = conn.execute(
+        text(
+            """SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank
+               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""
+        ),
+        {"ws": ws},
+    ).one()
+    before = dict(row._mapping)
     stored = _stored_entries(conn, ws)
     items = _claim_stored(body.providers, stored)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
-    problems = _check_entries(conn, ws, items, stored, hosts)
+    problems, stale = _check_entries(conn, ws, items, stored, hosts)
     saved: dict[UUID, Any] = {}
     if not problems:
         _refuse_profile_model_changes(conn, ws, items, stored)
         saved = _save_entries(conn, ws, items)
-        problems = _routing_problems(body.routing, saved)
+        problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
         raise ApiError(422, "invalid_request", "AI 设置不符合要求。", details={"fields": problems})

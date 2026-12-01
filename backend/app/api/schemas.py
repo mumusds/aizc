@@ -139,6 +139,13 @@ class AIProvider(Body):
     last_checked_at: datetime | None
 
 
+def _no_nul(value: str | None) -> str | None:
+    """PostgreSQL text cannot hold U+0000: refuse it as a field error rather than fail in the database."""
+    if value is not None and "\x00" in value:
+        raise ValueError("U+0000 is not allowed")
+    return value
+
+
 class AIProviderWrite(Body):
     id: UUID | None = None  # absent: a new entry; present: an entry of this workspace to replace
     name: str = Field(min_length=1, max_length=100)
@@ -150,6 +157,8 @@ class AIProviderWrite(Body):
     connector_id: UUID | None = None
     enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
     api_key: str | None = None
+
+    _text = field_validator("name", "provider_type", "base_url", "model_name", "api_key")(_no_nul)
 
 
 class AISettings(Body):
