@@ -43,3 +43,15 @@
 | R3-01 | 中 | 子进程继承 `PYTHONPROFILEIMPORTTIME` 时，解释器先向塞满的 stderr 写导入耗时，在进入 `run()` 之前阻塞，正确的实现也会被判失败 | 成立 | 这个用例的子进程去掉全部 `PYTHON*` 变量（同时覆盖不缓冲、导入计时、警告、详细输出）；在父进程分别设 `PYTHONPROFILEIMPORTTIME=1`、`PYTHONUNBUFFERED=1`、`PYTHONWARNINGS=always PYTHONDEVMODE=1` 复验，新实现都通过；设 `PYTHONPROFILEIMPORTTIME=1` 时旧实现仍失败 |
 
 后续待办：原有用例 `test_worker_stops_cleanly_on_signal` 要求 stderr 第一行就是 worker started，开了导入计时时第一行是解释器的诊断；可改为在时限内等到启动日志（与本次修复无关，归下次碰这个文件时）。
+
+## 第 4 轮
+
+- 审核的提交：`7cb68c8...211fb1b`，重点是 `2dcbb2d..211fb1b`
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 1 条（与第 3 轮同一条，已记）
+- 原始结果：`reports/runtime/codex-review-20261201T221617Z-r4.6NrniU/review.json`，SHA-256 `ec34d08cf2524b0bf974d27da552aad45c79282a188ae132f7af5be92c7131cc`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`a250e36`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 去掉全部 `PYTHON*` 也去掉了 `PYTHONPATH`，依赖它找到代码的环境里，子进程可能启动不了当前工作树的 worker | 成立 | 保留决定运行哪份代码的几项（`PYTHONPATH`、`PYTHONHOME`、`PYTHONSAFEPATH`、`PYTHONNOUSERSITE`、`PYTHONUSERBASE`、`PYTHONPLATLIBDIR`），其余 `PYTHON*` 仍去掉；在父进程分别设 `PYTHONPROFILEIMPORTTIME=1`、`PYTHONUNBUFFERED=1`、`PYTHONPATH=backend` 复验，新用例都通过；设 `PYTHONPROFILEIMPORTTIME=1` 时旧实现仍失败（原有的 `test_worker_stops_cleanly_on_signal` 在这个变量下本来就失败，与本次改动无关，即第 3 轮记下的后续待办） |
+
+高、中级条数：3、1、1、1。第 2–4 轮连续没有减少，按规则不再加轮，对第 4 轮之后的修复做收口复核。
