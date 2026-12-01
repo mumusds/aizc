@@ -90,3 +90,32 @@ T018 第 2 片的两处合同空白：每日预算的取值，实例撤下的本
 | `check_contract_adr.py --base origin/main` | 0 | 通过 | `6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b` |
 
 高、中级条数：4、6、3、3。
+
+## 第 5 轮
+
+- 审核的提交：`ac051c1...790341c`，重点是 `333987b..790341c`
+- 结论：changes_requested；高 0、中 3、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261201T171926Z-r5.4UinOp/review.json`，SHA-256 `7bce2f508f3ff45a38125aeec4fef10e57ee1d7bd30bbd6830ccbf14417476f0`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`b8b5a32`） |
+|---|---|---|---|---|
+| R5-01 | 中 | 同一个 id 从 host 改成 remote 时，没说按请求里的位置还是已存的位置选校验规则 | 成立 | 按请求里的 `location` 选规则；“写入 host 条目”指请求里是 host、又不是原样带上已存条目的那些；补验收：撤下的 host 条目改成合法的 remote，有运行记录引用的 409，没有引用的成功 |
+| R5-02 | 中 | 预算接口的验收值区分不出错误的精度判断（乘 100 判整、按十进制字面量判断） | 成立 | 补验收：经接口存 0.29 读回 0.29；原样发送字面量 `1000000.00000000001` 读回 1000000 |
+| R5-03 | 中 | 验证表的哈希是 `verify.py` 打印的摘要，追不到原始日志 | 成立 | 下表改记每档的 `result.json` 与 pytest 日志 |
+
+后续待办（已一并处理）：请求里不带 id 的条目，第 2 片会按“各写入字段都相同”认领已存条目（为重发设计）；ADR 的“原样”写明这种对应关系。
+
+高、中级条数：4、6、3、3、3。第 4、5 轮连续两轮没有减少，按规则不再加轮，对第 5 轮之后的修复做收口复核。
+
+验证（提交 `b8b5a3289fbd8c8fb60999094a00956d06f6d0ca`，工作区干净，开发虚拟机 Linux，Python 3.12.14，PostgreSQL 17.12 容器 `tv-pg17`；各档退出码都是 0、状态 PASS、没有跳过）：
+
+| 档 | 用例 | `result.json` 的 SHA-256 | pytest 日志 |
+|---|---|---|---|
+| docs | 537 | `reports/runtime/20261201T172518-docs/result.json` `a87240da8cf87d26e4189f21c4ef365403cffb6f78a66920d55ac00a462c239a` | `pytest-docs.log` `30310c0a33a73be007f0e30b72da15f86a6d41873fe8015cfb479bdef48100f4` |
+| reference | 364 | `reports/runtime/20261201T172548-reference/result.json` `0e24ab4956418eff81081213f95b78b8ace6066ba310aa33ef368baad2cfd59b` | `pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
+| design | 50 | `reports/runtime/20261201T172557-design/result.json` `5b36db4f5eba14bcfa9b9aea21580c7c4c15ce4b8f2c5a70daca30aa6bceecf9` | `pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
+| db | 30 | `reports/runtime/20261201T172557-db/result.json` `5f085c89bf96b8edf49739388df009c32d5a93d7f6383e7febc97c232f3320c5` | `pytest-db.log` `7fc77236eae61a2742e27939d5db67cfb5d917a3e256108fcb2fe22ef3947cba` |
+| prototype | 38 | `reports/runtime/20261201T172559-prototype/result.json` `1d9d2f166f7cbb54f251b6091fdc488f754d2c7bd08b3645b5ec04f48e49cd7e` | `pytest-prototype.log` `a996aee2d351c9bb8e7196c1101ee12daed009625f94b22487bc7c7a7c09909d` |
+| manifest | 286 个文件 | `reports/runtime/20261201T173031-manifest/result.json` `e5fdc6d96f5fd3e24a9368ea2e4d05a9ba98329bc200bdbc29f49a55afdb1493` | （不跑 pytest） |
+
+`check_contract_adr.py --base origin/main` 退出码 0。之前几轮表里的哈希是 `verify.py` 打印的摘要，不是原始日志；那几轮的原始目录还在 `reports/runtime/` 下（按时间戳），以这一版为准。
