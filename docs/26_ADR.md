@@ -572,7 +572,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
    - 允许外发的合成请求到达记录端点（阳性对照）；local_only、disabled 夹具的任何片段都不出现；
    - 同一条已入队的请求，只关掉工作区的 `enabled`、或只停用目标模型条目时，记录端点新增的请求数都为零；
    - 没有设置行时，`getAISettings` 逐项返回第 2 条的默认值；用 `setAISettings` 保存非默认的设置后，另一次读取逐项读回五项设置与四个路由槽位；两次响应都通过 OpenAPI 校验；
-   - 第 3 条用一篇 `ai_policy=inherit` 的文章、所有成员都没设偏好来验收：`public_only` 下按出厂默认请求到达（阳性对照）；只把工作区切换为 `explicit_per_resource` 后新增零次；再只把这篇文章显式设为 remote_allowed，请求到达；
+   - 第 3 条用一篇 `ai_policy=inherit` 的文章、所有成员都没设偏好来验收：`public_only` 下按出厂默认请求到达（阳性对照）；只把工作区切换为 `explicit_per_resource` 后新增零次；再只把这篇文章显式设为 remote_allowed，请求到达；另用一篇 `inherit` 的文档、所有成员都把文档类型设为 remote_allowed：`public_only` 下请求到达，只切换为 `explicit_per_resource` 后新增零次（成员偏好不算逐资源授权）；
    - 第 4 条单独验收：同一篇 `inherit` 的文章在 `public_only` 下，一名成员把文章收紧为 local_only 后新增零次；另用“一名成员没设偏好、另一名成员把文档放宽为 remote_allowed”的用例，文档按 local_only 处理；
    - host 条目与实例配置不一致时 422；名单里的 host 收到一次请求并返回重定向时，第二个端点收到零次，这次调用记为失败；同一个名单名称指向受信的本机服务时收到请求、改为指向本机范围以外的受控私网端点时，那个端点收到零次；标注为 remote 而地址落在私有网段时，目标收到零次。
 

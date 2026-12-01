@@ -69,3 +69,15 @@ T018 开工前的合同 PR：日志不带 SQL 参数、`ai_settings` 表、两�
 | R4-02 | 中 | 成员收紧偏好掩盖了逐资源授权失效 | 成立 | 两个用例分开：所有成员不设偏好时验 `explicit_per_resource`；成员收紧另验 |
 
 后续待办（`backend/app/migrate.py` 的注释仍写 45 张表）一并改了。高、中级条数：7、5、3、2。
+
+## 第 5 轮
+
+- 审核的提交：`0111f00...84cd384`，重点是 `ef8ae0e..84cd384`
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 1 条（T029 的明文云端地址，第 2 轮已记）
+- 原始结果：`reports/runtime/codex-review-20261201T043645Z-r5.nkyjcc/review.json`，SHA-256 `e7acd14f1aede75ceec63e8ec8b50fec8fc1d1c9fe7578ff089f9d070e3c7b06`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R5-01 | 中 | 验收放过把成员偏好当作逐资源授权的实现 | 成立 | 加一个用例：`inherit` 的文档、所有成员都把文档类型设为 remote_allowed，切换为 `explicit_per_resource` 后零请求 |
+
+高、中级条数：7、5、3、2、1。
