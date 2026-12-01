@@ -740,3 +740,68 @@ def test_a_chunked_reply_is_read_in_bounded_pieces(
         with pytest.raises(Unavailable, match=outcome):
             post(cfg, to)
     assert sizes and all(size is not None and size <= 64 for size in sizes)
+
+
+@pytest.mark.parametrize("size", [b"-1", b"-ffff", b"7fffffffffffffff"])
+def test_a_bad_chunk_size_ends_the_call_at_once_without_reading_on(
+    size: bytes, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8-01: http.client (CPython 3.12) takes a negative chunk size and then reads until the peer closes; the size is
+    refused before the chunk is read. The peer sends a burst and keeps the connection open, so reading on would last
+    until the deadline."""
+    monkeypatch.setattr(outbound, "MAX_REPLY", 1000)
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    done = threading.Event()
+
+    def serve() -> None:
+        peer, _ = listener.accept()
+        with peer:
+            peer.recv(65536)
+            peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n" + b"x" * 100_000)
+            done.wait(10)
+
+    threading.Thread(target=serve, daemon=True).start()
+    endpoint = RecordingEndpoint(ip="127.0.0.1", port=port)  # type: ignore[arg-type]
+    cfg = config(offline_config, egress_test_allow=(endpoint,))
+    started = time.monotonic()
+    try:
+        with pytest.raises(Unavailable, match="connection_failed"):
+            post(cfg, target(f"http://127.0.0.1:{port}/v1", "remote"))
+        assert time.monotonic() - started < 2
+    finally:
+        done.set()
+        listener.close()
+
+
+def test_the_default_host_networks_are_loopback_only(
+    offline_config: AppConfig,
+    recorders: Callable[..., Recorder],
+    dns: dict[str, list[list[str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R8-02: with host_networks left out, as a deployment may leave it, a host name reaches IPv4 and IPv6 loopback
+    only; the same registered name resolving to this machine's private address is refused before connecting."""
+    endpoint = recorders("0.0.0.0")  # noqa: S104 - reachable at loopback and at the private address
+    url = f"http://models.internal:{endpoint.port}/v1"
+    cfg = offline_config.model_copy(update={"host_models": (host_model(url),)})
+    assert cfg.host_networks == (IPv4Network("127.0.0.0/8"), IPv6Network("::1/128"))
+    dns["models.internal"] = [[own_private_address()], ["127.0.0.1"]]
+    with pytest.raises(Refused, match="address_not_allowed"):
+        post(cfg, target(url))
+    assert endpoint.requests == []
+    post(cfg, target(url))
+    assert len(endpoint.requests) == 1
+    six = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", endpoint.port, 0, 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: six)
+    tried: list[Any] = []
+
+    class Recording(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "socket", Recording)
+    with pytest.raises(Unavailable, match="connection_failed"):
+        post(cfg, target(url))
+    assert tried == [six[0][4]]

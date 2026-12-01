@@ -184,8 +184,23 @@ def _connect(candidates: list[Candidate], end: float) -> socket.socket:
     raise OSError("no checked address accepted the connection")
 
 
+class _BoundedResponse(http.client.HTTPResponse):
+    """Refuses a chunk size that is negative or larger than MAX_REPLY + 1 before reading the chunk. http.client takes
+    int(size, 16) as it comes, and with a negative size it reads until the peer closes (CPython 3.12), before any
+    cap on the reply could act."""
+
+    def _read_next_chunk_size(self) -> int:
+        size: int = super()._read_next_chunk_size()  # type: ignore[misc]
+        if size < 0 or size > MAX_REPLY + 1:
+            self._close_conn()  # type: ignore[attr-defined]
+            raise http.client.HTTPException("bad chunk size")
+        return size
+
+
 # `pinned` keeps the socket: http.client clears `sock` once a Connection: close response takes the socket over.
 class _PinnedHTTP(http.client.HTTPConnection):
+    response_class = _BoundedResponse
+
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float) -> None:
         super().__init__(host, port)
         self._candidates, self._end = candidates, end
@@ -196,6 +211,8 @@ class _PinnedHTTP(http.client.HTTPConnection):
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
+    response_class = _BoundedResponse
+
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float, context: ssl.SSLContext) -> None:
         super().__init__(host, port, context=context)
         self._candidates, self._end = candidates, end
