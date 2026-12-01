@@ -4,25 +4,54 @@ The settings are one ai_settings row per workspace; without the row a workspace 
 nothing and send nothing out. Model entries are rows of provider_configs.
 
 setAISettings replaces the settings as a whole: `providers` is the complete list of entries (an entry with an id
-replaces that entry, one without is added, a stored entry left out is removed). The write is one transaction,
-queued behind other writes of the same workspace by the settings row's lock, and refused as a whole with 422 and
-the offending field paths unless:
+replaces that entry, one without is added, a stored entry left out is removed). An entry without an id that equals an
+unclaimed stored entry in every written field keeps that entry, so repeating a PUT whose response was lost changes
+nothing. The write is one transaction, queued behind other writes of the same workspace by the settings row's lock,
+and refused as a whole with 422 and the offending field paths unless:
 
 - a host entry equals one of the instance's host_models in address, adapter, role and model name;
 - a connector entry has an empty base_url, the generation role and an active connector of this workspace;
-- a remote entry has an http(s) base_url without credentials and no connector;
+- a remote entry has an http(s) base_url without credentials, query or fragment (keys go in api_key), and no
+  connector;
 - an id names a stored entry of this workspace, at most once;
-- each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows.
+- each routing slot is empty or names a listed entry with the role and location docs/12 section 4 allows, and a
+  slot that now names another entry names one that meets the rules above today.
 
-An entry still referenced (by AI runs or an embedding profile) cannot be removed: 409, disable it instead.
+getAISettings shows a stored address without what could hold a key (docs/07 section 6), so an entry sent back with
+its address as shown, at the same location, stands for the stored address; the rules check the address that is
+stored, and saving never alters the address a run or a profile points at.
+
+Some rules can stop holding for an entry already saved: the instance's host_models change, a connector is revoked,
+and a row written around this API may hold an address it refuses. None of these must keep a workspace from saving the
+rest of its settings, turning egress off included, so a stored entry is exempt from just that one rule (never from
+the others) when it is kept as follows (ADR-030 point 2 for host entries):
+- a host entry with the same name and identity, switched off. It adds no host entry and alters none, which is what
+  ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model"), and switched
+  off it is never used (the egress sends only to enabled entries). Any change, switching it on included, is checked.
+- a remote entry with the same identity, switched off: its stored address is not written anew and is never used. A
+  name is not part of the model, so it may change (closing re-check C3-01).
+- a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
+  bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
+
+An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead), nor be turned
+into another model (location, role, adapter, address, model name or connector; 409; ADR-030): each run and each
+profile keeps pointing at the model it used, and a new model gets a new entry (and a new profile, docs/13). Its name
+and its switch may change. Every 422 comes before any 409: the request is checked as a whole first, routing included.
+Writers of a workspace's settings queue on its settings row. Only the entries that would become another model are
+locked FOR UPDATE, right before their references are checked: that waits for any transaction adding a profile or a run
+(its foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen, while a request
+that changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a
+foreign key check does not wait for, and removing an entry meets its references through the foreign keys. Whoever adds
+a reference must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
 """
 
 from collections.abc import Mapping
+from decimal import Decimal
+from types import SimpleNamespace
 from typing import Annotated, Any
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -31,6 +60,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
+from app.config import plain_http_url, shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -55,32 +85,33 @@ DEFAULTS: Mapping[str, Any] = {
     "output_locale": None,
     **{f"routing_{slot}": None for slot in SLOTS},
 }
+IDENTITY = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")  # which model it is
+WRITTEN = ("name", *IDENTITY, "enabled")
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
+# One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
+READ_SETTINGS = """
+    SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
+           s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
+           COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
+                     FROM (SELECT created_at, id, name, location, role, provider_type,
+                                  -- the server does not know a connector's model address (AIProvider.base_url)
+                                  CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
+                                  model_name, connector_id, enabled,
+                                  secret_ciphertext IS NOT NULL AS api_key_configured
+                           FROM provider_configs WHERE workspace_id = w.id) p),
+                    '[]') AS providers
+    FROM (SELECT CAST(:ws AS uuid) AS id) w LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
 
-def _entries(conn: Connection, ws: UUID) -> list[Any]:
-    return list(
-        conn.execute(
-            text(
-                """SELECT id, name, location, role, provider_type, base_url, model_name, connector_id, enabled,
-                          secret_ciphertext IS NOT NULL AS api_key_configured
-                   FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
-            ),
-            {"ws": ws},
-        )
-    )
+
+def _decimal(amount: float | None) -> Decimal | None:
+    """The amount itself, not a float8 (ADR-030): the shortest repr of a validated budget is its two-decimal form."""
+    return None if amount is None else Decimal(repr(amount))
 
 
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
-    row = conn.execute(
-        text(
-            """SELECT enabled, remote_content_policy, daily_budget, output_locale, routing_generation_public,
-                      routing_generation_private, routing_embedding, routing_rerank
-               FROM ai_settings WHERE workspace_id = :ws"""
-        ),
-        {"ws": ws},
-    ).one_or_none()
-    s = row._mapping if row is not None else DEFAULTS
+    row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
+    s = row._mapping if row.stored else DEFAULTS
     return schemas.AISettings(
         enabled=s["enabled"],
         remote_content_policy=s["remote_content_policy"],
@@ -90,49 +121,137 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
         providers=[
             # healthy and last_checked_at come from probing, which T029 adds; never probed reads as null.
-            schemas.AIProvider(**e._mapping, healthy=None, last_checked_at=None)
-            for e in _entries(conn, ws)
+            schemas.AIProvider(
+                **{k: v for k, v in e.items() if k not in ("created_at", "base_url")},
+                base_url=shown_url(e["base_url"]),
+                healthy=None,
+                last_checked_at=None,
+            )
+            for e in row.providers
         ],
     )
 
 
-def _remote_url_ok(url: str) -> bool:
-    try:
-        parts = urlsplit(url)
-        return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
-    except ValueError:
+def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
+    rows = conn.execute(
+        text(
+            # A connector entry has no address in the API (getAISettings reads it as ""), so it is compared as ""
+            # too: an old row that still holds one is kept as GET shows it, not taken for another model (R4-01).
+            """SELECT id, name, location, role, provider_type,
+                      CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
+                      model_name, connector_id, enabled
+               FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
+        ),
+        {"ws": ws},
+    )
+    return {row.id: SimpleNamespace(**row._asdict(), shown_base_url=shown_url(row.base_url)) for row in rows}
+
+
+def _shown(entry: SimpleNamespace, field: str) -> Any:
+    return entry.shown_base_url if field == "base_url" else getattr(entry, field)
+
+
+def _as_stored(
+    items: list[schemas.AIProviderWrite], stored: Mapping[UUID, SimpleNamespace]
+) -> list[schemas.AIProviderWrite]:
+    """The entries as they would be stored. One without an id that equals an unclaimed stored entry, as getAISettings
+    shows it, in every written field gets that entry's id. An address sent back as shown, at the same location, is the
+    stored address (closing check C-01; re-check C2-01, C2-02)."""
+    claimed = {item.id for item in items if item.id is not None}
+    free = [entry for entry in stored.values() if entry.id not in claimed]
+    out = []
+    for item in items:
+        if item.id is None and item.api_key is None:
+            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in WRITTEN)), None)
+            if match is not None:
+                free.remove(match)
+                item = item.model_copy(update={"id": match.id})
+        entry = stored.get(item.id) if item.id is not None else None
+        if entry is not None and item.location == entry.location and item.base_url == entry.shown_base_url:
+            item = item.model_copy(update={"base_url": entry.base_url})
+        out.append(item)
+    return out
+
+
+def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any], fields: tuple[str, ...] = IDENTITY) -> bool:
+    entry = stored.get(item.id) if item.id is not None else None
+    return entry is not None and all(getattr(item, f) == getattr(entry, f) for f in fields)
+
+
+def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """Whether a stored entry is kept as the module docstring describes: exempt from the host or connector rule."""
+    entry = stored.get(item.id) if item.id is not None else None
+    if entry is None:
         return False
+    if item.location in ("host", "remote"):
+        fields = ("name", *IDENTITY) if item.location == "host" else IDENTITY
+        return not item.enabled and item.api_key is None and _unchanged(item, stored, fields)
+    return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
 
 
-def _entry_problems(item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: set[UUID]) -> list[str]:
-    """Sub-paths of one entry that break the location rules; "" stands for the entry as a whole."""
+def _entry_problems(
+    item: schemas.AIProviderWrite, hosts: set[HostKey], connectors: Mapping[UUID, str]
+) -> tuple[list[str], str | None]:
+    """Sub-paths of one entry that break the location rules, and the one (if any) that breaks the host list, the
+    connector's state or the remote address rule, which a kept entry is exempt from; "" stands for the whole entry."""
     if item.location == "host":
         known = (item.base_url, item.provider_type, item.role, item.model_name) in hosts
-        return ([] if known else [""]) + (["connector_id"] if item.connector_id is not None else [])
+        return (["connector_id"] if item.connector_id is not None else []), (None if known else "")
     if item.location == "connector":
-        return [
+        state = connectors.get(item.connector_id) if item.connector_id is not None else None
+        fixed = [
             field
             for field, bad in (
                 ("base_url", item.base_url != ""),
                 ("role", item.role != "generation"),
-                ("connector_id", item.connector_id not in connectors),
+                ("connector_id", state is None),  # not a connector of this workspace
             )
             if bad
         ]
-    return (["base_url"] if not _remote_url_ok(item.base_url) else []) + (
-        ["connector_id"] if item.connector_id is not None else []
+        return fixed, ("connector_id" if state not in (None, "active") else None)
+    return (["connector_id"] if item.connector_id is not None else []), (
+        None if plain_http_url(item.base_url) else "base_url"
     )
+
+
+def _connector_states(
+    conn: Connection,
+    ws: UUID,
+    items: list[schemas.AIProviderWrite],
+    stored: Mapping[UUID, Any],
+    routing: schemas.Routing,
+    before: Mapping[str, Any],
+) -> dict[UUID, str]:
+    """States of the connectors the request binds. Only those whose state decides the outcome are read FOR SHARE, in id
+    order (R1-01): an entry bound anew, rebound or switched on, and one a routing slot newly names. A revocation in
+    flight then finishes first and its state is what is read. A binding kept as stored is read without a lock, so a
+    request that changes none waits for no connector (R2-01, R4-02)."""
+    bound = {item.connector_id for item in items if item.location == "connector" and item.connector_id}
+    if not bound:
+        return {}
+    named = {getattr(routing, slot) for slot in SLOTS if getattr(routing, slot) != before[f"routing_{slot}"]}
+    deciding = {
+        item.connector_id
+        for item in items
+        if item.location == "connector" and item.connector_id and (not _kept(item, stored) or item.id in named)
+    }
+    query = "SELECT id, state FROM model_connectors WHERE workspace_id = :ws AND id = ANY(:ids)"
+    states = {row.id: row.state for row in conn.execute(text(query), {"ws": ws, "ids": list(bound)})}
+    if deciding:
+        locked = conn.execute(text(query + " ORDER BY id FOR SHARE"), {"ws": ws, "ids": sorted(deciding)})
+        states.update({row.id: row.state for row in locked})
+    return states
 
 
 def _check_entries(
-    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: set[UUID], hosts: set[HostKey]
-) -> list[str]:
-    connectors = set(
-        conn.execute(
-            text("SELECT id FROM model_connectors WHERE workspace_id = :ws AND state = 'active'"), {"ws": ws}
-        ).scalars()
-    )
+    items: list[schemas.AIProviderWrite],
+    stored: Mapping[UUID, Any],
+    hosts: set[HostKey],
+    connectors: Mapping[UUID, str],
+) -> tuple[list[str], set[UUID]]:
+    """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
     problems: list[str] = []
+    stale: set[UUID] = set()
     seen: set[UUID] = set()
     for i, item in enumerate(items):
         at = f"body.providers.{i}"
@@ -142,8 +261,36 @@ def _check_entries(
             seen.add(item.id)
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
-        problems += [f"{at}.{field}" if field else at for field in _entry_problems(item, hosts, connectors)]
-    return problems
+        fixed, live = _entry_problems(item, hosts, connectors)
+        problems += [f"{at}.{field}" for field in fixed]
+        if live is not None and item.id is not None and _kept(item, stored):
+            stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
+        elif live is not None:
+            problems.append(f"{at}.{live}" if live else at)
+    return problems, stale
+
+
+def _refuse_model_changes_of_referenced(
+    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
+) -> None:
+    """409 when an entry that AI runs or an embedding profile refer to would become another model (ADR-030)."""
+    changed = sorted(item.id for item in items if item.id is not None and not _unchanged(item, stored))
+    if not changed:
+        return
+    conn.execute(
+        text("SELECT id FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+        {"ws": ws, "ids": changed},
+    )
+    referenced = conn.execute(
+        text(
+            """SELECT EXISTS (SELECT 1 FROM embedding_profiles
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
+                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+        ),
+        {"ws": ws, "ids": changed},
+    ).scalar_one()
+    if referenced:
+        raise ApiError(409, "provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -160,7 +307,9 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
                           provider_type = :provider_type, base_url = :base_url, model_name = :model_name,
-                          connector_id = :connector_id, enabled = :enabled
+                          connector_id = :connector_id, enabled = :enabled,
+                          -- not in the API, T029 decides its fate; a non-remote entry must keep it disabled
+                          remote_policy = CASE WHEN :location = 'remote' THEN remote_policy ELSE 'disabled' END
                         WHERE id = :id AND workspace_id = :ws
                         RETURNING id, role, location"""
             ),
@@ -170,12 +319,19 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
     return saved
 
 
-def _routing_problems(routing: schemas.Routing, entries: dict[UUID, Any]) -> list[str]:
+def _routing_problems(
+    routing: schemas.Routing, entries: dict[UUID, Any], before: Mapping[str, Any], stale: set[UUID]
+) -> list[str]:
     problems = []
     for slot, (role, locations) in SLOTS.items():
         target = getattr(routing, slot)
         entry = entries.get(target) if target is not None else None
-        if target is not None and (entry is None or entry.role != role or entry.location not in locations):
+        if target is not None and (
+            entry is None
+            or entry.role != role
+            or entry.location not in locations
+            or (target in stale and target != before[f"routing_{slot}"])  # newly routed to a stale entry
+        ):
             problems.append(f"body.routing.{slot}")
     return problems
 
@@ -206,17 +362,28 @@ def set_ai_settings(
     conn, ws = ctx.conn, ctx.principal.workspace_id
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
     conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
-    conn.execute(text("SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"), {"ws": ws})
-    stored = {e.id for e in _entries(conn, ws)}
+    row = conn.execute(
+        text(
+            """SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank
+               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""
+        ),
+        {"ws": ws},
+    ).one()
+    before = dict(row._mapping)
+    stored = _stored_entries(conn, ws)
+    items = _as_stored(body.providers, stored)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
-    problems = _check_entries(conn, ws, body.providers, stored, hosts)
+    connectors = _connector_states(conn, ws, items, stored, body.routing, before)
+    problems, stale = _check_entries(items, stored, hosts, connectors)
     saved: dict[UUID, Any] = {}
     if not problems:
-        saved = _save_entries(conn, ws, body.providers)
-        problems = _routing_problems(body.routing, saved)
+        saved = _save_entries(conn, ws, items)
+        problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
         raise ApiError(422, "invalid_request", "AI 设置不符合要求。", details={"fields": problems})
+    # Only a request that passes every 422 rule meets the 409 (ADR-030); `stored` is the snapshot read before saving.
+    _refuse_model_changes_of_referenced(conn, ws, items, stored)
     conn.execute(
         text(
             """UPDATE ai_settings SET enabled = :enabled, remote_content_policy = :remote_content_policy,
@@ -225,11 +392,12 @@ def set_ai_settings(
                       routing_embedding = :embedding, routing_rerank = :rerank, updated_at = now()
                WHERE workspace_id = :ws"""
         ),
-        body.model_dump(include={"enabled", "remote_content_policy", "daily_budget", "output_locale"})
+        body.model_dump(include={"enabled", "remote_content_policy", "output_locale"})
+        | {"daily_budget": _decimal(body.daily_budget)}
         | body.routing.model_dump()
         | {"ws": ws},
     )
-    removed = list(stored - saved.keys())
+    removed = list(stored.keys() - saved.keys())
     if removed:  # after the routing update, so the settings row no longer points at them
         _remove_entries(conn, ws, removed)
     return read_settings(conn, ws)

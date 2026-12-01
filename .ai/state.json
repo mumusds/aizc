@@ -13,5 +13,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "T018 第 1 片（日志与错误不带 SQL 参数与回显值）随 PR #16 合入 main。下一步：从 main 新建 agent/t018-<主题> 分支，做 T018 第 2 片：ai_settings 的读写接口与唯一出口（ADR-028），每个 PR 手写代码不超过 400 行。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
+  "next_action": "第 2 片（PR #19）合并后：把 main 合进第 3 片（agent/t018-outbound，收口复核已通过，受审提交 ad6b1b3），解决冲突、跑门禁后合并；然后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。"
 }

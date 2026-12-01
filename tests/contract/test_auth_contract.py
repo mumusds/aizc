@@ -36,7 +36,7 @@ MODELS: dict[str, type[BaseModel]] = {
         "AIProviderWrite",
     )
 }
-CONSTRAINTS = ("format", "minimum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
+CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
 
 
 def shape(schema: dict[str, Any], defs: dict[str, Any]) -> Any:

@@ -8738,6 +8738,8 @@ components:
           - number
           - 'null'
           minimum: 0
+          maximum: 1000000
+          description: 每日预算，美元，至多两位小数（ADR-030）
         embedding_dimension: &id012
           const: 1024
         output_locale: &id013
