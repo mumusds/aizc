@@ -10,8 +10,9 @@
 | 4 | `cc971da` | 0 | 3 | 0 | 0 | `2a7ff73f96226fdd64053486424538e6e81cd5b120646a2c1417097609b13c4e` |
 | 5 | `b030104` | 0 | 3 | 0 | 0 | `846545215de7b94b6f28e6fa970c43e8024afb25dac04b5038b194ebb89737b8` |
 | 收口复核 | `b030104..7fc71cd` | 0 | 1 | 0 | 0 | `741fcd5610a2993f881586de70237ee10da2f5ea7daefac08b126db2be21d450` |
+| 收口再复核 | `7fc71cd..bd375b8` | 0 | 0 | 2 | 0 | `6f232beb6282e01dec56ed68d27feecbd9f4996c46725df43b790dbc8432ea66` |
 
-原始结果在 `reports/runtime/` 下（不入库）：第 1 轮 `codex-review-20261130T133049Z-r1.i8M4NE`，第 2 轮 `codex-review-20261201T021412Z-r2.Txhf7o`，第 3 轮 `codex-review-20261201T021657Z-r3.4vHw1z`，第 4 轮 `codex-review-20261201T021951Z-r4.KaMZoj`，第 5 轮 `codex-review-20261201T022314Z-r5.QLQ4As`，收口复核 `codex-review-20261201T022728Z-rclosing.6Nn9XZ`。
+原始结果在 `reports/runtime/` 下（不入库）：第 1 轮 `codex-review-20261130T133049Z-r1.i8M4NE`，第 2 轮 `codex-review-20261201T021412Z-r2.Txhf7o`，第 3 轮 `codex-review-20261201T021657Z-r3.4vHw1z`，第 4 轮 `codex-review-20261201T021951Z-r4.KaMZoj`，第 5 轮 `codex-review-20261201T022314Z-r5.QLQ4As`，收口复核 `codex-review-20261201T022728Z-rclosing.6Nn9XZ`，收口再复核 `codex-review-20261201T110726Z-rclosing.3TBKIR`。
 
 ## 各轮意见
 
@@ -36,7 +37,7 @@
 | R5-01 | 中 | S-H4 的真实目标地址校验晚于 T018 的出口验收 | 出口判定规则归 T018，T029、T053 复验（`7fc71cd`） |
 | R5-02 | 中 | T056 的 S-M9 漏了管理员重试、取消任务的写入边界 | 写入路径统一为只经 `admin_job_action`（`7fc71cd`） |
 | R5-03 | 中 | 登录限速器的内存上限误归 M6 部署任务 | 改归 T061（`7fc71cd`） |
-| C-01 | 中 | T061 的限速器条目漏掉初始化与改密码入口 | 写为认证后端共用的 `FailureLimiter`，覆盖三个入口（本记录之前的提交） |
+| C-01 | 中 | T061 的限速器条目漏掉初始化与改密码入口 | 写为认证后端共用的 `FailureLimiter`，覆盖三个入口（`bd375b8`，与本记录的初版是同一个提交） |
 
 后续待办：第 1、3 轮各提一次同一项——PR #9 的 ADR-024 审核记录里，由人同步 `.ai/checkpoints.json` 中 M1、M3 的范围说明。它属于 PR #9，已记在 ADR-024 的审核记录里，由人在 #9 合并后处理；本 PR 不重复跟踪。
 
@@ -44,4 +45,15 @@
 
 高、中级条数 4、4、2、3、3：第 4、5 轮连续两轮没有减少，按规则停审，做收口复核。收口复核有 1 条中级（C-01），按规则这个 PR 记为 BLOCKED，等人决定：C-01 已按建议修好，人可以授权再复核一次，或直接合并。
 
-修完 C-01 后的验证：`.venv-docs/bin/python -m pytest -q validation/test_contracts.py` 172 通过；`.venv-docs/bin/python scripts/verify.py --profile docs` PASS，435 通过。
+修完 C-01 后的验证：`.venv-docs/bin/python -m pytest -q validation/test_contracts.py` 172 通过；`.venv-docs/bin/python scripts/verify.py --profile docs` PASS，435 通过。这两次只记了通过数，没有留退出码、环境与原始日志，不作合并依据。
+
+### 收口再复核（2026-12-01，人授权代理处理）
+
+只审 C-01 的修复差异 `7fc71cd..bd375b8`，强度 high。结论 pass：高 0、中 0、低 2，没有后续待办。两条低级意见都成立，统一在本记录里修改：
+
+| 编号 | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| L-01 | 低 | C-01 的处理写成“本记录之前的提交”，实际修复与记录同在 `bd375b8` | 改为写明 `bd375b8` |
+| L-02 | 低 | 修完 C-01 后的验证没有退出码、环境、受测提交与日志位置 | 上一段注明不作合并依据；合并前的验证在合入最新 main 之后的最终提交上重跑，命令、退出码、环境、提交号、日志位置与 SHA-256 写在 PR #13 的描述里 |
+
+收口再复核通过，按 `merge-pr` 由代理合并。
