@@ -274,8 +274,13 @@ def test_embedding_and_rerank_on_this_host_go_on_while_generation_is_off(role: s
 
 @pytest.mark.parametrize(
     ("location", "role"),
-    [("remote", "generation"), ("host", "generation"), ("connector", "generation"), ("host", "embedding"),
-     ("host", "rerank")],
+    [
+        ("remote", "generation"),
+        ("host", "generation"),
+        ("connector", "generation"),
+        ("host", "embedding"),
+        ("host", "rerank"),
+    ],
 )
 def test_a_switched_off_model_entry_receives_nothing(location: str, role: str) -> None:
     """ADR-028 point 6: the target entry's own enabled is part of the decision, for every role."""
