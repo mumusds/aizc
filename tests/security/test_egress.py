@@ -16,7 +16,7 @@ from typing import Any
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from test_ai_policy import add_resource
 from test_ai_settings_api import add_connector, wait_for_lock_waiters
 from test_outbound import LOOPBACK, Recorder, allow, own_private_address
@@ -104,10 +104,11 @@ def cfg(live_config: AppConfig, *models: HostModel, allowed: Any = ()) -> AppCon
     )
 
 
-def call(account: Account, entry_id: uuid.UUID, *resources: uuid.UUID, text: str = "synthetic text") -> Call:
-    payload = {"model": "m", "messages": [{"role": "user", "content": text}]}
-    return Call(account.workspace_id, account.user_id, entry_id, resources, "summarize", "p1", "/chat/completions",
-                payload)  # fmt: skip
+def call(
+    account: Account, entry_id: uuid.UUID, *resources: uuid.UUID, text: str = "synthetic text", **body: Any
+) -> Call:
+    payload = {"messages": [{"role": "user", "content": text}], **body}
+    return Call(account.workspace_id, account.user_id, entry_id, resources, "summarize", "p1", payload)
 
 
 def refused(engine: Engine, config: AppConfig, made: Call) -> str:
@@ -166,8 +167,8 @@ def test_content_reaches_only_the_models_its_policy_allows(
             "SELECT resource_id, input_hash FROM ai_runs WHERE workspace_id = %s ORDER BY created_at, id LIMIT 1",
             (account.workspace_id,),
         ).fetchone()
-    payload = carrying(to_remote, article).payload
-    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    sent = {**carrying(to_remote, article).payload, "model": "m"}
+    canonical = json.dumps(sent, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert stored == (article, hashlib.sha256(canonical).hexdigest())
 
 
@@ -176,8 +177,9 @@ def test_a_queued_call_is_decided_again_when_it_is_sent(
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
     """Point 7, second item: the same queued call reaches the model (positive control), then gets nothing once only
-    the workspace's enabled is turned off, only the instance's allow_remote_providers, or only its model entry is
-    switched off. Embedding on this host goes on while generation is off (point 3)."""
+    the workspace's enabled is turned off, only its remote_content_policy, only the instance's
+    allow_remote_providers, or only its model entry is switched off. Embedding on this host goes on while generation
+    is off (point 3), and an embedding entry is only ever asked to embed, whatever the caller's body says."""
     account = make_account()
     settings(live_db, account)
     remote, local = recorders(), recorders()
@@ -189,6 +191,9 @@ def test_a_queued_call_is_decided_again_when_it_is_sent(
     settings(live_db, account, enabled=False)
     assert refused(engine, config, queued) == "workspace_ai_disabled"
     assert send(engine, config, call(account, embedding), timeout=5).status == 200
+    assert [path for path, _ in local.requests] == ["/v1/embeddings"]
+    settings(live_db, account, remote="disabled")
+    assert refused(engine, config, queued) == "workspace_remote_disabled"
     settings(live_db, account)
     with live_db.admin() as su:
         su.execute("UPDATE instance_settings SET value = 'false' WHERE key = 'allow_remote_providers'")
@@ -249,7 +254,8 @@ def test_a_model_the_instance_dropped_gets_nothing_while_another_at_its_address_
     recorders: Callable[..., Recorder],
 ) -> None:  # fmt: skip
     """ADR-030 egress acceptance: models A and B at one host address both answer; once only A leaves the instance's
-    configuration, with the workspace's entries untouched, A gets nothing and a failed run, and B still answers."""
+    configuration, with the workspace's entries untouched, A gets nothing and a failed run, and B still answers. The
+    model asked is always the entry's own, even when the caller's body names the dropped one."""
     account = make_account()
     settings(live_db, account)
     local = recorders()
@@ -257,15 +263,15 @@ def test_a_model_the_instance_dropped_gets_nothing_while_another_at_its_address_
         entry(live_db, account, "host", url(local), model="a"),
         entry(live_db, account, "host", url(local), model="b"),
     )
-    to_a, to_b = call(account, a, text="for a"), call(account, b, text="for b")
+    to_a, to_b = call(account, a, text="for a"), call(account, b, text="for b", model="a")
     both = cfg(live_config, host(local, "a"), host(local, "b"))
     assert send(engine, both, to_a, timeout=5).status == 200
     assert send(engine, both, to_b, timeout=5).status == 200
     only_b = cfg(live_config, host(local, "b"))
     assert refused(engine, only_b, to_a) == "host_model_not_configured"
     assert send(engine, only_b, to_b, timeout=5).status == 200
-    sent = [json.loads(body)["messages"][0]["content"] for _, body in local.requests]
-    assert sent == ["for a", "for b", "for b"]
+    sent = [(json.loads(body)["model"], json.loads(body)["messages"][0]["content"]) for _, body in local.requests]
+    assert sent == [("a", "for a"), ("b", "for b"), ("b", "for b")]  # B's body asked for A: B is what is sent
     assert [state for state, _ in runs(live_db, account)] == ["succeeded", "succeeded", "failed", "succeeded"]
 
 
@@ -307,7 +313,7 @@ def test_a_model_change_in_flight_is_waited_for_and_the_run_names_the_new_model(
     old, new = recorders(), recorders()
     config = cfg(live_config, allowed=allow(old, new))
     to_remote = entry(live_db, account, "remote", url(old), model="old")
-    with psycopg.connect(live_db.admin_url) as holder, ThreadPoolExecutor(1) as pool:
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (to_remote,))
         holder.execute(
             "UPDATE provider_configs SET base_url = %s, model_name = 'new' WHERE id = %s", (url(new), to_remote)
@@ -320,3 +326,36 @@ def test_a_model_change_in_flight_is_waited_for_and_the_run_names_the_new_model(
     with live_db.admin() as su:
         model = su.execute("SELECT model_version FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,))
         assert model.fetchall() == [("new",)]
+
+
+def test_one_decision_reads_one_snapshot(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """The workspace is off and the entry on. Right after the egress has read the entry, one commit turns the
+    workspace on and the entry off: neither state lets the call go, so it must not go out from the old entry and the
+    new workspace switch read side by side. The positive control shows the same call does go once both are on."""
+    account = make_account()
+    settings(live_db, account, enabled=False)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    flipped: list[bool] = []
+
+    def flip_before_the_settings_are_read(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "FROM ai_settings" in statement and not flipped:
+            flipped.append(True)
+            with live_db.admin() as su:  # one transaction, committed here
+                su.execute("UPDATE ai_settings SET enabled = true WHERE workspace_id = %s", (account.workspace_id,))
+                su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_remote,))
+
+    event.listen(engine, "before_cursor_execute", flip_before_the_settings_are_read)
+    try:
+        assert refused(engine, config, call(account, to_remote)) == "workspace_ai_disabled"
+    finally:
+        event.remove(engine, "before_cursor_execute", flip_before_the_settings_are_read)
+    assert flipped == [True] and remote.requests == []
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (to_remote,))
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+    assert [state for state, _ in runs(live_db, account)] == ["failed", "succeeded"]
