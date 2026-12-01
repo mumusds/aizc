@@ -1705,6 +1705,97 @@ def test_new_work_is_unknown_when_a_snapshot_is_incomplete(tmp_path, monkeypatch
     assert not drive.made_progress(after, after, None)
 
 
+def one_round(root, git, during):
+    """跑一轮会话（期间执行 during），返回这一轮的记录。"""
+    run_drive(root, FakeSession(root, git, [(0, None, False)], during=during), checkpoint=fresh(), rounds=1)
+    return json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+
+
+def test_new_work_lists_both_sides_of_a_rename(tmp_path):
+    """R2-02：重命名拆成删与增：原路径照样记录；把别的文件改名成状态文件不能藏起原路径。"""
+    root, git = drive_repo(tmp_path)
+    commit_files(root, git, 'backend/a.py')
+    record = one_round(root, git, lambda n: git('mv', 'backend/a.py', 'backend/b.py') or git('commit', '-q', '-m', 'mv'))
+    assert record['progress'] and record['new_work_files'] == ['backend/a.py', 'backend/b.py']
+    root, git = drive_repo(tmp_path / 'b')
+    (root / 'notes').mkdir()
+    shutil.copy(root / '.ai/state.json', root / 'notes/state.bak')
+    git('add', 'notes/state.bak')
+    git('commit', '-q', '-m', 'backup')
+
+    def swap(n):
+        git('rm', '-q', '-f', '.ai/state.json')
+        git('commit', '-q', '-m', 'drop state')
+        git('mv', 'notes/state.bak', '.ai/state.json')
+        git('commit', '-q', '-m', 'restore state')
+    record = one_round(root, git, swap)
+    assert record['progress'] and record['new_work_files'] == ['notes/state.bak']
+
+
+def test_new_work_counts_a_root_commit_whatever_the_git_config(tmp_path):
+    """R2-03：用户关掉 log.showRoot，新孤立分支上的根提交照样列出文件。"""
+    root, git = drive_repo(tmp_path)
+    git('config', 'log.showRoot', 'false')
+    home = git('rev-parse', '--abbrev-ref', 'HEAD')
+
+    def orphan(n):
+        git('checkout', '-q', '--orphan', 'lone')
+        git('read-tree', '--empty')
+        commit_files(root, git, 'lone/only.py')
+        git('checkout', '-q', '-f', home)
+    record = one_round(root, git, orphan)
+    assert record['progress'] and record['new_work_files'] == ['lone/only.py']
+
+
+def test_new_work_keeps_non_utf8_paths_distinct(tmp_path):
+    """R2-04：非 UTF-8 的路径按原始字节去重，记成 bytes_hex；与字面上是“\xff”四个字符的路径不会并成一条。"""
+    root, git = drive_repo(tmp_path)
+    raw, literal = b'docs/\xff', 'docs/\\xff'
+
+    def odd(n):
+        (root / 'docs').mkdir()
+        with open(os.path.join(os.fsencode(root), raw), 'wb') as fh:
+            fh.write(b'x\n')
+        (root / literal).write_text('y\n', encoding='utf-8')
+        git('add', 'docs')
+        git('commit', '-q', '-m', 'odd names')
+    record = one_round(root, git, odd)
+    assert record['progress'] and record['new_work_files'] == [literal, {'bytes_hex': b'docs/\xff'.hex()}]
+
+
+def test_new_work_candidates_are_local_branches_and_head_only(tmp_path):
+    """R2-05：会话后只由新的远端跟踪引用够得到的提交（如 fetch 取来的）不算；只由分离 HEAD 够得到的新提交算。"""
+    root, git = drive_repo(tmp_path)
+
+    def fetched(n):
+        git('switch', '-q', '-c', 'tmp')
+        commit_files(root, git, 'backend/fetched.py')
+        git('update-ref', 'refs/remotes/origin/new', 'tmp')
+        git('switch', '-q', '-')
+        git('branch', '-q', '-D', 'tmp')
+    record = one_round(root, git, fetched)
+    assert record['new_work_files'] == [] and not record['progress']
+    root, git = drive_repo(tmp_path / 'b')
+    record = one_round(root, git, lambda n: git('switch', '-q', '--detach') or commit_files(root, git, 'backend/detached.py'))
+    assert record['progress'] and record['new_work_files'] == ['backend/detached.py']
+
+
+def test_a_ref_git_skips_with_a_warning_makes_the_snapshot_unknown(tmp_path):
+    """R2-01：for-each-ref 跳过读不了的引用时退出码仍是 0、只在 stderr 警告：这份引用不能当成完整基线，
+    其他分支上原有的提交不能算成本轮的新提交。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'agent/old')
+    commit_files(root, git, 'backend/old.py')
+    git('switch', '-q', '-')
+    broken = root / '.git/refs/heads/broken'
+    broken.write_text('nonsense\n', encoding='utf-8')
+    assert drive.snapshot(root, drive.monotonic() + 20)['known'] is None
+    record = one_round(root, git, lambda n: broken.unlink())
+    assert record['before']['known'] is None and record['after']['tips'] is not None
+    assert record['new_work_files'] is None and not record['progress']
+    assert drive.read_refs(b'abc refs/heads/x\n') is None  # 格式不合格的行使整份作废
+
+
 def test_drive_skips_the_new_work_query_once_a_stop_took_effect(tmp_path, monkeypatch):
     """R1-03：会话已被叫停时不再查新增的提交，记录写不可用（None），尽快写出停下的结论。"""
     root, git = drive_repo(tmp_path)

@@ -43,6 +43,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -64,8 +65,12 @@ KILL_WAIT_S = 10.0
 POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
 TURNS_PER_ITERATION = 25  # 一个迭代（goal.md 的一整轮开发循环）给会话的工具调用步数（ADR-029）
-ROUTINE_FILES = frozenset({'.ai/state.json'})  # 只改这些文件的提交是例行更新，不算进展（R2-02、ADR-029）
+ROUTINE_FILES = frozenset({b'.ai/state.json'})  # 只改这些文件的提交是例行更新，不算进展（R2-02、ADR-029）
 monotonic = time.monotonic  # git 查询的截止时间按真实时间；单独取出，测试可以替换
+SHA = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
+# 不受用户 git 配置影响的固定口径：重命名拆成删与增、根提交与空树比较、不夹带签名与颜色（R2-02、R2-03）
+LOG_ARGS = ('log', '--no-merges', '--no-renames', '--root', '--no-show-signature', '--no-color', '-z', '--format=',
+            '--name-only', '--stdin')
 TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
@@ -129,7 +134,8 @@ def verified_budget(root: Path, digest: str | None) -> Budget:
 
 
 def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None) -> bytes | None:
-    """按共用的截止时间（monotonic）运行一条 git 命令；没时间了、出错、超时都返回 None（ADR-029 R1-03）。"""
+    """按共用的截止时间（monotonic）运行一条 git 命令；没时间了、出错、超时，或退出码为 0 却有诊断输出（例如跳过了
+    读不了的引用），都返回 None（ADR-029 R1-03、R2-01）。"""
     left = deadline - monotonic()
     if left <= 0:
         return None
@@ -137,7 +143,14 @@ def git_out(root: Path, deadline: float, *args: str, stdin: bytes | None = None)
         proc = subprocess.run(['git', *args], cwd=root, input=stdin, capture_output=True, timeout=left)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return proc.stdout if proc.returncode == 0 else None
+    return proc.stdout if proc.returncode == 0 and not proc.stderr.strip() else None
+
+
+def read_refs(raw: bytes) -> list[tuple[str, str]] | None:
+    """for-each-ref 的每一行都必须是“提交号 空格 refs/…”，有一行不合格就整份作废（R2-01）。"""
+    pairs = [tuple(line.split(' ', 1)) for line in raw.decode('utf-8', 'replace').splitlines()]
+    ok = all(len(p) == 2 and SHA.fullmatch(p[0]) and p[1].startswith('refs/') for p in pairs)
+    return pairs if ok else None
 
 
 def snapshot(root: Path, deadline: float) -> dict:
@@ -147,9 +160,10 @@ def snapshot(root: Path, deadline: float) -> dict:
     head = git_out(root, deadline, 'rev-parse', '--verify', 'HEAD')
     refs = git_out(root, deadline, 'for-each-ref', '--format=%(objectname) %(refname)') if head else None
     head_sha = head.decode('ascii', 'replace').strip() if head else None
+    head_sha = head_sha if head_sha and SHA.fullmatch(head_sha) else None
+    pairs = read_refs(refs) if refs is not None else None
     tips = known = None
-    if head_sha and refs is not None:
-        pairs = [line.split(' ', 1) for line in refs.decode('utf-8', 'replace').splitlines() if ' ' in line]
+    if head_sha and pairs is not None:
         tips = sorted({sha for sha, ref in pairs if ref.startswith('refs/heads/')} | {head_sha})
         known = sorted({sha for sha, _ in pairs} | {head_sha})
     shot = {'head': head_sha, 'tips': tips, 'known': known,
@@ -170,28 +184,36 @@ def snapshot(root: Path, deadline: float) -> dict:
     return shot
 
 
-def new_work(root: Path, before: dict, after: dict, deadline: float) -> list[str] | None:
+def path_record(raw: bytes) -> str | dict:
+    """合法 UTF-8 的路径记成字符串，其余记成 {'bytes_hex': …}，写进 JSON 后仍能无歧义还原（R2-04）。"""
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return {'bytes_hex': raw.hex()}
+
+
+def new_work(root: Path, before: dict, after: dict, deadline: float) -> list[str | dict] | None:
     """会话后本地分支与 HEAD 上、会话前任何引用都够不到的非合并提交改到的文件，例行文件除外（ADR-029）。
     前后任一快照不全、git 出错或超时，返回 None，按没有新提交处理（R1-01）。提交经标准输入传给 git，不受命令行长度
     限制；路径用 -z 按字节取，不经 git 的引号转义（R1-04）。"""
     if before.get('known') is None or after.get('tips') is None:
         return None
     revs = ''.join(f'{sha}\n' for sha in after['tips']) + ''.join(f'^{sha}\n' for sha in before['known'])
-    out = git_out(root, deadline, 'log', '--no-merges', '-z', '--format=', '--name-only', '--stdin', stdin=revs.encode())
+    out = git_out(root, deadline, *LOG_ARGS, stdin=revs.encode())
     if out is None:
         return None
-    names = {raw.decode('utf-8', 'backslashreplace') for raw in out.split(b'\0')}
-    return sorted(name for name in names if name and name not in ROUTINE_FILES)
+    names = {raw for raw in out.split(b'\0') if raw and raw not in ROUTINE_FILES}  # 按原始字节去重（R2-04）
+    return [path_record(raw) for raw in sorted(names)]
 
 
-def observe(root: Path, before: dict, *, work: bool = True) -> tuple[dict, list[str] | None]:
+def observe(root: Path, before: dict, *, work: bool = True) -> tuple[dict, list[str | dict] | None]:
     """会话之后的快照与新增提交共用一个 SNAPSHOT_TIMEOUT_S（R1-03）；work 为假（叫停已生效）时不查新增提交。"""
     deadline = monotonic() + SNAPSHOT_TIMEOUT_S
     after = snapshot(root, deadline)
     return after, new_work(root, before, after, deadline) if work else None
 
 
-def made_progress(before: dict, after: dict, work: list[str] | None = None) -> bool:
+def made_progress(before: dict, after: dict, work: list[str | dict] | None = None) -> bool:
     return ((after['last_verified_commit'] is not None and after['last_verified_commit'] != before['last_verified_commit'])
             or bool(set(after['completed_tasks']) - set(before['completed_tasks'])) or bool(work))
 
