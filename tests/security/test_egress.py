@@ -612,13 +612,17 @@ def test_tightening_what_a_request_carries_waits_until_it_is_written(
 
 
 def test_a_preference_committed_while_the_last_decision_waits_for_the_workspace_row_is_seen(
-    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None,
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, request: pytest.FixtureRequest,
 ) -> None:  # fmt: skip
     """ADR-031 point 2, the other order. A preference writer holds the workspace row (FOR NO KEY UPDATE) and has
     written, not yet committed, a member's first preference that makes an inherit article local_only. The call is
     recorded on the old preferences, then its last decision waits for the workspace row; once the writer commits, the
-    decision sees the new preference (READ COMMITTED, whatever the default) and nothing is written."""
+    decision sees the new preference and nothing is written: the egress runs in READ COMMITTED even on an engine whose
+    default is REPEATABLE READ, where a snapshot taken before the wait would still show the old preferences."""
+    base = create_db_engine(live_config.database_url, pool_size=2)
+    request.addfinalizer(base.dispose)
+    engine = base.execution_options(isolation_level="REPEATABLE READ")
     account = make_account()
     member = add_member(live_db, account)
     settings(live_db, account)
