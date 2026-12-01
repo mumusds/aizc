@@ -92,7 +92,8 @@ def install_log_redaction() -> None:
     - a record factory covers every logger, whatever handlers are configured later. A record that carries an exception
       gets a fixed message (logger, code location, exception summary): the original text cannot be trusted, asyncio
       for one puts the exception's repr in it. Exceptions passed as message arguments are summarised too;
-    - sys.excepthook and threading.excepthook print the summary instead of the traceback.
+    - sys.excepthook, threading.excepthook and sys.unraisablehook (exceptions while a generator or object is being
+      finalised, a request transaction's rollback for one) print the summary instead of the traceback.
     Idempotent.
     """
     global _redaction_installed
@@ -126,7 +127,12 @@ def install_log_redaction() -> None:
             name = hook.thread.name if hook.thread else "?"
             print(f"uncaught exception in thread {name} [{exception_summary(hook.exc_value)}]", file=sys.stderr)
 
+    def unraisablehook(hook: Any) -> None:
+        if hook.exc_value is not None:
+            print(f"unraisable exception [{exception_summary(hook.exc_value)}]", file=sys.stderr)
+
     logging.setLogRecordFactory(factory)
     sys.excepthook = excepthook
     threading.excepthook = thread_excepthook
+    sys.unraisablehook = unraisablehook
     _redaction_installed = True

@@ -19,7 +19,6 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx2 as httpx
-import psycopg
 import pytest
 from conftest import LiveDatabase
 from fastapi import FastAPI
@@ -174,6 +173,26 @@ def test_exception_groups_keep_each_members_diagnosis(live_config: AppConfig) ->
     assert "builtins.ValueError" in summary and secret not in summary
 
 
+class CountedMembers(tuple[BaseException, ...]):
+    """Fails as soon as more members are read than the walk's budget allows (slice 1 R5-03)."""
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        for read, member in enumerate(super().__iter__(), start=1):
+            assert read <= logsafe._MAX_VISITS, "the walk read past its budget"
+            yield member
+
+
+class WideGroup(ExceptionGroup):
+    @property
+    def exceptions(self) -> CountedMembers:  # type: ignore[override]
+        return CountedMembers(super().exceptions)
+
+
+def test_the_group_walk_never_reads_past_its_budget() -> None:
+    summary = exception_summary(WideGroup("wide", [ValueError(str(i)) for i in range(5_000)]))
+    assert summary.endswith("…(truncated)")
+
+
 def test_the_group_walk_stays_bounded_however_wide_the_group() -> None:
     """Slice 1 R4-03: a very wide group, or one member repeated many times, costs a bounded amount of work."""
     member = ValueError("x")
@@ -193,31 +212,22 @@ def test_the_group_walk_stays_bounded_however_wide_the_group() -> None:
 def test_the_503_handlers_return_and_log_no_database_text(
     live_db: LiveDatabase, live_config: AppConfig, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Slice 1 R4-04: a missing database (OperationalError) and a privileged role (RuntimeRoleError) both answer the
-    fixed 503; neither the database name nor the role name, both sentinels here, reaches the response or the log."""
+    """Slice 1 R4-04: a missing database (OperationalError, named by a sentinel) and the migration role, which owns the
+    tables and is refused (RuntimeRoleError, its message names the role), both answer the fixed 503; neither name
+    reaches the response or the log."""
     secret = sentinel()
-    admin = urlsplit(live_db.admin_url)
     missing_db = urlunsplit(urlsplit(live_config.database_url)._replace(path="/" + secret))
-    role = secret.replace("-", "_")
-    with psycopg.connect(live_db.admin_url, autocommit=True) as su:
-        su.execute(f"CREATE ROLE \"{role}\" LOGIN SUPERUSER PASSWORD 'pw'")
-    privileged = urlunsplit(admin._replace(netloc=f"{role}:pw@{admin.hostname}:{admin.port}"))
-    try:
-        for url in (missing_db, privileged):
-            app = create_app(AppConfig(database_url=url, public_origin=live_config.public_origin))
-            with TestClient(app, raise_server_exceptions=False) as client, caplog.at_level(logging.DEBUG):
-                response = client.post(
-                    "/api/v1/auth/login",
-                    json={"username": "someone", "password": "x" * 12},
-                    headers={"Origin": live_config.public_origin},
-                )
-            assert response.status_code == 503 and response.json()["error"]["code"] == "unavailable"
-            assert secret not in response.text and role not in response.text
-        assert secret not in caplog.text and role not in caplog.text
-        assert "OperationalError" in caplog.text and "RuntimeRoleError" in caplog.text
-    finally:
-        with psycopg.connect(live_db.admin_url, autocommit=True) as su:
-            su.execute(f'DROP ROLE IF EXISTS "{role}"')
+    for url, marker in ((missing_db, secret), (live_db.migrator_url, live_db.migrator)):
+        app = create_app(AppConfig(database_url=url, public_origin=live_config.public_origin))
+        with TestClient(app, raise_server_exceptions=False) as client, caplog.at_level(logging.DEBUG):
+            response = client.post(
+                "/api/v1/auth/login",
+                json={"username": "someone", "password": "x" * 12},
+                headers={"Origin": live_config.public_origin},
+            )
+        assert response.status_code == 503 and response.json()["error"]["code"] == "unavailable"
+        assert marker not in response.text and marker not in caplog.text
+    assert "OperationalError" in caplog.text and "RuntimeRoleError" in caplog.text
 
 
 THREAD_SCRIPT = """
@@ -299,3 +309,33 @@ def test_the_production_server_logs_no_echoed_value(live_config: AppConfig, tmp_
     assert response.status_code == 500 and secret not in response.text
     assert secret not in output, output
     assert "sqlstate=22P02" in output and response.json()["error"]["trace_id"] in output
+
+
+UNRAISABLE_SCRIPT = """
+import gc, sys
+from app.logsafe import install_log_redaction
+
+install_log_redaction()
+
+def request_transaction():
+    try:
+        yield
+    finally:
+        raise RuntimeError(sys.argv[1])  # a rollback that fails while the generator is being collected
+
+transaction = request_transaction()
+next(transaction)
+del transaction
+gc.collect()
+"""
+
+
+def test_an_unraisable_exception_prints_only_the_summary(tmp_path: Path) -> None:
+    """Slice 1 R5-01: exceptions during finalisation go through sys.unraisablehook, which prints the summary only."""
+    secret = sentinel()
+    script = tmp_path / "unraisable.py"
+    script.write_text(UNRAISABLE_SCRIPT, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "backend")}
+    run = subprocess.run([sys.executable, str(script), secret], env=env, capture_output=True, text=True, timeout=60)
+    assert "builtins.RuntimeError" in run.stderr and "request_transaction" in run.stderr, run.stderr
+    assert secret not in run.stderr + run.stdout
