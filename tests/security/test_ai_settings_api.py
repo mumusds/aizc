@@ -2,6 +2,7 @@
 only from the instance configuration, routing rules, the entry list replaced as a whole, and other workspaces."""
 
 import json
+import math
 import secrets
 import time
 import uuid
@@ -78,14 +79,16 @@ def put(page: TestClient, csrf: str, body: Any) -> httpx.Response:
     return page.put(AI, content=json.dumps(body), headers=writes(csrf) | {"Content-Type": "application/json"})
 
 
+RUN_SQL = (
+    "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version, model_version,"
+    " state) VALUES (%s, %s, 'embed', %s, 'v1', 'v1', 'succeeded')"
+)
+
+
 def record_run(live_db: LiveDatabase, account: Account, entry_id: str) -> None:
-    """An AI run that used the entry, which makes the entry undeletable."""
+    """An AI run that used the entry, which makes the entry undeletable and its model identity fixed."""
     with live_db.admin() as su:
-        su.execute(
-            "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version, model_version,"
-            " state) VALUES (%s, %s, 'embed', %s, 'v1', 'v1', 'succeeded')",
-            (account.workspace_id, entry_id, "0" * 64),
-        )
+        su.execute(RUN_SQL, (account.workspace_id, entry_id, "0" * 64))
 
 
 PROFILE_SQL = (
@@ -292,36 +295,40 @@ def test_a_connector_entry_needs_an_active_connector_of_the_workspace_when_bound
     assert refused(added, contract) == ["body.providers.2.connector_id"]
 
 
-def test_an_entry_an_embedding_profile_uses_cannot_become_another_model(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+@pytest.mark.parametrize("reference", ["profile", "run"])
+def test_an_entry_a_run_or_a_profile_refers_to_cannot_become_another_model(
+    reference: str, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
+    """ADR-030: an entry that an embedding profile or an AI run refers to keeps its model identity (409), so each one
+    keeps pointing at the model it used; its name and switch may change. Control: an entry nothing refers to may."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
-    saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(EMBED, name="spare")])))
-    (used,), (spare,) = ([e for e in saved["providers"] if e["name"] == name] for name in ("e-1024", "spare"))
-    add_profile(live_db, account, used["id"])
-    # Control: an entry only AI runs refer to can be pointed at another model; each run records where it went.
-    record_run(live_db, account, spare["id"])
-    swapped = put(page, csrf, settings([as_written(used), as_written(spare) | host(EMBED_B)]))
+    saved = contract.check("setAISettings", put(page, csrf, settings([host(EMBED), host(EMBED, name="free")])))
+    (used,), (free,) = ([e for e in saved["providers"] if e["name"] == name] for name in ("e-1024", "free"))
+    (add_profile if reference == "profile" else record_run)(live_db, account, used["id"])
+    swapped = put(page, csrf, settings([as_written(used), as_written(free) | host(EMBED_B, name="free")]))
     assert swapped.status_code == 200, swapped.text
     after = contract.check("setAISettings", swapped)["providers"]
+    free_now = next(entry for entry in after if entry["id"] == free["id"])
     for other in (host(EMBED_B), REMOTE | {"role": "embedding"}):
-        response = put(page, csrf, settings([as_written(used) | other, as_written(spare)]))
+        response = put(page, csrf, settings([as_written(used) | other, as_written(free_now)]))
         assert refused(response, contract, status=409) == []
     assert page.get(AI).json()["providers"] == after
-    renamed = put(page, csrf, settings([as_written(used, name="kept", enabled=False), as_written(spare)]))
+    renamed = put(page, csrf, settings([as_written(used, name="kept", enabled=False), as_written(free_now)]))
     assert renamed.status_code == 200, renamed.text
 
 
+@pytest.mark.parametrize("reference", ["profile", "run"])
 def test_a_reference_added_while_a_put_runs_is_seen_before_the_entry_changes(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+    reference: str, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(EMBED)])))["providers"]
     # The holder is the inner context: on a failed assertion it rolls back before the pool waits for its worker.
     with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
-        holder.execute(PROFILE_SQL, (account.workspace_id, entry["id"], EMBED.model_name))  # not committed yet
+        sql, extra = (PROFILE_SQL, EMBED.model_name) if reference == "profile" else (RUN_SQL, "0" * 64)
+        holder.execute(sql, (account.workspace_id, entry["id"], extra))  # not committed yet
         future = pool.submit(put, page, csrf, settings([as_written(entry) | host(EMBED_B)]))
         assert wait_for_lock_waiters(live_db, 1) and not future.done()
         holder.commit()
@@ -342,7 +349,8 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
     routed = NO_ROUTING | {"embedding": first[0]["id"], "generation_private": first[1]["id"]}
     assert put(page, csrf, settings(entries, routed)).status_code == 200  # routed and on, the workspace off
     add_profile(live_db, account, first[0]["id"])
-    retired = create_app(live_config.model_copy(update={"host_models": (RERANK,)}))  # the instance dropped both
+    # The instance dropped both; EMBED_B is still there to try turning the profiled entry into.
+    retired = create_app(live_config.model_copy(update={"host_models": (RERANK, EMBED_B)}))
     try:
         page, csrf = signed_in(retired, account)
         both = ["body.providers.0", "body.providers.1"]
@@ -355,6 +363,16 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
         assert sorted(kept["providers"], key=lambda e: e["role"]) == [entry | {"enabled": False} for entry in first]
         assert kept["routing"] == routed
+        # ADR-030: an optional field left out compares as null, so leaving out connector_id keeps them too.
+        omitted = [{key: value for key, value in entry.items() if key != "connector_id"} for entry in off]
+        assert put(page, csrf, settings(omitted, routed)).status_code == 200
+        # Every 422 before any 409: turning the profiled entry into a model the instance runs passes the host rule
+        # and meets the 409; the same change with an embedding slot naming a generation entry meets the 422 first.
+        swap = [as_written(first[0]) | host(EMBED_B, enabled=False), off[1]]
+        assert refused(put(page, csrf, settings(swap, routed)), contract, status=409) == []
+        bad_slot = routed | {"embedding": first[1]["id"]}
+        assert "body.routing.embedding" in refused(put(page, csrf, settings(swap, bad_slot)), contract)
+        assert contract.check("getAISettings", page.get(AI)) == kept  # neither failure changed anything
         # Any change is a write and is checked: a new name, or a slot that newly names one.
         renamed = put(page, csrf, settings([as_written(first[0], enabled=False, name="renamed"), off[1]], routed))
         assert refused(renamed, contract) == ["body.providers.0"]
@@ -494,8 +512,11 @@ def test_entries_of_another_workspace_can_be_neither_changed_nor_routed_to(
         ({"daily_budget": float("inf")}, "daily_budget"),
         ({"daily_budget": "12"}, "daily_budget"),
         ({"daily_budget": True}, "daily_budget"),
-        ({"daily_budget": 9007199254740993}, "daily_budget"),  # more than 15 significant digits
-        ({"daily_budget": 0.30000000000000004}, "daily_budget"),
+        ({"daily_budget": 0.295}, "daily_budget"),  # ADR-030: at most two decimals
+        ({"daily_budget": 0.30000000000000004}, "daily_budget"),  # the double next to 0.3, not 0.3 itself
+        ({"daily_budget": 1.000030517578125}, "daily_budget"),
+        ({"daily_budget": 1000000.01}, "daily_budget"),  # above the maximum
+        ({"daily_budget": 9007199254740993}, "daily_budget"),
         ({"enabled": "yes"}, "enabled"),
         ({"enabled": 1}, "enabled"),
         ({"providers": [REMOTE | {"enabled": "true"}]}, "providers.0.enabled"),
@@ -509,13 +530,57 @@ def test_switches_take_json_booleans_and_budgets_finite_non_negative_numbers(
     assert page.get(AI).json() == settings()
 
 
-@pytest.mark.parametrize("budget", [1234567890123.45, 999999999999999, 0.1, 1e-7])
-def test_an_accepted_budget_reads_back_exactly(
-    budget: float, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+@pytest.mark.parametrize(
+    ("budget", "stored"),
+    [
+        (0, "0.0"),
+        (0.01, "0.01"),
+        (0.29, "0.29"),
+        (12.5, "12.5"),
+        (123456.78, "123456.78"),
+        (1000000, "1000000.0"),
+        (-0.0, "0.0"),
+    ],
+)
+def test_an_accepted_budget_is_stored_as_that_amount_and_reads_back_exactly(
+    budget: float,
+    stored: str,
+    ai_app: FastAPI,
+    make_account: Callable[..., Account],
+    live_db: LiveDatabase,
+    contract: Contract,
 ) -> None:
-    page, csrf = signed_in(ai_app, make_account())
+    """ADR-030: the amount itself is stored, not a float8 conversion of it, and reads back as the same JSON number."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
     assert put(page, csrf, settings(daily_budget=budget)).status_code == 200
-    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == budget
+    read = contract.check("getAISettings", page.get(AI))["daily_budget"]
+    assert read == budget and math.copysign(1.0, read) == 1.0  # negative zero reads back as 0
+    with live_db.admin() as su:
+        row = su.execute("SELECT daily_budget::text FROM ai_settings WHERE workspace_id = %s", (account.workspace_id,))
+        assert row.fetchone() == (stored,)
+
+
+def test_a_budget_literal_finer_than_a_double_is_judged_by_the_double_it_reads_as(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-030: JSON numbers are read as doubles first; 9.9999999999999999 reads as 10, which is a valid amount."""
+    page, csrf = signed_in(ai_app, make_account())
+    body = json.dumps(settings(daily_budget=0)).replace('"daily_budget": 0', '"daily_budget": 9.9999999999999999')
+    assert "9.9999999999999999" in body
+    response = page.put(AI, content=body, headers=writes(csrf) | {"Content-Type": "application/json"})
+    assert response.status_code == 200, response.text
+    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == 10
+
+
+def test_a_budget_the_database_would_round_is_refused_before_it_is_bound(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-030: float8 0.30000000000000004 would become numeric 0.3 and pass the CHECK; the server refuses it first."""
+    page, csrf = signed_in(ai_app, make_account())
+    assert put(page, csrf, settings(daily_budget=0.3)).status_code == 200
+    assert refused(put(page, csrf, settings(daily_budget=0.30000000000000004)), contract) == ["body.daily_budget"]
+    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == 0.3
 
 
 def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(

@@ -20,26 +20,27 @@ and refused as a whole with 422 and the offending field paths unless:
 Two of these rules depend on state that changes after an entry is saved: the instance's host_models and the
 connector's state. A model the instance no longer runs, or a revoked connector, must not keep a workspace from saving
 the rest of its settings, turning egress off included, so a stored entry is exempt from just that one rule (never from
-the others) when it is kept as follows:
+the others) when it is kept as follows (ADR-030 point 2 for host entries):
 - a host entry with the same name and identity, switched off. It adds no host entry and alters none, which is what
   ADR-028 point 5 refuses ("a new address, or the same address with another adapter, role or model"), and switched
   off it is never used (the egress sends only to enabled entries). Any change, switching it on included, is checked.
 - a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
   bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
 
-An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead). An entry an
-embedding profile uses cannot be turned into another model either (location, role, adapter, address, model name or
-connector; 409): its vectors belong to that model, and a new model gets a new profile (docs/13). An entry only AI runs
-refer to may change, since every run records the location it used (docs/12 section 7). The stored
-entries are locked FOR UPDATE first, which waits for any transaction that is adding a profile (its foreign key check
-holds FOR KEY SHARE on the entry), so a profile committed meanwhile is seen. Whoever adds one must read the entry it
-records in the same transaction, after its own lock.
+An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead), nor be turned
+into another model (location, role, adapter, address, model name or connector; 409; ADR-030): each run and each
+profile keeps pointing at the model it used, and a new model gets a new entry (and a new profile, docs/13). Its name
+and its switch may change. Every 422 comes before any 409: the request is checked as a whole first, routing included.
+The stored entries are locked FOR UPDATE first, which waits for any transaction that is adding a profile or a run (its
+foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen. Whoever adds one must
+read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
 """
 
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -91,6 +92,11 @@ READ_SETTINGS = """
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers
     FROM (SELECT CAST(:ws AS uuid) AS id) w LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
+
+
+def _decimal(amount: float | None) -> Decimal | None:
+    """The amount itself, not a float8 (ADR-030): the shortest repr of a validated budget is its two-decimal form."""
+    return None if amount is None else Decimal(repr(amount))
 
 
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
@@ -203,21 +209,23 @@ def _check_entries(
     return problems, stale
 
 
-def _refuse_profile_model_changes(
+def _refuse_model_changes_of_referenced(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
+    """409 when an entry that AI runs or an embedding profile refer to would become another model (ADR-030)."""
     changed = [item.id for item in items if item.id is not None and not _unchanged(item, stored)]
     if not changed:
         return
-    profiled = conn.execute(
+    referenced = conn.execute(
         text(
             """SELECT EXISTS (SELECT 1 FROM embedding_profiles
-                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
+                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
         ),
         {"ws": ws, "ids": changed},
     ).scalar_one()
-    if profiled:
-        raise ApiError(409, "provider_in_use", "模型条目已被嵌入配置使用，不能改成别的模型，可以另加一个条目。")
+    if referenced:
+        raise ApiError(409, "provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -303,12 +311,13 @@ def set_ai_settings(
     problems, stale = _check_entries(conn, ws, items, stored, hosts)
     saved: dict[UUID, Any] = {}
     if not problems:
-        _refuse_profile_model_changes(conn, ws, items, stored)
         saved = _save_entries(conn, ws, items)
         problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
         raise ApiError(422, "invalid_request", "AI 设置不符合要求。", details={"fields": problems})
+    # Only a request that passes every 422 rule meets the 409 (ADR-030); `stored` is the snapshot read before saving.
+    _refuse_model_changes_of_referenced(conn, ws, items, stored)
     conn.execute(
         text(
             """UPDATE ai_settings SET enabled = :enabled, remote_content_policy = :remote_content_policy,
@@ -317,7 +326,8 @@ def set_ai_settings(
                       routing_embedding = :embedding, routing_rerank = :rerank, updated_at = now()
                WHERE workspace_id = :ws"""
         ),
-        body.model_dump(include={"enabled", "remote_content_policy", "daily_budget", "output_locale"})
+        body.model_dump(include={"enabled", "remote_content_policy", "output_locale"})
+        | {"daily_budget": _decimal(body.daily_budget)}
         | body.routing.model_dump()
         | {"ws": ws},
     )
