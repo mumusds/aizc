@@ -18,14 +18,16 @@ section 2). Only the egress module calls this; policy has been decided before.
 The name is resolved once, every address is checked, and the connection goes to the checked addresses (each exactly as
 resolved, IPv6 scope included) in order until one accepts; no second lookup, so a rebinding name cannot swap the
 address. TLS still verifies the certificate against the name. Redirects are not followed and no proxy from the
-environment is used. Non-ASCII characters of the path are sent percent-encoded as UTF-8.
+environment is used. Non-ASCII characters of the path are sent percent-encoded as UTF-8; an address with an ASCII
+control character is refused before anything parses it (urlsplit would silently drop tabs and line breaks).
 
-`timeout` starts before the lookup. The system resolver is not interrupted, but the time it takes is gone. Every
-connection attempt and the TLS handshake take only what is left; nothing is written once it runs out; after the
-request is written, a timer shuts the socket down when it runs out, so a peer that trickles bytes cannot hold the
-caller longer.
+`timeout` starts before the lookup. The lookup runs on a small pool of resolver threads and the caller waits only for
+what is left (a late answer is dropped, never connected to); every connection attempt and the TLS handshake take
+only what is left; nothing is written once it runs out; after the request is written, a timer shuts the socket down
+when it runs out, so a peer that trickles bytes cannot hold the caller longer.
 """
 
+import concurrent.futures
 import contextlib
 import http.client
 import ipaddress
@@ -45,6 +47,9 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 MAX_REPLY = 8 * 1024 * 1024
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
+# Lookups that outlive their caller's deadline keep a thread until the system resolver gives up; the pool bounds how
+# many such threads there can be, and a caller whose lookup waits in the queue still gets its answer by its deadline.
+_RESOLVERS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="resolve")
 
 
 class Refused(Exception):
@@ -97,9 +102,14 @@ class Candidate:
     sockaddr: tuple[Any, ...]  # an IPv6 one carries its flow info and scope id
 
 
-def resolve(host: str, port: int) -> list[Candidate]:
+def resolve(host: str, port: int, end: float) -> list[Candidate]:
+    """The lookup's answers, or Unavailable("timed_out") once `end` (monotonic) passes; nothing is sent either way."""
+    lookup = _RESOLVERS.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+        infos = lookup.result(timeout=max(0.0, end - time.monotonic()))
+    except concurrent.futures.TimeoutError:
+        lookup.cancel()
+        raise Unavailable("timed_out") from None
     except (OSError, UnicodeError):
         raise Refused("unresolvable") from None
     # sockaddr[0] of an IPv6 link-local address may carry a %scope suffix; the scope id stays in sockaddr.
@@ -208,7 +218,8 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
             raise Refused("host_model_not_configured")
     elif target.location != "remote":
         raise Refused("not_a_direct_target")
-    if not path.startswith("/") or any(c in target.base_url + path for c in "?#\\"):
+    raw = target.base_url + path
+    if not path.startswith("/") or any(c in raw for c in "?#\\") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
         raise Refused("bad_url")
     try:
         parts = urlsplit(target.base_url.rstrip("/") + path)
@@ -238,7 +249,7 @@ def post_json(
     address it resolves to is not allowed, and Unavailable when the exchange fails."""
     end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
-    candidates = resolve(host, port)
+    candidates = resolve(host, port, end)
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))

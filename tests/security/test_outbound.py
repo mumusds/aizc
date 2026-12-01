@@ -394,16 +394,22 @@ def test_time_spent_connecting_is_not_given_again_to_the_next_address(
     assert len(local.requests) == 1
 
 
+LINK_LOCAL = [
+    (socket.AF_INET6, ("fe80::1", 8080, 0, 0)),
+    (socket.AF_INET6, ("fe80::1", 8080, 0, 2)),
+    (socket.AF_INET, ("169.254.10.10", 8080)),
+]
+
+
 @pytest.mark.parametrize("location", ["host", "remote"])
+@pytest.mark.parametrize(("family", "sockaddr"), LINK_LOCAL)
 def test_link_local_answers_are_never_connected_to(
-    location: str, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+    family: int, sockaddr: tuple[Any, ...], location: str, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2-03, R3-01: the same link-local address can exist on several interfaces, so none is connected to, with or
-    without a scope id: not for a host entry whose host_networks covers fe80::/10, not for a recording endpoint listed
-    by that address and port."""
-    answers = [
-        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("fe80::1", 8080, 0, scope)) for scope in (0, 2)
-    ]
+    """R2-03, R3-01, R4-03: the same link-local address can exist on several interfaces, so none is connected to,
+    one answer at a time, with or without a scope id, IPv4 or IPv6: not for a host entry whose host_networks covers
+    it, not for a recording endpoint listed by that address and port."""
+    answers = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
     tried: list[Any] = []
 
@@ -414,11 +420,11 @@ def test_link_local_answers_are_never_connected_to(
 
     monkeypatch.setattr(socket, "socket", Recording)
     url = "http://models.internal:8080/v1"
-    endpoint = RecordingEndpoint(ip="fe80::1", port=8080)  # type: ignore[arg-type]
+    endpoint = RecordingEndpoint(ip=sockaddr[0], port=8080)
     cfg = config(
         offline_config,
         host_models=(host_model(url),),
-        host_networks=(IPv6Network("fe80::/10"),),
+        host_networks=(IPv6Network("fe80::/10"), IPv4Network("169.254.0.0/16")),
         egress_test_allow=(endpoint,),
     )
     with pytest.raises(Refused, match="address_not_allowed"):
@@ -472,3 +478,55 @@ def test_a_path_with_non_ascii_characters_is_sent_percent_encoded(
     for base in (f"http://127.0.0.1:{endpoint.port}/模型", f"http://127.0.0.1:{endpoint.port}/%E6%A8%A1%E5%9E%8B"):
         post(cfg, target(base, "remote"))
     assert [path for path, _ in endpoint.requests] == ["/%E6%A8%A1%E5%9E%8B/chat/completions"] * 2
+
+
+@pytest.mark.parametrize(
+    ("base_url", "path"),
+    [
+        ("http://127.0.0.1:{port}/v\n1", "/chat/completions"),
+        ("http://127.0.\t0.1:{port}/v1", "/chat/completions"),
+        ("http://127.0.0.1:{port}/v1", "/chat\r/completions"),
+        ("http://127.0.0.1:{port}/v1\x7f", "/chat/completions"),
+    ],
+)
+def test_control_characters_are_refused_before_anything_parses_the_address(
+    base_url: str,
+    path: str,
+    offline_config: AppConfig,
+    recorders: Callable[..., Recorder],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-01: urlsplit would drop tabs and line breaks and leave an address that passes; the raw text is checked."""
+    endpoint = recorders()
+    lookups: list[Any] = []
+
+    def lookup(*args: Any, **kwargs: Any) -> list[Any]:
+        lookups.append(args)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    with pytest.raises(Refused, match="bad_url"):
+        outbound.post_json(cfg, target(base_url.format(port=endpoint.port), "remote"), path, PAYLOAD, timeout=5)
+    assert (lookups, endpoint.requests) == ([], [])
+
+
+def test_a_slow_lookup_ends_the_call_at_its_deadline_and_its_late_answer_is_dropped(
+    offline_config: AppConfig, recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-02: the lookup is bounded by the same deadline; the answer that comes after it connects to nothing."""
+    endpoint = recorders()
+    answered = threading.Event()
+
+    def slow(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        time.sleep(1.5)
+        answered.set()
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    cfg = config(offline_config, egress_test_allow=allow(endpoint))
+    started = time.monotonic()
+    with pytest.raises(Unavailable, match="timed_out"):
+        outbound.post_json(cfg, target(f"http://slow.test:{endpoint.port}/v1", "remote"), "/x", PAYLOAD, timeout=0.3)
+    assert time.monotonic() - started < 1.0
+    assert answered.wait(5) and endpoint.requests == []
