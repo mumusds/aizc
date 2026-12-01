@@ -123,17 +123,23 @@ RemoteContentPolicy = Literal["disabled", "public_only", "explicit_per_resource"
 OutputLocale = Annotated[Literal["zh-CN", "en", None], Field(json_schema_extra={"type": ["string", "null"]})]
 
 
-def _stored_exactly(value: float | None) -> float | None:
-    """PostgreSQL turns a float8 parameter into numeric with 15 significant digits, so a budget with more would come
-    back changed: refuse it instead (RFC 8259 section 9 lets an implementation limit the precision of numbers)."""
-    if value is not None and float(f"{value:.15g}") != value:
-        raise ValueError("at most 15 significant digits")
-    return value
+BUDGET_MAX = 1_000_000
+
+
+def _amount(value: float | None) -> float | None:
+    """ADR-030: a daily budget is an amount of at most two decimals. JSON numbers arrive as IEEE 754 doubles (RFC 8259
+    section 6), so the double must be the one nearest to such an amount; with at most 9 significant digits it then
+    round-trips exactly. Negative zero is 0."""
+    if value is None:
+        return None
+    if round(value, 2) != value:
+        raise ValueError("at most two decimal places")
+    return value + 0.0  # -0.0 + 0.0 is 0.0
 
 
 # Strict: lax parsing would read "12" or true as a number. JSON parsing lets NaN and Infinity through, and
-# PostgreSQL's numeric would store NaN despite CHECK (>= 0).
-Budget = Annotated[StrictFloat | None, Field(ge=0, allow_inf_nan=False), AfterValidator(_stored_exactly)]
+# PostgreSQL's numeric would store NaN despite its CHECK.
+Budget = Annotated[StrictFloat | None, Field(ge=0, le=BUDGET_MAX, allow_inf_nan=False), AfterValidator(_amount)]
 
 
 class Routing(Body):

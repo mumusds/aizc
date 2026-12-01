@@ -141,6 +141,10 @@ def test_enums_match_between_contracts():
     assert S['UsageMetric']['properties']['metric']['enum'] == E['usage_metrics']
     assert S['Preferences']['properties']['locale']['enum'] == E['locales']
     assert S['AISettings']['properties']['embedding_dimension']['const'] == E['limits']['embedding_dimension'] == 1024
+    # ADR-030：每日预算是金额，上限 1,000,000；读写两个模型用同一个定义，两位小数不用 multipleOf 表达
+    for name in ('AISettings', 'AISettingsWrite'):
+        budget = S[name]['properties']['daily_budget']
+        assert (budget['minimum'], budget['maximum'], 'multipleOf' in budget) == (0, 1000000, False)
     assert S['VaultItemWrite']['properties']['detected_kinds']['items']['enum'] == E['secret_kinds']
     # ADR-011：回答状态、令牌权限、正文来源三处枚举与唯一来源一致
     assert S['SearchAnswer']['properties']['status']['enum'] == E['answer_statuses']

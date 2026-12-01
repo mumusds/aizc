@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1621,6 +1622,407 @@ def test_drive_counts_failed_rounds_toward_no_progress(tmp_path):
     assert (out['reason'], out['rounds']) == ('no_progress', 5) and json.loads((root.parent / 'log/round-02.json').read_text())['progress']
 
 
+def fresh():
+    """每个用例自己的检查点结果，不消耗共用的 ALWAYS。"""
+    return checkpoints(*[cp('continue')] * 10)
+
+
+def commit_files(root, git, *names):
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(f'{name}\n', encoding='utf-8')
+    git('add', *names)
+    git('commit', '-q', '-m', f'work {" ".join(names)}')
+
+
+def test_drive_counts_new_commits_outside_the_state_file_as_progress(tmp_path):
+    """ADR-029：会话期间本地分支上多了改到状态文件以外的非合并提交，算进展，不论提交在哪个分支上。"""
+    root, git = drive_repo(tmp_path)  # 每轮都提交了代码，没动 last_verified_commit：跑满 5 轮，不因无进展停下
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 5,
+                                      during=lambda n: commit_files(root, git, f'backend/m{n}.py')), checkpoint=fresh(), rounds=5)
+    assert (out['reason'], out['rounds']) == ('rounds', 5)
+    record = json.loads((root.parent / 'log/round-02.json').read_text(encoding='utf-8'))
+    assert record['progress'] and record['new_work_files'] == ['backend/m2.py']
+    root, git = drive_repo(tmp_path / 'b')  # 提交在另开的工作分支上，会话结束时 HEAD 已切回原分支
+
+    def on_branch(n):
+        git('switch', '-q', '-c', f'agent/t{n}')
+        commit_files(root, git, f'tests/t{n}.py')
+        git('switch', '-q', '-')
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 4, during=on_branch), checkpoint=fresh(), rounds=4)
+    assert (out['reason'], out['rounds']) == ('rounds', 4)
+    root, git = drive_repo(tmp_path / 'c')  # 中文与换行的路径原样记录，不经 git 的引号转义（R1-04）
+    odd = 'docs/方案 对比\n.md'
+    run_drive(root, FakeSession(root, git, [(0, None, False)], during=lambda n: commit_files(root, git, odd)),
+              checkpoint=fresh(), rounds=1)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert record['progress'] and record['new_work_files'] == [odd]
+
+
+@pytest.mark.parametrize('case', ['state_only', 'merge_local', 'merge_remote', 'merge_tag', 'uncommitted'])
+def test_drive_does_not_count_routine_commits_merges_or_uncommitted_changes(tmp_path, case):
+    """ADR-029：只提交状态文件、只把会话前已有的提交合并进来（不论它当时由本地分支、远端跟踪分支还是附注标签引用，
+    R1-02）、改了没提交，都不算进展，照样连续 3 轮后停下。"""
+    root, git = drive_repo(tmp_path)
+    for branch, name in (('agent/old', 'backend/old.py'), ('topic', 'backend/remote.py'), ('tagged', 'backend/tag.py')):
+        git('switch', '-q', '-c', branch)
+        commit_files(root, git, name)
+        git('switch', '-q', '-')
+    git('update-ref', 'refs/remotes/origin/topic', 'topic')  # 只剩远端跟踪分支引用它
+    git('tag', '-a', '-m', 'v1', 'v1', 'tagged')  # 只剩附注标签引用它
+    git('branch', '-q', '-D', 'topic', 'tagged')
+    merge = lambda ref: lambda n: n == 1 and git('merge', '--no-ff', '-q', '-m', f'merge {ref}', ref)
+    during = {
+        'state_only': lambda n: git('commit', '-q', '-am', f'state {n}'),
+        'merge_local': merge('agent/old'), 'merge_remote': merge('origin/topic'), 'merge_tag': merge('v1'),
+        'uncommitted': lambda n: (root / f'backend/u{n}.py').parent.mkdir(exist_ok=True) or
+                                 (root / f'backend/u{n}.py').write_text('x\n', encoding='utf-8'),
+    }[case]
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 5, during=during), checkpoint=fresh())
+    assert (out['reason'], out['rounds']) == ('no_progress', 3) and '新提交' in out['detail']
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert record['new_work_files'] == [] and not record['progress']
+
+
+def test_new_work_is_unknown_when_a_snapshot_is_incomplete(tmp_path, monkeypatch):
+    """R1-01：会话前列不出引用时不当成空集合：其他分支上原有的提交不能算成本轮的新提交；查不了按没有新提交处理。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'agent/old')
+    commit_files(root, git, 'backend/old.py')
+    git('switch', '-q', '-')
+    real, calls = drive.git_out, []
+
+    def flaky(root_, deadline, *args, **kw):  # 只有会话前的那一次 for-each-ref 失败
+        calls.append(args[0])
+        return None if args[0] == 'for-each-ref' and calls.count('for-each-ref') == 1 else real(root_, deadline, *args, **kw)
+    monkeypatch.setattr(drive, 'git_out', flaky)
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)]), checkpoint=fresh(), rounds=1)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert out['rounds'] == 1 and record['before']['known'] is None and record['after']['tips'] is not None
+    assert record['new_work_files'] is None and not record['progress']
+    monkeypatch.setattr(drive, 'git_out', real)
+    after = drive.snapshot(root, drive.monotonic() + 20)
+    assert drive.new_work(root, {'known': ['0' * 40]}, after, drive.monotonic() + 20) is None  # 记录的提交已不存在
+    assert not drive.made_progress(after, after, None)
+
+
+def one_round(root, git, during):
+    """跑一轮会话（期间执行 during），返回这一轮的记录。"""
+    run_drive(root, FakeSession(root, git, [(0, None, False)], during=during), checkpoint=fresh(), rounds=1)
+    return json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+
+
+def test_new_work_lists_both_sides_of_a_rename(tmp_path):
+    """R2-02：重命名拆成删与增：原路径照样记录；把别的文件改名成状态文件不能藏起原路径。"""
+    root, git = drive_repo(tmp_path)
+    commit_files(root, git, 'backend/a.py')
+    record = one_round(root, git, lambda n: git('mv', 'backend/a.py', 'backend/b.py') or git('commit', '-q', '-m', 'mv'))
+    assert record['progress'] and record['new_work_files'] == ['backend/a.py', 'backend/b.py']
+    root, git = drive_repo(tmp_path / 'b')
+    (root / 'notes').mkdir()
+    shutil.copy(root / '.ai/state.json', root / 'notes/state.bak')
+    git('add', 'notes/state.bak')
+    git('commit', '-q', '-m', 'backup')
+
+    def swap(n):
+        git('rm', '-q', '-f', '.ai/state.json')
+        git('commit', '-q', '-m', 'drop state')
+        git('mv', 'notes/state.bak', '.ai/state.json')
+        git('commit', '-q', '-m', 'restore state')
+    record = one_round(root, git, swap)
+    assert record['progress'] and record['new_work_files'] == ['notes/state.bak']
+
+
+def test_new_work_counts_a_root_commit_whatever_the_git_config(tmp_path):
+    """R2-03：用户关掉 log.showRoot，新孤立分支上的根提交照样列出文件。"""
+    root, git = drive_repo(tmp_path)
+    git('config', 'log.showRoot', 'false')
+    home = git('rev-parse', '--abbrev-ref', 'HEAD')
+
+    def orphan(n):
+        git('checkout', '-q', '--orphan', 'lone')
+        git('read-tree', '--empty')
+        commit_files(root, git, 'lone/only.py')
+        git('checkout', '-q', '-f', home)
+    record = one_round(root, git, orphan)
+    assert record['progress'] and record['new_work_files'] == ['lone/only.py']
+
+
+def test_new_work_keeps_non_utf8_paths_distinct(tmp_path):
+    """R2-04：非 UTF-8 的路径按原始字节去重，记成 bytes_hex；与字面上是“\xff”四个字符的路径不会并成一条。"""
+    root, git = drive_repo(tmp_path)
+    raw, literal = b'docs/\xff', 'docs/\\xff'
+
+    def odd(n):
+        (root / 'docs').mkdir()
+        with open(os.path.join(os.fsencode(root), raw), 'wb') as fh:
+            fh.write(b'x\n')
+        (root / literal).write_text('y\n', encoding='utf-8')
+        git('add', 'docs')
+        git('commit', '-q', '-m', 'odd names')
+    record = one_round(root, git, odd)
+    assert record['progress'] and record['new_work_files'] == [literal, {'bytes_hex': b'docs/\xff'.hex()}]
+
+
+def test_new_work_candidates_are_local_branches_and_head_only(tmp_path):
+    """R2-05：会话后只由新的远端跟踪引用够得到的提交（如 fetch 取来的）不算；只由分离 HEAD 够得到的新提交算。"""
+    root, git = drive_repo(tmp_path)
+
+    def fetched(n):
+        git('switch', '-q', '-c', 'tmp')
+        commit_files(root, git, 'backend/fetched.py')
+        git('update-ref', 'refs/remotes/origin/new', 'tmp')
+        git('switch', '-q', '-')
+        git('branch', '-q', '-D', 'tmp')
+    record = one_round(root, git, fetched)
+    assert record['new_work_files'] == [] and not record['progress']
+    root, git = drive_repo(tmp_path / 'b')
+    record = one_round(root, git, lambda n: git('switch', '-q', '--detach') or commit_files(root, git, 'backend/detached.py'))
+    assert record['progress'] and record['new_work_files'] == ['backend/detached.py']
+
+
+def test_a_ref_git_skips_with_a_warning_makes_the_snapshot_unknown(tmp_path):
+    """R2-01：for-each-ref 跳过读不了的引用时退出码仍是 0、只在 stderr 警告：这份引用不能当成完整基线，
+    其他分支上原有的提交不能算成本轮的新提交。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'agent/old')
+    commit_files(root, git, 'backend/old.py')
+    git('switch', '-q', '-')
+    broken = root / '.git/refs/heads/broken'
+    broken.write_text('nonsense\n', encoding='utf-8')
+    assert drive.snapshot(root, drive.monotonic() + 20)['known'] is None
+    record = one_round(root, git, lambda n: broken.unlink())
+    assert record['before']['known'] is None and record['after']['tips'] is not None
+    assert record['new_work_files'] is None and not record['progress']
+    assert drive.read_refs(b'abc refs/heads/x\n') is None  # 格式不合格的行使整份作废
+
+
+def test_drive_skips_the_new_work_query_once_a_stop_took_effect(tmp_path, monkeypatch):
+    """R1-03：会话已被叫停时不再查新增的提交，记录写不可用（None），尽快写出停下的结论。"""
+    root, git = drive_repo(tmp_path)
+    real, calls = drive.git_out, []
+    monkeypatch.setattr(drive, 'git_out', lambda r, d, *args, **kw: calls.append(args[0]) or real(r, d, *args, **kw))
+    out = run_drive(root, lambda r, timeout_s, max_turns, prefix, stop_requested: {
+        'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': 'manual', 'subtype': None}, checkpoint=fresh())
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert out['reason'] == 'manual' and record['new_work_files'] is None and 'log' not in calls
+    assert calls.count('for-each-ref') == 2  # 会话前后的快照照常记录
+
+
+def slow_git(tmp_path, monkeypatch, delay, only=''):
+    """把驱动的 git 换成替身：子命令在 only（空格分隔，为空则每条都算）里时，先派生一个 sleep 等 delay 秒，再执行真 git。
+    返回读取调用记录（子命令名）的函数；派生的 sleep 进程号写在 tmp_path / 'git-children'。"""
+    log, pids, script = tmp_path / 'git-calls.log', tmp_path / 'git-children', tmp_path / 'slowgit'
+    script.write_text(f'#!/bin/sh\necho "$1" >> "{log}"\n'
+                      f'case " {only} " in "  "|*" $1 "*) sleep {delay} & echo $! >> "{pids}"; wait $!;; esac\n'
+                      'exec git "$@"\n', encoding='utf-8')
+    script.chmod(0o755)
+    monkeypatch.setattr(drive, 'GIT', str(script))
+    return lambda: log.read_text(encoding='utf-8').split() if log.exists() else []
+
+
+def gone(pid, within=2.0):
+    """进程已经不在（或只剩等待回收的僵尸）。"""
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1].startswith('Z'):
+                return True
+        except (FileNotFoundError, IndexError):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_post_session_git_queries_share_one_deadline(tmp_path, monkeypatch):
+    """R1-03：会话之后的快照与新增提交的查询共用 SNAPSHOT_TIMEOUT_S，不是每条命令各占一份；时间用完就终止并不再运行 git。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    calls = slow_git(tmp_path, monkeypatch, 1.5)
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 2.5)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert time.monotonic() - t0 < 3.5 and calls() == ['rev-parse', 'for-each-ref']  # 第二条在截止时间被终止
+    assert after['tips'] is None and work is None and seen_stop is None
+    monkeypatch.undo()
+    root, git = drive_repo(tmp_path / 'b')  # 收口复核 F5：快照用掉 1.2 秒后完成，git log 只拿到剩下的 0.8 秒，到点被终止
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    calls = slow_git(tmp_path / 'b', monkeypatch, 1.2, only='rev-parse log')
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 2.0)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert time.monotonic() - t0 < 2.6 and calls() == ['rev-parse', 'for-each-ref', 'cat-file', 'log']
+    assert after['tips'] is not None and work is None and seen_stop is None  # 各拿一份 2 秒的话 log 会跑完
+
+
+def test_post_session_git_queries_stop_within_a_poll_when_stopped(tmp_path, monkeypatch):
+    """R3-02：快照期间人叫停或驱动收到信号，正在运行的 git 在 POLL_S 内整组终止（同组的子进程也不留下，收口复核 F3），
+    不再运行后面的查询，返回叫停原因；驱动按叫停处理，STOP 随后被删也不再开一轮。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    calls = slow_git(tmp_path, monkeypatch, 30)
+    t0 = time.monotonic()
+    after, work, seen_stop = drive.observe(root, before, lambda: 'manual' if time.monotonic() - t0 > 0.5 else None)
+    assert time.monotonic() - t0 < 2.5 and calls() == ['rev-parse']
+    assert (seen_stop, work, after['tips']) == ('manual', None, None)
+    children = (tmp_path / 'git-children').read_text(encoding='utf-8').split()
+    assert children and all(gone(int(pid)) for pid in children)
+    monkeypatch.undo()
+    root, git = drive_repo(tmp_path / 'b')
+    stop_file = root / drive.RUNTIME / 'STOP'
+
+    def stop_at_end(n):  # 会话正常结束的那一刻人放了 STOP
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text('', encoding='utf-8')
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 3, during=stop_at_end), checkpoint=fresh())
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert (out['reason'], out['rounds'], record['stopped'], record['new_work_files']) == ('manual', 1, 'manual', None)
+
+
+def test_drive_opens_the_next_round_when_a_post_session_query_runs_out_of_time(tmp_path, monkeypatch):
+    """再复核 F2：查询到点只让这一轮的新增提交按查不了处理，不算叫停，驱动照常开下一轮。"""
+    root, git = drive_repo(tmp_path)
+    calls = slow_git(tmp_path, monkeypatch, 3, only='log')
+    monkeypatch.setattr(drive, 'SNAPSHOT_TIMEOUT_S', 1.5)
+    session = FakeSession(root, git, [(0, None, False)] * 2, during=lambda n: commit_files(root, git, f'backend/m{n}.py'))
+    out = run_drive(root, session, checkpoint=fresh(), rounds=2)
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert (out['reason'], out['rounds'], len(session.calls)) == ('rounds', 2, 2) and calls().count('log') == 2
+    assert (record['stopped'], record['new_work_files'], record['progress']) == (None, None, False)
+
+
+def fake_sign_head(root, git):
+    """把 HEAD 换成带 OpenPGP 签名头的同一提交。签名是假的，不需要密钥：git 显示签名时照样启动 gpg.program 去验证。
+    与 git_repo 一样屏蔽全局与系统配置（宿主的钩子不参与）；要原样的字节，读写对象不经 git()，引用照样经 git() 更新。"""
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+    raw = subprocess.run(['git', 'cat-file', 'commit', 'HEAD'], cwd=root, env=env, check=True, capture_output=True).stdout
+    header, message = raw.split(b'\n\n', 1)
+    sig = (b'gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmAAAAAACgkQAAAAAAAAAAA=\n'
+           b' =AAAA\n -----END PGP SIGNATURE-----')
+    signed = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=root, env=env, check=True,
+                            capture_output=True, input=header + b'\n' + sig + b'\n\n' + message).stdout.decode().strip()
+    git('update-ref', 'HEAD', signed)
+
+
+def started_programs(trace):
+    """GIT_TRACE 里 git 启动的子进程（run_command 行的第一个参数）。git 给含空格等字符的参数加单引号，按 shell 规则解析。"""
+    return [shlex.split(line.split('run_command: ', 1)[1])[0]
+            for line in trace.read_text(encoding='utf-8').splitlines() if 'run_command: ' in line]
+
+
+def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
+    """再复核 F1：整组终止只管到 git 运行期间还在它进程组里的进程，所以驱动的四种只读查询不能派生子进程。
+    打开容易让 git 派生进程的配置，用 GIT_TRACE 核对会话之后的快照与新增提交查询：没有 run_command 与 start_command。
+    新提交带签名、gpg.program 是替身：正对照里去掉 --no-show-signature，git log 就会启动替身（复核 RC-01）。"""
+    root, git = drive_repo(tmp_path)
+    before = drive.snapshot(root, drive.monotonic() + 20)
+    commit_files(root, git, 'backend/m1.py')
+    fake_sign_head(root, git)
+    verifier = tmp_path / 'fake-gpg'
+    verifier.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+    verifier.chmod(0o755)
+    for key, value in (('core.fsmonitor', 'true'), ('gc.auto', '1'), ('maintenance.auto', 'true'),
+                       ('log.showSignature', 'true'), ('gpg.program', str(verifier)), ('core.pager', 'cat'),
+                       ('color.ui', 'always')):
+        git('config', key, value)
+    trace = tmp_path / 'git-trace.log'
+    monkeypatch.setenv('GIT_TRACE', str(trace))
+    after, work, seen_stop = drive.observe(root, before, lambda: None)
+    assert (work, seen_stop) == (['backend/m1.py'], None) and after['tips'] is not None
+    text = trace.read_text(encoding='utf-8')
+    assert all(f'built-in: git {name}' in text for name in ('rev-parse', 'for-each-ref', 'cat-file', 'log'))
+    assert 'run_command:' not in text and 'start_command:' not in text
+    control = tmp_path / 'git-trace-control.log'  # 正对照：同一个提交，去掉 --no-show-signature
+    monkeypatch.setenv('GIT_TRACE', str(control))
+    args = tuple(a for a in drive.LOG_ARGS if a != '--no-show-signature')
+    drive.git_out(root, drive.monotonic() + 20, *args, stdin=b'HEAD\n^HEAD~1\n')
+    assert str(verifier) in started_programs(control)
+
+
+def test_drive_halts_on_a_stop_seen_during_the_snapshot_before_a_session(tmp_path, monkeypatch):
+    """收口复核 F1：会话前的快照期间看到 STOP，即使 STOP 随后被删，也不开会话。"""
+    root, git = drive_repo(tmp_path)
+    stop_file, real, state = root / drive.RUNTIME / 'STOP', drive.git_out, {'done': False}
+
+    def stop_once(root_, deadline, *args, **kw):  # STOP 只在会话前快照的第一条 git 命令期间存在
+        if state['done']:
+            return real(root_, deadline, *args, **kw)
+        state['done'] = True
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text('', encoding='utf-8')
+        try:
+            return real(root_, deadline, *args, **kw)
+        finally:
+            stop_file.unlink()
+    monkeypatch.setattr(drive, 'git_out', stop_once)
+    session = FakeSession(root, git, [(0, None, True)] * 2)
+    out = run_drive(root, session, checkpoint=fresh())
+    assert (out['reason'], out['rounds'], session.calls) == ('manual', 0, [])
+
+
+def test_snapshot_accepts_refs_to_blobs_and_trees(tmp_path):
+    """收口复核 F2：轻量标签可以直接指向 blob 或 tree；这样的引用不能让每轮的快照都作废。"""
+    root, git = drive_repo(tmp_path)
+    git('tag', 'a-blob', git('rev-parse', 'HEAD:.ai/state.json'))
+    git('tag', 'a-tree', git('rev-parse', 'HEAD^{tree}'))
+    record = one_round(root, git, lambda n: commit_files(root, git, 'backend/m1.py'))
+    assert record['before']['known'] is not None and record['progress'] and record['new_work_files'] == ['backend/m1.py']
+
+
+@pytest.mark.parametrize('raw', [b'\n', b'\n' + b'a' * 40 + b' refs/heads/x\n', b'a' * 40 + b' refs/heads/x\n\n',
+                                 b'a' * 40 + b' refs/heads/x\n\n' + b'b' * 40 + b' refs/tags/y\n',
+                                 b'a' * 40 + b' refs/heads/x'])
+def test_read_refs_rejects_blank_lines_and_a_missing_final_newline(raw):
+    """收口复核 F4：开头、中间、多出来的空行，以及缺了末尾换行的输出，都让整份引用作废；没有输出表示没有引用。"""
+    assert drive.read_refs(raw) is None
+    assert drive.read_refs(b'') == [] and drive.read_refs(b'a' * 40 + b' refs/heads/x\n') == [('a' * 40, b'refs/heads/x')]
+
+
+def test_new_work_is_unknown_when_a_ref_points_at_a_missing_object(tmp_path):
+    """R3-01：会话后新出现的引用指向对象库里没有的对象，快照作废，即使本地确有新提交也按没有新提交处理。"""
+    root, git = drive_repo(tmp_path)
+
+    def ghost(n):
+        commit_files(root, git, 'backend/real.py')
+        (root / '.git/refs/remotes/origin').mkdir(parents=True, exist_ok=True)
+        (root / '.git/refs/remotes/origin/ghost').write_text('1' * 40 + '\n', encoding='utf-8')
+    record = one_round(root, git, ghost)
+    assert record['after']['tips'] is None and record['new_work_files'] is None and not record['progress']
+
+
+def test_snapshot_reads_ref_names_with_unicode_line_separators(tmp_path):
+    """R3-03：合法的引用名可以含 U+2028、U+0085，不能把它当成记录边界、让整份快照作废。"""
+    root, git = drive_repo(tmp_path)
+    git('tag', 'v\u2028x')
+    git('tag', 'w\u0085y')
+    record = one_round(root, git, lambda n: commit_files(root, git, 'backend/m1.py'))
+    assert record['before']['known'] is not None and record['progress'] and record['new_work_files'] == ['backend/m1.py']
+
+
+def test_new_work_baseline_covers_every_ref_before_the_session(tmp_path):
+    """R3-04：会话前只由其他命名空间的引用（如 refs/prefetch、自定义引用）持有的提交，会话里进了本地分支也不算新提交。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'tmp')
+    commit_files(root, git, 'backend/kept.py')
+    git('update-ref', 'refs/prefetch/remotes/origin/main', 'tmp')
+    git('switch', '-q', '-')
+    git('branch', '-q', '-D', 'tmp')
+    record = one_round(root, git, lambda n: git('switch', '-q', '-c', 'agent/x', 'refs/prefetch/remotes/origin/main'))
+    assert record['new_work_files'] == [] and not record['progress']
+
+
+def test_new_work_sees_every_commit_of_the_session_not_just_the_last(tmp_path):
+    """R3-05：先提交代码、最后只提交迭代号的状态文件（常见的收尾），代码那次提交照样算进展。"""
+    root, git = drive_repo(tmp_path)
+
+    def code_then_state(n):
+        commit_files(root, git, 'backend/code.py')
+        write_state(root, iteration=99)
+        git('commit', '-q', '-am', 'state only')
+    record = one_round(root, git, code_then_state)
+    assert record['progress'] and record['new_work_files'] == ['backend/code.py']
+
+
 def test_drive_stops_when_the_same_blocker_repeats_without_progress(tmp_path):
     """同一受阻项在没有进展的轮次里连续出现，次数取自预算；其他任务有进展时不停（受阻的任务记为 BLOCKED，转做别的）。"""
     blocker = [{'task': 'T018', 'reason': '缺授权', 'needs': '人'}]
@@ -1657,7 +2059,7 @@ def test_drive_passes_the_turn_budget_to_each_session(tmp_path, monkeypatch):
     root, git = drive_repo(tmp_path, max_iterations_per_session=7)
     session = FakeSession(root, git, [(0, None, True)])
     run_drive(root, session, rounds=1)
-    assert session.calls[0]['max_turns'] == 7
+    assert session.calls[0]['max_turns'] == 7 * 25  # 一个迭代是一整轮开发循环，给 25 步（ADR-029）
     seen = {}
     monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix, stop, tag, record: seen.update(cmd=cmd, timeout=timeout, tag=tag) or
                         {'exit_code': 0, 'timed_out': False, 'reaped': True, 'stopped': None})
@@ -1695,7 +2097,7 @@ def test_drive_uses_only_the_budget_the_checkpoint_verified(tmp_path):
     digest = approvals.digest_of(approvals.authority(approvals.disk_reader(root)))
     session = FakeSession(root, git, [(0, None, True)])
     run_drive(root, session, checkpoint=checkpoints(cp('continue', digest=digest)), budget=drive.verified_budget, rounds=1)
-    assert session.calls[0]['max_turns'] == 9
+    assert session.calls[0]['max_turns'] == 9 * 25
 
     def swapped(r, timeout, *a):
         (root / '.ai/budget.json').write_text(json.dumps({**DRIVE_BUDGET, 'max_iterations_per_session': 400}), encoding='utf-8')
@@ -1729,7 +2131,7 @@ def test_drive_rereads_the_budget_after_each_checkpoint(tmp_path):
     session = FakeSession(root, git, [(0, None, True)] * 2, during=lambda n: (root / '.ai/budget.json').write_text(
         json.dumps({**DRIVE_BUDGET, 'max_iterations_per_session': 7}), encoding='utf-8'))
     run_drive(root, session, rounds=2)
-    assert [c['max_turns'] for c in session.calls] == [40, 7]
+    assert [c['max_turns'] for c in session.calls] == [40 * 25, 7 * 25]
 
 
 def test_drive_tightened_budget_shortens_backoff_before_the_next_checkpoint(tmp_path):
