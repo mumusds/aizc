@@ -96,6 +96,10 @@ def test_the_resource_setting_wins_over_preferences_and_defaults(
     got = effective(engine, account, note, article)
     assert got[note] == Effective("remote_allowed", explicit=True, secret=False)
     assert got[article] == Effective("local_only", explicit=True, secret=False)
+    # R4-01: what the user set explicitly is not consent to send out unless it says remote_allowed
+    for mode in ("public_only", "explicit_per_resource"):
+        assert decide([got[note]], "remote", mode=mode) is None
+        assert decide([got[article]], "remote", mode=mode) == "policy_forbids_remote"
 
 
 def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
@@ -186,6 +190,7 @@ def test_remote_providers_are_allowed_only_once_the_instance_says_so(
 EXPLICIT = Effective("remote_allowed", explicit=True, secret=False)
 INHERITED = Effective("remote_allowed", explicit=False, secret=False)
 LOCAL = Effective("local_only", explicit=False, secret=False)
+EXPLICIT_LOCAL = Effective("local_only", explicit=True, secret=False)
 DISABLED = Effective("disabled", explicit=True, secret=False)
 SECRET = Effective("disabled", explicit=True, secret=True)
 
@@ -209,6 +214,8 @@ def decide(contents: list[Effective], location: str, role: str = "generation", *
         ("explicit_per_resource", [EXPLICIT], None),
         ("explicit_per_resource", [EXPLICIT, INHERITED], "policy_forbids_remote"),  # a default is not consent
         ("public_only", [EXPLICIT, LOCAL], "policy_forbids_remote"),
+        ("public_only", [EXPLICIT_LOCAL], "policy_forbids_remote"),  # R4-01: explicit is not remote_allowed
+        ("explicit_per_resource", [EXPLICIT_LOCAL], "policy_forbids_remote"),
         ("disabled", [EXPLICIT], "workspace_remote_disabled"),
         ("public_only", [EXPLICIT, DISABLED], "policy_disabled"),
     ],
