@@ -750,14 +750,19 @@ def test_a_chunked_reply_is_read_in_bounded_pieces(
 
 @pytest.mark.parametrize(
     ("size", "reason"),
-    [(b"-1", "connection_failed"), (b"-ffff", "connection_failed"), (b"7fffffffffffffff", "reply_too_large")],
+    [
+        (b"-1", "connection_failed"),
+        (b"-ffff", "connection_failed"),
+        (b"3e9", "reply_too_large"),  # MAX_REPLY + 1
+        (b"7fffffffffffffff", "reply_too_large"),
+    ],
 )
 def test_a_bad_chunk_size_ends_the_call_at_once_without_reading_on(
     size: bytes, reason: str, offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R8-01: http.client (CPython 3.12) takes a negative chunk size and then reads until the peer closes; the size is
-    refused before the chunk is read. The peer sends a burst and keeps the connection open, so reading on would last
-    until the deadline."""
+    refused before the chunk is read. The peer sends a burst after a negative size, and only the header after a
+    size above MAX_REPLY (R8-C02), then keeps the connection open: reading on would last until the deadline."""
     monkeypatch.setattr(outbound, "MAX_REPLY", 1000)
     listener = socket.create_server(("127.0.0.1", 0))
     port = listener.getsockname()[1]
@@ -767,7 +772,8 @@ def test_a_bad_chunk_size_ends_the_call_at_once_without_reading_on(
         peer, _ = listener.accept()
         with peer:
             peer.recv(65536)
-            peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n" + b"x" * 100_000)
+            burst = b"x" * 100_000 if size.startswith(b"-") else b""
+            peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n" + burst)
             done.wait(10)
 
     threading.Thread(target=serve, daemon=True).start()
