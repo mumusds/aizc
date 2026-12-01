@@ -8,7 +8,16 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictFloat, field_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    field_validator,
+)
 
 Scope = Literal[
     "ingest:write",
@@ -112,9 +121,19 @@ ModelRole = Literal["generation", "embedding", "rerank"]
 RemoteContentPolicy = Literal["disabled", "public_only", "explicit_per_resource"]
 # The contract writes this as type [string, null] with null among the enum values.
 OutputLocale = Annotated[Literal["zh-CN", "en", None], Field(json_schema_extra={"type": ["string", "null"]})]
+
+
+def _stored_exactly(value: float | None) -> float | None:
+    """PostgreSQL turns a float8 parameter into numeric with 15 significant digits, so a budget with more would come
+    back changed: refuse it instead (RFC 8259 section 9 lets an implementation limit the precision of numbers)."""
+    if value is not None and float(f"{value:.15g}") != value:
+        raise ValueError("at most 15 significant digits")
+    return value
+
+
 # Strict: lax parsing would read "12" or true as a number. JSON parsing lets NaN and Infinity through, and
 # PostgreSQL's numeric would store NaN despite CHECK (>= 0).
-Budget = Annotated[StrictFloat | None, Field(ge=0, allow_inf_nan=False)]
+Budget = Annotated[StrictFloat | None, Field(ge=0, allow_inf_nan=False), AfterValidator(_stored_exactly)]
 
 
 class Routing(Body):

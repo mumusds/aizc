@@ -494,6 +494,8 @@ def test_entries_of_another_workspace_can_be_neither_changed_nor_routed_to(
         ({"daily_budget": float("inf")}, "daily_budget"),
         ({"daily_budget": "12"}, "daily_budget"),
         ({"daily_budget": True}, "daily_budget"),
+        ({"daily_budget": 9007199254740993}, "daily_budget"),  # more than 15 significant digits
+        ({"daily_budget": 0.30000000000000004}, "daily_budget"),
         ({"enabled": "yes"}, "enabled"),
         ({"enabled": 1}, "enabled"),
         ({"providers": [REMOTE | {"enabled": "true"}]}, "providers.0.enabled"),
@@ -505,6 +507,15 @@ def test_switches_take_json_booleans_and_budgets_finite_non_negative_numbers(
     page, csrf = signed_in(ai_app, make_account())
     assert refused(put(page, csrf, settings(**changes)), contract) == [f"body.{field}"]
     assert page.get(AI).json() == settings()
+
+
+@pytest.mark.parametrize("budget", [1234567890123.45, 999999999999999, 0.1, 1e-7])
+def test_an_accepted_budget_reads_back_exactly(
+    budget: float, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    page, csrf = signed_in(ai_app, make_account())
+    assert put(page, csrf, settings(daily_budget=budget)).status_code == 200
+    assert contract.check("getAISettings", page.get(AI))["daily_budget"] == budget
 
 
 def test_concurrent_writes_of_a_workspace_queue_instead_of_merging_their_lists(
