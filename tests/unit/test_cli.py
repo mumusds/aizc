@@ -96,8 +96,8 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
     inside that write, and one that logs fails there with a reentrant write and never stops the worker (the timing
     behind a G2 failure under load); a signal taken with sigwait waits until the write is done."""
     read_end, write_end = os.pipe()
-    fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)
-    os.write(write_end, b"x" * 4096)  # full: the worker's first write blocks
+    size = fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)  # the kernel may round up to its page size
+    assert os.write(write_end, b"x" * size) == size  # full: the worker's first write blocks
     env = {k: v for k, v in os.environ.items() if k != "TECHVAULT_CONFIG_FILE"}
     proc = subprocess.Popen([sys.executable, "-m", "app.cli", "worker"], stderr=write_end, env=env)
     os.close(write_end)
