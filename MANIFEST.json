@@ -5,7 +5,7 @@
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14313979,
+  "total_bytes": 14317429,
   "files": [
     {
       "path": ".gitignore",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 8332,
-      "sha256": "eb3733eace103fc6f2a4019f0efbbdfb71703bfd1bfaa26a8f41321db82f2122"
+      "bytes": 8666,
+      "sha256": "a40ba9c831c90b90a465a25d841299c36419372b3d79e1f7f6ca49c4f67328a3"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 90712,
-      "sha256": "d9a7fd3a2829d88beaf9e709c6257588e78318a54a239f9b154c87226f48a82a"
+      "bytes": 92445,
+      "sha256": "491b054a2ad149ee5778f740f08dff0427d68d14464cf40939241695a2770be7"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 16702,
-      "sha256": "76b03a62e00f8a6204ebc1184292fa431ce9ae170ed0f08c60074b1def30579d"
+      "bytes": 16927,
+      "sha256": "57b5b21efd1a07907fba0536f88df561b1ce0c7ff8baabc07b52fcb17ab26e8a"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -779,8 +779,8 @@
     },
     {
       "path": "docs/34_MODEL_CONNECTOR.md",
-      "bytes": 7484,
-      "sha256": "f9656331832e762ea5c2b54ac86e09d88bb2cedf2fba66de540747b1829eabdc"
+      "bytes": 7752,
+      "sha256": "2092262080e87f2b04c3bffe0fe224a48c516a00851d03ae32455b223b63ddf4"
     },
     {
       "path": "docs/35_IMPORT_CLI.md",
@@ -1389,8 +1389,8 @@
     },
     {
       "path": "validation/test_database_live.py",
-      "bytes": 37046,
-      "sha256": "0cda6392839cc8e404e7c53b71a0bc808b49b999a3180c802aae12d3bf6d78f8"
+      "bytes": 37936,
+      "sha256": "4a2e307200b65aa9ca28c91d5fdbfd7ab6a03126245386a37808748ebab004bd"
     },
     {
       "path": "validation/test_design.py",

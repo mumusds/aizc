@@ -397,8 +397,18 @@ def test_ai_settings_default_closed_and_routing_stays_in_the_workspace(db):
         c.execute('UPDATE ai_settings SET routing_generation_public=%s WHERE workspace_id=%s', (other, a['ws']))
     with pytest.raises(psycopg.errors.CheckViolation):
         c.execute("UPDATE ai_settings SET remote_content_policy='everything' WHERE workspace_id=%s", (a['ws'],))
+    c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
+    # 阳性对照：应用角色在自己的工作区里能写能读（漏了访问策略时，强制行级安全会把自己的行也挡掉）
+    with As(db, ws=a['ws'], commit=True) as ca:
+        ca.execute("INSERT INTO ai_settings(workspace_id, enabled, remote_content_policy) VALUES (%s, true, 'public_only')", (a['ws'],))
+    with As(db, ws=a['ws']) as ca:
+        assert ca.execute('select enabled, remote_content_policy from ai_settings').fetchall() == [(True, 'public_only')]
     with As(db, ws=b['ws']) as cb:
         assert cb.execute('select count(*) from ai_settings').fetchone()[0] == 0
+        assert cb.execute("update ai_settings set remote_content_policy='disabled'").rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cb.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s)', (a['ws'],))
+    c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
 
 def test_reminder_import_and_usage_constraints(db):
     a = db['ids']['a']
