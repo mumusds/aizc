@@ -15,12 +15,15 @@
    停下时把检查点的结论原样写进 stop.json。
 3. 预算只用检查点核验过的版本：驱动读一次授权内容，摘要与检查点输出的 authority_digest 一致，才按其中的预算办；
    不一致就停。按它判断总时长 max_wall_clock_hours、无进展轮数 max_consecutive_no_progress_rounds、同一根因的失败
-   与同一受阻项的次数 max_same_root_cause_attempts、单轮会话的轮数 max_iterations_per_session。
-4. 启动一次会话：claude -p <恢复提示词> --permission-mode bypassPermissions --max-turns <max_iterations_per_session>
-   --output-format json。会话在自己的进程组里运行；超时、正常结束、人叫停或驱动收到终止信号时，整组终止并回收，
+   与同一受阻项的次数 max_same_root_cause_attempts、单个会话的迭代数 max_iterations_per_session。
+4. 启动一次会话：claude -p <恢复提示词> --permission-mode bypassPermissions
+   --max-turns <max_iterations_per_session × TURNS_PER_ITERATION> --output-format json。迭代是 goal.md 的一整轮
+   开发循环，不是一次工具调用（ADR-029）；单个会话实际受 --session-timeout-minutes 与总时长约束。会话在自己的进程组
+   里运行；超时、正常结束、人叫停或驱动收到终止信号时，整组终止并回收，
    下一轮不会与上一轮留下的进程同时改工作树。用完本轮的轮数（error_max_turns）是正常结束；非零退出、超时或启动
    失败算失败，根因是退出码加结果的 subtype，失败之间按指数退避。
-5. 进展看 .ai/state.json：last_verified_commit 变了，或 completed_tasks 多了任务。HEAD 与状态文件的摘要只作记录。
+5. 进展看三样（ADR-029）：.ai/state.json 的 last_verified_commit 变了；completed_tasks 多了任务；会话期间本地分支上
+   多了非合并提交，而且改到 .ai/state.json 以外的文件。只改状态文件、只合并已有的提交、没提交的改动都不算。
    受阻项（blockers 的 task 与 reason）在没有进展的轮次里重复出现才计数；其他任务有进展时，受阻的任务不让驱动停下
    （受阻的任务记为 BLOCKED，代理转做别的独立任务）。
 6. 记录写到 reports/runtime/drive/<运行编号>/（不入库）：round-NN.json（检查点结论、会话结果、前后的快照、所用预算），
@@ -60,6 +63,8 @@ SNAPSHOT_TIMEOUT_S = 20.0
 KILL_WAIT_S = 10.0
 POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
+TURNS_PER_ITERATION = 25  # 一个迭代（goal.md 的一整轮开发循环）给会话的工具调用步数（ADR-029）
+ROUTINE_FILES = frozenset({'.ai/state.json'})  # 只改这些文件的提交是例行更新，不算进展（R2-02、ADR-029）
 TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
@@ -93,7 +98,7 @@ def parse_budget(budget) -> Budget:
     if not math.isfinite(wall):
         raise ValueError('max_wall_clock_hours 换算成秒后不是有限数')
     return Budget(wall_clock_s=wall, no_progress_rounds=positive('max_consecutive_no_progress_rounds', (int,)),
-                  max_turns=positive('max_iterations_per_session', (int,)),
+                  max_turns=positive('max_iterations_per_session', (int,)) * TURNS_PER_ITERATION,
                   same_cause_attempts=positive('max_same_root_cause_attempts', (int,)))
 
 
@@ -122,14 +127,22 @@ def verified_budget(root: Path, digest: str | None) -> Budget:
     return parse_budget(auth.get('budget'))
 
 
-def snapshot(root: Path) -> dict:
-    """进展看 last_verified_commit 与 completed_tasks；HEAD 与状态文件的摘要只作记录（R2-02）。"""
+def git_out(root: Path, *args: str) -> str | None:
     try:
-        head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True, timeout=SNAPSHOT_TIMEOUT_S)
-        head_sha = head.stdout.strip() if head.returncode == 0 else None
-    except subprocess.TimeoutExpired:
-        head_sha = None
-    shot = {'head': head_sha, 'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
+        proc = subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, timeout=SNAPSHOT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def snapshot(root: Path) -> dict:
+    """进展看 last_verified_commit、completed_tasks 与本地分支上新增的提交（tips 是会话前后各分支与 HEAD 的提交，
+    ADR-029）；HEAD 与状态文件的摘要只作记录（R2-02）。"""
+    head = git_out(root, 'rev-parse', 'HEAD')
+    head_sha = head.strip() if head else None
+    tips = git_out(root, 'for-each-ref', '--format=%(objectname)', 'refs/heads')
+    shot = {'head': head_sha, 'tips': sorted(set((tips or '').split()) | ({head_sha} if head_sha else set())),
+            'state_sha256': None, 'last_verified_commit': None, 'completed_tasks': [], 'blockers': []}
     try:
         raw = (root / '.ai/state.json').read_bytes()
         shot['state_sha256'] = hashlib.sha256(raw).hexdigest()
@@ -146,9 +159,19 @@ def snapshot(root: Path) -> dict:
     return shot
 
 
-def made_progress(before: dict, after: dict) -> bool:
+def new_work(root: Path, before: dict, after: dict) -> list[str] | None:
+    """会话期间本地分支上新增的非合并提交改到的文件，例行文件除外（ADR-029）。查不了时返回 None，按没有新提交处理。"""
+    if not after['tips']:
+        return []
+    out = git_out(root, 'log', '--no-merges', '--format=', '--name-only', *after['tips'], '--not', *before['tips'], '--')
+    if out is None:
+        return None
+    return sorted({name for name in out.splitlines() if name and name not in ROUTINE_FILES})
+
+
+def made_progress(before: dict, after: dict, work: list[str] | None = None) -> bool:
     return ((after['last_verified_commit'] is not None and after['last_verified_commit'] != before['last_verified_commit'])
-            or bool(set(after['completed_tasks']) - set(before['completed_tasks'])))
+            or bool(set(after['completed_tasks']) - set(before['completed_tasks'])) or bool(work))
 
 
 def run_checkpoint(root: Path, timeout_s: float, stop_requested: Callable[[], str | None], prefix: Path) -> dict:
@@ -382,7 +405,8 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         if limits is None:
             return None
         if no_progress >= limits.no_progress_rounds:
-            return 'no_progress', f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变）', False
+            return 'no_progress', (f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变，'
+                                   '本地分支上也没有改到状态文件以外的新提交）'), False
         if failure and failure[1] >= limits.same_cause_attempts:
             return 'same_failure', f'会话因同一根因（{failure[0]}）连续失败 {failure[1]} 次', False
         if blocked and max(blocked.values()) >= limits.same_cause_attempts:
@@ -441,13 +465,14 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             t0 = clock()
             result = session(root, timeout, limits.max_turns, prefix, stop_requested)
             after = snapshot(root)
-            progress = made_progress(before, after)
+            work = new_work(root, before, after)
+            progress = made_progress(before, after, work)
             cause = None if result['stopped'] else failure_cause(result)
             failure = None if cause is None else (cause, failure[1] + 1 if failure and failure[0] == cause else 1)
             no_progress = 0 if progress else no_progress + 1
             blocked = {} if progress else {item: blocked.get(item, 0) + 1 for item in after['blockers']}
             record = {'round': rounds, 'checkpoint': {'decision': decision, 'reason': reason}, **result,
-                      'failure_cause': cause, 'progress': progress, 'duration_s': round(clock() - t0, 3),
+                      'failure_cause': cause, 'progress': progress, 'new_work_files': work, 'duration_s': round(clock() - t0, 3),
                       'session_timeout_s': timeout, 'budget': asdict(limits), 'before': before, 'after': after,
                       'finished_at': now()}
             prefix.with_suffix('.json').write_text(json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

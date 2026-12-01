@@ -583,3 +583,28 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **迁移方式。** 改 `database/001_initial.sql`（新表与行级安全）；产品还没有发布，没有既有数据。
 
 **影响的文件。** `backend/app/migrate.py`（注释里的表数）、`database/001_initial.sql`、`database/README.md`、`docs/06_DATABASE.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`docs/34_MODEL_CONNECTOR.md`、`README.md`、`START_HERE.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_drift.py`、`MANIFEST.json`。新增一张表 `ai_settings`；不新增接口、命令、类型、枚举值。
+
+## ADR-029｜驱动：会话的步数上限与进展判断｜接受
+
+**背景。** 2026-12-01 驱动第一次正式运行（`reports/runtime/drive/20261201T113606Z-1688165/`），暴露 ADR-027 的两处设定与 goal.md 对不上：
+
+- 第 1 轮会话 9 分钟就用完了 `--max-turns 40`（41 步，`error_max_turns`），没有提交。ADR-027 把 `max_iterations_per_session` 直接当成工具调用的步数，可 goal.md 说的是“每个会话最多 40 个有实质产出的迭代”：一个迭代是一整轮开发循环（读状态、选任务、读规格、写测试、实现、跑测试、提交、自检），要几十步。40 步连规格都读不完，下一个会话又要从头再读。
+- 第 2 轮提交了 T018 第 2 片，跑完了第 1 轮 Codex 审核。但 `last_verified_commit` 与 `completed_tasks` 只在任务验收通过时才变；一个任务要分几片、跨几个会话，驱动会把在做实事的轮次记成“没有进展”，连续 3 轮就停。
+
+**决定。**
+
+1. 传给会话的 `--max-turns` 等于 `max_iterations_per_session` × 25（`scripts/drive.py` 的 `TURNS_PER_ITERATION`）。预算文件的值与含义都不变，仍是迭代数。默认 40 个迭代即 1000 步，这只是兜住失控循环的上限；实际限制单个会话的是单轮时长（默认 120 分钟）与总时长 `max_wall_clock_hours`。
+2. 进展多一条：会话期间本地分支（`refs/heads` 与 HEAD）上多了非合并提交，而且改到 `.ai/state.json` 以外的文件。会话前后各记一次分支的提交（快照里的 `tips`），用 `git log --no-merges --name-only <会话后> --not <会话前>` 取新增提交改到的文件，写进每轮记录的 `new_work_files`。以下都不算进展：只改状态文件（例行的迭代号更新，R2-02）、只把已有的提交合并进来、改了没提交。查不了（git 出错或超时、记录的提交已经不在）时，按没有新提交处理。
+3. 其余停止条件不变：受阻项、同一根因、总时长、STOP 文件与终止信号。
+
+**代价。** 单个会话变长，每轮花费随之增加（第 1 轮 41 步约 3.19 美元）。会话自身的模型费用不在 `.ai/budget.json` 的范围内（见 budget.json 的说明），由人另设上限。只看提交算进展，代理可能用无意义的提交拖延驱动停下；但这些提交要过 Codex 审核与 CI，改了哪些文件也记在 `new_work_files` 里，人可以复查。这比让在做实事的驱动停下代价小。
+
+**迁移方式。** 不涉及数据。已经在运行的驱动要重启才按新规则：`touch reports/runtime/drive/STOP`，等它停下，删掉 STOP，再启动。
+
+**测试。** `validation/test_guardrails.py`：
+- 步数按 25 倍传给会话：含检查点核验过的预算，以及运行中收紧后的新预算；
+- 新提交算进展，提交在另开的工作分支上、会话结束时 HEAD 已切回原分支也算；
+- 只提交状态文件、只合并已有的提交、改了没提交，都不算进展，照样连续 3 轮后停下；
+- 查不了新增提交时，按没有新提交处理。
+
+**影响的文件。** `scripts/drive.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/budget.json`。

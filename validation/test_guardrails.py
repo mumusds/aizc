@@ -1621,6 +1621,64 @@ def test_drive_counts_failed_rounds_toward_no_progress(tmp_path):
     assert (out['reason'], out['rounds']) == ('no_progress', 5) and json.loads((root.parent / 'log/round-02.json').read_text())['progress']
 
 
+def fresh():
+    """每个用例自己的检查点结果，不消耗共用的 ALWAYS。"""
+    return checkpoints(*[cp('continue')] * 10)
+
+
+def commit_files(root, git, *names):
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(f'{name}\n', encoding='utf-8')
+    git('add', *names)
+    git('commit', '-q', '-m', f'work {" ".join(names)}')
+
+
+def test_drive_counts_new_commits_outside_the_state_file_as_progress(tmp_path):
+    """ADR-029：会话期间本地分支上多了改到状态文件以外的非合并提交，算进展，不论提交在哪个分支上。"""
+    root, git = drive_repo(tmp_path)  # 每轮都提交了代码，没动 last_verified_commit：跑满 5 轮，不因无进展停下
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 5,
+                                      during=lambda n: commit_files(root, git, f'backend/m{n}.py')), checkpoint=fresh(), rounds=5)
+    assert (out['reason'], out['rounds']) == ('rounds', 5)
+    record = json.loads((root.parent / 'log/round-02.json').read_text(encoding='utf-8'))
+    assert record['progress'] and record['new_work_files'] == ['backend/m2.py']
+    root, git = drive_repo(tmp_path / 'b')  # 提交在另开的工作分支上，会话结束时 HEAD 已切回原分支
+
+    def on_branch(n):
+        git('switch', '-q', '-c', f'agent/t{n}')
+        commit_files(root, git, f'tests/t{n}.py')
+        git('switch', '-q', '-')
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 4, during=on_branch), checkpoint=fresh(), rounds=4)
+    assert (out['reason'], out['rounds']) == ('rounds', 4)
+
+
+@pytest.mark.parametrize('case', ['state_only', 'merge_existing', 'uncommitted'])
+def test_drive_does_not_count_routine_commits_merges_or_uncommitted_changes(tmp_path, case):
+    """ADR-029：只提交状态文件、只把已有的提交合并进来、改了没提交，都不算进展，照样连续 3 轮后停下。"""
+    root, git = drive_repo(tmp_path)
+    git('switch', '-q', '-c', 'agent/old')
+    commit_files(root, git, 'backend/old.py')
+    git('switch', '-q', '-')
+    during = {
+        'state_only': lambda n: git('commit', '-q', '-am', f'state {n}'),
+        'merge_existing': lambda n: n == 1 and git('merge', '--no-ff', '-q', '-m', 'merge old', 'agent/old'),
+        'uncommitted': lambda n: (root / f'backend/u{n}.py').parent.mkdir(exist_ok=True) or
+                                 (root / f'backend/u{n}.py').write_text('x\n', encoding='utf-8'),
+    }[case]
+    out = run_drive(root, FakeSession(root, git, [(0, None, False)] * 5, during=during), checkpoint=fresh())
+    assert (out['reason'], out['rounds']) == ('no_progress', 3) and '新提交' in out['detail']
+    record = json.loads((root.parent / 'log/round-01.json').read_text(encoding='utf-8'))
+    assert record['new_work_files'] == [] and not record['progress']
+
+
+def test_new_work_that_cannot_be_read_counts_as_no_new_commits(tmp_path):
+    """ADR-029：查不了新增的提交（例如记录的分支提交已不存在）时返回 None，按没有新提交处理。"""
+    root, git = drive_repo(tmp_path)
+    after = drive.snapshot(root)
+    assert drive.new_work(root, {'tips': ['0' * 40]}, after) is None
+    assert not drive.made_progress(after, after, None)
+
+
 def test_drive_stops_when_the_same_blocker_repeats_without_progress(tmp_path):
     """同一受阻项在没有进展的轮次里连续出现，次数取自预算；其他任务有进展时不停（受阻的任务记为 BLOCKED，转做别的）。"""
     blocker = [{'task': 'T018', 'reason': '缺授权', 'needs': '人'}]
@@ -1657,7 +1715,7 @@ def test_drive_passes_the_turn_budget_to_each_session(tmp_path, monkeypatch):
     root, git = drive_repo(tmp_path, max_iterations_per_session=7)
     session = FakeSession(root, git, [(0, None, True)])
     run_drive(root, session, rounds=1)
-    assert session.calls[0]['max_turns'] == 7
+    assert session.calls[0]['max_turns'] == 7 * 25  # 一个迭代是一整轮开发循环，给 25 步（ADR-029）
     seen = {}
     monkeypatch.setattr(drive, 'run_command', lambda cmd, cwd, timeout, prefix, stop, tag, record: seen.update(cmd=cmd, timeout=timeout, tag=tag) or
                         {'exit_code': 0, 'timed_out': False, 'reaped': True, 'stopped': None})
@@ -1695,7 +1753,7 @@ def test_drive_uses_only_the_budget_the_checkpoint_verified(tmp_path):
     digest = approvals.digest_of(approvals.authority(approvals.disk_reader(root)))
     session = FakeSession(root, git, [(0, None, True)])
     run_drive(root, session, checkpoint=checkpoints(cp('continue', digest=digest)), budget=drive.verified_budget, rounds=1)
-    assert session.calls[0]['max_turns'] == 9
+    assert session.calls[0]['max_turns'] == 9 * 25
 
     def swapped(r, timeout, *a):
         (root / '.ai/budget.json').write_text(json.dumps({**DRIVE_BUDGET, 'max_iterations_per_session': 400}), encoding='utf-8')
@@ -1729,7 +1787,7 @@ def test_drive_rereads_the_budget_after_each_checkpoint(tmp_path):
     session = FakeSession(root, git, [(0, None, True)] * 2, during=lambda n: (root / '.ai/budget.json').write_text(
         json.dumps({**DRIVE_BUDGET, 'max_iterations_per_session': 7}), encoding='utf-8'))
     run_drive(root, session, rounds=2)
-    assert [c['max_turns'] for c in session.calls] == [40, 7]
+    assert [c['max_turns'] for c in session.calls] == [40 * 25, 7 * 25]
 
 
 def test_drive_tightened_budget_shortens_backoff_before_the_next_checkpoint(tmp_path):
