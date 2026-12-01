@@ -13,5 +13,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "PR #9（ADR-024、ADR-025）、#11（ADR-026）、#12（CI 授权核验独立作业）与第 5 步的驱动 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。不等它们：做 T018。T018 开工前先按改合同流程写 ADR，定下 S-M7（数据库引擎 hide_parameters）与 S-M14 中工作区外发总开关的来源和读取规则（见 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 7 节的安全条目表）。"
+  "next_action": "PR #9（ADR-024、ADR-025）、#11（ADR-026）、#12（CI 授权核验独立作业）、第 5 步的驱动 PR（ADR-027）与 T018 开工前的 ADR-028 PR 按顺序等人合并；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明；PR #13（路线图状态）收口复核未过，等人决定。不等它们：ADR-028 审核通过后按它实现 T018。T018 的安全条目见 docs/reviews/2026-11-29-plan-config-autonomy-review.md 第 4 节的 S-M7、S-M14、S-H4，决定见 docs/26_ADR.md 的 ADR-028。"
 }

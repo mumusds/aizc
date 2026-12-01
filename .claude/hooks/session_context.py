@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+CHECKPOINT_TIMEOUT_S = 10  # 会话启动不等完整的检查点；超时只注明没有结论，驱动开会话前另做完整核验（R3-05）
+
 
 def state_lines(root: Path) -> list[str]:
     """当前任务、下一步与受阻项；字段损坏时说明哪一项坏了，其余照常给出。"""
@@ -36,7 +38,7 @@ def state_lines(root: Path) -> list[str]:
 def checkpoint_line(root: Path) -> str:
     try:
         proc = subprocess.run([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--summary', '--root', str(root)],
-                              cwd=root, capture_output=True, text=True, timeout=60)
+                              cwd=root, capture_output=True, text=True, timeout=CHECKPOINT_TIMEOUT_S)
         out = json.loads(proc.stdout)
         return (f"检查点：{out.get('decision')}；当前里程碑 {out.get('current_milestone')}；可做任务 {out.get('allowed_tasks')}；"
                 f"{out.get('reason')}")

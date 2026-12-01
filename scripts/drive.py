@@ -60,6 +60,7 @@ SNAPSHOT_TIMEOUT_S = 20.0
 KILL_WAIT_S = 10.0
 POLL_S = 1.0  # 会话运行与退避期间，每隔这么久看一次 STOP 与终止信号
 GRACE_S = 60.0  # 会话结束后的回收（最多 2 × KILL_WAIT_S）与快照（SNAPSHOT_TIMEOUT_S），预留在截止时间之内
+TAG_ENV = 'ZC_DRIVE_WORKTREE'  # 驱动启动的每个进程都带上工作树路径；回收时按它找，另开会话（setsid）的进程也找得到（R3-02）
 _signal_name: str | None = None  # 信号处理器只记下信号名，由主流程在安全的位置处理（R2-04）
 
 
@@ -150,14 +151,16 @@ def made_progress(before: dict, after: dict) -> bool:
             or bool(set(after['completed_tasks']) - set(before['completed_tasks'])))
 
 
-def run_checkpoint(root: Path, timeout_s: float) -> tuple[int | None, str, str]:
-    """返回 (退出码, 标准输出, 标准错误)；超时时退出码为 None。"""
-    try:
-        proc = subprocess.run([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--root', str(root)],
-                              cwd=root, capture_output=True, text=True, timeout=max(timeout_s, 1.0))
-    except subprocess.TimeoutExpired:
-        return None, '', f'检查点运行超过 {timeout_s:.0f} 秒'
-    return proc.returncode, proc.stdout, proc.stderr
+def run_checkpoint(root: Path, timeout_s: float, stop_requested: Callable[[], str | None],
+                   prefix: Path) -> tuple[int | None, str, str, str | None]:
+    """返回 (退出码, 标准输出, 标准错误, 叫停原因)。与会话一样在独立进程组里运行，等待期间照样响应叫停（R3-03）；
+    超时时退出码为 None。"""
+    result = run_command([sys.executable, '-I', '-B', str(root / 'scripts/checkpoint.py'), '--root', str(root)],
+                         root, max(timeout_s, 1.0), prefix, stop_requested, tag=str(root))
+    read = lambda suffix: Path(f'{prefix}{suffix}').read_text(encoding='utf-8', errors='replace')
+    code = None if result['timed_out'] else result['exit_code']
+    err = read('.err') + (f'\n检查点运行超过 {timeout_s:.0f} 秒' if result['timed_out'] else '')
+    return code, read('.out'), err, result['stopped']
 
 
 def interpret(code: int | None, stdout: str, stderr: str) -> tuple[str, str, dict | None]:
@@ -181,33 +184,52 @@ def group_alive(pgid: int) -> bool:
     return True
 
 
-def kill_group(proc: subprocess.Popen) -> bool:
-    """终止并回收进程组：先 SIGTERM，等 KILL_WAIT_S 秒，再 SIGKILL。返回整组是否已经不在。"""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+def tagged(tag: str) -> list[int]:
+    """带着这个工作树标记的活进程（不含驱动自己）。读不了的进程属于别的用户，不是驱动启动的。"""
+    needle, me, pids = f'{TAG_ENV}={tag}'.encode(), os.getpid(), []
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
         try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            break
-        deadline = time.monotonic() + KILL_WAIT_S
-        while time.monotonic() < deadline:
+            if needle in (entry / 'environ').read_bytes().split(b'\0'):
+                pids.append(int(entry.name))
+        except OSError:
+            continue
+    return pids
+
+
+def terminate(proc: subprocess.Popen | None, tag: str | None) -> bool:
+    """终止并回收：会话的进程组，加上所有带工作树标记的进程。先 SIGTERM，等 KILL_WAIT_S 秒，再 SIGKILL。返回是否都已不在。"""
+    def alive() -> bool:
+        if proc is not None:
             proc.poll()  # 回收组长，免得它的僵尸让整组看起来还在
-            if not group_alive(proc.pid):
-                break
-            time.sleep(0.05)
-    proc.poll()
-    return not group_alive(proc.pid)
+        return (proc is not None and group_alive(proc.pid)) or bool(tag and tagged(tag))
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not alive():
+            break
+        targets = [] if proc is None else [-proc.pid]
+        for pid in targets + (tagged(tag) if tag else []):
+            try:
+                os.kill(pid, sig)  # 负数是整个进程组
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + KILL_WAIT_S
+        while time.monotonic() < deadline and alive():
+            time.sleep(0.1)
+    return not alive()
 
 
 def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
-                stop_requested: Callable[[], str | None] = lambda: None) -> dict:
-    """在独立的进程组里运行命令，输出写到 prefix.out 与 prefix.err。每隔 POLL_S 秒看一次叫停；超时、正常结束或叫停时，
-    都终止并回收整组。退出码：超时 124，找不到命令 127，其他启动失败 126，叫停时为 None。"""
+                stop_requested: Callable[[], str | None] = lambda: None, tag: str | None = None) -> dict:
+    """在独立的进程组里运行命令，输出写到 prefix.out 与 prefix.err，环境里带上工作树标记 tag。每隔 POLL_S 秒看一次叫停；
+    超时、正常结束或叫停时，都终止并回收整组与带标记的进程。退出码：超时 124，找不到命令 127，其他启动失败 126，叫停时为 None。"""
     result = {'exit_code': None, 'timed_out': False, 'reaped': True, 'stopped': stop_requested()}
     with open(f'{prefix}.out', 'wb') as out, open(f'{prefix}.err', 'wb') as err:
         if result['stopped']:  # 启动前最后再看一次（R2-01）
             return result
         try:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
+                                    env={**os.environ, TAG_ENV: tag} if tag else None)
         except OSError as exc:  # 找不到或不能执行（R2-07）
             err.write(f'启动 {cmd[0]} 失败：{exc!r}\n'.encode())
             return {**result, 'exit_code': 127 if isinstance(exc, FileNotFoundError) else 126}
@@ -227,14 +249,14 @@ def run_command(cmd: list[str], cwd: Path, timeout_s: float, prefix: Path,
                     result.update(exit_code=124, timed_out=True)
                     break
         finally:
-            result['reaped'] = kill_group(proc)
+            result['reaped'] = terminate(proc, tag)
     return result
 
 
 def run_session(root: Path, timeout_s: float, max_turns: int, prefix: Path, stop_requested: Callable[[], str | None]) -> dict:
     cmd = ['claude', '-p', RESUME_PROMPT, '--permission-mode', 'bypassPermissions', '--max-turns', str(max_turns),
            '--output-format', 'json']
-    result = run_command(cmd, root, timeout_s, prefix, stop_requested)
+    result = run_command(cmd, root, timeout_s, prefix, stop_requested, tag=str(root))
     try:
         subtype = json.loads(Path(f'{prefix}.out').read_text(encoding='utf-8')).get('subtype')
     except (OSError, ValueError, AttributeError):
@@ -252,14 +274,14 @@ def failure_cause(result: dict) -> str | None:
 
 
 def drive(root: Path, opts: Options, log_dir: Path, *,
-          checkpoint: Callable[[Path, float], tuple[int | None, str, str]] = run_checkpoint,
+          checkpoint: Callable[..., tuple[int | None, str, str, str | None]] = run_checkpoint,
           session: Callable[..., dict] = run_session,
           budget: Callable[[Path, str | None], Budget] = verified_budget,
           clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> dict:
     log_dir.mkdir(parents=True, exist_ok=False)
     stop_file = root / RUNTIME / 'STOP'
     started = clock()
-    rounds = no_progress = 0
+    rounds = no_progress = checks = 0
     failure: tuple[str, int] | None = None  # 连续失败的根因与次数
     blocked: dict[str, int] = {}  # 没有进展的轮次里，每个受阻项连续出现的次数
     backoff = 0.0
@@ -280,17 +302,18 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             return stop('manual', f'人放了 STOP 文件（{RUNTIME}/STOP）', True)
         return stop('signal', f'驱动收到 {_signal_name}；正在运行的会话已整组终止', False)
 
-    def remaining(bound: Budget | None = None) -> float:
-        bound = bound or limits
-        return math.inf if bound is None else started + bound.wall_clock_s - clock()
+    def remaining() -> float:
+        """按核验过的与工作区当前的预算中更严的总时长算：工作区的预算只能收紧，放宽要等检查点核验（R2-06、R3-04）。"""
+        walls = [b.wall_clock_s for b in (limits, unverified_budget(root)) if b is not None]
+        return started + min(walls) - clock() if walls else math.inf
 
     def exhausted() -> tuple[str, str, bool] | None:
         if opts.rounds is not None and rounds >= opts.rounds:
             return 'rounds', f'已跑满 {opts.rounds} 轮', False
-        if limits is None:
-            return None
         if remaining() <= GRACE_S:
             return 'wall_clock', '总时长到了 max_wall_clock_hours', False
+        if limits is None:
+            return None
         if no_progress >= limits.no_progress_rounds:
             return 'no_progress', f'连续 {no_progress} 轮没有进展（last_verified_commit 与 completed_tasks 都没变）', False
         if failure and failure[1] >= limits.same_cause_attempts:
@@ -301,6 +324,8 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
         return None
 
     try:
+        if not terminate(None, str(root)):  # 上一个驱动被强行终止时留下的会话，先回收再开始（R3-02）
+            return stop('session_leftover', '上一个驱动留下的会话进程没能全部终止：先查看并结束遗留进程', False)
         while True:
             if why := stop_requested():
                 return halt(why)
@@ -312,10 +337,11 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
                 while clock() < end and not stop_requested():
                     sleep(min(POLL_S, end - clock()))
                 continue
-            bound = limits or unverified_budget(root)
-            if bound is not None and remaining(bound) <= GRACE_S:
-                return stop('wall_clock', '总时长到了 max_wall_clock_hours', False)
-            code, out, err = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining(bound) - GRACE_S))
+            checks += 1
+            code, out, err, why = checkpoint(root, min(CHECKPOINT_TIMEOUT_S, remaining() - GRACE_S), stop_requested,
+                                             log_dir / f'checkpoint-{checks:02d}')
+            if why:
+                return halt(why)
             decision, reason, verdict = interpret(code, out, err)
             if decision == 'stop':
                 return stop('checkpoint_stop', reason, True, checkpoint=verdict)
@@ -352,6 +378,8 @@ def drive(root: Path, opts: Options, log_dir: Path, *,
             prefix.with_suffix('.json').write_text(json.dumps(record, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             if not result['reaped']:
                 return stop('session_leftover', '会话的进程组没能全部终止，不能再开下一轮：先查看并结束遗留进程', False)
+            if result['stopped']:  # 叫停已经生效，不因 STOP 随后被删而再开一轮（R3-01）
+                return halt(result['stopped'])
             if failure:
                 backoff = opts.backoff_s * 2 ** (failure[1] - 1)
     except Exception as exc:  # 驱动自身出错：留下记录再抛出，人从 stop.json 看到停在哪一轮
