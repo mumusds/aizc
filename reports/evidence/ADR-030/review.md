@@ -61,3 +61,32 @@ T018 第 2 片的两处合同空白：每日预算的取值，实例撤下的本
 | R3-03 | 中 | 没有“实例撤下、工作区什么都没改”时出口的验收 | 成立 | 补一条归 T018 出口的验收：端点照样可达、条目仍启用、路由不变，再次调用时端点新增零次，多一条失败的 `ai_runs` |
 
 验证（提交 `93bc96641385ba4307109650d1bff5ef9d3a763d`，同上环境，日志在 `reports/runtime/adr030-verify-93bc966/`）：docs 537、reference 364、design 50、db 30、prototype 38 个用例通过，manifest 286 个文件，退出码都是 0，没有跳过；`check_contract_adr.py` 通过。高、中级条数：4、6、3。
+
+## 第 4 轮
+
+- 审核的提交：`ac051c1...333987b`，重点是 `c134b32..333987b`
+- 结论：changes_requested；高 0、中 3、低 1；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261201T170844Z-r4.5U34Q0/review.json`，SHA-256 `e219291821c8939babcd3b3e1c8189256b84472514c115faada8764da9032e77`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`48a6074`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 数据库约束看不到 float8 绑定时的舍入（`0.30000000000000004` 转 numeric 是 0.3），ADR 却说“不会被悄悄舍入” | 成立 | 写明约束只是兜底，服务端在绑定前按双精度判断、以十进制数绑定；给第 2 片补验收：`0.3` 读回 0.3，`0.30000000000000004` 返回 422、已有预算不变 |
+| R4-02 | 中 | 第 3 轮记录说“422 先于 409 与第 2 片的实现一致”，其实第 2 片先查 409、后查路由的 422 | 成立：第 3 轮那句核实不准确，在此更正 | ADR 的判定顺序写明含路由槽位；第 2 片按 ADR 改实现；补“同时改模型身份与路由非法”的组合验收：先 422（路由），只修正路由后 409，两次都不改动已存设置 |
+| R4-03 | 中 | 出口验收区分不了“撤下模型”与“撤下地址” | 成立 | 同一端点地址上配 A、B 两个模型，只撤下 A：A 新增零次并记失败，B 照样到达 |
+| R4-04 | 低 | `93bc966` 的验证摘要缺日志哈希 | 成立 | 补在下面 |
+
+`93bc966` 的验证日志（`reports/runtime/adr030-verify-93bc966/`）SHA-256：docs `53d9a4d7…2444`、reference `5a5d0cba…b14f`、design `ef78be03…aac7`、db `6508a38d…36e0`、prototype `02b739ec…4b71`、manifest `7b6a6e0a…7414`（与 `17b273f` 的相同：两次提交之间 validation 与合同没有变化，日志不带时间戳）。
+
+验证（提交 `48a60747e0e71592bdd2f8fa547b6388a32381d8`，日志在 `reports/runtime/adr030-verify-48a6074/`）：
+
+| 命令 | 退出码 | 结果 | 日志 SHA-256 |
+|---|---|---|---|
+| `verify.py --profile docs` | 0 | PASS，537 通过，0 跳过 | `53d9a4d7234c3390c2565613290823f9be311d4eb653865c4798b9d7e4722444` |
+| `verify.py --profile reference` | 0 | PASS，364 通过，0 跳过 | `5a5d0cba6db6d9a1e30e565cd3dbf386f1b494c14317bdd1024ac86125efb14f` |
+| `verify.py --profile design` | 0 | PASS，50 通过，0 跳过 | `ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
+| `verify.py --profile db` | 0 | PASS，30 通过，0 跳过 | `6508a38d27c5e1de3e19c495f7630a2767bdfd35c092c6bf691bd9d7b3e436e0` |
+| `verify.py --profile prototype` | 0 | PASS，38 通过，0 跳过 | `02b739ecd4dd93aacf4d3a285da572311ca7cb70fec1ccd4ddaf9bd6f9744b71` |
+| `verify.py --profile manifest` | 0 | PASS，286 个文件 | `7b6a6e0a09e1f345c3a67ab301cae11daff8a5b84ccb0a38aeed547ad3957414` |
+| `check_contract_adr.py --base origin/main` | 0 | 通过 | `6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b` |
+
+高、中级条数：4、6、3、3。
