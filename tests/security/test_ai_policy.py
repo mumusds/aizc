@@ -107,15 +107,19 @@ def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
     before = effective(engine, account, article)[article]
     assert before == Effective("remote_allowed", explicit=False, secret=False)
     # Only the owner loosens documents: the member, without any preference row, counts with the factory local_only.
-    prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed", image="remote_allowed")
+    prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed", image="local_only")
     assert effective(engine, account, document)[document].policy == "local_only"
-    # Only the member tightens articles: the owner's own call sees it too.
+    # Only the member tightens articles: the owner's own call sees it too. Images: disabled beats local_only.
     prefer(live_db, account.workspace_id, member, article="local_only", image="disabled")
     got = effective(engine, account, article, document, image)
     assert [got[i].policy for i in (article, document, image)] == ["local_only", "local_only", "disabled"]
     # Control: once every member loosens documents, the inherited value follows.
     prefer(live_db, account.workspace_id, member, article="local_only", image="disabled", document="remote_allowed")
-    assert effective(engine, account, document)[document].policy == "remote_allowed"
+    loosened = effective(engine, account, document)[document]
+    assert loosened.policy == "remote_allowed"
+    # Preferences are not consent for one resource: explicit_per_resource keeps the document in.
+    assert decide([loosened], "remote", mode="public_only") is None
+    assert decide([loosened], "remote", mode="explicit_per_resource") == "policy_forbids_remote"
 
 
 @pytest.mark.parametrize("value", ["everywhere", None, [], {}, ["remote_allowed"], 1])
