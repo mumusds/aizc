@@ -5,7 +5,6 @@ errors list only the offending field paths, never the submitted values, so passw
 """
 
 import logging
-import traceback
 import uuid
 from typing import Any
 
@@ -16,28 +15,9 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.db import RuntimeRoleError
+from app.logsafe import exception_summary, install_log_redaction
 
 log = logging.getLogger("techvault.api")
-
-
-def exception_summary(exc: BaseException) -> str:
-    """Exception types, SQLSTATE and code locations for the log, without any exception text.
-
-    Database diagnostics can echo the offending value (`invalid input syntax for type uuid: "..."`), and that value may
-    be note text or vault ciphertext, so messages never reach the log (S-M7, ADR-028). The trace id ties the line to
-    the request for replay.
-    """
-    parts, seen = [], set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        frames = traceback.extract_tb(current.__traceback__)[-5:]
-        where = "; ".join(f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno} {frame.name}" for frame in frames)
-        sqlstate = getattr(getattr(current, "orig", None), "sqlstate", None) or getattr(current, "sqlstate", None)
-        label = f"{type(current).__module__}.{type(current).__qualname__}"
-        parts.append(label + (f" sqlstate={sqlstate}" if sqlstate else "") + (f" at {where}" if where else ""))
-        current = current.__cause__ or current.__context__
-    return " <- ".join(parts)
 
 
 class ApiError(Exception):
@@ -98,6 +78,8 @@ _HTTP_CODES = {
 
 
 def install(app: FastAPI) -> None:
+    install_log_redaction()
+
     @app.middleware("http")
     async def assign_trace_id(request: Request, call_next: Any) -> Any:
         request.state.trace_id = uuid.uuid4().hex
