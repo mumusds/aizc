@@ -377,7 +377,8 @@ def test_the_migrate_command_redacts_what_the_pool_logs(live_db: LiveDatabase, t
     finally:
         config.unlink()
     output = run.stdout + run.stderr
-    assert "sqlalchemy.pool" in output and "sqlstate=22P02" in output, output
+    assert run.returncode == 0, output  # the pool handled the failed reset itself; the migration still succeeded
+    assert any("sqlalchemy.pool" in line and "sqlstate=22P02" in line for line in output.splitlines()), output
     assert secret not in output, output
 
 

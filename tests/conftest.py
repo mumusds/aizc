@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 
 import httpx2 as httpx
 import psycopg
@@ -108,8 +108,9 @@ def _url(base: str, *, dbname: str, user: str | None = None, password: str | Non
         host = netloc.rsplit("@", 1)[-1]
         netloc = f"{quote(user)}:{quote(password or '')}@{host}"
         dropped |= {"user", "password"}
-    query = urlencode([(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in dropped])
-    return urlunsplit(parts._replace(netloc=netloc, path="/" + dbname, query=query))
+    # Raw pairs are kept as they are: re-encoding would turn %20 into +, which libpq reads as a literal plus.
+    kept = [pair for pair in parts.query.split("&") if pair and unquote_plus(pair.split("=", 1)[0]) not in dropped]
+    return urlunsplit(parts._replace(netloc=netloc, path="/" + dbname, query="&".join(kept)))
 
 
 def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str, app_password: str) -> tuple[str, str]:

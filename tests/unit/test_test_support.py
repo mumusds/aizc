@@ -11,3 +11,11 @@ def test_role_urls_drop_credentials_given_as_query_parameters() -> None:
     assert derived == "postgresql://tv_app:app-pw@127.0.0.1:55432/tv_test?sslmode=disable"
     # Without a new role the admin credentials stay (they are needed), only the database changes.
     assert _url(base, dbname="tv_test").endswith(f"/tv_test?user=postgres&password={secret}&sslmode=disable")
+
+
+def test_kept_query_values_are_not_re_encoded() -> None:
+    """Closing check C1: %20 and %2B in kept values stay exactly as given (libpq reads + as a literal plus)."""
+    base = "postgresql://127.0.0.1:55432/postgres?user=postgres&password=a%20b%2Bc&options=-c%20search_path%3Dpublic"
+    assert _url(base, dbname="tv").endswith("/tv?user=postgres&password=a%20b%2Bc&options=-c%20search_path%3Dpublic")
+    derived = _url(base, dbname="tv", user="tv_app", password="pw")
+    assert derived == "postgresql://tv_app:pw@127.0.0.1:55432/tv?options=-c%20search_path%3Dpublic"

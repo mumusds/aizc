@@ -27,7 +27,12 @@
       "task": "ADR-028",
       "reason": "T018 开工前的合同 PR 审了 7 轮（高、中级 7、5、3、2、1、2、2）后停审，收口复核有高 1（R8-01：规则写 inherit 可撤销使用者选的不外发），已按建议修好",
       "needs": "人决定：授权再复核一次，或直接合并（合同 PR，本来就由人合并）"
+    },
+    {
+      "task": "T018",
+      "reason": "第 1 片（日志与错误不带 SQL 参数与回显值）审了 7 轮（3、4、3、4、3、3、3）后停审，收口复核有中 2（C1、C2，都在测试代码里），已按建议修好；本片叠在 ADR-028（#15）上，ADR-028 合并前本来就不合并",
+      "needs": "人决定：授权再复核一次，或认可后随 ADR-028 之后合并"
     }
   ],
-  "next_action": "T018 分片实现，叠在 ADR-028（PR #15）之上，ADR-028 合并之前不合并：第 1 片（S-M7，日志与错误不带 SQL 参数与数据库回显的值）在 agent/t018-log-redaction；下一片：ai_settings 的读写接口（getAISettings、setAISettings，默认值与读回），再下一片：ai_policy 解析与唯一出口模块（受控记录端点验收）。PR #9、#11、#12、#13、#14、#15 等人处理（见 blockers）；#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。"
+  "next_action": "T018 第 1 片在 agent/t018-log-redaction（BLOCKED，见 blockers）；PR #9、#11、#12、#13、#14、#15 等人处理。人处理之前不再叠新的分片：先等 ADR-028 的结论，再做 ai_settings 的读写接口与唯一出口。#9 合并后人按 ADR-024 更新 .ai/checkpoints.json 里 M1、M3 的范围说明。"
 }
