@@ -29,7 +29,7 @@
 - 最后一个里程碑之后没有里程碑覆盖新的改动，所以它出关时，受测提交必须与当前 HEAD 只差证据与任务状态（R3-03）。
 - 当前提交的 --gates-result 只用于“出关点就是当前提交”的里程碑：里程碑出关之后接着开发，新的结果不再套到它身上。
 
-退出码：0 有事可做；2 必须停下（停在未批准的硬检查点，或授权内容违规）；3 全部里程碑已出关；1 文件或用法错误。
+退出码：0 有事可做；2 必须停下（停在未批准的硬检查点、授权内容违规，或当前里程碑没有依赖已满足的任务）；3 全部里程碑已出关；1 文件或用法错误。
 """
 from __future__ import annotations
 
@@ -128,7 +128,8 @@ def read_milestones(root: Path):
 def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     head = head_commit(root)
     out = {'head': head, 'gates_result_commit': (gates_result or {}).get('commit'), 'approvals_mode': approvals_report.mode,
-           'approval_violations': approvals_report.violations, 'milestones': [], 'current_milestone': None, 'allowed_tasks': []}
+           'approval_violations': approvals_report.violations, 'milestones': [], 'current_milestone': None, 'allowed_tasks': [],
+           'authority_digest': getattr(approvals_report, 'digest', None) or None}  # 外部驱动只用与它一致的预算（ADR-027）
     if approvals_report.violations:  # 先看违规：违规时不再遍历可能损坏的记录（R4-02）
         out.update(decision='stop', reason='授权内容违规，所有授权按否处理；先由人处理违规')
         return out
@@ -140,9 +141,11 @@ def evaluate(root: Path, gates_result: dict | None, approvals_report) -> dict:
     out.update(decide(root, gates_result, approvals_report, milestones, head))
     # 返回继续或完成之前再读一次：运行期间合入了撤回批准、改了预算之类，就不能按旧的记录放行（R4-02、R5-03）
     digest = getattr(approvals_report, 'digest', None)
+    main_ref, main_sha = getattr(approvals_report, 'main_ref', None), getattr(approvals_report, 'main_sha', None)
     if out['decision'] != 'stop' and (head_commit(root) != head or read_milestones(root) != milestones
-                                      or (digest and load_approvals_module().authority_digest(root) != digest)):
-        out.update(decision='stop', reason='检查点运行期间 HEAD 或授权内容变了：重新运行检查点', allowed_tasks=[])
+                                      or (digest and load_approvals_module().authority_digest(root) != digest)
+                                      or (main_ref and load_approvals_module().Git(root).main_line() != (main_ref, main_sha))):
+        out.update(decision='stop', reason='检查点运行期间 HEAD、授权内容或核验时的 main 变了：重新运行检查点', allowed_tasks=[])
     return out
 
 

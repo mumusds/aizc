@@ -88,18 +88,30 @@ python scripts/verify.py --profile prototype   # 附加档：在浏览器里操�
 
 任务状态只有四种：planned（未开始）、in_progress（进行中）、blocked（受阻，原因写进 `.ai/state.json` 的 blockers）、done（验收在当前提交上真实通过）。进行中与已完成的任务，依赖必须全部是 done；`.ai/state.json` 的 completed_tasks 与状态为 done 的任务一致，current_task 是一个依赖已满足、尚未完成的任务。`validation/test_contracts.py` 检查这些（ADR-014）。
 
-`.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。里程碑的任务全部完成后，代理在干净的工作区运行 `python scripts/run_gates.py --milestone M? --record`（T032）：按 `quality/gates.json` 跑这个里程碑的 gates，全部真实通过才写入里程碑门禁证据 `reports/evidence/milestone-M?.gates.json`（提交号、每个门禁的结果、日志哈希）；没有用例、有跳过、缺测试目录、没有授权的真实模型测试，都不算通过。然后写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划；再运行 `python scripts/checkpoint.py`（T062）核对退出条件。它读入库的门禁证据，证据的提交号必须在当前历史里；退出码 2 表示停在未批准的硬检查点或授权违规。
+`.ai/checkpoints.json` 给每个里程碑定了退出条件，`gates` 列出这个里程碑出关时必须在当前提交上真实通过的门禁：M0 是 G0、G1、G2、G3、G6，M1–M5 再加 G4，M6 再加 G7、G8，M7 是 G0–G9（ADR-017）。`contracts/requirements.json` 里每条需求的 gate 是发布时证明它的门禁，不决定里程碑何时出关。M0–M6 的任务全部完成后，代理在干净的工作区运行 `python scripts/run_gates.py --milestone M? --record`（T032）。M7 不重跑：复用同一冻结候选经 G9 核验、人已签收的三轮结果，登记的命令由 T099 的发布流程 ADR 定下（ADR-025）。M0–M6 的这条命令按 `quality/gates.json` 跑这个里程碑的 gates，全部真实通过才写入里程碑门禁证据 `reports/evidence/milestone-M?.gates.json`（提交号、每个门禁的结果、日志哈希）；没有用例、有跳过、缺测试目录、没有授权的真实模型测试，都不算通过。然后写 `reports/evidence/milestone-M?.md`：做了什么、门禁结果、已知问题、与设计的差异、下一个里程碑的计划；再运行 `python scripts/checkpoint.py`（T062）核对退出条件。它读入库的门禁证据，证据的提交号必须在当前历史里；退出码 2 表示停下等人：未批准的硬检查点、授权违规，或当前里程碑没有依赖已满足的任务（都受阻或互相等待）。
 
 - **软检查点**：写完报告继续。
 - **硬检查点**（默认 M1、M4、M7）：停下。人看报告、实际试用，没问题就在文件里填 `approved_at`、`approved_by` 与 `approved_commit`（检查点停下时在理由里给出的受测提交号，也就是你验收的那份代码），用自己的签名密钥提交。代理不得自己填（ADR-021）。
 
-### 人的签名（ADR-018）
+### 外部驱动与会话上下文（ADR-027）
+
+一次会话有上限（用量、终端关掉），会话结束工作就停了。`scripts/drive.py` 在虚拟机里一轮一轮启动无人值守的会话，按 goal.md 的恢复提示词续做。在 tmux 里运行：`tmux new -s drive 'python3 scripts/drive.py'`（只试一轮加 `--rounds 1`，只看检查点加 `--dry-run`）。
+
+- 同一个工作树同时只能有一个驱动；要叫停就 `touch reports/runtime/drive/STOP` 或给驱动发 SIGTERM，驱动在一秒左右停下，正在运行的会话整组终止（再启动前删掉 STOP）。
+- 每轮先跑 `scripts/checkpoint.py`：要求停下（未批准的硬检查点、授权违规、当前里程碑的任务全部受阻）、全部完成、出错，驱动都停，检查点的结论写进 `stop.json`。
+- 会话用 `claude -p … --permission-mode bypassPermissions --max-turns <max_iterations_per_session>`，与人在这台虚拟机上给代理的权限一致（人 2026-11-30 决定）；单轮有时长上限（默认 120 分钟），会话在自己的进程组里运行，结束或超时时整组终止。
+- `.ai/budget.json` 的上限只用检查点核验过的版本，每轮重读：总时长 `max_wall_clock_hours`、连续没有进展 `max_consecutive_no_progress_rounds` 轮（`.ai/state.json` 的 `last_verified_commit` 与 `completed_tasks` 都没变）、同一根因连续失败或同一受阻项在没有进展时连续出现 `max_same_root_cause_attempts` 次（失败之间退避），到了就停。
+- 每轮的记录与停下的原因在 `reports/runtime/drive/<运行编号>/`。驱动停下后，人看 `stop.json` 与 `.ai/state.json` 决定下一步。驱动启动的进程都带着工作树标记，驱动停下或被强行终止后再启动时，按标记回收遗留的会话进程；用 systemd 运行（KillMode=control-group）时，连清掉环境变量的进程也会一并结束。
+
+`.claude/hooks/session_context.py`（SessionStart，会话启动、恢复、上下文压缩之后）把 `.ai/state.json` 的当前任务、下一步、受阻项与检查点的结论注入会话，压缩之后不靠记忆接着做。
+
+### 人的签名（ADR-018、ADR-026）
 
 `.ai/approvals.json` 与 `.ai/budget.json` 的值、`.ai/checkpoints.json` 的全部里程碑（检查点类型、gates、退出条件、批准字段）、`.ai/approvers`、`contracts/decisions.json`，合称授权内容，只认人签名的提交。`scripts/approvals.py` 核验，docs 档与 CI 都会运行它；它要完整的 git 历史。`.ai/` 下这四个文件不在文件清单里，人改它们不用重新生成清单。
 
 - **未配置签名人**（`.ai/approvers` 没有签名人行，开发包交付时的状态）：除 merge_to_main 以外的授权都必须为否，检查点不能批准。所以第一次批准硬检查点之前，人要先配置签名人。
-- **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。推到一个分支，开 PR，由你合并。
-- **之后的批准与授权**：同样改文件、签名提交、经 PR 合并。代理的提交改了授权内容、合并时改了授权内容、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。配置过签名人以后，清空或删掉 `.ai/approvers` 不会退回未配置模式。
+- **配置签名人**：在你自己的机器上（不是开发虚拟机）生成签名密钥 `ssh-keygen -t ed25519 -f ~/.ssh/zhicang_approver`，把一行 `你的邮箱 namespaces="git" <公钥文件的前两段>` 写进 `.ai/approvers`，用这把密钥签名提交：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver commit -S`。这个提交证明当时的全部授权内容（包括已经打开的 merge_to_main）。直接推到 main（ADR-026：只认 main 第一父链；经 PR 网页合并的合并提交不是你签的，不算）。
+- **之后的批准与授权**：先 `git fetch` 并让本地 main 与 origin/main 一致，再在自己的机器上改文件、签名提交，直接推到 main（推送前的 main 必须还在新 main 的第一父链上，CI 会核对）；或者在本机的 main 上签名合并后推送：`git -c gpg.format=ssh -c user.signingkey=~/.ssh/zhicang_approver merge --no-ff -S <分支>`（一定要 `--no-ff`：能快进时不加它就不会生成合并提交，分支上未签名的提交会直接落到 main 上）。main 第一父链上改了授权内容却不是你签的提交（包括网页上的合并）、工作区里有未提交的授权改动，都判为违规，违规时所有授权按“否”处理。代理的分支不改授权文件，它的授权内容必须与 main 相同，落后时代理先合入 main。main 设了“必须走 PR”的规则集时，只把一个与代理令牌分开的、你自己的托管身份设为可绕过的人；人与代理共用一个账号时不要设绕过，改授权前临时停用规则集、改完再打开，否则代理的令牌也会绕过 PR 保护。main 上的授权核验报红（例如“推送前的 main 不在第一父链上”）时先处理它：这项检查只在那一次推送的 CI 里出现，之后的推送不会再报。轮换签名密钥时，在代码托管上同时撤掉旧密钥。配置过签名人以后，清空或删掉 `.ai/approvers` 不会退回未配置模式。
 - **批准只覆盖 `approved_commit` 写明的代码**（ADR-021）：之后代码改了、重跑了门禁，检查点会停下，给出新的受测提交号，等你对新版再批准一次；批准从哪个分支合进来不影响这个判断。撤回计费授权以 main 为准：撤回合入 main 后，没有合入 main 的旧分支也不能再启动 G5。
 - **把签名人固定在仓库之外**（建议）：把公钥的 SHA256 指纹（`ssh-keygen -lf ~/.ssh/zhicang_approver.pub`）设成代码托管上的仓库变量 `ZC_APPROVER_FINGERPRINTS`，CI 用它核对签名人文件，并要求根提交与之后每个改动授权内容的提交都由这些指纹的密钥签名，代理自己生成的密钥签的一律不认。前提是代理的令牌没有改仓库变量的权限。
 - 用代码托管网页编辑提交不算人的签名：网页提交由平台的密钥签名，代理用令牌调接口也能得到同样的签名。
@@ -114,7 +126,7 @@ M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就�
 2. 合并前，在 PR 当前的最新提交上本轮实际跑过：manifest、docs、reference、design 四档；环境具备时加 db 与 prototype；`quality/gates.json` 里已经建起来的门禁。接上 CI（T062）以后，CI 也要通过。命令、退出码与提交号写进 PR 描述。合并时用 `--match-head-commit` 绑定验证过的那个提交。
 3. PR 以最新的主分支为基础，没有冲突。主分支在验证之后前进了，先更新再重新验证。
 4. 没有停在未批准的硬检查点上。硬检查点的里程碑报告写完后，`scripts/approvals.py` 认定批准有效之前，不合并后续里程碑的工作。
-5. PR 不改 `.ai/approvals.json` 与检查点的批准字段，除非改动是人自己做的；这时在 PR 描述里写明是谁、什么时候、怎么改的。改 `contracts/decisions.json` 的 PR 要有用户对这次修改的明确批准，并写在对应的 ADR 里。
+5. PR 不改授权内容（`.ai/approvals.json`、`.ai/budget.json`、`.ai/checkpoints.json`、`.ai/approvers`、`contracts/decisions.json`）：人改授权在 main 上直接签名提交或签名合并（ADR-026）。改 `contracts/decisions.json` 的 PR 要有用户对这次修改的明确批准，并写在对应的 ADR 里。
 
 合并不等于部署。部署仍由人完成。
 
@@ -128,7 +140,9 @@ M1 设硬检查点的原因：最小闭环做出来时方向对不对一眼就�
 | 每天（可选） | 看一眼 `.ai/state.json` 与最新的证据目录 |
 | 硬检查点 | 读里程碑报告，在虚拟机里实际用一下，决定批准还是指出问题 |
 | 需要授权时 | 代理会把受阻项标为 BLOCKED 并说明需要什么；决定给不给 |
-| 发布候选完成后 | 审阅独立审计报告；按部署文档部署到真正的服务器 |
+| 发布前（T099） | 按发布流程 ADR：提供语料与评测集并签名；签名计费授权；G5 运行后抽检实际输出；按清单核对真机、输入法、桌面 MCP 客户端；亲自在干净的临时境外云主机上按 docs/21 部署、升级与回滚并记录结果 |
+| 三轮证据收齐后、G9 之前 | 审阅 Codex 的独立审计报告，签名确认绑定候选提交、报告与证据摘要的声明（ADR-025） |
+| 发布候选完成后 | 决定是否部署；按部署文档部署到真正的服务器 |
 
 ## 9. 出了问题怎么办
 

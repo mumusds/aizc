@@ -159,13 +159,18 @@ def test_uncommitted_authority_changes_are_rejected(repo, keys):
     assert any('未提交的授权改动' in v for v in report.violations) and report.approved['M1'] is False
 
 
-def test_merges_cannot_invent_authority(repo, keys):
+def test_authority_brought_in_by_a_merge_needs_the_owners_signature(repo, keys):
+    """只认 main 第一父链：合并带进来的授权改动，合并提交本身要由人签名；网页合并那样的未签名合并不算（ADR-026）。"""
     repo.approve(keys['owner'], keys['owner'])
     repo.git('switch', '-q', '-c', 'owner-approval')
     repo.write('.ai/checkpoints.json', checkpoints(M1='2026-12-01T09:30:00Z'))
     repo.commit('owner approves M1', keys['owner'])
     repo.git('switch', '-q', 'main')
-    repo.git('merge', '-q', '--no-ff', '-m', 'merge owner approval', 'owner-approval')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge owner approval without a signature', 'owner-approval')
+    report = repo.check()
+    assert any('合并提交' in v for v in report.violations) and report.approved['M1'] is False
+    repo.git('reset', '-q', '--hard', 'HEAD^')
+    repo.git('-c', 'gpg.format=ssh', '-c', f"user.signingkey={keys['owner']}", 'merge', '-q', '-S', '--no-ff', '-m', 'owner merges the approval with a signature', 'owner-approval')
     assert repo.check().violations == [] and repo.check().approved['M1'] is True
     # 合并时手工把预算改了：两个父提交都没有这个值
     repo.git('switch', '-q', '-c', 'side')
@@ -267,17 +272,20 @@ def test_duplicate_milestone_ids_are_rejected(repo):
     assert any('重复' in v for v in repo.check().violations)
 
 
-def test_parallel_merges_before_the_root_are_not_violations(repo, keys):
-    """人在分支上首次配置签名人期间，main 合进了普通 PR：那个合并不在签名根的后代里，不算违规（R6-04）。"""
+def test_the_trust_root_is_on_the_first_parent_line_of_main(repo, keys):
+    """签名人要在 main 上直接签名配置；合并进来的未签名配置不能当信任根。配置之后合进普通 PR 不算违规（ADR-026）。"""
+    repo.git('switch', '-q', '-c', 'owner-config')
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge the approver configuration without a signature', 'owner-config')
+    assert any('配置签名人的提交' in v for v in repo.check().violations)
+    repo.git('reset', '-q', '--hard', 'HEAD^')
     repo.git('switch', '-q', '-c', 'feature')
     (repo.path / 'feature.txt').write_text('普通产品改动\n', encoding='utf-8')
     repo.commit('feature work')
     repo.git('switch', '-q', 'main')
-    repo.git('switch', '-q', '-c', 'owner-config')
     repo.approve(keys['owner'], keys['owner'])
-    repo.git('switch', '-q', 'main')
     repo.git('merge', '-q', '--no-ff', '-m', 'merge a product PR', 'feature')
-    repo.git('merge', '-q', '--no-ff', '-m', 'merge the approver configuration', 'owner-config')
     report = repo.check()
     assert report.mode == 'configured' and report.violations == [], report.violations
 
@@ -337,9 +345,15 @@ def test_live_gate_needs_the_verified_billing_approval_on_main(repo, keys, tmp_p
     repo.commit('unsigned revert merged by mistake')
     repo.git('push', '-q', 'origin', 'main')
     repo.git('switch', '-q', 'work')
-    assert repo.check().approvals['extra_billable_test_api_calls'] is True  # 工作分支自己的授权仍然有效
+    pushed = repo.git('rev-parse', 'refs/remotes/origin/main')
+    repo.git('branch', '-f', 'main', 'work')  # 本地 main 与工作分支都还是有效的授权，只有 origin/main 带着未签名的回退
+    # 本地核验以 origin/main 为准（优先于本地 main）：未签名的回退让所有授权按否处理（ADR-026，R2-03）
+    local = repo.check()
+    assert (local.main_ref, local.main_sha) == ('refs/remotes/origin/main', pushed)
+    assert local.approvals['extra_billable_test_api_calls'] is False
     report = run('reverted')
     assert report['results'] == {'G5': 'NOT_RUN'} and not (repo.path / 'live-ran').exists(), report['gates']['G5']['reason']
+    assert 'origin 上 main' in report['gates']['G5']['reason']  # 拒绝来自对 origin/main 的核验，不只是本地（R1-04）
 
 
 @pytest.mark.parametrize('text', ['null\n', '[]\n', '{"milestones": "M1"}\n', '{"milestones": [1]}\n',
@@ -480,7 +494,7 @@ def test_a_criss_cross_merge_keeps_a_signed_withdrawal(repo, keys):
 
 
 def test_signed_changes_on_both_sides_of_one_file_can_be_merged(repo, keys):
-    """两边各自签名改了检查点文件的不同里程碑：git 能干净合并的，合并结果就是两边的改动（ADR-022）。"""
+    """两边各自签名改了检查点文件的不同里程碑：人签名合并就行，未签名的合并不算（ADR-026）。"""
     repo.approve(keys['owner'], keys['owner'])
     repo.git('branch', 'side')
     cp = checkpoints()
@@ -493,7 +507,10 @@ def test_signed_changes_on_both_sides_of_one_file_can_be_merged(repo, keys):
     repo.write('.ai/checkpoints.json', cp)
     repo.commit('owner adds a gate to M1', keys['owner'])
     repo.git('switch', '-q', 'main')
-    repo.git('merge', '-q', '--no-ff', '-m', 'merge both gate changes', 'side')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge both gate changes without a signature', 'side')
+    assert any('合并提交' in v for v in repo.check().violations)  # 合并带进了 M1 的改动，合并本身没签名（ADR-026）
+    repo.git('reset', '-q', '--hard', 'HEAD^')
+    repo.git('-c', 'gpg.format=ssh', '-c', f"user.signingkey={keys['owner']}", 'merge', '-q', '-S', '--no-ff', '-m', 'owner merges both gate changes', 'side')
     merged = json.loads((repo.path / '.ai/checkpoints.json').read_text(encoding='utf-8'))['milestones']
     assert [m['gates'] for m in merged] == [['G0', 'G1'], ['G0', 'G2']]
     assert repo.check().violations == []
@@ -518,3 +535,93 @@ def test_an_approvers_file_in_another_encoding_is_rejected_at_a_revision_too(rep
     head = repo.commit('owner saves the approvers file as UTF-16', keys['owner'])
     assert repo.check().violations
     assert approvals.check(repo.path, env={}, rev=head).violations
+
+
+def test_a_branch_must_carry_the_authority_of_main(repo, keys):
+    """代理的分支不改授权文件：main 上人签名改了授权之后，落后的分支先合入 main（ADR-026）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('switch', '-q', '-c', 'work')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    repo.commit('agent work')
+    repo.git('switch', '-q', 'main')
+    repo.write('.ai/approvals.json', billing(True))
+    repo.commit('owner allows billable test calls', keys['owner'])
+    repo.git('switch', '-q', 'work')
+    report = repo.check()
+    assert any('先合入 main' in v for v in report.violations) and report.approvals['extra_billable_test_api_calls'] is False
+    repo.git('merge', '-q', '--no-ff', '-m', 'agent merges main', 'main')  # 分支上的合并不需要签名
+    report = repo.check()
+    assert report.violations == [] and report.approvals['extra_billable_test_api_calls'] is True
+
+
+def test_side_branch_commits_count_only_where_they_land_on_main(repo, keys):
+    """旁支上未签名的授权改动不检查；它被撤回、合并没有带进任何授权改动时不算违规（ADR-026）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    repo.git('switch', '-q', '-c', 'side')
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 400})
+    repo.commit('unsigned budget change on a side branch')
+    assert any('先合入 main' in v for v in repo.check().violations)  # 在分支上：授权与 main 不同
+    repo.write('.ai/budget.json', BUDGET)
+    repo.commit('revert it')
+    repo.git('switch', '-q', 'main')
+    repo.git('merge', '-q', '--no-ff', '-m', 'merge the side branch', 'side')
+    assert repo.check().violations == []
+
+
+def test_an_unconfigured_branch_cannot_keep_a_switch_main_turned_off(repo):
+    """未配置签名人时，main 关掉 merge_to_main 之后，没合入 main 的旧分支也不能再报告它有效（R1-01）。"""
+    repo.write('.ai/approvals.json', {**APPROVALS, 'merge_to_main': True})
+    repo.commit('merge switch on')
+    repo.git('switch', '-q', '-c', 'work')
+    (repo.path / 'x.txt').write_text('x\n', encoding='utf-8')
+    repo.commit('agent work')
+    repo.git('switch', '-q', 'main')
+    repo.write('.ai/approvals.json', APPROVALS)
+    repo.commit('merge switch off')
+    repo.git('switch', '-q', 'work')
+    report = repo.check()
+    assert report.mode == 'unconfigured' and any('先合入 main' in v for v in report.violations)
+    assert report.approvals['merge_to_main'] is False
+    repo.git('merge', '-q', '--no-ff', '-m', 'agent merges main', 'main')
+    report = repo.check()
+    assert report.violations == [] and report.approvals['merge_to_main'] is False
+
+
+def test_the_report_names_the_main_it_checked(repo, keys):
+    """核验结果带上所选的 main 引用与提交号，检查点返回前可以再比一次（R1-02）。"""
+    report = repo.check()
+    assert report.main_ref == 'refs/heads/main' and report.main_sha == repo.git('rev-parse', 'main')
+
+
+def test_the_previous_main_must_stay_on_the_first_parent_line(repo, keys):
+    """推送后原来的 main 只能经第二父提交到达：第一父链被改写，旧密钥可以绕过轮换，判违规（ADR-026，R2-01）。"""
+    repo.approve(keys['owner'], keys['owner'])
+    base = repo.git('rev-parse', 'HEAD')
+    repo.write('.ai/budget.json', {**BUDGET, 'max_iterations_per_session': 50})
+    previous = repo.commit('owner changes the budget on main', keys['owner'])
+    assert approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': base}).violations == []  # main 正常前进：推送前的 main 是严格的第一父祖先（R3-03）
+    repo.git('switch', '-q', '-c', 'stale', base)
+    repo.git('-c', 'gpg.format=ssh', '-c', f"user.signingkey={keys['owner']}", 'merge', '-q', '-S', '--no-ff', '-m',
+             'merge the newer main as a side branch', 'main')
+    repo.git('switch', '-q', 'main')
+    repo.git('reset', '-q', '--hard', 'stale')  # 新的 main：原来的 main 只在第二父链上
+    report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
+    assert any('第一父链' in v and previous[:12] in v for v in report.violations), report.violations
+
+
+def test_a_rewritten_first_parent_line_is_caught_without_approvers_too(repo, keys):
+    """未配置签名人的新链：原 main 上的签名人配置被挤到第二父链，核验不能退回未配置模式（R3-01）。"""
+    repo.write('.ai/approvals.json', {**APPROVALS, 'merge_to_main': True})
+    before_config = repo.commit('merge switch on, before approvers')
+    repo.approve(keys['owner'], keys['owner'])
+    repo.write('.ai/approvals.json', APPROVALS)
+    previous = repo.commit('owner turns the merge switch off', keys['owner'])
+    repo.git('switch', '-q', '-c', 'rewrite', before_config)
+    repo.git('merge', '-q', '--no-ff', '-s', 'ours', '-m', 'keep the old files, hide main on the second parent', 'main')
+    repo.git('switch', '-q', 'main')
+    repo.git('reset', '-q', '--hard', 'rewrite')
+    report = approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous})
+    assert any('第一父链' in v for v in report.violations), report.violations
+    assert report.approvals['merge_to_main'] is False
+    # 按提交核验不做这项检查：核验一个历史提交，不能因推送前的 main 更新而误判为改写（C-04）
+    assert approvals.check(repo.path, env={'ZC_PREVIOUS_MAIN': previous}, rev=before_config).violations == []

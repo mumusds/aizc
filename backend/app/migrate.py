@@ -9,7 +9,8 @@ from sqlalchemy import Connection, text
 from app.db import create_db_engine
 
 MIGRATIONS = Path(__file__).resolve().parent / "migrations"
-# Alembic's bookkeeping lives outside public, so the runtime role never sees it and public holds only the 45 tables.
+# Alembic's bookkeeping lives outside public, so the runtime role never sees it;
+# public holds only the 46 contract tables.
 VERSION_SCHEMA = "alembic"
 
 

@@ -237,8 +237,8 @@ def main_billing(root: Path) -> tuple[str | None, str | None]:
 
     返回（不启动的理由或 None，核验的 main 提交号）；调用方在启动前最后再比一次 origin/main 没有移动（R2-03）。
 
-    人在自己的机器上签名撤回授权、经 PR 合入 main；受测分支没合入 main 时，它自己的授权仍是旧的。main 的授权同样
-    按 ADR-018 核验整段历史：撤回之后误合入的未签名回退，把原值改回 true 也不算。
+    人在自己的机器上签名撤回授权，直接推到 main 或签名合并（ADR-026）；受测分支没合入 main 时，它自己的授权仍是旧的。
+    main 的授权按 ADR-026 只认第一父链上人签名的提交：撤回之后未签名的回退，把原值改回 true 也不算。
     """
     unreachable = '取不到 origin 上 main 的最新授权，不启动真实模型测试', None
     env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}

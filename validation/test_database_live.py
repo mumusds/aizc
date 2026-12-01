@@ -108,7 +108,7 @@ def test_server_is_the_target_postgresql_version(db):
 def test_migration_creates_all_tables_with_forced_rls(db):
     rows = db['conn'].execute("""select c.relname, c.relrowsecurity, c.relforcerowsecurity from pg_class c
         join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relkind='r'""").fetchall()
-    assert len(rows) == 45
+    assert len(rows) == 46
     for name, enabled, forced in rows:
         assert (enabled and forced) == (name not in IDENTITY), name
 
@@ -381,6 +381,46 @@ def test_connector_and_provider_constraints(db):
         with pytest.raises(psycopg.errors.CheckViolation):
             c.execute(stmt, args)
 
+
+
+def test_ai_settings_default_closed_and_routing_stays_in_the_workspace(db):
+    """ADR-028：每个工作区至多一行，外发开关默认关闭；路由槽位不能指向别的工作区的模型条目；别的工作区看不到这一行。"""
+    a, b = db['ids']['a'], db['ids']['b']
+    c = db['conn']
+    other = c.execute("INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,'b-cloud','openai_compatible','https://b.example','remote','generation') RETURNING id",
+                      (b['ws'],)).fetchone()[0]
+    assert c.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s) RETURNING enabled, remote_content_policy, routing_generation_public',
+                     (a['ws'],)).fetchone() == (False, 'disabled', None)
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        c.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s)', (a['ws'],))
+    # 四个路由槽位各自只能指向本工作区的条目：同工作区的能写入，别的工作区的触发外键违规
+    # 每个槽位都用合同允许的条目：公开生成用云端，私有生成、嵌入、重排用本机（docs/12 第 4 节）
+    insert = "INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,%s,'local','http://m:8080',%s,%s) RETURNING id"
+    own = {}
+    for key, role, location in (('public', 'generation', 'remote'), ('private', 'generation', 'host'),
+                                ('embedding', 'embedding', 'host'), ('rerank', 'rerank', 'host')):
+        own[key] = c.execute(insert, (a['ws'], f'a-{key}', location, role)).fetchone()[0]
+        own[f'other-{key}'] = other if key == 'public' else c.execute(insert, (b['ws'], f'b-{key}', location, role)).fetchone()[0]
+    for slot, role in (('routing_generation_public', 'public'), ('routing_generation_private', 'private'),
+                       ('routing_embedding', 'embedding'), ('routing_rerank', 'rerank')):
+        c.execute(f'UPDATE ai_settings SET {slot}=%s WHERE workspace_id=%s', (own[role], a['ws']))
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            c.execute(f'UPDATE ai_settings SET {slot}=%s WHERE workspace_id=%s', (own[f'other-{role}'], a['ws']))
+    c.execute('UPDATE ai_settings SET routing_generation_public=NULL, routing_generation_private=NULL, routing_embedding=NULL, routing_rerank=NULL WHERE workspace_id=%s', (a['ws'],))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        c.execute("UPDATE ai_settings SET remote_content_policy='everything' WHERE workspace_id=%s", (a['ws'],))
+    c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
+    # 阳性对照：应用角色在自己的工作区里能写能读（漏了访问策略时，强制行级安全会把自己的行也挡掉）
+    with As(db, ws=a['ws'], commit=True) as ca:
+        ca.execute("INSERT INTO ai_settings(workspace_id, enabled, remote_content_policy) VALUES (%s, true, 'public_only')", (a['ws'],))
+    with As(db, ws=a['ws']) as ca:
+        assert ca.execute('select enabled, remote_content_policy from ai_settings').fetchall() == [(True, 'public_only')]
+    with As(db, ws=b['ws']) as cb:
+        assert cb.execute('select count(*) from ai_settings').fetchone()[0] == 0
+        assert cb.execute("update ai_settings set remote_content_policy='disabled'").rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cb.execute('INSERT INTO ai_settings(workspace_id) VALUES (%s)', (a['ws'],))
+    c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
 
 def test_reminder_import_and_usage_constraints(db):
     a = db['ids']['a']
