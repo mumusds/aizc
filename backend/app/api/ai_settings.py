@@ -44,6 +44,7 @@ adapters (T029). Until then a non-null api_key is refused rather than dropped.
 
 from collections.abc import Mapping
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -53,7 +54,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import plain_http_url
+from app.config import plain_http_url, shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -114,7 +115,12 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
         providers=[
             # healthy and last_checked_at come from probing, which T029 adds; never probed reads as null.
-            schemas.AIProvider(**{k: v for k, v in e.items() if k != "created_at"}, healthy=None, last_checked_at=None)
+            schemas.AIProvider(
+                **{k: v for k, v in e.items() if k not in ("created_at", "base_url")},
+                base_url=shown_url(e["base_url"]),
+                healthy=None,
+                last_checked_at=None,
+            )
             for e in row.providers
         ],
     )
@@ -132,7 +138,8 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, Any]:
         ),
         {"ws": ws},
     )
-    return {row.id: row for row in rows}
+    # Compared as getAISettings shows them (R4-01, R7-01): an entry sent back as shown is unchanged.
+    return {row.id: SimpleNamespace(**{**row._asdict(), "base_url": shown_url(row.base_url)}) for row in rows}
 
 
 def _claim_stored(items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]) -> list[schemas.AIProviderWrite]:

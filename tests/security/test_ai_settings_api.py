@@ -32,6 +32,11 @@ EMBED, RERANK, LOCAL_GEN = HOST_MODELS = (
 EMBED_B = HostModel(base_url="http://127.0.0.1:8083/v1", provider_type="local_tei", role="embedding", model_name="e-b")
 # Another model at EMBED's own address and adapter: only the model name differs (R2-04).
 EMBED_C = HostModel(base_url=EMBED.base_url, provider_type=EMBED.provider_type, role="embedding", model_name="e-c")
+# EMBED's own model under another role, and through another adapter: only that field differs (R7-03).
+EMBED_R = HostModel(
+    base_url=EMBED.base_url, provider_type=EMBED.provider_type, role="rerank", model_name=EMBED.model_name
+)
+EMBED_P = HostModel(base_url=EMBED.base_url, provider_type="other_tei", role="embedding", model_name=EMBED.model_name)
 # EMBED's own model at another address: only the address differs (R6-02).
 EMBED_D = HostModel(base_url="http://127.0.0.1:8084/v1", provider_type=EMBED.provider_type, role="embedding",
                     model_name=EMBED.model_name)  # fmt: skip
@@ -50,7 +55,8 @@ WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "mo
 
 @pytest.fixture
 def ai_app(live_config: AppConfig) -> Iterator[FastAPI]:
-    app = create_app(live_config.model_copy(update={"host_models": (*HOST_MODELS, EMBED_B, EMBED_C, EMBED_D)}))
+    models = (*HOST_MODELS, EMBED_B, EMBED_C, EMBED_D, EMBED_R, EMBED_P)
+    app = create_app(live_config.model_copy(update={"host_models": models}))
     yield app
     app.state.engine.dispose()
 
@@ -188,7 +194,7 @@ def test_saved_settings_read_back_item_by_item_in_another_session(
     [
         {"base_url": "http://127.0.0.1:9999/v1"},  # an address the instance does not run
         {"provider_type": "openai_compatible"},
-        {"role": "rerank"},
+        {"role": "generation"},  # the instance runs this model for embedding and rerank only
         {"model_name": "e-2048"},
     ],
 )
@@ -320,6 +326,9 @@ def test_an_entry_a_run_or_a_profile_refers_to_cannot_become_another_model(
         host(EMBED_B),
         {"model_name": EMBED_C.model_name},
         {"base_url": EMBED_D.base_url},
+        {"role": "rerank"},
+        {"provider_type": EMBED_P.provider_type},
+        {"location": "remote"},  # the same address and model, now a remote entry
         REMOTE | {"role": "embedding"},
     ):
         response = put(page, csrf, settings([as_written(used) | other, as_written(free_now)]))
@@ -716,6 +725,7 @@ def test_a_revocation_in_flight_is_seen_before_an_entry_is_bound(
         "https://-bad.example/v1",
         "http://192.168.1.256/v1",  # ends in a number, so an IPv4 address to browsers, and not a valid one (R6-01)
         "http://1.2.3/v1",
+        "http://example.0x1f/v1",
     ],
 )
 def test_an_address_with_whitespace_or_control_characters_is_refused(
@@ -910,6 +920,7 @@ def test_a_slot_newly_naming_a_connector_entry_waits_for_a_revocation_in_flight(
         "http://[::1]:8080/v1",
         "http://10.89.0.5:8000/v1",
         "http://192.168.1.255/v1",
+        "http://0x-llm:11434/v1",  # does not end in a number (R7-02)
         "https://模型.example/v1",
     ],
 )
@@ -945,3 +956,41 @@ def test_both_operations_need_the_settings_admin_scope(
     assert contract.check("getAISettings", cli.get(AI, headers=admin))["remote_content_policy"] == "disabled"
     assert contract.check("setAISettings", cli.put(AI, content=body, headers=admin | json_type))["enabled"] is False
     assert page.get(AI).json()["remote_content_policy"] == "public_only"
+
+
+def test_a_stored_address_that_holds_a_key_is_never_read_back(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R7-01: rows the database holds with user info, a query or a fragment in the address (written around the API)
+    read without them, with or without a settings row; sent back as shown they are unchanged, a run notwithstanding,
+    and the next save stores the address as shown."""
+    account, key = make_account(), "s3cretKEY"
+    rows = (
+        ("cloud", "remote", "generation", "openai_compatible", f"https://u:{key}@llm.example.com/v1?key={key}#{key}"),
+        ("local", "host", "embedding", EMBED.provider_type, f"http://u:{key}@127.0.0.1:8081/v1"),
+    )
+    with live_db.admin() as su:
+        for name, location, role, adapter, url in rows:
+            su.execute(
+                "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+                " enabled) VALUES (%s, %s, %s, %s, %s, %s, 'm', false)",
+                (account.workspace_id, name, location, role, adapter, url),
+            )
+    page, csrf = signed_in(ai_app, account)
+    read = page.get(AI)
+    assert key not in read.text
+    shown = {e["name"]: e for e in contract.check("getAISettings", read)["providers"]}
+    assert (shown["cloud"]["base_url"], shown["local"]["base_url"]) == (
+        "https://llm.example.com/v1",
+        "http://127.0.0.1:8081/v1",
+    )
+    record_run(live_db, account, shown["cloud"]["id"])
+    # Sent back as shown: the remote entry keeps its model (a run refers to it), the retired host entry is kept
+    # switched off, and egress is turned on and off again.
+    for policy in ("public_only", "disabled"):
+        kept = put(page, csrf, settings([as_written(e) for e in shown.values()], remote_content_policy=policy))
+        assert kept.status_code == 200, kept.text
+        assert key not in kept.text
+    with live_db.admin() as su:
+        stored = su.execute("SELECT base_url FROM provider_configs WHERE id = %s", (shown["cloud"]["id"],)).fetchone()
+    assert stored == ("https://llm.example.com/v1",)

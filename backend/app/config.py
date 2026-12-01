@@ -11,7 +11,7 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -47,8 +47,9 @@ def _host_ok(host: str) -> bool:
     except UnicodeError:
         return False
     labels = name.lower().removesuffix(".").split(".")
-    # A host that ends in a number is an IPv4 address to browsers (WHATWG URL), so it must be a valid one (R6-01).
-    if labels[-1].isdigit() or labels[-1].startswith("0x"):
+    # A host that ends in a number (decimal, or 0x and hex digits) is an IPv4 address to browsers (WHATWG URL), so it
+    # must be a valid one (R6-01); a name such as 0x-llm does not end in a number (R7-02).
+    if labels[-1].isdigit() or re.fullmatch(r"0x[0-9a-f]*", labels[-1]):
         return False
     return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in labels)
 
@@ -81,6 +82,24 @@ class MigratorConfig(BaseModel):
     database_url: str
 
     _database_url = field_validator("database_url")(_check_database_url)
+
+
+def shown_url(url: str) -> str:
+    """A stored model address as the API shows it: getAISettings never returns a key (docs/07 section 7). A plain
+    address is shown as it is; otherwise user info, query and fragment, which may hold one, are dropped, and an address
+    that is still not plain is shown empty (R7-01)."""
+    if plain_http_url(url):
+        return url
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None else "")
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return rebuilt if plain_http_url(rebuilt) else ""
 
 
 class HostModel(BaseModel):
