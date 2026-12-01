@@ -107,3 +107,17 @@
 后续待办（已一并处理）：docs/40 第 7 节与 `TAG_ENV` 的注释说驱动启动的每个进程都带工作树标记，实际只有会话与检查点带，驱动自己的只读 git 查询不带。两处都改成实际情况。
 
 变异检验：删掉 `--no-show-signature` 的变异被抓到，失败在“没有 run_command”那条断言上。
+
+## 第四次收口复核（人 2026-12-01 要求继续修改后再审）
+
+- 审核的差异：`980bf5d..a5739f2`
+- 结论：changes_requested；高 0、中 2；没有后续待办；驱动运行逻辑没有意见
+- 原始结果：`reports/runtime/codex-review-20261201T154735Z-rclosing.9Dqfet/review.json`，SHA-256 `80a4a2d7f0477905ba1c913eaf16c7a48d725ab269e0c42b256d7219e5aef253`
+- `a5739f2` 上的完整验证：verify.py 六档、`check_contract_adr.py`、`run_gates.py --established`（G0、G1、G2 49、G3 38、G6 42 全部 PASS）、`approvals.py`（merge_to_main 为 true）、`checkpoint.py`（continue）退出码都是 0
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| RC4-01 | 中 | 临时目录含空格时，git 在跟踪记录里给程序路径加单引号，正对照认不出已启动的替身 | 成立（旧用例在含空格的 `--basetemp` 下失败） | 按 shell 规则解析 `run_command` 行的参数再比较；含空格的 `--basetemp` 下通过 |
+| RC4-02 | 中 | 构造签名提交时没有屏蔽宿主的全局配置，全局 `core.hooksPath` 的 `reference-transaction` 钩子会拦下这次更新 | 成立（全局配置指向拒绝一切的钩子时，旧用例失败） | 读写对象时屏蔽全局与系统配置，引用经夹具的 `git()` 更新；同样的钩子下通过 |
+
+变异检验：删掉 `--no-show-signature` 的变异在含空格的临时目录下照样被抓到。
