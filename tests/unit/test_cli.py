@@ -98,6 +98,16 @@ def test_commands_refuse_to_start_without_configuration(command: str) -> None:
     assert "TECHVAULT_CONFIG_FILE is not set" in err
 
 
+def test_configuration_errors_name_the_field_but_never_print_its_value(tmp_path: Path) -> None:
+    """S-M7: the configuration holds the database password; a rejected value is named, not echoed."""
+    secret = "zc-sentinel-" + "b" * 32
+    config = write_config(tmp_path, database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin=secret)
+    proc = techvault("serve", "--port", str(free_port()), config=config)
+    _, err = proc.communicate(timeout=START_TIMEOUT)
+    assert proc.returncode != 0
+    assert "public_origin" in err and secret not in err
+
+
 def test_serve_rejects_unknown_configuration_keys(tmp_path: Path) -> None:
     config = write_config(
         tmp_path,

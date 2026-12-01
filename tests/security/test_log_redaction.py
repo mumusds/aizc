@@ -5,6 +5,7 @@ path hide_parameters alone does not cover. Besides our own handler, Uvicorn re-l
 the 500 response and SQLAlchemy's pool logs failed resets, so one test runs the production entry point for real.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -14,17 +15,21 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx2 as httpx
 import pytest
+from conftest import LiveDatabase
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 
+from app import logsafe
 from app.config import AppConfig
 from app.db import create_db_engine
-from app.logsafe import install_log_redaction
+from app.logsafe import exception_summary, install_log_redaction
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = """
@@ -101,16 +106,72 @@ def test_the_engine_never_formats_sql_parameters_into_messages(live_config: AppC
 
 
 def test_library_loggers_get_the_summary_too(live_config: AppConfig, caplog: pytest.LogCaptureFixture) -> None:
-    """R1-02: SQLAlchemy's pool logs failed resets with exc_info; exceptions passed as arguments are summarised too."""
+    """R1-02, R2-02: a record that carries an exception gets a fixed message; exceptions passed as arguments are
+    summarised. asyncio's default handler puts the exception's repr into the message text itself."""
     install_log_redaction()
     secret = sentinel()
     exc = failing_query(live_config.database_url, secret)
     assert secret in str(exc)  # the raw text really carries the value
-    with caplog.at_level(logging.DEBUG):
-        logging.getLogger("sqlalchemy.pool.impl.QueuePool").error("Exception during reset or similar", exc_info=exc)
-        logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=(type(exc), exc, None))
-        logging.getLogger("techvault.worker").warning("job failed: %s", exc)
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_exception(exc)
+        with caplog.at_level(logging.DEBUG):
+            logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=(type(exc), exc, None))
+            logging.getLogger("techvault.worker").warning("job failed: %s", exc)
+            loop.default_exception_handler(
+                {"message": "Future exception was never retrieved", "exception": exc, "future": future}
+            )
+        future.exception()  # retrieved: no second report when the loop goes away
+    finally:
+        loop.close()
     assert secret not in caplog.text and caplog.text.count("sqlalchemy.exc.DataError sqlstate=22P02") == 3
+
+
+def test_a_real_pool_reset_failure_is_logged_without_the_value(
+    live_config: AppConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R2-04: SQLAlchemy itself handles a failed reset (logs it and drops the connection); the log has no sentinel."""
+    install_log_redaction()
+    secret = sentinel()
+    engine = create_db_engine(live_config.database_url)
+
+    @event.listens_for(engine, "reset")
+    def failing_reset(dbapi_connection: Any, record: Any, state: Any) -> None:
+        dbapi_connection.cursor().execute("SELECT CAST(%s AS uuid)", (secret,))
+
+    try:
+        with caplog.at_level(logging.DEBUG, logger="sqlalchemy.pool"), engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        pool_errors = [r for r in caplog.records if r.name.startswith("sqlalchemy.pool") and r.levelno >= logging.ERROR]
+        assert pool_errors and "sqlstate=22P02" in caplog.text
+        assert secret not in caplog.text
+    finally:
+        engine.dispose()
+
+
+def test_our_frames_survive_a_wheel_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2-03: from a wheel the app package sits under site-packages like the libraries; its frames are still kept."""
+    app_parent = str(Path(logsafe.__file__).resolve().parent.parent)
+    monkeypatch.setattr(logsafe, "_LIBRARY_PATHS", (*logsafe._LIBRARY_PATHS, app_parent))
+    with pytest.raises(TypeError) as raised:
+        create_db_engine("postgresql://u@127.0.0.1:1/db", check_runtime_role=False, pool_size="x")  # type: ignore[arg-type]
+    summary = exception_summary(raised.value)
+    assert "db.py:" in summary and "create_db_engine" in summary
+
+
+def test_a_failed_migration_prints_no_echoed_value(live_db: LiveDatabase, tmp_path: Path) -> None:
+    """R2-01: an uncaught error in `techvault migrate` goes through the summarising excepthook, not Python's own."""
+    secret = sentinel()
+    url = urlunsplit(urlsplit(live_db.admin_url)._replace(path="/" + secret))
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"database_url": url}))
+    env = {**os.environ, "TECHVAULT_CONFIG_FILE": str(config), "PYTHONPATH": str(ROOT / "backend")}
+    command = "import sys; from app.cli import main; sys.exit(main(['migrate']))"
+    run = subprocess.run([sys.executable, "-c", command], env=env, capture_output=True, text=True, timeout=120)
+    output = run.stdout + run.stderr
+    assert run.returncode != 0 and "OperationalError" in output, output
+    assert secret not in output, output
 
 
 def free_port() -> int:

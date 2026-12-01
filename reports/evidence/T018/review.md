@@ -23,3 +23,20 @@ T018（隐私与外发策略）分片实现，叠在 ADR-028（PR #15）之上�
 - PostgreSQL 服务端自己的错误日志是另一个出口；部署验收（T036、T021）时核对数据库容器的日志策略。
 
 变异检验：6 处变异（去掉 exc_info 的替换、去掉参数的替换、两处安装都去掉、不留本项目帧、去掉 `hide_parameters`、处理器改回记异常文字）全部被抓到。
+
+### 第 2 轮
+
+- 审核的提交：`d4d2dd4...708e756`，重点是 `e277e71..708e756`
+- 结论：changes_requested；高 2、中 2、低 0；后续待办 1 条（PostgreSQL 服务端日志，第 1 轮已记）
+- 原始结果：`reports/runtime/codex-review-20261201T050733Z-r2.GHqXnD/review.json`，SHA-256 `5e8de7934d813a1c468bd3877d2f997a30e4c143d068e109cb4a1ec7bbd25743`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 高 | `techvault migrate` 失败时，Python 自己把诊断打到 stderr | 成立 | 安装时一并换掉 `sys.excepthook` 与 `threading.excepthook`，只打摘要；用不存在的哨兵库名真跑一次迁移 |
+| R2-02 | 高 | asyncio 把异常的 repr 写进消息正文，工厂沿用正文 | 成立 | 带异常的记录改用固定消息（记录器、代码位置、摘要），不沿用正文；用例经过 asyncio 的默认异常处理器 |
+| R2-03 | 中 | wheel 安装后业务帧落在 site-packages，被当成依赖帧 | 成立 | 按 app 包的实际根目录认业务帧；用例模拟 wheel 布局 |
+| R2-04 | 中 | 连接池用例没触发真实的复位失败 | 成立 | 在测试引擎的 reset 监听器里执行会回显哨兵的转换，由 SQLAlchemy 自己处理失败 |
+
+变异检验：共 9 处变异全部被抓到。高、中级条数：3、4。
+
+R2-01 的修复（摘要化的 excepthook）一开始把配置错误的提示也藏掉了，已有的 `tests/unit/test_cli.py` 抓到了这个回归。改法：自己写、不含使用者内容的异常标为 `SafeMessage`（`ConfigError`），摘要保留它们的文字；pydantic 的校验错误改包成只列字段路径与提示的 `ConfigError`，不带输入值（配置里有数据库密码），并补了“只报字段、不回显值”的用例。

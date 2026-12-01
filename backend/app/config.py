@@ -9,13 +9,15 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from app.logsafe import SafeMessage
 
 CONFIG_ENV = "TECHVAULT_CONFIG_FILE"
 DATABASE_SCHEMES = ("postgresql", "postgres")
 
 
-class ConfigError(Exception):
+class ConfigError(SafeMessage):
     pass
 
 
@@ -62,7 +64,12 @@ def load[T: BaseModel](model: type[T]) -> T:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read {CONFIG_ENV}: {exc}") from exc
-    return model.model_validate(data)
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        # Field paths and pydantic's messages only: the input values include the database password (S-M7).
+        problems = "; ".join(f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" for err in exc.errors())
+        raise ConfigError(f"invalid {CONFIG_ENV}: {problems}") from None
 
 
 def load_app_config() -> AppConfig:
