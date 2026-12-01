@@ -642,8 +642,9 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
    - 出口不向它发送：ADR-028 第 6 条要求每次发送前按当前实例配置核对，这一点不变。
    - 它不会被自动删除：AI 运行记录与嵌入档案还引用它。没有被引用的，工作区可以删除；被引用的，删除照旧返回 409。
    - 被 AI 运行记录或嵌入档案引用的条目（不论是否撤下）不能改模型身份：`location`、`role`、`provider_type`、`base_url`、`model_name`、`connector_id` 任何一项变了就返回 409。名称与启停可以改（撤下的 host 条目另受下一条限制）。要换模型就新加一条。这样每条运行记录与嵌入档案指向的，始终是它当时用的那个模型。
-   - ADR-028 第 5 条说的“写入 host 条目”，指新增 host 条目，或者改动已存 host 条目。`setAISettings` 的请求原样带上一条撤下的条目，不算写入，放行。“原样”指：`id` 是这条的；`name`、`location`、`role`、`provider_type`、`base_url`、`model_name`、`connector_id` 都与已存的相同；`api_key` 为 null 或不写；`enabled` 为 false（不论原来是不是启用的）。不满足其中任何一项（例如只改了名称，或者要启用它），就照第 5 条核对，与实例配置不一致就 422。
+   - ADR-028 第 5 条说的“写入 host 条目”，指新增 host 条目，或者改动已存 host 条目。`setAISettings` 的请求原样带上一条撤下的条目，不算写入，放行。“原样”指：`id` 是这条的；`name`、`location`、`role`、`provider_type`、`base_url`、`model_name`、`connector_id` 都与已存的相同（请求里不写的可选字段按 null 比较）；`api_key` 为 null 或不写；`enabled` 为 false（不论原来是不是启用的）。不满足其中任何一项（例如只改了名称，或者要启用它），就照第 5 条核对，与实例配置不一致就 422。
    - 原来就指向撤下的条目的路由槽位，可以保持不变；用到它的调用在发送前被出口拒绝，记一条失败的 `ai_runs`。把槽位改成指向撤下的条目，返回 422。
+   - 判定顺序：先按 ADR-028 第 5 条与其他字段规则核对整个请求，不合规就 422；都合规以后，再查被引用条目的模型身份，变了就 409。
    - 不合规的条目在 422 的 `error.details.fields` 里以 `body.providers.<序号>` 指出，客户端据此定位到那一条。设置页怎么标出撤下的条目、提示先停用，归 T029（ADR-024 让它认领模型设置界面），由它开工前补进设计原型。
 3. 其余照 ADR-028。
 
@@ -659,6 +660,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - `validation/test_database_live.py`：`ai_settings.daily_budget` 接受 0、0.29、1000000；拒绝 0.295、1000000.01、负数。
 - `validation/test_contracts.py`：OpenAPI 里 `daily_budget` 的上限是 1000000，没有 `multipleOf`。
 - `validation/test_prototype.py`：原型的预算对话框存得下 0.29（按回车）、0 与 1000000；0.295、1000001、-1、1e3 提示错误，预算不变；留空存为 null，显示“未设置”。
-- 接口层的检查与撤下条目的规则，由 T018 第 2 片实现并验收，至少包括：撤下的条目被嵌入档案引用且仍启用时，`enabled=true` 的请求被 422，`body.providers.<序号>` 指向它；停用它、同时关闭外发的请求成功，原来的槽位不变；随后改它的模型身份返回 409；只被 AI 运行记录引用的条目改模型身份也返回 409。
+- 接口层的检查与撤下条目的规则，由 T018 第 2 片实现并验收，至少包括：撤下的条目被嵌入档案引用且仍启用时，`enabled=true` 的请求被 422，`body.providers.<序号>` 指向它；停用它、同时关闭外发的请求成功，原来的槽位不变；停用请求里不写 `connector_id` 与写成 null 都成功；随后把它改成实例配置里另一条本机模型（第 5 条合规）返回 409；只被 AI 运行记录引用的条目这样改也返回 409；只改名称或要启用它，返回 422。
+- 出口由 T018 验收：合成请求先确认能到达本机记录端点；然后只从实例配置里撤下这个模型，记录端点照样可达，工作区的条目仍启用、路由不变；再次调用时，记录端点新增的请求为零，并多一条 `state=failed` 的 `ai_runs`。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/prototype-strings.json`（生成）、`database/001_initial.sql`、`design/web/app2.js`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`validation/test_prototype.py`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
