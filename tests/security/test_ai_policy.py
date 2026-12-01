@@ -102,6 +102,19 @@ def test_the_resource_setting_wins_over_preferences_and_defaults(
         assert decide([got[article]], "remote", mode=mode) == "policy_forbids_remote"
 
 
+@pytest.mark.parametrize(("own", "reason"), [("local_only", "policy_forbids_remote"), ("disabled", "policy_disabled")])
+def test_a_resource_setting_stricter_than_the_default_is_kept(
+    own: str, reason: str, engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """R5-01: nobody set a preference, so an article defaults to remote_allowed; the user tightened this one, and the
+    tighter setting stands: a resolver that took the looser of the two would let it out under public_only."""
+    account = make_account()
+    article = add_resource(live_db, account, "article", own)
+    got = effective(engine, account, article)[article]
+    assert got == Effective(own, explicit=True, secret=False)  # type: ignore[arg-type]
+    assert decide([got], "remote", mode="public_only") == reason
+
+
 def test_an_inherited_policy_is_the_strictest_preference_of_all_members(
     engine: Engine, make_account: Callable[..., Account], live_db: LiveDatabase
 ) -> None:
