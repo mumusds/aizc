@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1890,15 +1891,23 @@ def test_drive_opens_the_next_round_when_a_post_session_query_runs_out_of_time(t
     assert (record['stopped'], record['new_work_files'], record['progress']) == (None, None, False)
 
 
-def fake_sign_head(root):
-    """把 HEAD 换成带 OpenPGP 签名头的同一提交。签名是假的，不需要密钥：git 显示签名时照样启动 gpg.program 去验证。"""
-    raw = subprocess.run(['git', 'cat-file', 'commit', 'HEAD'], cwd=root, check=True, capture_output=True).stdout
+def fake_sign_head(root, git):
+    """把 HEAD 换成带 OpenPGP 签名头的同一提交。签名是假的，不需要密钥：git 显示签名时照样启动 gpg.program 去验证。
+    与 git_repo 一样屏蔽全局与系统配置（宿主的钩子不参与）；要原样的字节，读写对象不经 git()，引用照样经 git() 更新。"""
+    env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+    raw = subprocess.run(['git', 'cat-file', 'commit', 'HEAD'], cwd=root, env=env, check=True, capture_output=True).stdout
     header, message = raw.split(b'\n\n', 1)
     sig = (b'gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmAAAAAACgkQAAAAAAAAAAA=\n'
            b' =AAAA\n -----END PGP SIGNATURE-----')
-    signed = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=root, check=True,
+    signed = subprocess.run(['git', 'hash-object', '-t', 'commit', '-w', '--stdin'], cwd=root, env=env, check=True,
                             capture_output=True, input=header + b'\n' + sig + b'\n\n' + message).stdout.decode().strip()
-    subprocess.run(['git', 'update-ref', 'HEAD', signed], cwd=root, check=True)
+    git('update-ref', 'HEAD', signed)
+
+
+def started_programs(trace):
+    """GIT_TRACE 里 git 启动的子进程（run_command 行的第一个参数）。git 给含空格等字符的参数加单引号，按 shell 规则解析。"""
+    return [shlex.split(line.split('run_command: ', 1)[1])[0]
+            for line in trace.read_text(encoding='utf-8').splitlines() if 'run_command: ' in line]
 
 
 def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
@@ -1908,7 +1917,7 @@ def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
     root, git = drive_repo(tmp_path)
     before = drive.snapshot(root, drive.monotonic() + 20)
     commit_files(root, git, 'backend/m1.py')
-    fake_sign_head(root)
+    fake_sign_head(root, git)
     verifier = tmp_path / 'fake-gpg'
     verifier.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
     verifier.chmod(0o755)
@@ -1927,7 +1936,7 @@ def test_driver_git_queries_spawn_no_child_processes(tmp_path, monkeypatch):
     monkeypatch.setenv('GIT_TRACE', str(control))
     args = tuple(a for a in drive.LOG_ARGS if a != '--no-show-signature')
     drive.git_out(root, drive.monotonic() + 20, *args, stdin=b'HEAD\n^HEAD~1\n')
-    assert f'run_command: {verifier}' in control.read_text(encoding='utf-8')
+    assert str(verifier) in started_programs(control)
 
 
 def test_drive_halts_on_a_stop_seen_during_the_snapshot_before_a_session(tmp_path, monkeypatch):
