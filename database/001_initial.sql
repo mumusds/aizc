@@ -275,7 +275,7 @@ CREATE TABLE ai_settings (
 workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE RESTRICT,
 enabled boolean NOT NULL DEFAULT false,
 remote_content_policy text NOT NULL DEFAULT 'disabled' CHECK(remote_content_policy IN ('disabled','public_only','explicit_per_resource')),
-daily_budget numeric CHECK(daily_budget>=0), output_locale text CHECK(output_locale IN ('zh-CN','en')),
+daily_budget numeric CHECK(daily_budget>=0 AND daily_budget<=1000000 AND daily_budget=round(daily_budget,2)), output_locale text CHECK(output_locale IN ('zh-CN','en')),
 routing_generation_public uuid, routing_generation_private uuid, routing_embedding uuid, routing_rerank uuid,
 updated_at timestamptz NOT NULL DEFAULT now(),
 FOREIGN KEY(workspace_id,routing_generation_public) REFERENCES provider_configs(workspace_id,id),
