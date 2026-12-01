@@ -242,38 +242,53 @@ def test_an_inherited_policy_follows_the_strictest_member_whoever_sends(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
-    """Point 7, fourth item (ADR-028 point 4), roles fixed. Under public_only the owner sends an inherit article and
-    the remote model gets it (positive control); once only an ordinary member tightens the article type to local_only,
-    the owner's next send gets nothing. The owner relaxing the document type to remote_allowed while the member sets
-    nothing leaves the owner's inherit document local_only: it gets nothing either."""
-    account = make_account()
-    member = add_member(live_db, account)
-    with live_db.admin() as su:
-        roles = dict(
-            su.execute("SELECT user_id, role FROM memberships WHERE workspace_id = %s", (account.workspace_id,))
-        )
-    assert roles == {account.user_id: "owner", member: "member"}
-    settings(live_db, account)
+    """Point 7, fourth item (ADR-028 point 4), roles fixed, owners sending. Under public_only an owner sends an inherit
+    article and the remote model gets it (positive control); once only an ordinary member tightens the article type to
+    local_only, the owner's next send gets nothing. In a second workspace, the owner relaxes the document type to
+    remote_allowed: the owner's inherit document stays local_only and gets nothing while the member has no preference
+    row at all, and still nothing once the member's preferences say only that articles may go (the factory default
+    counts for the type they leave out); an article there goes (positive control)."""
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
-    to_remote = entry(live_db, account, "remote", url(remote))
-    article, document = add_resource(live_db, account, "article"), add_resource(live_db, account, "document")
-    mark = {article: f"ARTICLE-{secrets.token_hex(4)}", document: f"DOCUMENT-{secrets.token_hex(4)}"}
 
-    def by_owner(resource: uuid.UUID) -> Call:
-        return call(account, to_remote, resource, text=mark[resource])
+    def owner_and_member() -> tuple[Account, uuid.UUID, uuid.UUID]:
+        account = make_account()
+        member = add_member(live_db, account)
+        with live_db.admin() as su:
+            roles = su.execute("SELECT user_id, role FROM memberships WHERE workspace_id = %s", (account.workspace_id,))
+            assert dict(roles.fetchall()) == {account.user_id: "owner", member: "member"}
+        settings(live_db, account)
+        return account, member, entry(live_db, account, "remote", url(remote))
 
-    assert send(engine, config, by_owner(article), timeout=5).status == 200
+    def by_owner(account: Account, to_remote: uuid.UUID, resource: uuid.UUID) -> Call:
+        return call(account, to_remote, resource, text=f"MARK-{resource}")
+
+    first, member, to_remote = owner_and_member()
+    article = add_resource(live_db, first, "article")
+    assert send(engine, config, by_owner(first, to_remote, article), timeout=5).status == 200
     assert len(remote.requests) == 1
-    prefer(live_db, account.workspace_id, member, article="local_only")
-    assert refused(engine, config, by_owner(article)) == "policy_forbids_remote"
+    prefer(live_db, first.workspace_id, member, article="local_only")
+    assert refused(engine, config, by_owner(first, to_remote, article)) == "policy_forbids_remote"
     assert len(remote.requests) == 1
-    prefer(live_db, account.workspace_id, account.user_id, document="remote_allowed")
-    assert refused(engine, config, by_owner(document)) == "policy_forbids_remote"
+
+    second, other_member, to_remote = owner_and_member()
+    document, other_article = add_resource(live_db, second, "document"), add_resource(live_db, second, "article")
+    prefer(live_db, second.workspace_id, second.user_id, document="remote_allowed")
+    with live_db.admin() as su:
+        rows = su.execute("SELECT count(*) FROM user_settings WHERE user_id = %s", (other_member,)).fetchone()
+        assert rows == (0,)
+    assert refused(engine, config, by_owner(second, to_remote, document)) == "policy_forbids_remote"
+    prefer(live_db, second.workspace_id, other_member, article="remote_allowed")
+    assert refused(engine, config, by_owner(second, to_remote, document)) == "policy_forbids_remote"
     assert len(remote.requests) == 1
-    assert (bodies(remote).count(mark[article]), bodies(remote).count(mark[document])) == (1, 0)
-    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
-        ("succeeded", None), ("failed", "policy_forbids_remote"), ("failed", "policy_forbids_remote"),
+    assert send(engine, config, by_owner(second, to_remote, other_article), timeout=5).status == 200
+    assert len(remote.requests) == 2
+    assert f"MARK-{document}" not in bodies(remote)
+    assert [(state, result.get("error")) for state, result in runs(live_db, first)] == [
+        ("succeeded", None), ("failed", "policy_forbids_remote"),
+    ]  # fmt: skip
+    assert [(state, result.get("error")) for state, result in runs(live_db, second)] == [
+        ("failed", "policy_forbids_remote"), ("failed", "policy_forbids_remote"), ("succeeded", None),
     ]  # fmt: skip
 
 
