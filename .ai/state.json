@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "blocked",
+  "status": "in_progress",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -13,8 +13,7 @@
     "T062"
   ],
   "blockers": [
-    "ADR-030（PR #21，分支 agent/adr030-budget-host-retirement）：定下 daily_budget 的取值与实例撤下本机模型后的条目规则。5 轮审核（4、6、3、3、3）后收口复核中 2（C-01、C-02，已修，未复核），按 codex-review 规则不合并，等人决定：授权再做一次收口复核，或直接合并（改合同的 PR）。",
-    "T018 第 3 片（最后一跳，分支 agent/t018-outbound）：8 轮审核（6、4、4、3、2、3、2、2）后收口复核中 1（R8-C01，已修，未复核），按规则不合并，等人决定；它叠在第 2 片的首个提交上，要排在第 2 片之后合并。"
+    "T018 第 3 片（最后一跳，分支 agent/t018-outbound）：8 轮审核后收口复核与人授权的再复核各剩一条中级问题（R8-C01 已修并通过再复核；R8-C02 只在用例上，已修、未复核），不合并；它叠在第 2 片的首个提交上，第 2 片合并后连同这一条交给人决定。"
   ],
-  "next_action": "等人对 PR #21（ADR-030）与第 3 片的收口复核作决定。ADR-030 合并后：第 2 片按它改好的实现在分支 agent/t018-settings-adr030（已合入 ADR-030 与 main，134 个相关用例通过），审核从第 1 轮开始，通过后按 merge-pr 合并；然后第 3 片合入 main 后按决定合并；最后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、第 7 条的端到端验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。第 4 片（有效策略与外发判定）已合并（PR #20）。不阻塞的人工事项：按 ADR-024 用签名提交更新 .ai/checkpoints.json 里 M1、M3 的范围说明；M1 硬检查点之前配置签名人（.ai/approvers）。"
+  "next_action": "ADR-030 已合并（PR #21）。第 2 片按 ADR-030 修改后（分支 agent/t018-ai-settings，草稿 PR #19）审核从第 1 轮重新开始，通过后按 merge-pr 合并；然后处理第 3 片；最后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py）。第 4 片已合并（PR #20）。"
 }
