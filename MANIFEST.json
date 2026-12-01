@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-11-30T05:58:08Z",
+  "created_at": "2026-11-30T07:51:01Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 285,
-  "total_bytes": 14167617,
+  "total_bytes": 14201655,
   "files": [
     {
       "path": ".gitignore",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 47241,
-      "sha256": "cc52e617e4b74a712564cf98fefb7cb4e79f409510689048b8b5d30b864ee3f5"
+      "bytes": 52621,
+      "sha256": "f1eaafc95bf5791aed42335692feb6e087edf75a5b46688c68baf28eb4a05cfa"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -249,8 +249,8 @@
     },
     {
       "path": "design/pages.json",
-      "bytes": 14392,
-      "sha256": "efd29c46d746886f9ecc44b1bf0e278610c826e95d5df492a3c5cf4fcd43b72b"
+      "bytes": 14440,
+      "sha256": "3679a7c07f1cba21cd639cd4cf2a54097dace80ae75e6d0242bf0eefea808085"
     },
     {
       "path": "design/screenshots/dark/a01-overview.png",
@@ -615,7 +615,7 @@
     {
       "path": "docs/01_PRD.md",
       "bytes": 5861,
-      "sha256": "c7f2d1e0a9837aa81e0c00db03b7bf3e1c7f20fc9abf5155faf54bab65f8ca40"
+      "sha256": "59db286f2cc632f8222dad683707eeb7b6800a1e8f08e7533799d3bc76891bfe"
     },
     {
       "path": "docs/02_FUNCTIONAL_SPEC.md",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 9091,
-      "sha256": "9a8deb69973656b4dec7afd6bc618c9915e35770cb8400a2230e7a3b6e4b5ec2"
+      "bytes": 9797,
+      "sha256": "897a437ab70fb85671bfc1c02b84f3f55229f4320d18dc462a4bcd4aec71d840"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",
@@ -724,13 +724,13 @@
     },
     {
       "path": "docs/23_ROADMAP_TASKS.md",
-      "bytes": 1902,
-      "sha256": "f9959a8dff721b8ea65f3f322c308d5cf25432f238d12a9df046032966da0826"
+      "bytes": 1901,
+      "sha256": "61c79da18d9a2f70c669a6d1e054cf9c75fb9a38d05dd838d423f063911a6bfb"
     },
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6548,
-      "sha256": "cc5f7ae5c8315ce7163f6d1c60ddec2bc468bff692f4f74b1bc316c600ef9b20"
+      "sha256": "275bc53eb34f0293028a20e107b37147b163227644a2a3c671271d3bfbb0009b"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 62117,
-      "sha256": "6e25b4706f72868e2202506a4dcd06c959355f5503ed3307d6e1a8e22450a7b2"
+      "bytes": 73463,
+      "sha256": "c5b6901b6aad750a72bc72b1926d4f1eeffdb6c9d2111b0a0e9afb38df3da53e"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -804,13 +804,13 @@
     },
     {
       "path": "docs/39_DESIGN_SYSTEM.md",
-      "bytes": 16660,
-      "sha256": "c111e1cc14cce440e9ad5556935199c5e1cccbc1adaa5fb300dc03054f4c24ff"
+      "bytes": 16681,
+      "sha256": "64872854ef0dea11657b688cc1cc9b80a5ad5c209d04c77377a8937521c97588"
     },
     {
       "path": "docs/40_AUTONOMOUS_DEV_VM.md",
-      "bytes": 14145,
-      "sha256": "da11b18d3a47fc2c341ea4503dc9650cb26a72ec8ae2d05ece76a13516c255a4"
+      "bytes": 14757,
+      "sha256": "cdd4c4226240bb28a08175c743ae7dc94f06be85217bfbb325f5cf1a2cf338e1"
     },
     {
       "path": "docs/reviews/2026-11-29-plan-config-autonomy-review.md",
@@ -1324,8 +1324,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 68207,
-      "sha256": "4300a2f00d7e9af6e9f93bdb674b586ad08cd30e2c5fb431876e7984aea42e48"
+      "bytes": 77178,
+      "sha256": "adf5c307cd4c0e0b5059557d59d2078346d7367ba0d2440b9d486409111710fc"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 22520,
-      "sha256": "b65c3e441bd84cc29a11620848f5ee45e9421d85b8a9e66983f61b803f4dfe6b"
+      "bytes": 29475,
+      "sha256": "423bc051f1579f81519e0d8fed1862304fca9f79b77f20f650f9a4791a7e0a03"
     },
     {
       "path": "validation/README.md",
