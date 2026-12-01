@@ -409,6 +409,14 @@ def test_ai_settings_default_closed_and_routing_stays_in_the_workspace(db):
     c.execute('UPDATE ai_settings SET routing_generation_public=NULL, routing_generation_private=NULL, routing_embedding=NULL, routing_rerank=NULL WHERE workspace_id=%s', (a['ws'],))
     with pytest.raises(psycopg.errors.CheckViolation):
         c.execute("UPDATE ai_settings SET remote_content_policy='everything' WHERE workspace_id=%s", (a['ws'],))
+    # ADR-030：每日预算是金额，0 到 1,000,000、至多两位小数；不合规的值被拒绝，不悄悄舍入
+    budget = 'UPDATE ai_settings SET daily_budget=%s WHERE workspace_id=%s RETURNING daily_budget::text'
+    for ok in ('0', '0.29', '1000000'):
+        assert c.execute(budget.replace('%s WHERE', '%s::numeric WHERE', 1), (ok, a['ws'])).fetchone()[0] == ok
+    assert c.execute(budget, (0.29, a['ws'])).fetchone()[0] == '0.29'  # 按 float8 绑定的 0.29 也存成 0.29
+    for bad in ('0.295', '1000000.01', '-0.01'):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            c.execute(budget.replace('%s WHERE', '%s::numeric WHERE', 1), (bad, a['ws']))
     c.execute('DELETE FROM ai_settings WHERE workspace_id=%s', (a['ws'],))
     # 阳性对照：应用角色在自己的工作区里能写能读（漏了访问策略时，强制行级安全会把自己的行也挡掉）
     with As(db, ws=a['ws'], commit=True) as ca:

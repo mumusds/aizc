@@ -620,3 +620,36 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 驱动的四种 git 查询不派生子进程：打开 fsmonitor、自动 gc 与维护、签名显示、分页器与颜色等配置，`GIT_TRACE` 里也没有派生子进程的记录。
 
 **影响的文件。** `scripts/drive.py`、`validation/test_guardrails.py`、`docs/40_AUTONOMOUS_DEV_VM.md`、`MANIFEST.json`。不新增接口、表、命令、类型、枚举值；不改 `.ai/budget.json`。
+
+## ADR-030｜T018 第 2 片：每日预算的取值，实例撤下的本机模型条目｜接受
+
+**背景。** T018 第 2 片（工作区 AI 设置的读写接口）审了 8 轮，又做了收口复核，仍剩两处争议，都是合同没写清（`reports/evidence/T018/review.md`）：
+
+- `AISettings.daily_budget` 只写了非负数。请求里的 JSON 数字由服务端（Python `json`）与浏览器（JavaScript）读成 IEEE 754 双精度；psycopg 把浮点数按 float8 绑定，PostgreSQL 把 float8 转成 numeric 时只留 15 位有效数字。所以合同允许的值，有的存不准（`1.000030517578125`），有的在应用看到之前就变了（`9.9999999999999999` 读成 10）。只限制有效数字的位数收不住：限 15 位会拒绝本来能精确保存的值，而超出双精度的字面量在检查之前就已舍入。
+- ADR-028 第 5 条要求 `setAISettings` 写入的 host 条目与实例配置完全一致。实例撤下一个本机模型以后，工作区里那条条目还被路由、嵌入档案、AI 运行记录引用。照字面要求，每次保存都得带上它，于是都会被 422，工作区连关掉外发都存不了（第 2 轮 R2-02，高）。第 2 片的做法是“原样带上且停用就放行”，审核者四次按字面要求指出它不合第 5 条。
+
+**决定。**
+
+1. **每日预算是金额。** `daily_budget` 为 null（没有设），或是 0 到 1,000,000 之间、至多两位小数的有限数。单位与 `ai_runs.reserved_cost`、`actual_cost` 相同（计费由 T029 落实）。
+   - 请求里的数字按 RFC 8259 第 6 节说的通行做法读成 IEEE 754 双精度，再判断：读出的值必须恰好是某个至多两位小数的十进制数最近的双精度值，并且在范围内，否则 422。字面量超出双精度精度时（例如 `9.9999999999999999`），按读出的双精度值判断（这个例子读成 10，合法）。负零按 0；NaN 与无穷不合法。客户端发送金额时至多写两位小数。
+   - 范围内至多两位小数的数，不超过 9 位有效数字。不超过 15 位有效数字的十进制数转成双精度、再按 15 位有效数字输出，得到的是原数，所以这样的金额能经双精度精确往返。服务端写入的是这个十进制数本身，读出后转成 JSON 数字原样返回。请求、存储、响应与浏览器里看到的是同一个金额。
+   - 数据库：`ai_settings.daily_budget numeric CHECK(daily_budget>=0 AND daily_budget<=1000000 AND daily_budget=round(daily_budget,2))`，不合规的值被拒绝，不会被悄悄舍入。
+   - OpenAPI：`AISettings.daily_budget` 加 `maximum: 1000000`，在说明里写明“至多两位小数”。不用 `multipleOf: 0.01` 表达两位小数：常见的 JSON Schema 校验器用浮点除法判断倍数，会把合法的 0.29 判为不合格（0.29 / 0.01 = 28.999999999999996）。
+   - `provider_configs.daily_budget` 不在接口里，去留仍归 T029（ADR-028 第 2 条）。`max_cost` 等其他金额的精度，由 T029 开工前另定。
+2. **实例撤下的本机模型。** 工作区里还存着、而实例部署配置里已经没有的 host 条目，下面叫“撤下的条目”。
+   - 出口不向它发送：ADR-028 第 6 条要求每次发送前按当前实例配置核对，这一点不变。
+   - 它不会被自动删除：AI 运行记录与嵌入档案还引用它。没有被引用的，工作区可以删除；被引用的，删除照旧返回 409。
+   - ADR-028 第 5 条说的“写入 host 条目”，指新增 host 条目，或者改动已存条目的位置、地址、适配器、角色、模型名。`setAISettings` 的请求原样带上一条撤下的条目（同一个 id，上面五项都不变），并且它是停用的，这不算写入 host 条目，放行。其他任何改动（包括启用）照第 5 条核对，与实例配置不一致就 422。
+   - 原来就指向撤下的条目的路由槽位，可以保持不变；用到它的调用在发送前被出口拒绝，记一条失败的 `ai_runs`。把槽位改成指向撤下的条目，返回 422。
+3. 其余照 ADR-028。
+
+**代价。**
+- 每日预算只能精确到 0.01，最大 1,000,000。
+- 实例撤下的条目如果还是启用的，工作区下一次保存任何设置之前，都要先停用它（请求里把它的 `enabled` 设为 false），界面要提示这一点。
+- 实例在工作区换好嵌入模型之前撤下正在使用的嵌入模型，向量检索会停到工作区按 docs/13 建好新配置、切换完成为止（关键词检索照常）。部署时应先换好、再撤下。
+
+**迁移方式。** 改 `database/001_initial.sql` 里 `ai_settings.daily_budget` 的约束。产品还没有发布，没有既有数据。
+
+**测试。** `validation/test_database_live.py`：`ai_settings.daily_budget` 接受 0、0.29、1000000；拒绝 0.295、1000000.01、负数。`validation/test_contracts.py`：OpenAPI 里 `daily_budget` 的上限是 1000000。接口层的检查与撤下条目的规则，由 T018 第 2 片实现并验收。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`database/001_initial.sql`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`validation/test_database_live.py`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。

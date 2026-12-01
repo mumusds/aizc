@@ -8738,6 +8738,8 @@ components:
           - number
           - 'null'
           minimum: 0
+          maximum: 1000000
+          description: 每日预算，金额，至多两位小数；单位与 ai_runs 的费用相同（ADR-030）
         embedding_dimension: &id012
           const: 1024
         output_locale: &id013
