@@ -31,3 +31,15 @@
 | 编号 | 级别 | 问题 | 核实 | 处理（`650bd60`） |
 |---|---|---|---|---|
 | R2-01 | 中 | 子进程继承 `PYTHONUNBUFFERED=1` 时 stderr 不经缓冲层，旧实现也能通过新用例 | 成立 | 这个用例的子进程环境去掉 `PYTHONUNBUFFERED`；在设了 `PYTHONUNBUFFERED=1` 的父进程里复验：旧实现超时失败，新实现通过 |
+
+## 第 3 轮
+
+- 审核的提交：`7cb68c8...2dcbb2d`，重点是 `5b864f1..2dcbb2d`
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 1 条；审核意见实测确认 worker 启动后收到 SIGTERM 或 SIGINT 都以 0 退出，并记下信号与已停止
+- 原始结果：`reports/runtime/codex-review-20261201T221040Z-r3.6cEirQ/review.json`，SHA-256 `73db128b6f936cf1095d249b3abfca9e351bc0c274b219e9374b80f46a221012`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`488df0e`） |
+|---|---|---|---|---|
+| R3-01 | 中 | 子进程继承 `PYTHONPROFILEIMPORTTIME` 时，解释器先向塞满的 stderr 写导入耗时，在进入 `run()` 之前阻塞，正确的实现也会被判失败 | 成立 | 这个用例的子进程去掉全部 `PYTHON*` 变量（同时覆盖不缓冲、导入计时、警告、详细输出）；在父进程分别设 `PYTHONPROFILEIMPORTTIME=1`、`PYTHONUNBUFFERED=1`、`PYTHONWARNINGS=always PYTHONDEVMODE=1` 复验，新实现都通过；设 `PYTHONPROFILEIMPORTTIME=1` 时旧实现仍失败 |
+
+后续待办：原有用例 `test_worker_stops_cleanly_on_signal` 要求 stderr 第一行就是 worker started，开了导入计时时第一行是解释器的诊断；可改为在时限内等到启动日志（与本次修复无关，归下次碰这个文件时）。
