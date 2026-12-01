@@ -4,8 +4,11 @@ Business code never calls a model client, nor `outbound`, itself. Right before e
 entry, the workspace's switches and the resources again and sends nothing unless `policy.refusal` lets the content
 go: the workspace's ai_settings.enabled for generation, the entry's own enabled, both switches for a remote entry,
 and the effective policy of every resource whose content the request carries, each of them a resource of this
-workspace (ADR-028 points 3, 4 and 6; docs/12 section 3). All of these come from one snapshot (REPEATABLE READ), so
-the decision never pairs values that were never in force together; a serialization failure is retried.
+workspace (ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision
+never pairs values that were never in force together. The decision is made when the call is recorded and made
+again, in full, once the connection is ready and right before anything is written, so a switch turned off while the
+name was looked up or the connection made still stops the request. The call is copied when it is handed over: what
+was checked, hashed and sent is one body, whatever the caller does with its own objects meanwhile.
 
 What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
 OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
@@ -18,35 +21,44 @@ runs now (so a model the instance dropped gets nothing even while another answer
 inside host_networks; a remote entry only at public addresses; a connector entry never, as its requests go through
 the connector request queue that T052 adds; no redirect followed.
 
-Each call to an entry of the workspace leaves one ai_runs row: `failed` with the reason when it is refused here;
-otherwise `running` until the reply, then `succeeded` (a 2xx reply), `failed` (another status, or the last hop
-refused before sending anything) or `unknown` (the connection broke or the reply was unusable, after the request may
-have reached the model). A row holds codes, the request's hash and the HTTP status, never the request or the reply.
+Each call to an entry of the workspace leaves one ai_runs row: `failed` with the reason when it is refused; otherwise
+`running` until the reply, then `succeeded` (a 2xx reply), `failed` (another status, or refused before anything was
+written) or `unknown` (the connection broke or a 2xx reply was unusable, after the request may have reached the
+model). A row holds codes, the request's hash and the HTTP status, never the request or the reply.
 
-A run always names the model it used. The ai_runs row's foreign key check locks the entry (key share) and, at
-REPEATABLE READ, fails with a serialization failure when the entry was changed after the snapshot, so the call is
-decided again on the entry as it now is; once the row is in, a change of the entry's model identity waits for it and
-meets it (setAISettings answers 409). The transaction commits before the network call, so no lock is held while a
-model answers; a switch turned off after that commit does not stop a request already on its way.
+A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
+whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
+committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
+The transaction commits before the network call, so no lock is held while a model answers; a switch turned off after
+the last check does not stop a request already being written.
 """
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
-from sqlalchemy.exc import DBAPIError
 
 from app.ai import outbound, policy
 from app.config import AppConfig
 from app.db import set_context
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
-SERIALIZATION_FAILURE = "40001"
-ATTEMPTS = 3
+
+LOCK_ENTRY = "SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR KEY SHARE"
+# Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
+READ_DECISION = f"""
+    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
+           COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
+           COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
+           (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
+           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
+            FROM ({policy.READ_POLICIES}) r) AS resources
+    FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id
+    WHERE e.workspace_id = :ws AND e.id = :id"""  # noqa: S608
 
 
 class Blocked(Exception):
@@ -68,94 +80,88 @@ class Call:
     payload: Mapping[str, Any]  # the request body for the entry's role; its `model` is the entry's model name
 
 
-@dataclass(frozen=True)
-class _Prepared:
-    run_id: UUID
-    target: outbound.Target
-    path: str
-    body: Mapping[str, Any]
-
-
 def _request_hash(body: Mapping[str, Any]) -> str:
     canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _refusal(conn: Connection, call: Call, entry: Any) -> str | None:
-    settings = conn.execute(
-        text("SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws"),
-        {"ws": call.workspace_id},
+def _target(row: Any) -> outbound.Target:
+    return outbound.Target(row.location, row.base_url, row.provider_type, row.role, row.model_name)
+
+
+def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
+    """The entry (None if the workspace has no such entry) and why the call may not go (None if it may)."""
+    wanted = set(call.resource_ids)
+    row = conn.execute(
+        text(READ_DECISION), {"ws": call.workspace_id, "id": call.provider_config_id, "ids": list(wanted)}
     ).one_or_none()
-    enabled, remote_content_policy = settings or (False, "disabled")  # no row: the defaults of ADR-028 point 2
+    if row is None:
+        return None, "entry_not_found"
     try:
-        contents = policy.effective_policies(conn, call.workspace_id, call.resource_ids)
+        rows = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
+        contents = policy.effective_from_rows(rows, wanted)
     except policy.ResourceNotFound:
-        return "resource_not_found"
-    return policy.refusal(
+        return row, "resource_not_found"
+    return row, policy.refusal(
         contents.values(),
-        location=entry.location,
-        role=entry.role,
-        remote_content_policy=remote_content_policy,
-        remote_providers_allowed=policy.instance_allows_remote(conn),
-        workspace_enabled=enabled,
-        entry_enabled=entry.enabled,
+        location=row.location,
+        role=row.role,
+        remote_content_policy=row.remote_content_policy,
+        remote_providers_allowed=row.allow_remote is True,  # never set reads as false
+        workspace_enabled=row.workspace_enabled,
+        entry_enabled=row.enabled,
     )
 
 
-def _decide_and_record(engine: Engine, call: Call) -> _Prepared:
-    with engine.connect() as conn:
-        conn.execution_options(isolation_level="REPEATABLE READ")
-        with conn.begin():
-            set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
-            entry = conn.execute(
-                text(
-                    """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
-                       WHERE workspace_id = :ws AND id = :id"""
-                ),
-                {"ws": call.workspace_id, "id": call.provider_config_id},
-            ).one_or_none()
-            if entry is None:
-                raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
-            reason = _refusal(conn, call, entry)
-            body = {**call.payload, "model": entry.model_name}
-            run_id: UUID = conn.execute(
-                text(
-                    """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash,
-                                           prompt_version, model_version, state, result)
-                       VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state,
-                               CAST(:result AS jsonb))
-                       RETURNING id"""
-                ),
-                {
-                    "ws": call.workspace_id,
-                    # the one resource of the call, if it has one and it is this workspace's
-                    "resource": call.resource_ids[0]
-                    if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
-                    else None,
-                    "entry": call.provider_config_id,
-                    "purpose": call.purpose,
-                    "hash": _request_hash(body),
-                    "prompt": call.prompt_version,
-                    "model": entry.model_name,
-                    "state": "failed" if reason else "running",
-                    "result": json.dumps({"error": reason} if reason else {}),
-                },
-            ).scalar_one()
+def _prepare(engine: Engine, call: Call) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
+    """Decides and records the call in one transaction; returns its ai_runs id, where it goes and the body."""
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+        conn.execute(text(LOCK_ENTRY), {"ws": call.workspace_id, "id": call.provider_config_id})
+        entry, reason = _decision(conn, call)
+        if entry is None:
+            raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
+        body = {**call.payload, "model": entry.model_name}
+        run_id: UUID = conn.execute(
+            text(
+                """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash,
+                                       prompt_version, model_version, state, result)
+                   VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
+                   RETURNING id"""
+            ),
+            {
+                "ws": call.workspace_id,
+                # the one resource of the call, if it has one and it is this workspace's
+                "resource": call.resource_ids[0]
+                if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
+                else None,
+                "entry": call.provider_config_id,
+                "purpose": call.purpose,
+                "hash": _request_hash(body),
+                "prompt": call.prompt_version,
+                "model": entry.model_name,
+                "state": "failed" if reason else "running",
+                "result": json.dumps({"error": reason} if reason else {}),
+            },
+        ).scalar_one()
     if reason is not None:
         raise Blocked(reason)  # after the commit, so the failed row stays
-    target = outbound.Target(entry.location, entry.base_url, entry.provider_type, entry.role, entry.model_name)
-    return _Prepared(run_id, target, PATHS[entry.role], body)
+    return run_id, _target(entry), body
 
 
-def _prepare(engine: Engine, call: Call) -> _Prepared:
-    """Decides and records the call in one transaction, again when a concurrent change made its snapshot stale."""
-    for attempt in range(1, ATTEMPTS + 1):
-        try:
-            return _decide_and_record(engine, call)
-        except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", None) != SERIALIZATION_FAILURE or attempt == ATTEMPTS:
-                raise
-    raise AssertionError("unreachable")
+def _decided_again(engine: Engine, call: Call, target: outbound.Target) -> Callable[[], None]:
+    """The last check, right before anything is written: the same decision, read afresh, for the same model."""
+
+    def check() -> None:
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+            entry, reason = _decision(conn, call)
+        if entry is not None and _target(entry) != target:
+            reason = "entry_changed"
+        if reason is not None:
+            raise outbound.Refused(reason)
+
+    return check
 
 
 def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any]) -> None:
@@ -172,14 +178,20 @@ def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mappin
 
 def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
     """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
-    prepared = _prepare(engine, call)
-    run_id = prepared.run_id
+    call = replace(call, resource_ids=tuple(call.resource_ids), payload=json.loads(json.dumps(call.payload)))
+    run_id, target, body = _prepare(engine, call)
     try:
-        reply = outbound.post_json(config, prepared.target, prepared.path, prepared.body, timeout=timeout)
+        reply = outbound.post_json(
+            config, target, PATHS[target.role], body, timeout=timeout,
+            before_sending=_decided_again(engine, call, target),
+        )  # fmt: skip
     except outbound.Refused as exc:
         _finish(engine, call, run_id, "failed", {"error": exc.reason})
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
+        if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
+            _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
+            raise Blocked("http_status") from None
         _finish(engine, call, run_id, "unknown", {"error": exc.reason})
         raise Blocked(exc.reason) from None
     except BaseException:

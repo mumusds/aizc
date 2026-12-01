@@ -41,7 +41,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -71,11 +71,13 @@ class Refused(Exception):
 
 
 class Unavailable(Exception):
-    """The connection failed or the reply was unusable; the request may have been sent."""
+    """The connection failed or the reply was unusable; the request may have been sent. `status` is the reply's
+    status code when its status line had arrived."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, status: int | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -311,9 +313,12 @@ def post_json(
     headers: Mapping[str, str] | None = None,
     timeout: float = 60.0,
     tls: ssl.SSLContext | None = None,
+    before_sending: Callable[[], None] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
-    address it resolves to is not allowed, and Unavailable when the exchange fails."""
+    address it resolves to is not allowed, and Unavailable when the exchange fails. `before_sending` is called once
+    the connection is ready and before anything is written; whatever it raises (Refused, say) ends the call with
+    nothing sent."""
     end = time.monotonic() + timeout
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
@@ -333,7 +338,14 @@ def post_json(
     except OSError:  # TimeoutError and ssl errors included; nothing has been written
         conn.close()
         raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed") from None
+    if before_sending is not None:
+        try:
+            before_sending()
+        except BaseException:
+            conn.close()
+            raise
     deadline = _Deadline(conn, end)
+    status: int | None = None  # known once the status line has arrived
     try:
         with deadline:
             if deadline.passed():  # checked right before anything is written
@@ -347,18 +359,19 @@ def post_json(
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
+                status = response.status
                 data = _read_capped(response)
-                status, missing = response.status, response.length
+                missing = response.length
     except _ReplyTooLarge:
-        raise Unavailable("timed_out" if deadline.passed() else "reply_too_large") from None
+        raise Unavailable("timed_out" if deadline.passed() else "reply_too_large", status) from None
     except (OSError, http.client.HTTPException):
-        raise Unavailable("timed_out" if deadline.passed() else "connection_failed") from None
+        raise Unavailable("timed_out" if deadline.passed() else "connection_failed", status) from None
     finally:
         conn.close()
     if deadline.passed():  # a reply that arrived after the deadline is not taken
-        raise Unavailable("timed_out")
+        raise Unavailable("timed_out", status)
     if len(data) > MAX_REPLY:
-        raise Unavailable("reply_too_large")
+        raise Unavailable("reply_too_large", status)
     if missing:  # bytes the Content-Length announced that never came
-        raise Unavailable("incomplete_reply")
-    return Reply(status, data)
+        raise Unavailable("incomplete_reply", status)
+    return Reply(response.status, data)
