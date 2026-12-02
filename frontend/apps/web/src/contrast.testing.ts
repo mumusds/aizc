@@ -4,11 +4,14 @@ import { type Declaration, type Rule } from './css.testing.ts';
 
 export type Theme = { dark: boolean; tokens: Record<string, string> };
 
+/** A declaration with its place in the sheets, for the cascade: of two equally specific ones, the later wins. */
+export type Placed = Declaration & { order: number };
+
 /** A selector's declarations in one context (an at-rule, or none), in cascade order: a later one wins. */
 export interface Entry {
   selector: string;
   context: string;
-  declarations: Declaration[];
+  declarations: Placed[];
 }
 
 /** Splits at the commas (or spaces) that are not inside parentheses or brackets. */
@@ -32,6 +35,7 @@ export function splitTop(value: string, separator: ',' | ' '): string[] {
 /** One entry per selector (a group `a, b` gives two) and context; inside an at-rule, the selector's rules outside it apply first. */
 export function cascade(sheet: Rule[]): Entry[] {
   const entries = new Map<string, Entry>();
+  let order = 0;
   for (const rule of sheet) {
     for (const selector of splitTop(rule.selector, ',')) {
       const key = `${rule.context}\n${selector}`;
@@ -41,7 +45,7 @@ export function cascade(sheet: Rule[]): Entry[] {
         entry = { selector, context: rule.context, declarations: [...outside] };
         entries.set(key, entry);
       }
-      entry.declarations.push(...rule.declarations);
+      entry.declarations.push(...rule.declarations.map((d) => ({ ...d, order: (order += 1) })));
     }
   }
   return [...entries.values()];
@@ -159,6 +163,16 @@ function compoundOf(selector: string): Set<string> {
   return new Set([...simples, ...blocks]);
 }
 
+/** CSS specificity as one number: ids, then classes, attributes and pseudo-classes, then types and pseudo-elements. */
+function specificity(selector: string): number {
+  const elements = selector.match(/::[\w-]+/g)?.length ?? 0;
+  const plain = selector.replace(/::[\w-]+/g, '');
+  const ids = plain.match(/#[\w-]+/g)?.length ?? 0;
+  const classes = plain.match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+(\([^)]*\))?/g)?.length ?? 0;
+  const types = plain.match(/(^|[\s>+~])[a-z][\w-]*/gi)?.length ?? 0;
+  return ids * 1_000_000 + classes * 1_000 + types + elements;
+}
+
 export interface Pair {
   where: string;
   text: string;
@@ -202,66 +216,77 @@ export function pairsOf(sheet: Rule[]): Pair[] {
   const entries = cascade(sheet);
   const page = entries.find((entry) => entry.selector === 'body' && !entry.context);
   const pageText = (page && last(page, 'color')) ?? 'var(--text)';
-  const colourIn = (of: Entry, ...properties: string[]) => {
-    const value = last(of, ...properties);
-    return value && !NOT_A_COLOUR.test(value) ? value : undefined;
+  // The entry for a selector as seen from a context: its own there (which carries the rules outside), else outside.
+  const seen = (selector: string, context: string) =>
+    entries.find((e) => e.selector === selector && e.context === context) ??
+    entries.find((e) => e.selector === selector && !e.context);
+  // The entries that apply to the same element under fewer conditions (.btn and .btn--primary for
+  // .btn.btn--primary:hover), each once, as seen from the context.
+  const basesOf = (entry: Entry) => {
+    const mine = compoundOf(entry.selector);
+    const selectors = new Set(
+      entries
+        .filter((b) => b.selector !== entry.selector && splitTop(b.selector, ' ').length === 1)
+        .filter((b) => [...compoundOf(b.selector)].every((simple) => mine.has(simple)))
+        .map((b) => b.selector),
+    );
+    return [...selectors].map((selector) => seen(selector, entry.context)).filter((e): e is Entry => !!e);
   };
+  // What wins for some properties on the element: the most specific declaration, the later of equals (the cascade).
+  const winner = (onElement: Entry[], ...properties: string[]) =>
+    onElement
+      .flatMap((e) =>
+        e.declarations
+          .filter((d) => properties.includes(d.property))
+          .map((d) => ({ d, rank: specificity(e.selector) })),
+      )
+      .sort((x, y) => x.rank - y.rank || x.d.order - y.d.order)
+      .at(-1)?.d.value;
   const found: Pair[] = [];
   for (const entry of entries) {
+    if (
+      !entry.declarations.some((d) =>
+        /^(color|background(-color)?|filter|outline(-color)?|border(-color)?)$/.test(d.property),
+      )
+    )
+      continue; // nothing here changes a colour: what it modifies is checked on its own
     const where = `${entry.selector}${entry.context ? ` in ${entry.context}` : ''}`;
-    const sameContext = (other: Entry) => !other.context || other.context === entry.context;
-    const mine = compoundOf(entry.selector);
-    const bases = entries.filter(
-      (base) =>
-        base !== entry &&
-        sameContext(base) &&
-        splitTop(base.selector, ' ').length === 1 &&
-        [...compoundOf(base.selector)].every((simple) => mine.has(simple)),
-    );
-    // Its containers: each compound of the selector followed by a descendant or child combinator (in `A + B C`, B
-    // holds C, A is B's sibling and holds nothing here).
+    const onElement = [entry, ...basesOf(entry)];
+    // Its containers, nearest first: each compound of the selector followed by a descendant or child combinator (in
+    // `A + B C`, B holds C; A is B's sibling and holds nothing here).
     const tokens = splitTop(entry.selector, ' ');
     const containers = tokens
       .map((token, at) => ({ token, at }))
       .filter(
         ({ token, at }) => !/^[>+~]$/.test(token) && at < tokens.length - 1 && !/^[+~]$/.test(tokens[at + 1] ?? ''),
       )
-      .map(({ at }) => tokens.slice(0, at + 1).join(' '))
-      .flatMap((prefix) => entries.filter((other) => other.selector === prefix && sameContext(other)));
-    const present = (values: (string | undefined)[]) => values.filter((value): value is string => !!value);
-    // `color: inherit` takes the container's colour (a button inside a toast reads as the toast), not what it modifies.
-    const inheritsColour = /^(inherit|currentcolor)$/i.test(last(entry, 'color') ?? '');
-    const containerText = present(containers.map((container) => colourIn(container, 'color'))).at(-1);
-    const text = TEXTLESS.test(entry.selector)
-      ? undefined
-      : inheritsColour
-        ? (containerText ?? pageText)
-        : colourIn(entry, 'color');
-    // The colour the element's text takes: its own, or what it modifies, or its container's, or the page's. A
-    // background or border in currentColor is that colour.
-    const textOf = () => text ?? present(bases.map((base) => colourIn(base, 'color')))[0] ?? containerText ?? pageText;
-    const asText = (value: string | undefined) => (value && /^currentcolor$/i.test(value) ? textOf() : value);
-    const own = asText(last(entry, 'background', 'background-color')) ?? undefined;
-    const ownColour = own && !NOT_A_COLOUR.test(own) ? own : undefined;
-    // The containers' backgrounds, nearest first (the selector names them farthest first).
-    const chain = present(containers.map((c) => colourIn(c, 'background', 'background-color'))).reverse();
-    const baseGrounds = present(bases.map((b) => colourIn(b, 'background', 'background-color')));
+      .map(({ at }) => seen(tokens.slice(0, at + 1).join(' '), entry.context))
+      .filter((e): e is Entry => !!e)
+      .reverse();
+    const usable = (value: string | undefined) => (value && !NOT_A_COLOUR.test(value) ? value : undefined);
+    const containerText = containers
+      .map((c) => usable(winner([c, ...basesOf(c)], 'color')))
+      .find((value) => value !== undefined);
+    const wonText = winner(onElement, 'color');
+    // The element's text colour: what wins on it; `inherit` (or none at all) takes its container's, or the page's.
+    const textOf = usable(wonText) ?? containerText ?? pageText;
+    const asText = (value: string | undefined) => (value && /^currentcolor$/i.test(value) ? textOf : value);
+    const background = usable(asText(winner(onElement, 'background', 'background-color')));
+    const chain = containers
+      .map((c) => usable(winner([c, ...basesOf(c)], 'background', 'background-color')))
+      .filter((value): value is string => value !== undefined);
     const candidates: [string, string | undefined, string[], number][] = [];
-    // Its own background replaces what it modifies has. With none of its own, the background is what it modifies
-    // has, or none at all, letting its containers or the page show.
-    if (text)
-      for (const bg of ownColour ? [ownColour] : [...baseGrounds, undefined]) candidates.push([text, bg, chain, 4.5]);
-    if (!text && ownColour && !TEXTLESS.test(entry.selector)) candidates.push([textOf(), ownColour, chain, 4.5]);
-    const outline = last(entry, 'outline', 'outline-color');
+    if (!TEXTLESS.test(entry.selector)) candidates.push([textOf, background, chain, 4.5]);
+    const outline = winner(onElement, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
       const ring = splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p));
       if (ring) for (const surface of SURFACES) candidates.push([ring, surface, [], 3]);
     }
     const edge = bounded(entry.selector) ? asText(borderOf(entry).colour) : undefined;
     if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, [], 3]);
-    const filter = last(entry, 'filter') ?? present(bases.map((base) => last(base, 'filter')))[0];
+    const factor = brightness(winner(onElement, 'filter'));
     for (const [fg, bg, through, minimum] of candidates)
-      found.push({ where, text: fg, background: bg, chain: through, minimum, factor: brightness(filter), entry });
+      found.push({ where, text: fg, background: bg, chain: through, minimum, factor, entry });
   }
   return found;
 }

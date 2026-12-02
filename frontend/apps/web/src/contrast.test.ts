@@ -73,6 +73,8 @@ test('the check fails what a reader could not read', () => {
     '.field { color: var(--bg); background: var(--text); } .field > label { background: currentColor; }', // inherited, on itself
     '.ghost { color: var(--text-3); background: transparent; filter: brightness(1.08); }', // brighter text, page unchanged
     '.x { color: var(--accent-contrast); background: var(--hue-blue); filter: brightness(1.4); }', // its background brightens too
+    '.btn { color: var(--text); } .btn--primary { color: var(--bg); background: var(--text); } .btn--primary:hover { background: var(--bg); }', // the winning colour
+    '.panel { background: var(--text); } @media (max-width: 760px) { .panel { background: transparent; } .panel .label { color: var(--bg); } }', // overridden in the query
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
