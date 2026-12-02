@@ -49,3 +49,19 @@
 变异检验（受测提交 `a5294b9`，命令 `npm test --workspace frontend/apps/web`）：23 处（去掉分支检查、只查一层、分支检查越过调用、按钮 value 不查或所有 input 都查、日志只豁免直接参数、按前缀判断中文等），不改入变异时退出码 0、15 个用例通过；23 处都抓到。日志 `reports/runtime/mutants-20261202T163812Z-t054b-r2/mutants.log`，SHA-256 `df1d7037c9026e853b4d0e6047615e28095a0aea906eb4133f8a69a9473c9d99`。
 
 高、中级条数：6、4。
+
+## 第 2 片第 3 轮
+
+- 审核的提交：`origin/main...` 第 2 轮记录之后的 HEAD
+- 结论：changes_requested；高 0、中 3、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T163922Z-r3.RKQQGG/review.json`，SHA-256 `b395ad80d3bc22b78bc9cdad0a67d0bd47678d439756c46ec9a2d4ef53068178`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`4b05020`） |
+|---|---|---|---|---|
+| R3-01 | 中 | `<input type={'submit'} value="Save">` 的按钮类型写在花括号里，认不出是按钮 | 成立 | 两种写法都认（`:has` 给出两条完整的选择器，子选择器不能跨过 `{}`）；用例加 `type={'submit'}` 拒绝、`type={'hidden'}` 放行 |
+| R3-02 | 中 | `document['title'] = 'Settings'`、`window['confirm']('Delete?')` 用方括号访问，规则只看点号 | 成立 | 同时认静态字符串下标；用例加这两种拒绝，`document['title'] = text(...)` 放行 |
+| R3-03 | 中 | 语言按钮约 24 像素高，不到 docs/14 第 6 节的 44 像素 | 成立 | 触屏（`pointer: coarse`）上每个按钮至少 `--s-7`（48 像素）；用例核对样式表与令牌的取值 |
+
+变异检验（受测提交 `4b05020`）：28 处，不改入变异时退出码 0、16 个用例通过；28 处都抓到。日志 `reports/runtime/mutants-20261202T165030Z-t054b-r3/mutants.log`，SHA-256 `6eb21ddfe42dfabff58997a42a58e76f36a28c581aa9c0607ec6d996ac69720a`。
+
+高、中级条数：6、4、3。
