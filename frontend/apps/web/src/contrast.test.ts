@@ -75,6 +75,7 @@ test('the check fails what a reader could not read', () => {
     '.x { color: var(--accent-contrast); background: var(--hue-blue); filter: brightness(1.4); }', // its background brightens too
     '.btn { color: var(--text); } .btn--primary { color: var(--bg); background: var(--text); } .btn--primary:hover { background: var(--bg); }', // the winning colour
     '.panel { background: var(--text); } @media (max-width: 760px) { .panel { background: transparent; } .panel .label { color: var(--bg); } }', // overridden in the query
+    '.btn:hover { background: var(--bg-hover); } .btn--primary { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }', // the more specific hover wins, though earlier
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
