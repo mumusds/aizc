@@ -116,6 +116,21 @@ jobs:
     needs: [spec, authority]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # 走真实后端的用例（登录、账号）用一个新建的 PostgreSQL 库，建库方式与 G3、G6 相同
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_PASSWORD: dev
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TECHVAULT_TEST_DATABASE_URL: postgresql://postgres:dev@127.0.0.1:55432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +139,12 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
       - run: npm ci
+      - run: uv sync --frozen
       # 截图比对（docs/39 第 9 节，差异不超过 2%）：基准图是用 Noto CJK（含各字重）、Inter 与 JetBrains Mono 渲染的，
       # 缺这些字体时中文落到别的字体上，差异远超阈值。浏览器用锁文件里 @playwright/test 那一版自带的 Chromium。
       - name: 字体与浏览器
