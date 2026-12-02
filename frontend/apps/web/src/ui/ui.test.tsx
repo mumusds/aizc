@@ -67,7 +67,8 @@ test("a field's label names its input, and its help and error describe it", asyn
   assert.equal(full.className, 'input input--mono');
 });
 
-test('each type mark shows its character and is named by its type, in either language', async () => {
+test('each type mark shows its character in its type colour, and is named by its type, in either language', async () => {
+  const css = readFileSync(new URL('./ui.css', import.meta.url), 'utf8');
   const keys = Object.keys(catalogs['zh-CN']).filter((key) => key.startsWith('mark.'));
   assert.deepEqual(
     MARKED_TYPES.map((type) => `mark.${type}`),
@@ -90,6 +91,12 @@ test('each type mark shows its character and is named by its type, in either lan
       assert.equal(mark?.getAttribute('aria-label'), catalogs[locale][`type.${type}`]);
       assert.equal(mark?.textContent, catalogs[locale][`mark.${type}`]);
       assert.equal(mark?.firstElementChild?.getAttribute('aria-hidden'), 'true');
+      const hue = type.split('.')[0] ?? ''; // a subtype takes its type's colour (website.video: website)
+      assert.equal(mark?.className, `mark mark--${hue}`);
+      assert.match(
+        css,
+        new RegExp(`\\.mark--${hue} \\{\\s*--c: var\\(--type-${hue}\\);\\s*--cs: var\\(--type-${hue}-soft\\);`),
+      );
     });
   }
   const small = await render(<TypeMark type="note.snippet" small />);
