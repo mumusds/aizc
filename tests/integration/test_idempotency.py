@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -161,8 +161,13 @@ def app(live_config: AppConfig) -> Iterator[FastAPI]:
 
 
 def repeatable_read_by_default(url: str) -> str:
-    joiner = "&" if urlsplit(url).query else "?"
-    return f"{url}{joiner}options=-c%20default_transaction_isolation%3Drepeatable%5C%20read"
+    """The URL with REPEATABLE READ as its sessions' default, added to any options it already sets."""
+    parts = urlsplit(url)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    given = " ".join(value for name, value in query if name == "options")
+    options = f"{given} -c default_transaction_isolation=repeatable\\ read".strip()
+    rest = [(name, value) for name, value in query if name != "options"]
+    return urlunsplit(parts._replace(query=urlencode([*rest, ("options", options)], quote_via=quote)))
 
 
 @pytest.fixture
@@ -241,6 +246,21 @@ def test_dates_and_ids_in_the_body_replay_and_conflict_like_any_field(
     assert first.status_code == again.status_code == 200 and other.status_code == 409
     assert again.json() == {"id": first.json()["id"], "replayed": True}
     assert count(live_db, "reminders", account.workspace_id) == 1
+
+
+def test_two_keys_with_one_body_create_two_records(app: FastAPI, live_db: LiveDatabase, make_account: Any) -> None:
+    account = make_account()
+    client, headers = signed_in(app, account)
+    first = post(client, headers, "/__test__/reminders", "k-9a", {"content": "call"})
+    second = post(client, headers, "/__test__/reminders", "k-9b", {"content": "call"})
+    assert first.json()["replayed"] is False and second.json()["replayed"] is False
+    assert first.json()["id"] != second.json()["id"]
+    for key, made in (("k-9a", first), ("k-9b", second)):
+        assert post(client, headers, "/__test__/reminders", key, {"content": "call"}).json() == {
+            "id": made.json()["id"],
+            "replayed": True,
+        }
+    assert count(live_db, "reminders", account.workspace_id) == 2
 
 
 def test_the_same_key_with_another_body_is_409_and_writes_nothing(
@@ -375,6 +395,11 @@ def test_concurrent_requests_with_one_key(
 def test_every_engine_reads_committed_whatever_the_servers_default(rr_app: FastAPI, live_db: LiveDatabase) -> None:
     with psycopg.connect(repeatable_read_by_default(live_db.app_url)) as raw:
         assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)  # the default took
+    joiner = "&" if urlsplit(live_db.app_url).query else "?"
+    with_timeout = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234"
+    with psycopg.connect(repeatable_read_by_default(with_timeout)) as raw:  # options already there are kept
+        assert raw.execute("SHOW lock_timeout").fetchone() == ("1234ms",)
+        assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
     for _ in range(2):  # a fresh connection, then the same one after the pool's reset
         with rr_app.state.engine.begin() as conn:
             assert conn.execute(text("SHOW transaction_isolation")).scalar_one() == "read committed"
