@@ -144,6 +144,17 @@ def bodies(*endpoints: Recorder) -> str:
     return "".join(body.decode() for endpoint in endpoints for _, body in endpoint.requests)
 
 
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    assert len(names) == len(set(names)), f"a field appears twice: {names}"  # json.loads would keep only the last
+    return dict(pairs)
+
+
+def received(endpoint: Recorder) -> list[Any]:
+    """The bodies an endpoint received, parsed strictly: an object that names a field twice fails the test."""
+    return [json.loads(body, object_pairs_hook=_no_duplicates) for _, body in endpoint.requests]
+
+
 def sent(text: str, model: str = "m") -> dict[str, Any]:
     """The whole body the egress sends for `call(..., text=text)`: nothing else rides along."""
     return {"messages": [{"role": "user", "content": text}], "model": model}
@@ -237,7 +248,7 @@ def test_the_workspace_mode_decides_which_inherited_content_may_go_remote(
     assert refused(engine, config, carrying(document)) == "policy_forbids_remote"
     assert len(remote.requests) == 3
     expected = [sent(mark[article]), sent(mark[article]), sent(mark[document])]
-    assert [json.loads(body) for _, body in remote.requests] == expected
+    assert received(remote) == expected
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "policy_forbids_remote"), ("succeeded", None),
         ("succeeded", None), ("failed", "policy_forbids_remote"),
@@ -290,7 +301,7 @@ def test_an_inherited_policy_follows_the_strictest_member_whoever_sends(
     assert send(engine, config, by_owner(second, to_remote, other_article), timeout=5).status == 200
     assert len(remote.requests) == 2
     expected = [sent(f"MARK-{article}"), sent(f"MARK-{other_article}")]
-    assert [json.loads(body) for _, body in remote.requests] == expected
+    assert received(remote) == expected and f"MARK-{document}" not in bodies(remote)
     assert [(state, result.get("error")) for state, result in runs(live_db, first)] == [
         ("succeeded", None), ("failed", "policy_forbids_remote"),
     ]  # fmt: skip
