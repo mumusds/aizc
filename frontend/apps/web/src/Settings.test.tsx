@@ -12,8 +12,12 @@ import { AUTH_TURN_MS, useApi, useSession } from './session.tsx';
 // The failures the end-to-end tests cannot bring about: the server refusing or unreachable at each step.
 const { document } = dom.window;
 const original = globalThis.fetch;
+// Requests a test left unanswered, and answers whose body it left unfinished, fail when it ends: sign-ins and
+// sign-outs go one at a time for the whole page (session.tsx), so one left waiting would hold the next test's back.
+const unanswered: (() => void)[] = [];
 afterEach(() => {
   globalThis.fetch = original;
+  for (const fail of unanswered.splice(0)) fail();
 });
 const zh = catalogs['zh-CN'];
 const json = (status: number, body: unknown) =>
@@ -133,10 +137,12 @@ function waitingServer(me: () => unknown = () => ME) {
     return new Promise<Response>((answer, fail) => {
       // A request given up fails as fetch fails then.
       init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError')));
+      unanswered.push(() => fail(new TypeError('the test is over')));
       const stall = () => {
         const body = new ReadableStream({
           start(stream) {
             init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError')));
+            unanswered.push(() => stream.error(new TypeError('the test is over')));
           },
         });
         answer(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
