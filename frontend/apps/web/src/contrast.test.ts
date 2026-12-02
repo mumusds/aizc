@@ -74,7 +74,6 @@ test('the check fails what a reader could not read', () => {
     '.ghost { color: var(--text-3); background: transparent; filter: brightness(1.08); }', // brighter text, page unchanged
     '.x { color: var(--accent-contrast); background: var(--hue-blue); filter: brightness(1.4); }', // its background brightens too
     '.btn { color: var(--text); } .btn--primary { color: var(--bg); background: var(--text); } .btn--primary:hover { background: var(--bg); }', // the winning colour
-    '.panel { background: var(--text); } @media (max-width: 760px) { .panel { background: transparent; } .panel .label { color: var(--bg); } }', // overridden in the query
     '.btn:hover { background: var(--bg-hover); } .btn--primary { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }', // the more specific hover wins, though earlier
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
@@ -89,6 +88,39 @@ test('the check fails what a reader could not read', () => {
   ]) {
     assert.notDeepEqual(sample(css), [], css);
   }
+});
+
+test('in an @media rule the cascade still decides: what is written outside it applies in its order, before or after', () => {
+  const failing = (css: string) =>
+    check(rulesOf(css, 'sample.css')).filter((failure) => failure.includes('.panel .label'));
+  // Each .panel passes on its own; only the label, on what really is under it in the query, can fail.
+  const query = (inside: string) => `@media (max-width: 760px) { ${inside} }`;
+  const cases: [string, number][] = [
+    // overridden in the query: the page shows through, and the label's --bg text is on --bg
+    [
+      `.panel { background: var(--text); color: var(--bg); } ${query('.panel { background: transparent; } .panel .label { color: var(--bg); }')}`,
+      2,
+    ],
+    // written after the query: the later --text background wins there too, under the label's --text
+    [
+      `${query('.panel { background: var(--bg); } .panel .label { color: var(--text); }')} .panel { background: var(--text); color: var(--bg); }`,
+      2,
+    ],
+    // written before: the query's --bg background wins, and --text on it reads
+    [
+      `.panel { background: var(--text); color: var(--bg); } ${query('.panel { background: var(--bg); color: var(--text); } .panel .label { color: var(--text); }')}`,
+      0,
+    ],
+  ];
+  for (const [css, count] of cases) {
+    assert.equal(new Set(failing(css).map((f) => f.split(':')[0])).size, count, css); // one per theme
+  }
+});
+
+test('specificity follows CSS: :where() adds nothing', () => {
+  const css =
+    '.btn:hover { color: var(--text); background: var(--bg); } .btn:where(:focus) { color: var(--bg); background: var(--text); } .btn:hover:where(:focus) { background: var(--text); }';
+  assert.notDeepEqual(sample(css), [], 'the :hover text wins over the later :where(:focus) one, onto --text');
 });
 
 test('the check passes what a reader can read', () => {
