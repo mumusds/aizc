@@ -26,10 +26,22 @@
 
 | 命令 | 结果 | 日志与 SHA-256 |
 |---|---|---|
-| `scripts/verify.py --profile manifest` | 退出码 0，PASS，286 个文件 | `verify-manifest.log`，`7b6a6e0a09e1f345c3a67ab301cae11daff8a5b84ccb0a38aeed547ad3957414` |
-| `scripts/verify.py --profile docs` | 退出码 0，537 通过、0 失败、0 跳过 | `verify-docs.log`，`53d9a4d7234c3390c2565613290823f9be311d4eb653865c4798b9d7e4722444` |
-| `scripts/verify.py --profile reference` | 退出码 0，364 通过 | `verify-reference.log`，`5a5d0cba6db6d9a1e30e565cd3dbf386f1b494c14317bdd1024ac86125efb14f` |
-| `scripts/verify.py --profile design` | 退出码 0，50 通过 | `verify-design.log`，`ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
-| `scripts/verify.py --profile db` | 退出码 0，30 通过 | `verify-db.log`，`6508a38d27c5e1de3e19c495f7630a2767bdfd35c092c6bf691bd9d7b3e436e0` |
-| `scripts/gen_docs.py --check` | 退出码 0 | `gen_docs.log`，`0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877` |
-| `scripts/check_contract_adr.py --base origin/main` | 退出码 0，合同改动都有 ADR | `check_contract_adr.log`，`6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b` |
+| `.venv-docs/bin/python scripts/verify.py --profile manifest` | 退出码 0，PASS，286 个文件 | `verify-manifest.log`，`7b6a6e0a09e1f345c3a67ab301cae11daff8a5b84ccb0a38aeed547ad3957414` |
+| `.venv-docs/bin/python scripts/verify.py --profile docs` | 退出码 0，537 通过、0 失败、0 跳过 | `verify-docs.log`，`53d9a4d7234c3390c2565613290823f9be311d4eb653865c4798b9d7e4722444` |
+| `.venv-docs/bin/python scripts/verify.py --profile reference` | 退出码 0，364 通过 | `verify-reference.log`，`5a5d0cba6db6d9a1e30e565cd3dbf386f1b494c14317bdd1024ac86125efb14f` |
+| `.venv-docs/bin/python scripts/verify.py --profile design` | 退出码 0，50 通过 | `verify-design.log`，`ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7` |
+| `.venv-docs/bin/python scripts/verify.py --profile db` | 退出码 0，30 通过 | `verify-db.log`，`6508a38d27c5e1de3e19c495f7630a2767bdfd35c092c6bf691bd9d7b3e436e0` |
+| `.venv-docs/bin/python scripts/gen_docs.py --check` | 退出码 0 | `gen_docs.log`，`0e5b7e4bf090d3151a1bf32abbf57a99214d0ae47241567021cd7b293440a877` |
+| `.venv-docs/bin/python scripts/check_contract_adr.py --base origin/main` | 退出码 0，合同改动都有 ADR | `check_contract_adr.log`，`6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b` |
+
+## 第 2 轮：通过
+
+- 审核的提交：`fac3519...3150eb5`
+- 结论：pass；高 0、中 0、低 1；没有后续待办。审核意见：两份目录都在 `key.enter` 后按顺序加了四个键，值与原型一致，原有键值与顺序保留；清单与改动吻合；ADR 对本分支与 PR #34 测试范围的说明准确，建议由人合并
+- 原始结果：`reports/runtime/codex-review-20261202T233618Z-r2.Nv9gf2/review.json`（主工作区也存了一份），SHA-256 `2e2af2cfbfd3a0aa315649f6f33a16f9ac01d260bfd5e1075eeb7c9680b1fa1a`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| ADR033-R2-01 | 低 | 验证表里的命令没写解释器，脚本没有执行权限，照抄会失败 | 成立 | 表里的命令写明 `.venv-docs/bin/python`（实际的运行方式） |
+
+高、中级条数：2、0。第 2 轮通过，审核结束。
