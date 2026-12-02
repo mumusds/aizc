@@ -146,12 +146,13 @@ jobs:
       - run: npm ci
       - run: uv sync --frozen
       # 截图比对（docs/39 第 9 节，差异不超过 2%）：基准图是用 Noto CJK（含各字重）、Inter 与 JetBrains Mono 渲染的，
-      # 缺这些字体时中文落到别的字体上，差异远超阈值。浏览器用锁文件里 @playwright/test 那一版自带的 Chromium。
+      # 缺这些字体时中文落到别的字体上，差异远超阈值。浏览器用锁文件里 @playwright/test 那一版的三种引擎（docs/40 第 1 节；
+      # 截图比对只在 Chromium 上做，基准图是无头 Chrome 渲染的）。
       - name: 字体与浏览器
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-cjk-extra fonts-inter fonts-jetbrains-mono
-          node_modules/.bin/playwright install --with-deps chromium
+          node_modules/.bin/playwright install --with-deps chromium firefox webkit
       - name: G4
         run: python3 scripts/run_gates.py --gates G4 --run-id ci-g4
       - name: 保存门禁原始结果
