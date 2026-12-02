@@ -17,6 +17,9 @@
   "nav.more": "更多",
   "nav.settings": "设置",
   "nav.admin": "管理后台",
+  "nav.main": "主导航",
+  "nav.brand": "知藏首页",
+  "nav.notifications": "通知",
   "command.placeholder": "粘贴链接、写点什么，或输入 / 看命令",
   "command.placeholder.short": "写点什么，或输入 /",
   "command.mode.save": "存入",
@@ -326,5 +329,6 @@
   "common.all": "全部",
   "common.unknown": "未知",
   "common.close": "关闭",
+  "common.ok": "好",
   "common.theme": "切换明暗主题"
 }

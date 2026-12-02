@@ -17,6 +17,9 @@
   "nav.more": "More",
   "nav.settings": "Settings",
   "nav.admin": "Admin",
+  "nav.main": "Main",
+  "nav.brand": "Zhicang home",
+  "nav.notifications": "Notifications",
   "command.placeholder": "Paste a link, write something, or type / for commands",
   "command.placeholder.short": "Write something, or type /",
   "command.mode.save": "Save",
@@ -252,7 +255,7 @@
   "settings.password.wrong_current": "The current password is wrong.",
   "settings.password.changed": "Sign-in password changed; the vault master password is unaffected",
   "statusbar.synced": "Synced",
-  "statusbar.processing": "{count} processing",
+  "statusbar.processing": "Processing {count}",
   "statusbar.embed": "Embeddings",
   "statusbar.connector": "Private model {state}",
   "statusbar.connector.online": "online",
@@ -326,5 +329,6 @@
   "common.all": "All",
   "common.unknown": "Unknown",
   "common.close": "Close",
+  "common.ok": "OK",
   "common.theme": "Switch theme"
 }
