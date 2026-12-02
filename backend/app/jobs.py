@@ -32,12 +32,14 @@ Payloads hold references only (T019): every job type declares the fields its pay
 integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
 """
 
+import inspect
 import json
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -98,7 +100,8 @@ def register(job_type: JobType) -> None:
     for name in job_type.fields:
         if not _NAME.fullmatch(name):
             raise ValueError(f"bad field name {name!r} in job type {job_type.name!r}")
-    if _TYPES.setdefault(job_type.name, job_type) != job_type:
+    frozen = JobType(job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required))
+    if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
 
 
@@ -242,7 +245,7 @@ WITH candidate AS (
 UPDATE jobs j
 SET state = 'running', attempt = attempt + 1,
     lease_token = :token, lease_expires_at = clock_timestamp() + :lease,
-    updated_at = now()
+    updated_at = clock_timestamp()
 FROM candidate c WHERE j.id = c.id
 RETURNING j.id, j.workspace_id, j.type, j.payload, j.attempt, j.max_attempts, j.lease_token, j.lease_expires_at
 """)
@@ -256,7 +259,7 @@ WITH expired AS (
 UPDATE jobs j
 SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed' END,
     next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
-    error_code = :code, updated_at = now()
+    error_code = :code, updated_at = clock_timestamp()
 FROM expired e WHERE j.id = e.id
 RETURNING j.id
 """)
@@ -273,14 +276,15 @@ WHERE id = :id AND workspace_id = :ws AND state = 'running'
 """)
 
 RENEW = text("""
-UPDATE jobs SET lease_expires_at = clock_timestamp() + :lease, updated_at = now()
+UPDATE jobs SET lease_expires_at = clock_timestamp() + :lease, updated_at = clock_timestamp()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
   AND lease_token = :token AND lease_expires_at > clock_timestamp()
 RETURNING lease_expires_at
 """)
 
 SUCCEED = text("""
-UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = now()
+UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL, error_code = NULL,
+    updated_at = clock_timestamp()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
   AND lease_token = :token AND lease_expires_at > clock_timestamp()
 RETURNING id
@@ -288,14 +292,15 @@ RETURNING id
 
 FAIL = text("""
 UPDATE jobs SET state = :state, next_run_at = CASE WHEN :again THEN clock_timestamp() + :wait ELSE next_run_at END,
-    lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = now()
+    lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = clock_timestamp()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
   AND lease_token = :token AND lease_expires_at > clock_timestamp()
 RETURNING state
 """)
 
 BLOCK = text("""
-UPDATE jobs SET state = 'blocked', lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = now()
+UPDATE jobs SET state = 'blocked', lease_token = NULL, lease_expires_at = NULL, error_code = :code,
+    updated_at = clock_timestamp()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
   AND lease_token = :token AND lease_expires_at > clock_timestamp()
 RETURNING id
@@ -360,8 +365,10 @@ def _write_then(conn: Connection, job: Claimed, write: Callable[[Connection], ob
     A lease already gone never reaches `write`; the caller's final statement checks the lease again under the lock.
     """
     _transition(conn, STILL_HELD, _held(job))
-    if write is not None:
-        write(conn)
+    if write is not None and inspect.isawaitable(written := write(conn)):
+        if isinstance(written, Coroutine):
+            written.close()
+        raise TypeError("write must be a plain function: this transaction cannot await it")
     conn.execute(LOCK, _held(job))
 
 

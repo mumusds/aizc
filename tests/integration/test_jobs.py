@@ -5,7 +5,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -398,15 +398,26 @@ def test_reaping_skips_a_row_another_transaction_holds_instead_of_waiting(
     assert jobs.reap(engine, workspace) == [job_id]
 
 
-def test_the_heartbeat_renews_while_the_write_runs_and_the_completion_commits(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+def updated_at(live_db: LiveDatabase, job_id: uuid.UUID) -> datetime:
+    with live_db.admin() as su:
+        found = su.execute("SELECT updated_at FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert found
+    return found[0]  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(("name", "state"), [("complete", "succeeded"), ("block", "blocked")])
+def test_the_heartbeat_renews_while_the_write_runs_and_the_write_back_commits(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, state: str
 ) -> None:
     (job_id,) = queue(engine, workspace)
     job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
     assert job is not None
     inside, release = threading.Event(), threading.Event()
+    write = waiting_write(workspace, f"kept-{name}", inside, release)
     thread, outcome = in_background(
-        lambda: jobs.complete(engine, job, waiting_write(workspace, "kept", inside, release))
+        (lambda: jobs.complete(engine, job, write))
+        if name == "complete"
+        else (lambda: jobs.block(engine, job, "x", write))
     )
     assert inside.wait(10)
     for _ in range(3):  # 1.5 s of writing under a 1 s lease, renewed meanwhile
@@ -415,11 +426,32 @@ def test_the_heartbeat_renews_while_the_write_runs_and_the_completion_commits(
         assert not renewed.is_alive(), "the renewal waited for the write"
         assert not isinstance(done[0], BaseException)
         time.sleep(0.5)
+    last_renewal = updated_at(live_db, job_id)
     release.set()
     thread.join(10)
     assert outcome == [None]
-    assert row(live_db, job_id)["state"] == "succeeded"
-    assert count_key(live_db, "kept") == 1
+    assert row(live_db, job_id)["state"] == state
+    assert updated_at(live_db, job_id) >= last_renewal  # the final state is not dated before the last renewal
+    assert count_key(live_db, f"kept-{name}") == 1
+
+
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_an_async_write_is_refused_rather_than_silently_skipped(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+
+    async def write(conn: Connection) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=f"awaited-{name}")
+
+    with pytest.raises(TypeError):
+        if name == "complete":
+            jobs.complete(engine, job, write)
+        else:
+            jobs.block(engine, job, "x", write)
+    assert row(live_db, job_id)["state"] == "running"
+    assert count_key(live_db, f"awaited-{name}") == 0
 
 
 TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
@@ -713,6 +745,18 @@ def test_a_payload_with_anything_but_declared_references_is_refused(
         jobs.enqueue(conn, workspace, "test_fetch", payload, dedupe_key="refused")
     with live_db.admin() as su:
         assert su.execute("SELECT count(*) FROM jobs WHERE workspace_id = %s", (workspace,)).fetchone() == (0,)
+
+
+def test_a_declaration_cannot_change_after_it_is_registered() -> None:
+    fields: dict[str, jobs.Kind] = {"resource_id": "uuid"}
+    jobs.register(jobs.JobType("test_frozen", fields, required=frozenset({"resource_id"})))
+    fields["body"] = "int"  # the caller reuses and changes its dict
+    fields["resource_id"] = "int"
+    with pytest.raises(jobs.BadJob):
+        jobs.check_payload("test_frozen", {"resource_id": str(uuid.uuid4()), "body": 1})
+    with pytest.raises(jobs.BadJob):
+        jobs.check_payload("test_frozen", {"resource_id": 7})
+    assert jobs.check_payload("test_frozen", {"resource_id": RESOURCE}) == {"resource_id": str(RESOURCE)}
 
 
 def test_an_undeclared_job_type_is_refused() -> None:
