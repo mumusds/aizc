@@ -77,6 +77,10 @@ async function inTurn<T>(path: string, body?: unknown): Promise<T> {
   }
 }
 
+/** The server said yes (a 2xx status, its cookies applied), but the answer's body never came whole. */
+const answeredYes = (failure: unknown) =>
+  failure instanceof ApiFailure && failure.status >= 200 && failure.status < 300;
+
 /** A 401 that ended the session the request was sent in (useApi): not a late answer to an earlier session. */
 export class SessionEnded extends ApiFailure {}
 
@@ -146,8 +150,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setAsked((n) => n + 1);
       },
       signIn: async (username, password) => {
-        // After any sign-out still on its way, in any tab: its answer clears the cookie this sign-in sets.
-        start(await oneAtATime(() => inTurn<User>('/auth/login', { username, password })));
+        const from = epoch.current;
+        let user: User;
+        try {
+          // After any sign-out still on its way, in any tab: its answer clears the cookie this sign-in sets.
+          user = await oneAtATime(() => inTurn<User>('/auth/login', { username, password }));
+        } catch (failure) {
+          if (!answeredYes(failure)) throw failure;
+          // Signed in (the cookie is set) but the answer's body never came: the server says who is signed in.
+          user = await api<User>('GET', '/auth/me');
+          if (epoch.current !== from) return; // another session came in meanwhile: it stands
+        }
+        start(user);
       },
       signOut: async () => {
         const from = epoch.current;
@@ -163,7 +177,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         } catch (failure) {
           if (epoch.current !== from) return false;
           if (refusedToken(failure)) void recheck(from);
-          if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure; // already gone: signed out
+          // Already gone (401), or signed out though the answer's body never came (the cookie is cleared): signed out.
+          if (!(failure instanceof ApiFailure && failure.status === 401) && !answeredYes(failure)) throw failure;
         }
         // The session changed while this waited or was on its way: this sign-out is not that one's.
         if (!sent || epoch.current !== from) return false;
@@ -198,7 +213,10 @@ export function useSession(): SessionApi {
  * The API as a signed-in page calls it: a 401 means the server ended the session, so the sign-in page comes back; a
  * write refused for its CSRF token means the cookie is another session's, so the page asks who is signed in.
  */
-export function useApi(): typeof api {
+/** A signed-in page's request: method, path and body (no signal: these requests are not given up). */
+export type Call = <T>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown) => Promise<T>;
+
+export function useApi(): Call {
   const { ended, current, recheck } = useSession();
   return useCallback(
     async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> => {
@@ -214,5 +232,5 @@ export function useApi(): typeof api {
       }
     },
     [ended, current, recheck],
-  ) as typeof api;
+  );
 }

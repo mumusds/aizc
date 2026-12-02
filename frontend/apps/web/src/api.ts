@@ -43,7 +43,8 @@ export async function api<T>(
     try {
       return (await response.json()) as T;
     } catch {
-      throw new ApiFailure(0, 'unreachable'); // the body never came whole (given up, or the connection broke)
+      // The answer was yes (its status, and any cookie it set, have taken effect) but its body never came whole.
+      throw new ApiFailure(response.status, 'incomplete');
     }
   }
   const failure = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;

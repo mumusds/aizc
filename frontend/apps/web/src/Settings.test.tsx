@@ -122,6 +122,8 @@ interface Asked {
   body: unknown;
   token: string | undefined;
   answer: (response: Response) => void;
+  /** Answers yes (status 200, headers sent) with a body that never ends: giving the request up errors it. */
+  stall: () => void;
 }
 /** Answers currentUser at once (with `me()` at the time); every other request waits in `asked` for the test. */
 function waitingServer(me: () => unknown = () => ME) {
@@ -131,12 +133,21 @@ function waitingServer(me: () => unknown = () => ME) {
     return new Promise<Response>((answer, fail) => {
       // A request given up fails as fetch fails then.
       init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError')));
+      const stall = () => {
+        const body = new ReadableStream({
+          start(stream) {
+            init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError')));
+          },
+        });
+        answer(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
+      };
       asked.push({
         method: init?.method ?? 'GET',
         url,
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
         token: (init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token'],
         answer,
+        stall,
       });
     });
   }) as typeof fetch;
@@ -528,17 +539,25 @@ test('a sign-out whose turn comes after another account came in is not sent', as
   assert.equal(probe.session?.session.state, 'in');
 });
 
-test('a sign-in that hangs is given up after a while, and the sign-out behind it goes', async (t) => {
+// Twenty seconds (docs: AUTH_TURN_MS), written out here so that a longer or missing limit fails the test.
+const TURN_MS = 20_000;
+
+test('a sign-in that hangs is given up after 20 seconds, and the sign-out behind it goes', async (t) => {
+  assert.equal(AUTH_TURN_MS, TURN_MS);
   const asked = waitingServer();
   const { probe } = await probePage();
   t.mock.timers.enable({ apis: ['setTimeout'] }); // from here, time moves only when the test says
   const turns = async () => {
     for (let i = 0; i < 20; i += 1) await Promise.resolve();
   };
+  let backDone = false;
   let back: Promise<unknown> | undefined;
   let out: Promise<unknown> | undefined;
   await act(async () => {
-    back = probe.session?.signIn('lin', 'p').catch((failure: unknown) => failure);
+    back = probe.session
+      ?.signIn('lin', 'p')
+      .catch((failure: unknown) => failure)
+      .finally(() => (backDone = true));
     out = probe.session?.signOut().catch((failure: unknown) => failure);
     await turns();
   });
@@ -546,16 +565,77 @@ test('a sign-in that hangs is given up after a while, and the sign-out behind it
     asked.map(({ url }) => url),
     ['/api/v1/auth/login'],
   );
-  t.mock.timers.tick(AUTH_TURN_MS - 1);
+  t.mock.timers.tick(TURN_MS - 1);
   await act(turns);
-  assert.equal(asked.length, 1, 'not yet');
+  assert.equal(backDone, false, 'still waiting at 19.999 s');
+  assert.equal(asked.length, 1);
   t.mock.timers.tick(1);
-  await act(async () => {
-    await back;
-    await turns();
-  });
+  await act(turns);
+  assert.equal(backDone, true, 'given up at 20 s');
   assert.equal(asked[1]?.url, '/api/v1/auth/logout', 'the sign-out goes once the sign-in is given up');
   asked[1]?.answer(json(200, { ok: true }));
-  await act(async () => out);
+  await act(async () => {
+    await back;
+    await out;
+  });
   t.mock.timers.reset();
+});
+
+test('a sign-out answered yes whose body never comes is still a sign-out', async (t) => {
+  const asked = waitingServer();
+  const { probe } = await probePage();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turns = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+  let result: unknown;
+  await act(async () => {
+    void probe.session?.signOut().then(
+      (done) => (result = done),
+      (failure: unknown) => (result = failure),
+    );
+    await turns();
+  });
+  asked[0]?.stall(); // the server signed out and cleared the cookie; the body never ends
+  await act(turns);
+  t.mock.timers.tick(TURN_MS);
+  await act(turns);
+  t.mock.timers.reset();
+  assert.equal(result, true);
+  assert.equal(probe.session?.session.state, 'out');
+});
+
+test('a sign-in answered yes whose body never comes asks the server who is signed in', async (t) => {
+  let me: unknown = ME;
+  const asked = waitingServer(() => me);
+  const { probe } = await probePage();
+  let out: Promise<unknown> | undefined;
+  await act(async () => {
+    out = probe.session?.signOut();
+  });
+  asked[0]?.answer(json(200, { ok: true }));
+  await act(async () => out);
+  const now = () => probe.session?.session; // read afresh: the session changes under the test
+  assert.equal(now()?.state, 'out');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turns = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+  me = { username: 'lin', csrf_token: 'after', locale: 'zh-CN' }; // the cookie the sign-in set
+  let backDone = false;
+  await act(async () => {
+    void probe.session
+      ?.signIn('lin', 'p')
+      .catch(() => undefined)
+      .finally(() => (backDone = true));
+    await turns();
+  });
+  asked[1]?.stall();
+  await act(turns);
+  t.mock.timers.tick(TURN_MS);
+  await act(turns);
+  t.mock.timers.reset();
+  assert.equal(backDone, true);
+  const session = now();
+  assert.equal(session?.state === 'in' && session.user.csrf_token, 'after', 'signed in, as the server says');
 });
