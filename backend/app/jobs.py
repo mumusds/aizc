@@ -7,23 +7,26 @@ The transitions, each one short transaction timed by the database clock:
 - claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles, locking
   with FOR NO KEY UPDATE SKIP LOCKED (the update changes no key column), so two workers never take the same job.
   It starts a lease: a fresh lease_token, and lease_expires_at = the database's current time + the lease.
-- renew, complete, fail, block: each first takes the job's row lock, then matches the job with `state = 'running'
+- renew, complete, fail, block: each takes the job's row lock, then matches the job with `state = 'running'
   AND lease_token = <its token> AND lease_expires_at > clock_timestamp()` in a statement of its own, so the
   check uses the time after any wait for the lock. No match means the lease is gone: it ran out (reaped or not),
   an administrator cancelled the job, or another worker took it over. The transaction then rolls back, with
   whatever the handler wrote in it, and LeaseLost is raised; a late result from an old worker changes nothing.
-- complete runs the handler's writes (data changes, next-stage enqueues) in that same transaction, and the
-  statement that marks the job succeeded checks the lease again: the writes commit only together with
-  `succeeded`, and only while the lease holds (docs/16 section 2).
+- complete runs the handler's writes (data changes, next-stage enqueues) in that same transaction: it checks the
+  lease, runs the writes without holding the job's row, then takes the row lock and marks the job succeeded only
+  if the lease still holds. The writes commit only together with `succeeded`, and only while the lease holds
+  (docs/16 section 2); while they run, the heartbeat can still renew the lease, and a lease that runs out can
+  still be reaped and taken over.
 - fail: a retryable failure with attempts left waits in retry_wait, with exponential backoff counted from the
   database's current time; any other failure ends the job failed.
 - block: the job waits for something outside the queue (a connector reply, for example). What it waits for is
-  written in the same transaction. The lease is cleared; whoever blocked it moves it back.
+  written in the same transaction, the same way complete writes. The lease is cleared; whoever blocked it moves
+  it back.
 - reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
-  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped:
-  a worker inside a transition keeps the row, and its own lease check decides. Nothing else takes an expired
-  job back, so no job stays running past its lease only while something reaps. The worker loop (T019's second
-  slice) reaps each workspace before it claims there.
+  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped: a
+  worker inside a transition's final statements keeps the row, and its own lease check decides. Nothing else
+  takes an expired job back, so no job stays running past its lease only while something reaps. The worker loop
+  (T019's second slice) reaps each workspace before it claims there.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
@@ -336,12 +339,30 @@ def _held(job: Claimed) -> dict[str, Any]:
 
 
 @contextmanager
-def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
-    """A transaction scoped to the job's workspace that holds the job's row lock."""
+def _scoped(engine: Engine, job: Claimed) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace."""
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
+        yield conn
+
+
+@contextmanager
+def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace that holds the job's row lock."""
+    with _scoped(engine, job) as conn:
         conn.execute(LOCK, _held(job))
         yield conn
+
+
+def _write_then(conn: Connection, job: Claimed, write: Callable[[Connection], object] | None) -> None:
+    """Check the lease, run `write` without holding the job's row, then take the row lock for the final check.
+
+    A lease already gone never reaches `write`; the caller's final statement checks the lease again under the lock.
+    """
+    _transition(conn, STILL_HELD, _held(job))
+    if write is not None:
+        write(conn)
+    conn.execute(LOCK, _held(job))
 
 
 def _transition(conn: Connection, statement: TextClause, params: dict[str, Any]) -> Any:
@@ -363,13 +384,11 @@ def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime
 def complete(engine: Engine, job: Claimed, write: Callable[[Connection], object] | None = None) -> None:
     """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost.
 
-    The lease is checked before the writes run and again, on the database's current time, by the statement that
-    marks the job succeeded: writes that take the job past its lease are rolled back with it.
+    The lease is checked before the writes run and again, under the row lock and on the database's current time, by
+    the statement that marks the job succeeded: writes that take the job past its lease are rolled back with it.
     """
-    with _holding(engine, job) as conn:
-        _transition(conn, STILL_HELD, _held(job))
-        if write is not None:
-            write(conn)
+    with _scoped(engine, job) as conn:
+        _write_then(conn, job, write)
         _transition(conn, SUCCEED, _held(job))
 
 
@@ -398,8 +417,6 @@ def block(engine: Engine, job: Claimed, error_code: str, write: Callable[[Connec
     request exists exactly when the job is blocked on it.
     """
     code = _code(error_code)
-    with _holding(engine, job) as conn:
-        _transition(conn, STILL_HELD, _held(job))
-        if write is not None:
-            write(conn)
+    with _scoped(engine, job) as conn:
+        _write_then(conn, job, write)
         _transition(conn, BLOCK, {**_held(job), "code": code})

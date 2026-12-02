@@ -299,39 +299,88 @@ def test_reaping_leaves_live_leases_alone(engine: Engine, live_db: LiveDatabase,
     assert row(live_db, job_id)["lease_expires_at"] == later > job.lease_expires_at
 
 
-def test_writes_that_outlast_the_lease_are_rolled_back_with_the_completion(
+def in_background(action: Callable[[], object]) -> tuple[threading.Thread, list[object]]:
+    """Runs `action` in a thread; its result or exception lands in the list."""
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(action())
+        except BaseException as exc:  # inspected by the test
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+def waiting_write(
+    workspace: uuid.UUID, key: str, inside: threading.Event, release: threading.Event
+) -> Callable[[Connection], None]:
+    def write(conn: Connection) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=key)
+        inside.set()
+        assert release.wait(10)
+
+    return write
+
+
+def count_key(live_db: LiveDatabase, key: str) -> int:
+    with live_db.admin() as su:
+        found = su.execute("SELECT count(*) FROM jobs WHERE dedupe_key = %s", (key,)).fetchone()
+    assert found
+    return int(found[0])
+
+
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_writes_that_outlast_the_lease_are_rolled_back_and_the_job_can_be_taken_over(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
+    assert job is not None
+    inside, release = threading.Event(), threading.Event()
+    write = waiting_write(workspace, "outlasted", inside, release)
+    thread, outcome = in_background(
+        (lambda: jobs.complete(engine, job, write))
+        if name == "complete"
+        else (lambda: jobs.block(engine, job, "x", write))
+    )
+    assert inside.wait(10)
+    while lease_left(live_db, job_id) > timedelta(0):  # the lease runs out while the write runs
+        time.sleep(0.05)
+    assert jobs.reap(engine, workspace) == [job_id]  # the write does not hold the job's row
+    taken_over = taken(engine, workspace)
+    release.set()
+    thread.join(10)
+    assert isinstance(outcome[0], jobs.LeaseLost)
+    assert count_key(live_db, "outlasted") == 0
+    stored = row(live_db, job_id)
+    assert (stored["state"], stored["attempt"], stored["lease_token"]) == ("running", 2, taken_over.lease_token)
+
+
+def test_the_heartbeat_renews_while_the_write_runs_and_the_completion_commits(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
 ) -> None:
     (job_id,) = queue(engine, workspace)
     job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
     assert job is not None
     inside, release = threading.Event(), threading.Event()
-    outcome: list[BaseException | None] = []
-
-    def slow_write(conn: Connection) -> None:
-        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="outlasted")
-        inside.set()
-        assert release.wait(10)
-
-    def completing() -> None:
-        try:
-            jobs.complete(engine, job, slow_write)
-            outcome.append(None)
-        except BaseException as exc:  # inspected below
-            outcome.append(exc)
-
-    thread = threading.Thread(target=completing)
-    thread.start()
+    thread, outcome = in_background(
+        lambda: jobs.complete(engine, job, waiting_write(workspace, "kept", inside, release))
+    )
     assert inside.wait(10)
-    time.sleep(1.5)  # the lease runs out while the completion writes
-    assert jobs.reap(engine, workspace) == []  # the row it holds is skipped, not waited for
+    for _ in range(3):  # 1.5 s of writing under a 1 s lease, renewed meanwhile
+        renewed, done = in_background(lambda: jobs.renew(engine, job, lease=timedelta(seconds=1)))
+        renewed.join(5)
+        assert not renewed.is_alive(), "the renewal waited for the write"
+        assert not isinstance(done[0], BaseException)
+        time.sleep(0.5)
     release.set()
     thread.join(10)
-    assert isinstance(outcome[0], jobs.LeaseLost)
-    with live_db.admin() as su:
-        assert su.execute("SELECT count(*) FROM jobs WHERE dedupe_key = 'outlasted'").fetchone() == (0,)
-    assert jobs.reap(engine, workspace) == [job_id]
-    assert row(live_db, job_id)["state"] == "retry_wait"
+    assert outcome == [None]
+    assert row(live_db, job_id)["state"] == "succeeded"
+    assert count_key(live_db, "kept") == 1
 
 
 TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
