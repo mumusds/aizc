@@ -28,3 +28,23 @@
 变异检验（受测提交 `ebe759e`）：13 处（不排除隐藏控件、隐藏输入可聚焦、Escape 只看 isComposing、背后不设 inert、关闭后不恢复、右键也关、拖到遮罩也关、行数固定、false 标记、false 脚注、触屏输入区过小、提示条焦点环用全局色、焦点环只按页面底色判断），抓到 12 处；没抓到的“右键也关”等价：React 的 onClick 本来就不响应右键点击，按键判断只是多一层保险。日志 `reports/runtime/mutants-20261202T193617Z-t061b-r1/mutants.log`，SHA-256 `fe85140d3ba25d668fe8bcbd114e0974ebc557d5500ae71077a08921785ed86d`。
 
 高、中级条数：8。
+
+## 第 2 轮
+
+- 审核的提交：本片相对第 1 片的改动，重点是第 1 轮之后的 `ebe759e`、`0d66098`
+- 结论：changes_requested；高 1、中 4、低 0；后续待办 1 条（窄屏的行布局，同第 1 轮）
+- 原始结果：`reports/runtime/codex-review-20261202T193930Z-r2.OSK8u6/review.json`（主工作区也存了一份），SHA-256 `b848e54fe97070086848ccfccdb534b008a31de1c8c088c16c8cdd7034963a0f`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`38b5db8`、`e7d094d`） |
+|---|---|---|---|---|
+| F1 | 高 | 禁用的 fieldset 里的控件、被 CSS 隐藏的控件仍算进 Tab 的边界 | 成立 | 去掉 `:disabled` 的控件（包括禁用 fieldset 里的），以及浏览器 `checkVisibility()` 说看不见的；用例：fieldset 之后的初始焦点、末尾按钮被 CSS 隐藏时的循环（jsdom 不排版，用替身代表 `display:none`） |
+| F2 | 中 | 从遮罩按下、在对话框里松开，点击事件发给共同祖先（遮罩），也会关闭 | 成立 | 分别记下按下与松开的位置，两者都在遮罩上才关闭；用例覆盖两个拖动方向 |
+| F3 | 中 | 命令栏只按换行符计行，粘贴的长段落折成多行仍只有一行高 | 成立 | 按实际高度计行：先设一行，读 `scrollHeight`、行高与内边距，算出行数（不少于输入的行数），文字或宽度变化（ResizeObserver）时重算；上限仍由样式的 180 像素管 |
+| F4 | 中 | 对话框打开以后才加进 body 的节点（比如提示条）不会变成 inert | 成立 | 打开期间用 MutationObserver 把新加进 body 的节点也设为 inert，关闭时一并恢复；从对话框里再开的对话框不受影响（它反过来让前一个变 inert）。用例：打开后才加的节点、嵌套对话框 |
+| F5 | 中 | 正文里的控件用 `autoFocus` 时，记下的“原来的焦点”已是对话框里的控件，关闭后回不到打开按钮 | 成立 | 在第一次渲染时就记下当时的焦点（早于子控件的 autoFocus）；用例：按钮打开带 autoFocus 的对话框，按 Esc 回到按钮 |
+
+另外：jsdom 的测试环境补上 `Element` 与 `MutationObserver`；每个用例关闭自己打开的对话框（开着的对话框会让后面加进页面的东西变 inert）。
+
+变异检验（受测提交 `38b5db8`）：7 处（禁用 fieldset 里的可达、CSS 隐藏的可达、不观察新节点、后开的对话框也被设 inert、打开时才记焦点、不看松开位置、只按换行计行），抓到 6 处；没抓到的“后开的对话框也被设 inert”在 `e7d094d` 补嵌套对话框用例后抓到。日志 `reports/runtime/mutants-20261202T194820Z-t061b-r2/mutants.log`，SHA-256 `1f69e8ef0e500de9fce9070cddf811b7f3015ba4fcdda87845f698e83ee4da77`；`reports/runtime/mutants-20261202T195015Z-t061b-r2b/mutants.log`，SHA-256 `28ee025a379074ae3dc815ee5321683f29dff08f8ab165b684f52c428f4255e6`。
+
+高、中级条数：8、5。
