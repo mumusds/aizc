@@ -134,3 +134,12 @@
 变异检验（受测提交 `1110f44`）：“再打开时不删关闭记录”只跑 StrictMode 组件用例，抓到；收口复核的 3 处全套重跑，全部抓到。日志 `reports/runtime/mutants-20261202T202923Z-t061b-c2/mutants.log`，SHA-256 `1d4cf894457a61f87e2d3f02cfd4d10bed0eb34558e6701016d3a0dffa56f392`；`reports/runtime/mutants-20261202T202923Z-t061b-c2all/mutants.log`，SHA-256 `a41c3e5d7e8b7cfa48543adf9ee4d53ed89a12d12eac952ad140bb60ea657674`。
 
 高、中级条数：各轮 8、5、4、4、4；收口复核 2，再复核 1。
+
+## 收口复核之后的复核，第 2 次：通过
+
+- 审核的差异：`a833f1a..27b5e7e`
+- 结论：pass；高 0、中 0、低 0；没有后续待办。审核意见：回归用例已按 `main.tsx` 的层级挂载根级 StrictMode，覆盖外层对话框首次挂载时的重放，并断言 Esc 关闭内层后焦点回到打开它的按钮；这段差异没有新的高、中级问题
+- 审核没有核对的：工作区没有前端依赖与 `reports/runtime`，没有独立运行组件测试、变异检验，也没有核对原始日志与哈希
+- 原始结果：`reports/runtime/codex-review-20261202T202939Z-rclosing.dfikHl/review.json`（主工作区也存了一份），SHA-256 `359d3b9659d9bbf6646a23da18189ecdc3eff7fb8d985be25c33a0c00914a180`
+
+高、中级条数：各轮 8、5、4、4、4；收口复核 2，再复核 1、0。第 2 次复核通过，审核结束。
