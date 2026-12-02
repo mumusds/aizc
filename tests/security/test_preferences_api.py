@@ -336,6 +336,39 @@ def test_a_login_waiting_on_a_password_change_is_checked_against_the_new_passwor
     assert results["login"][1] == 401  # the old password, checked against the hash that committed
 
 
+def test_of_two_password_changes_at_once_the_second_must_give_the_password_the_first_set(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    first, first_csrf = signed_in(app, account)
+    second, second_csrf = signed_in(app, account)
+    reached, release, pause = paused_at(app, "UPDATE users SET password_hash")
+    results: dict[str, int] = {}
+
+    def change(page: TestClient, csrf: str, name: str, new_password: str) -> None:
+        body = {"current_password": account.password, "new_password": new_password}
+        results[name] = page.post("/api/v1/auth/password", json=body, headers=writes(csrf)).status_code
+
+    try:
+        one = threading.Thread(target=change, args=(first, first_csrf, "first", "a" * 16))
+        one.start()
+        assert reached.wait(10)
+        two = threading.Thread(target=change, args=(second, second_csrf, "second", "b" * 16))
+        two.start()
+        deadline = time.monotonic() + 10
+        while lock_waiters(live_db) < 1:  # the second waits for the user row before it reads the hash
+            assert time.monotonic() < deadline, "the second change did not wait for the first"
+            time.sleep(0.02)
+        release.set()
+        one.join(15)
+        two.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"first": 200, "second": 422}  # the old password is no longer the current one
+    assert login(app, account, "a" * 16)[1] == 200
+
+
 def test_the_language_follows_the_user_into_another_workspace_and_the_rest_stays(
     app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
