@@ -411,14 +411,16 @@ def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_ro
 def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with engine.connect() as conn:  # so only the statement timeout can end the wait
-        assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "0"
     job_id = put(engine, workspace, "finish")
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
+
+    def no_lock_timeout(conn: jobs.Writes) -> None:  # in the waiting transaction: only the statement timeout ends it
+        conn.execute(text("SET LOCAL lock_timeout = 0"))
+
     with live_db.admin() as holder:  # the write-back's final row lock waits for this
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
-        handler = worker.Handler(lambda claimed, lost: worker.Done(), step=timedelta(seconds=1))
+        handler = worker.Handler(lambda claimed, lost: worker.Done(no_lock_timeout), step=timedelta(seconds=1))
         started = spy_on_writes(monkeypatch)
         with contextlib.suppress(worker._Stuck):
             worker.run_job(engine, job, handler, timedelta(seconds=6), claimed_at)
