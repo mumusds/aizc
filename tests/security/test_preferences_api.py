@@ -5,6 +5,7 @@ import json
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -336,8 +337,9 @@ def test_a_login_waiting_on_a_password_change_is_checked_against_the_new_passwor
     assert results["login"][1] == 401  # the old password, checked against the hash that committed
 
 
-def test_of_two_password_changes_at_once_the_second_must_give_the_password_the_first_set(
-    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+@pytest.mark.parametrize("second_gives", ["the old password", "the password the first set"])
+def test_of_two_password_changes_at_once_the_second_is_refused_its_session_gone(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, second_gives: str
 ) -> None:
     account = make_account()
     first, first_csrf = signed_in(app, account)
@@ -345,15 +347,16 @@ def test_of_two_password_changes_at_once_the_second_must_give_the_password_the_f
     reached, release, pause = paused_at(app, "UPDATE users SET password_hash")
     results: dict[str, int] = {}
 
-    def change(page: TestClient, csrf: str, name: str, new_password: str) -> None:
-        body = {"current_password": account.password, "new_password": new_password}
+    def change(page: TestClient, csrf: str, name: str, current: str, new_password: str) -> None:
+        body = {"current_password": current, "new_password": new_password}
         results[name] = page.post("/api/v1/auth/password", json=body, headers=writes(csrf)).status_code
 
     try:
-        one = threading.Thread(target=change, args=(first, first_csrf, "first", "a" * 16))
+        one = threading.Thread(target=change, args=(first, first_csrf, "first", account.password, "a" * 16))
         one.start()
         assert reached.wait(10)
-        two = threading.Thread(target=change, args=(second, second_csrf, "second", "b" * 16))
+        current = account.password if second_gives == "the old password" else "a" * 16
+        two = threading.Thread(target=change, args=(second, second_csrf, "second", current, "b" * 16))
         two.start()
         deadline = time.monotonic() + 10
         while lock_waiters(live_db) < 1:  # the second waits for the user row before it reads the hash
@@ -365,8 +368,107 @@ def test_of_two_password_changes_at_once_the_second_must_give_the_password_the_f
     finally:
         release.set()
         event.remove(app.state.engine, "before_cursor_execute", pause)
-    assert results == {"first": 200, "second": 422}  # the old password is no longer the current one
-    assert login(app, account, "a" * 16)[1] == 200
+    assert results == {"first": 200, "second": 401}  # the first revoked the second's session before it got here
+    assert login(app, account, "a" * 16)[1] == 200  # the first one's password stands
+    assert first.get("/api/v1/auth/me").status_code == 200  # and so does its session
+
+
+def test_a_failed_login_does_not_wait_for_the_user_row(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """A wrong password is answered like an unknown user: checked without a lock, so it never queues (review R3-02)."""
+    account = make_account()
+    page, csrf = signed_in(app, account)
+    reached, release, pause = paused_at(app, "UPDATE users SET password_hash")  # holds the user row
+    results: dict[str, int] = {}
+    try:
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.update(
+                change=page.post("/api/v1/auth/password", json=change, headers=writes(csrf)).status_code
+            )
+        )
+        changing.start()
+        assert reached.wait(10)
+        started = time.monotonic()
+        refused = login(app, account, "wrong " + account.password)[1]
+        answered_in = time.monotonic() - started
+        release.set()
+        changing.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert refused == 401
+    assert answered_in < 5  # answered while the row was still held
+    assert results == {"change": 200}
+
+
+def test_revoking_a_device_and_changing_the_password_at_once_from_two_others(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """Both take the user row before any session row (review R3-03)."""
+    account = make_account()
+    a, a_csrf = signed_in(app, account)
+    b, _ = signed_in(app, account)
+    c, c_csrf = signed_in(app, account)
+    with live_db.admin() as su:
+        ids = [
+            row[0]
+            for row in su.execute(
+                "SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at", (account.user_id,)
+            ).fetchall()
+        ]
+        su.execute("UPDATE sessions SET last_seen_at = now() - interval '10 minutes' WHERE id = %s", (ids[0],))
+    reached, release, pause = paused_at(app, "UPDATE sessions SET last_seen_at")  # A, after revoking B
+    results: dict[str, int] = {}
+    try:
+        target = f"/api/v1/auth/sessions/{ids[1]}"
+        revoking = threading.Thread(
+            target=lambda: results.update(revoke=a.delete(target, headers=writes(a_csrf)).status_code)
+        )
+        revoking.start()
+        assert reached.wait(10)
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.update(
+                change=c.post("/api/v1/auth/password", json=change, headers=writes(c_csrf)).status_code
+            )
+        )
+        changing.start()
+        deadline = time.monotonic() + 10
+        while lock_waiters(live_db) < 1:
+            assert time.monotonic() < deadline, "the password change did not wait"
+            time.sleep(0.02)
+        release.set()
+        revoking.join(15)
+        changing.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"revoke": 200, "change": 200}
+    assert b.get("/api/v1/auth/me").status_code == 401
+
+
+def test_the_device_list_shows_this_use_of_a_session_idle_for_a_while(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    idle, _ = signed_in(app, account)
+    signed_in(app, account)  # another device, used just now
+    with live_db.admin() as su:
+        first = su.execute(
+            "SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at LIMIT 1", (account.user_id,)
+        ).fetchone()
+        assert first
+        su.execute("UPDATE sessions SET last_seen_at = now() - interval '1 day' WHERE id = %s", (first[0],))
+    listed = idle.get("/api/v1/auth/sessions").json()["items"]
+    assert listed[0]["current"] is True  # this use counts, so it comes first
+    shown = datetime.fromisoformat(listed[0]["last_seen_at"])
+    with live_db.admin() as su:
+        recorded = su.execute("SELECT last_seen_at, now() FROM sessions WHERE id = %s", (first[0],)).fetchone()
+    assert recorded is not None
+    assert recorded[1] - shown < timedelta(minutes=1)  # shown as used now, not a day ago
+    assert recorded[1] - recorded[0] < timedelta(minutes=1)  # and recorded so
 
 
 def test_the_language_follows_the_user_into_another_workspace_and_the_rest_stays(

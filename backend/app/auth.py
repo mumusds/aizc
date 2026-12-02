@@ -221,8 +221,9 @@ def touch_session(conn: Connection, session_id: UUID) -> None:
     """Records that the session was used, at most every LAST_SEEN_RESOLUTION.
 
     It locks the session row, so it comes last in the request: a request takes a user's row (logins, password
-    changes, the language preference) before any session row, and a password change revokes the user's other
-    sessions only after it holds the user row, so no two requests wait on each other.
+    changes, revoking a session, the language preference) before any session row, and the writers of a user's
+    sessions take the user row first, so no two requests wait on each other. listSessions shows the time this will
+    record for the current session.
     """
     conn.execute(
         text("UPDATE sessions SET last_seen_at = now() WHERE id = :id AND last_seen_at < now() - :stale"),
