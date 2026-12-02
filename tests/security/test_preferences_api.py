@@ -419,6 +419,9 @@ def test_revoking_a_device_and_changing_the_password_at_once_from_two_others(
             ).fetchall()
         ]
         su.execute("UPDATE sessions SET last_seen_at = now() - interval '10 minutes' WHERE id = %s", (ids[0],))
+        # Rewrite B's and C's rows after A's, so a scan of the user's sessions meets A first: the batch revocation
+        # then holds A when it waits for B, the order that deadlocked before revokeSession took the user row.
+        su.execute("UPDATE sessions SET client = client WHERE id = ANY(%s)", (ids[1:],))
     reached, release, pause = paused_at(app, "UPDATE sessions SET last_seen_at")  # A, after revoking B
     results: dict[str, int] = {}
     try:
