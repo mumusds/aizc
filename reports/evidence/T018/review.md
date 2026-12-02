@@ -1019,3 +1019,10 @@ R2-04 的新用例推翻了第 1 轮的做法：setAISettings 先改条目（不
 - 原始结果：`reports/runtime/codex-review-20261202T002228Z-rclosing.Ccek9a/review.json`（主工作区也存了一份），SHA-256 `6fdbe872c4e33ef71575a28a5337b5c64453ca00c573692f368850097b967500`
 
 **结论：第 5b 片收口复核通过（受审提交 `2f28238`）。** 它叠在第 5 片上，第 5 片合并后变基到 main、跑门禁、合并。
+
+### 合进第 5 片与 main 以后
+
+- 第 5b 片原来叠在第 5 片较早的 `18b09e7` 上。`6397eb2` 把第 5 片合进来，`b4b1ac2` 再把 main 合进来（第 5 片已作为 PR #25 合并，`e2538ed`）。没有变基，受审的提交号仍然有效。冲突只在本文件：两边都在末尾追加，按第 5 片在前、第 5b 片在后排列。
+- 合并以后，`tests/security/test_egress.py` 相对 main 的差异，与受审的 `2f28238` 相对它当时的基点 `18b09e7` 的差异逐行相同（只比较增删的行，不比较位置）。核对命令：`diff <(git diff 18b09e7 2f28238 -- tests/security/test_egress.py | grep '^[-+]') <(git diff origin/main HEAD -- tests/security/test_egress.py | grep '^[-+]')`，没有输出。
+- 本 PR 同时写入 T018 的证据摘要 `reports/evidence/T018/README.md`，并把 T018 记为完成。
+

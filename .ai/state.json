@@ -2,16 +2,17 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M0",
-  "current_task": "T018",
+  "current_task": "M0 检查点",
   "status": "in_progress",
-  "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
+  "last_verified_commit": "b786f51c95ec70770a306dbcaa080665123cf892",
   "iteration": 2,
   "completed_tasks": [
     "T000",
+    "T018",
     "T025",
     "T032",
     "T062"
   ],
   "blockers": [],
-  "next_action": "ADR-031 已由人合并（PR #26，02a0c65）。合并第 5 片（PR #25）：main 已合进来，跑门禁、CI 通过后合并；人 2026-12-01 授权代理合并 PR #23（与 main 冲突，已合进 main 重跑门禁）；然后把 main 合进第 5b 片、开 PR、合并；最后写 T018 证据、把 T018 记为完成、做 M0 检查点。"
+  "next_action": "T018 完成（第 5b 片与证据随本 PR 合并）。下一步：M0 检查点，在 main 上跑 M0 的门禁，写 reports/evidence/milestone-M0.md（软检查点，写完继续）；然后做 M1：T019 第 1 片（agent/t019-jobs，任务队列的数据库操作）在审核中，第 2 片是 worker 循环与 kill -9 恢复。"
 }
