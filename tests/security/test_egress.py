@@ -763,19 +763,25 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
 @pytest.mark.parametrize(
     ("reply", "outcome"),
     [
-        # the status line, then the connection ends: the headers end at end of file, as does a body without length
-        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "unframed_reply"})),
+        # the status line, then the connection ends: the headers never reached their blank line
+        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "incomplete_reply"})),
         (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}", ("unknown", {"error": "unframed_reply"})),
         (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200})),
+        # a length was announced, but the headers never reached their blank line
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"})),
+        # 204 has no body by definition, so its end is where its headers end
+        (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204})),
+        (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"})),
     ],
-    ids=["status-line-only", "no-length", "empty-with-length"],
+    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     reply: bytes, outcome: tuple[str, dict[str, Any]],
 ) -> None:  # fmt: skip
     """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
-    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds."""
+    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds, and so does a 204,
+    which has no body; either one cut off before the blank line that ends its headers is unknown."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
@@ -787,9 +793,40 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
         if outcome[0] == "succeeded":
             assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == b""
         else:
-            assert refused(engine, cfg(live_config, framed), call(account, to_host)) == "unframed_reply"
+            assert refused(engine, cfg(live_config, framed), call(account, to_host)) == outcome[1]["error"]
         answering.result(timeout=10)
     assert runs(live_db, account) == [outcome]
+
+
+def test_time_lost_before_the_last_hop_does_not_extend_the_deadline(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-031 point 3. The call is recorded, then its thread stalls past the call's deadline before the last hop
+    starts: the last hop keeps the call's own deadline rather than starting a fresh one, so nothing is written."""
+    account = make_account()
+    settings(live_db, account)
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
+    real = outbound.post_json
+
+    def stalled(*args: Any, **kwargs: Any) -> outbound.Reply:
+        time.sleep(1.2)  # past the 1 s deadline below
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(outbound, "post_json", stalled)
+    assert refused_within(engine, config, call(account, to_host), timeout=1) == "timed_out"
+    monkeypatch.undo()
+    assert local.requests == []
+    assert runs(live_db, account) == [("failed", {"error": "timed_out"})]
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200  # positive control
+
+
+def refused_within(engine: Engine, config: AppConfig, made: Call, *, timeout: float) -> str:
+    with pytest.raises(Blocked) as caught:
+        send(engine, config, made, timeout=timeout)
+    return caught.value.reason
 
 
 def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhile(

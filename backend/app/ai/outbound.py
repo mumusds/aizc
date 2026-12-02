@@ -45,7 +45,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.config import AppConfig
@@ -193,17 +193,50 @@ class _ReplyTooLarge(http.client.HTTPException):
     """A single chunk announced more than MAX_REPLY bytes: the same outcome as a reply that grows past it."""
 
 
+class _HeadersCut(http.client.HTTPException):
+    """The connection ended before the blank line that ends the reply's headers."""
+
+
+class _Lines:
+    """The reply's file while its status and headers are read, noting a line read at end of file: http.client ends the
+    headers there as it would at their blank line, so a reply cut off inside them would otherwise look whole."""
+
+    def __init__(self, fp: Any) -> None:
+        self.fp = fp
+        self.ended = False
+
+    def readline(self, *args: Any) -> bytes:
+        line: bytes = self.fp.readline(*args)
+        self.ended = self.ended or line == b""
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.fp, name)
+
+
 class _BoundedResponse(http.client.HTTPResponse):
     """Checks a chunk size before the chunk is read. http.client takes int(size, 16) as it comes, and with a negative
     size it reads until the peer closes (CPython 3.12), before any cap on the reply could act: a negative size is a
     protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks.
     Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status.
     Interim 1xx responses (100 Continue, 103 Early Hints, ...) are skipped with their headers: the final status is the
-    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100."""
+    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100. Headers that end at end of file,
+    not at their blank line, are a reply cut off (_HeadersCut), whatever they announced."""
 
     def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
         super().__init__(sock, *args, **kwargs)
         self._seen = seen
+
+    def begin(self) -> None:
+        lines = _Lines(self.fp)
+        self.fp = cast(Any, lines)
+        try:
+            super().begin()
+        finally:
+            if cast(Any, self.fp) is lines:  # closed while the headers were read (None) stays closed
+                self.fp = lines.fp
+        if lines.ended:
+            raise _HeadersCut
 
     def _read_status(self) -> tuple[str, int, str]:
         while True:  # a stream of interim responses ends at the call's deadline, which shuts the socket down
@@ -336,16 +369,18 @@ def post_json(
     *,
     headers: Mapping[str, str] | None = None,
     timeout: float = 60.0,
+    end: float | None = None,
     tls: ssl.SSLContext | None = None,
     sending: Callable[[float], AbstractContextManager[object]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
-    (it has neither Content-Length nor chunked encoding: ADR-031 point 4). `sending(end)` is entered once the
-    connection is ready, before anything is written, and left once the request is written, before the reply is read
-    (`end` is the call's monotonic deadline); whatever it raises on entry (Refused, say) ends the call with nothing
-    sent."""
-    end = time.monotonic() + timeout
+    (its headers end at end of file, or it has neither Content-Length nor chunked encoding and is not a 204: ADR-031
+    point 4). The exchange ends at `end`, the caller's monotonic deadline, if given, so time spent before this call
+    does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
+    before anything is written, and left once the request is written, before the reply is read; whatever it raises on
+    entry (Refused, say) ends the call with nothing sent."""
+    end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
         raise Refused("bad_header")
@@ -386,6 +421,10 @@ def post_json(
                 framed = response.chunked or response.length is not None
                 data = _read_capped(response)
                 missing = response.length
+    except _HeadersCut:
+        raise Unavailable(
+            "timed_out" if deadline.passed() else "incomplete_reply", sent=True, status=conn.status
+        ) from None
     except _ReplyTooLarge:
         reason = "timed_out" if deadline.passed() else "reply_too_large"
         raise Unavailable(reason, sent=writing, status=conn.status) from None

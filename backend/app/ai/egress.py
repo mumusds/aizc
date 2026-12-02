@@ -318,7 +318,7 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
     run_id, target, body = _prepare(engine, call, end)
     try:
         reply = outbound.post_json(
-            config, target, PATHS[target.role], body, timeout=max(0.0, end - time.monotonic()),
+            config, target, PATHS[target.role], body, end=end,
             sending=_decided_again(engine, call, target),
         )  # fmt: skip
     except outbound.Refused as exc:
