@@ -377,6 +377,14 @@ body:has(.statusbar) {
   border-color: var(--mode);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode) 24%, transparent);
 }
+/* Forced colours drop the glow and may paint the idle and the focused border alike: there the bar draws the common
+   focus ring as well. */
+@media (forced-colors: active) {
+  .cmd:focus-within {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+}
 .cmd__field {
   display: flex;
   flex: 1;
@@ -387,7 +395,8 @@ body:has(.statusbar) {
 .cmd__input {
   width: 100%;
   min-height: 28px;
-  max-height: 180px;
+  max-height: 180px; /* then it scrolls: the prototype's limit */
+  overflow-y: auto;
   padding: var(--s-1) 0;
   border: 0;
   background: transparent;
@@ -440,6 +449,20 @@ body:has(.statusbar) {
 .cmd--hero .cmd__go {
   height: 34px;
 }
+/* Narrow screens, as the prototype at 760px: the key cap goes (the action keeps its words), and the home bar comes down
+   to the body size, so the field keeps its width beside the mode and the action. */
+@media (max-width: 760px) {
+  .cmd__go .kbd {
+    display: none;
+  }
+  .cmd--hero {
+    padding: var(--s-2);
+  }
+  .cmd--hero .cmd__input {
+    font-size: var(--fs-lg);
+    line-height: 24px;
+  }
+}
 .kbd {
   display: inline-block;
   min-width: 20px;
@@ -455,9 +478,13 @@ body:has(.statusbar) {
   text-align: center;
 }
 @media (any-pointer: coarse) {
+  .cmd__go,
+  .cmd__input,
+  .cmd--hero .cmd__input {
+    min-height: var(--s-7);
+  }
   .cmd__go {
     min-width: var(--s-7);
-    min-height: var(--s-7);
   }
 }
 
@@ -633,10 +660,14 @@ body:has(.statusbar) {
   background: var(--danger);
   color: var(--bg);
 }
-/* The toast's button takes the toast's colours, hovered too (.btn:hover would put page colours under it). */
+/* The toast's button takes the toast's colours, hovered too (.btn:hover would put page colours under it), and its
+   focus ring is the toast's text colour, which keeps 3:1 against every toast's background (--focus does not). */
 .toast .btn,
 .toast .btn:hover {
   border-color: currentColor;
   background: transparent;
   color: inherit;
+}
+.toast .btn:focus-visible {
+  outline-color: currentColor;
 }

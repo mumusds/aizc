@@ -12,7 +12,7 @@ import { type InputMode, ModeLabel } from './ModeLabel.tsx';
 import { StatusBar } from './StatusBar.tsx';
 import { Tag } from './Tag.tsx';
 import { MARKED_TYPES, TypeMark } from './TypeMark.tsx';
-import { rules } from '../css.testing.ts';
+import { plain as withoutPlaces, rules } from '../css.testing.ts';
 
 const enums = JSON.parse(readFileSync(new URL('../../../../../contracts/enums.json', import.meta.url), 'utf8')) as {
   input_modes: InputMode[];
@@ -177,13 +177,35 @@ test("the status bar shows each segment's words, its dot only repeating them", a
   for (const dot of bar.querySelectorAll('i')) assert.equal(dot.getAttribute('aria-hidden'), 'true');
   // Below 760px the secondary segments fold away, as in the prototype; what still does not fit is cut, not pushed out.
   const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
-  assert.deepEqual(narrow.find(({ selector }) => selector === '.statusbar__item--secondary')?.declarations, [
-    { property: 'display', value: 'none' },
-  ]);
+  assert.deepEqual(
+    withoutPlaces(narrow.find(({ selector }) => selector === '.statusbar__item--secondary')?.declarations),
+    [{ property: 'display', value: 'none' }],
+  );
   assert.ok(
     rules.some(
       ({ selector, declarations }) =>
         selector === '.statusbar' && declarations.some((d) => d.property === 'overflow' && d.value === 'hidden'),
+    ),
+  );
+  // A button in a segment reads as part of the bar (the prototype's language and theme buttons): no box of its own,
+  // the bar's text and colour, the full text colour under the pointer.
+  const plain = rules.find(({ selector, context }) => selector === '.statusbar__item button' && context === '');
+  const has = (property: string, value: string) =>
+    plain?.declarations.some((d) => d.property === property && d.value === value) ?? false;
+  for (const [property, value] of [
+    ['border', '0'],
+    ['background', 'none'],
+    ['padding', '0'],
+    ['color', 'inherit'],
+    ['font', 'inherit'],
+  ] as const) {
+    assert.ok(has(property, value), `.statusbar__item button { ${property}: ${value} }`);
+  }
+  assert.ok(
+    rules.some(
+      ({ selector, declarations }) =>
+        selector === '.statusbar__item button:hover' &&
+        declarations.some((d) => d.property === 'color' && d.value === 'var(--text)'),
     ),
   );
 });

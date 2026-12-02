@@ -1,6 +1,6 @@
-import { type KeyboardEvent, type ReactNode, useId, useSyncExternalStore } from 'react';
+import { type KeyboardEvent, type ReactNode, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { useText } from '../I18nProvider.tsx';
-import { classes, shows } from './classes.ts';
+import { classes, composing, shows } from './classes.ts';
 import { type InputMode, ModeLabel } from './ModeLabel.tsx';
 
 // The prototype's narrow layout (design/app.css): at 760px and below the bar gives the short hint.
@@ -31,8 +31,28 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   const text = useText();
   const hintId = useId();
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
+  // The field grows with what is typed, wrapped lines included, as the prototype's does (design/core.js); the bar's
+  // max-height (180px) then lets it scroll. Measured again when the text or the field's width changes.
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const element = field.current;
+    if (!element) return;
+    // Measured and written on the element itself (rows is the field's own attribute, not React's), every time.
+    const measure = () => {
+      element.rows = 1; // the height one line needs: what scrollHeight exceeds it by is the rest
+      const style = getComputedStyle(element);
+      const line = parseFloat(style.lineHeight) || 20;
+      const inner = element.scrollHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+      element.rows = Math.max(value.split('\n').length, Math.ceil(inner / line), 1);
+    };
+    measure();
+    if (typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [value]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return; // 229: the key while composing, in Safari
+    if (composing(event)) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       onSubmit();
@@ -44,7 +64,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       <div className="cmd__field">
         <textarea
           className="cmd__input"
-          rows={1}
+          ref={field}
           value={value}
           aria-label={text('command.label')}
           aria-describedby={shows(hint) ? hintId : undefined}

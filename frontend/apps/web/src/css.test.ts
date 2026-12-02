@@ -4,8 +4,9 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { brightness, cascade, last } from './contrast.testing.ts';
-import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
+import { plain, type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
 // Widths, offsets and mix percentages are not colours: what is left is the words.
@@ -123,24 +124,33 @@ test('every token a style names exists in design/tokens.css or is defined by the
 test('keyboard focus is visible everywhere, and motion stops when the system asks for less', () => {
   const ui = rules.filter(({ file }) => file === path.join('ui', 'ui.css'));
   const focus = ui.find(({ selector, context }) => selector === ':focus-visible' && context === '');
-  assert.deepEqual(focus?.declarations, [
+  assert.deepEqual(plain(focus?.declarations), [
     { property: 'outline', value: '2px solid var(--focus)' },
     { property: 'outline-offset', value: '2px' },
   ]);
   const calm = ui.find(({ context }) => context === '@media (prefers-reduced-motion: reduce)');
   assert.ok(calm);
   assert.match(calm.selector.replace(/\s+/g, ' '), /^\*, \*::before, \*::after$/);
-  assert.deepEqual(calm.declarations, [
+  assert.deepEqual(plain(calm.declarations), [
     { property: 'transition', value: 'none !important' },
     { property: 'animation', value: 'none !important' },
   ]);
-  // One field may drop its own ring: the command bar's, whose whole bar shows the focus in the mode's colour.
-  const shownByBar = rules.some(
-    ({ selector, declarations }) =>
-      selector === '.cmd:focus-within' &&
-      declarations.some(({ property, value }) => property === 'border-color' && value === 'var(--mode)') &&
-      declarations.some(({ property, value }) => property === 'box-shadow' && value.includes('var(--mode)')),
-  );
+  // One field may drop its own ring: the command bar's, whose whole bar shows the focus in the mode's colour, and
+  // draws the common ring where forced colours take the glow and the border colour away.
+  const shownByBar =
+    rules.some(
+      ({ selector, context, declarations }) =>
+        selector === '.cmd:focus-within' &&
+        context === '' &&
+        declarations.some(({ property, value }) => property === 'border-color' && value === 'var(--mode)') &&
+        declarations.some(({ property, value }) => property === 'box-shadow' && value.includes('var(--mode)')),
+    ) &&
+    rules.some(
+      ({ selector, context, declarations }) =>
+        selector === '.cmd:focus-within' &&
+        context === '@media (forced-colors: active)' &&
+        isDeepStrictEqual(plain(declarations), plain(focus?.declarations)),
+    );
   for (const { file, selector, declarations } of rules) {
     for (const { property, value } of declarations) {
       if (/^outline(-style|-width)?$/.test(property) && /^(none|0)\b/.test(value)) {

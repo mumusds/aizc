@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { classes } from './classes.ts';
+import { classes, shows } from './classes.ts';
 
 /** docs/39 §2 and §5: content is a list of rows separated by hairlines, not a grid of identical cards. */
 export function RowList({ flush = false, children }: { flush?: boolean; children: ReactNode }) {
@@ -14,17 +14,17 @@ interface RowProps {
   meta?: ReactNode; // on the right: time, counts
 }
 
-/** A row: its mark, then title, summary and foot, then meta on the right. */
+/** A row: its mark (or its empty place), then title, summary and foot, then meta on the right; `false` is nothing. */
 export function Row({ mark, title, sub, foot, meta }: RowProps) {
   return (
     <li className="row">
-      {mark ?? <span />}
+      {shows(mark) ? mark : <span />}
       <div className="row__body">
         <div className="row__title">{title}</div>
-        {sub != null && <p className="row__sub">{sub}</p>}
-        {foot != null && <div className="row__foot">{foot}</div>}
+        {shows(sub) && <p className="row__sub">{sub}</p>}
+        {shows(foot) && <div className="row__foot">{foot}</div>}
       </div>
-      {meta != null && <div className="row__meta">{meta}</div>}
+      {shows(meta) && <div className="row__meta">{meta}</div>}
     </li>
   );
 }

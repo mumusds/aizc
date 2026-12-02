@@ -54,6 +54,7 @@ test('the check fails what a reader could not read', () => {
     '.btn { color: var(--line); } .btn:hover { background: var(--bg-hover); }',
     '[data-mode="x"] { --m: var(--bg); --ms: var(--bg-raised); } .label { color: var(--m); background: var(--ms); }',
     '.a { outline: 2px solid var(--line); }',
+    '.toast { background: var(--text); color: var(--bg); } .toast .btn:focus-visible { outline: 2px solid var(--text); }', // ring on the toast
     'body { color: var(--text); } .input { border: 1px solid var(--text-3); background: var(--text); }', // inherited text
     '.input { border: 1px solid var(--line-strong); background: var(--bg-raised); }', // an empty input fades away
     // A later rule for the same selector, a group, a modifier: the cascade decides.
@@ -70,10 +71,16 @@ test('the check fails what a reader could not read', () => {
     '.input { border: 1px solid var(--text-3); } .field .input { border: none; }', // reached through its container
     '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(10.8); }',
     '.side { background: var(--brand); color: var(--brand-on); } .side + .note { color: var(--brand-on); }', // a sibling holds nothing
+    '.field { color: var(--bg); background: var(--text); } .field > label { background: currentColor; }', // inherited, on itself
+    '.ghost { color: var(--text-3); background: transparent; filter: brightness(1.08); }', // brighter text, page unchanged
+    '.x { color: var(--accent-contrast); background: var(--hue-blue); filter: brightness(1.4); }', // its background brightens too
+    '.btn { color: var(--text); } .btn--primary { color: var(--bg); background: var(--text); } .btn--primary:hover { background: var(--bg); }', // the winning colour
+    '.btn:hover { background: var(--bg-hover); } .btn--primary { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }', // the more specific hover wins, though earlier
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
     '.side { background: var(--brand); color: var(--brand-on); } .side .note { color: color-mix(in srgb, var(--brand-on) 10%, var(--brand)); }',
+    '.btn { color: var(--text); background: var(--bg-raised); } .toast { color: var(--text); background: var(--text); } .toast .btn { color: inherit; background: transparent; }',
     // Borders an empty input is found by.
     '.input { border: 0 solid var(--text-3); }',
     '.input { border: none; }',
@@ -83,6 +90,58 @@ test('the check fails what a reader could not read', () => {
   ]) {
     assert.notDeepEqual(sample(css), [], css);
   }
+});
+
+test('in an @media rule the cascade still decides: what is written outside it applies in its order, before or after', () => {
+  const failing = (css: string) =>
+    check(rulesOf(css, 'sample.css')).filter((failure) => failure.includes('.panel .label'));
+  // Each .panel passes on its own; only the label, on what really is under it in the query, can fail.
+  const query = (inside: string) => `@media (max-width: 760px) { ${inside} }`;
+  const cases: [string, number][] = [
+    // overridden in the query: the page shows through, and the label's --bg text is on --bg
+    [
+      `.panel { background: var(--text); color: var(--bg); } ${query('.panel { background: transparent; } .panel .label { color: var(--bg); }')}`,
+      2,
+    ],
+    // written after the query: the later --text background wins there too, under the label's --text
+    [
+      `${query('.panel { background: var(--bg); } .panel .label { color: var(--text); }')} .panel { background: var(--text); color: var(--bg); }`,
+      2,
+    ],
+    // written before: the query's --bg background wins, and --text on it reads
+    [
+      `.panel { background: var(--text); color: var(--bg); } ${query('.panel { background: var(--bg); color: var(--text); } .panel .label { color: var(--text); }')}`,
+      0,
+    ],
+  ];
+  for (const [css, count] of cases) {
+    assert.equal(new Set(failing(css).map((f) => f.split(':')[0])).size, count, css); // one per theme
+  }
+});
+
+test('specificity follows CSS: :where() adds nothing', () => {
+  const css =
+    '.btn:hover { color: var(--text); background: var(--bg); } .btn:where(:focus) { color: var(--bg); background: var(--text); } .btn:hover:where(:focus) { background: var(--text); }';
+  assert.notDeepEqual(sample(css), [], 'the :hover text wins over the later :where(:focus) one, onto --text');
+  assert.notDeepEqual(
+    sample(css.replaceAll(':where(:focus)', ':where(:not(:disabled))')),
+    [],
+    'nested parentheses too',
+  );
+  const quoted =
+    '.btn:where([aria-label*="("]):hover { color: var(--bg); background: var(--bg); } .btn { color: var(--text); }';
+  assert.equal(sample(quoted).length, 2, 'a parenthesis in a quoted value is text: :hover still counts, --bg on --bg');
+  const escaped =
+    '.btn:where([data-x=a\\(b]):hover { color: var(--bg); background: var(--bg); } .btn { color: var(--text); }';
+  assert.equal(sample(escaped).length, 2, 'an escaped one too');
+});
+
+test('a rule nested in another keeps its place: the later declaration wins, whichever is inside', () => {
+  const narrow = (css: string) => check(rulesOf(css, 'sample.css')).filter((f) => f.includes('in @media'));
+  const later = '.btn { background: var(--bg); color: var(--text); @media (max-width: 760px) { color: var(--bg); } }';
+  const earlier = '.btn { background: var(--bg); @media (max-width: 760px) { color: var(--bg); } color: var(--text); }';
+  assert.equal(narrow(later).length, 2, 'the query, written after, gives --bg on --bg in both themes');
+  assert.deepEqual(narrow(earlier), [], 'the outer --text, written after the query, wins there');
 });
 
 test('the check passes what a reader can read', () => {
@@ -96,6 +155,10 @@ test('the check passes what a reader can read', () => {
     '.side { background: var(--brand); color: var(--brand-on); } .side .note { color: color-mix(in srgb, var(--brand-on) 70%, var(--brand)); }',
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border-color: var(--danger); }",
     '.tag { background: var(--bg-sunken); } .tag--on { color: var(--accent); background: transparent; }',
+    '.toast { background: var(--text); color: var(--bg); } .toast .btn { color: inherit; } .toast .btn:focus-visible { outline: 2px solid currentColor; }',
+    '.toast { color: var(--bg); background: var(--text); } .toast .wrap { color: inherit; background: transparent; } .toast .wrap .label { color: inherit; background: transparent; }',
+    '.a { background: var(--text); color: var(--bg); } .a .b { background: var(--bg); color: var(--text); } .a .b .c { color: var(--text-2); }', // the nearest container
+    '.btn { color: var(--text); background: var(--bg-raised); } .toast { color: var(--bg); background: var(--text); } .toast .btn { color: inherit; background: transparent; }',
     '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }',
   ]) {
     assert.deepEqual(sample(css), [], css);
