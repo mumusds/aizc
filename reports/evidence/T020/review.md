@@ -15,3 +15,24 @@
 - 原始日志：`reports/runtime/mutants-20261202T140431Z-t020a/mutants.log`，SHA-256 `d497f45bec472946c8e7f1d165349c178d433cc5849368ef5cf2d29c2c67b252`。
 
 合同之间的矛盾（报告，不在本任务改）：`createVaultItem`、`createReminder`、`createImport` 的 Idempotency-Key 在 OpenAPI 里是 8–200 个字符，数据库三张表的 `idempotency_key` 是 `varchar(128)`；129–200 个字符的键合同允许、库里存不下。三个接口在 M4，改合同要走 ADR，由人决定。
+
+### 第 1 片第 1 轮
+
+- 审核的提交：`origin/main...5ce94b0`
+- 结论：changes_requested；高 1、中 2、低 0；后续待办 3 条
+- 原始结果：`reports/runtime/codex-review-20261202T140506Z-r1.sup4z8/review.json`，SHA-256 `b0e2414c7c5e0043c39877ce6a4bebde7ca62af47a36f8e3368f0aab4b20496c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1d7c18f`） |
+|---|---|---|---|---|
+| R1-01 | 高 | 路由把 If-Match 绑定成单个字符串，同名头发两行时只取一行；那一行等于当前 revision 时写入通过 | 成立：按 RFC 9110 第 5.3 节，两行等于一个列表，按本片约定应当不匹配 | `precondition.if_match` 作为读取 If-Match 的依赖，取出所有行并像 HTTP 那样用逗号合并，于是两行永远不匹配；缺头仍是 422。用例：两行都是当前 revision、两行不同、两行裸值，都 412 且内容与 revision 不变 |
+| R1-02 | 中 | `strip()` 会去掉 U+00A0 等 Unicode 空白，HTTP 不允许的空白包着的数字被当成有效版本 | 成立 | 只去掉空格与水平制表符；用例：U+00A0、U+2003、换行都不匹配，空格与制表符照常匹配 |
+| R1-03 | 中 | 错误码验收的预期值取自被测的码表，码表里的状态码配错测不出来 | 成立 | 在测试里另列 docs/07 承诺的码及其状态码与 retryable，逐个经抛错路由核对 |
+
+后续待办：
+- 405 丢了框架给的 `Allow` 头：顺手修了，框架异常带的响应头原样保留，用例断言 `Allow`。
+- `extra_forbidden` 的字段路径里有请求自己带的未知属性名，名字里有敏感文字会被带回：基线已有的行为，不在本片改；记下，留给统一处理请求校验的任务。
+- Idempotency-Key 长度与库列的矛盾：同上面“合同之间的矛盾”。
+
+变异检验（受测提交 `1d7c18f`）：原有 14 处，改写 2 处，另加 6 处，共 20 处。不改入变异时退出码 0；20 处都抓到。日志 `reports/runtime/mutants-20261202T141225Z-t020a-r1/mutants.log`，SHA-256 `e88e2efb35b81d509ea56f83b7f297c608e1549836279c6d93de3a4592bca9a6`。
+
+高、中级条数：3。
