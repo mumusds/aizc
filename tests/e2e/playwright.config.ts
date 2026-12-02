@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { outputInDesign } from './no-baseline-writes.ts';
+import { outputInDesign, writesInDesign } from './no-baseline-writes.ts';
 
 // The app over HTTPS, as production serves it: the session cookie is Secure, and WebKit keeps one only from HTTPS.
 const APP = 'https://127.0.0.1:4173';
@@ -17,12 +17,17 @@ if (refused) throw new Error(refused);
 // (scripts/run_gates.py), or a new one under reports/runtime for a run started by hand. Playwright empties outputDir
 // when a run starts, so a shared one would lose the last run's evidence. Workers load this file again and inherit the
 // variable, so all of them use the same directory.
-process.env.TV_E2E_RUN ??= process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME
-  ? path.dirname(process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME)
+// Paths that come from outside are made absolute here, from where the run was started, and the same values are what
+// the guard checks, the reporter writes and Playwright empties.
+const GIVEN_JUNIT = process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME && path.resolve(process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME);
+process.env.TV_E2E_RUN ||= GIVEN_JUNIT
+  ? path.dirname(GIVEN_JUNIT)
   : path.resolve(import.meta.dirname, '../../reports/runtime', `e2e-${new Date().toISOString().replace(/[-:.]/g, '')}`);
-const RUN = process.env.TV_E2E_RUN;
-const JUNIT = process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME ?? path.join(RUN, 'junit.xml');
+const RUN = path.resolve(process.env.TV_E2E_RUN);
+const JUNIT = GIVEN_JUNIT || path.join(RUN, 'junit.xml');
 const RESULTS = path.join(RUN, 'e2e-results');
+const writes = writesInDesign([JUNIT, RESULTS]); // PLAYWRIGHT_JUNIT_OUTPUT_NAME comes from outside: it is checked too
+if (writes) throw new Error(writes);
 const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 // Where the API process writes the passwords of the accounts it made (tests/e2e/backend.py): a directory only this
 // user can open (mkdtemp makes it 0700), new for each run and removed after it; outside reports/, which CI keeps.
