@@ -439,8 +439,8 @@ def test_revoking_a_device_and_changing_the_password_at_once_from_two_others(
         )
         changing.start()
         deadline = time.monotonic() + 10
-        while lock_waiters(live_db) < 1:
-            assert time.monotonic() < deadline, "the password change did not wait"
+        while not waits_behind(live_db, "SELECT password_hash FROM users", "UPDATE sessions SET revoked_at"):
+            assert time.monotonic() < deadline, "the password change did not wait for the user row the revoke holds"
             time.sleep(0.02)
         release.set()
         revoking.join(15)
@@ -450,6 +450,116 @@ def test_revoking_a_device_and_changing_the_password_at_once_from_two_others(
         event.remove(app.state.engine, "before_cursor_execute", pause)
     assert results == {"revoke": 200, "change": 200}
     assert b.get("/api/v1/auth/me").status_code == 401
+
+
+def test_two_devices_signing_each_other_out_at_once_leaves_the_first_signed_in(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    a, a_csrf = signed_in(app, account)
+    b, b_csrf = signed_in(app, account)
+    with live_db.admin() as su:
+        ids = [
+            row[0]
+            for row in su.execute(
+                "SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at", (account.user_id,)
+            ).fetchall()
+        ]
+    reached, release, pause = paused_at(app, "UPDATE sessions SET revoked_at")  # A holds the user row
+    results: dict[str, int] = {}
+    try:
+        a_out_b = threading.Thread(
+            target=lambda: results.update(
+                a=a.delete(f"/api/v1/auth/sessions/{ids[1]}", headers=writes(a_csrf)).status_code
+            )
+        )
+        a_out_b.start()
+        assert reached.wait(10)
+        b_out_a = threading.Thread(
+            target=lambda: results.update(
+                b=b.delete(f"/api/v1/auth/sessions/{ids[0]}", headers=writes(b_csrf)).status_code
+            )
+        )
+        b_out_a.start()
+        deadline = time.monotonic() + 10
+        while not waits_behind(live_db, "SELECT 1 FROM users"):
+            assert time.monotonic() < deadline, "B did not wait for the user row A holds"
+            time.sleep(0.02)
+        release.set()
+        a_out_b.join(15)
+        b_out_a.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"a": 200, "b": 401}  # B was signed out before it got its turn
+    assert a.get("/api/v1/auth/me").status_code == 200
+
+
+def test_a_privacy_write_queued_behind_the_egress_is_refused_once_its_session_is_gone(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    account = make_account()
+    queued, queued_csrf = signed_in(app, account)
+    other, other_csrf = signed_in(app, account)
+    assert put(queued, queued_csrf, {"default_ai_policy": {"note": "local_only"}}).status_code == 200
+    results: list[int] = []
+    with live_db.admin() as egress:  # holds the workspace row, as the egress's last decision does
+        egress.autocommit = False
+        egress.execute("SELECT 1 FROM workspaces WHERE id = %s FOR SHARE", (account.workspace_id,))
+        loosen = {"default_ai_policy": {"note": "remote_allowed"}}
+        writer = threading.Thread(target=lambda: results.append(put(queued, queued_csrf, loosen).status_code))
+        writer.start()
+        deadline = time.monotonic() + 10
+        while not egress_blocks(live_db, egress.info.backend_pid):
+            assert time.monotonic() < deadline, "the write did not queue"
+            time.sleep(0.02)
+        change = {"current_password": account.password, "new_password": "n" * 16}  # signs the queued device out
+        assert other.post("/api/v1/auth/password", json=change, headers=writes(other_csrf)).status_code == 200
+        egress.rollback()
+    writer.join(10)
+    assert results == [401]
+    assert contract.check("getPreferences", other.get(PATH))["default_ai_policy"] == {"note": "local_only"}
+
+
+def test_a_password_change_whose_session_ran_out_while_it_waited_is_refused(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    first, first_csrf = signed_in(app, account)
+    second, second_csrf = signed_in(app, account)
+    reached, release, pause = paused_at(app, "INSERT INTO user_settings")  # it wrote the user row: holds it
+    results: dict[str, int] = {}
+    body = {"locale": "en", "short_text_enter": "memo"}
+    try:
+        holding = threading.Thread(target=lambda: results.update(locale=put(first, first_csrf, body).status_code))
+        holding.start()
+        assert reached.wait(10)
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.update(
+                change=second.post("/api/v1/auth/password", json=change, headers=writes(second_csrf)).status_code
+            )
+        )
+        changing.start()
+        deadline = time.monotonic() + 10
+        while not waits_behind(live_db, "SELECT password_hash FROM users"):
+            assert time.monotonic() < deadline, "the password change did not wait for the user row"
+            time.sleep(0.02)
+        with live_db.admin() as su:  # the second device's session runs out while it waits
+            su.execute(
+                """UPDATE sessions SET expires_at = clock_timestamp() WHERE id =
+                   (SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at OFFSET 1 LIMIT 1)""",
+                (account.user_id,),
+            )
+        release.set()
+        holding.join(15)
+        changing.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"locale": 200, "change": 401}
+    assert login(app, account, account.password)[1] == 200  # the password did not change
+    assert first.get("/api/v1/auth/me").status_code == 200  # and the other device stays signed in
 
 
 def test_the_device_list_shows_this_use_of_a_session_idle_for_a_while(
@@ -593,6 +703,18 @@ def written_tables(live_db: LiveDatabase, holder: int) -> set[str]:
             (holder,),
         ).fetchall()
     return {row[0] for row in rows}
+
+
+def waits_behind(live_db: LiveDatabase, waiting: str, holding: str = "") -> bool:
+    """Whether a session running a statement that starts with `waiting` waits for one whose last statement starts
+    with `holding` (any, when empty)."""
+    with live_db.admin() as su:
+        row = su.execute(
+            """SELECT count(*) FROM pg_stat_activity w JOIN pg_stat_activity h ON h.pid = ANY(pg_blocking_pids(w.pid))
+               WHERE ltrim(w.query) LIKE %s AND ltrim(h.query) LIKE %s""",
+            (waiting + "%", holding + "%"),
+        ).fetchone()
+    return bool(row and row[0] > 0)
 
 
 def lock_waiters(live_db: LiveDatabase) -> int:
