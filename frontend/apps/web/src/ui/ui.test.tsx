@@ -1,0 +1,160 @@
+import { dom } from '../dom.testing.ts';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { act, type ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { I18nProvider } from '../I18nProvider.tsx';
+import { catalogs, LOCALES, type Locale } from '../i18n.ts';
+import { Button } from './Button.tsx';
+import { Field } from './Field.tsx';
+import { type InputMode, ModeLabel } from './ModeLabel.tsx';
+import { StatusBar } from './StatusBar.tsx';
+import { Tag } from './Tag.tsx';
+import { MARKED_TYPES, TypeMark } from './TypeMark.tsx';
+
+const enums = JSON.parse(readFileSync(new URL('../../../../../contracts/enums.json', import.meta.url), 'utf8')) as {
+  input_modes: InputMode[];
+};
+
+async function render(node: ReactNode, locale: Locale = 'zh-CN'): Promise<HTMLElement> {
+  const container = dom.window.document.body.appendChild(dom.window.document.createElement('div'));
+  await act(async () => createRoot(container).render(<I18nProvider initial={locale}>{node}</I18nProvider>));
+  return container;
+}
+
+test('a button is a plain button unless told otherwise, and says how it looks in its classes', async () => {
+  const shown = await render(
+    <>
+      <Button>a</Button>
+      <Button variant="primary" type="submit" block>
+        b
+      </Button>
+      <Button variant="ghost" small className="extra">
+        c
+      </Button>
+    </>,
+  );
+  const [plain, primary, ghost] = [...shown.querySelectorAll('button')];
+  assert.equal(plain?.type, 'button');
+  assert.equal(plain?.className, 'btn');
+  assert.equal(primary?.type, 'submit');
+  assert.equal(primary?.className, 'btn btn--primary btn--block');
+  assert.equal(ghost?.className, 'btn btn--ghost btn--sm extra');
+});
+
+test("a field's label names its input, and its help and error describe it", async () => {
+  const shown = await render(
+    <>
+      <Field label="L1" name="user" />
+      <Field label="L2" help="H" error="E" type="password" mono />
+    </>,
+  );
+  const [bare, full] = [...shown.querySelectorAll('input')];
+  assert.ok(bare && full);
+  for (const input of [bare, full]) {
+    assert.equal(shown.querySelector(`label[for="${input.id}"]`)?.parentElement, input.parentElement);
+  }
+  assert.equal(bare.getAttribute('aria-describedby'), null);
+  assert.equal(bare.getAttribute('aria-invalid'), null);
+  assert.equal(bare.name, 'user');
+  const described = (full.getAttribute('aria-describedby') ?? '')
+    .split(' ')
+    .map((id) => shown.ownerDocument.getElementById(id)?.textContent);
+  assert.deepEqual(described, ['H', 'E']);
+  assert.equal(full.getAttribute('aria-invalid'), 'true');
+  assert.equal(full.type, 'password');
+  assert.equal(full.className, 'input input--mono');
+});
+
+test('each type mark shows its character and is named by its type, in either language', async () => {
+  const keys = Object.keys(catalogs['zh-CN']).filter((key) => key.startsWith('mark.'));
+  assert.deepEqual(
+    MARKED_TYPES.map((type) => `mark.${type}`),
+    keys,
+    'every mark in the catalogs, and only those',
+  );
+  for (const locale of LOCALES) {
+    const shown = await render(
+      <>
+        {MARKED_TYPES.map((type) => (
+          <TypeMark key={type} type={type} />
+        ))}
+      </>,
+      locale,
+    );
+    const marks = [...shown.querySelectorAll('.mark')];
+    MARKED_TYPES.forEach((type, at) => {
+      const mark = marks[at];
+      assert.equal(mark?.getAttribute('role'), 'img');
+      assert.equal(mark?.getAttribute('aria-label'), catalogs[locale][`type.${type}`]);
+      assert.equal(mark?.textContent, catalogs[locale][`mark.${type}`]);
+      assert.equal(mark?.firstElementChild?.getAttribute('aria-hidden'), 'true');
+    });
+  }
+  const small = await render(<TypeMark type="note.snippet" small />);
+  assert.equal(small.querySelector('.mark')?.className, 'mark mark--note mark--sm');
+});
+
+test('the mode label says every input mode in words, in its colour, and is read out when it changes', async () => {
+  const css = readFileSync(new URL('./ui.css', import.meta.url), 'utf8');
+  for (const mode of enums.input_modes) {
+    assert.match(
+      css,
+      new RegExp(
+        `\\[data-mode='${mode}'\\] \\{\\s*--mode: var\\(--mode-${mode}\\);\\s*--mode-soft: var\\(--mode-${mode}-soft\\);`,
+      ),
+    );
+    for (const locale of LOCALES) {
+      const label = (await render(<ModeLabel mode={mode} />, locale)).querySelector('.mode-label');
+      assert.equal(label?.textContent, catalogs[locale][`command.mode.${mode}`]);
+      assert.equal(label?.getAttribute('data-mode'), mode);
+      assert.equal(label?.getAttribute('aria-live'), 'polite');
+    }
+  }
+});
+
+test('a tag shows who added it, and whether it is chosen', async () => {
+  const shown = await render(
+    <>
+      <Tag by="user">a</Tag>
+      <Tag by="ai">b</Tag>
+      <Tag by="user" on>
+        c
+      </Tag>
+    </>,
+  );
+  assert.deepEqual(
+    [...shown.querySelectorAll('span')].map((tag) => tag.className),
+    ['tag', 'tag tag--ai', 'tag tag--on'],
+  );
+});
+
+test("the status bar shows each segment's words, its dot only repeating them", async () => {
+  const shown = await render(
+    <StatusBar
+      segments={[
+        { id: 'sync', label: 'S', tone: 'ok' },
+        { id: 'space', label: '', grow: true },
+        { id: 'vault', label: 'V', tone: 'idle' },
+        { id: 'plain', label: 'P' },
+      ]}
+    />,
+  );
+  const bar = shown.querySelector('footer.statusbar');
+  assert.ok(bar);
+  const items = [...bar.children];
+  assert.deepEqual(
+    items.map((item) => [item.className, item.textContent]),
+    [
+      ['statusbar__item', 'S'],
+      ['statusbar__item statusbar__item--grow', ''],
+      ['statusbar__item', 'V'],
+      ['statusbar__item', 'P'],
+    ],
+  );
+  assert.equal(items[0]?.querySelector('i')?.className, 'dot dot--ok');
+  assert.equal(items[2]?.querySelector('i')?.className, 'dot');
+  assert.equal(items[3]?.querySelector('i'), null);
+  for (const dot of bar.querySelectorAll('i')) assert.equal(dot.getAttribute('aria-hidden'), 'true');
+});
