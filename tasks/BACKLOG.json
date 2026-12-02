@@ -2003,7 +2003,7 @@
     "requirements": [
       "R061"
     ],
-    "status": "in_progress",
+    "status": "done",
     "acceptance": "前端与扩展从 design/tokens.css 引入同一套令牌，不另写颜色与间距常量；截图比对的设施建好（Playwright，基准图取自 design/screenshots，阈值按 docs/39），各页面的比对由实现该页的任务加上；明暗两套主题都通过 AA 对比度；登录页（w19-auth 的登录部分）与 design/web 下对应页面做截图比对，差异在 docs/39 规定的阈值内，登录成功进入首页，失败的提示不透露账号是否存在；设置的“偏好”分区里能修改登录密码、退出登录（接口在 T025）。",
     "reads": [
       "docs/39_DESIGN_SYSTEM.md",

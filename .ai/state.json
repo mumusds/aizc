@@ -2,10 +2,10 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T061",
+  "current_task": "T038",
   "status": "in_progress",
-  "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
-  "iteration": 2,
+  "last_verified_commit": "93b78b9eff1fb2d832fb6042485e7a7ca76dbe6d",
+  "iteration": 3,
   "completed_tasks": [
     "T000",
     "T018",
@@ -14,10 +14,15 @@
     "T025",
     "T032",
     "T054",
+    "T061",
     "T062"
   ],
   "blockers": [
-    "CI：2026-12-02 15:38Z 之后 GitHub Actions 不再为本仓库创建运行（PR #33 的 3a20bbc、c623fc3 都没有检查），main 要求的检查过不了，T054 两片（PR #33 与第 2 片的 PR）合并不了；代理的令牌读不了 Actions 设置（403），要人查看额度或设置。"
+    {
+      "task": "T061",
+      "reason": "PR #35（ADR-032 的文案键，合同）与 #37（G4 与 CI 的 e2e 作业，护栏）由人合并；#36（第 1 片）、#38（第 2 片）与第 3 片的 PR 是产品 PR，等它们进 main 以后由代理按 merge-pr 依次合并（#36 → #38 → 第 3 片）。",
+      "needs": "人合并 #35 与 #37"
+    }
   ],
-  "next_action": "T061 进行中，分支 agent/t061-ui-base 从 T054 第 2 片（PR #34）拉出。分片：1 令牌与基础组件（上半：令牌、按钮、输入、标签、类型标记、模式标签、状态栏）；2 基础组件下半（命令栏、行式列表、对话框、提示条）；3 合同：登录失败、修改密码、退出登录的文案键（ADR，人合并）；4 护栏：G4 的 E2E 入口与截图比对设施、双语外壳 E2E、CI 加 G4（人合并）；5 登录页与“偏好 → 账号”。T054 两片（PR #33、#34）等 CI 恢复后合并（CI 恢复后先在新的 HEAD 上重跑门禁）。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
+  "next_action": "T061 四片审核结束（第 3 片在复核第 5 次后停审，已知限制见 reports/evidence/T061/review-signin.md），证据在 reports/evidence/T061/README.md。等人合并 #35、#37 以后，代理依次合并 #36、#38 与第 3 片（每次先把 main 合进来、重跑门禁）。同时做 T038（斜杠命令注册表与别名），分支叠在第 3 片上。之后按依赖做 T037、T029、T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
 }
