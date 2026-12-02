@@ -15,16 +15,31 @@ const shownBy = (place) =>
   );
 const COPY_ATTRIBUTES =
   '/^(aria-label|aria-description|aria-placeholder|aria-valuetext|title|alt|placeholder|children|defaultMessage)$/';
-// type="submit"、type={'submit'}，或 type 可能取到按钮类型的某个分支（type={x ? 'submit' : 'button'}）；HTML 的类型不分大小写。
-// 只沿可能成为最终值的分支走，不看条件本身（type={mode === 'submit' ? 'hidden' : 'text'} 不是按钮）。
-const BUTTON_TYPE = 'Literal[value=/^(submit|reset|button)$/i]';
-const TYPE_IS_BUTTON = [
-  BUTTON_TYPE,
-  `JSXExpressionContainer > ${BUTTON_TYPE}`,
-  `JSXExpressionContainer > ${BRANCH} > ${BUTTON_TYPE}`,
-  `JSXExpressionContainer > ${BRANCH} > ${BRANCH} > ${BUTTON_TYPE}`,
-  `JSXExpressionContainer > ${BRANCH} > ${BRANCH} > ${BRANCH} > ${BUTTON_TYPE}`,
-].map((path) => `JSXAttribute[name.name='type'] > ${path}`);
+// type 可能取到的值：表达式本身、条件表达式的两个结果、逻辑表达式的两边，嵌套到三层；条件表达式的条件不是取值
+// （type={(on && 'submit') ? 'hidden' : 'text'} 不是按钮）。HTML 的类型不分大小写；无插值的模板（`submit`）也算。
+const OUTCOME = ':matches(.consequent, .alternate)';
+const valuePositions = (target, depth = 3) => {
+  const paths = [];
+  let frontier = [['JSXExpressionContainer', null]];
+  for (let level = 0; level <= depth; level++) {
+    const next = [];
+    for (const [path, parent] of frontier) {
+      const position = parent === 'ConditionalExpression' ? OUTCOME : '';
+      paths.push(`${path} > ${target}${position}`);
+      if (level < depth) {
+        for (const kind of ['ConditionalExpression', 'LogicalExpression'])
+          next.push([`${path} > ${kind}${position}`, kind]);
+      }
+    }
+    frontier = next;
+  }
+  return paths;
+};
+const BUTTON_TYPES = '/^(submit|reset|button)$/i';
+const BUTTON_TYPE = `:matches(Literal[value=${BUTTON_TYPES}], TemplateLiteral[expressions.length=0][quasis.0.value.cooked=${BUTTON_TYPES}])`;
+const TYPE_IS_BUTTON = [`Literal[value=${BUTTON_TYPES}]`, ...valuePositions(BUTTON_TYPE)].map(
+  (path) => `JSXAttribute[name.name='type'] > ${path}`,
+);
 const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(${TYPE_IS_BUTTON.join(', ')})`;
 const noCopyInJsx = [
   { selector: 'JSXText[value=/\\S/]', message: COPY },
@@ -54,6 +69,9 @@ const noCopyShown = [
   ...shownBy(`CallExpression[callee.name=${PROMPTS}]`),
   ...shownBy(`CallExpression[callee.property.name=${PROMPTS}]`),
   ...shownBy(`CallExpression[callee.property.value=${PROMPTS}]`),
+  // react-intl 消息对象里的 defaultMessage：intl.formatMessage({ id, defaultMessage: 'Save' })。
+  ...shownBy("Property[key.name='defaultMessage']"),
+  ...shownBy("Property[key.value='defaultMessage']"),
 ];
 
 // 中文文案在任何地方都不许写进源码（拼出来的字符串、传给组件的参数）；英文没法逐字认出，靠上面两组规则。
@@ -61,7 +79,8 @@ const noCopyShown = [
 // = '完成')）仍由上面的规则拦下。
 const CHINESE = '中文文案来自 contracts/i18n，不能写在源码里（docs/37_I18N.md）';
 const HAN = '/[\\u3400-\\u9fff\\uf900-\\ufaff]/';
-const LOGGED = "CallExpression[callee.object.name='console']";
+const LOGGED =
+  ":matches(CallExpression[callee.object.name='console'], CallExpression[callee.object.property.name='console'])";
 const noChineseInSource = [
   { selector: `Literal[value=${HAN}]:not(${LOGGED} Literal)`, message: CHINESE },
   { selector: `TemplateElement[value.raw=${HAN}]:not(${LOGGED} TemplateElement)`, message: CHINESE },

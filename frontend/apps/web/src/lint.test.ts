@@ -72,6 +72,9 @@ test("a native control's own visible text is refused; a data value is not", asyn
     ["<input type={x === 'submit' ? 'hidden' : 'checkbox'} value=\"en\" />", 0], // only the outcomes count
     ['<FormattedMessage id="draft.save" defaultMessage="Save draft" />', 1],
     ['<FormattedMessage id="app.full_name" />', 0],
+    ['<input type={`submit`} value="Save" />', 1], // a template without placeholders is as fixed as a string
+    ["<input type={(x && 'submit') ? 'hidden' : 'text'} value=\"en\" />", 0], // in the condition, not an outcome
+    ["<input type={x ? 'text' : x === 'a' ? 'reset' : 'hidden'} value=\"Undo\" />", 1], // nested outcome
     ['<input type="hidden" value="en" />', 0],
     ['<select><option value="en">{x}</option></select>', 0],
   ];
@@ -85,6 +88,11 @@ test('copy assigned or passed where it is shown, outside JSX, is refused', async
     ["declare const el: HTMLElement; declare const x: boolean; el.ariaLabel = x ? 'On' : 'Off';\n", 2],
     ["alert('Saved');\n", 1],
     ['declare const n: number; window.confirm(`Delete ${n}?`);\n', 1],
+    [
+      "declare const intl: { formatMessage: (d: object) => string }; intl.formatMessage({ id: 'x', defaultMessage: 'Save draft' });\n",
+      1,
+    ],
+    ["declare const intl: { formatMessage: (d: object) => string }; intl.formatMessage({ id: 'app.full_name' });\n", 0],
     ["declare const failed: boolean; alert(failed ? 'Save failed' : 'Saved');\n", 2],
     ["document['title'] = 'Settings';\n", 1],
     ["window['confirm']('Delete?');\n", 1],
@@ -99,6 +107,8 @@ test('logs may be written in Chinese; the same words shown on the page may not',
   assert.equal(await refusals('console.warn(`切换失败 ${1}`);\n', 'frontend/apps/web/src/Fixture.ts'), 0);
   assert.equal(await refusals("document.title = '语言切换完成';\n", 'frontend/apps/web/src/Fixture.ts'), 2);
   assert.equal(await refusals("console.info({ message: '切换完成' });\n", 'frontend/apps/web/src/Fixture.ts'), 0);
+  assert.equal(await refusals("window.console.warn('切换失败');\n", 'frontend/apps/web/src/Fixture.ts'), 0);
+  assert.equal(await refusals("globalThis.console.warn('切换失败');\n", 'frontend/apps/web/src/Fixture.ts'), 0);
   const either = "declare const ok: boolean; console.warn(ok ? '成功' : '失败');\n";
   assert.equal(await refusals(either, 'frontend/apps/web/src/Fixture.ts'), 0);
   const both = "declare const el: HTMLElement; console.info((el.textContent = '完成'));\n"; // logged, and shown
