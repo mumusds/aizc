@@ -7,6 +7,7 @@ import { I18nProvider } from '../I18nProvider.tsx';
 import { catalogs, type Locale } from '../i18n.ts';
 import { CommandBar } from './CommandBar.tsx';
 import { Dialog } from './Dialog.tsx';
+import { closeModal, openModal } from './modal.ts';
 import { Row, RowList } from './RowList.tsx';
 import { Toast, Toasts } from './Toast.tsx';
 import { plain, rules } from '../css.testing.ts';
@@ -752,10 +753,16 @@ test('in StrictMode too, closing a dialog opened from a dialog gives focus back 
       </Dialog>
     );
   }
-  const { root } = await mount(
-    <StrictMode>
-      <Nested />
-    </StrictMode>,
+  // Mounted as main.tsx mounts the app: StrictMode at the root, around the providers.
+  const root = createRoot(document.body.appendChild(document.createElement('div')));
+  await act(async () =>
+    root.render(
+      <StrictMode>
+        <I18nProvider initial="zh-CN">
+          <Nested />
+        </I18nProvider>
+      </StrictMode>,
+    ),
   );
   const opener = [...document.querySelectorAll('button')].find((b) => b.textContent === 'open B');
   opener?.focus();
@@ -780,5 +787,24 @@ test('the command bar stays one row while one row holds the text, however tall i
   } finally {
     delete proto.scrollHeight;
     delete proto.clientHeight;
+  }
+});
+
+test('the stack: a dialog opened, closed and opened again (StrictMode) is not taken for a closed one', () => {
+  const page = document.body.appendChild(document.createElement('button'));
+  const lower = document.body.appendChild(document.createElement('div'));
+  const opener = lower.appendChild(document.createElement('button'));
+  const upper = document.body.appendChild(document.createElement('div'));
+  try {
+    openModal(lower, page);
+    closeModal(lower);
+    openModal(lower, page); // React's StrictMode runs each effect, its cleanup, and the effect again
+    openModal(upper, opener);
+    assert.ok(closeModal(upper) === opener, 'focus goes back to the button in the lower dialog, which is open');
+    assert.ok(closeModal(lower) === page);
+  } finally {
+    page.remove();
+    lower.remove();
+    upper.remove();
   }
 });
