@@ -224,9 +224,11 @@ test('a run whose junit would land in design/ stops as the config loads, and wri
       TV_E2E_RUN: run,
       PLAYWRIGHT_JUNIT_OUTPUT_NAME: path.relative(path.dirname(DESIGN_DIR), probe),
     });
+    const written = existsSync(probe);
+    if (written) rmSync(probe); // free before the run and named for it: whatever is there now, this run wrote
+    expect(written).toBe(false);
     expect(child.status).not.toBe(0);
     expect(child.stdout + child.stderr).toContain(probe);
-    expect(() => lstatSync(probe)).toThrow(); // nothing was written there
   } finally {
     rmSync(run, { recursive: true, force: true });
   }
