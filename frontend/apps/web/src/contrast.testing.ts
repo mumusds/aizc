@@ -11,16 +11,16 @@ export interface Entry {
   declarations: Declaration[];
 }
 
-/** Splits at the commas (or spaces) that are not inside parentheses. */
+/** Splits at the commas (or spaces) that are not inside parentheses or brackets. */
 export function splitTop(value: string, separator: ',' | ' '): string[] {
   const parts: string[] = [];
   let depth = 0;
   let start = 0;
   for (let at = 0; at < value.length; at++) {
-    const char = value[at];
-    if (char === '(') depth++;
-    else if (char === ')') depth--;
-    else if (depth === 0 && (separator === ',' ? char === ',' : /\s/.test(char ?? ''))) {
+    const char = value[at] ?? '';
+    if (char === '(' || char === '[') depth++;
+    else if (char === ')' || char === ']') depth--;
+    else if (depth === 0 && (separator === ',' ? char === ',' : /\s/.test(char))) {
       parts.push(value.slice(start, at));
       start = at + 1;
     }
@@ -54,17 +54,30 @@ const locals = (entry: Entry) =>
     entry.declarations.filter((d) => d.property.startsWith('--')).map((d) => [d.property.slice(2), d.value]),
   );
 
-/** A colour value worked out for one theme: a hex colour, 'translucent', or 'unknown' when it cannot be. */
-export function colourOf(value: string, theme: Theme, local: Record<string, string>, depth = 0): string {
+/** A colour with its opacity, channels 0–255 and alpha 0–1. */
+export interface Rgba {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+/**
+ * A colour value worked out for one theme as the browser would: tokens and custom properties, `transparent`,
+ * `light-dark()` by the theme, and `color-mix()` in sRGB with its weights and the opacity they leave (CSS Color 5).
+ * null when it cannot be worked out.
+ */
+export function colourOf(value: string, theme: Theme, local: Record<string, string>, depth = 0): Rgba | null {
   const text = value.trim();
-  if (depth > 12) return 'unknown';
+  if (depth > 12) return null;
   const variable = /^var\(--([\w-]+)\)$/.exec(text)?.[1];
   if (variable !== undefined) {
     const next = local[variable] ?? theme.tokens[variable];
-    return next === undefined ? 'unknown' : colourOf(next, theme, local, depth + 1);
+    return next === undefined ? null : colourOf(next, theme, local, depth + 1);
   }
-  if (/^#[0-9a-f]{6}$/i.test(text)) return text.toUpperCase();
-  if (/^transparent$/i.test(text)) return 'translucent';
+  const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(text);
+  if (hex) return { r: parseInt(hex[1] ?? '', 16), g: parseInt(hex[2] ?? '', 16), b: parseInt(hex[3] ?? '', 16), a: 1 };
+  if (/^transparent$/i.test(text)) return { r: 0, g: 0, b: 0, a: 0 };
   const call = /^([a-z-]+)\((.*)\)$/is.exec(text);
   if (call?.[1] === 'light-dark') {
     const [lightValue, darkValue] = splitTop(call[2] ?? '', ',');
@@ -72,35 +85,47 @@ export function colourOf(value: string, theme: Theme, local: Record<string, stri
   }
   if (call?.[1] === 'color-mix') {
     const [space, ...mixed] = splitTop(call[2] ?? '', ',');
-    if (space !== 'in srgb' || mixed.length !== 2) return 'unknown';
-    const parts = mixed.map((part) => {
+    if (space !== 'in srgb' || mixed.length !== 2) return null;
+    const [one, two] = mixed.map((part) => {
       const [colour, share] = splitTop(part, ' ');
       return { colour: colourOf(colour ?? '', theme, local, depth + 1), share: share ? parseFloat(share) / 100 : NaN };
-    }) as [{ colour: string; share: number }, { colour: string; share: number }];
-    const [a, b] = parts;
-    if (a.colour === 'unknown' || b.colour === 'unknown') return 'unknown';
-    if (a.colour === 'translucent' || b.colour === 'translucent') return 'translucent';
-    const shareA = Number.isNaN(a.share) ? (Number.isNaN(b.share) ? 0.5 : 1 - b.share) : a.share;
-    const channel = (hex: string, at: number) => parseInt(hex.slice(at, at + 2), 16);
-    return `#${[1, 3, 5]
-      .map((at) => Math.round(channel(a.colour, at) * shareA + channel(b.colour, at) * (1 - shareA)))
-      .map((v) => v.toString(16).padStart(2, '0'))
-      .join('')}`.toUpperCase();
+    }) as [{ colour: Rgba | null; share: number }, { colour: Rgba | null; share: number }];
+    const [c1, c2] = [one.colour, two.colour];
+    if (!c1 || !c2) return null;
+    let [p1, p2] = [one.share, two.share];
+    if (Number.isNaN(p1) && Number.isNaN(p2)) [p1, p2] = [0.5, 0.5];
+    else if (Number.isNaN(p1)) p1 = 1 - p2;
+    else if (Number.isNaN(p2)) p2 = 1 - p1;
+    const sum = p1 + p2;
+    if (!(sum > 0)) return null;
+    const [w1, w2] = [p1 / sum, p2 / sum];
+    const alpha = c1.a * w1 + c2.a * w2;
+    const channel = (key: 'r' | 'g' | 'b') => (alpha === 0 ? 0 : (c1[key] * c1.a * w1 + c2[key] * c2.a * w2) / alpha);
+    return { r: channel('r'), g: channel('g'), b: channel('b'), a: alpha * Math.min(sum, 1) };
   }
-  return 'unknown';
+  return null;
 }
 
-const luminance = (hex: string) => {
-  const [r, g, b] = [1, 3, 5].map((at) => {
-    const channel = parseInt(hex.slice(at, at + 2), 16) / 255;
-    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-  }) as [number, number, number];
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+/** `top` drawn over an opaque `under`. */
+const over = (top: Rgba, under: Rgba): Rgba => ({
+  r: top.r * top.a + under.r * (1 - top.a),
+  g: top.g * top.a + under.g * (1 - top.a),
+  b: top.b * top.a + under.b * (1 - top.a),
+  a: 1,
+});
+const luminance = ({ r, g, b }: Rgba) => {
+  const linear = (value: number) => {
+    const c = value / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 };
-export const contrast = (a: string, b: string) => {
+export const contrast = (a: Rgba, b: Rgba) => {
   const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
   return (high + 0.05) / (low + 0.05);
 };
+const shown = ({ r, g, b, a }: Rgba) =>
+  `#${[r, g, b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}${a < 1 ? `/${a.toFixed(2)}` : ''}`;
 
 const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var(--${name})`);
 const NOT_A_COLOUR = /^(inherit|currentcolor|unset|initial|revert|none)$/i;
@@ -109,20 +134,31 @@ const TEXTLESS = /^\.dot\b/;
 /** Controls found by their border alone when empty (WCAG 1.4.11): inputs, and the command bar. */
 export const BOUNDED = /^\.(input|cmd)\b(?!__)/;
 
-interface Pair {
+/** The simple selectors of a selector's last compound, with the block of each BEM modifier (.btn for .btn--primary). */
+function compoundOf(selector: string): Set<string> {
+  const steps = splitTop(selector, ' ').filter((step) => !/^[>+~]$/.test(step));
+  const lastStep = steps[steps.length - 1] ?? '';
+  const simples = lastStep.match(/(\.[\w-]+|#[\w-]+|\[[^\]]*\]|::?[\w-]+(\([^)]*\))?|^[a-z][\w-]*)/gi) ?? [];
+  const blocks = simples.filter((s) => /^\.[\w-]+--/.test(s)).map((s) => s.slice(0, s.indexOf('--')));
+  return new Set([...simples, ...blocks]);
+}
+
+export interface Pair {
   where: string;
   text: string;
   background: string;
+  /** What shows through `background` where it is see-through: the backgrounds under it, or the page's surfaces. */
+  through: string[];
   minimum: number;
   entry: Entry;
 }
 
-/** The border an entry draws, from `border` and its longhands in order. */
+/** The border an entry draws, from `border` (which resets what it leaves out) and its longhands, in order. */
 export function borderOf(entry: Entry): { width?: string; style?: string; colour?: string } {
   const border: { width?: string; style?: string; colour?: string } = {};
   for (const { property, value } of entry.declarations) {
     if (property === 'border') {
-      Object.assign(border, { width: undefined, style: undefined, colour: undefined });
+      Object.assign(border, { width: 'medium', style: 'none', colour: 'currentcolor' });
       for (const part of splitTop(value, ' ')) {
         if (/^(none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(part)) border.style = part;
         else if (/^(\d*\.?\d+[a-z]*|thin|medium|thick)$/i.test(part)) border.width = part;
@@ -136,51 +172,58 @@ export function borderOf(entry: Entry): { width?: string; style?: string; colour
 }
 
 /**
- * The pairs to check: an entry's text colour on its own background; a text colour with no background of its own on
- * every surface and on the background of each entry it modifies (.btn--primary under .btn); a background with no
- * text colour of its own under the text colour of what it modifies, or the page's (an input inherits it); the focus
- * ring, and the border of an input or the command bar, at 3:1 on every surface.
+ * The pairs to check. Each entry is matched with the entries that apply to the same element under fewer conditions
+ * (.btn and .btn--primary for .btn.btn--primary:hover) and with the containers its selector names (.auth__side for
+ * .auth__side .auth__pitch). Its text colour, or theirs, or the page's, goes on its background, or theirs, or each
+ * surface of the page; a see-through background is laid over what shows through it. The focus ring, and the border of
+ * an input or the command bar, need 3:1 on every surface.
  */
 export function pairsOf(sheet: Rule[]): Pair[] {
   const entries = cascade(sheet);
   const page = entries.find((entry) => entry.selector === 'body' && !entry.context);
   const pageText = (page && last(page, 'color')) ?? 'var(--text)';
+  const colourIn = (of: Entry, ...properties: string[]) => {
+    const value = last(of, ...properties);
+    return value && !NOT_A_COLOUR.test(value) ? value : undefined;
+  };
   const found: Pair[] = [];
   for (const entry of entries) {
     const where = `${entry.selector}${entry.context ? ` in ${entry.context}` : ''}`;
-    const colour = last(entry, 'color');
-    const text = colour && !NOT_A_COLOUR.test(colour) ? colour : undefined;
+    const sameContext = (other: Entry) => !other.context || other.context === entry.context;
+    const mine = compoundOf(entry.selector);
     const bases = entries.filter(
       (base) =>
-        (base.context === entry.context || !base.context) &&
-        new RegExp(`^${base.selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[-:.[]`).test(entry.selector),
+        base !== entry &&
+        sameContext(base) &&
+        splitTop(base.selector, ' ').length === 1 &&
+        [...compoundOf(base.selector)].every((simple) => mine.has(simple)),
     );
-    // A background that lets the page through (transparent, or mixed with it) is not one of its own.
-    const backgroundOf = (of: Entry) => {
-      const value = last(of, 'background', 'background-color');
-      return value && !NOT_A_COLOUR.test(value) && !/\btransparent\b/i.test(value) ? value : undefined;
-    };
-    const own = backgroundOf(entry);
-    const candidates: [string, string, number][] = [];
-    if (text && own) candidates.push([text, own, 4.5]);
-    if (text && !own)
-      for (const bg of [...SURFACES, ...bases.map(backgroundOf)]) if (bg) candidates.push([text, bg, 4.5]);
+    const steps = splitTop(entry.selector, ' ').filter((step) => !/^[>+~]$/.test(step));
+    const containers = steps
+      .slice(0, -1)
+      .map((_, at) => steps.slice(0, at + 1).join(' '))
+      .flatMap((prefix) => entries.filter((other) => other.selector === prefix && sameContext(other)));
+    const present = (values: (string | undefined)[]) => values.filter((value): value is string => !!value);
+    const text = TEXTLESS.test(entry.selector) ? undefined : colourIn(entry, 'color');
+    const own = colourIn(entry, 'background', 'background-color');
+    const containerGrounds = present(containers.map((c) => colourIn(c, 'background', 'background-color')));
+    const ground = containerGrounds.length ? containerGrounds : SURFACES;
+    const under = [...present(bases.map((b) => colourIn(b, 'background', 'background-color'))), ...ground];
+    const candidates: [string, string, string[], number][] = [];
+    if (text) for (const bg of own ? [own] : under) candidates.push([text, bg, under, 4.5]);
     if (!text && own && !TEXTLESS.test(entry.selector)) {
-      const inherited = bases
-        .map((base) => last(base, 'color'))
-        .filter((v): v is string => !!v && !NOT_A_COLOUR.test(v));
-      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, own, 4.5]);
+      const inherited = present(bases.map((base) => colourIn(base, 'color')));
+      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, own, under, 4.5]);
     }
     const outline = last(entry, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
-      const ring = splitTop(outline, ' ').find(
-        (part) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(part),
-      );
-      if (ring) for (const surface of SURFACES) candidates.push([ring, surface, 3]);
+      const ring = splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p));
+      if (ring) for (const surface of SURFACES) candidates.push([ring, surface, SURFACES, 3]);
     }
     const edge = BOUNDED.test(entry.selector) ? borderOf(entry).colour : undefined;
-    if (edge) for (const surface of SURFACES) candidates.push([edge, surface, 3]);
-    for (const [fg, bg, minimum] of candidates) found.push({ where, text: fg, background: bg, minimum, entry });
+    if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, SURFACES, 3]);
+    for (const [fg, bg, through, minimum] of candidates)
+      found.push({ where, text: fg, background: bg, through, minimum, entry });
   }
   return found;
 }
@@ -189,8 +232,8 @@ export function pairsOf(sheet: Rule[]): Pair[] {
 export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Rule[]): string[] {
   const entries = cascade(sheet);
   const failed: string[] = [];
-  for (const { where, text, background, minimum, entry } of pairs) {
-    const needed = [...`${text} ${background}`.matchAll(/var\(--([\w-]+)\)/g)]
+  for (const { where, text, background, through, minimum, entry } of pairs) {
+    const needed = [...`${text} ${background} ${through.join(' ')}`.matchAll(/var\(--([\w-]+)\)/g)]
       .map((m) => m[1] ?? '')
       .filter((name) => !(name in (themes.light?.tokens ?? {})));
     const contexts = needed.length
@@ -199,10 +242,26 @@ export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Ru
     if (!contexts.length) failed.push(`${where}: no rule defines ${needed.join(', ')}`);
     for (const [name, theme] of Object.entries(themes)) {
       for (const local of contexts) {
-        const [fg, bg] = [colourOf(text, theme, local), colourOf(background, theme, local)];
-        const ratio = fg.startsWith('#') && bg.startsWith('#') ? contrast(fg, bg) : 0;
-        if (ratio < minimum)
-          failed.push(`${name}: ${where}: ${text} (${fg}) on ${background} (${bg}) is ${ratio.toFixed(2)}:1`);
+        const fg = colourOf(text, theme, local);
+        const bg = colourOf(background, theme, local);
+        if (!fg || !bg) {
+          failed.push(`${name}: ${where}: cannot work out ${fg ? background : text}`);
+          continue;
+        }
+        if (fg.a < 0.999) {
+          failed.push(`${name}: ${where}: see-through text ${text} (${shown(fg)}) cannot be judged`);
+          continue;
+        }
+        // A see-through background is judged as drawn over each thing that can show through it.
+        const grounds =
+          bg.a >= 0.999 ? [bg] : through.map((t) => colourOf(t, theme, local)).map((g) => (g ? over(bg, g) : null));
+        for (const ground of grounds) {
+          const ratio = ground ? contrast(fg, ground) : 0;
+          if (ratio < minimum)
+            failed.push(
+              `${name}: ${where}: ${text} (${shown(fg)}) on ${background} (${ground ? shown(ground) : '?'}) is ${ratio.toFixed(2)}:1`,
+            );
+        }
       }
     }
   }
@@ -215,9 +274,9 @@ export function unbounded(sheet: Rule[]): string[] {
   for (const entry of cascade(sheet).filter(({ selector }) => BOUNDED.test(selector))) {
     const { width, style } = borderOf(entry);
     const base = /^\.(input|cmd)$/.test(entry.selector);
-    const shown = (w?: string) => !!w && !/^0(\.0*)?([a-z]+)?$/i.test(w);
+    const drawn = (w?: string) => !!w && !/^0(\.0*)?([a-z]+)?$/i.test(w);
     const visible = (s?: string) => !!s && /^(solid|dashed|dotted|double|groove|ridge|inset|outset)$/i.test(s);
-    if ((base || width !== undefined) && !shown(width))
+    if ((base || width !== undefined) && !drawn(width))
       found.push(`${entry.selector}: border width ${width ?? 'not set'}`);
     if ((base || style !== undefined) && !visible(style))
       found.push(`${entry.selector}: border style ${style ?? 'not set'}`);

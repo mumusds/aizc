@@ -141,17 +141,30 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
   }
 });
 
-test('a button answers the pointer: hovering changes how it looks, the primary one too (as in the prototype)', () => {
+// How bright a rule draws its element: the product of its filter's brightness() factors (none is 1).
+const brightness = (value: string | undefined) =>
+  [...(value ?? '').matchAll(/brightness\(\s*([\d.]+)(%?)\s*\)/g)].reduce(
+    (product, [, amount, percent]) => (product * Number(amount)) / (percent ? 100 : 1),
+    1,
+  );
+
+test('a button answers the pointer: the plain one changes its background, the primary one brightens (as in the prototype)', () => {
   const entries = cascade(rules).filter(({ context }) => context === '');
   const of = (selector: string) => entries.find((entry) => entry.selector === selector);
-  const look = (selector: string) => {
+  const background = (selector: string) => {
     const entry = of(selector);
-    return JSON.stringify(
-      ['background', 'background-color', 'color', 'border-color', 'filter'].map((p) => entry && last(entry, p)),
-    );
+    return entry && last(entry, 'background', 'background-color');
   };
-  for (const button of ['.btn', '.btn--primary']) {
-    assert.ok(of(`${button}:hover`), `${button} has no hover state`);
-    assert.notEqual(look(`${button}:hover`), look(button), `${button} looks the same under the pointer`);
-  }
+  assert.ok(of('.btn:hover'), '.btn has no hover state');
+  assert.notEqual(background('.btn:hover'), background('.btn'), '.btn looks the same under the pointer');
+  const filter = (selector: string) => {
+    const entry = of(selector);
+    return entry && last(entry, 'filter');
+  };
+  assert.ok(
+    brightness(filter('.btn--primary:hover')) > brightness(filter('.btn--primary')),
+    'the primary button does not brighten',
+  );
+  assert.equal(brightness('brightness(1)'), 1); // no change is no answer
+  assert.equal(brightness('brightness(108%) contrast(1.1)'), 1.08);
 });
