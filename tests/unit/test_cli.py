@@ -79,9 +79,16 @@ def test_serve_answers_liveness_and_shuts_down_gracefully(tmp_path: Path) -> Non
     assert proc.returncode == -signal.SIGTERM
 
 
+def unreachable_database(tmp_path: Path) -> Path:
+    """A worker waits out an unreachable database, so the stop tests need no PostgreSQL."""
+    return write_config(
+        tmp_path, database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin="https://localhost"
+    )
+
+
 @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGINT])
-def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
-    proc = techvault("worker")
+def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: Path) -> None:
+    proc = techvault("worker", config=unreachable_database(tmp_path))
     try:
         assert "worker started" in read_line(proc)
     finally:
@@ -92,7 +99,7 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
     assert "worker stopped" in rest
 
 
-def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() -> None:
+def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker(tmp_path: Path) -> None:
     """The worker's first log line is stuck in a full stderr pipe when SIGTERM arrives. A Python signal handler runs
     inside that write, and one that logs fails there with a reentrant write and never stops the worker (the timing
     behind a G2 failure under load); a signal taken with sigwait waits until the write is done."""
@@ -107,6 +114,7 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
         for k, v in os.environ.items()
         if k != "TECHVAULT_CONFIG_FILE" and (not k.startswith("PYTHON") or k in CODE_PATHS)
     }
+    env["TECHVAULT_CONFIG_FILE"] = str(unreachable_database(tmp_path))
     proc = subprocess.Popen([sys.executable, "-m", "app.cli", "worker"], stderr=write_end, env=env)
     os.close(write_end)
     out, deadline = b"", time.monotonic() + START_TIMEOUT
@@ -132,7 +140,7 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
     assert b"worker received SIGTERM" in out and b"worker stopped" in out
 
 
-@pytest.mark.parametrize("command", ["serve", "migrate"])
+@pytest.mark.parametrize("command", ["serve", "migrate", "worker"])
 def test_commands_refuse_to_start_without_configuration(command: str) -> None:
     proc = techvault(command, "--port", str(free_port())) if command == "serve" else techvault(command)
     _, err = proc.communicate(timeout=START_TIMEOUT)
