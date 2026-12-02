@@ -46,6 +46,7 @@ LEASE = timedelta(seconds=90)  # docs/16 section 2
 BACKOFF_BASE = timedelta(seconds=30)
 BACKOFF_CAP = timedelta(hours=1)
 LEASE_EXPIRED = "lease_expired"
+ENQUEUE_TRIES = 3
 
 Kind = Literal["uuid", "int"] | frozenset[str]
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -138,6 +139,12 @@ def _is_uuid(value: str) -> bool:
         return False
 
 
+def _positive(lease: timedelta) -> timedelta:
+    if lease <= timedelta(0):
+        raise ValueError("a lease must be positive")
+    return lease
+
+
 def _code(error_code: str) -> str:
     if not _CODE.fullmatch(error_code):
         raise ValueError("error_code must be a short code, not a message")
@@ -165,7 +172,11 @@ def enqueue(
     ingestion_id: UUID | None = None,
     item_id: UUID | None = None,
 ) -> UUID:
-    """Queue a job in the caller's transaction, which must be scoped to workspace_id."""
+    """Queue a job in the caller's transaction, which must be scoped to workspace_id.
+
+    The same dedupe key returns the job already there when it is the same job: same type, payload, ingestion and
+    item. Otherwise DuplicateJob.
+    """
     stored = check_payload(job_type, payload)
     params = {
         "ws": workspace_id,
@@ -177,23 +188,39 @@ def enqueue(
         "priority": priority,
         "max": max_attempts,
     }
-    new = conn.execute(
-        text(
-            "INSERT INTO jobs(workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)"
-            " VALUES (:ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key, :priority, :max)"
-            " ON CONFLICT (workspace_id, dedupe_key) DO NOTHING RETURNING id"
-        ),
-        params,
-    ).scalar_one_or_none()
-    if new is not None:
-        return UUID(str(new))
-    there = conn.execute(
-        text("SELECT id, type, payload FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key"),
-        {"ws": workspace_id, "key": dedupe_key},
-    ).one()
-    if there.type != job_type or there.payload != stored:
-        raise DuplicateJob("the dedupe key names another job")
-    return UUID(str(there.id))
+    for _ in range(ENQUEUE_TRIES):
+        new = conn.execute(INSERT_JOB, params).scalar_one_or_none()
+        if new is not None:
+            return UUID(str(new))
+        there = conn.execute(EXISTING_JOB, {"ws": workspace_id, "key": dedupe_key}).one_or_none()
+        if there is None:
+            continue  # the job it collided with was removed in between (retention cleanup): insert again
+        if (there.type, there.payload, _uuid(there.ingestion_id), _uuid(there.item_id)) != (
+            job_type,
+            stored,
+            _uuid(ingestion_id),
+            _uuid(item_id),
+        ):
+            raise DuplicateJob("the dedupe key names another job")
+        return UUID(str(there.id))
+    raise DuplicateJob("the dedupe key kept changing hands")
+
+
+def _uuid(value: object) -> UUID | None:
+    return None if value is None else UUID(str(value))
+
+
+INSERT_JOB = text("""
+INSERT INTO jobs(workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)
+VALUES (:ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key, :priority, :max)
+ON CONFLICT (workspace_id, dedupe_key) DO NOTHING
+RETURNING id
+""")
+
+# FOR SHARE: the job found stays there until the caller's transaction ends.
+EXISTING_JOB = text("""
+SELECT id, type, payload, ingestion_id, item_id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key FOR SHARE
+""")
 
 
 CLAIM = text("""
@@ -275,11 +302,10 @@ def claim(engine: Engine, workspace_id: UUID, types: Collection[str], *, lease: 
 
     A worker names the types it has handlers for, so a job no running worker can handle waits instead of failing.
     """
+    params = {"ws": workspace_id, "types": list(types), "token": uuid4(), "lease": _positive(lease)}
     with engine.begin() as conn:
         _scope(conn, workspace_id)
-        row = conn.execute(
-            CLAIM, {"ws": workspace_id, "types": list(types), "token": uuid4(), "lease": lease}
-        ).one_or_none()
+        row = conn.execute(CLAIM, params).one_or_none()
     if row is None:
         return None
     return Claimed(
@@ -324,8 +350,9 @@ def _transition(conn: Connection, statement: TextClause, params: dict[str, Any])
 
 def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime:
     """Extend the lease from the database's current time; returns the new expiry. Raises LeaseLost."""
+    params = {**_held(job), "lease": _positive(lease)}
     with _holding(engine, job) as conn:
-        expires: datetime = _transition(conn, RENEW, {**_held(job), "lease": lease})
+        expires: datetime = _transition(conn, RENEW, params)
     return expires
 
 

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 from conftest import LiveDatabase
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, event, text
 
 from app import jobs
 from app.db import create_db_engine
@@ -44,12 +44,24 @@ def workspace(live_db: LiveDatabase) -> uuid.UUID:
     return new_workspace(live_db)
 
 
-def queue(engine: Engine, ws: uuid.UUID, count: int = 1, **options: Any) -> list[uuid.UUID]:
+RESOURCE = uuid.uuid4()
+
+
+def queue(
+    engine: Engine, ws: uuid.UUID, count: int = 1, *, dedupe_key_prefix: str | None = None, **options: Any
+) -> list[uuid.UUID]:
     with engine.begin() as conn:
         conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
         return [
-            jobs.enqueue(conn, ws, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=uuid.uuid4().hex, **options)
-            for _ in range(count)
+            jobs.enqueue(
+                conn,
+                ws,
+                "test_fetch",
+                {"resource_id": RESOURCE if dedupe_key_prefix else uuid.uuid4()},
+                dedupe_key=f"{dedupe_key_prefix}-{n}" if dedupe_key_prefix else uuid.uuid4().hex,
+                **options,
+            )
+            for n in range(count)
         ]
 
 
@@ -70,6 +82,27 @@ def expire(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
 
 
+def blocked_behind(live_db: LiveDatabase, holder_pid: int) -> None:
+    """Returns once some session waits for a lock the holder has; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with live_db.admin() as su:
+        while time.monotonic() < deadline:
+            waiting = su.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (holder_pid,)
+            ).fetchone()
+            if waiting and waiting[0] > 0:
+                return
+            time.sleep(0.02)
+    pytest.fail("nothing started waiting for the held lock")
+
+
+def lease_left(live_db: LiveDatabase, job_id: uuid.UUID) -> timedelta:
+    with live_db.admin() as su:
+        left = su.execute("SELECT lease_expires_at - clock_timestamp() FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert left and left[0] is not None
+    return left[0]  # type: ignore[no-any-return]
+
+
 def taken_as(engine: Engine, ws: uuid.UUID, types: list[str]) -> jobs.Claimed:
     job = jobs.claim(engine, ws, types)
     assert job is not None
@@ -86,18 +119,24 @@ def taken(engine: Engine, ws: uuid.UUID) -> jobs.Claimed:
 def test_concurrent_workers_take_every_job_exactly_once(engine: Engine, workspace: uuid.UUID) -> None:
     queued = queue(engine, workspace, 40)
     start, got, lock = threading.Barrier(6), Counter[uuid.UUID](), threading.Lock()
+    errors: list[BaseException] = []
 
     def work() -> None:
-        start.wait()
-        while (job := jobs.claim(engine, workspace, TYPES)) is not None:
-            with lock:
-                got[job.id] += 1
+        try:
+            start.wait()
+            while (job := jobs.claim(engine, workspace, TYPES)) is not None:
+                with lock:
+                    got[job.id] += 1
+        except BaseException as exc:  # reported by the test thread
+            errors.append(exc)
 
     workers = [threading.Thread(target=work) for _ in range(6)]
     for worker in workers:
         worker.start()
     for worker in workers:
         worker.join(30)
+    assert not any(worker.is_alive() for worker in workers)
+    assert errors == []
     assert sorted(got) == sorted(queued)
     assert set(got.values()) == {1}
 
@@ -152,6 +191,20 @@ def test_a_claim_leaves_jobs_of_types_the_worker_does_not_handle(
     assert jobs.claim(engine, workspace, TYPES) is None
     assert row(live_db, other)["state"] == "queued"
     assert taken_as(engine, workspace, ["test_other", "test_fetch"]).id == other
+
+
+@pytest.mark.parametrize("lease", [timedelta(0), timedelta(seconds=-5)])
+def test_a_lease_must_be_positive(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, lease: timedelta
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    with pytest.raises(ValueError):
+        jobs.claim(engine, workspace, TYPES, lease=lease)
+    assert (row(live_db, job_id)["state"], row(live_db, job_id)["attempt"]) == ("queued", 0)
+    job = taken(engine, workspace)
+    with pytest.raises(ValueError):
+        jobs.renew(engine, job, lease=lease)
+    assert row(live_db, job_id)["lease_expires_at"] == job.lease_expires_at
 
 
 def test_jobs_wait_for_their_time_and_their_priority(
@@ -277,7 +330,7 @@ def test_a_lease_that_ran_out_while_waiting_for_the_row_is_refused(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
 ) -> None:
     (job_id,) = queue(engine, workspace)
-    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=3))
     assert job is not None
     outcome: list[BaseException | None] = []
 
@@ -293,7 +346,10 @@ def test_a_lease_that_ran_out_while_waiting_for_the_row_is_refused(
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
         thread = threading.Thread(target=transition)
         thread.start()
-        time.sleep(1.5)  # the transition waits for the row; the lease runs out meanwhile
+        blocked_behind(live_db, holder.info.backend_pid)
+        assert lease_left(live_db, job_id) > timedelta(0)  # it began waiting while the lease was good
+        while lease_left(live_db, job_id) > timedelta(0):  # the lease runs out during the wait
+            time.sleep(0.05)
         holder.rollback()
     thread.join(10)
     assert isinstance(outcome[0], jobs.LeaseLost)
@@ -312,14 +368,13 @@ def test_a_lease_counts_from_when_the_claim_gets_its_row(
         holder.execute("LOCK TABLE jobs IN SHARE MODE")
         thread = threading.Thread(target=lambda: got.append(jobs.claim(engine, workspace, TYPES)))
         thread.start()
+        blocked_behind(live_db, holder.info.backend_pid)
         time.sleep(2)
         holder.rollback()
     thread.join(10)
     job = got[0]
     assert job is not None
-    with live_db.admin() as su:
-        left = su.execute("SELECT lease_expires_at - clock_timestamp() FROM jobs WHERE id = %s", (job.id,)).fetchone()
-    assert left and left[0] > jobs.LEASE - timedelta(seconds=1)
+    assert lease_left(live_db, job.id) > jobs.LEASE - timedelta(seconds=1)
 
 
 def test_a_backoff_counts_from_when_the_failure_is_recorded(
@@ -332,6 +387,7 @@ def test_a_backoff_counts_from_when_the_failure_is_recorded(
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
         thread = threading.Thread(target=jobs.fail, args=(engine, job, "upstream_timeout"), kwargs={"retryable": True})
         thread.start()
+        blocked_behind(live_db, holder.info.backend_pid)
         time.sleep(2)
         holder.rollback()
     thread.join(10)
@@ -577,3 +633,69 @@ def test_the_same_dedupe_key_gives_the_same_job_and_a_different_payload_conflict
         put({"resource_id": uuid.uuid4()})
     with live_db.admin() as su:
         assert su.execute("SELECT count(*) FROM jobs WHERE dedupe_key = 'once'").fetchone() == (1,)
+
+
+def test_the_same_dedupe_key_for_another_ingestion_item_conflicts(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    with live_db.admin() as su:
+        user = su.execute(
+            "INSERT INTO users(username, password_hash) VALUES (%s, 'x') RETURNING id", (uuid.uuid4().hex,)
+        )
+        user_id = user.fetchone()[0]  # type: ignore[index]
+        su.execute("INSERT INTO memberships VALUES (%s, %s, 'owner')", (workspace, user_id))
+        ingestion = su.execute(
+            "INSERT INTO ingestions(workspace_id, idempotency_key, payload_hash, raw_payload, created_by)"
+            " VALUES (%s, 'k', %s, '{}', %s) RETURNING id",
+            (workspace, "a" * 64, user_id),
+        ).fetchone()[0]  # type: ignore[index]
+        first, second = (
+            su.execute(
+                "INSERT INTO ingestion_items(workspace_id, ingestion_id, ordinal) VALUES (%s, %s, %s) RETURNING id",
+                (workspace, ingestion, ordinal),
+            ).fetchone()[0]  # type: ignore[index]
+            for ordinal in (0, 1)
+        )
+    resource = uuid.uuid4()
+
+    def put(item: uuid.UUID) -> uuid.UUID:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+            return jobs.enqueue(
+                conn,
+                workspace,
+                "test_fetch",
+                {"resource_id": resource},
+                dedupe_key="item",
+                ingestion_id=ingestion,
+                item_id=item,
+            )
+
+    job_id = put(first)
+    assert put(first) == job_id
+    with pytest.raises(jobs.DuplicateJob):
+        put(second)
+
+
+def test_a_job_removed_between_the_insert_and_the_lookup_is_queued_again(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    (old,) = queue(engine, workspace, dedupe_key_prefix="kept")
+    removed: list[bool] = []
+
+    def cleanup(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("INSERT INTO jobs") and cursor.rowcount == 0 and not removed:
+            with live_db.admin() as su:  # retention cleanup, between the conflict and the lookup
+                su.execute("DELETE FROM jobs WHERE id = %s", (old,))
+            removed.append(True)
+
+    event.listen(engine, "after_cursor_execute", cleanup)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+            again = jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": RESOURCE}, dedupe_key="kept-0")
+    finally:
+        event.remove(engine, "after_cursor_execute", cleanup)
+    assert removed == [True]
+    assert again != old
+    assert row(live_db, again)["state"] == "queued"
