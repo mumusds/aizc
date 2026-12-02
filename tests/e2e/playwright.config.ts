@@ -12,7 +12,7 @@ if (refused) throw new Error(refused);
 // (scripts/run_gates.py), or a new one under reports/runtime for a run started by hand. Playwright empties outputDir
 // when a run starts, so a shared one would lose the last run's evidence. Workers load this file again and inherit the
 // variable, so all of them use the same directory.
-process.env.TV_E2E_RUN ??= process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME
+process.env.TV_E2E_RUN ||= process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME
   ? path.dirname(process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME)
   : path.resolve(import.meta.dirname, '../../reports/runtime', `e2e-${new Date().toISOString().replace(/[-:.]/g, '')}`);
 const RUN = process.env.TV_E2E_RUN;

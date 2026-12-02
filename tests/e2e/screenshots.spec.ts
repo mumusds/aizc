@@ -164,39 +164,37 @@ test('a junit file or results directory in design/ is refused, links followed', 
   }
 });
 
-test('a run whose junit would land on a baseline stops as the config loads, and the baseline stays', () => {
-  const baseline = path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png');
-  const before = readFileSync(baseline);
-  const run = spawnSync(
+// A child run of this config, as a person would start it, with what it is given; it must stop as its config loads.
+// What it is pointed at does not exist, so a broken guard could not damage a baseline: the test checks nothing appears.
+function childRun(args: string[], env: Record<string, string> = {}) {
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name !== 'TV_E2E_RUN' && name !== 'PLAYWRIGHT_JUNIT_OUTPUT_NAME'),
+  );
+  return spawnSync(
     process.execPath,
-    [path.resolve('node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts'],
+    [path.resolve('node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts', ...args],
     {
       encoding: 'utf8',
       cwd: path.dirname(DESIGN_DIR),
-      env: { ...process.env, TV_E2E_RUN: '', PLAYWRIGHT_JUNIT_OUTPUT_NAME: baseline },
+      env: { ...inherited, ...env },
     },
   );
+}
+
+test('a run given an output directory inside design/ stops as the config loads', () => {
+  const probe = path.join(DESIGN_DIR, 'screenshots', 'e2e-output-probe');
+  const run = childRun(['--output', probe]);
   expect(run.status).not.toBe(0);
   expect(run.stdout + run.stderr).toMatch(/overlaps/);
-  expect(readFileSync(baseline).equals(before)).toBe(true);
+  expect(existsSync(probe)).toBe(false);
 });
 
-test('a run given an output directory inside design/ stops as the config loads, and design/ stays as it was', () => {
-  const before = readFileSync(path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png'));
-  const run = spawnSync(
-    process.execPath,
-    [
-      path.resolve('node_modules/.bin/playwright'),
-      'test',
-      '--list',
-      '-c',
-      'tests/e2e/playwright.config.ts',
-      '--output',
-      path.join(DESIGN_DIR, 'screenshots'),
-    ],
-    { encoding: 'utf8', cwd: path.dirname(DESIGN_DIR), env: { ...process.env, TV_E2E_RUN: '' } },
-  );
+test('a run whose junit would land in design/ stops as the config loads, and writes nothing there', () => {
+  const probe = path.join(DESIGN_DIR, 'screenshots', 'light', 'e2e-junit-probe.xml');
+  const run = childRun([], { PLAYWRIGHT_JUNIT_OUTPUT_NAME: probe });
+  const written = existsSync(probe);
+  if (written) rmSync(probe);
   expect(run.status).not.toBe(0);
   expect(run.stdout + run.stderr).toMatch(/overlaps/);
-  expect(readFileSync(path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png')).equals(before)).toBe(true);
+  expect(written).toBe(false);
 });
