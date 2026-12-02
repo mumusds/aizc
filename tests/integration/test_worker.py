@@ -318,6 +318,30 @@ def test_a_handler_back_from_native_code_after_its_step_time_writes_nothing_back
         assert state_of(live_db, job_id)[0] == "running"
 
 
+def test_a_handler_back_after_its_step_time_has_its_result_dropped(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """The check behind the process test above: the worker exits on _Stuck, so here the handler thread outlives it."""
+    job_id = put(engine, workspace, "finish")
+
+    def slow(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        time.sleep(1.5)  # past its 1 s step, well within its 6 s lease
+
+        def write(conn: jobs.Writes) -> None:
+            jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="late")
+
+        return worker.Done(write)
+
+    job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
+    with pytest.raises(worker._Stuck):
+        worker.run_job(engine, job, worker.Handler(slow, step=timedelta(seconds=1)), timedelta(seconds=6), claimed_at)
+    handler_thread = next(t for t in threading.enumerate() if t.name == f"job-{job.id}")
+    handler_thread.join(5)
+    assert not handler_thread.is_alive()
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)
+
+
 @pytest.mark.parametrize("stderr", ["full", "closed"])
 def test_the_watchdog_kills_even_when_stderr_is_blocked_or_gone(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path, stderr: str
@@ -688,6 +712,29 @@ def test_a_claim_whose_reply_came_late_is_renewed_before_the_handler_starts(
 
     worker.run_job(engine, job, worker.Handler(look), lease, claimed_at - 1.5)  # its first renewal was due already
     assert seen and seen[0] > job.lease_expires_at  # renewed before the handler started
+
+
+def test_a_late_claim_whose_renewal_reply_outlasts_the_lease_does_not_start_the_handler(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(engine, workspace, "finish")
+    lease = timedelta(seconds=2)
+    job, claimed_at = claim_one(engine, workspace, lease)
+    real_renew = jobs.renew
+
+    def late_reply(*args: object, **kwargs: object) -> None:
+        real_renew(*args, **kwargs)  # type: ignore[arg-type]  # the database renews the lease
+        time.sleep(2.2)  # but its reply comes a whole lease after the request: the lease may be gone again
+
+    monkeypatch.setattr(jobs, "renew", late_reply)
+    called: list[bool] = []
+
+    def record(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        called.append(True)
+        return worker.Done()
+
+    worker.run_job(engine, job, worker.Handler(record), lease, claimed_at - 1)  # its first renewal was due already
+    assert called == []
 
 
 def test_a_late_claim_whose_renewal_is_not_confirmed_does_not_start_the_handler(
