@@ -19,8 +19,11 @@ not hold a long lock). Every wait has a bound:
   writes anything. It is a separate process, so a handler stuck in native code that holds the GIL, or a server that
   stopped answering an established connection, cannot keep it from acting. The worker refuses to run as PID 1,
   which no process in its PID namespace can kill: in a container it runs under an init (compose `init: true`).
-- The step time is fixed before the handler starts; a handler that comes back after it (native code holding the GIL
-  can delay everything else) has its result dropped, not written back.
+- The step time is fixed before the handler starts. A handler that comes back after it (native code holding the GIL
+  can delay everything else) has its result dropped, not written back, and the worker exits with EXIT_STUCK. A
+  write-back checks the step time again before its final statements, which then run under a statement timeout of
+  what is left; past it, the write-back is rolled back. A COMMIT already on its way when the step time passes still
+  lands: the lease, which is what fences a job, is valid then.
 - Every transaction of the worker's database sessions ends after one lease (PostgreSQL 17 transaction_timeout,
   added to the options the connection string sets): a write-back, busy or paused, cannot keep the rows it locked
   for longer. Connecting gives up after CONNECT_TIMEOUT.
@@ -28,7 +31,10 @@ not hold a long lock). Every wait has a bound:
   of its own, as soon as no renewal has been confirmed within the last confirmed lease, however long a renewal call
   takes: from then on another worker may hold the job. Renewals, failed ones too, stay a third of the lease apart. A
   claim whose reply came so late that its first renewal is due is renewed before the handler starts; unless the
-  database confirms that renewal, the handler never starts.
+  database confirms that renewal, the handler never starts. The handler's own thread checks the lease once more
+  right before it calls the handler, so a pause between the main thread's checks and that call cannot start it late.
+- The loop's own log lines are written under the watchdog (LOG_BOUND): a stderr nobody reads ends the worker rather
+  than blocking it. The stuck exit writes its note without blocking.
 A worker killed outright (kill -9, a crash, the machine) leaves its job to the lease expiry. Either way no job stays
 running past its lease while some worker runs: every worker reaps before it claims.
 
@@ -42,7 +48,8 @@ that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The w
 claim, after reaping, and waits for one between cycles: a stop request lets the running job finish within its step
 time, then the worker stops without claiming another. An unreachable database is waited out. A role that could
 bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat or the
-write-back.
+write-back. Once a thread has found it, no write-back of the running job goes through: one about to start is
+skipped, one under way is rolled back before its final statements.
 """
 
 import logging
@@ -72,6 +79,7 @@ STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT}
 EXIT_STUCK = 3
 DEFAULT_STEP = timedelta(minutes=10)
 CONNECT_TIMEOUT = 5  # seconds, libpq connect_timeout
+LOG_BOUND = 5.0  # seconds a log line of the loop may take before the watchdog ends the worker
 HANDLER_ERROR = "handler_error"
 
 
@@ -120,10 +128,22 @@ class _Stuck(Exception):
         self.job_id = job_id
 
 
-def exit_stuck(message: str, *args: object) -> NoReturn:
-    """End the process with EXIT_STUCK now, even if the log write blocks (a full stderr pipe)."""
-    threading.Timer(1.0, os._exit, args=(EXIT_STUCK,)).start()
-    log.error(message, *args)
+class _PastStep(Exception):
+    """A write-back reached its final statements after the step time: rolled back, result dropped."""
+
+
+def _note(line: str) -> None:
+    """Write one line to stderr without blocking; a full or closed stderr drops it."""
+    try:
+        os.set_blocking(2, False)
+        os.write(2, f"{line}\n".encode())
+    except OSError:
+        pass
+
+
+def exit_stuck(job_id: UUID) -> NoReturn:
+    """End the process with EXIT_STUCK now; nothing may wait on the log (a full stderr pipe)."""
+    _note(f"ERROR {log.name} job {job_id} overran its step time; exiting so that a fresh worker takes over")
     os._exit(EXIT_STUCK)
 
 
@@ -262,24 +282,47 @@ def _workspaces(engine: Engine) -> list[UUID]:
     return found
 
 
-def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception) -> None:
+def _within(write: jobs.WriteBack | None, deadline: float) -> jobs.WriteBack:
+    """The handler's write-back, then the checks before the final statements, which get what is left of the step."""
+
+    def bounded(conn: jobs.Writes) -> None:
+        if write is not None:
+            write(conn)
+        if _Fatal.found.is_set():
+            raise RuntimeRoleError("found by a worker thread")
+        left_ms = int((deadline - time.monotonic()) * 1000)
+        if left_ms <= 0:
+            raise _PastStep
+        conn.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(left_ms)})
+
+    return bounded
+
+
+def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float) -> None:
+    if _Fatal.found.is_set():
+        log.info("job %s: the database role is unsafe, result dropped", job.id)
+        return
     try:
         try:
             if isinstance(outcome, Exception):
                 raise outcome
             if isinstance(outcome, Done):
-                jobs.complete(engine, job, outcome.write)
+                jobs.complete(engine, job, _within(outcome.write, deadline))
             elif isinstance(outcome, Retry):
                 jobs.fail(engine, job, outcome.code, retryable=True)
             elif isinstance(outcome, Fail):
                 jobs.fail(engine, job, outcome.code, retryable=False)
             else:
-                jobs.block(engine, job, outcome.code, outcome.write)
-        except (jobs.LeaseLost, RuntimeRoleError):
+                jobs.block(engine, job, outcome.code, _within(outcome.write, deadline))
+        except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
             raise
         except Exception as exc:  # the handler, or its write-back (rolled back), or the database: record it if we can
+            if time.monotonic() >= deadline:
+                raise _PastStep from exc  # e.g. cancelled by the statement timeout: nothing more after the step
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
             jobs.fail(engine, job, HANDLER_ERROR, retryable=True)
+    except _PastStep:
+        log.warning("job %s: write-back past its step time, rolled back", job.id)
     except jobs.LeaseLost:
         log.info("job %s: lease lost, result dropped", job.id)
     except RuntimeRoleError:
@@ -308,20 +351,22 @@ def run_job(
             if not beat.renew_now():
                 log.info("job %s: lease not confirmed before its handler started", job.id)
                 return
-    if beat.lost.is_set() or time.monotonic() >= beat.confirmed_until:
-        log.info("job %s: lease lost before its handler started", job.id)
-        return
     deadline = time.monotonic() + handler.step.total_seconds()  # fixed before the handler can take the GIL
+    late = threading.Event()
 
     def call() -> None:
+        if beat.lost.is_set() or time.monotonic() >= beat.confirmed_until:  # right before the call, in its thread
+            log.info("job %s: lease lost before its handler started", job.id)
+            return
         try:
             outcome: Outcome | Exception = handler.run(job, beat.lost)
         except Exception as exc:  # written back as a failed attempt
             outcome = exc
         if time.monotonic() > deadline:
+            late.set()
             log.warning("job %s: handler finished past its step time, result dropped", job.id)
             return
-        _write_back(engine, job, outcome)
+        _write_back(engine, job, outcome, deadline)
 
     renewing = threading.Thread(target=beat.beat, name=f"lease-{job.id}", daemon=True)
     watching = threading.Thread(target=beat.watch, name=f"watch-{job.id}", daemon=True)
@@ -332,7 +377,7 @@ def run_job(
         working.start()
         working.join(max(deadline - time.monotonic(), 0))
         beat.done.set()
-        if working.is_alive():
+        if working.is_alive() or late.is_set():  # it may have come back late before this thread got to run
             raise _Stuck(job.id)
     with guard(db_bound(lease), f"the last renewal of job {job.id}"):
         renewing.join(lease.total_seconds())  # an in-flight renewal ends within its transaction timeout
@@ -385,26 +430,31 @@ def run(
 
         database_url = load_app_config().database_url
     dog = Watchdog()  # forked while this process still has one thread
+
+    def say(level: int, message: str, *args: object) -> None:
+        with dog.guard(LOG_BOUND, "writing the log"):
+            log.log(level, message, *args)
+
     engine = worker_engine(database_url, lease)
-    log.info("worker started; handlers: %s", ", ".join(sorted(handlers)) or "none")
+    say(logging.INFO, "worker started; handlers: %s", ", ".join(sorted(handlers)) or "none")
     available = True
     while True:
         try:
             worked = cycle(engine, handlers, lease, dog)
             if not available:
-                log.info("database available again")
+                say(logging.INFO, "database available again")
             available = True
         except _Stuck as stuck:
-            exit_stuck("job %s overran its step time; exiting so that a fresh worker takes over", stuck.job_id)
+            exit_stuck(stuck.job_id)
         except RuntimeRoleError:
-            log.error("the database role could bypass row-level security; stopping")
+            say(logging.ERROR, "the database role could bypass row-level security; stopping")
             return 1
         except DBAPIError:
             if available:
-                log.warning("database unavailable; retrying")
+                say(logging.WARNING, "database unavailable; retrying")
             available, worked = False, False
         received = signal.sigtimedwait(STOP_SIGNALS, 0 if worked else poll)
         if received is not None:
-            log.info("worker received %s, stopping", signal.Signals(received.si_signo).name)
-            log.info("worker stopped")
+            say(logging.INFO, "worker received %s, stopping", signal.Signals(received.si_signo).name)
+            say(logging.INFO, "worker stopped")
             return 0

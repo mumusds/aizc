@@ -302,7 +302,7 @@ def test_a_handler_stuck_in_native_code_holding_the_gil_is_killed_by_the_watchdo
     with running(live_db, gates, lease=1, step=1) as proc:
         limit = 1 + 2 * worker.CONNECT_TIMEOUT + 8  # step time, the watchdog's margin, slack
         assert proc.proc.wait(timeout=limit) == -signal.SIGKILL
-        assert proc.logged("worker watchdog:")
+        wait_for(lambda: proc.logged("worker watchdog:"), "the watchdog's note, written after its SIGKILL", timeout=5)
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
 
@@ -312,10 +312,9 @@ def test_a_handler_back_from_native_code_after_its_step_time_writes_nothing_back
 ) -> None:
     job_id = put(engine, workspace, "hold_gil_briefly")  # holds the GIL past its 1 s step, then succeeds
     with running(live_db, gates, lease=6, step=1) as proc:
-        wait_for(lambda: proc.logged("past its step time") or proc.proc.poll() is not None, "the handler to return")
-        time.sleep(1)  # time for a write-back, were there one
-        assert marks(live_db, workspace) == []
-        assert state_of(live_db, job_id)[0] == "running"
+        assert proc.proc.wait(timeout=1 + 2 * worker.CONNECT_TIMEOUT + 8) == worker.EXIT_STUCK
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
 
 
 def test_a_handler_back_after_its_step_time_has_its_result_dropped(
@@ -340,6 +339,72 @@ def test_a_handler_back_after_its_step_time_has_its_result_dropped(
     assert not handler_thread.is_alive()
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)
+
+
+def test_a_handler_that_came_back_late_before_the_main_thread_ran_still_ends_the_worker(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(engine, workspace, "finish")
+    real_join = threading.Thread.join
+
+    def held_back(self: threading.Thread, timeout: float | None = None) -> None:
+        if self.name.startswith("job-"):
+            time.sleep(2)  # no time for the main thread (native code holds the GIL) until the handler is back
+        real_join(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", held_back)
+
+    def slow(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        time.sleep(1.3)  # past its 1 s step
+        return worker.Done()
+
+    with pytest.raises(worker._Stuck):
+        run_one(engine, workspace, worker.Handler(slow, step=timedelta(seconds=1)), timedelta(seconds=6))
+
+
+def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_rolled_back(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish")
+
+    def slow_write(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> None:
+            jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="late")
+            time.sleep(1.5)  # past its 1 s step, well within its 6 s lease
+
+        return worker.Done(write)
+
+    job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
+    with pytest.raises(worker._Stuck):
+        worker.run_job(
+            engine, job, worker.Handler(slow_write, step=timedelta(seconds=1)), timedelta(seconds=6), claimed_at
+        )
+    handler_thread = next(t for t in threading.enumerate() if t.name == f"job-{job.id}")
+    handler_thread.join(5)
+    assert not handler_thread.is_alive()
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)
+    assert error_code(live_db, job_id) is None  # nothing recorded after the step time either
+
+
+def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
+    with live_db.admin() as holder:  # the write-back's final row lock waits for this
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+        handler = worker.Handler(lambda claimed, lost: worker.Done(), step=timedelta(seconds=1))
+        with contextlib.suppress(worker._Stuck):
+            worker.run_job(engine, job, handler, timedelta(seconds=6), claimed_at)
+        handler_thread = next((t for t in threading.enumerate() if t.name == f"job-{job.id}"), None)
+        time.sleep(2)  # held 2 s past the step time, within the lease
+        holder.rollback()
+    if handler_thread is not None:
+        handler_thread.join(5)
+    assert state_of(live_db, job_id) == ("running", 1)  # cancelled at the step time, not committed once released
+    assert error_code(live_db, job_id) is None
 
 
 @pytest.mark.parametrize("stderr", ["full", "closed"])
@@ -371,6 +436,29 @@ def test_the_watchdog_kills_even_when_stderr_is_blocked_or_gone(
         os.close(write_end)
         if read_end != -1:
             os.close(read_end)
+
+
+def test_a_full_log_pipe_cannot_keep_the_worker_from_ending(live_db: LiveDatabase, gates: Path) -> None:
+    read_end, write_end = os.pipe()
+    env = {**os.environ, "TECHVAULT_TEST_WORKER_URL": live_db.app_url}
+    proc = subprocess.Popen([sys.executable, str(LAUNCH), "1", "1", str(gates)], stderr=write_end, env=env)
+    try:
+        seen = b""
+        while b"worker started" not in seen:
+            assert select.select([read_end], [], [], 15)[0], "no start-up line"
+            seen += os.read(read_end, 65536)
+        while select.select([read_end], [], [], 0.3)[0]:  # drain what is left
+            seen += os.read(read_end, 65536)
+        capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
+        assert os.write(write_end, b"x" * capacity) == capacity  # nobody reads it any more
+        proc.send_signal(signal.SIGTERM)  # the stop is logged: that write blocks
+        assert proc.wait(timeout=worker.LOG_BOUND + 8) == -signal.SIGKILL  # the watchdog ends it
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(write_end)
+        os.close(read_end)
 
 
 class Freezer:
@@ -417,7 +505,7 @@ def test_a_database_that_stops_answering_an_open_connection_ends_the_worker(
             wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the worker to work through the relay")
             relay.frozen.set()  # the server now answers nothing on the open connections
             assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == -signal.SIGKILL
-            assert proc.logged("worker watchdog:")
+            wait_for(lambda: proc.logged("worker watchdog:"), "the watchdog's note", timeout=5)
     finally:
         relay.frozen.clear()
         relay.close()
@@ -651,19 +739,47 @@ def test_the_worker_keeps_the_options_of_its_connection_string(live_db: LiveData
 def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    put(engine, workspace, "finish")
+    job_id = put(engine, workspace, "finish")
 
     def unsafe(*_: object, **__: object) -> None:
         raise RuntimeRoleError("a new connection found a role that bypasses row-level security")
+
+    def told(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        lost.wait(5)
+
+        def write(conn: jobs.Writes) -> None:
+            jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="unsafe")
+
+        return worker.Done(write)
 
     if where == "write-back":
         monkeypatch.setattr(jobs, "complete", unsafe)
         handler = worker.Handler(lambda job, lost: worker.Done())
     else:
         monkeypatch.setattr(jobs, "renew", unsafe)
-        handler = worker.Handler(lambda job, lost: worker.Retry("stopped") if lost.wait(5) else worker.Done())
+        handler = worker.Handler(told)
     with pytest.raises(RuntimeRoleError):
         worker.cycle(engine, {"test_step": handler}, timedelta(seconds=1))
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)  # no write-back after it was found
+
+
+def test_a_write_back_under_way_when_the_role_is_found_unsafe_is_rolled_back(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish")
+
+    def found_meanwhile(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> None:
+            jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="unsafe")
+            worker._Fatal.found.set()  # as if the heartbeat's new connection found it now
+
+        return worker.Done(write)
+
+    with pytest.raises(RuntimeRoleError):
+        worker.cycle(engine, {"test_step": worker.Handler(found_meanwhile)}, timedelta(seconds=2))
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)
 
 
 def test_a_claim_whose_reply_came_after_the_lease_does_not_start_the_handler(
@@ -684,6 +800,34 @@ def test_a_claim_whose_reply_came_after_the_lease_does_not_start_the_handler(
 
     handler = worker.Handler(record)
     worker.run_job(engine, late, handler, lease, claimed_at - 2.5)  # its reply arrived 2.5 s after it was sent
+    assert called == []
+    assert state_of(live_db, job_id) == ("running", 2)
+
+
+def test_a_handler_whose_thread_starts_after_its_lease_is_not_called(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    lease = timedelta(seconds=2)
+    job, claimed_at = claim_one(engine, workspace, lease)
+    real_start = threading.Thread.start
+
+    def paused(self: threading.Thread) -> None:
+        if self.name.startswith("lease-"):  # the whole process pauses before its first thread starts
+            time.sleep(2.2)  # past the lease
+            assert lease_passed(live_db, job_id)
+            jobs.reap(engine, workspace)  # another worker reaps and takes the job
+            claim_one(engine, workspace, lease)
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", paused)
+    called: list[bool] = []
+
+    def record(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        called.append(True)
+        return worker.Done()
+
+    worker.run_job(engine, job, worker.Handler(record), lease, claimed_at)
     assert called == []
     assert state_of(live_db, job_id) == ("running", 2)
 
