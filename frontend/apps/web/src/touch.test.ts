@@ -45,3 +45,14 @@ test('on touch screens the status bar is a touch target high, so a button in it 
     assert.ok(Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1]) >= 44, `--${name}`);
   }
 });
+
+test('on touch screens the links between pages are touch targets: the home link to Settings, the Settings sections', () => {
+  const pages = readFileSync(new URL('./pages.css', import.meta.url), 'utf8');
+  const size = (name: string) => Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1] ?? 0);
+  const links =
+    /@media \(any-pointer: coarse\) \{[^@]*?\.nav-link,\s*\.subnav a \{\s*display: inline-flex;\s*align-items: center;\s*min-width: var\(--([\w-]+)\);\s*min-height: var\(--([\w-]+)\);/.exec(
+      pages,
+    );
+  assert.ok(links, 'no touch-screen size for the links between pages');
+  assert.ok(size(links[1] ?? '') >= 44 && size(links[2] ?? '') >= 44, `${links[1]}, ${links[2]}`);
+});

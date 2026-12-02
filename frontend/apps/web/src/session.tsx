@@ -21,7 +21,8 @@ interface SessionApi {
   /** Asks the server again who is signed in (after it could not be reached). */
   check: () => void;
   signIn: (username: string, password: string) => Promise<void>;
-  signOut: () => Promise<void>;
+  /** Signs this device out; false when the session changed while it was on its way (then nothing is done). */
+  signOut: () => Promise<boolean>;
   /**
    * Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. Given the
    * session the request was sent in (`current()` then), only that one ends: a late answer to a request of an earlier
@@ -30,18 +31,27 @@ interface SessionApi {
   ended: (from?: number) => void;
   /** Which session this is: a number that changes whenever one starts or ends. */
   current: () => number;
+  /** Asks the server who is signed in after a write was refused for its CSRF token, if the session is still `from`. */
+  recheck: (from: number) => Promise<void>;
   /** This session's saving of the interface language (LanguageSwitcher): one at a time, the latest choice last. */
   localeSaves: () => LocaleSaves;
 }
 
-/** The interface language as the user's preference (users.locale): what the server has, what the user chose last. */
+/**
+ * The interface language as the user's preference (users.locale): the saves waiting their turn, what the server has,
+ * and the number of the latest choice (each choice takes the next).
+ */
 export interface LocaleSaves {
   queue: Promise<void>;
   confirmed: Locale;
-  wanted: Locale;
+  latest: number;
 }
 
 const SessionContext = createContext<SessionApi | null>(null);
+
+/** A write refused because its CSRF token is not the session cookie's (403 csrf_failed, docs/07 §9.1). */
+const refusedToken = (failure: unknown) =>
+  failure instanceof ApiFailure && failure.status === 403 && failure.code === 'csrf_failed';
 
 /**
  * Who is signed in, from the session cookie (currentUser on start). Signing in takes the user's interface language
@@ -51,18 +61,35 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ state: 'checking' });
   const { setLocale } = useLocale();
   const epoch = useRef(0);
-  const saves = useRef<LocaleSaves>({ queue: Promise.resolve(), confirmed: 'zh-CN', wanted: 'zh-CN' });
+  const saves = useRef<LocaleSaves>({ queue: Promise.resolve(), confirmed: 'zh-CN', latest: 0 });
   const current = useCallback(() => epoch.current, []);
   const localeSaves = useCallback(() => saves.current, []);
   const start = useCallback(
     (user: User) => {
       epoch.current += 1;
-      saves.current = { queue: Promise.resolve(), confirmed: user.locale, wanted: user.locale };
+      saves.current = { queue: Promise.resolve(), confirmed: user.locale, latest: 0 };
       rememberCsrfToken(user.csrf_token);
       setLocale(user.locale);
       setSession({ state: 'in', user });
     },
     [setLocale],
+  );
+  // A write refused for its CSRF token (csrf_failed): the cookie is another session's (signed out and in again in
+  // another tab), so this page asks the server who is signed in and takes that session, its token included. The write
+  // itself is not sent again: the user does it again, seeing whose account it is.
+  const recheck = useCallback(
+    async (from: number) => {
+      try {
+        const user = await api<User>('GET', '/auth/me');
+        if (epoch.current === from) start(user);
+      } catch (failure) {
+        if (epoch.current !== from || !(failure instanceof ApiFailure && failure.status === 401)) return;
+        epoch.current += 1;
+        rememberCsrfToken('');
+        setSession({ state: 'out', ended: true });
+      }
+    },
+    [start],
   );
   const [asked, setAsked] = useState(0);
   useEffect(() => {
@@ -89,14 +116,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
       signIn: async (username, password) => start(await api<User>('POST', '/auth/login', { username, password })),
       signOut: async () => {
+        const from = epoch.current;
         try {
           await api('POST', '/auth/logout');
         } catch (failure) {
+          if (epoch.current !== from) return false;
+          if (refusedToken(failure)) void recheck(from);
           if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure; // already gone: signed out
         }
+        // The session changed while this was on its way (ended, and signed in again): this sign-out is not that one's.
+        if (epoch.current !== from) return false;
         epoch.current += 1;
         rememberCsrfToken('');
         setSession({ state: 'out', ended: false });
+        return true;
       },
       ended: (from) => {
         if (from !== undefined && from !== epoch.current) return;
@@ -105,9 +138,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setSession({ state: 'out', ended: true });
       },
       current,
+      recheck,
       localeSaves,
     }),
-    [session, start, current, localeSaves],
+    [session, start, current, recheck, localeSaves],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
@@ -118,9 +152,12 @@ export function useSession(): SessionApi {
   return value;
 }
 
-/** The API as a signed-in page calls it: a 401 means the server ended the session, so the sign-in page comes back. */
+/**
+ * The API as a signed-in page calls it: a 401 means the server ended the session, so the sign-in page comes back; a
+ * write refused for its CSRF token means the cookie is another session's, so the page asks who is signed in.
+ */
 export function useApi(): typeof api {
-  const { ended, current } = useSession();
+  const { ended, current, recheck } = useSession();
   return useCallback(
     async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> => {
       const from = current(); // the session the request goes in: a 401 ends that one only
@@ -128,9 +165,10 @@ export function useApi(): typeof api {
         return await api<T>(method, path, body);
       } catch (failure) {
         if (failure instanceof ApiFailure && failure.status === 401) ended(from);
+        if (refusedToken(failure)) void recheck(from);
         throw failure;
       }
     },
-    [ended, current],
+    [ended, current, recheck],
   ) as typeof api;
 }

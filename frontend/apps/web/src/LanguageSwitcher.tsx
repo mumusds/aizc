@@ -12,7 +12,7 @@ import { useApi, useSession } from './session.tsx';
  */
 export function LanguageSwitcher() {
   const { locale, setLocale } = useLocale();
-  const { session, localeSaves } = useSession();
+  const { session, current, localeSaves } = useSession();
   const call = useApi();
   const notify = useNotify();
   const choose = (option: Locale) => {
@@ -20,17 +20,22 @@ export function LanguageSwitcher() {
     setLocale(option);
     if (session.state !== 'in') return;
     const saves = localeSaves(); // this session's: a later session has its own
-    saves.wanted = option;
+    const from = current();
+    const mine = (saves.latest += 1);
+    // Not this choice's to act on: a later choice was made, or the session is another (signed out, or signed in again).
+    const overtaken = () => mine !== saves.latest || current() !== from;
     saves.queue = saves.queue.then(async () => {
-      if (saves.wanted !== option) return; // a later choice is saved instead
+      if (overtaken()) return; // not sent: the later choice is, in its turn
       try {
         await call('PUT', '/settings/preferences', { locale: option });
         saves.confirmed = option;
       } catch (failure) {
-        if (saves.wanted !== option || saves !== localeSaves()) return; // overtaken, or the session is another
-        saves.wanted = saves.confirmed;
+        const gone = failure instanceof ApiFailure && failure.status === 401;
+        // A 401 to this save ended the session it was sent in (the next session number): still this choice's to undo.
+        // Any other change of session, or a later choice, is not.
+        if (mine !== saves.latest || current() !== (gone ? from + 1 : from)) return;
         setLocale(saves.confirmed);
-        if (!(failure instanceof ApiFailure && failure.status === 401)) notify('settings.not_saved', 'warn');
+        if (!gone) notify('settings.not_saved', 'warn');
       }
     });
   };

@@ -2,7 +2,7 @@
 (tests/conftest.py, docs/21: roles, migrations, grants), the accounts the tests sign in with, and the API on
 127.0.0.1 behind the web app's preview server. The database is dropped when the process is stopped.
 
-usage: uv run --frozen python tests/e2e/backend.py <port> <public origin> <accounts file>
+usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
 Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do.
 """
 
@@ -42,7 +42,8 @@ def add_account(db: LiveDatabase, name: str) -> dict[str, str]:
 
 
 def main() -> None:
-    port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+    # The accounts file comes in the environment, not the command line: its path goes through no shell.
+    port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(os.environ["TV_E2E_ACCOUNTS"])
     # Playwright stops this process with SIGTERM. uvicorn shuts down, then raises the signal again with the handler it
     # found: this one turns it into SystemExit, so the database below is dropped instead of the process just dying.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))

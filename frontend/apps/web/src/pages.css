@@ -140,6 +140,14 @@
     min-width: var(--s-7);
     min-height: var(--s-7);
   }
+  /* Links that move between pages are touch targets too (docs/14 §6): boxes, so their height applies. */
+  .nav-link,
+  .subnav a {
+    display: inline-flex;
+    align-items: center;
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+  }
 }
 @media (max-width: 1100px) {
   .auth {

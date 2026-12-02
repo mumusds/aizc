@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { outputInDesign, writesInDesign } from './no-baseline-writes.ts';
+import { MADE } from './remove-accounts.ts';
 
 // The app over HTTPS, as production serves it: the session cookie is Secure, and WebKit keeps one only from HTTPS.
 const APP = 'https://127.0.0.1:4173';
@@ -31,14 +32,16 @@ if (writes) throw new Error(writes);
 const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 // The run's private directory: the passwords of the accounts the API process makes (tests/e2e/backend.py) and a
 // throwaway certificate for 127.0.0.1. A directory only this user can open (mkdtemp makes it 0700), outside reports/
-// (which CI keeps). The process that loads this config first makes it, writes the certificate into it and notes that
-// it did; its workers load the config again and inherit it, and so does a run started from inside a test. Only the
-// process that made it removes it (remove-accounts.ts). In a directory given from outside, this config writes nothing
-// (the certificate must be there already), and backend.py only adds its accounts file, never over an existing one.
-if (!process.env.TV_E2E_PRIVATE) {
+// (which CI keeps). The runner (the process that loads this config first) always makes its own and keeps the path in
+// its own memory as the proof that it made it (remove-accounts.ts removes only that); its workers, which it forks, load
+// the config again and take the runner's from the environment. Any other process, a run started from inside a test or
+// one whose environment holds another run's paths, is a runner of its own. A listing (--list) starts no server and
+// makes nothing.
+const runner = process.env.TV_E2E_RUNNER !== String(process.ppid);
+if (runner && !process.argv.includes('--list')) {
   const made = mkdtempSync(path.join(tmpdir(), 'techvault-e2e-'));
-  process.env.TV_E2E_PRIVATE = made;
-  process.env.TV_E2E_PRIVATE_BY = String(process.pid);
+  (globalThis as Record<symbol, unknown>)[MADE] = made;
+  process.env.TV_E2E_RUNNER = String(process.pid);
   execFileSync(
     'openssl',
     [
@@ -60,11 +63,10 @@ if (!process.env.TV_E2E_PRIVATE) {
     ],
     { stdio: 'ignore' },
   );
+  process.env.TV_E2E_ACCOUNTS = path.join(made, 'accounts.json');
+  process.env.TV_TLS_CERT = path.join(made, 'cert.pem');
+  process.env.TV_TLS_KEY = path.join(made, 'key.pem');
 }
-const PRIVATE = process.env.TV_E2E_PRIVATE;
-process.env.TV_E2E_ACCOUNTS = path.join(PRIVATE, 'accounts.json');
-process.env.TV_TLS_CERT = path.join(PRIVATE, 'cert.pem');
-process.env.TV_TLS_KEY = path.join(PRIVATE, 'key.pem');
 
 export default defineConfig({
   testDir: '.',
@@ -96,7 +98,7 @@ export default defineConfig({
   webServer: [
     {
       // The real API on a new database (needs TECHVAULT_TEST_DATABASE_URL, as G3 and G6 do); dropped when stopped.
-      command: `uv run --frozen python tests/e2e/backend.py 8080 ${APP} ${process.env.TV_E2E_ACCOUNTS}`,
+      command: `uv run --frozen python tests/e2e/backend.py 8080 ${APP}`, // the accounts file: TV_E2E_ACCOUNTS
       cwd: '../..',
       url: `${API}/health/live`,
       reuseExistingServer: false,

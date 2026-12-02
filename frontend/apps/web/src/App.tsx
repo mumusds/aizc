@@ -12,6 +12,7 @@ export function App() {
       <p>
         <a
           href="/settings"
+          className="nav-link"
           onClick={(event) => {
             event.preventDefault();
             navigate('/settings');

@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
+import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { useApi, useSession } from './session.tsx';
 
 // The failures the end-to-end tests cannot bring about: the server refusing or unreachable at each step.
@@ -122,11 +123,11 @@ interface Asked {
   token: string | undefined;
   answer: (response: Response) => void;
 }
-/** Answers currentUser at once; every other request waits in `asked` until the test answers it. */
-function waitingServer(me: unknown = ME) {
+/** Answers currentUser at once (with `me()` at the time); every other request waits in `asked` for the test. */
+function waitingServer(me: () => unknown = () => ME) {
   const asked: Asked[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/auth/me')) return json(200, me);
+    if (url.endsWith('/auth/me')) return json(200, me());
     return new Promise<Response>((answer) =>
       asked.push({
         method: init?.method ?? 'GET',
@@ -199,14 +200,18 @@ test('a 401 answering a request of an earlier session does not end the one signe
   await act(async () => {
     late = probe?.call('PUT', '/settings/preferences', { locale: 'en' }).catch((failure: unknown) => failure);
   });
-  const out = act(async () => probe?.session.signOut());
-  await settle();
+  let out: Promise<boolean> | undefined;
+  await act(async () => {
+    out = probe?.session.signOut();
+  });
   asked[1]?.answer(json(200, { ok: true }));
-  await out;
-  const back = act(async () => probe?.session.signIn('lin', 'p'));
-  await settle();
+  await act(async () => out);
+  let back: Promise<void> | undefined;
+  await act(async () => {
+    back = probe?.session.signIn('lin', 'p');
+  });
   asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
-  await back;
+  await act(async () => back);
   asked[0]?.answer(json(401, { error: { code: 'not_authenticated' } }));
   await act(async () => void (await late));
   assert.equal(probe?.session.session.state, 'in', 'the new session goes on');
@@ -276,4 +281,125 @@ test('a new password is counted in characters, as the API counts them: 11 emoji 
   assert.deepEqual(asked[0]?.body, { current_password: 'old one', new_password: twelve });
   asked[0]?.answer(json(200, { ok: true }));
   await settle();
+});
+
+/** The session and the API as a page has them, with the language switcher beside: for the orders a page cannot force. */
+async function probePage() {
+  const probe: { call?: ReturnType<typeof useApi>; session?: ReturnType<typeof useSession> } = {};
+  function Probe() {
+    probe.call = useApi();
+    probe.session = useSession();
+    return <LanguageSwitcher />;
+  }
+  const container = document.body.appendChild(document.createElement('div'));
+  await act(async () =>
+    createRoot(container).render(
+      <Providers locale="zh-CN">
+        <Probe />
+      </Providers>,
+    ),
+  );
+  return { probe, container };
+}
+
+test("a language chosen in one session and still waiting is not sent in the next one's name", async () => {
+  const asked = waitingServer();
+  const { probe, container } = await probePage();
+  await click(container.querySelector('.language-switcher button[lang="en"]'));
+  await click(container.querySelector('.language-switcher button[lang="zh-CN"]')); // waits behind the first
+  let out: Promise<boolean> | undefined;
+  await act(async () => {
+    out = probe.session?.signOut();
+  });
+  asked[1]?.answer(json(200, { ok: true }));
+  await act(async () => out);
+  let back: Promise<void> | undefined;
+  await act(async () => {
+    back = probe.session?.signIn('other', 'p');
+  });
+  asked[2]?.answer(json(200, { username: 'other', csrf_token: 'b', locale: 'en' }));
+  await act(async () => back);
+  asked[0]?.answer(json(200, {})); // the first session's save comes back: the choice behind it is not sent
+  await settle();
+  assert.deepEqual(
+    asked.map(({ method, url }) => `${method} ${url}`),
+    ['PUT /api/v1/settings/preferences', 'POST /api/v1/auth/logout', 'POST /api/v1/auth/login'],
+  );
+});
+
+test('English, Chinese, English: when the first save fails, the last choice is still the one saved', async () => {
+  const asked = waitingServer();
+  const container = await openSettings();
+  const shown = () => [...container.querySelectorAll('.toast')].map((toast) => toast.textContent);
+  await click(container.querySelector('.language-switcher button[lang="en"]'));
+  await click(container.querySelector('.language-switcher button[lang="zh-CN"]'));
+  await click(container.querySelector('.language-switcher button[lang="en"]'));
+  asked[0]?.answer(json(500, { error: { code: 'internal' } }));
+  await settle();
+  assert.deepEqual(asked[1]?.body, { locale: 'en' }, 'the last choice is sent; the overtaken one is not');
+  asked[1]?.answer(json(200, {}));
+  await settle();
+  assert.equal(asked.length, 2);
+  assert.equal(container.querySelector('h1')?.textContent, catalogs.en['nav.settings']);
+  assert.deepEqual(shown(), []);
+});
+
+test('a sign-out answered after the session ended and a new one began leaves the new one', async () => {
+  const asked = waitingServer();
+  const { probe } = await probePage();
+  // Each act() closes at once; the requests stay on their way until the test answers them.
+  let out: Promise<boolean> | undefined;
+  await act(async () => {
+    out = probe.session?.signOut();
+  });
+  await act(async () => {
+    void probe.call?.('PUT', '/settings/preferences', { locale: 'en' }).catch(() => undefined);
+  });
+  asked[1]?.answer(json(401, { error: { code: 'not_authenticated' } })); // the session ends meanwhile
+  await settle();
+  assert.equal(probe.session?.session.state, 'out');
+  let back: Promise<void> | undefined;
+  await act(async () => {
+    back = probe.session?.signIn('lin', 'p');
+  });
+  asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
+  await act(async () => back);
+  asked[0]?.answer(json(401, { error: { code: 'not_authenticated' } })); // the old sign-out comes back last
+  let result: boolean | undefined;
+  await act(async () => {
+    result = await out;
+  });
+  assert.equal(result, false);
+  assert.equal(probe.session?.session.state, 'in');
+  await act(async () => {
+    void probe.call?.('POST', '/auth/logout').catch(() => undefined);
+  });
+  assert.equal(asked[3]?.token, 'second');
+});
+
+test('a write refused for its CSRF token (another tab signed in again) asks who is signed in and takes that session', async () => {
+  let me: unknown = ME;
+  const asked = waitingServer(() => me);
+  const { probe } = await probePage();
+  me = { username: 'other', csrf_token: 'fresh', locale: 'zh-CN' }; // the cookie is now another session's
+  let sent: Promise<unknown> | undefined;
+  await act(async () => {
+    sent = probe.call?.('PUT', '/settings/preferences', { locale: 'en' }).then(
+      () => 'sent',
+      (failure: unknown) => failure,
+    );
+  });
+  asked[0]?.answer(json(403, { error: { code: 'csrf_failed' } }));
+  let refused: unknown;
+  await act(async () => {
+    refused = await sent;
+  });
+  await settle();
+  assert.notEqual(refused, 'sent', 'the write itself fails: the user does it again, seeing whose account it is');
+  const session = probe.session?.session;
+  assert.equal(session?.state === 'in' && session.user.username, 'other');
+  await act(async () => {
+    void probe.call?.('POST', '/auth/logout').catch(() => undefined);
+  });
+  assert.equal(asked[1]?.token, 'fresh');
 });

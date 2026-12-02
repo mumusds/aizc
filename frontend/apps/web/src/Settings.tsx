@@ -21,8 +21,9 @@ export function Settings() {
   const leave = async () => {
     setLeaving(true);
     try {
-      await signOut();
-      navigate('/login', { replace: true });
+      // A sign-out overtaken by another session (ended, and signed in again meanwhile) leaves that one's page as it is.
+      if (await signOut()) navigate('/login', { replace: true });
+      else setLeaving(false);
     } catch {
       // The server could not sign this device out: it is still signed in, says so, and the button works again.
       notify('auth.unavailable', 'warn');

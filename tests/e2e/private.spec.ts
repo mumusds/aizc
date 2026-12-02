@@ -1,51 +1,69 @@
-// T061: the run's private directory (passwords and certificate, tests/e2e/playwright.config.ts) is removed only by the
-// process that made it, and a directory given from outside is left as it was.
+// T061: the run's private directory (passwords and certificate, tests/e2e/playwright.config.ts) is the runner's own,
+// and only the directory a process made itself, as its memory has it, is removed.
 import { expect, test } from '@playwright/test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { removePrivate } from './remove-accounts.ts';
+import removeAccounts, { removePrivate } from './remove-accounts.ts';
 
-test('this run made its private directory in its main process: a worker inherits it and does not own it', () => {
-  const made = process.env.TV_E2E_PRIVATE ?? '';
-  expect(path.basename(made)).toMatch(/^techvault-e2e-/);
-  // Made by the runner, the process this worker was forked from: it removes the directory when the run ends.
-  expect(process.env.TV_E2E_PRIVATE_BY).toBe(String(process.ppid));
-  expect(process.env.TV_E2E_ACCOUNTS).toBe(path.join(made, 'accounts.json'));
-  expect(existsSync(path.join(made, 'cert.pem'))).toBe(true);
+test('the runner this worker was forked from made the private directory', () => {
+  const accounts = process.env.TV_E2E_ACCOUNTS ?? '';
+  expect(process.env.TV_E2E_RUNNER).toBe(String(process.ppid));
+  expect(path.basename(path.dirname(accounts))).toMatch(/^techvault-e2e-/);
+  expect(path.dirname(process.env.TV_TLS_CERT ?? '')).toBe(path.dirname(accounts));
+  expect(existsSync(process.env.TV_TLS_CERT ?? '')).toBe(true);
 });
 
-test('the private directory goes only from the process that made it', () => {
+test('only the directory a process made goes: not one the environment names, whoever it says made it', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'techvault-e2e-'));
   writeFileSync(path.join(dir, 'kept.txt'), 'kept');
+  const names = ['TV_E2E_PRIVATE', 'TV_E2E_PRIVATE_BY', 'TV_E2E_RUNNER', 'TV_E2E_ACCOUNTS'] as const;
+  const saved = names.map((name) => [name, process.env[name]] as const);
   try {
-    removePrivate({ TV_E2E_PRIVATE: dir }, 4242); // given from outside: no maker noted
-    removePrivate({ TV_E2E_PRIVATE: dir, TV_E2E_PRIVATE_BY: '4243' }, 4242); // another process made it
+    // This worker made nothing: whatever the environment says, the teardown removes nothing.
+    Object.assign(process.env, {
+      TV_E2E_PRIVATE: dir,
+      TV_E2E_PRIVATE_BY: String(process.pid),
+      TV_E2E_RUNNER: String(process.pid),
+      TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
+    });
+    removeAccounts();
     expect(readFileSync(path.join(dir, 'kept.txt'), 'utf8')).toBe('kept');
-    removePrivate({ TV_E2E_PRIVATE: dir, TV_E2E_PRIVATE_BY: '4242' }, 4242);
+    removePrivate(dir); // as the runner that made it
     expect(existsSync(dir)).toBe(false);
   } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) Reflect.deleteProperty(process.env, name);
+      else process.env[name] = value;
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('a run given a directory from outside writes nothing into it', () => {
+test("a run whose environment holds another run's directory writes nothing into it", () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'given-'));
-  writeFileSync(path.join(dir, 'cert.pem'), 'the caller’s own');
+  writeFileSync(path.join(dir, 'cert.pem'), 'not this run’s');
   try {
-    const inherited = Object.fromEntries(
-      Object.entries(process.env).filter(([name]) => !name.startsWith('TV_E2E_') && !name.startsWith('TV_TLS_')),
-    );
     const root = path.resolve(import.meta.dirname, '../..');
     const run = spawnSync(
       process.execPath,
       [path.join(root, 'node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts'],
-      { encoding: 'utf8', cwd: root, env: { ...inherited, TV_E2E_PRIVATE: dir, TV_E2E_RUN: path.join(dir, 'run') } },
+      {
+        encoding: 'utf8',
+        cwd: root,
+        env: {
+          ...process.env,
+          TV_E2E_RUN: path.join(dir, 'run'),
+          TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
+          TV_TLS_CERT: path.join(dir, 'cert.pem'),
+          TV_TLS_KEY: path.join(dir, 'key.pem'),
+        },
+      },
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
-    expect(readFileSync(path.join(dir, 'cert.pem'), 'utf8')).toBe('the caller’s own');
-    // Nothing added beside the caller's file (the run's own folder aside): no key, no accounts file.
+    expect(readFileSync(path.join(dir, 'cert.pem'), 'utf8')).toBe('not this run’s');
+    // Nothing added beside it (the run's own folder aside): no key, no accounts file.
     expect(readdirSync(dir).filter((name) => name !== 'run')).toEqual(['cert.pem']);
   } finally {
     rmSync(dir, { recursive: true, force: true });

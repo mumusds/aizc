@@ -1,11 +1,12 @@
 // After the run: the private directory holding the test accounts' passwords and the throwaway certificate goes
-// (tests/e2e/playwright.config.ts), but only from the process that made it: a directory given from outside, or one a
-// run inherited from the run that started it, is not this run's to remove.
+// (tests/e2e/playwright.config.ts). Only the one this process made: its path is kept in this process's memory when it
+// is made, so nothing from the environment (another run's paths, a caller's directory) can name what is removed.
 import { rmSync } from 'node:fs';
 
-export function removePrivate(env: NodeJS.ProcessEnv = process.env, pid: number = process.pid) {
-  const made = env.TV_E2E_PRIVATE;
-  if (made && env.TV_E2E_PRIVATE_BY === String(pid)) rmSync(made, { recursive: true, force: true });
+export const MADE = Symbol.for('techvault.e2e.private');
+
+export function removePrivate(made: unknown = (globalThis as Record<symbol, unknown>)[MADE]) {
+  if (typeof made === 'string' && made) rmSync(made, { recursive: true, force: true });
 }
 
 export default function removeAccounts() {
