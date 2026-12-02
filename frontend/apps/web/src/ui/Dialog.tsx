@@ -8,12 +8,13 @@ import { closeModal, openModal } from './modal.ts';
 const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
 /**
- * The controls Tab reaches inside `box`, in order: not disabled (a disabled fieldset disables what it holds), not
- * taken out of the Tab order (a negative tabindex), not hidden by an attribute or by CSS (display, visibility:
- * checkVisibility, where the browser has it), not inside something inert.
+ * The controls Tab reaches inside `box`: not disabled (a disabled fieldset disables what it holds), not taken out of
+ * the Tab order (a negative tabindex), not hidden by an attribute or by CSS (display, visibility: checkVisibility,
+ * where the browser has it), not inside something inert. In the order Tab visits them: a positive tabindex first,
+ * smallest first (ties in document order), then the rest in document order.
  */
-const reachable = (box: HTMLElement) =>
-  [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+const reachable = (box: HTMLElement) => {
+  const items = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
     (item) =>
       !item.matches(':disabled') &&
       item.tabIndex >= 0 &&
@@ -21,6 +22,11 @@ const reachable = (box: HTMLElement) =>
       (typeof item.checkVisibility !== 'function' ||
         item.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true })),
   );
+  return [
+    ...items.filter((item) => item.tabIndex > 0).sort((a, b) => a.tabIndex - b.tabIndex),
+    ...items.filter((item) => item.tabIndex === 0),
+  ];
+};
 
 interface Props {
   title: ReactNode;
@@ -48,7 +54,7 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
     const shade = box.current?.parentElement;
     if (!shade) return;
     // Everything else on the page is inert while the dialog is open (modal.ts), what appears later too.
-    openModal(shade);
+    openModal(shade, before);
     if (!box.current?.contains(document.activeElement)) {
       // The first control that really takes focus: of the body, then of the dialog, then the dialog itself.
       const body = box.current?.querySelector<HTMLElement>('.dialog__body');
@@ -59,8 +65,9 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
       }
     }
     return () => {
-      // Focus goes back only from the top dialog: one closing below another leaves focus where the user is.
-      if (closeModal(shade)) before?.focus();
+      // Focus goes back only from the top dialog (one closing below another leaves focus where the user is), to where
+      // it was when this dialog opened, or, if that was inside a dialog already closed, to where that one's was.
+      closeModal(shade)?.focus();
     };
   }, [before]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

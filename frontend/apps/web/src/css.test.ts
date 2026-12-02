@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { brightness, cascade, last } from './contrast.testing.ts';
 import { plain, type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
@@ -132,13 +133,22 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
     { property: 'transition', value: 'none !important' },
     { property: 'animation', value: 'none !important' },
   ]);
-  // One field may drop its own ring: the command bar's, whose whole bar shows the focus in the mode's colour.
-  const shownByBar = rules.some(
-    ({ selector, declarations }) =>
-      selector === '.cmd:focus-within' &&
-      declarations.some(({ property, value }) => property === 'border-color' && value === 'var(--mode)') &&
-      declarations.some(({ property, value }) => property === 'box-shadow' && value.includes('var(--mode)')),
-  );
+  // One field may drop its own ring: the command bar's, whose whole bar shows the focus in the mode's colour, and
+  // draws the common ring where forced colours take the glow and the border colour away.
+  const shownByBar =
+    rules.some(
+      ({ selector, context, declarations }) =>
+        selector === '.cmd:focus-within' &&
+        context === '' &&
+        declarations.some(({ property, value }) => property === 'border-color' && value === 'var(--mode)') &&
+        declarations.some(({ property, value }) => property === 'box-shadow' && value.includes('var(--mode)')),
+    ) &&
+    rules.some(
+      ({ selector, context, declarations }) =>
+        selector === '.cmd:focus-within' &&
+        context === '@media (forced-colors: active)' &&
+        isDeepStrictEqual(plain(declarations), plain(focus?.declarations)),
+    );
   for (const { file, selector, declarations } of rules) {
     for (const { property, value } of declarations) {
       if (/^outline(-style|-width)?$/.test(property) && /^(none|0)\b/.test(value)) {

@@ -602,4 +602,57 @@ test('two dialogs opened one after the other: closing the lower one first keeps 
   assert.equal(document.activeElement, top, 'focus stays on top');
   await act(async () => upper.root.unmount());
   assert.equal(page.hasAttribute('inert'), false);
+  assert.equal(document.activeElement, page, 'focus ends on the button that opened the lower one');
+});
+
+test('closing gives back only the inert it set: a panel inert of its own stays so, a node moved away comes back', async () => {
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => undefined}>
+      <p>B</p>
+    </Dialog>,
+  );
+  const panel = document.createElement('div');
+  panel.setAttribute('inert', ''); // the page's own: a panel it keeps inert
+  document.body.appendChild(panel);
+  const moved = document.body.appendChild(document.createElement('div'));
+  await act(() => new Promise((done) => setTimeout(done, 0))); // the observer reports
+  assert.equal(moved.hasAttribute('inert'), true);
+  const holder = document.body.appendChild(document.createElement('section'));
+  holder.appendChild(moved); // no longer a child of <body> when the dialog closes
+  const woken = document.body.appendChild(document.createElement('div'));
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  woken.removeAttribute('inert'); // made live again while the dialog is open: inert again
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  assert.equal(woken.hasAttribute('inert'), true);
+  await act(async () => root.unmount());
+  assert.equal(panel.hasAttribute('inert'), true, "the panel's own inert stays");
+  assert.equal(moved.hasAttribute('inert'), false, 'the moved node is live again');
+  assert.equal(holder.hasAttribute('inert'), false);
+  assert.equal(woken.hasAttribute('inert'), false);
+});
+
+test('a dialog wraps Tab in the order Tab visits: a positive tabindex comes first', async () => {
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => undefined}>
+      <input data-testid="first" tabIndex={1} />
+    </Dialog>,
+  );
+  const shade = [...document.querySelectorAll('.shade')].at(-1) as Element;
+  const input = shade.querySelector<HTMLInputElement>('[data-testid="first"]');
+  const [close, ok] = [...shade.querySelectorAll<HTMLButtonElement>('button')];
+  assert.equal(document.activeElement, input);
+  // Tab visits the input, the close button, then OK.
+  ok?.focus();
+  assert.equal(await press(ok as Element, { key: 'Tab' }), false);
+  assert.equal(document.activeElement, input, 'Tab on OK wraps to the input');
+  assert.equal(await press(input as Element, { key: 'Tab', shiftKey: true }), false);
+  assert.equal(document.activeElement, ok, 'Shift+Tab on the input wraps to OK');
+  close?.focus();
+  assert.equal(
+    await press(close as Element, { key: 'Tab', shiftKey: true }),
+    true,
+    'the browser moves back to the input',
+  );
+  assert.equal(await press(close as Element, { key: 'Tab' }), true, 'and on to OK');
+  await act(async () => root.unmount());
 });

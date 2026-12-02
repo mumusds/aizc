@@ -377,6 +377,14 @@ body:has(.statusbar) {
   border-color: var(--mode);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode) 24%, transparent);
 }
+/* Forced colours drop the glow and may paint the idle and the focused border alike: there the bar draws the common
+   focus ring as well. */
+@media (forced-colors: active) {
+  .cmd:focus-within {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+}
 .cmd__field {
   display: flex;
   flex: 1;
