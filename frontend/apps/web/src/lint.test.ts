@@ -40,6 +40,8 @@ test('Chinese anywhere in the source is refused, not only in JSX', async () => {
   assert.equal(await refusals(template, 'frontend/apps/web/src/Fixture.ts'), 2);
   const shown = "declare const text: (key: string) => string; document.title = text('app.full_name');\n";
   assert.equal(await refusals(shown, 'frontend/apps/web/src/Fixture.ts'), 0);
+  const bracketed = "declare const text: (key: string) => string; document['title'] = text('app.full_name');\n";
+  assert.equal(await refusals(bracketed, 'frontend/apps/web/src/Fixture.ts'), 0);
 });
 
 test('copy in a branch that decides what is shown is refused, each branch', async () => {
@@ -58,6 +60,8 @@ test("a native control's own visible text is refused; a data value is not", asyn
     ['<input value="Reset" type="reset" />', 1],
     ["<input type=\"button\" value={x ? 'On' : 'Off'} />", 2],
     ['<select><optgroup label="Settings"><option label="English" value="en" /></optgroup></select>', 2],
+    ['<input type={\'submit\'} value="Save" />', 1],
+    ['<input type={\'hidden\'} value="en" />', 0],
     ['<input type="hidden" value="en" />', 0],
     ['<select><option value="en">{x}</option></select>', 0],
   ];
@@ -72,6 +76,8 @@ test('copy assigned or passed where it is shown, outside JSX, is refused', async
     ["alert('Saved');\n", 1],
     ['declare const n: number; window.confirm(`Delete ${n}?`);\n', 1],
     ["declare const failed: boolean; alert(failed ? 'Save failed' : 'Saved');\n", 2],
+    ["document['title'] = 'Settings';\n", 1],
+    ["window['confirm']('Delete?');\n", 1],
   ];
   for (const [code, count] of cases) {
     assert.equal(await refusals(code, 'frontend/apps/web/src/Fixture.ts'), count, code);

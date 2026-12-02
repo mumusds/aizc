@@ -14,8 +14,9 @@ const shownBy = (place) =>
     (path) => ({ selector: `${place} > ${path}`, message: COPY }),
   );
 const COPY_ATTRIBUTES = '/^(aria-label|aria-description|aria-placeholder|title|alt|placeholder)$/';
-const BUTTON_INPUT =
-  "JSXOpeningElement[name.name='input']:has(JSXAttribute[name.name='type'] > Literal[value=/^(submit|reset|button)$/])";
+// type="submit" 或 type={'submit'}：两种写法都认。
+const BUTTON_TYPE = 'Literal[value=/^(submit|reset|button)$/]';
+const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(JSXAttribute[name.name='type'] > ${BUTTON_TYPE}, JSXAttribute[name.name='type'] > JSXExpressionContainer > ${BUTTON_TYPE})`;
 const noCopyInJsx = [
   { selector: 'JSXText[value=/\\S/]', message: COPY },
   ...shownBy(':matches(JSXElement, JSXFragment) > JSXExpressionContainer'),
@@ -36,10 +37,14 @@ const noCopyInJsx = [
 ];
 // JSX 之外明摆着是给人看的去处：窗口标题、元素的文字与属性、浏览器的提示框。
 const SHOWN = '/^(title|textContent|innerText|placeholder|ariaLabel)$/';
+// 点号与方括号两种写法：el.title、el['title']，window.confirm、window['confirm']。
+const PROMPTS = '/^(alert|confirm|prompt)$/';
 const noCopyShown = [
   ...shownBy(`AssignmentExpression[left.property.name=${SHOWN}]`),
-  ...shownBy('CallExpression[callee.name=/^(alert|confirm|prompt)$/]'),
-  ...shownBy('CallExpression[callee.property.name=/^(alert|confirm|prompt)$/]'),
+  ...shownBy(`AssignmentExpression[left.property.value=${SHOWN}]`),
+  ...shownBy(`CallExpression[callee.name=${PROMPTS}]`),
+  ...shownBy(`CallExpression[callee.property.name=${PROMPTS}]`),
+  ...shownBy(`CallExpression[callee.property.value=${PROMPTS}]`),
 ];
 
 // 中文文案在任何地方都不许写进源码（拼出来的字符串、传给组件的参数）；英文没法逐字认出，靠上面两组规则。
