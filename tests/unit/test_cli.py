@@ -15,6 +15,7 @@ import httpx2 as httpx
 import pytest
 
 from app.main import SCHEMA_VERSION
+from app.worker import CONNECT_TIMEOUT
 
 START_TIMEOUT = 15.0
 CODE_PATHS = {"PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONPLATLIBDIR"}
@@ -79,9 +80,16 @@ def test_serve_answers_liveness_and_shuts_down_gracefully(tmp_path: Path) -> Non
     assert proc.returncode == -signal.SIGTERM
 
 
+def unreachable_database(tmp_path: Path) -> Path:
+    """A worker waits out an unreachable database, so the stop tests need no PostgreSQL."""
+    return write_config(
+        tmp_path, database_url="postgresql://nobody:nothing@127.0.0.1:9/none", public_origin="https://localhost"
+    )
+
+
 @pytest.mark.parametrize("stop_signal", [signal.SIGTERM, signal.SIGINT])
-def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
-    proc = techvault("worker")
+def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: Path) -> None:
+    proc = techvault("worker", config=unreachable_database(tmp_path))
     try:
         assert "worker started" in read_line(proc)
     finally:
@@ -92,7 +100,7 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
     assert "worker stopped" in rest
 
 
-def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() -> None:
+def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker(tmp_path: Path) -> None:
     """The worker's first log line is stuck in a full stderr pipe when SIGTERM arrives. A Python signal handler runs
     inside that write, and one that logs fails there with a reentrant write and never stops the worker (the timing
     behind a G2 failure under load); a signal taken with sigwait waits until the write is done."""
@@ -107,6 +115,7 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
         for k, v in os.environ.items()
         if k != "TECHVAULT_CONFIG_FILE" and (not k.startswith("PYTHON") or k in CODE_PATHS)
     }
+    env["TECHVAULT_CONFIG_FILE"] = str(unreachable_database(tmp_path))
     proc = subprocess.Popen([sys.executable, "-m", "app.cli", "worker"], stderr=write_end, env=env)
     os.close(write_end)
     out, deadline = b"", time.monotonic() + START_TIMEOUT
@@ -132,7 +141,36 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() 
     assert b"worker received SIGTERM" in out and b"worker stopped" in out
 
 
-@pytest.mark.parametrize("command", ["serve", "migrate"])
+def test_a_database_that_never_answers_does_not_keep_the_worker_from_stopping(tmp_path: Path) -> None:
+    """The port accepts connections (the kernel completes the handshake) and never says a word."""
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(8)
+        port = silent.getsockname()[1]
+        config = write_config(
+            tmp_path,
+            database_url=f"postgresql://nobody:nothing@127.0.0.1:{port}/none",
+            public_origin="https://localhost",
+        )
+        proc = techvault("worker", config=config)
+        try:
+            assert "worker started" in read_line(proc)
+            time.sleep(0.5)  # connecting by now
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            _, rest = proc.communicate(timeout=CONNECT_TIMEOUT + 10)
+    assert proc.returncode == 0
+    assert "worker stopped" in rest
+
+
+def test_the_production_template_runs_the_worker_under_an_init() -> None:
+    """The worker refuses to be PID 1, where its watchdog could not kill it (T019)."""
+    template = Path("ops/compose.production.template.yaml").read_text(encoding="utf-8")
+    worker = template[template.index("\n  worker:\n") :].split("\n  embed:\n")[0]  # the worker service block
+    assert "\n    init: true" in worker
+
+
+@pytest.mark.parametrize("command", ["serve", "migrate", "worker"])
 def test_commands_refuse_to_start_without_configuration(command: str) -> None:
     proc = techvault(command, "--port", str(free_port())) if command == "serve" else techvault(command)
     _, err = proc.communicate(timeout=START_TIMEOUT)

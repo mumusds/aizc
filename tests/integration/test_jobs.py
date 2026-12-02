@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import LiveDatabase
 from sqlalchemy import Engine, event, text
@@ -512,6 +513,51 @@ def test_a_write_back_cannot_commit_ahead_of_the_transition(
             jobs.block(engine, job, "x", commits_early)
     assert count_key(live_db, f"early-{name}") == 0
     assert row(live_db, job_id)["state"] == "running"
+
+
+class Refused(Exception):
+    pass
+
+
+@pytest.mark.parametrize("name", ["complete", "fail", "block"])
+def test_a_check_before_commit_that_raises_rolls_back_the_transition_and_the_writes(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+    seen: list[str] = []
+
+    def write(conn: jobs.Writes) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=f"before-{name}")
+
+    transitions: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("UPDATE jobs SET state"):
+            transitions.append(statement)
+
+    def refuse() -> None:
+        assert len(transitions) == 1  # after the final statement, not merely after the row lock
+        seen.append(row(live_db, job_id)["state"])
+        with live_db.admin() as su, pytest.raises(psycopg.errors.LockNotAvailable):  # under the job's row lock
+            su.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE NOWAIT", (job_id,))
+        raise Refused
+
+    event.listen(engine, "after_cursor_execute", record)
+    try:
+        with pytest.raises(Refused):
+            if name == "complete":
+                jobs.complete(engine, job, write, before_commit=refuse)
+            elif name == "fail":
+                jobs.fail(engine, job, "upstream_timeout", retryable=True, before_commit=refuse)
+            else:
+                jobs.block(engine, job, "x", write, before_commit=refuse)
+    finally:
+        event.remove(engine, "after_cursor_execute", record)
+    assert seen == ["running"]  # from outside, before the commit that never came
+    assert row(live_db, job_id)["state"] == "running"
+    assert row(live_db, job_id)["error_code"] is None
+    assert count_key(live_db, f"before-{name}") == 0
 
 
 @pytest.mark.parametrize("statement", ["COMMIT", "ROLLBACK"])

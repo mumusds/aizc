@@ -91,6 +91,7 @@ services:
   worker:
     image: ${TECHVAULT_IMAGE:?Build and verify the application image digest first}
     command: [techvault, worker]
+    init: true   # the worker refuses to be PID 1: its watchdog process could not kill it (T019)
     environment:
       TECHVAULT_CONFIG_FILE: /run/secrets/app_config
       TECHVAULT_EGRESS_PROXY: http://egress:3128

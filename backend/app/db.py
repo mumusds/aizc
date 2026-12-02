@@ -35,9 +35,16 @@ def sqlalchemy_url(database_url: str) -> str:
     return urlunsplit(parts._replace(scheme="postgresql+psycopg"))
 
 
-def create_db_engine(database_url: str, *, check_runtime_role: bool = True, pool_size: int = 10) -> Engine:
+def create_db_engine(
+    database_url: str,
+    *,
+    check_runtime_role: bool = True,
+    pool_size: int = 10,
+    connect_args: dict[str, Any] | None = None,
+) -> Engine:
     engine = create_engine(
         sqlalchemy_url(database_url),
+        connect_args=connect_args or {},
         pool_size=pool_size,
         max_overflow=pool_size,
         pool_pre_ping=True,
