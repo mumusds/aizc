@@ -2,7 +2,8 @@
 // the viewport design/pages.json gives it, in both themes. The pages' own comparisons come with the tasks that build
 // them; this one renders the prototype's sign-in page, which changes with nothing, so a failure here is the setup's
 // (fonts, viewport, threshold, paths), not a page's.
-import { expect, test } from '@playwright/test';
+import { expect, type FullConfig, test } from '@playwright/test';
+import noBaselineWrites from './no-baseline-writes.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { DESIGN } from './playwright.config.ts';
 
@@ -28,32 +29,43 @@ for (const theme of ['light', 'dark'] as const) {
   });
 }
 
-// The threshold is 2% of the pixels: a block over 1% of the page still passes, one over 3% fails, and on the
-// pixels, not on a missing baseline. (The prototype itself differs from its baseline by about 0.2% here.)
-for (const [share, passes] of [
-  [0.01, true],
-  [0.03, false],
+// The threshold, exactly: the light baseline itself shown at 1:1, with pixels painted over it on the brand panel,
+// where every painted pixel differs. 2% of 1440×900 is 25,920 pixels: that many pass, one more fails.
+for (const [painted, passes] of [
+  [0, true],
+  [25_920, true],
+  [25_921, false],
 ] as const) {
-  test(`a page with ${share * 100}% of its pixels changed ${passes ? 'passes' : 'fails'}`, async ({ page }) => {
+  test(`the baseline with ${painted} pixels painted over ${passes ? 'passes' : 'fails'}`, async ({ page }) => {
     const [width, height] = auth?.viewport ?? [0, 0];
     await page.setViewportSize({ width, height });
-    await page.goto(`${DESIGN}/${auth?.file}?theme=light&lang=zh&fresh=1#${auth?.route}`);
-    await expect(page.locator('form')).toBeVisible();
-    const side = Math.sqrt(width * height * share);
-    await page.evaluate((size) => {
-      const block = document.body.appendChild(document.createElement('div'));
-      Object.assign(block.style, {
-        position: 'fixed',
-        top: '0',
-        right: '0',
-        width: `${size * 1.6}px`,
-        height: `${size / 1.6}px`,
-        background: 'rgb(255 0 0)',
-      });
-    }, side);
+    await page.goto(`${DESIGN}/index.html`);
+    await page.evaluate(
+      async ({ src, painted }) => {
+        document.documentElement.innerHTML = '<body style="margin:0;overflow:hidden"></body>';
+        const image = document.body.appendChild(document.createElement('img'));
+        image.style.display = 'block';
+        image.src = src;
+        await image.decode();
+        const paint = (left: number, top: number, w: number, h: number) => {
+          const block = document.body.appendChild(document.createElement('div'));
+          Object.assign(block.style, {
+            position: 'fixed',
+            left: `${left}px`,
+            top: `${top}px`,
+            width: `${w}px`,
+            height: `${h}px`,
+            background: 'rgb(255 0 0)',
+          });
+        };
+        if (painted >= 25_920) paint(40, 120, 160, 162); // 25,920 pixels
+        if (painted > 25_920) paint(40, 300, 1, 1);
+      },
+      { src: `${DESIGN}/screenshots/light/${auth?.id}.png`, painted },
+    );
     const comparison = expect(page).toHaveScreenshot(['light', `${auth?.id}.png`], { timeout: 2_000 });
     if (passes) await comparison;
-    else await expect(comparison).rejects.toThrow(/pixels \(ratio [\d.]+ of all image pixels\) are different/);
+    else await expect(comparison).rejects.toThrow(/25921 pixels \(ratio [\d.]+ of all image pixels\) are different/);
   });
 }
 
@@ -67,4 +79,19 @@ test('a page with no baseline fails, and no baseline is written for it', async (
     /snapshot doesn't exist/,
   );
   expect(existsSync(missing)).toBe(false);
+});
+
+test('a run that may write baselines is refused before any test', () => {
+  for (const mode of ['all', 'changed', 'missing'] as const) {
+    expect(() => noBaselineWrites({ updateSnapshots: mode } as FullConfig)).toThrow(/design\/screenshots/);
+  }
+  expect(() => noBaselineWrites({ updateSnapshots: 'none' } as FullConfig)).not.toThrow();
+});
+
+test('the run refuses baseline writes, and keeps a trace and a screenshot of every case', () => {
+  const { config, project } = test.info();
+  const setup = [config.globalSetup ?? []].flat();
+  expect(setup.some((file) => file.endsWith('no-baseline-writes.ts'))).toBe(true);
+  expect(project.use.trace).toBe('on');
+  expect(project.use.screenshot).toBe('on');
 });

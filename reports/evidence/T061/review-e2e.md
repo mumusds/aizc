@@ -11,3 +11,20 @@
 字体：开发虚拟机原来只有文泉驿正黑，原型自身与基准图差 1.5% 以上（每像素差超过 10% 计）；装上 fonts-noto-cjk、fonts-noto-cjk-extra、fonts-inter、fonts-jetbrains-mono 以后，按 Playwright 的比较只差 2675 像素（约 0.2%）。
 
 开审前的变异检验（受测提交 `c31925e`；命令 `npm run test:e2e`，Node 26.8.1，Chromium 1243）：7 处（基准图放到别处、阈值放宽到 5%、收紧到 1%、允许写入缺的基准图、切换语言时刷新页面、`lang` 不跟、不按浏览器语言），不改入变异时退出码 0；7 处都抓到。“允许写入缺的基准图”那一处确实在 `design/screenshots/light/` 写出了 `no-such-page.png`，用例因此失败；变异结束后已删掉这个文件。日志 `reports/runtime/mutants-20261202T182755Z-t061e/mutants.log`，SHA-256 `6761a210f90a8e68f9ef7cc4952e3dfbdcd00c1124093eb5a1da7bbcb167e3a4`（日志头部的“测试解释器、数据库”是变异脚本的固定头）。
+
+## 第 1 轮
+
+- 审核的提交：`f9cd3ab...56681b1`
+- 结论：changes_requested；高 0、中 4、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T182936Z-r1.xgzjcS/review.json`（主工作区也存了一份），SHA-256 `a797bfcd225206d7522976062e3162f800b0532705c981004d84b07cdc2c69e2`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`b20f2f8`） |
+|---|---|---|---|---|
+| R1-01 | 中 | 命令行的 `--update-snapshots` 会覆盖配置里的 `updateSnapshots: 'none'`，阈值用例会把加了红块的页面写进设计基准图 | 成立 | `globalSetup`（`no-baseline-writes.ts`）在任何用例之前拒绝 `updateSnapshots` 不是 none 的运行。实测 `npm run test:e2e -- --update-snapshots=all` 退出码 1、`design/screenshots` 不变；用例核对这个函数对 all、changed、missing 都拒绝，并核对配置确实挂上了它 |
+| R1-02 | 中 | 1% 与 3% 的红块叠在重新渲染的原型上，字体差异也算进去，锁不住 2% 这条线 | 成立 | 阈值改在基准图本身上核对：按 1:1 显示浅色基准图，在品牌色面板上涂上确定数目的像素：0 与 25,920（1440×900 的 2%）通过，25,921 不通过，失败信息里的差异数正是 25921。原型两套主题的用例保留，用来核对字体与视口 |
+| R1-03 | 中 | 所有运行共用 `reports/runtime/e2e-results`，Playwright 每次开始会清空它，上一次失败的差异图与 trace 会丢 | 成立 | 门禁运行时结果放在本次 junit 所在目录下的 `e2e-results`（门禁执行器给每次运行一个目录）。实测连续两个运行编号，第一次的 9 个用例目录仍在 |
+| R1-04 | 中 | trace 只在失败时保留，双语外壳通过时没有产品界面的浏览器证据（docs/18 第 6 节） | 成立 | 每个用例都保留 trace 与结束时的截图；用例核对配置 |
+
+变异检验（受测提交 `b20f2f8`）：12 处（开审前的 7 处，加 5 处：去掉 `globalSetup`、只在失败时保留 trace 与截图、阈值改为 2.1% 与 1.9%、守卫放过 all），不改入变异时退出码 0；12 处都抓到，`design/screenshots` 没有多出文件。日志 `reports/runtime/mutants-20261202T184339Z-t061e-r1/mutants.log`，SHA-256 `9b1a6e41566e65ebba47c5527ca097510ad9f23cf56fc29a6cbabcf0f2fbdcfd`。
+
+高、中级条数：4。
