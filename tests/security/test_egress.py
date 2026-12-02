@@ -696,6 +696,102 @@ def test_a_2xx_reply_counts_only_within_the_size_cap(
     assert runs(live_db, account) == [outcome]
 
 
+def test_a_call_interrupted_before_its_record_is_committed_leaves_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-031 point 4. The decision and its record commit together: a call stopped after its run row was inserted
+    and before the commit (a process ending there, say) leaves no run and sends nothing."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    document = add_resource(live_db, account, "document")
+
+    def stop_after_the_insert(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "INSERT INTO ai_runs" in statement:
+            raise KeyboardInterrupt  # what a process stopped there would leave: an open, uncommitted transaction
+
+    event.listen(engine, "after_cursor_execute", stop_after_the_insert)
+    try:
+        for made in (call(account, to_remote, document), call(account, to_remote)):  # a refusal and a pass
+            with pytest.raises(KeyboardInterrupt):
+                send(engine, config, made, timeout=5)
+    finally:
+        event.remove(engine, "after_cursor_execute", stop_after_the_insert)
+    assert remote.requests == [] and runs(live_db, account) == []
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
+
+
+@pytest.mark.parametrize(("location", "reason"), [("remote", "policy_forbids_remote"), ("host", None)])
+def test_a_change_committed_before_the_last_decision_is_decided_on(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    location: str, reason: str | None,
+) -> None:  # fmt: skip
+    """ADR-031 point 2. While the model's name is looked up, the article the call carries is tightened from
+    remote_allowed to local_only. The last decision decides on the new value: a remote model gets nothing, while a
+    host model, which local_only content may reach, gets the request."""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    address = f"http://models.test:{endpoint.port}/v1"
+    config = cfg(live_config, HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m"),
+                 allowed=allow(endpoint))  # fmt: skip
+    target = entry(live_db, account, location, address)
+    article = add_resource(live_db, account, "article", "remote_allowed")
+    real = socket.getaddrinfo
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host != "models.test":
+            return real(host, port, *args, **kwargs)
+        with live_db.admin() as su:
+            su.execute("UPDATE resources SET ai_policy = 'local_only' WHERE id = %s", (article,))
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    if reason:
+        assert refused(engine, config, call(account, target, article)) == reason
+        assert endpoint.requests == []
+        assert send(engine, config, call(account, target), timeout=5).status == 200  # positive control
+    else:
+        assert send(engine, config, call(account, target, article), timeout=5).status == 200
+        assert len(endpoint.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "outcome"),
+    [
+        # the status line, then the connection ends: the headers end at end of file, as does a body without length
+        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "unframed_reply"})),
+        (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}", ("unknown", {"error": "unframed_reply"})),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200})),
+    ],
+    ids=["status-line-only", "no-length", "empty-with-length"],
+)  # fmt: skip
+def test_a_2xx_reply_counts_only_when_its_end_is_known(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    reply: bytes, outcome: tuple[str, dict[str, Any]],
+) -> None:  # fmt: skip
+    """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
+    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds."""
+    account = make_account()
+    settings(live_db, account)
+    server = socket.create_server(("127.0.0.1", 0))
+    address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
+    with server, ThreadPoolExecutor(1) as pool:
+        answering = pool.submit(answer_once, server, reply, reset=False)
+        framed = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="f")
+        to_host = entry(live_db, account, "host", address, model="f")
+        if outcome[0] == "succeeded":
+            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == b""
+        else:
+            assert refused(engine, cfg(live_config, framed), call(account, to_host)) == "unframed_reply"
+        answering.result(timeout=10)
+    assert runs(live_db, account) == [outcome]
+
+
 def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhile(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,

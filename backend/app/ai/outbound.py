@@ -340,7 +340,8 @@ def post_json(
     sending: Callable[[float], AbstractContextManager[object]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
-    address it resolves to is not allowed, and Unavailable when the exchange fails. `sending(end)` is entered once the
+    address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
+    (it has neither Content-Length nor chunked encoding: ADR-031 point 4). `sending(end)` is entered once the
     connection is ready, before anything is written, and left once the request is written, before the reply is read
     (`end` is the call's monotonic deadline); whatever it raises on entry (Refused, say) ends the call with nothing
     sent."""
@@ -380,6 +381,9 @@ def post_json(
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
+                # A reply with neither Content-Length nor chunked encoding ends where the connection does, so one cut
+                # off (even inside its headers, which end at end of file too) cannot be told from a complete one.
+                framed = response.chunked or response.length is not None
                 data = _read_capped(response)
                 missing = response.length
     except _ReplyTooLarge:
@@ -396,4 +400,6 @@ def post_json(
         raise Unavailable("reply_too_large", sent=True, status=response.status)
     if missing:  # bytes the Content-Length announced that never came
         raise Unavailable("incomplete_reply", sent=True, status=response.status)
+    if not framed:
+        raise Unavailable("unframed_reply", sent=True, status=response.status)
     return Reply(response.status, data)
