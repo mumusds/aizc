@@ -2,7 +2,8 @@
 // reads the junit report it writes to PLAYWRIGHT_JUNIT_OUTPUT_NAME.
 import { defineConfig, devices } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { outputInDesign, writesInDesign } from './no-baseline-writes.ts';
@@ -35,12 +36,27 @@ const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 // (which CI keeps). The runner (the process that loads this config first) always makes its own and keeps the path in
 // its own memory as the proof that it made it (remove-accounts.ts removes only that); its workers, which it forks, load
 // the config again and take the runner's from the environment. A worker is known by what it is, not by what the
-// environment says alone: Playwright's worker entry (lib/worker/workerProcessEntry.js), forked with a channel to its
+// environment says alone: the installed Playwright's own worker entry (lib/worker/workerProcessEntry.js, by its real
+// path, not its name), forked with a channel to its
 // parent, and that parent the runner that named itself. Any other process (a run started from inside a test, a Playwright
 // command line started by another program, one whose environment holds another run's names) is a runner of its own.
 // A listing (--list) starts no server and makes nothing.
+const realPath = (file: string) => {
+  try {
+    return realpathSync(file);
+  } catch {
+    return null;
+  }
+};
+const WORKER_ENTRY = realPath(
+  path.join(
+    path.dirname(createRequire(import.meta.url).resolve('playwright/package.json')),
+    'lib/worker/workerProcessEntry.js',
+  ),
+);
 const worker =
-  path.basename(process.argv[1] ?? '') === 'workerProcessEntry.js' &&
+  WORKER_ENTRY !== null &&
+  realPath(process.argv[1] ?? '') === WORKER_ENTRY &&
   typeof process.send === 'function' &&
   process.env.TV_E2E_RUNNER === String(process.ppid);
 const runner = !worker;

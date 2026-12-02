@@ -63,6 +63,20 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/** How long a sign-in or sign-out may hold the others back: then it is given up (it fails as unreachable). */
+export const AUTH_TURN_MS = 20_000;
+
+/** A sign-in or sign-out request, given up after AUTH_TURN_MS so that one that hangs does not hold every tab back. */
+async function inTurn<T>(path: string, body?: unknown): Promise<T> {
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => giveUp.abort(), AUTH_TURN_MS);
+  try {
+    return await api<T>('POST', path, body, giveUp.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** A 401 that ended the session the request was sent in (useApi): not a late answer to an earlier session. */
 export class SessionEnded extends ApiFailure {}
 
@@ -133,19 +147,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
       signIn: async (username, password) => {
         // After any sign-out still on its way, in any tab: its answer clears the cookie this sign-in sets.
-        start(await oneAtATime(() => api<User>('POST', '/auth/login', { username, password })));
+        start(await oneAtATime(() => inTurn<User>('/auth/login', { username, password })));
       },
       signOut: async () => {
         const from = epoch.current;
+        let sent = false;
         try {
-          await oneAtATime(() => api('POST', '/auth/logout'));
+          await oneAtATime(async () => {
+            // Its turn may come after the session changed (another account came in meanwhile): that one's is not
+            // this sign-out's to end, so nothing is sent.
+            if (epoch.current !== from) return;
+            sent = true;
+            await inTurn('/auth/logout');
+          });
         } catch (failure) {
           if (epoch.current !== from) return false;
           if (refusedToken(failure)) void recheck(from);
           if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure; // already gone: signed out
         }
-        // The session changed while this was on its way (ended, and signed in again): this sign-out is not that one's.
-        if (epoch.current !== from) return false;
+        // The session changed while this waited or was on its way: this sign-out is not that one's.
+        if (!sent || epoch.current !== from) return false;
         epoch.current += 1;
         rememberCsrfToken('');
         setSession({ state: 'out', ended: false });

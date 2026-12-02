@@ -87,7 +87,7 @@ test("a run whose environment holds another run's directory writes nothing into 
  * Playwright that way would. It names a project there is none of, so it stops right after loading its config, before
  * any server or teardown. Returns what it printed and the private directories it made.
  */
-async function posingRun(withChannel: boolean, given: string) {
+async function posingRun(how: 'spawn' | 'fork' | 'fork as a worker entry', given: string) {
   const root = path.resolve(import.meta.dirname, '../..');
   const temp = path.join(given, 'tmp');
   mkdirSync(temp);
@@ -102,9 +102,16 @@ async function posingRun(withChannel: boolean, given: string) {
   };
   const cli = path.join(root, 'node_modules/@playwright/test/cli.js');
   const args = ['test', '-c', 'tests/e2e/playwright.config.ts', '--project', 'no-such-project'];
-  const child = withChannel
-    ? fork(cli, args, { cwd: root, env, silent: true })
-    : spawn(process.execPath, [cli, ...args], { cwd: root, env });
+  // The third way: a script outside Playwright named as its worker entry, which starts the command line in turn.
+  const entry = path.join(given, 'workerProcessEntry.js');
+  writeFileSync(
+    entry,
+    `process.argv = [process.argv[0], ${JSON.stringify(cli)}, ...${JSON.stringify(args)}];\nrequire(${JSON.stringify(cli)});\n`,
+  );
+  const child =
+    how === 'spawn'
+      ? spawn(process.execPath, [cli, ...args], { cwd: root, env })
+      : fork(how === 'fork' ? cli : entry, how === 'fork' ? args : [], { cwd: root, env, silent: true });
   let printed = '';
   child.stdout?.on('data', (chunk: Buffer) => (printed += chunk.toString()));
   child.stderr?.on('data', (chunk: Buffer) => (printed += chunk.toString()));
@@ -112,15 +119,15 @@ async function posingRun(withChannel: boolean, given: string) {
   return { printed, made: privateIn(temp) };
 }
 
-for (const withChannel of [false, true]) {
-  test(`a Playwright run started ${withChannel ? 'with' : 'without'} a channel, posing as a worker, is a runner of its own`, async () => {
+for (const how of ['spawn', 'fork', 'fork as a worker entry'] as const) {
+  test(`a Playwright run started by ${how}, posing as a worker, is a runner of its own`, async () => {
     const given = mkdtempSync(path.join(tmpdir(), 'given-'));
     try {
-      const { printed, made } = await posingRun(withChannel, given);
+      const { printed, made } = await posingRun(how, given);
       expect(printed).toMatch(/no-such-project/);
       expect(printed).not.toMatch(/already used/); // no server was started
       expect(made, 'it made a private directory of its own').toHaveLength(1);
-      expect(readdirSync(given).filter((name) => !['run', 'tmp'].includes(name))).toEqual([]);
+      expect(readdirSync(given).filter((name) => !['run', 'tmp', 'workerProcessEntry.js'].includes(name))).toEqual([]);
     } finally {
       rmSync(given, { recursive: true, force: true }); // its temporary directory, and what the child made in it
     }

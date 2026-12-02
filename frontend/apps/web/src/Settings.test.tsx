@@ -7,7 +7,7 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
-import { useApi, useSession } from './session.tsx';
+import { AUTH_TURN_MS, useApi, useSession } from './session.tsx';
 
 // The failures the end-to-end tests cannot bring about: the server refusing or unreachable at each step.
 const { document } = dom.window;
@@ -128,15 +128,17 @@ function waitingServer(me: () => unknown = () => ME) {
   const asked: Asked[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/me')) return json(200, me());
-    return new Promise<Response>((answer) =>
+    return new Promise<Response>((answer, fail) => {
+      // A request given up fails as fetch fails then.
+      init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError')));
       asked.push({
         method: init?.method ?? 'GET',
         url,
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
         token: (init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token'],
         answer,
-      }),
-    );
+      });
+    });
   }) as typeof fetch;
   return asked;
 }
@@ -476,7 +478,7 @@ test('sign-outs and sign-ins go one at a time: a second sign-out and a sign-in w
   let back: Promise<void> | undefined;
   await act(async () => {
     first = probe.session?.signOut();
-    second = probe.session?.signOut().catch(() => false);
+    second = probe.session?.signOut();
     back = probe.session?.signIn('lin', 'p');
   });
   await settle();
@@ -486,14 +488,74 @@ test('sign-outs and sign-ins go one at a time: a second sign-out and a sign-in w
     'only the first is on its way',
   );
   asked[0]?.answer(json(200, { ok: true }));
-  await act(async () => first);
+  assert.equal(await act(async () => first), true);
+  // The second one's turn comes after its session ended: it is not sent.
+  assert.equal(await act(async () => second), false);
   await settle();
-  assert.equal(asked[1]?.url, '/api/v1/auth/logout');
-  asked[1]?.answer(json(401, { error: { code: 'not_authenticated' } }));
-  await act(async () => second);
-  await settle();
-  assert.equal(asked[2]?.url, '/api/v1/auth/login', 'the sign-in goes last');
-  asked[2]?.answer(json(200, { ...ME, csrf_token: 'third' }));
+  assert.equal(asked[1]?.url, '/api/v1/auth/login', 'the sign-in goes next');
+  asked[1]?.answer(json(200, { ...ME, csrf_token: 'third' }));
   await act(async () => back);
   assert.equal(probe.session?.session.state, 'in');
+  assert.equal(asked.length, 2);
+});
+
+test('a sign-out whose turn comes after another account came in is not sent', async () => {
+  let me: unknown = ME;
+  const asked = waitingServer(() => me);
+  const { probe } = await probePage();
+  let first: Promise<boolean> | undefined;
+  let queued: Promise<boolean> | undefined;
+  await act(async () => {
+    first = probe.session?.signOut();
+    queued = probe.session?.signOut(); // waits its turn behind the first
+  });
+  // Meanwhile a write finds the cookie is another session's (another tab): the page takes that account.
+  me = { username: 'other', csrf_token: 'fresh', locale: 'zh-CN' };
+  let write: Promise<unknown> | undefined;
+  await act(async () => {
+    write = probe.call?.('PUT', '/settings/preferences', { locale: 'en' }).catch((failure: unknown) => failure);
+  });
+  asked[1]?.answer(json(403, { error: { code: 'csrf_failed' } }));
+  await act(async () => write);
+  await settle();
+  const session = probe.session?.session;
+  assert.equal(session?.state === 'in' && session.user.username, 'other');
+  asked[0]?.answer(json(200, { ok: true })); // the first sign-out (sent for the old session) comes back
+  assert.equal(await act(async () => first), false);
+  assert.equal(await act(async () => queued), false);
+  await settle();
+  assert.equal(asked.length, 2, "no sign-out was sent in the new account's name");
+  assert.equal(probe.session?.session.state, 'in');
+});
+
+test('a sign-in that hangs is given up after a while, and the sign-out behind it goes', async (t) => {
+  const asked = waitingServer();
+  const { probe } = await probePage();
+  t.mock.timers.enable({ apis: ['setTimeout'] }); // from here, time moves only when the test says
+  const turns = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+  let back: Promise<unknown> | undefined;
+  let out: Promise<unknown> | undefined;
+  await act(async () => {
+    back = probe.session?.signIn('lin', 'p').catch((failure: unknown) => failure);
+    out = probe.session?.signOut().catch((failure: unknown) => failure);
+    await turns();
+  });
+  assert.deepEqual(
+    asked.map(({ url }) => url),
+    ['/api/v1/auth/login'],
+  );
+  t.mock.timers.tick(AUTH_TURN_MS - 1);
+  await act(turns);
+  assert.equal(asked.length, 1, 'not yet');
+  t.mock.timers.tick(1);
+  await act(async () => {
+    await back;
+    await turns();
+  });
+  assert.equal(asked[1]?.url, '/api/v1/auth/logout', 'the sign-out goes once the sign-in is given up');
+  asked[1]?.answer(json(200, { ok: true }));
+  await act(async () => out);
+  t.mock.timers.reset();
 });

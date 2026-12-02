@@ -17,7 +17,13 @@ export const rememberCsrfToken = (token: string) => {
   csrfToken = token;
 };
 
-export async function api<T>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> {
+/** `signal` gives the request up (the answer's body included); it then fails as unreachable. */
+export async function api<T>(
+  method: 'GET' | 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
@@ -28,11 +34,18 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT', path: string, body?
       credentials: 'same-origin',
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal ? { signal } : {}),
     });
   } catch {
     throw new ApiFailure(0, 'unreachable');
   }
-  if (response.ok) return (await response.json()) as T;
+  if (response.ok) {
+    try {
+      return (await response.json()) as T;
+    } catch {
+      throw new ApiFailure(0, 'unreachable'); // the body never came whole (given up, or the connection broke)
+    }
+  }
   const failure = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
   throw new ApiFailure(response.status, failure?.error?.code ?? 'unknown');
 }
