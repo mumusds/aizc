@@ -128,9 +128,17 @@ def _normalise(word: str) -> str:
     return "".join(c.lower() if "A" <= c <= "Z" else c for c in folded)
 
 
+@cache
+def _longest() -> int:
+    """The longest key, in characters: a longer word calls up nothing (folding never shortens), so is not folded."""
+    return max(len(key) for command in registry()["commands"] for key in keys(command))
+
+
 def match_commands(word: str) -> list[str]:
     """The commands a command word calls up, in menu order (ids)."""
     commands = registry()["commands"]
+    if len(word) > _longest():
+        return []
     w = _normalise(word)
     if w == "":
         return [c["id"] for c in commands]

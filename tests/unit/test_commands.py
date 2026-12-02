@@ -80,3 +80,11 @@ def test_a_word_folds_by_nfkc_as_unicode_15_has_it_written_out_for_both_sides() 
     assert commands.parse_command("/\ua7f1 笔记") == {"command": None, "unknown": True, "rest": "/\ua7f1 笔记"}
     # A Kangxi radical folds into the CJK ideograph a Chinese name is written with.
     assert commands.match_commands("排\u2f8f") == ["top"]
+
+
+def test_a_word_longer_than_any_key_calls_up_nothing_and_the_whole_text_stays() -> None:
+    long = "/9j/" + "Ab0/" * 524_287  # 2 MiB, the most a request may carry, with no space
+    assert commands.parse_command(long) == {"command": None, "unknown": True, "rest": long}
+    assert commands.match_commands("discovers") == []  # one character more than the longest key
+    bold = "".join(chr(0x1D41A + ord(letter) - ord("a")) for letter in "kaiyuan")  # mathematical bold letters
+    assert commands.match_commands(bold) == ["open_source"]

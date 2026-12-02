@@ -103,3 +103,18 @@ test('trimming keeps the space inside: a long run of it, then more text', () => 
   const inside = ' '.repeat(100_000);
   assert.deepEqual(parseCommand(`/s a${inside}b `), { command: 'search', unknown: false, rest: `a${inside}b` });
 });
+
+test('a word longer than any key calls up nothing at once, and the whole text stays', () => {
+  const long = `/9j/${'Ab0/'.repeat(524_287)}`; // 2 MiB, the most a request may carry, with no space
+  const started = performance.now();
+  const parsed = parseCommand(long);
+  const took = performance.now() - started;
+  assert.deepEqual(parsed, { command: null, unknown: true, rest: long });
+  assert.ok(took < 50, `${took.toFixed(1)} ms`);
+  assert.deepEqual(matchCommands('discovers'), [], 'one character more than the longest key (discover)');
+  // Mathematical bold letters fold to ASCII; seven of them are fourteen UTF-16 units but seven characters, no more
+  // than the longest key: still matched.
+  const bold = String.fromCodePoint(...[...'kaiyuan'].map((letter) => 0x1d41a + letter.charCodeAt(0) - 0x61));
+  assert.equal(bold.length, 14);
+  assert.equal(exactCommand(bold)?.id, 'open_source');
+});

@@ -32,11 +32,26 @@ function normalise(word: string): string {
   return folded.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
+// The longest key, in characters: a word longer than it calls up nothing, so a long paste is not folded through.
+const LONGEST = Math.max(...COMMANDS.flatMap((command) => keysOf(command).map((key) => [...key].length)));
+
+/** Whether the word has more characters than any key (folding never shortens: each character folds to one or more). */
+function longerThanAnyKey(word: string): boolean {
+  if (word.length <= LONGEST) return false; // no more characters than UTF-16 units
+  let count = 0;
+  for (let unit = 0; unit < word.length && count <= LONGEST; unit += 1) {
+    const code = word.charCodeAt(unit);
+    if (code < 0xdc00 || code > 0xdfff) count += 1; // a low surrogate ends a character already counted
+  }
+  return count > LONGEST;
+}
+
 /**
  * The commands a command word calls up, in menu order: those with a key equal to the word first, then the others whose
  * key starts with it, in the registry's order. `/` alone (an empty word) lists them all.
  */
 export function matchCommands(word: string): Command[] {
+  if (longerThanAnyKey(word)) return [];
   const w = normalise(word);
   if (w === '') return [...COMMANDS];
   const exact = COMMANDS.filter((command) => keysOf(command).includes(w));
@@ -48,6 +63,7 @@ export function matchCommands(word: string): Command[] {
 
 /** The command whose name or alias the word is exactly (docs/31 §2.1 rule 7: Enter then runs it), if any. */
 export function exactCommand(word: string): Command | undefined {
+  if (longerThanAnyKey(word)) return undefined;
   const w = normalise(word);
   return COMMANDS.find((command) => keysOf(command).includes(w));
 }
@@ -93,7 +109,7 @@ function trim(text: string): string {
 }
 
 export interface Parsed {
-  command: string | null; // the command chosen: the first the word calls up
+  command: CommandId | null; // the command chosen: the first the word calls up
   unknown: boolean; // a command word that calls up none: the whole text goes on as ordinary input
   rest: string; // what follows the command word, or the whole text when no command is chosen
 }
