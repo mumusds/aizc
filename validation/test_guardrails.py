@@ -1828,7 +1828,7 @@ def gone(pid, within=2.0):
         try:
             if Path(f'/proc/{pid}/stat').read_text().split(') ', 1)[1].startswith('Z'):
                 return True
-        except (FileNotFoundError, IndexError):
+        except (FileNotFoundError, ProcessLookupError, IndexError):  # reaped between open and read: ESRCH
             return True
         time.sleep(0.05)
     return False
@@ -2318,7 +2318,7 @@ def process_gone(pid, wait=5.0):
     while time.monotonic() < deadline:
         try:
             stat = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):  # reaped between open and read: ESRCH
             return True
         if stat.rsplit(')', 1)[1].split()[0] == 'Z':
             return True
@@ -2485,8 +2485,10 @@ from pathlib import Path
 probe = os.environ.get('ZC_TEST_PROBE')  # 记下检查点运行时遗留的会话还在不在
 if probe:
     pid = Path(probe + '.pid').read_text().strip()
-    stat = Path('/proc/' + pid + '/stat')
-    alive = stat.exists() and stat.read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    try:  # the process may be reaped between open and read (ESRCH), which also means gone
+        alive = Path('/proc/' + pid + '/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z'
+    except (FileNotFoundError, ProcessLookupError):
+        alive = False
     Path(probe).write_text('alive' if alive else 'gone')
 spec = importlib.util.spec_from_file_location('a', {approvals!r})
 m = sys.modules.setdefault('a', importlib.util.module_from_spec(spec))

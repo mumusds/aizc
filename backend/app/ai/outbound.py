@@ -33,6 +33,7 @@ when it runs out, so a peer that trickles bytes cannot hold the caller longer.
 
 import concurrent.futures
 import contextlib
+import functools
 import http.client
 import ipaddress
 import json
@@ -41,9 +42,10 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.config import AppConfig
@@ -71,11 +73,14 @@ class Refused(Exception):
 
 
 class Unavailable(Exception):
-    """The connection failed or the reply was unusable; the request may have been sent."""
+    """The connection failed or the reply was unusable. `sent` says whether writing the request had begun (if not,
+    nothing reached the peer); `status` is the reply's status code once its status line had arrived."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, sent: bool, status: int | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.sent = sent
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -128,7 +133,7 @@ def resolve(host: str, port: int, end: float, pool: str = "remote") -> list[Cand
         infos = lookup.result(timeout=max(0.0, end - time.monotonic()))
     except concurrent.futures.TimeoutError:
         lookup.cancel()
-        raise Unavailable("timed_out") from None
+        raise Unavailable("timed_out", sent=False) from None
     except (OSError, UnicodeError):
         raise Refused("unresolvable") from None
     # sockaddr[0] of an IPv6 link-local address may carry a %scope suffix; the scope id stays in sockaddr.
@@ -188,10 +193,62 @@ class _ReplyTooLarge(http.client.HTTPException):
     """A single chunk announced more than MAX_REPLY bytes: the same outcome as a reply that grows past it."""
 
 
+class _Lines:
+    """The reply's file, noting a line read at end of file. http.client ends the headers there as it would at their
+    blank line, and a chunked body's trailer too, so a reply cut off inside either would otherwise look whole. Other
+    body reads do not read lines; a chunk cut off inside its size line or data is already an error."""
+
+    def __init__(self, fp: Any) -> None:
+        self.fp = fp
+        self.ended = False
+
+    def readline(self, *args: Any) -> bytes:
+        line: bytes = self.fp.readline(*args)
+        self.ended = self.ended or line == b""
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.fp, name)
+
+
 class _BoundedResponse(http.client.HTTPResponse):
     """Checks a chunk size before the chunk is read. http.client takes int(size, 16) as it comes, and with a negative
     size it reads until the peer closes (CPython 3.12), before any cap on the reply could act: a negative size is a
-    protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks."""
+    protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks.
+    Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status.
+    Interim 1xx responses (100 Continue, 103 Early Hints, ...) are skipped with their headers: the final status is the
+    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100. `cut_off()` says whether the
+    headers or a chunked body's trailer ended at end of file rather than at their blank line: a reply cut off, whatever
+    it announced."""
+
+    def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self._seen = seen
+
+    def begin(self) -> None:
+        self._lines = _Lines(self.fp)
+        self.fp = cast(Any, self._lines)
+        super().begin()
+        # A field value may carry optional whitespace (RFC 9110 section 5.5); http.client compares the raw value, so
+        # "chunked " would be read as a body without length, its chunk framing left in. Nothing of the body is read yet.
+        if self.status in (204, 304):  # ends with its headers whatever it announces; http.client would read chunks
+            self.chunked, self.length = False, 0
+            return
+        encoding = self.headers.get("transfer-encoding")
+        if not self.chunked and encoding is not None and encoding.strip(" \t").lower() == "chunked":
+            self.chunked, self.chunk_left, self.length = True, None, None
+
+    def cut_off(self) -> bool:
+        """Whether a line was read at end of file: in the headers, or in a chunked body's trailer."""
+        return self._lines.ended
+
+    def _read_status(self) -> tuple[str, int, str]:
+        while True:  # a stream of interim responses ends at the call's deadline, which shuts the socket down
+            version, status, reason = super()._read_status()  # type: ignore[misc]
+            if status >= 200:
+                self._seen(status)
+                return version, status, reason
+            http.client._read_headers(self.fp)  # type: ignore[attr-defined]  # bounded in count and line length
 
     def _read_next_chunk_size(self) -> int:
         size: int = super()._read_next_chunk_size()  # type: ignore[misc]
@@ -203,25 +260,31 @@ class _BoundedResponse(http.client.HTTPResponse):
 
 # `pinned` keeps the socket: http.client clears `sock` once a Connection: close response takes the socket over.
 class _PinnedHTTP(http.client.HTTPConnection):
-    response_class = _BoundedResponse
-
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float) -> None:
         super().__init__(host, port)
         self._candidates, self._end = candidates, end
         self.pinned: socket.socket | None = None
+        self.status: int | None = None  # of the last status line read
+        self.response_class = functools.partial(_BoundedResponse, seen=self._saw)  # type: ignore[assignment]
+
+    def _saw(self, status: int) -> None:
+        self.status = status
 
     def connect(self) -> None:
         self.sock = self.pinned = _connect(self._candidates, self._end)
 
 
 class _PinnedHTTPS(http.client.HTTPSConnection):
-    response_class = _BoundedResponse
-
     def __init__(self, host: str, port: int, candidates: list[Candidate], end: float, context: ssl.SSLContext) -> None:
         super().__init__(host, port, context=context)
         self._candidates, self._end = candidates, end
         self._tls = context
         self.pinned: socket.socket | None = None
+        self.status: int | None = None  # of the last status line read
+        self.response_class = functools.partial(_BoundedResponse, seen=self._saw)  # type: ignore[assignment]
+
+    def _saw(self, status: int) -> None:
+        self.status = status
 
     def connect(self) -> None:
         raw = _connect(self._candidates, self._end)
@@ -310,11 +373,18 @@ def post_json(
     *,
     headers: Mapping[str, str] | None = None,
     timeout: float = 60.0,
+    end: float | None = None,
     tls: ssl.SSLContext | None = None,
+    sending: Callable[[float], AbstractContextManager[object]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
-    address it resolves to is not allowed, and Unavailable when the exchange fails."""
-    end = time.monotonic() + timeout
+    address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
+    (its headers end at end of file, or it has neither Content-Length nor chunked encoding and is not a 204: ADR-031
+    point 4). The exchange ends at `end`, the caller's monotonic deadline, if given, so time spent before this call
+    does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
+    before anything is written, and left once the request is written, before the reply is read; whatever it raises on
+    entry (Refused, say) ends the call with nothing sent."""
+    end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
         raise Refused("bad_header")
@@ -332,33 +402,46 @@ def post_json(
         conn.connect()
     except OSError:  # TimeoutError and ssl errors included; nothing has been written
         conn.close()
-        raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed") from None
+        raise Unavailable("timed_out" if time.monotonic() >= end else "connection_failed", sent=False) from None
     deadline = _Deadline(conn, end)
+    writing = False
     try:
         with deadline:
-            if deadline.passed():  # checked right before anything is written
-                raise TimeoutError("timed out before anything was written")
-            conn.request(
-                "POST",
-                request_path,
-                body=body,
-                headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
-            )
+            with sending(end) if sending is not None else contextlib.nullcontext():
+                if deadline.passed():  # checked right before anything is written
+                    raise TimeoutError("timed out before anything was written")
+                writing = True
+                conn.request(
+                    "POST",
+                    request_path,
+                    body=body,
+                    headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
+                )
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
-                data = _read_capped(response)
-                status, missing = response.status, response.length
+                # A reply with neither Content-Length nor chunked encoding ends where the connection does, so one cut
+                # off cannot be told from a complete one (a 204 has a length of 0 by definition).
+                framed = response.chunked or response.length is not None
+                bounded = cast(_BoundedResponse, response)
+                # headers cut off: no body is read, as a body framed by them (chunked, say) would only fail differently
+                data = b"" if bounded.cut_off() else _read_capped(response)
+                missing = response.length
+                cut = bounded.cut_off()
     except _ReplyTooLarge:
-        raise Unavailable("timed_out" if deadline.passed() else "reply_too_large") from None
+        reason = "timed_out" if deadline.passed() else "reply_too_large"
+        raise Unavailable(reason, sent=writing, status=conn.status) from None
     except (OSError, http.client.HTTPException):
-        raise Unavailable("timed_out" if deadline.passed() else "connection_failed") from None
+        reason = "timed_out" if deadline.passed() else "connection_failed"
+        raise Unavailable(reason, sent=writing, status=conn.status) from None
     finally:
         conn.close()
     if deadline.passed():  # a reply that arrived after the deadline is not taken
-        raise Unavailable("timed_out")
+        raise Unavailable("timed_out", sent=True, status=response.status)
     if len(data) > MAX_REPLY:
-        raise Unavailable("reply_too_large")
-    if missing:  # bytes the Content-Length announced that never came
-        raise Unavailable("incomplete_reply")
-    return Reply(status, data)
+        raise Unavailable("reply_too_large", sent=True, status=response.status)
+    if missing or cut:  # bytes the Content-Length announced that never came; headers or a chunked trailer cut off
+        raise Unavailable("incomplete_reply", sent=True, status=response.status)
+    if not framed:
+        raise Unavailable("unframed_reply", sent=True, status=response.status)
+    return Reply(response.status, data)

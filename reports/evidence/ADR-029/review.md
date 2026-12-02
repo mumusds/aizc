@@ -137,3 +137,14 @@
 - `approvals.py`：退出码 0，merge_to_main 为 true；`checkpoint.py`：退出码 0，continue
 
 各次高、中级条数：第 1–3 轮 4、5、5；收口复核 5、2、1、2、0。最后两次的意见都只在新用例上。
+
+## 用例里读 /proc 的竞态（分支 `agent/adr029-proc-race`）
+
+PR #22 的 CI（运行 46745464265）G0 失败在 `test_post_session_git_queries_stop_within_a_poll_when_stopped`：`gone()` 打开 `/proc/<pid>/stat` 之后进程被回收，读取返回 ESRCH（`ProcessLookupError`），没有算作已退出。同样的读法还有 `process_gone()` 与假检查点的探针。修复（`714d04e`）：三处都把 ESRCH 当作已退出。修复前把读 `/proc` 换成抛 ESRCH，两个辅助函数都抛出异常；修复后都返回 True。docs 档 537 个用例通过，失败的用例连跑 20 次都通过。
+
+### 第 1 轮：通过
+
+- 审核的提交：`cfde1ba...714d04e`，强度 xhigh
+- 结论：pass；高 0、中 0、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261201T211213Z-r1.5VtxiN/review.json`，SHA-256 `80833a8b914039d21d692a9327ce578560bf8e4a58b16e48063bdad3b8b12d09`
+- 后续待办：`gone()` 按第一个 `) ` 切分，并把解析出错（`IndexError`）当作已退出；以后复用到名称里带 `) Z` 的进程可能误判。现在只用于 `sleep` 子进程，以后要复用时改成从最后一个 `)` 之后取状态，格式不对就直接失败。

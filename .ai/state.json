@@ -1,17 +1,18 @@
 {
   "schema_version": "2.0",
   "spec_version": "2.1",
-  "phase": "M0",
-  "current_task": "T018",
+  "phase": "M1",
+  "current_task": "T019",
   "status": "in_progress",
-  "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
+  "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
   "iteration": 2,
   "completed_tasks": [
     "T000",
+    "T018",
     "T025",
     "T032",
     "T062"
   ],
   "blockers": [],
-  "next_action": "第 3 片（agent/t018-outbound）合并后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py；refusal 现在要传 workspace_enabled 与 entry_enabled）。"
+  "next_action": "T019 第 1 片（agent/t019-jobs，任务表上的五种迁移与回收）收口复核通过，跑门禁后合并；第 2 片（agent/t019-worker，worker 循环、心跳、单步时限、进程外看门狗、kill -9 恢复）在审核中，合并第 1 片后把 main 合进去继续；T019 完成后做 T020、T054。"
 }

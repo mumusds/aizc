@@ -601,7 +601,7 @@
     "requirements": [
       "R018"
     ],
-    "status": "in_progress",
+    "status": "done",
     "acceptance": "每个资源有 ai_policy；默认值按类型取 contracts/enums.json；策略为 local_only 或 disabled 的内容在任何路径下都不会出现在发往第三方模型的请求里（用抓包式测试证明）。",
     "reads": [
       "docs/17_SECURITY_PRIVACY.md",
@@ -631,7 +631,7 @@
     "requirements": [
       "R019"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "任务表用 SKIP LOCKED 领取并带租约；杀掉 worker 后租约过期由其他 worker 接管；迟到的旧结果因租约令牌不符被拒；没有永远停在 running 的任务。",
     "reads": [
       "docs/16_BACKEND_JOBS.md"
