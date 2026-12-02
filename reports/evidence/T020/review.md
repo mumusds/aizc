@@ -83,3 +83,21 @@
 变异检验（受测提交 `bca3eae`）：26 处，不改入变异时退出码 0；26 处都抓到。日志 `reports/runtime/mutants-20261202T143402Z-t020a-r4/mutants.log`，SHA-256 `f1414056a1a83f9041ec739fd152c4138eea9994db53809e65db31d3ce5b42a3`。
 
 高、中级条数：3、2、1、1。
+
+### 第 1 片第 5 轮
+
+- 审核的提交：第 4 轮记录 `a7e3acd` 为止，重点是 `bca3eae`
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261202T143437Z-r5.0fMDne/review.json`，SHA-256 `8b6879ff04bc747c258b19d08779a5dad739516ea08ecfba50385b5535078f4c`。审核意见：`secret_in_plaintext` 已正确登记
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1b7b7c7`） |
+|---|---|---|---|---|
+| R5-01 | 中 | `ApiError` 构造后 `status`、`retryable` 是可写属性，调用方可以把 412 改成 200，违背“调用处不能换状态码” | 成立 | `code` 只读，`status` 与 `retryable` 每次从码表取；用例：改写三者都报 AttributeError，值不变 |
+
+后续待办：
+- 框架异常的 `http_error` 一律不可重试，503 却带着 `Retry-After`：顺手修了，框架的 429 与 5xx 记为可重试（与码表里这些状态的码一致），4xx 不可重试；用例核对 418、500、503。
+- `extra_forbidden`：同前。
+
+变异检验（受测提交 `1b7b7c7`）：29 处，不改入变异时退出码 0；29 处都抓到。日志 `reports/runtime/mutants-20261202T144417Z-t020a-r5/mutants.log`，SHA-256 `78ba6752d191e0bda89dfcfa456c90d78f37fd974eb29ccda019e20a98b1840a`。
+
+高、中级条数：3、2、1、1、1。第 3、4、5 轮都是 1 条，连续两轮没有减少，按规则停审；对本轮的修复做收口复核。
