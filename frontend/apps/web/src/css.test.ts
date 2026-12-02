@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import { cascade, last } from './contrast.testing.ts';
 import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
@@ -137,5 +138,20 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
         assert.doesNotMatch(value, /^(none|0)\b/, `${file} ${selector} hides the focus outline`);
       }
     }
+  }
+});
+
+test('a button answers the pointer: hovering changes how it looks, the primary one too (as in the prototype)', () => {
+  const entries = cascade(rules).filter(({ context }) => context === '');
+  const of = (selector: string) => entries.find((entry) => entry.selector === selector);
+  const look = (selector: string) => {
+    const entry = of(selector);
+    return JSON.stringify(
+      ['background', 'background-color', 'color', 'border-color', 'filter'].map((p) => entry && last(entry, p)),
+    );
+  };
+  for (const button of ['.btn', '.btn--primary']) {
+    assert.ok(of(`${button}:hover`), `${button} has no hover state`);
+    assert.notEqual(look(`${button}:hover`), look(button), `${button} looks the same under the pointer`);
   }
 });
