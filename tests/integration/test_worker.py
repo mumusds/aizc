@@ -227,6 +227,16 @@ def test_a_handler_past_its_step_time_ends_the_worker_and_the_job_goes_back(
     assert state_of(live_db, job_id) == ("retry_wait", 1)
 
 
+def test_a_write_back_past_the_step_time_ends_the_worker(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    job_id = put(engine, workspace, "gated_write")  # the write-back waits for a gate nobody opens
+    with running(live_db, gates, lease=6, step=1) as proc:
+        assert proc.proc.wait(timeout=5) == worker.EXIT_STUCK  # the step time covers the write-back too
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)  # until its lease runs out
+
+
 def test_a_renewal_stuck_on_the_row_does_not_delay_the_step_time(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
 ) -> None:
