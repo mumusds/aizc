@@ -231,7 +231,8 @@ def test_the_workspace_mode_decides_which_inherited_content_may_go_remote(
     settings(live_db, account, remote="explicit_per_resource")
     assert refused(engine, config, carrying(document)) == "policy_forbids_remote"
     assert len(remote.requests) == 3
-    assert (bodies(remote).count(mark[article]), bodies(remote).count(mark[document])) == (2, 1)
+    sent = [json.loads(body)["messages"][0]["content"] for _, body in remote.requests]
+    assert sent == [mark[article], mark[article], mark[document]]
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "policy_forbids_remote"), ("succeeded", None),
         ("succeeded", None), ("failed", "policy_forbids_remote"),
@@ -283,7 +284,8 @@ def test_an_inherited_policy_follows_the_strictest_member_whoever_sends(
     assert len(remote.requests) == 1
     assert send(engine, config, by_owner(second, to_remote, other_article), timeout=5).status == 200
     assert len(remote.requests) == 2
-    assert f"MARK-{document}" not in bodies(remote)
+    sent = [json.loads(body)["messages"][0]["content"] for _, body in remote.requests]
+    assert sent == [f"MARK-{article}", f"MARK-{other_article}"] and f"MARK-{document}" not in bodies(remote)
     assert [(state, result.get("error")) for state, result in runs(live_db, first)] == [
         ("succeeded", None), ("failed", "policy_forbids_remote"),
     ]  # fmt: skip
