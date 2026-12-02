@@ -28,14 +28,31 @@ for (const theme of ['light', 'dark'] as const) {
   });
 }
 
-test('a page that differs from its baseline fails the comparison', async ({ page }) => {
-  const [width, height] = auth?.viewport ?? [0, 0];
-  await page.setViewportSize({ width, height });
-  await page.goto(`${DESIGN}/${auth?.file}?theme=dark&lang=zh&fresh=1#${auth?.route}`);
-  await expect(page.locator('form')).toBeVisible();
-  // The dark page against the light baseline: far more than 2% of the pixels differ, and the comparison says so (not
-  // a missing baseline, which also fails).
-  await expect(expect(page).toHaveScreenshot(['light', `${auth?.id}.png`], { timeout: 2_000 })).rejects.toThrow(
-    /pixels \(ratio [\d.]+ of all image pixels\) are different/,
-  );
-});
+// The threshold is 2% of the pixels: a block over 1% of the page still passes, one over 3% fails, and on the
+// pixels, not on a missing baseline. (The prototype itself differs from its baseline by about 0.2% here.)
+for (const [share, passes] of [
+  [0.01, true],
+  [0.03, false],
+] as const) {
+  test(`a page with ${share * 100}% of its pixels changed ${passes ? 'passes' : 'fails'}`, async ({ page }) => {
+    const [width, height] = auth?.viewport ?? [0, 0];
+    await page.setViewportSize({ width, height });
+    await page.goto(`${DESIGN}/${auth?.file}?theme=light&lang=zh&fresh=1#${auth?.route}`);
+    await expect(page.locator('form')).toBeVisible();
+    const side = Math.sqrt(width * height * share);
+    await page.evaluate((size) => {
+      const block = document.body.appendChild(document.createElement('div'));
+      Object.assign(block.style, {
+        position: 'fixed',
+        top: '0',
+        right: '0',
+        width: `${size * 1.6}px`,
+        height: `${size / 1.6}px`,
+        background: 'rgb(255 0 0)',
+      });
+    }, side);
+    const comparison = expect(page).toHaveScreenshot(['light', `${auth?.id}.png`], { timeout: 2_000 });
+    if (passes) await comparison;
+    else await expect(comparison).rejects.toThrow(/pixels \(ratio [\d.]+ of all image pixels\) are different/);
+  });
+}
