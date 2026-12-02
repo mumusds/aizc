@@ -48,3 +48,22 @@
 变异检验（受测提交 `ac0dcd4`）：5 处（Python 与 TypeScript 各：任何字符都参与匹配；只去开头的空白；生成的注册表与合同不一致；按源码目录找注册表），全部抓到。日志 `reports/runtime/mutants-20261202T232755Z-t038a-r2/mutants.log`，SHA-256 `bb821db1f91af13f737232a8b1e0c4c0dd64392b074615ed373069c781b55f5a`。
 
 高、中级条数：4、4。第 2 轮没有比第 1 轮少；若第 3 轮仍不少于 4，按规则停审。
+
+## 第 3 轮
+
+- 审核的提交：`f25e41e...c2b3c29`，重点是 `ac0dcd4`
+- 结论：changes_requested；高 1、中 2、低 1；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261202T232803Z-r3.uAhrwU/review.json`（主工作区也存了一份），SHA-256 `bcc80a6be107a2e00234cbdb242ff8f258e40b7685c998eab8e75810ead3c329`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`00e4e10`） |
+|---|---|---|---|---|
+| R3-01 | 高 | 归一化之前按字符范围过滤，漏掉了合法的情形：`ⓙ` 的 NFKC 就是加密的别名 `j`，两端却都当成未知命令（原型解析为加密） | 成立（第 2 轮的修法把规则改窄了） | 去掉字符范围的限制，改为把 NFKC 固定在一个 Unicode 版本上：`backend/app/command_fold.json` 由 API 用 Python 3.12 的数据（Unicode 15.0，项目固定的版本）一次写出，内容是 NFKC 结果全由键的字符（ASCII 字母数字与中日韩统一表意文字）组成的每个字符及其结果，共 2410 条；两端都按这份文件折叠，再把 ASCII 字母转小写，不用各自运行时的归一化。不在表里的字符折叠不成键里的字符，原样保留，与按 NFKC 判断的结果相同。用例（两端）：`/ⓙ 会议纪要` 与 `/j 会议纪要` 结果相同；U+A7F1（Unicode 17 起才归一为 s）不调出命令；康熙部首“⾏”折成“行”，`排⾏` 是排行。Python 的用例还核对这份文件就是当前 Python 算出的表（换了 Unicode 版本就失败，按注释重新写出） |
+| R3-02 | 中 | 网页构建只用已提交的生成文件，合同改了别名，单独构建网页仍是旧值 | 成立 | 网页工作区加 `prebuild`：构建前先从合同重新生成 `registry.generated.ts`。核对：临时给 `/回顾` 加一个别名，构建以后生成文件里有它；随后还原合同与生成文件 |
+| R3-03 | 中 | lint 对 `frontend/**/*.generated.ts` 一概豁免文案检查，别的生成文件也能放进界面文案 | 成立 | 只豁免 `frontend/packages/command-core/src/registry.generated.ts` 这一个有用例逐字核对的文件。lint 用例：这个文件放行，别处同名、别的 `.generated.ts` 照样拒绝 |
+| R3-04 | 低 | 网页端的模式用例里，长度比较恒真 | 成立 | 改为核对导入命令的模式是 `import`、模式里有加密的 `secret`；编译期的 `InputMode` 检查保留 |
+
+后续待办：（一）步骤要求“原样返回注册表”，接口按 OpenAPI 的封闭模式投影；调用方要 `empty_action` 等字段，先按 ADR 流程改合同（报告里提出）。（二）以后的打包任务要一并核对迁移 SQL 与命令注册表都进了分发产物。
+
+变异检验（受测提交 `00e4e10`）：6 处（Python：不按表折叠、不转小写；TypeScript：不按表折叠、改用运行时的 NFKC；表与当前 Python 算出的不一致；lint 豁免全部生成文件），全部抓到（“运行时的 NFKC”由 U+A7F1 的用例抓到：Node 26 带的是 Unicode 17）。日志 `reports/runtime/mutants-20261202T233503Z-t038a-r3/mutants.log`，SHA-256 `c48460a08a10c84ffcbc7f5c043f0e95900ab9ece7c352bd8e2e99fda2fc0a2b`。
+
+高、中级条数：4、4、3。
