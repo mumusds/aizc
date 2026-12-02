@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import psycopg
 import pytest
@@ -161,13 +161,16 @@ def app(live_config: AppConfig) -> Iterator[FastAPI]:
 
 
 def repeatable_read_by_default(url: str) -> str:
-    """The URL with REPEATABLE READ as its sessions' default, added to any options it already sets."""
+    """The URL with REPEATABLE READ as its sessions' default, added to any options it already sets.
+
+    Only percent escapes are decoded, as libpq does: a literal + stays a +. Other parameters keep their spelling.
+    """
     parts = urlsplit(url)
-    query = parse_qsl(parts.query, keep_blank_values=True)
-    given = " ".join(value for name, value in query if name == "options")
-    options = f"{given} -c default_transaction_isolation=repeatable\\ read".strip()
-    rest = [(name, value) for name, value in query if name != "options"]
-    return urlunsplit(parts._replace(query=urlencode([*rest, ("options", options)], quote_via=quote)))
+    items = [item for item in parts.query.split("&") if item]
+    given = [unquote(item.partition("=")[2]) for item in items if item.partition("=")[0] == "options"]
+    options = " ".join([*given, "-c default_transaction_isolation=repeatable\\ read"])
+    rest = [item for item in items if item.partition("=")[0] != "options"]
+    return urlunsplit(parts._replace(query="&".join([*rest, f"options={quote(options, safe='')}"])))
 
 
 @pytest.fixture
@@ -287,6 +290,10 @@ def test_one_key_used_by_two_operations_creates_a_record_in_each(
     reminder = post(client, headers, "/__test__/reminders", "shared-key", {"content": "call"})
     imported = post(client, headers, "/__test__/imports", "shared-key", {"root_label": "call"})
     assert reminder.json()["replayed"] is False and imported.json()["replayed"] is False
+    again = post(client, headers, "/__test__/imports", "shared-key", {"root_label": "call"})  # found in its own table
+    other = post(client, headers, "/__test__/imports", "shared-key", {"root_label": "write"})
+    assert again.json() == {"id": imported.json()["id"], "replayed": True}
+    assert other.status_code == 409
     assert count(live_db, "reminders", account.workspace_id) == 1
     assert count(live_db, "import_sessions", account.workspace_id) == 1
 
@@ -396,9 +403,10 @@ def test_every_engine_reads_committed_whatever_the_servers_default(rr_app: FastA
     with psycopg.connect(repeatable_read_by_default(live_db.app_url)) as raw:
         assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)  # the default took
     joiner = "&" if urlsplit(live_db.app_url).query else "?"
-    with_timeout = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234"
-    with psycopg.connect(repeatable_read_by_default(with_timeout)) as raw:  # options already there are kept
+    preset = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234%20-c%20TimeZone%3DEtc/GMT+8"
+    with psycopg.connect(repeatable_read_by_default(preset)) as raw:  # options already there are kept, + and all
         assert raw.execute("SHOW lock_timeout").fetchone() == ("1234ms",)
+        assert raw.execute("SHOW TimeZone").fetchone() == ("Etc/GMT+8",)
         assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
     for _ in range(2):  # a fresh connection, then the same one after the pool's reset
         with rr_app.state.engine.begin() as conn:
