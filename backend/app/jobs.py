@@ -85,6 +85,7 @@ class Writes:
 
 
 WriteBack = Callable[[Writes], None]
+BeforeCommit = Callable[[], None]  # a last check under the job's row lock; raising rolls the transaction back
 
 
 class LeaseLost(Exception):
@@ -429,21 +430,28 @@ def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime
     return expires
 
 
-def complete(engine: Engine, job: Claimed, write: WriteBack | None = None) -> None:
+def complete(
+    engine: Engine, job: Claimed, write: WriteBack | None = None, *, before_commit: BeforeCommit | None = None
+) -> None:
     """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost.
 
     The lease is checked before the writes run and again, under the row lock and on the database's current time, by
     the statement that marks the job succeeded: writes that take the job past its lease are rolled back with it.
+    `before_commit` runs after that statement, under the row lock; whatever it raises rolls everything back.
     """
     with _scoped(engine, job) as conn:
         _write_then(conn, job, write)
         _transition(conn, SUCCEED, _held(job))
+        if before_commit is not None:
+            before_commit()
 
 
-def fail(engine: Engine, job: Claimed, error_code: str, *, retryable: bool) -> str:
+def fail(
+    engine: Engine, job: Claimed, error_code: str, *, retryable: bool, before_commit: BeforeCommit | None = None
+) -> str:
     """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost.
 
-    The backoff counts from the database's current time when the failure is recorded.
+    The backoff counts from the database's current time when the failure is recorded. `before_commit` as in complete.
     """
     again = retryable and job.attempt < job.max_attempts
     params = {
@@ -455,16 +463,27 @@ def fail(engine: Engine, job: Claimed, error_code: str, *, retryable: bool) -> s
     }
     with _holding(engine, job) as conn:
         state: str = _transition(conn, FAIL, params)
+        if before_commit is not None:
+            before_commit()
     return state
 
 
-def block(engine: Engine, job: Claimed, error_code: str, write: WriteBack | None = None) -> None:
+def block(
+    engine: Engine,
+    job: Claimed,
+    error_code: str,
+    write: WriteBack | None = None,
+    *,
+    before_commit: BeforeCommit | None = None,
+) -> None:
     """Park the job outside the queue until whoever blocked it moves it back. Raises LeaseLost.
 
     `write` records what the job waits for (a connector request, for example) in the same transaction, so the
-    request exists exactly when the job is blocked on it.
+    request exists exactly when the job is blocked on it. `before_commit` as in complete.
     """
     code = _code(error_code)
     with _scoped(engine, job) as conn:
         _write_then(conn, job, write)
         _transition(conn, BLOCK, {**_held(job), "code": code})
+        if before_commit is not None:
+            before_commit()

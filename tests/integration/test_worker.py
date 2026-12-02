@@ -769,12 +769,15 @@ def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
     def unsafe(*_: object, **__: object) -> None:
         raise RuntimeRoleError("a new connection found a role that bypasses row-level security")
 
+    ran: list[bool] = []
+
     def told(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         lost.wait(5)
-        if where == "heartbeat-then-retry":  # no write-back of its own: only the check before writing stops it
+        if where == "heartbeat-then-retry":
             return worker.Retry("upstream_timeout")
 
         def write(conn: jobs.Writes) -> None:
+            ran.append(True)
             jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="unsafe")
 
         return worker.Done(write)
@@ -789,6 +792,81 @@ def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
         worker.cycle(engine, {"test_step": handler}, timedelta(seconds=1))
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)  # no write-back after it was found
+    assert ran == []  # not even run on a connection whose role is known to be unsafe
+
+
+def blocked_behind(live_db: LiveDatabase, holder_pid: int) -> None:
+    """Returns once some session waits for a lock the holder has; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with live_db.admin() as su:
+        while time.monotonic() < deadline:
+            waiting = su.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (holder_pid,)
+            ).fetchone()
+            if waiting and waiting[0] > 0:
+                return
+            time.sleep(0.02)
+    pytest.fail("nothing started waiting for the held lock")
+
+
+@pytest.mark.parametrize("outcome", ["done", "block"])
+def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write_back_back(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    lease = timedelta(seconds=30)  # no renewal while the test runs
+    job, claimed_at = claim_one(engine, workspace, lease)
+
+    def writes(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> None:
+            jobs.enqueue(conn, workspace, "test_mark", {"attempt": claimed.attempt}, dedupe_key="behind-the-lock")
+
+        return worker.Done(write) if outcome == "done" else worker.Block("awaiting_connector", write)
+
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            worker.run_job(engine, job, worker.Handler(writes), lease, claimed_at)
+        except BaseException as exc:
+            errors.append(exc)
+
+    with live_db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+        running_job = threading.Thread(target=run)
+        running_job.start()
+        blocked_behind(live_db, holder.info.backend_pid)  # the write-back waits for its final row lock
+        worker._Fatal.found.set()  # meanwhile the heartbeat's new connection found the role unsafe
+        holder.rollback()
+    running_job.join(10)
+    assert not running_job.is_alive() and errors == []
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)
+
+
+@pytest.mark.parametrize("pipe", ["full", "closed"])
+def test_the_stuck_exit_does_not_wait_on_the_watchdog_pipe(pipe: str) -> None:
+    script = """
+import os, sys, uuid
+from app import worker
+read, write = os.pipe()
+dog = worker.Watchdog.__new__(worker.Watchdog)  # its pipe only, no process
+dog._pipe = write
+if sys.argv[1] == "full":  # the watchdog stopped reading
+    os.set_blocking(write, False)
+    try:
+        while True:
+            os.write(write, b"x" * 65536)
+    except BlockingIOError:
+        pass
+    os.set_blocking(write, True)
+else:  # the watchdog is gone
+    os.close(read)
+worker.exit_stuck(dog, uuid.uuid4())
+"""
+    proc = subprocess.run([sys.executable, "-c", script, pipe], capture_output=True, timeout=10)
+    assert proc.returncode == worker.EXIT_STUCK, proc.stderr.decode()[-500:]
 
 
 def test_a_write_back_that_fails_after_the_role_was_found_unsafe_records_nothing(

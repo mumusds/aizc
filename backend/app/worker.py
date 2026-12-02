@@ -18,15 +18,16 @@ not hold a long lock). Every wait has a bound:
   timeouts for the handler and its write-back). When a deadline passes it kills the worker with SIGKILL, before it
   writes anything. It is a separate process, so a handler stuck in native code that holds the GIL, or a server that
   stopped answering an established connection, cannot keep it from acting. It also writes the stuck exit's note,
-  so the worker never waits on stderr to exit. The worker refuses to run as PID 1, which no process in its PID
+  so the worker never waits on stderr to exit; handing it the note never blocks either (a full or closed pipe
+  loses it). The worker refuses to run as PID 1, which no process in its PID
   namespace can kill: in a container it runs under an init (compose `init: true`).
 - The step time is fixed before the handler starts. A handler that comes back after it (native code holding the GIL
-  can delay everything else) has its result dropped, not written back, and the worker exits with EXIT_STUCK. A
-  write-back checks the step time again before its final statements and sets what is left as their statement
-  timeout; past it, the write-back is rolled back, and nothing more is recorded for the attempt. Known limit: the
-  timeout counts per statement, so the final statements together may run a little past the step time, and a COMMIT
-  sent after it (the writing thread ran late) still lands. Of those statements only the row lock can wait; the ones
-  after it hold the lock. What fences a job is its lease, which the final statement checks under that lock.
+  can delay everything else) has its result dropped, not written back, and the worker exits with EXIT_STUCK. Every
+  write-back (complete, fail, block) checks the step time again after its final statement, under the job's row
+  lock, right before COMMIT, and rolls back past it; nothing more is recorded for the attempt then. A handler's own
+  writes run before that with what is left of the step as their statement timeout. Known limit: the COMMIT itself
+  can still wait (a deferred constraint check behind a locked row, for one), holding the job's row lock meanwhile,
+  and lands once through. What fences a job is its lease, which the final statement checks under that lock.
 - Every transaction of the worker's database sessions ends after one lease (PostgreSQL 17 transaction_timeout,
   added to the options the connection string sets): a write-back, busy or paused, cannot keep the rows it locked
   for longer. Connecting gives up after CONNECT_TIMEOUT.
@@ -52,9 +53,7 @@ claim, after reaping, and waits for one between cycles: a stop request lets the 
 time, then the worker stops without claiming another. An unreachable database is waited out. A role that could
 bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat or the
 write-back. Once a thread has found it, no write-back of the running job goes through: one about to start is
-skipped, one under way is rolled back before its final statements, and its failure is not recorded. Known limit: a
-failure whose statement is already waiting for the job's row lock when the role is found may still be recorded;
-that statement changes only the job's own row, by id, workspace and lease token.
+skipped, one under way rolls back at its check before COMMIT (the same check as the step time's).
 """
 
 import logging
@@ -147,9 +146,12 @@ def _note(line: str) -> None:
 
 
 def exit_stuck(dog: "Watchdog", job_id: UUID) -> NoReturn:
-    """End the process with EXIT_STUCK now. The watchdog writes the note: stderr may block, even a regular file."""
-    dog.note(f"ERROR {log.name} job {job_id} overran its step time; exiting so that a fresh worker takes over")
-    os._exit(EXIT_STUCK)
+    """End the process with EXIT_STUCK now, whatever handing over the note raises. The watchdog writes the note:
+    stderr may block, even a regular file."""
+    try:
+        dog.note(f"ERROR {log.name} job {job_id} overran its step time; exiting so that a fresh worker takes over")
+    finally:
+        os._exit(EXIT_STUCK)
 
 
 def worker_engine(database_url: str, lease: timedelta) -> Engine:
@@ -192,7 +194,9 @@ class Watchdog:
             os.write(self._pipe, b"disarm\n")
 
     def note(self, line: str) -> None:
-        """Have the watchdog write one line to stderr (it reads the pipe all the time, so this does not block)."""
+        """Have the watchdog write one line to stderr. On the way out only: it leaves the pipe non-blocking, so a full
+        pipe raises instead of waiting (as does a closed one)."""
+        os.set_blocking(self._pipe, False)
         os.write(self._pipe, f"note {line}\n".encode())
 
 
@@ -294,48 +298,55 @@ def _workspaces(engine: Engine) -> list[UUID]:
 
 
 def _within(write: jobs.WriteBack | None, deadline: float) -> jobs.WriteBack:
-    """The handler's write-back, then the checks before the final statements, which get what is left of the step."""
+    """The handler's write-back under what is left of the step as its statement timeout, the final ones too."""
 
     def bounded(conn: jobs.Writes) -> Any:
+        left_ms = int((deadline - time.monotonic()) * 1000)
+        if left_ms <= 0:  # 0 would mean no timeout at all
+            raise _PastStep
+        conn.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(left_ms)})
         if write is not None:
             written = cast(Callable[[jobs.Writes], object], write)(conn)
             if written is not None:  # a coroutine, generator or context manager: jobs refuses it and rolls back
                 return written
-        if _Fatal.found.is_set():
-            raise RuntimeRoleError("found by a worker thread")
-        left_ms = int((deadline - time.monotonic()) * 1000)
-        if left_ms <= 0:
-            raise _PastStep
-        conn.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(left_ms)})
 
     return bounded
+
+
+def _before_commit(deadline: float) -> jobs.BeforeCommit:
+    """The last check of every write-back, under the job's row lock: no unsafe role found, the step time not past."""
+
+    def check() -> None:
+        if _Fatal.found.is_set():
+            raise RuntimeRoleError("found by a worker thread")
+        if time.monotonic() > deadline:
+            raise _PastStep
+
+    return check
 
 
 def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float) -> None:
     if _Fatal.found.is_set():
         log.info("job %s: the database role is unsafe, result dropped", job.id)
         return
+    last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
     try:
         try:
             if isinstance(outcome, Exception):
                 raise outcome
             if isinstance(outcome, Done):
-                jobs.complete(engine, job, _within(outcome.write, deadline))
+                jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
             elif isinstance(outcome, Retry):
-                jobs.fail(engine, job, outcome.code, retryable=True)
+                jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last)
             elif isinstance(outcome, Fail):
-                jobs.fail(engine, job, outcome.code, retryable=False)
+                jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
             else:
-                jobs.block(engine, job, outcome.code, _within(outcome.write, deadline))
+                jobs.block(engine, job, outcome.code, _within(outcome.write, deadline), before_commit=last)
         except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
             raise
         except Exception as exc:  # the handler, or its write-back (rolled back), or the database: record it if we can
-            if _Fatal.found.is_set():
-                raise RuntimeRoleError("found by a worker thread") from exc
-            if time.monotonic() >= deadline:
-                raise _PastStep from exc  # e.g. cancelled by the statement timeout: nothing more after the step
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
-            jobs.fail(engine, job, HANDLER_ERROR, retryable=True)
+            jobs.fail(engine, job, HANDLER_ERROR, retryable=True, before_commit=last)
     except _PastStep:
         log.warning("job %s: write-back past its step time, rolled back", job.id)
     except jobs.LeaseLost:
