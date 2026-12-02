@@ -7,6 +7,7 @@ validate every response body against the contract.
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     AfterValidator,
@@ -16,7 +17,9 @@ from pydantic import (
     Field,
     StrictBool,
     StrictFloat,
+    StrictInt,
     field_validator,
+    model_validator,
 )
 
 Scope = Literal[
@@ -206,3 +209,69 @@ class AISettingsWrite(Body):
     output_locale: OutputLocale
     routing: Routing
     providers: list[AIProviderWrite] = Field(max_length=20)
+
+
+# ---------------------------------------------------------------- personal preferences (R054)
+
+Locale = Literal["zh-CN", "en"]
+ResourceType = Literal["project", "article", "website", "document", "note", "image", "secret"]
+PreferencePolicy = Literal["disabled", "local_only", "remote_allowed"]
+
+
+def _iana_zone(name: str) -> str:
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError("not an IANA time zone") from None
+    return name
+
+
+def _secret_stays_disabled(policies: dict[ResourceType, PreferencePolicy]) -> dict[ResourceType, PreferencePolicy]:
+    if policies.get("secret", "disabled") != "disabled":
+        raise ValueError("secret is always disabled")
+    return policies
+
+
+TimeZone = Annotated[str, Field(min_length=1, max_length=64), AfterValidator(_iana_zone)]
+DefaultPolicies = Annotated[dict[ResourceType, PreferencePolicy], AfterValidator(_secret_stays_disabled)]
+
+
+class Appearance(Body):
+    """Every key is optional; a key not given is not stored, and the interface uses its own default."""
+
+    theme: Literal["system", "light", "dark"] = "system"
+    reader_font_size: Annotated[StrictInt, Field(ge=14, le=24)] = 16
+    list_density: Literal["comfortable", "compact"] = "comfortable"
+
+
+class Preferences(Body):
+    locale: Locale
+    timezone: str = Field(min_length=1, max_length=64)
+    auto_encrypt_weak: Literal["encrypt", "prompt"]
+    short_text_enter: Literal["search", "memo"]
+    live_search_guard: bool
+    ai_output_locale: OutputLocale
+    appearance: Appearance
+    default_ai_policy: dict[ResourceType, PreferencePolicy]
+
+
+class PreferencesWrite(Body):
+    """A partial write: each field given replaces the stored one, a field not given is kept (at least one is given).
+
+    The defaults below only make the fields optional; what is written is the set of fields the request gave.
+    """
+
+    locale: Locale = "zh-CN"
+    timezone: TimeZone = "UTC"
+    auto_encrypt_weak: Literal["encrypt", "prompt"] = "encrypt"
+    short_text_enter: Literal["search", "memo"] = "search"
+    live_search_guard: StrictBool = True
+    ai_output_locale: OutputLocale = None
+    appearance: Appearance = Field(default_factory=Appearance)
+    default_ai_policy: DefaultPolicies = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _at_least_one(self) -> "PreferencesWrite":
+        if not self.model_fields_set:
+            raise ValueError("at least one preference")
+        return self

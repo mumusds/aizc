@@ -15,7 +15,7 @@ from app.main import create_app
 from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
-SERVED = ("R025", "R018")  # requirements whose operations are implemented so far
+SERVED = ("R025", "R018", "R054")  # requirements whose operations are implemented so far
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -34,6 +34,8 @@ MODELS: dict[str, type[BaseModel]] = {
         "AISettingsWrite",
         "AIProvider",
         "AIProviderWrite",
+        "Preferences",
+        "PreferencesWrite",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
