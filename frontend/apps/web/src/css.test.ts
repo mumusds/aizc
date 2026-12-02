@@ -33,7 +33,8 @@ const COLOURLESS = new Set([
 const SCALED =
   /^((padding|margin|inset)(-[a-z-]+)?|(row-|column-)?gap|font(-size)?|border(-[a-z-]+)?-radius|letter-spacing|text-indent)$/;
 const TIMED = /^(transition|animation)(-[a-z-]+)?$/;
-const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(px|rem|em|pt|pc|cm|mm|in|vh|vw|vmin|vmax|ch|ex|lh)\b/i;
+// Any number with a unit (px, rem, dvh, cqi …): only tokens, 0, auto and percentages are allowed here.
+const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(e[+-]?\d+)?[a-z]+\b/i;
 const OWN_TIME = /(^|[\s(,])(\d*\.)?\d+m?s\b/i;
 
 function problems(sheet: Rule[]): string[] {
@@ -73,6 +74,8 @@ test('the check sees through custom properties, logical properties and a last de
     '.a { border-left: 3px solid #1f3a6e; }',
     '.a { transition: opacity 120ms; }',
     '.a { --pause: 0.2s; }',
+    '.field { padding: 2dvh; }',
+    '.field { margin: 1cqi 0; }',
   ]) {
     assert.notDeepEqual(sample(css), [], css);
   }

@@ -27,3 +27,12 @@ test('on touch screens buttons and inputs are at least 44px high, and a button a
   assert.ok(coarse, 'no touch-screen size for buttons and inputs');
   assert.ok(size(coarse[1] ?? '') >= 44 && size(coarse[2] ?? '') >= 44, `${coarse[1]}, ${coarse[2]}`);
 });
+
+test('on touch screens the status bar is a touch target high, so a button in it is not cut', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const bar = /@media \(any-pointer: coarse\) \{\s*:root \{\s*--statusbar-h: var\(--([\w-]+)\);/.exec(ui);
+  assert.ok(bar, 'the status bar keeps its mouse height on touch screens');
+  const value = new RegExp(`--${bar[1]}:\\s*(\\d+)px`).exec(tokens);
+  assert.ok(Number(value?.[1]) >= 44, `--${bar[1]} is ${value?.[1]}px`);
+  assert.match(ui, /\.statusbar \{[^}]*height: var\(--statusbar-h\);/, 'the bar takes its height from --statusbar-h');
+});

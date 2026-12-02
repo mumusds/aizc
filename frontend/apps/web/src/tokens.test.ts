@@ -100,16 +100,21 @@ function pairsOf(sheet: Rule[]): Pair[] {
     const background = one(get(rule, 'background-color', 'background'));
     const outline = /var\(--[\w-]+\)/.exec(get(rule, 'outline', 'outline-color') ?? '')?.[0];
     const candidates: [string, string, number][] = [];
+    // The rules this one modifies (.btn for .btn:hover and .btn--primary:hover, .btn--primary for the latter too).
+    const bases = sheet.filter((base) =>
+      rule.selector
+        .split(',')
+        .some((part) =>
+          base.selector.split(',').some((b) => new RegExp(`^${escape(b.trim())}[-:.[]`).test(part.trim())),
+        ),
+    );
     if (text && background) candidates.push([text, background, 4.5]);
-    if (text && !background) for (const surface of SURFACES) candidates.push([text, surface, 4.5]);
+    if (text && !background) {
+      // Its own text colour on every surface, and on the background of each rule it modifies.
+      const under = bases.map((base) => one(get(base, 'background-color', 'background')));
+      for (const bg of [...SURFACES, ...under]) if (bg) candidates.push([text, bg, 4.5]);
+    }
     if (!text && background) {
-      const bases = sheet.filter((base) =>
-        rule.selector
-          .split(',')
-          .some((part) =>
-            base.selector.split(',').some((b) => new RegExp(`^${escape(b.trim())}[-:.[]`).test(part.trim())),
-          ),
-      );
       const inherited = bases.map((base) => one(get(base, 'color'))).filter((value) => value !== undefined);
       // With no rule of its own giving the text a colour, the text is the page's (input { color: inherit }).
       if (!inherited.length && !TEXTLESS.test(rule.selector)) inherited.push(pageText(sheet));
@@ -168,6 +173,35 @@ test('every colour pair the styles put text on passes AA in both themes, and so 
   assert.deepEqual(failures(pairs), []);
 });
 
+// An input or the command bar is found by its border when empty: the border must be drawn, not only coloured.
+function unbounded(sheet: Rule[]): string[] {
+  const found: string[] = [];
+  for (const rule of sheet.filter(({ selector }) => BOUNDED.test(selector))) {
+    for (const { property, value } of rule.declarations) {
+      if (/^border(-width|-style)?$/.test(property) && /^(none|hidden|0(px)?)\b/.test(value))
+        found.push(`${rule.selector} { ${property}: ${value} }`);
+    }
+    if (/^\.(input|cmd)$/.test(rule.selector)) {
+      const border = get(rule, 'border') ?? '';
+      if (!/(^|\s)(0?\.\d+|[1-9]\d*(\.\d+)?)px\b/.test(border) || !/\b(solid|dashed|dotted|double)\b/.test(border))
+        found.push(`${rule.selector} draws no border: ${border || 'none set'}`);
+    }
+  }
+  return found;
+}
+
+test('inputs and the command bar draw a border that can be seen', () => {
+  assert.deepEqual(unbounded(rules), []);
+  for (const css of [
+    '.input { border: 0 solid var(--text-3); }',
+    '.input { border: none; }',
+    '.input { border: 1px solid var(--text-3); } .input:hover { border-width: 0; }',
+    '.input { background: var(--bg-raised); }',
+  ]) {
+    assert.notDeepEqual(unbounded(rulesOf(css, 'sample.css')), [], css);
+  }
+});
+
 test('the contrast check reads the pairs from the styles themselves', () => {
   const sample = (css: string) => failures(pairsOf(rulesOf(css, 'sample.css')));
   for (const css of [
@@ -178,6 +212,7 @@ test('the contrast check reads the pairs from the styles themselves', () => {
     '.a { outline: 2px solid var(--line); }',
     'body { color: var(--text); } .input { background: var(--text); }', // inherited text on its own colour
     '.input { border: 1px solid var(--line-strong); background: var(--bg-raised); }', // an empty input fades away
+    '.btn--primary { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { color: var(--accent); }',
     '.a { color: var(--nowhere); }',
   ]) {
     assert.notDeepEqual(sample(css), [], css);
