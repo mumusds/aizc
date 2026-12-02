@@ -13,5 +13,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "第 3 片（agent/t018-outbound）合并后做出口集成（T018 第 5 片：单一出口、ai_runs 记录、ADR-028 第 7 条与 ADR-030 的出口验收，草稿在工作树 aizc-wt-egress 的未提交文件 backend/app/ai/egress.py；refusal 现在要传 workspace_enabled 与 entry_enabled）。"
+  "next_action": "ADR-031 已由人合并（PR #26，02a0c65）。合并第 5 片（PR #25）：main 已合进来，跑门禁、CI 通过后合并；人 2026-12-01 授权代理合并 PR #23（与 main 冲突，已合进 main 重跑门禁）；然后把 main 合进第 5b 片、开 PR、合并；最后写 T018 证据、把 T018 记为完成、做 M0 检查点。"
 }

@@ -1,0 +1,347 @@
+"""The single egress: every model call goes through `send` (docs/12 section 4; ADR-028 point 6).
+
+Business code never calls a model client, nor `outbound`, itself. Right before each send the egress reads the entry,
+the workspace's switches and the resources again and sends nothing unless `policy.refusal` lets the content go: the
+workspace's ai_settings.enabled for generation, the entry's own enabled, both switches for a remote entry, and the
+effective policy of every resource whose content the request carries, each of them a resource of this workspace
+(ADR-028 points 3, 4 and 6; docs/12 section 3). All of these are read by one statement, so the decision never pairs
+values that were never in force together. The decision is made when the call is recorded and made again, in full,
+once the connection is ready and right before anything is written, so a switch turned off while the name was looked
+up or the connection made still stops the request. That last decision locks the rows it rests on (FOR SHARE, in the
+order setAISettings locks them) and decides on the values those locks return, a missing row counting as off: the
+entry always; for generation also the workspace's settings row, the instance switch (remote generation only), the
+workspace row and the call's resources. It keeps them locked until the request is written, so a change to one of
+them (a switch turned off, a resource's own policy tightened) waits for that write and, once it has returned,
+nothing more is written on the old decision. Members' preferences and memberships are read in the same statement as
+the resources; their writers, which come with later tasks, take the workspace row FOR NO KEY UPDATE first and so are
+ordered the same way (ADR-031 point 2); both decisions run in READ COMMITTED, so a read after a lock sees what was
+committed before the lock came. If the database session holding the locks ends while the request is being written,
+the locks go with it and this ordering does not hold. Every wait of the call shares its one deadline: the database
+waits get what is left of it (lock_timeout, statement_timeout, set before each). A call whose entry could not be
+locked in time leaves no run, as a run must name its entry; once the entry and its workspace are held, a decision is
+always recorded: if writing the record times out (the resource's row held, say) or its resource was deleted
+meanwhile, it is written again without the resource and with no time limit, waiting at most for a lock on ai_runs
+itself. Waiting for a pooled connection is bounded by the engine's own pool_timeout, not by the call: before the run
+is recorded it ends the call with no run, at the last decision it is a refusal, and a write-back that fails leaves
+the run `running`, unless only the acknowledgement of its commit was lost (ADR-031 points 3 and 4). The call is
+copied when it is handed over: what was checked, hashed and sent is one body, whatever the caller does with its own
+objects meanwhile; a body that cannot be sent as UTF-8 JSON is refused before anything is decided, with no run.
+
+What is sent is bound to the entry, not chosen by the caller: the path is the one of the entry's role on the
+OpenAI-compatible interface (docs/12 section 2), so an embedding entry is never asked to generate, and the request's
+`model` is the entry's model name, so the model asked is the model approved and recorded. The adapters of T029 and
+T053 build provider-specific requests on this same binding.
+
+The last hop (`outbound`) then checks where the request may actually go, against the configuration the egress is
+given: a host entry only if it equals, in address, adapter, role and model name, one of the host_models the instance
+runs now (so a model the instance dropped gets nothing even while another answers at its address, ADR-030 point 2),
+inside host_networks; a remote entry only at public addresses; a connector entry never, as its requests go through
+the connector request queue that T052 adds; no redirect followed.
+
+Each call to an entry of the workspace leaves one ai_runs row: `failed` with the reason when it is refused; otherwise
+`running` until the reply, then `succeeded` (a 2xx reply), `failed` (another status, even if its reply broke off; or
+nothing was written: refused, or the connection could not be made) or `unknown` (the request was being written or
+was written, and no usable 2xx reply came back: the model may have run). A row holds codes, the request's hash and
+the HTTP status, never the request or the reply.
+
+A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
+whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
+committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
+The transaction commits before the network call, and the last decision's locks end once the request is written, so
+no lock is held while a model answers.
+"""
+
+import hashlib
+import json
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+from app.ai import outbound, policy
+from app.config import AppConfig
+from app.db import set_context
+
+PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
+
+# The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
+# nothing but the key share of its resource.
+LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.workspace_id
+                WHERE p.workspace_id = :ws AND p.id = :id FOR KEY SHARE"""
+RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash, prompt_version,
+                                   model_version, state, result)
+                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
+                RETURNING id"""
+# The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
+SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
+ENTRY_FOR_SHARE = """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
+                     WHERE workspace_id = :ws AND id = :id FOR SHARE"""
+INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE"
+# Generation also holds the workspace row and the call's resources (ADR-031 point 2): a resource's own ai_policy is
+# ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
+# first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
+WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
+POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
+LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "23503"
+# Both decisions lock, then read: each statement must see what was committed before its lock came (ADR-031 point 2),
+# whatever the server's or role's default isolation is. The first statement of the transaction.
+READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+# Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
+READ_DECISION = f"""
+    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
+           COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
+           COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
+           (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
+           (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
+            FROM ({policy.READ_POLICIES}) r) AS resources
+    FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id
+    WHERE e.workspace_id = :ws AND e.id = :id"""  # noqa: S608
+
+
+class Blocked(Exception):
+    """Nothing was sent, or the call did not succeed. `reason` is a fixed code, the one its ai_runs row records."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Call:
+    workspace_id: UUID
+    user_id: UUID
+    provider_config_id: UUID
+    resource_ids: Sequence[UUID]  # every resource whose content is in the payload; none for synthetic text
+    purpose: str
+    prompt_version: str
+    payload: Mapping[str, Any]  # the request body for the entry's role; its `model` is the entry's model name
+
+
+def _request_hash(body: Mapping[str, Any]) -> str:
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _target(row: Any) -> outbound.Target:
+    return outbound.Target(row.location, row.base_url, row.provider_type, row.role, row.model_name)
+
+
+class _OutOfTime(Exception):
+    pass
+
+
+def _bound(conn: Connection, end: float) -> None:
+    """Gives the next statement what is left of the call's time; raises _OutOfTime when nothing is left."""
+    left = end - time.monotonic()
+    if left <= 0:
+        raise _OutOfTime
+    conn.execute(
+        text("SELECT set_config('lock_timeout', :left, true), set_config('statement_timeout', :left, true)"),
+        {"left": f"{max(1, int(left * 1000))}ms"},
+    )
+
+
+def _sqlstate(exc: DBAPIError) -> str | None:
+    return getattr(exc.orig, "sqlstate", None)
+
+
+def _timed_out(exc: DBAPIError) -> bool:
+    return _sqlstate(exc) in (LOCK_NOT_AVAILABLE, QUERY_CANCELED)
+
+
+def _verdict(
+    call: Call, entry: Any, enabled: bool, remote_content_policy: str, allow_remote: Any, resources: Iterable[Any]
+) -> str | None:
+    """Why the call may not go to the entry, from the values read; None if it may."""
+    try:
+        contents = policy.effective_from_rows(resources, set(call.resource_ids))
+    except policy.ResourceNotFound:
+        return "resource_not_found"
+    return policy.refusal(
+        contents.values(),
+        location=entry.location,
+        role=entry.role,
+        remote_content_policy=remote_content_policy,
+        remote_providers_allowed=allow_remote is True,  # never set reads as false
+        workspace_enabled=enabled,
+        entry_enabled=entry.enabled,
+    )
+
+
+def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
+    """The entry (None if the workspace has no such entry) and why the call may not go (None if it may)."""
+    params = {"ws": call.workspace_id, "id": call.provider_config_id, "ids": list(set(call.resource_ids))}
+    row = conn.execute(text(READ_DECISION), params).one_or_none()
+    if row is None:
+        return None, "entry_not_found"
+    resources = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
+    return row, _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources)
+
+
+def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
+    """Decides and records the call in one transaction; returns its ai_runs id, where it goes and the body."""
+    try:
+        return _decide_and_record(engine, call, end)
+    except (_OutOfTime, PoolTimeout):
+        raise Blocked("timed_out") from None
+    except DBAPIError as exc:
+        if not _timed_out(exc):
+            raise
+        raise Blocked("timed_out") from None  # the entry could not be read or referenced in time: no run
+
+
+def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
+    with engine.begin() as conn:
+        conn.execute(text(READ_COMMITTED))
+        set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+        _bound(conn, end)
+        conn.execute(text(LOCK_ENTRY), {"ws": call.workspace_id, "id": call.provider_config_id})
+        _bound(conn, end)
+        entry, reason = _decision(conn, call)
+        if entry is None:
+            raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
+        body = {**call.payload, "model": entry.model_name}
+        run = {
+            "ws": call.workspace_id,
+            # the one resource of the call, if it has one and it is this workspace's
+            "resource": call.resource_ids[0]
+            if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
+            else None,
+            "entry": call.provider_config_id,
+            "purpose": call.purpose,
+            "hash": _request_hash(body),
+            "prompt": call.prompt_version,
+            "model": entry.model_name,
+            "state": "failed" if reason else "running",
+            "result": json.dumps({"error": reason} if reason else {}),
+        }
+        try:
+            with conn.begin_nested():
+                _bound(conn, end)
+                run_id: UUID = conn.execute(text(RECORD_RUN), run).scalar_one()
+        except (_OutOfTime, DBAPIError) as exc:
+            if isinstance(exc, DBAPIError) and not (_timed_out(exc) or _sqlstate(exc) == FOREIGN_KEY_VIOLATION):
+                raise
+            # The resource's key share did not come in time (its row is being deleted, say), or the resource was
+            # deleted once the decision had read it: the entry and the workspace are held, so the foreign key that
+            # failed is the resource's. The decision stands and is recorded without the resource; this waits only
+            # for a lock on ai_runs itself, which nothing but a migration takes (ADR-031 point 3).
+            conn.execute(
+                text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
+            )
+            run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
+    if reason is not None:
+        raise Blocked(reason)  # after the commit, so the failed row stays
+    return run_id, _target(entry), body
+
+
+def _decided_again(
+    engine: Engine, call: Call, target: outbound.Target
+) -> Callable[[float], AbstractContextManager[None]]:
+    """The last decision, right before anything is written, for the same model: on the values its locks return,
+    which stay locked while the request is written."""
+    generation, remote = target.role == "generation", target.location == "remote"
+    params = {"ws": call.workspace_id, "id": call.provider_config_id}
+
+    @contextmanager
+    def deciding(end: float) -> Iterator[None]:
+        with ExitStack() as held:
+            try:
+                conn = held.enter_context(engine.begin())  # a pooled connection not given in time is a refusal
+                conn.execute(text(READ_COMMITTED))
+                set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+                settings = allow_remote = None  # a row not locked counts as off
+                if generation:
+                    _bound(conn, end)
+                    settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
+                _bound(conn, end)
+                entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                if generation and remote:
+                    _bound(conn, end)
+                    allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
+                ids = {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
+                if generation:
+                    _bound(conn, end)
+                    conn.execute(text(WORKSPACE_FOR_SHARE), params)
+                _bound(conn, end)
+                resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_POLICIES), ids).all()
+            except (_OutOfTime, PoolTimeout):
+                raise outbound.Refused("timed_out") from None
+            except DBAPIError as exc:
+                if not _timed_out(exc):
+                    raise
+                raise outbound.Refused("timed_out") from None
+            if entry is None:
+                reason: str | None = "entry_not_found"
+            elif _target(entry) != target:
+                reason = "entry_changed"
+            else:
+                enabled, policy_name = (
+                    (settings.enabled, settings.remote_content_policy) if settings else (False, "disabled")
+                )
+                rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
+                reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
+            if reason is not None:
+                raise outbound.Refused(reason)
+            yield  # the request is written here, under the locks
+
+    return deciding
+
+
+def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any]) -> None:
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+        conn.execute(
+            text(
+                """UPDATE ai_runs SET state = :state, result = CAST(:result AS jsonb)
+                   WHERE id = :id AND workspace_id = :ws"""
+            ),
+            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id},
+        )
+
+
+def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
+    """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
+    end = time.monotonic() + timeout  # one deadline for every wait of the call
+    # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
+    # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
+    # resources are taken before and after the body is copied as a further check, which finds a change still in place
+    # at the second look, not one already undone; a body that cannot be sent as UTF-8 JSON is refused before deciding.
+    resource_ids = tuple(call.resource_ids)
+    try:
+        payload = json.loads(json.dumps(call.payload, allow_nan=False))
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError):  # not JSON, NaN or infinity, a lone surrogate (UnicodeEncodeError)
+        raise Blocked("bad_payload") from None
+    if tuple(call.resource_ids) != resource_ids:
+        raise Blocked("call_changed")
+    call = replace(call, resource_ids=resource_ids, payload=payload)
+    run_id, target, body = _prepare(engine, call, end)
+    try:
+        reply = outbound.post_json(
+            config, target, PATHS[target.role], body, end=end,
+            sending=_decided_again(engine, call, target),
+        )  # fmt: skip
+    except outbound.Refused as exc:
+        _finish(engine, call, run_id, "failed", {"error": exc.reason})
+        raise Blocked(exc.reason) from None
+    except outbound.Unavailable as exc:
+        if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
+            _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
+            raise Blocked("http_status") from None
+        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason})
+        raise Blocked(exc.reason) from None
+    except BaseException:
+        _finish(engine, call, run_id, "unknown", {"error": "interrupted"})
+        raise
+    if not 200 <= reply.status < 300:  # a redirect included: it is never followed
+        _finish(engine, call, run_id, "failed", {"error": "http_status", "status": reply.status})
+        raise Blocked("http_status")
+    _finish(engine, call, run_id, "succeeded", {"status": reply.status})
+    return reply
