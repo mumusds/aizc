@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-01T20:59:07Z",
+  "created_at": "2026-12-02T01:27:14Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14384334,
+  "total_bytes": 14399827,
   "files": [
     {
       "path": ".gitignore",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 9872,
-      "sha256": "86337fa589cf1784b70b9fa73309341430d981a3efec543d070b32c838a8fd47"
+      "bytes": 10454,
+      "sha256": "5c6220b0aa7932270d684ec85a30c68611cbb4dd5f9ca161c90d04361f462ce1"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 113246,
-      "sha256": "001128f1a9334539d31df3dfab6293af884b2f68ba3f94c31e548b8ea2485dc3"
+      "bytes": 127503,
+      "sha256": "668adac70050bf186bb5833ed99695b8a61a3a361085ebbd960c676effddf2fb"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 17471,
-      "sha256": "51c6b007b47848da9f80fd8b9a64e5ead3c2761facd0b136755108dfc4cf8b68"
+      "bytes": 18125,
+      "sha256": "bab6b878bebe8d0a43e4db82bf61baead7721377078b436cbc660e99918e5581"
     },
     {
       "path": "docs/30_SOURCES.md",
