@@ -11,6 +11,26 @@ interface Layer {
 const open: Layer[] = [];
 const madeInert = new Set<Element>();
 let watcher: MutationObserver | null = null;
+// Closed dialogs' shades, and where focus went (or would have gone) when each closed. Focus that was inside a dialog
+// since closed belongs where that dialog's went: a dialog closed below another, or replaced by another in one update
+// (the new one first renders, and notes the focus, while the old one is still on the page).
+const closedBack = new WeakMap<Element, HTMLElement | null>();
+
+/** Where focus can go back to: `back` itself, or, while it sits in a closed dialog, where that dialog's focus went. */
+function resolve(back: HTMLElement | null): HTMLElement | null {
+  let target = back;
+  // Each step goes to a focus noted before the dialog it was in opened, so the steps end; the bound only guards.
+  for (let step = 0; target && step < 64; step += 1) {
+    let shade: Element | null = target;
+    while (shade && !closedBack.has(shade)) shade = shade.parentElement;
+    if (!shade) return target;
+    target = closedBack.get(shade) ?? null;
+  }
+  return target;
+}
+
+/** True while `shade` is the top dialog: the live one, which takes the keys. */
+export const isTop = (shade: Element) => open[open.length - 1]?.shade === shade;
 
 function settle() {
   const top = open[open.length - 1]?.shade;
@@ -31,7 +51,7 @@ export function openModal(shade: Element, back: HTMLElement | null) {
     watcher = new MutationObserver(settle);
     watcher.observe(document.body, { childList: true, subtree: true, attributeFilter: ['inert'] });
   }
-  open.push({ shade, back });
+  open.push({ shade, back: resolve(back) });
   settle();
 }
 
@@ -43,11 +63,8 @@ export function closeModal(shade: Element): HTMLElement | null {
   const index = open.findIndex((layer) => layer.shade === shade);
   if (index < 0) return null;
   const [closed] = open.splice(index, 1);
-  // A dialog above that would give focus back into this one gives it to where this one would have, so the button that
-  // opened the bottom dialog is still where focus ends when the rest close.
-  for (const layer of open.slice(index)) {
-    if (layer.back && shade.contains(layer.back)) layer.back = closed?.back ?? null;
-  }
+  const back = resolve(closed?.back ?? null);
+  closedBack.set(shade, back);
   if (madeInert.delete(shade)) shade.removeAttribute('inert');
   if (open.length > 0) {
     settle();
@@ -57,5 +74,5 @@ export function closeModal(shade: Element): HTMLElement | null {
     for (const element of madeInert) element.removeAttribute('inert');
     madeInert.clear();
   }
-  return index === open.length ? (closed?.back ?? null) : null;
+  return index === open.length ? back : null;
 }

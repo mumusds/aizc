@@ -449,6 +449,20 @@ body:has(.statusbar) {
 .cmd--hero .cmd__go {
   height: 34px;
 }
+/* Narrow screens, as the prototype at 760px: the key cap goes (the action keeps its words), and the home bar comes down
+   to the body size, so the field keeps its width beside the mode and the action. */
+@media (max-width: 760px) {
+  .cmd__go .kbd {
+    display: none;
+  }
+  .cmd--hero {
+    padding: var(--s-2);
+  }
+  .cmd--hero .cmd__input {
+    font-size: var(--fs-lg);
+    line-height: 24px;
+  }
+}
 .kbd {
   display: inline-block;
   min-width: 20px;

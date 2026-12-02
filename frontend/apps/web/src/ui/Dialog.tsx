@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useText } from '../I18nProvider.tsx';
 import { Button } from './Button.tsx';
 import { classes, composing } from './classes.ts';
-import { closeModal, openModal } from './modal.ts';
+import { closeModal, isTop, openModal } from './modal.ts';
 
 const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
@@ -70,6 +70,27 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
       closeModal(shade)?.focus();
     };
   }, [before]);
+  useEffect(() => {
+    // Focus can fall out of the dialog to the page's <body>, when the control that had it goes (a "remove" button that
+    // removes its own item). The keys then go to <body>, past the dialog's handler; the top dialog still takes them:
+    // Escape closes it, Tab brings focus back in at the start (Shift+Tab at the end).
+    const stray = (event: globalThis.KeyboardEvent) => {
+      const shade = box.current?.parentElement;
+      if (!box.current || !shade || !isTop(shade) || composing({ nativeEvent: event, keyCode: event.keyCode })) return;
+      if (event.target instanceof Node && box.current.contains(event.target)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        const items = reachable(box.current);
+        (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
+        if (!box.current.contains(document.activeElement)) box.current.focus();
+      }
+    };
+    document.addEventListener('keydown', stray);
+    return () => document.removeEventListener('keydown', stray);
+  }, [onClose]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // A dialog opened from this one is rendered elsewhere in the page, but its keys still bubble up here through
     // React: only keys from this dialog's own elements are this dialog's to handle.

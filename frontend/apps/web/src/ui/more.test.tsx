@@ -59,12 +59,13 @@ test('Enter submits, Shift+Enter does not, and while an input method composes no
   const { container } = await mount(<Bar />);
   const field = container.querySelector('textarea');
   assert.ok(field);
-  await press(field, { key: 'Enter', isComposing: true });
-  await press(field, { key: 'Enter', keyCode: 229 });
-  await press(field, { key: 'Enter', shiftKey: true });
-  await press(field, { key: 'a' });
+  // While composing, the input method keeps the key: the bar neither submits nor stops it.
+  assert.equal(await press(field, { key: 'Enter', isComposing: true }), true);
+  assert.equal(await press(field, { key: 'Enter', keyCode: 229 }), true);
+  assert.equal(await press(field, { key: 'Enter', shiftKey: true }), true, 'Shift+Enter makes a new line');
+  assert.equal(await press(field, { key: 'a' }), true);
   assert.equal(submitted, 0);
-  await press(field, { key: 'Enter' });
+  assert.equal(await press(field, { key: 'Enter' }), false, 'Enter submits instead of making a new line');
   assert.equal(submitted, 1);
   await act(async () => container.querySelector<HTMLButtonElement>('.cmd__go')?.click());
   assert.equal(submitted, 2);
@@ -249,6 +250,14 @@ test('the narrow layout and the toast button: rows fold their meta, a toast butt
   ]);
   assert.deepEqual(plain(narrow.find(({ selector }) => selector === '.row')?.declarations), [
     { property: 'grid-template-columns', value: 'auto minmax(0, 1fr)' },
+  ]);
+  // The command bar as the prototype has it at 760px: no key cap, and the home bar's field at the body size.
+  assert.deepEqual(plain(narrow.find(({ selector }) => selector === '.cmd__go .kbd')?.declarations), [
+    { property: 'display', value: 'none' },
+  ]);
+  assert.deepEqual(plain(narrow.find(({ selector }) => selector === '.cmd--hero .cmd__input')?.declarations), [
+    { property: 'font-size', value: 'var(--fs-lg)' },
+    { property: 'line-height', value: '24px' },
   ]);
   const toastButton = rules.find(({ selector }) => selector === '.toast .btn, .toast .btn:hover');
   assert.deepEqual(plain(toastButton?.declarations), [
@@ -654,5 +663,77 @@ test('a dialog wraps Tab in the order Tab visits: a positive tabindex comes firs
     'the browser moves back to the input',
   );
   assert.equal(await press(close as Element, { key: 'Tab' }), true, 'and on to OK');
+  await act(async () => root.unmount());
+});
+
+test('a dialog that replaces another in one update gives focus back to the button that opened the first', async () => {
+  const page = document.body.appendChild(document.createElement('button'));
+  page.focus();
+  let show: (which: 'a' | 'b' | null) => void = () => undefined;
+  function Pair() {
+    const [which, setWhich] = useState<'a' | 'b' | null>('a');
+    show = setWhich;
+    if (which === 'a') {
+      return (
+        <Dialog
+          key="a"
+          title="A"
+          onClose={() => setWhich(null)}
+          actions={<button onClick={() => setWhich('b')}>next</button>}
+        >
+          <p>A</p>
+        </Dialog>
+      );
+    }
+    if (which === 'b') {
+      return (
+        <Dialog key="b" title="B" onClose={() => setWhich(null)}>
+          <input data-testid="b" />
+        </Dialog>
+      );
+    }
+    return null;
+  }
+  const { root } = await mount(<Pair />);
+  const next = [...document.querySelectorAll('button')].find((b) => b.textContent === 'next');
+  next?.focus();
+  await act(async () => next?.click());
+  assert.equal(document.activeElement, document.querySelector('[data-testid="b"]'), 'B takes focus');
+  await act(async () => show(null));
+  assert.equal(document.activeElement, page, 'back to the button that opened A');
+  assert.equal(page.hasAttribute('inert'), false);
+  await act(async () => root.unmount());
+});
+
+test('when the control that had focus goes, the open dialog still takes Escape and Tab from the page', async () => {
+  let closed = 0;
+  function Removing() {
+    const [shown, setShown] = useState(true);
+    return (
+      <Dialog title="T" onClose={() => (closed += 1)}>
+        {shown && <button onClick={() => setShown(false)}>remove</button>}
+        <input data-testid="kept" />
+      </Dialog>
+    );
+  }
+  const { root } = await mount(<Removing />);
+  const remove = [...document.querySelectorAll('button')].find((b) => b.textContent === 'remove');
+  remove?.focus();
+  await act(async () => remove?.click());
+  assert.equal(remove?.isConnected, false);
+  const dialog = document.querySelector('[role="dialog"]');
+  const stray = document.activeElement ?? document.body;
+  assert.equal(dialog?.contains(stray), false, 'focus fell out of the dialog');
+  // Element comparisons go through assert.ok: a failing assert.equal would print the whole DOM.
+  assert.equal(await press(stray, { key: 'Tab' }), false);
+  assert.ok(document.activeElement === dialog?.querySelector('.dialog__head button'), 'Tab comes back in at the start');
+  (document.activeElement as HTMLElement | null)?.blur();
+  assert.equal(await press(document.activeElement ?? document.body, { key: 'Tab', shiftKey: true }), false);
+  assert.ok(document.activeElement === dialog?.querySelector('.dialog__actions button'), 'Shift+Tab, at the end');
+  (document.activeElement as HTMLElement | null)?.blur();
+  assert.equal(await press(document.activeElement ?? document.body, { key: 'Escape', isComposing: true }), true);
+  assert.equal(closed, 0, 'not while composing');
+  assert.equal(await press(document.activeElement ?? document.body, { key: 'Escape' }), false);
+  assert.equal(closed, 1);
   await act(async () => root.unmount());
 });
