@@ -340,6 +340,29 @@ def test_a_backoff_counts_from_when_the_failure_is_recorded(
     assert wait and wait[0] > jobs.backoff(1) - timedelta(seconds=1)
 
 
+@pytest.mark.parametrize("how", ["taken_over", "left_running"])
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_the_writer_is_not_called_once_the_lease_is_gone(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, how: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    old = taken(engine, workspace)
+    if how == "taken_over":
+        expire(live_db, job_id)
+        jobs.reap(engine, workspace)
+        taken(engine, workspace)
+    else:
+        with live_db.admin() as su:  # moved on by a writer that left the lease in place
+            su.execute("UPDATE jobs SET state = 'succeeded' WHERE id = %s", (job_id,))
+    called: list[Connection] = []
+    with pytest.raises(jobs.LeaseLost):
+        if name == "complete":
+            jobs.complete(engine, old, called.append)
+        else:
+            jobs.block(engine, old, "waiting", called.append)
+    assert called == []
+
+
 def test_a_cancelled_job_refuses_its_old_worker(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
     (job_id,) = queue(engine, workspace)
     job = taken(engine, workspace)
