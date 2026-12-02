@@ -67,3 +67,40 @@ test('too many failures for one account are refused, with the reason', async ({ 
   await submit(page, username, 'wrong again');
   await expect(alert).toHaveText(zh('auth.too_many'));
 });
+
+test('a sign-in waits for a sign-out still on its way, so that answer cannot clear the new session', async ({
+  page,
+}) => {
+  const { username, password } = account('signin');
+  await page.goto('/login');
+  await submit(page, username, password);
+  await expect(page).toHaveURL(/\/$/);
+  // The sign-out reaches the server, which ends the session; its answer (which clears the cookie) is held back.
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route('**/api/v1/auth/logout', async (route) => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.goto('/settings');
+  await page.getByRole('button', { name: zh('settings.account.sign_out') }).click();
+  // Another request finds the session gone: the sign-in page comes back, and the user signs in again.
+  await page.locator('.language-switcher button[lang="en"]').click();
+  await expect(page).toHaveURL(/\/login$/);
+  await page.getByLabel(zh('auth.username')).fill(username);
+  await page.getByLabel(zh('auth.password'), { exact: true }).fill(password);
+  const answered = page.waitForResponse('**/api/v1/auth/login', { timeout: 1500 }).then(
+    () => true,
+    () => false,
+  );
+  await page.getByRole('button', { name: zh('auth.login') }).click();
+  expect(await answered, 'the sign-in waits for the sign-out').toBe(false);
+  release();
+  await expect(page).toHaveURL(/\/$/);
+  // The new session's cookie was set after the old answer cleared the old one: it is still there after a reload.
+  const me = page.waitForResponse('**/api/v1/auth/me');
+  await page.reload();
+  expect((await me).status()).toBe(200);
+  await expect(page).toHaveURL(/\/$/);
+});

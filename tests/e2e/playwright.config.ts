@@ -34,10 +34,12 @@ const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 // throwaway certificate for 127.0.0.1. A directory only this user can open (mkdtemp makes it 0700), outside reports/
 // (which CI keeps). The runner (the process that loads this config first) always makes its own and keeps the path in
 // its own memory as the proof that it made it (remove-accounts.ts removes only that); its workers, which it forks, load
-// the config again and take the runner's from the environment. Any other process, a run started from inside a test or
-// one whose environment holds another run's paths, is a runner of its own. A listing (--list) starts no server and
-// makes nothing.
-const runner = process.env.TV_E2E_RUNNER !== String(process.ppid);
+// the config again and take the runner's from the environment. A worker is known by what the environment cannot give:
+// a channel to the process that forked it (Playwright forks workers with one), and that process being the runner that
+// named itself. Any other process, a run started from inside a test or one whose environment holds another run's
+// names, is a runner of its own. A listing (--list) starts no server and makes nothing.
+const worker = typeof process.send === 'function' && process.env.TV_E2E_RUNNER === String(process.ppid);
+const runner = !worker;
 if (runner && !process.argv.includes('--list')) {
   const made = mkdtempSync(path.join(tmpdir(), 'techvault-e2e-'));
   (globalThis as Record<symbol, unknown>)[MADE] = made;

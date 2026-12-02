@@ -78,3 +78,47 @@ test("a run whose environment holds another run's directory writes nothing into 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a run started with this worker's name as its runner's, but no channel to it, makes its own directory", () => {
+  // A child run whose parent is this worker, told in its environment that its parent is the runner, and given another
+  // run's paths: it is not a worker (no channel), so it makes a directory of its own and writes nothing into the given
+  // one. It names a project there is none of, so it stops right after loading its config, before any server or its
+  // teardown: the test removes what it made.
+  const dir = mkdtempSync(path.join(tmpdir(), 'given-'));
+  const root = path.resolve(import.meta.dirname, '../..');
+  const privates = () => readdirSync(tmpdir()).filter((name) => name.startsWith('techvault-e2e-'));
+  const before = new Set(privates());
+  try {
+    const run = spawnSync(
+      process.execPath,
+      [
+        path.join(root, 'node_modules/.bin/playwright'),
+        'test',
+        '-c',
+        'tests/e2e/playwright.config.ts',
+        '--project',
+        'no-such-project',
+      ],
+      {
+        encoding: 'utf8',
+        cwd: root,
+        env: {
+          ...process.env,
+          TV_E2E_RUNNER: String(process.pid), // the child's parent: this worker
+          TV_E2E_RUN: path.join(dir, 'run'),
+          TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
+          TV_TLS_CERT: path.join(dir, 'cert.pem'),
+          TV_TLS_KEY: path.join(dir, 'key.pem'),
+        },
+      },
+    );
+    const made = privates().filter((name) => !before.has(name));
+    for (const name of made) rmSync(path.join(tmpdir(), name), { recursive: true, force: true });
+    expect(run.stdout + run.stderr).toMatch(/no-such-project/);
+    expect(run.stdout + run.stderr).not.toMatch(/already used/); // no server was started
+    expect(made, 'it made a private directory of its own').toHaveLength(1);
+    expect(readdirSync(dir).filter((name) => name !== 'run')).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

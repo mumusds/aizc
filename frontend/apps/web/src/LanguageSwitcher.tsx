@@ -2,7 +2,7 @@ import { ApiFailure } from './api.ts';
 import { useLocale } from './I18nProvider.tsx';
 import { type Locale, LOCALES, ownName } from './i18n.ts';
 import { useNotify } from './notices.tsx';
-import { useApi, useSession } from './session.tsx';
+import { SessionEnded, useApi, useSession } from './session.tsx';
 
 /**
  * Each language named in itself, as the prototype's 中文 / English control; pressing one switches in place. Signed in,
@@ -30,12 +30,12 @@ export function LanguageSwitcher() {
         await call('PUT', '/settings/preferences', { locale: option });
         saves.confirmed = option;
       } catch (failure) {
-        const gone = failure instanceof ApiFailure && failure.status === 401;
-        // A 401 to this save ended the session it was sent in (the next session number): still this choice's to undo.
-        // Any other change of session, or a later choice, is not.
-        if (mine !== saves.latest || current() !== (gone ? from + 1 : from)) return;
+        // This save's own 401 ended the session it was sent in: still this choice's to undo. Any other change of
+        // session (a late answer from an earlier one included), or a later choice, is not.
+        const endedHere = failure instanceof SessionEnded;
+        if (mine !== saves.latest || (!endedHere && current() !== from)) return;
         setLocale(saves.confirmed);
-        if (!gone) notify('settings.not_saved', 'warn');
+        if (!(failure instanceof ApiFailure && failure.status === 401)) notify('settings.not_saved', 'warn');
       }
     });
   };

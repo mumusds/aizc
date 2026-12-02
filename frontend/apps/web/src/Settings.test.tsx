@@ -348,7 +348,7 @@ for (const [late, says] of [
   [401, 'already gone'],
   [200, 'done'],
 ] as const) {
-  test(`a sign-out answered (${says}) after the session ended and a new one began leaves the new one`, async () => {
+  test(`a sign-in waits for the sign-out still on its way (answered ${says}), and then stands`, async () => {
     const asked = waitingServer();
     const { probe } = await probePage();
     // Each act() closes at once; the requests stay on their way until the test answers them.
@@ -366,15 +366,19 @@ for (const [late, says] of [
     await act(async () => {
       back = probe.session?.signIn('lin', 'p');
     });
-    asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
-    await act(async () => back);
-    // The old sign-out comes back last.
+    await settle();
+    // The sign-out's answer clears the session cookie: the sign-in goes only after it, so it cannot clear the new one.
+    assert.equal(asked.length, 2, 'the sign-in waits');
     asked[0]?.answer(late === 401 ? json(401, { error: { code: 'not_authenticated' } }) : json(200, { ok: true }));
     let result: boolean | undefined;
     await act(async () => {
       result = await out;
     });
-    assert.equal(result, false);
+    assert.equal(result, false, 'the session it was for had already ended');
+    await settle();
+    assert.equal(asked[2]?.url, '/api/v1/auth/login');
+    asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
+    await act(async () => back);
     assert.equal(probe.session?.session.state, 'in');
     await act(async () => {
       void probe.call?.('POST', '/auth/logout').catch(() => undefined);
@@ -408,4 +412,58 @@ test('a write refused for its CSRF token (another tab signed in again) asks who 
     void probe.call?.('POST', '/auth/logout').catch(() => undefined);
   });
   assert.equal(asked[1]?.token, 'fresh');
+});
+
+test('when a CSRF refusal brings in another account, the open password form of the last one is gone', async () => {
+  let me: unknown = ME;
+  const asked = waitingServer(() => me);
+  const container = await openSettings();
+  await click(button(container, zh['settings.account.change_password']));
+  const dialog = document.querySelector('[role="dialog"]');
+  assert.ok(dialog);
+  const inputs = [...dialog.querySelectorAll('input')];
+  await act(async () => {
+    for (const input of inputs) {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(
+        input,
+        'a password, long enough',
+      );
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    }
+  });
+  me = { username: 'other', csrf_token: 'fresh', locale: 'zh-CN' }; // another tab signed in as someone else
+  await click(button(dialog, zh['settings.password.submit']));
+  asked[0]?.answer(json(403, { error: { code: 'csrf_failed' } }));
+  await settle();
+  assert.equal(dialog.isConnected, false, "the last account's form is gone");
+  assert.ok(container.textContent?.includes('other'));
+  await click(button(container, zh['settings.account.change_password']));
+  const fresh = document.querySelector('[role="dialog"]');
+  assert.ok(fresh);
+  assert.deepEqual(
+    [...fresh.querySelectorAll('input')].map((input) => input.value),
+    ['', '', ''],
+  );
+});
+
+test("a late 401 to an earlier session's save leaves the language of the session brought in since", async () => {
+  let me: unknown = ME;
+  const asked = waitingServer(() => me);
+  const { probe, container } = await probePage();
+  const pressed = () => container.querySelector('.language-switcher button[aria-pressed="true"]')?.getAttribute('lang');
+  await click(container.querySelector('.language-switcher button[lang="en"]')); // A's save, on its way
+  me = { username: 'other', csrf_token: 'fresh', locale: 'en' };
+  let sent: Promise<unknown> | undefined;
+  await act(async () => {
+    sent = probe.call?.('POST', '/auth/logout').catch((failure: unknown) => failure);
+  });
+  asked[1]?.answer(json(403, { error: { code: 'csrf_failed' } })); // B comes in, in English
+  await act(async () => sent);
+  await settle();
+  const session = probe.session?.session;
+  assert.equal(session?.state === 'in' && session.user.username, 'other');
+  asked[0]?.answer(json(401, { error: { code: 'not_authenticated' } })); // A's save answers last
+  await settle();
+  assert.equal(pressed(), 'en', "B's language stays");
+  assert.equal(probe.session?.session.state, 'in');
 });

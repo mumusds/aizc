@@ -14,7 +14,7 @@ export type Session =
   | { state: 'checking' }
   | { state: 'unreachable' } // the server could not say who is signed in: nothing is decided until it can
   | { state: 'out'; ended: boolean } // ended: the server ended the session, rather than the user signing out
-  | { state: 'in'; user: User };
+  | { state: 'in'; user: User; since: number }; // since: the session's number (a new one is a new page: key it)
 
 interface SessionApi {
   session: Session;
@@ -26,9 +26,9 @@ interface SessionApi {
   /**
    * Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. Given the
    * session the request was sent in (`current()` then), only that one ends: a late answer to a request of an earlier
-   * session (signed out and in again meanwhile) ends nothing.
+   * session (signed out and in again meanwhile) ends nothing. True when it did end the session.
    */
-  ended: (from?: number) => void;
+  ended: (from?: number) => boolean;
   /** Which session this is: a number that changes whenever one starts or ends. */
   current: () => number;
   /** Asks the server who is signed in after a write was refused for its CSRF token, if the session is still `from`. */
@@ -49,6 +49,9 @@ export interface LocaleSaves {
 
 const SessionContext = createContext<SessionApi | null>(null);
 
+/** A 401 that ended the session the request was sent in (useApi): not a late answer to an earlier session. */
+export class SessionEnded extends ApiFailure {}
+
 /** A write refused because its CSRF token is not the session cookie's (403 csrf_failed, docs/07 §9.1). */
 const refusedToken = (failure: unknown) =>
   failure instanceof ApiFailure && failure.status === 403 && failure.code === 'csrf_failed';
@@ -61,6 +64,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ state: 'checking' });
   const { setLocale } = useLocale();
   const epoch = useRef(0);
+  const signingOut = useRef<Promise<void>>(Promise.resolve()); // the last sign-out's answer
   const saves = useRef<LocaleSaves>({ queue: Promise.resolve(), confirmed: 'zh-CN', latest: 0 });
   const current = useCallback(() => epoch.current, []);
   const localeSaves = useCallback(() => saves.current, []);
@@ -70,7 +74,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       saves.current = { queue: Promise.resolve(), confirmed: user.locale, latest: 0 };
       rememberCsrfToken(user.csrf_token);
       setLocale(user.locale);
-      setSession({ state: 'in', user });
+      setSession({ state: 'in', user, since: epoch.current });
     },
     [setLocale],
   );
@@ -114,11 +118,21 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setSession({ state: 'checking' });
         setAsked((n) => n + 1);
       },
-      signIn: async (username, password) => start(await api<User>('POST', '/auth/login', { username, password })),
+      signIn: async (username, password) => {
+        // A sign-out still on its way is answered first: its answer clears the session cookie, which must not be the
+        // one this sign-in sets.
+        await signingOut.current;
+        start(await api<User>('POST', '/auth/login', { username, password }));
+      },
       signOut: async () => {
         const from = epoch.current;
+        const sent = api('POST', '/auth/logout');
+        signingOut.current = sent.then(
+          () => undefined,
+          () => undefined,
+        );
         try {
-          await api('POST', '/auth/logout');
+          await sent;
         } catch (failure) {
           if (epoch.current !== from) return false;
           if (refusedToken(failure)) void recheck(from);
@@ -132,10 +146,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         return true;
       },
       ended: (from) => {
-        if (from !== undefined && from !== epoch.current) return;
+        if (from !== undefined && from !== epoch.current) return false;
         epoch.current += 1;
         rememberCsrfToken('');
         setSession({ state: 'out', ended: true });
+        return true;
       },
       current,
       recheck,
@@ -164,7 +179,9 @@ export function useApi(): typeof api {
       try {
         return await api<T>(method, path, body);
       } catch (failure) {
-        if (failure instanceof ApiFailure && failure.status === 401) ended(from);
+        if (failure instanceof ApiFailure && failure.status === 401 && ended(from)) {
+          throw new SessionEnded(failure.status, failure.code);
+        }
         if (refusedToken(failure)) void recheck(from);
         throw failure;
       }

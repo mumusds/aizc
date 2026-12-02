@@ -20,5 +20,7 @@ export function Root() {
   if (session.state === 'checking') return null;
   if (session.state === 'unreachable') return <Unreachable onRetry={check} />;
   if (session.state === 'out') return <SignIn />;
-  return path === '/settings' ? <Settings /> : <App />;
+  // Each session is a page of its own: another session (another account, after a CSRF refusal in a tab signed in
+  // again elsewhere) starts from nothing, with no dialog or form of the last one left open.
+  return path === '/settings' ? <Settings key={session.since} /> : <App key={session.since} />;
 }
