@@ -3,7 +3,7 @@
   "spec_version": "2.1",
   "phase": "M0",
   "current_task": "T018",
-  "status": "blocked",
+  "status": "in_progress",
   "last_verified_commit": "f42ef661b8d2a97377879d9f1bd7f4cb6aea3c4f",
   "iteration": 2,
   "completed_tasks": [
@@ -12,17 +12,6 @@
     "T032",
     "T062"
   ],
-  "blockers": [
-    {
-      "task": "ADR-031（PR #26，出口在并发与时限上的保证）",
-      "reason": "人 2026-12-01 选 (c)：先定 ADR 再收尾。ADR 审了 8 轮加收口复核，再复核通过；改的是合同，代理不合并",
-      "needs": "人合并 PR #26"
-    },
-    {
-      "task": "PR #23（ADR-029 的驱动用例读 /proc 的竞态）",
-      "reason": "改的是 validation/，属于护栏，代理不合并；审核第 1 轮通过，验证与 CI 通过",
-      "needs": "人合并 PR #23"
-    }
-  ],
-  "next_action": "第 5 片（agent/t018-egress）按 ADR-031 做收口复核，通过后等 PR #26 合并再合并第 5 片；第 5b 片（agent/t018-policy-e2e）收口复核已通过，第 5 片合并后变基到 main 再合并；然后写 T018 证据、做 M0 检查点。"
+  "blockers": [],
+  "next_action": "ADR-031 已由人合并（PR #26，02a0c65）。合并第 5 片（PR #25）：main 已合进来，跑门禁、CI 通过后合并；人 2026-12-01 授权代理合并 PR #23（与 main 冲突，已合进 main 重跑门禁）；然后把 main 合进第 5b 片、开 PR、合并；最后写 T018 证据、把 T018 记为完成、做 M0 检查点。"
 }

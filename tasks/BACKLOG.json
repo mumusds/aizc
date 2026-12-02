@@ -601,7 +601,7 @@
     "requirements": [
       "R018"
     ],
-    "status": "blocked",
+    "status": "in_progress",
     "acceptance": "每个资源有 ai_policy；默认值按类型取 contracts/enums.json；策略为 local_only 或 disabled 的内容在任何路径下都不会出现在发往第三方模型的请求里（用抓包式测试证明）。",
     "reads": [
       "docs/17_SECURITY_PRIVACY.md",
