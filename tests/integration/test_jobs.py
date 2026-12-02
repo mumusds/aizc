@@ -21,6 +21,8 @@ FETCH = jobs.JobType(
     required=frozenset({"resource_id"}),
 )
 jobs.register(FETCH)
+jobs.register(jobs.JobType("test_other", {}))
+TYPES = ["test_fetch"]
 
 
 @pytest.fixture(scope="module")
@@ -68,10 +70,14 @@ def expire(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
 
 
-def taken(engine: Engine, ws: uuid.UUID) -> jobs.Claimed:
-    job = jobs.claim(engine, ws)
+def taken_as(engine: Engine, ws: uuid.UUID, types: list[str]) -> jobs.Claimed:
+    job = jobs.claim(engine, ws, types)
     assert job is not None
     return job
+
+
+def taken(engine: Engine, ws: uuid.UUID) -> jobs.Claimed:
+    return taken_as(engine, ws, TYPES)
 
 
 # ---------------------------------------------------------------- claiming
@@ -83,7 +89,7 @@ def test_concurrent_workers_take_every_job_exactly_once(engine: Engine, workspac
 
     def work() -> None:
         start.wait()
-        while (job := jobs.claim(engine, workspace)) is not None:
+        while (job := jobs.claim(engine, workspace, TYPES)) is not None:
             with lock:
                 got[job.id] += 1
 
@@ -103,7 +109,7 @@ def test_a_claim_skips_a_job_another_transaction_holds(engine: Engine, live_db: 
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
         result: list[jobs.Claimed | None] = []
-        claimer = threading.Thread(target=lambda: result.append(jobs.claim(engine, ws)))
+        claimer = threading.Thread(target=lambda: result.append(jobs.claim(engine, ws, TYPES)))
         claimer.start()
         claimer.join(5)
         assert not claimer.is_alive(), "the claim waited for the held row instead of skipping it"
@@ -123,13 +129,24 @@ def test_a_claim_starts_a_lease_and_counts_the_attempt(
         assert su.execute("SELECT lease_expires_at - updated_at FROM jobs WHERE id = %s", (job_id,)).fetchone() == (
             jobs.LEASE,
         )
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
 
 
 def test_a_claim_sees_only_its_own_workspace(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
     queue(engine, new_workspace(live_db))
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
     assert jobs.reap(engine, workspace) == []
+
+
+def test_a_claim_leaves_jobs_of_types_the_worker_does_not_handle(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        other = jobs.enqueue(conn, workspace, "test_other", {}, dedupe_key="other")
+    assert jobs.claim(engine, workspace, TYPES) is None
+    assert row(live_db, other)["state"] == "queued"
+    assert taken_as(engine, workspace, ["test_other", "test_fetch"]).id == other
 
 
 def test_jobs_wait_for_their_time_and_their_priority(
@@ -140,7 +157,7 @@ def test_jobs_wait_for_their_time_and_their_priority(
     with live_db.admin() as su:
         su.execute("UPDATE jobs SET next_run_at = now() + interval '1 hour' WHERE id = %s", (later[0],))
     assert [taken(engine, workspace).id for _ in range(2)] == [high[0], low[0]]
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
 
 
 # ---------------------------------------------------------------- leases and fencing
@@ -196,7 +213,7 @@ def test_reaping_ends_a_job_with_no_attempts_left(engine: Engine, live_db: LiveD
     assert jobs.reap(engine, workspace) == [job_id]
     stored = row(live_db, job_id)
     assert (stored["state"], stored["lease_token"], stored["error_code"]) == ("failed", None, jobs.LEASE_EXPIRED)
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
 
 
 def test_reaping_leaves_live_leases_alone(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
@@ -211,7 +228,7 @@ def test_a_completion_holding_its_row_wins_over_reaping(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
 ) -> None:
     (job_id,) = queue(engine, workspace)
-    job = jobs.claim(engine, workspace, lease=timedelta(seconds=1))
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
     assert job is not None
     inside, release = threading.Event(), threading.Event()
 
@@ -287,7 +304,7 @@ def test_a_retryable_failure_waits_out_its_backoff(engine: Engine, live_db: Live
     stored = row(live_db, job_id)
     assert (stored["state"], stored["lease_token"], stored["error_code"]) == ("retry_wait", None, "upstream_timeout")
     assert timedelta(seconds=25) < stored["wait"] <= timedelta(seconds=30)
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
     with live_db.admin() as su:
         su.execute("UPDATE jobs SET next_run_at = now() WHERE id = %s", (job_id,))
     again = taken(engine, workspace)
@@ -300,7 +317,7 @@ def test_a_permanent_failure_ends_the_job_at_once(engine: Engine, live_db: LiveD
     (job_id,) = queue(engine, workspace, max_attempts=5)
     assert jobs.fail(engine, taken(engine, workspace), "unsupported", retryable=False) == "failed"
     assert row(live_db, job_id)["state"] == "failed"
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
 
 
 def test_a_blocked_job_leaves_the_queue_until_moved_back(
@@ -310,7 +327,7 @@ def test_a_blocked_job_leaves_the_queue_until_moved_back(
     jobs.block(engine, taken(engine, workspace), "awaiting_connector")
     stored = row(live_db, job_id)
     assert (stored["state"], stored["lease_token"], stored["error_code"]) == ("blocked", None, "awaiting_connector")
-    assert jobs.claim(engine, workspace) is None
+    assert jobs.claim(engine, workspace, TYPES) is None
 
 
 def test_error_codes_are_codes_not_messages(engine: Engine, workspace: uuid.UUID) -> None:

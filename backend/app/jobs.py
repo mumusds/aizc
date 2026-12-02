@@ -4,8 +4,9 @@ The transitions, each one short transaction timed by the database clock:
 
 - enqueue: inserts a queued job in the caller's transaction, so a job exists exactly when the data change that
   asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
-- claim: docs/16 section 2's statement for one workspace. FOR UPDATE SKIP LOCKED, so two workers never take the
-  same job. It starts a lease: a fresh lease_token, and lease_expires_at = now() + the lease.
+- claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles.
+  FOR UPDATE SKIP LOCKED, so two workers never take the same job. It starts a lease: a fresh lease_token, and
+  lease_expires_at = now() + the lease.
 - renew, complete, fail, block: each first matches the job with `state = 'running' AND lease_token = <its token>
   AND lease_expires_at > clock_timestamp()`. No match means the lease is gone: it expired and was reaped, an
   administrator cancelled the job, or another worker took it over. The transaction then rolls back, with whatever
@@ -18,8 +19,9 @@ The transitions, each one short transaction timed by the database clock:
   whoever blocked it moves it back.
 - reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
   otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped,
-  so a worker completing under its row lock wins. Every worker reaps before it claims, so while any worker runs,
-  no job stays running past its lease.
+  so a worker completing under its row lock wins. Nothing else takes an expired job back: no job stays running
+  past its lease only while something reaps. The worker loop (T019's second slice) reaps each workspace before
+  it claims there.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
@@ -27,7 +29,7 @@ integer, or one value of a fixed set, and enqueue refuses anything else. A text 
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -194,6 +196,7 @@ CLAIM = text("""
 WITH candidate AS (
   SELECT id FROM jobs
   WHERE workspace_id = :ws
+    AND type = ANY(:types)
     AND state IN ('queued', 'retry_wait')
     AND next_run_at <= now()
     AND attempt < max_attempts
@@ -258,11 +261,16 @@ RETURNING id
 """)
 
 
-def claim(engine: Engine, workspace_id: UUID, *, lease: timedelta = LEASE) -> Claimed | None:
-    """Take the next due job of one workspace and start its lease, or None when none is due."""
+def claim(engine: Engine, workspace_id: UUID, types: Collection[str], *, lease: timedelta = LEASE) -> Claimed | None:
+    """Take the next due job of the given types in one workspace and start its lease, or None when none is due.
+
+    A worker names the types it has handlers for, so a job no running worker can handle waits instead of failing.
+    """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
-        row = conn.execute(CLAIM, {"ws": workspace_id, "token": uuid4(), "lease": lease}).one_or_none()
+        row = conn.execute(
+            CLAIM, {"ws": workspace_id, "types": list(types), "token": uuid4(), "lease": lease}
+        ).one_or_none()
     if row is None:
         return None
     return Claimed(
