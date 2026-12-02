@@ -193,10 +193,6 @@ class _ReplyTooLarge(http.client.HTTPException):
     """A single chunk announced more than MAX_REPLY bytes: the same outcome as a reply that grows past it."""
 
 
-class _HeadersCut(http.client.HTTPException):
-    """The connection ended before the blank line that ends the reply's headers."""
-
-
 class _Lines:
     """The reply's file, noting a line read at end of file. http.client ends the headers there as it would at their
     blank line, and a chunked body's trailer too, so a reply cut off inside either would otherwise look whole. Other
@@ -221,9 +217,9 @@ class _BoundedResponse(http.client.HTTPResponse):
     protocol error, a size above MAX_REPLY is a reply too large, however the body is split into chunks.
     Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status.
     Interim 1xx responses (100 Continue, 103 Early Hints, ...) are skipped with their headers: the final status is the
-    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100. Headers that end at end of file,
-    not at their blank line, are a reply cut off (_HeadersCut), whatever they announced; `cut_off()` says the same of
-    a chunked body's trailer once the body is read."""
+    first one of 200 or above (ADR-031 point 4). http.client itself skips only 100. `cut_off()` says whether the
+    headers or a chunked body's trailer ended at end of file rather than at their blank line: a reply cut off, whatever
+    it announced."""
 
     def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
         super().__init__(sock, *args, **kwargs)
@@ -233,11 +229,9 @@ class _BoundedResponse(http.client.HTTPResponse):
         self._lines = _Lines(self.fp)
         self.fp = cast(Any, self._lines)
         super().begin()
-        if self._lines.ended:
-            raise _HeadersCut
 
     def cut_off(self) -> bool:
-        """Whether a line was read at end of file: after `begin`, only a chunked body's trailer can do that."""
+        """Whether a line was read at end of file: in the headers, or in a chunked body's trailer."""
         return self._lines.ended
 
     def _read_status(self) -> tuple[str, int, str]:
@@ -424,10 +418,6 @@ def post_json(
                 data = _read_capped(response)
                 missing = response.length
                 cut = cast(_BoundedResponse, response).cut_off()
-    except _HeadersCut:
-        raise Unavailable(
-            "timed_out" if deadline.passed() else "incomplete_reply", sent=True, status=conn.status
-        ) from None
     except _ReplyTooLarge:
         reason = "timed_out" if deadline.passed() else "reply_too_large"
         raise Unavailable(reason, sent=writing, status=conn.status) from None
@@ -440,7 +430,7 @@ def post_json(
         raise Unavailable("timed_out", sent=True, status=response.status)
     if len(data) > MAX_REPLY:
         raise Unavailable("reply_too_large", sent=True, status=response.status)
-    if missing or cut:  # bytes the Content-Length announced that never came; a chunked trailer cut off
+    if missing or cut:  # bytes the Content-Length announced that never came; headers or a chunked trailer cut off
         raise Unavailable("incomplete_reply", sent=True, status=response.status)
     if not framed:
         raise Unavailable("unframed_reply", sent=True, status=response.status)
