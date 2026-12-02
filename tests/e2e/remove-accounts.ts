@@ -1,4 +1,5 @@
-// After the run: the private directory holding the test accounts' passwords goes (tests/e2e/playwright.config.ts).
+// After the run: the private directory holding the test accounts' passwords and the throwaway certificate goes
+// (tests/e2e/playwright.config.ts).
 import { rmSync } from 'node:fs';
 import path from 'node:path';
 

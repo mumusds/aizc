@@ -1,4 +1,6 @@
-// The accounts tests/e2e/backend.py made for this run, one per test file that changes what an account is.
+// The accounts tests/e2e/backend.py made for this run: one per test file that changes what an account is, for each
+// engine, so the three engines' runs of a file do not change each other's accounts.
+import { test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 
 export interface Account {
@@ -10,7 +12,7 @@ export function account(name: 'signin' | 'shell' | 'account' | 'throttled'): Acc
   const file = process.env.TV_E2E_ACCOUNTS;
   if (!file) throw new Error('TV_E2E_ACCOUNTS is not set: run the tests with tests/e2e/playwright.config.ts');
   const accounts = JSON.parse(readFileSync(file, 'utf8')) as Record<string, Account>;
-  const found = accounts[name];
+  const found = accounts[`${test.info().project.name}:${name}`];
   if (!found) throw new Error(`no ${name} account in ${file}`);
   return found;
 }

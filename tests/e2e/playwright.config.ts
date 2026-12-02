@@ -1,20 +1,60 @@
 // G4, the real-browser end-to-end gate (ADR-020: built by T061). `npm run test:e2e` runs it; scripts/run_gates.py
 // reads the junit report it writes to PLAYWRIGHT_JUNIT_OUTPUT_NAME.
 import { defineConfig, devices } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { outputInDesign } from './no-baseline-writes.ts';
 
-const APP = 'http://127.0.0.1:4173';
+// The app over HTTPS, as production serves it: the session cookie is Secure, and WebKit keeps one only from HTTPS.
+const APP = 'https://127.0.0.1:4173';
 const API = 'http://127.0.0.1:8080';
 const DESIGN = 'http://127.0.0.1:4174';
-// Each gate run keeps its own traces, screenshots and diffs beside its junit (scripts/run_gates.py gives every run a
-// directory of its own); Playwright empties outputDir when a run starts.
-const JUNIT = process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME;
-const RESULTS = JUNIT ? path.join(path.dirname(JUNIT), 'e2e-results') : '../../reports/runtime/e2e-results';
+const refused = outputInDesign(process.argv);
+if (refused) throw new Error(refused);
+// Each run keeps its own junit, traces, screenshots and diffs in a directory of its own: the gate runner's
+// (scripts/run_gates.py), or a new one under reports/runtime for a run started by hand. Playwright empties outputDir
+// when a run starts, so a shared one would lose the last run's evidence. Workers load this file again and inherit the
+// variable, so all of them use the same directory.
+process.env.TV_E2E_RUN ??= process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME
+  ? path.dirname(process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME)
+  : path.resolve(import.meta.dirname, '../../reports/runtime', `e2e-${new Date().toISOString().replace(/[-:.]/g, '')}`);
+const RUN = process.env.TV_E2E_RUN;
+const JUNIT = process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME ?? path.join(RUN, 'junit.xml');
+const RESULTS = path.join(RUN, 'e2e-results');
+const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 // Where the API process writes the passwords of the accounts it made (tests/e2e/backend.py): a directory only this
 // user can open (mkdtemp makes it 0700), new for each run and removed after it; outside reports/, which CI keeps.
-process.env.TV_E2E_ACCOUNTS ??= path.join(mkdtempSync(path.join(tmpdir(), 'techvault-e2e-')), 'accounts.json');
+const PRIVATE = path.dirname(
+  (process.env.TV_E2E_ACCOUNTS ??= path.join(mkdtempSync(path.join(tmpdir(), 'techvault-e2e-')), 'accounts.json')),
+);
+// A throwaway certificate for 127.0.0.1 in the same private directory, made once per run (workers inherit the paths).
+if (!process.env.TV_TLS_CERT) {
+  process.env.TV_TLS_CERT = path.join(PRIVATE, 'cert.pem');
+  process.env.TV_TLS_KEY = path.join(PRIVATE, 'key.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+      '-keyout',
+      process.env.TV_TLS_KEY,
+      '-out',
+      process.env.TV_TLS_CERT,
+    ],
+    { stdio: 'ignore' },
+  );
+}
 
 export default defineConfig({
   testDir: '.',
@@ -25,7 +65,7 @@ export default defineConfig({
   forbidOnly: true,
   retries: 0,
   workers: 1,
-  reporter: [['list'], ['junit', { outputFile: JUNIT ?? '../../reports/runtime/e2e-junit.xml' }]],
+  reporter: [['list'], ['junit', { outputFile: JUNIT }]],
   // The baselines are design/screenshots/<theme>/<page>.png (docs/39 §6): a comparison names them by theme and page.
   // A run never writes there; a missing baseline fails the test.
   snapshotPathTemplate: '../../design/screenshots/{arg}{ext}',
@@ -35,8 +75,14 @@ export default defineConfig({
     toHaveScreenshot: { maxDiffPixelRatio: 0.02, animations: 'disabled', caret: 'hide' },
   },
   // Every case keeps its trace and a screenshot of where it ended, passed or failed (docs/18 §6: UI runs come with them).
-  use: { ...devices['Desktop Chrome'], baseURL: APP, trace: 'on', screenshot: 'on' },
-  projects: [{ name: 'chromium' }],
+  use: { baseURL: APP, ignoreHTTPSErrors: true, trace: 'on', screenshot: 'on' }, // the certificate above is self-signed
+  // docs/40 §1: end-to-end tests run in all three engines. Screenshot comparisons only in Chromium: the baselines are
+  // headless Chrome's (docs/39 §6), so a file of them is named screenshots.spec.ts or *.look.spec.ts.
+  projects: [
+    { name: 'chromium', use: devices['Desktop Chrome'] },
+    { name: 'firefox', use: devices['Desktop Firefox'], testIgnore: LOOKS },
+    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: LOOKS },
+  ],
   webServer: [
     {
       // The real API on a new database (needs TECHVAULT_TEST_DATABASE_URL, as G3 and G6 do); dropped when stopped.
@@ -54,6 +100,7 @@ export default defineConfig({
       cwd: '../..',
       env: { TV_API_ORIGIN: API }, // the preview sends /api to the API started above, whatever the caller's setting
       url: APP,
+      ignoreHTTPSErrors: true,
       reuseExistingServer: false,
       timeout: 120_000,
     },

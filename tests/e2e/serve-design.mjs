@@ -1,9 +1,9 @@
 // Serves design/ (the three working prototypes) for the screenshot check, as validation/test_prototype.py does.
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-const root = path.resolve(import.meta.dirname, '../../design');
+const root = await realpath(path.resolve(import.meta.dirname, '../../design'));
 const port = Number(process.argv[2] ?? 4174);
 const TYPES = {
   '.html': 'text/html',
@@ -16,7 +16,14 @@ const TYPES = {
 
 createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', 'http://localhost');
-  const file = path.resolve(root, '.' + decodeURIComponent(url.pathname));
+  // The real path, links followed: a link inside design/ that leads out of it is refused like a path that does.
+  let file;
+  try {
+    file = await realpath(path.resolve(root, '.' + decodeURIComponent(url.pathname)));
+  } catch {
+    response.writeHead(404).end();
+    return;
+  }
   if (!file.startsWith(root + path.sep)) {
     response.writeHead(403).end();
     return;

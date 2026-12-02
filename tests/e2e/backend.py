@@ -23,7 +23,9 @@ from app.config import AppConfig
 from app.main import create_app
 from app.security.passwords import hash_password
 
-ACCOUNTS = ("signin", "shell", "account", "throttled")  # one per test file that changes what an account is
+# One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
+ACCOUNTS = ("signin", "shell", "account", "throttled")
+ENGINES = ("chromium", "firefox", "webkit")
 
 
 def add_account(db: LiveDatabase, name: str) -> dict[str, str]:
@@ -45,7 +47,7 @@ def main() -> None:
     # found: this one turns it into SystemExit, so the database below is dropped instead of the process just dying.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with build_database() as db:
-        accounts = {name: add_account(db, name) for name in ACCOUNTS}
+        accounts = {f"{engine}:{name}": add_account(db, f"{engine}-{name}") for engine in ENGINES for name in ACCOUNTS}
         # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
         handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:

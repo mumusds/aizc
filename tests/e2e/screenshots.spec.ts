@@ -3,8 +3,10 @@
 // them; this one renders the prototype's sign-in page, which changes with nothing, so a failure here is the setup's
 // (fonts, viewport, threshold, paths), not a page's.
 import { expect, type FullConfig, test } from '@playwright/test';
-import noBaselineWrites from './no-baseline-writes.ts';
-import { existsSync, readFileSync } from 'node:fs';
+import noBaselineWrites, { DESIGN_DIR, outputInDesign } from './no-baseline-writes.ts';
+import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
 import { DESIGN } from './playwright.config.ts';
 
 interface Page {
@@ -88,10 +90,63 @@ test('a run that may write baselines is refused before any test', () => {
   expect(() => noBaselineWrites({ updateSnapshots: 'none' } as FullConfig)).not.toThrow();
 });
 
-test('the run refuses baseline writes, and keeps a trace and a screenshot of every case', () => {
+test('the run refuses baseline writes, runs in the three engines, and keeps a trace and a screenshot of every case', () => {
   const { config, project } = test.info();
+  // docs/40 §1: Chromium, Firefox and WebKit; the screenshot comparisons only in Chromium.
+  expect(config.projects.map((p) => [p.name, p.use.defaultBrowserType])).toEqual([
+    ['chromium', 'chromium'],
+    ['firefox', 'firefox'],
+    ['webkit', 'webkit'],
+  ]);
+  for (const other of config.projects.slice(1)) expect(String(other.testIgnore)).toMatch(/screenshots/);
   const setup = [config.globalSetup ?? []].flat();
   expect(setup.some((file) => file.endsWith('no-baseline-writes.ts'))).toBe(true);
   expect(project.use.trace).toBe('on');
   expect(project.use.screenshot).toBe('on');
+});
+
+test('an output directory that is design/, inside it or holds it is refused as the config loads', () => {
+  const root = path.dirname(DESIGN_DIR);
+  for (const argv of [
+    ['--output=' + path.join(DESIGN_DIR, 'screenshots')],
+    ['--output', DESIGN_DIR],
+    ['--output', root],
+    ['--output=' + path.join(DESIGN_DIR, 'screenshots', 'light')],
+  ]) {
+    expect(outputInDesign(['node', 'playwright', 'test', ...argv]), argv.join(' ')).toMatch(/overlaps/);
+  }
+  expect(outputInDesign(['node', 'playwright', 'test', '--output', path.join(root, 'reports/runtime/x')])).toBeNull();
+  expect(outputInDesign(['node', 'playwright', 'test'])).toBeNull();
+});
+
+test('the prototypes are served from design/ only: a link inside it that leads out is refused', async ({ request }) => {
+  expect((await request.get(`${DESIGN}/index.html`)).status()).toBe(200);
+  expect((await request.get(`${DESIGN}/..%2F..%2Fpackage.json`)).status()).not.toBe(200);
+  const link = path.join(DESIGN_DIR, 'e2e-link-out.json');
+  symlinkSync(path.join(path.dirname(DESIGN_DIR), 'package.json'), link);
+  try {
+    expect((await request.get(`${DESIGN}/e2e-link-out.json`)).status()).toBe(403);
+  } finally {
+    rmSync(link);
+  }
+});
+
+test('a run given an output directory inside design/ stops as the config loads, and design/ stays as it was', () => {
+  const before = readFileSync(path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png'));
+  const run = spawnSync(
+    process.execPath,
+    [
+      path.resolve('node_modules/.bin/playwright'),
+      'test',
+      '--list',
+      '-c',
+      'tests/e2e/playwright.config.ts',
+      '--output',
+      path.join(DESIGN_DIR, 'screenshots'),
+    ],
+    { encoding: 'utf8', cwd: path.dirname(DESIGN_DIR), env: { ...process.env, TV_E2E_RUN: '' } },
+  );
+  expect(run.status).not.toBe(0);
+  expect(run.stdout + run.stderr).toMatch(/overlaps/);
+  expect(readFileSync(path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png')).equals(before)).toBe(true);
 });
