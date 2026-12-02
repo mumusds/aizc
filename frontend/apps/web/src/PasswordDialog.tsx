@@ -8,7 +8,7 @@ import { Button } from './ui/Button.tsx';
 import { Dialog } from './ui/Dialog.tsx';
 import { Field } from './ui/Field.tsx';
 
-const SHORTEST = 12; // the API's PasswordChange.new_password minLength
+const SHORTEST = 12; // the API's PasswordChange.new_password minLength, in characters (code points, as JSON Schema counts)
 
 type Problem = { field: 'current' | 'new' | 'again' | 'form'; key: MessageKey };
 
@@ -34,11 +34,16 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
   const [problem, setProblem] = useState<Problem | null>(null);
   const [busy, setBusy] = useState(false);
   const shown = (field: Problem['field']) => problem?.field === field && text(problem.key);
+  // Once the change is sent, the dialog stays until the answer comes (closing would hide whether the password
+  // changed), and the fields cannot be edited meanwhile.
+  const close = () => {
+    if (!busy) onClose();
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!current) return setProblem({ field: 'current', key: 'settings.password.fill_current' });
-    if (next.length < SHORTEST) return setProblem({ field: 'new', key: 'settings.password.too_short' });
+    if ([...next].length < SHORTEST) return setProblem({ field: 'new', key: 'settings.password.too_short' });
     if (next !== again) return setProblem({ field: 'again', key: 'settings.password.mismatch' });
     setBusy(true);
     try {
@@ -48,17 +53,19 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
       return setProblem(why(failure));
     }
-    notify(text('settings.password.changed'));
+    notify('settings.password.changed');
     onClose();
   };
 
   return (
     <Dialog
       title={text('settings.password.title')}
-      onClose={onClose}
+      onClose={close}
       actions={
         <>
-          <Button onClick={onClose}>{text('common.cancel')}</Button>
+          <Button onClick={close} disabled={busy}>
+            {text('common.cancel')}
+          </Button>
           <Button type="submit" form="password-change" variant="primary" disabled={busy}>
             {text('settings.password.submit')}
           </Button>
@@ -71,6 +78,7 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
           type="password"
           autoComplete="current-password"
           value={current}
+          readOnly={busy}
           error={shown('current')}
           onChange={(event) => setCurrent(event.target.value)}
         />
@@ -79,6 +87,7 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
           type="password"
           autoComplete="new-password"
           value={next}
+          readOnly={busy}
           error={shown('new')}
           onChange={(event) => setNext(event.target.value)}
         />
@@ -87,6 +96,7 @@ export function PasswordDialog({ onClose }: { onClose: () => void }) {
           type="password"
           autoComplete="new-password"
           value={again}
+          readOnly={busy}
           error={shown('again')}
           onChange={(event) => setAgain(event.target.value)}
         />

@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiFailure, rememberCsrfToken } from './api.ts';
 import { useLocale } from './I18nProvider.tsx';
 import type { Locale } from './i18n.ts';
@@ -22,8 +22,23 @@ interface SessionApi {
   check: () => void;
   signIn: (username: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
-  /** Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. */
-  ended: () => void;
+  /**
+   * Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. Given the
+   * session the request was sent in (`current()` then), only that one ends: a late answer to a request of an earlier
+   * session (signed out and in again meanwhile) ends nothing.
+   */
+  ended: (from?: number) => void;
+  /** Which session this is: a number that changes whenever one starts or ends. */
+  current: () => number;
+  /** This session's saving of the interface language (LanguageSwitcher): one at a time, the latest choice last. */
+  localeSaves: () => LocaleSaves;
+}
+
+/** The interface language as the user's preference (users.locale): what the server has, what the user chose last. */
+export interface LocaleSaves {
+  queue: Promise<void>;
+  confirmed: Locale;
+  wanted: Locale;
 }
 
 const SessionContext = createContext<SessionApi | null>(null);
@@ -35,8 +50,14 @@ const SessionContext = createContext<SessionApi | null>(null);
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ state: 'checking' });
   const { setLocale } = useLocale();
+  const epoch = useRef(0);
+  const saves = useRef<LocaleSaves>({ queue: Promise.resolve(), confirmed: 'zh-CN', wanted: 'zh-CN' });
+  const current = useCallback(() => epoch.current, []);
+  const localeSaves = useCallback(() => saves.current, []);
   const start = useCallback(
     (user: User) => {
+      epoch.current += 1;
+      saves.current = { queue: Promise.resolve(), confirmed: user.locale, wanted: user.locale };
       rememberCsrfToken(user.csrf_token);
       setLocale(user.locale);
       setSession({ state: 'in', user });
@@ -73,15 +94,20 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         } catch (failure) {
           if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure; // already gone: signed out
         }
+        epoch.current += 1;
         rememberCsrfToken('');
         setSession({ state: 'out', ended: false });
       },
-      ended: () => {
+      ended: (from) => {
+        if (from !== undefined && from !== epoch.current) return;
+        epoch.current += 1;
         rememberCsrfToken('');
         setSession({ state: 'out', ended: true });
       },
+      current,
+      localeSaves,
     }),
-    [session, start],
+    [session, start, current, localeSaves],
   );
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
@@ -94,16 +120,17 @@ export function useSession(): SessionApi {
 
 /** The API as a signed-in page calls it: a 401 means the server ended the session, so the sign-in page comes back. */
 export function useApi(): typeof api {
-  const { ended } = useSession();
+  const { ended, current } = useSession();
   return useCallback(
     async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> => {
+      const from = current(); // the session the request goes in: a 401 ends that one only
       try {
         return await api<T>(method, path, body);
       } catch (failure) {
-        if (failure instanceof ApiFailure && failure.status === 401) ended();
+        if (failure instanceof ApiFailure && failure.status === 401) ended(from);
         throw failure;
       }
     },
-    [ended],
+    [ended, current],
   ) as typeof api;
 }

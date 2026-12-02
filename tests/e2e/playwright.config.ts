@@ -29,15 +29,16 @@ const RESULTS = path.join(RUN, 'e2e-results');
 const writes = writesInDesign([JUNIT, RESULTS]); // PLAYWRIGHT_JUNIT_OUTPUT_NAME comes from outside: it is checked too
 if (writes) throw new Error(writes);
 const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
-// Where the API process writes the passwords of the accounts it made (tests/e2e/backend.py): a directory only this
-// user can open (mkdtemp makes it 0700), new for each run and removed after it; outside reports/, which CI keeps.
-const PRIVATE = path.dirname(
-  (process.env.TV_E2E_ACCOUNTS ??= path.join(mkdtempSync(path.join(tmpdir(), 'techvault-e2e-')), 'accounts.json')),
-);
-// A throwaway certificate for 127.0.0.1 in the same private directory, made once per run (workers inherit the paths).
-if (!process.env.TV_TLS_CERT) {
-  process.env.TV_TLS_CERT = path.join(PRIVATE, 'cert.pem');
-  process.env.TV_TLS_KEY = path.join(PRIVATE, 'key.pem');
+// The run's private directory: the passwords of the accounts the API process makes (tests/e2e/backend.py) and a
+// throwaway certificate for 127.0.0.1. A directory only this user can open (mkdtemp makes it 0700), outside reports/
+// (which CI keeps). The process that loads this config first makes it, writes the certificate into it and notes that
+// it did; its workers load the config again and inherit it, and so does a run started from inside a test. Only the
+// process that made it removes it (remove-accounts.ts). In a directory given from outside, this config writes nothing
+// (the certificate must be there already), and backend.py only adds its accounts file, never over an existing one.
+if (!process.env.TV_E2E_PRIVATE) {
+  const made = mkdtempSync(path.join(tmpdir(), 'techvault-e2e-'));
+  process.env.TV_E2E_PRIVATE = made;
+  process.env.TV_E2E_PRIVATE_BY = String(process.pid);
   execFileSync(
     'openssl',
     [
@@ -53,13 +54,17 @@ if (!process.env.TV_TLS_CERT) {
       '-addext',
       'subjectAltName=IP:127.0.0.1',
       '-keyout',
-      process.env.TV_TLS_KEY,
+      path.join(made, 'key.pem'),
       '-out',
-      process.env.TV_TLS_CERT,
+      path.join(made, 'cert.pem'),
     ],
     { stdio: 'ignore' },
   );
 }
+const PRIVATE = process.env.TV_E2E_PRIVATE;
+process.env.TV_E2E_ACCOUNTS = path.join(PRIVATE, 'accounts.json');
+process.env.TV_TLS_CERT = path.join(PRIVATE, 'cert.pem');
+process.env.TV_TLS_KEY = path.join(PRIVATE, 'key.pem');
 
 export default defineConfig({
   testDir: '.',

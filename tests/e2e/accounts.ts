@@ -8,7 +8,7 @@ export interface Account {
   password: string;
 }
 
-export function account(name: 'signin' | 'shell' | 'account' | 'throttled'): Account {
+export function account(name: 'signin' | 'shell' | 'account' | 'language' | 'throttled'): Account {
   const file = process.env.TV_E2E_ACCOUNTS;
   if (!file) throw new Error('TV_E2E_ACCOUNTS is not set: run the tests with tests/e2e/playwright.config.ts');
   const accounts = JSON.parse(readFileSync(file, 'utf8')) as Record<string, Account>;

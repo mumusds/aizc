@@ -8,11 +8,11 @@ import { account } from './accounts.ts';
 const zh = copy('zh-CN');
 const en = copy('en');
 test.use({ locale: 'zh-CN' });
-test.describe.configure({ mode: 'serial' }); // one account, whose password and language the cases change in turn
+// Each case has its own account (tests/e2e/backend.py): one changes its password, the other its language.
 
-async function signIn(page: Page, password: string) {
+async function signIn(page: Page, password: string, name: 'account' | 'language' = 'account') {
   await page.goto('/login');
-  await page.locator('input[name="username"]').fill(account('account').username);
+  await page.locator('input[name="username"]').fill(account(name).username);
   await page.locator('input[name="password"]').fill(password);
   await page.locator('button[type="submit"]').click();
 }
@@ -56,7 +56,13 @@ test('the password changes after each mistake is named, and only the new one sig
   await expect(dialog).toBeHidden();
   await expect(page.getByRole('status')).toContainText(zh('settings.password.changed'));
 
-  // This device stays signed in; signing out ends it, and from then on only the new password works.
+  // This device stays signed in: the server still knows it after a reload (currentUser answers for this account).
+  const me = page.waitForResponse((response) => response.url().endsWith('/api/v1/auth/me'));
+  await page.reload();
+  expect((await me).status()).toBe(200);
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.getByText(account('account').username)).toBeVisible();
+  // Signing out ends it, and from then on only the new password works.
   await page.getByRole('button', { name: zh('settings.account.sign_out') }).click();
   await expect(page).toHaveURL(/\/login$/);
   await page.goto('/settings');
@@ -70,7 +76,7 @@ test('the password changes after each mistake is named, and only the new one sig
 test('the interface language is the user’s, kept by the server, and Escape leaves the dialog unchanged', async ({
   page,
 }) => {
-  await signIn(page, NEW_PASSWORD);
+  await signIn(page, account('language').password, 'language');
   await openAccount(page);
   await page.locator('.language-switcher button[lang="en"]').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(en('nav.settings'));

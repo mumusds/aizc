@@ -25,7 +25,7 @@ export function Settings() {
       navigate('/login', { replace: true });
     } catch {
       // The server could not sign this device out: it is still signed in, says so, and the button works again.
-      notify(text('auth.unavailable'), 'warn');
+      notify('auth.unavailable', 'warn');
       setLeaving(false);
     }
   };

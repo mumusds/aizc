@@ -24,7 +24,7 @@ from app.main import create_app
 from app.security.passwords import hash_password
 
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
-ACCOUNTS = ("signin", "shell", "account", "throttled")
+ACCOUNTS = ("signin", "shell", "account", "language", "throttled")
 ENGINES = ("chromium", "firefox", "webkit")
 
 

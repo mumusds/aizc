@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
+import { useApi, useSession } from './session.tsx';
 
 // The failures the end-to-end tests cannot bring about: the server refusing or unreachable at each step.
 const { document } = dom.window;
@@ -111,4 +112,149 @@ test('when the server cannot sign this device out, it stays, says so, and can tr
   assert.equal(out?.disabled, false);
   await click(out);
   assert.equal(dom.window.location.pathname, '/login');
+});
+
+/** A request the test answers when it chooses: what was asked, and how to answer it. */
+interface Asked {
+  method: string;
+  url: string;
+  body: unknown;
+  token: string | undefined;
+  answer: (response: Response) => void;
+}
+/** Answers currentUser at once; every other request waits in `asked` until the test answers it. */
+function waitingServer(me: unknown = ME) {
+  const asked: Asked[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me')) return json(200, me);
+    return new Promise<Response>((answer) =>
+      asked.push({
+        method: init?.method ?? 'GET',
+        url,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        token: (init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token'],
+        answer,
+      }),
+    );
+  }) as typeof fetch;
+  return asked;
+}
+const settle = () => act(() => new Promise((done) => setTimeout(done, 0)));
+
+test('languages chosen in a row are saved one at a time, in order; the page ends as the server has it', async () => {
+  const asked = waitingServer();
+  const container = await openSettings();
+  const en = container.querySelector('.language-switcher button[lang="en"]');
+  const zhButton = container.querySelector('.language-switcher button[lang="zh-CN"]');
+  await click(en);
+  await click(zhButton);
+  await click(en);
+  assert.equal(asked.length, 1, 'one at a time: the later choices wait');
+  assert.deepEqual(asked[0]?.body, { locale: 'en' });
+  asked[0]?.answer(json(200, {}));
+  await settle();
+  // zh-CN was overtaken by en again before its turn: only the latest is sent.
+  assert.equal(asked.length, 2);
+  assert.deepEqual(asked[1]?.body, { locale: 'en' });
+  asked[1]?.answer(json(500, { error: { code: 'internal' } }));
+  await settle();
+  // The last save failed: the page goes back to what the server has (the first en), and says so.
+  assert.equal(container.querySelector('h1')?.textContent, catalogs.en['nav.settings']);
+  assert.ok(notices().includes(catalogs.en['settings.not_saved']));
+});
+
+test('a 401 answering a request of an earlier session does not end the one signed in since', async () => {
+  const asked = waitingServer();
+  let probe: { call: ReturnType<typeof useApi>; session: ReturnType<typeof useSession> } | undefined;
+  function Probe() {
+    probe = { call: useApi(), session: useSession() };
+    return null;
+  }
+  const container = document.body.appendChild(document.createElement('div'));
+  await act(async () =>
+    createRoot(container).render(
+      <Providers locale="zh-CN">
+        <Probe />
+      </Providers>,
+    ),
+  );
+  let late: Promise<unknown> | undefined;
+  await act(async () => {
+    late = probe?.call('PUT', '/settings/preferences', { locale: 'en' }).catch((failure: unknown) => failure);
+  });
+  const out = act(async () => probe?.session.signOut());
+  await settle();
+  asked[1]?.answer(json(200, { ok: true }));
+  await out;
+  const back = act(async () => probe?.session.signIn('lin', 'p'));
+  await settle();
+  asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
+  await back;
+  asked[0]?.answer(json(401, { error: { code: 'not_authenticated' } }));
+  await act(async () => void (await late));
+  assert.equal(probe?.session.session.state, 'in', 'the new session goes on');
+  await act(async () => void probe?.call('POST', '/auth/logout').catch(() => undefined));
+  assert.equal(asked[3]?.token, 'second', "writes still carry the new session's token");
+});
+
+test('while a password change is on its way the dialog stays and its fields hold; the answer then closes it', async () => {
+  const asked = waitingServer();
+  const container = await openSettings();
+  await click(button(container, zh['settings.account.change_password']));
+  const dialog = document.querySelector('[role="dialog"]');
+  assert.ok(dialog);
+  const [current, fresh, again] = [...dialog.querySelectorAll('input')];
+  const set = (input: HTMLInputElement | undefined, value: string) => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+    input?.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  await act(async () => {
+    set(current, 'old one');
+    set(fresh, 'a new password, long enough');
+    set(again, 'a new password, long enough');
+  });
+  await click(button(dialog, zh['settings.password.submit']));
+  assert.equal(asked.length, 1);
+  await act(async () => {
+    dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  await click(button(dialog, zh['common.cancel']));
+  await click(dialog.querySelector(`button[aria-label="${zh['common.close']}"]`));
+  assert.ok(dialog.isConnected, 'Escape, Cancel and the close button wait for the answer');
+  assert.ok([current, fresh, again].every((input) => input?.readOnly));
+  asked[0]?.answer(json(200, { ok: true }));
+  await settle();
+  assert.equal(document.querySelector('[role="dialog"]'), null);
+  assert.ok(notices().includes(zh['settings.password.changed']));
+});
+
+test('a new password is counted in characters, as the API counts them: 11 emoji are too short, 12 are enough', async () => {
+  const asked = waitingServer();
+  const container = await openSettings();
+  await click(button(container, zh['settings.account.change_password']));
+  const dialog = document.querySelector('[role="dialog"]');
+  assert.ok(dialog);
+  const [current, fresh, again] = [...dialog.querySelectorAll('input')];
+  const set = (input: HTMLInputElement | undefined, value: string) => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+    input?.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  };
+  const eleven = '😀'.repeat(11); // 22 UTF-16 units
+  await act(async () => {
+    set(current, 'old one');
+    set(fresh, eleven);
+    set(again, eleven);
+  });
+  await click(button(dialog, zh['settings.password.submit']));
+  assert.equal(asked.length, 0, 'not sent');
+  assert.equal(fresh?.getAttribute('aria-invalid'), 'true');
+  const twelve = '😀'.repeat(12);
+  await act(async () => {
+    set(fresh, twelve);
+    set(again, twelve);
+  });
+  await click(button(dialog, zh['settings.password.submit']));
+  assert.deepEqual(asked[0]?.body, { current_password: 'old one', new_password: twelve });
+  asked[0]?.answer(json(200, { ok: true }));
+  await settle();
 });

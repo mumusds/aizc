@@ -1,31 +1,38 @@
 import { ApiFailure } from './api.ts';
-import { useLocale, useText } from './I18nProvider.tsx';
+import { useLocale } from './I18nProvider.tsx';
 import { type Locale, LOCALES, ownName } from './i18n.ts';
 import { useNotify } from './notices.tsx';
 import { useApi, useSession } from './session.tsx';
 
 /**
  * Each language named in itself, as the prototype's 中文 / English control; pressing one switches in place. Signed in,
- * the choice is the user's preference (users.locale, setPreferences): if it cannot be saved, the language goes back
- * and a notice says so.
+ * the choice is the user's preference (users.locale, setPreferences), saved one at a time in the order chosen, so the
+ * server ends with the latest choice; a choice overtaken by a later one is not sent. If the latest cannot be saved, the
+ * language goes back to what the server has and a notice says so.
  */
 export function LanguageSwitcher() {
   const { locale, setLocale } = useLocale();
-  const { session } = useSession();
+  const { session, localeSaves } = useSession();
   const call = useApi();
   const notify = useNotify();
-  const text = useText();
-  const choose = async (option: Locale) => {
+  const choose = (option: Locale) => {
     if (option === locale) return;
-    const before = locale;
     setLocale(option);
     if (session.state !== 'in') return;
-    try {
-      await call('PUT', '/settings/preferences', { locale: option });
-    } catch (failure) {
-      setLocale(before);
-      if (!(failure instanceof ApiFailure && failure.status === 401)) notify(text('settings.not_saved'), 'warn');
-    }
+    const saves = localeSaves(); // this session's: a later session has its own
+    saves.wanted = option;
+    saves.queue = saves.queue.then(async () => {
+      if (saves.wanted !== option) return; // a later choice is saved instead
+      try {
+        await call('PUT', '/settings/preferences', { locale: option });
+        saves.confirmed = option;
+      } catch (failure) {
+        if (saves.wanted !== option || saves !== localeSaves()) return; // overtaken, or the session is another
+        saves.wanted = saves.confirmed;
+        setLocale(saves.confirmed);
+        if (!(failure instanceof ApiFailure && failure.status === 401)) notify('settings.not_saved', 'warn');
+      }
+    });
   };
   return (
     <div className="language-switcher">
@@ -35,7 +42,7 @@ export function LanguageSwitcher() {
           type="button"
           lang={option}
           aria-pressed={option === locale}
-          onClick={() => void choose(option)}
+          onClick={() => choose(option)}
         >
           {ownName(option)}
         </button>
