@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -27,6 +28,7 @@ from test_ai_settings_api import AI, add_connector, as_written, put, signed_in, 
 from test_ai_settings_api import settings as settings_body
 from test_outbound import LOOPBACK, Recorder, allow, own_private_address
 
+from app.ai import egress as egress_module
 from app.ai import outbound
 from app.ai.egress import Blocked, Call, send
 from app.config import AppConfig, HostModel
@@ -768,6 +770,46 @@ def test_a_preference_committed_while_the_last_decision_waits_for_the_workspace_
     assert runs(live_db, account)[-1] == ("failed", {"error": "policy_forbids_remote"})
 
 
+@pytest.mark.parametrize("change", ["cleared", "added"])
+def test_resources_changed_while_the_call_is_handed_over_are_refused(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:  # fmt: skip
+    """ADR-031 point 4. While the egress copies the body, another thread of the caller changes the call: it clears the
+    resources of a body that carries a local_only document, or adds that document's text and id to a call that had
+    none. Either way the call handed over was never one consistent call: nothing is decided, the remote model gets
+    nothing and no run is left (a call handed over unchanged afterwards goes)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    document = add_resource(live_db, account, "document")
+    messages = [{"role": "user", "content": "PRIVATE" if change == "cleared" else "public"}]
+    resources = [document] if change == "cleared" else []
+    handed = Call(account.workspace_id, account.user_id, to_remote, resources, "summarize", "p1",
+                  {"messages": messages})  # fmt: skip
+    copies: list[str] = []
+
+    def dumps(value: Any, **kwargs: Any) -> str:
+        if not copies and change == "added":  # right before the body is copied
+            messages.append({"role": "user", "content": "PRIVATE"})
+            resources.append(document)
+        copies.append("dumps")
+        return json.dumps(value, **kwargs)
+
+    def loads(text: str) -> Any:
+        if change == "cleared":  # right after the body is copied
+            resources.clear()
+        return json.loads(text)
+
+    monkeypatch.setattr(egress_module, "json", SimpleNamespace(dumps=dumps, loads=loads))
+    assert refused(engine, config, handed) == "call_changed"
+    monkeypatch.undo()
+    assert remote.requests == [] and runs(live_db, account) == []
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
+
+
 @pytest.mark.parametrize(
     "payload",
     [{"text": "\ud800"}, {"temperature": float("nan")}, {"stop": {"a", "b"}}],
@@ -803,7 +845,7 @@ def test_a_2xx_reply_counts_only_within_the_size_cap(
     reply is not taken: the model ran, so the run is unknown."""
     account = make_account()
     settings(live_db, account)
-    size = outbound.MAX_REPLY + over
+    size = 8 * 1024 * 1024 + over  # ADR-031 point 4, not the implementation's own constant
     reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size
     server = socket.create_server(("127.0.0.1", 0))
     address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
@@ -883,22 +925,45 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
         assert len(endpoint.requests) == 1
 
 
+CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
+
+
 @pytest.mark.parametrize(
-    ("reply", "outcome"),
+    ("reply", "outcome", "body"),
     [
-        # the status line, then the connection ends: the headers end at end of file, as does a body without length
-        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "unframed_reply"})),
-        (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}", ("unknown", {"error": "unframed_reply"})),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200})),
+        # the status line, then the connection ends: the headers never reached their blank line
+        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        # neither a length nor chunked: it ends where the connection does
+        (b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\n{}", ("unknown", {"error": "unframed_reply"}), None),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200}), b""),
+        # a length was announced, but the headers never reached their blank line
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        # 204 has no body by definition, so its end is where its headers end, whatever it announces
+        (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked \r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
+        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
+        # optional whitespace around the field value: still chunked, and decoded
+        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
+        (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"}), None),
+        # chunked announced, then cut before the headers' blank line
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"}), None),
     ],
-    ids=["status-line-only", "no-length", "empty-with-length"],
+    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-chunked",
+         "204-chunked-with-whitespace", "204-cut", "chunked", "chunked-with-whitespace", "chunked-no-end",
+         "chunked-trailer-cut", "chunked-headers-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    reply: bytes, outcome: tuple[str, dict[str, Any]],
+    reply: bytes, outcome: tuple[str, dict[str, Any]], body: bytes | None,
 ) -> None:  # fmt: skip
     """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
-    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds."""
+    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds, and so does a 204,
+    which has no body; either one cut off before the blank line that ends its headers is unknown. A chunked 200 counts
+    only with the blank line that ends it after the last chunk (and any trailer)."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
@@ -908,11 +973,42 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
         framed = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="f")
         to_host = entry(live_db, account, "host", address, model="f")
         if outcome[0] == "succeeded":
-            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == b""
+            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == body
         else:
-            assert refused(engine, cfg(live_config, framed), call(account, to_host)) == "unframed_reply"
+            assert refused(engine, cfg(live_config, framed), call(account, to_host)) == outcome[1]["error"]
         answering.result(timeout=10)
     assert runs(live_db, account) == [outcome]
+
+
+def test_time_lost_before_the_last_hop_does_not_extend_the_deadline(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-031 point 3. The call is recorded, then its thread stalls past the call's deadline before the last hop
+    starts: the last hop keeps the call's own deadline rather than starting a fresh one, so nothing is written."""
+    account = make_account()
+    settings(live_db, account)
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
+    real = outbound.post_json
+
+    def stalled(*args: Any, **kwargs: Any) -> outbound.Reply:
+        time.sleep(1.2)  # past the 1 s deadline below
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(outbound, "post_json", stalled)
+    assert refused_within(engine, config, call(account, to_host), timeout=1) == "timed_out"
+    monkeypatch.undo()
+    assert local.requests == []
+    assert runs(live_db, account) == [("failed", {"error": "timed_out"})]
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200  # positive control
+
+
+def refused_within(engine: Engine, config: AppConfig, made: Call, *, timeout: float) -> str:
+    with pytest.raises(Blocked) as caught:
+        send(engine, config, made, timeout=timeout)
+    return caught.value.reason
 
 
 def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhile(
@@ -1198,11 +1294,16 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     document = add_resource(live_db, account, "document")
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (document,))
+        let_go = threading.Timer(3.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
         started = time.monotonic()
-        with pytest.raises(Blocked, match="policy_forbids_remote"):
-            send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote, document), timeout=1)
-        assert time.monotonic() - started < 2.5
-    assert remote.requests == []
+        try:
+            with pytest.raises(Blocked, match="policy_forbids_remote"):
+                send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote, document), timeout=1)
+            took = time.monotonic() - started
+        finally:
+            let_go.cancel()
+    assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
             "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
