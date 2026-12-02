@@ -120,3 +120,17 @@
 变异检验：受测提交 `331f175`，3 处（再打开时不删关闭记录、最小高度也算行、一行时不看换行符），抓到 2 处；“不删关闭记录”没抓到，因为组件用例在 jsdom 里没有重放外层的那一轮，`cd30db4` 补上直接调用栈的用例。在 `cd30db4` 上重跑 3 处，全部抓到。日志 `reports/runtime/mutants-20261202T202634Z-t061b-c1/mutants.log`，SHA-256 `f5dec68ff2e21196515addb4f087907d53d72f54a037203bdf96f604839cc881`；`reports/runtime/mutants-20261202T202634Z-t061b-c1b/mutants.log`，SHA-256 `f903eff92df9cb0c23752c31823dbe93ca004c72bca23bdf5157533f5b654fdf`。
 
 高、中级条数：各轮 8、5、4、4、4；收口复核 2。按停审以后的做法，修复后只复核修复差异。
+
+## 收口复核之后的复核，第 1 次：没有通过
+
+- 审核的差异：`a68580a..a833f1a`
+- 结论：changes_requested；高 0、中 1、低 0；没有后续待办。审核意见：两处实现修复都符合预期
+- 原始结果：`reports/runtime/codex-review-20261202T202658Z-rclosing.CkJkAw/review.json`（主工作区也存了一份），SHA-256 `9be972578418c9af13d4ecc21f5b9eb8a636bf436d378c796851516545b41a5a`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1110f44`） |
+|---|---|---|---|---|
+| C1 | 中 | StrictMode 的组件用例没有重放外层对话框的首次挂载：`mount()` 把 StrictMode 包在 `I18nProvider` 里面，与 `main.tsx` 的层级不同，去掉修复时这个用例仍然通过 | 成立（上一节已记下这一点，当时只补了直接调用栈的用例） | 用例照 `main.tsx` 挂载：StrictMode 在根上、包着 provider。跟踪栈的调用，外层对话框确实依次打开、关闭、再打开；只跑这一个用例、去掉修复时它失败 |
+
+变异检验（受测提交 `1110f44`）：“再打开时不删关闭记录”只跑 StrictMode 组件用例，抓到；收口复核的 3 处全套重跑，全部抓到。日志 `reports/runtime/mutants-20261202T202923Z-t061b-c2/mutants.log`，SHA-256 `1d4cf894457a61f87e2d3f02cfd4d10bed0eb34558e6701016d3a0dffa56f392`；`reports/runtime/mutants-20261202T202923Z-t061b-c2all/mutants.log`，SHA-256 `a41c3e5d7e8b7cfa48543adf9ee4d53ed89a12d12eac952ad140bb60ea657674`。
+
+高、中级条数：各轮 8、5、4、4、4；收口复核 2，再复核 1。
