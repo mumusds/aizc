@@ -255,8 +255,15 @@
   "statusbar.processing": "{count} processing",
   "statusbar.embed": "Embeddings",
   "statusbar.connector": "Private model {state}",
+  "statusbar.connector.online": "online",
+  "statusbar.connector.offline": "offline",
+  "statusbar.connector.none": "none",
   "statusbar.remote": "Cloud model {state}",
+  "statusbar.remote.on": "on",
+  "statusbar.remote.off": "off",
   "statusbar.vault": "Vault {state}",
+  "statusbar.vault.locked": "locked",
+  "statusbar.vault.unlocked": "unlocked",
   "auth.login": "Sign in",
   "auth.register": "Register with an invite",
   "auth.username": "Username",
@@ -318,5 +325,6 @@
   "common.just_now": "Just now",
   "common.all": "All",
   "common.unknown": "Unknown",
+  "common.close": "Close",
   "common.theme": "Switch theme"
 }

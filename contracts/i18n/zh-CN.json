@@ -255,8 +255,15 @@
   "statusbar.processing": "整理中 {count}",
   "statusbar.embed": "本机嵌入",
   "statusbar.connector": "内网模型 {state}",
+  "statusbar.connector.online": "在线",
+  "statusbar.connector.offline": "离线",
+  "statusbar.connector.none": "未接入",
   "statusbar.remote": "云端模型 {state}",
+  "statusbar.remote.on": "已启用",
+  "statusbar.remote.off": "已关闭",
   "statusbar.vault": "保险箱 {state}",
+  "statusbar.vault.locked": "已上锁",
+  "statusbar.vault.unlocked": "已解锁",
   "auth.login": "登录",
   "auth.register": "用邀请码注册",
   "auth.username": "用户名",
@@ -318,5 +325,6 @@
   "common.just_now": "刚刚",
   "common.all": "全部",
   "common.unknown": "未知",
+  "common.close": "关闭",
   "common.theme": "切换明暗主题"
 }

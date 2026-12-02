@@ -20,3 +20,20 @@
 后续待办：现有的 `command.hint.weak` 与原型 `design/core.js` 第 212 行的弱信号提示措辞不同（原型告诉使用者可以用 /加密），接入这个交互的任务（T037）按 docs/37 对齐。
 
 高、中级条数：4。
+
+## 第 2 轮
+
+- 审核的提交：`origin/main...34373a9`，重点是 `331adad..34373a9`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261202T180227Z-r2.zlMMPH/review.json`（主工作区也存了一份），SHA-256 `4c7fcae6ee4dd1fec57896cf5c87fabdcf2add930a1d6be775d63e738e8b04c9`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（本提交） |
+|---|---|---|---|---|
+| R2-01 | 中 | 对话框右上角关闭按钮的无障碍名称（关闭、Close）目录里没有；`command.menu.close` 是命令菜单的按键说明，英文小写 | 成立 | 加 `common.close` |
+| R2-02 | 中 | 状态栏三个 `{state}` 模板没有可填的状态词（在线、离线、未接入；已启用、已关闭；已上锁、已解锁） | 成立 | 按原型 `design/web/app.js` 的状态栏加七个键，放在各自的模板旁 |
+
+后续待办（归接入这些交互的任务）：T037 接入命令栏时，`command.hint.secret` 的英文也与原型 `design/core.js` 第 212 行有出入，与 `command.hint.weak` 一起对齐；阅读页的可移除标签要补“移除标签”（`design/core.js` 第 46 行）。
+
+共 41 个键，目录 328 个键。
+
+高、中级条数：4、2。
