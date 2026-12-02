@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
-import { cascade, last } from './contrast.testing.ts';
+import { brightness, cascade, last } from './contrast.testing.ts';
 import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
@@ -141,13 +141,6 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
   }
 });
 
-// How bright a rule draws its element: the product of its filter's brightness() factors (none is 1).
-const brightness = (value: string | undefined) =>
-  [...(value ?? '').matchAll(/brightness\(\s*([\d.]+)(%?)\s*\)/g)].reduce(
-    (product, [, amount, percent]) => (product * Number(amount)) / (percent ? 100 : 1),
-    1,
-  );
-
 test('a button answers the pointer: the plain one changes its background, the primary one brightens (as in the prototype)', () => {
   const entries = cascade(rules).filter(({ context }) => context === '');
   const of = (selector: string) => entries.find((entry) => entry.selector === selector);
@@ -161,10 +154,9 @@ test('a button answers the pointer: the plain one changes its background, the pr
     const entry = of(selector);
     return entry && last(entry, 'filter');
   };
-  assert.ok(
-    brightness(filter('.btn--primary:hover')) > brightness(filter('.btn--primary')),
-    'the primary button does not brighten',
-  );
+  // The prototype's own factor: brighter, and only so much (the contrast check reads the colours with it applied).
+  assert.equal(brightness(filter('.btn--primary:hover')), 1.08, 'the primary button brightens as the prototype does');
+  assert.equal(brightness(filter('.btn--primary')), 1);
   assert.equal(brightness('brightness(1)'), 1); // no change is no answer
   assert.equal(brightness('brightness(108%) contrast(1.1)'), 1.08);
 });

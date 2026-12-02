@@ -65,6 +65,12 @@ test('the check fails what a reader could not read', () => {
     '.btn--primary { background: var(--accent); color: var(--accent-contrast); } .btn.btn--primary { color: var(--accent); }',
     '.field__help { color: var(--text); background: light-dark(var(--text), transparent); }', // 1:1 in the light theme
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border: var(--danger); }", // style reset to none
+    '.field { background: transparent; } .field > label { color: var(--brand-on); background: transparent; }', // page shows through
+    '.input { border: 1px solid var(--text-3); background: currentColor; }', // text on itself
+    '.input { border: 1px solid var(--text-3); } .field .input { border: none; }', // reached through its container
+    '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(10.8); }',
+    '.side { background: var(--brand); color: var(--brand-on); } .side + .note { color: var(--brand-on); }', // a sibling holds nothing
+    '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
     // Borders an empty input is found by.
@@ -88,6 +94,7 @@ test('the check passes what a reader can read', () => {
     '.input { border: 1px solid var(--text-3); } .input:hover { border-color: var(--text-2); }',
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border-color: var(--danger); }",
     '.tag { background: var(--bg-sunken); } .tag--on { color: var(--accent); background: transparent; }',
+    '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }',
   ]) {
     assert.deepEqual(sample(css), [], css);
   }

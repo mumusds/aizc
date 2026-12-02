@@ -131,8 +131,25 @@ const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var
 const NOT_A_COLOUR = /^(inherit|currentcolor|unset|initial|revert|none)$/i;
 // Shapes that hold no text: the status dots.
 const TEXTLESS = /^\.dot\b/;
-/** Controls found by their border alone when empty (WCAG 1.4.11): inputs, and the command bar. */
-export const BOUNDED = /^\.(input|cmd)\b(?!__)/;
+/** Controls found by their border alone when empty (WCAG 1.4.11): inputs and the command bar, however the selector
+ * reaches them (.input, .field .input, .cmd:focus-within). */
+export const bounded = (selector: string) => {
+  const compound = compoundOf(selector);
+  return compound.has('.input') || compound.has('.cmd');
+};
+
+/** How bright a filter draws its element: the product of its brightness() factors (none is 1). */
+export const brightness = (value: string | undefined) =>
+  [...(value ?? '').matchAll(/brightness\(\s*([\d.]+)(%?)\s*\)/g)].reduce(
+    (product, [, amount, percent]) => (product * Number(amount)) / (percent ? 100 : 1),
+    1,
+  );
+const brighter = (colour: Rgba, factor: number): Rgba => ({
+  r: Math.min(255, colour.r * factor),
+  g: Math.min(255, colour.g * factor),
+  b: Math.min(255, colour.b * factor),
+  a: colour.a,
+});
 
 /** The simple selectors of a selector's last compound, with the block of each BEM modifier (.btn for .btn--primary). */
 function compoundOf(selector: string): Set<string> {
@@ -150,6 +167,8 @@ export interface Pair {
   /** What shows through `background` where it is see-through: the backgrounds under it, or the page's surfaces. */
   through: string[];
   minimum: number;
+  /** The brightness() its element is drawn with (the primary button under the pointer): both colours change. */
+  factor: number;
   entry: Entry;
 }
 
@@ -198,32 +217,47 @@ export function pairsOf(sheet: Rule[]): Pair[] {
         splitTop(base.selector, ' ').length === 1 &&
         [...compoundOf(base.selector)].every((simple) => mine.has(simple)),
     );
-    const steps = splitTop(entry.selector, ' ').filter((step) => !/^[>+~]$/.test(step));
-    const containers = steps
-      .slice(0, -1)
-      .map((_, at) => steps.slice(0, at + 1).join(' '))
+    // Its containers: each compound of the selector followed by a descendant or child combinator (in `A + B C`, B
+    // holds C, A is B's sibling and holds nothing here).
+    const tokens = splitTop(entry.selector, ' ');
+    const containers = tokens
+      .map((token, at) => ({ token, at }))
+      .filter(
+        ({ token, at }) => !/^[>+~]$/.test(token) && at < tokens.length - 1 && !/^[+~]$/.test(tokens[at + 1] ?? ''),
+      )
+      .map(({ at }) => tokens.slice(0, at + 1).join(' '))
       .flatMap((prefix) => entries.filter((other) => other.selector === prefix && sameContext(other)));
     const present = (values: (string | undefined)[]) => values.filter((value): value is string => !!value);
     const text = TEXTLESS.test(entry.selector) ? undefined : colourIn(entry, 'color');
-    const own = colourIn(entry, 'background', 'background-color');
+    // The colour the element's text takes: its own, or what it modifies, or its container's, or the page's. A
+    // background or border in currentColor is that colour.
+    const textOf = () =>
+      text ??
+      present(bases.map((base) => colourIn(base, 'color')))[0] ??
+      present(containers.map((container) => colourIn(container, 'color'))).at(-1) ??
+      pageText;
+    const asText = (value: string | undefined) => (value && /^currentcolor$/i.test(value) ? textOf() : value);
+    const own = asText(last(entry, 'background', 'background-color')) ?? undefined;
+    const ownColour = own && !NOT_A_COLOUR.test(own) ? own : undefined;
     const containerGrounds = present(containers.map((c) => colourIn(c, 'background', 'background-color')));
     const ground = containerGrounds.length ? containerGrounds : SURFACES;
     const under = [...present(bases.map((b) => colourIn(b, 'background', 'background-color'))), ...ground];
     const candidates: [string, string, string[], number][] = [];
-    if (text) for (const bg of own ? [own] : under) candidates.push([text, bg, under, 4.5]);
-    if (!text && own && !TEXTLESS.test(entry.selector)) {
+    if (text) for (const bg of ownColour ? [ownColour] : under) candidates.push([text, bg, under, 4.5]);
+    if (!text && ownColour && !TEXTLESS.test(entry.selector)) {
       const inherited = present(bases.map((base) => colourIn(base, 'color')));
-      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, own, under, 4.5]);
+      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, ownColour, under, 4.5]);
     }
     const outline = last(entry, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
       const ring = splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p));
       if (ring) for (const surface of SURFACES) candidates.push([ring, surface, SURFACES, 3]);
     }
-    const edge = BOUNDED.test(entry.selector) ? borderOf(entry).colour : undefined;
+    const edge = bounded(entry.selector) ? asText(borderOf(entry).colour) : undefined;
     if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, SURFACES, 3]);
+    const filter = last(entry, 'filter') ?? present(bases.map((base) => last(base, 'filter')))[0];
     for (const [fg, bg, through, minimum] of candidates)
-      found.push({ where, text: fg, background: bg, through, minimum, entry });
+      found.push({ where, text: fg, background: bg, through, minimum, factor: brightness(filter), entry });
   }
   return found;
 }
@@ -232,7 +266,7 @@ export function pairsOf(sheet: Rule[]): Pair[] {
 export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Rule[]): string[] {
   const entries = cascade(sheet);
   const failed: string[] = [];
-  for (const { where, text, background, through, minimum, entry } of pairs) {
+  for (const { where, text, background, through, minimum, factor, entry } of pairs) {
     const needed = [...`${text} ${background} ${through.join(' ')}`.matchAll(/var\(--([\w-]+)\)/g)]
       .map((m) => m[1] ?? '')
       .filter((name) => !(name in (themes.light?.tokens ?? {})));
@@ -252,11 +286,16 @@ export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Ru
           failed.push(`${name}: ${where}: see-through text ${text} (${shown(fg)}) cannot be judged`);
           continue;
         }
-        // A see-through background is judged as drawn over each thing that can show through it.
-        const grounds =
-          bg.a >= 0.999 ? [bg] : through.map((t) => colourOf(t, theme, local)).map((g) => (g ? over(bg, g) : null));
+        // A see-through background is judged as drawn over each thing that can show through it, and a see-through
+        // one of those over each surface of the page, until the colour is solid.
+        const solid = (value: string): (Rgba | null)[] => {
+          const colour = colourOf(value, theme, local);
+          if (!colour || colour.a >= 0.999) return [colour];
+          return SURFACES.map((surface) => colourOf(surface, theme, local)).map((g) => (g ? over(colour, g) : null));
+        };
+        const grounds = bg.a >= 0.999 ? [bg] : through.flatMap(solid).map((g) => (g ? over(bg, g) : null));
         for (const ground of grounds) {
-          const ratio = ground ? contrast(fg, ground) : 0;
+          const ratio = ground ? contrast(brighter(fg, factor), brighter(ground, factor)) : 0;
           if (ratio < minimum)
             failed.push(
               `${name}: ${where}: ${text} (${shown(fg)}) on ${background} (${ground ? shown(ground) : '?'}) is ${ratio.toFixed(2)}:1`,
@@ -271,7 +310,7 @@ export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Ru
 /** Inputs and the command bar must draw their border: a width above zero and a visible style, in every state. */
 export function unbounded(sheet: Rule[]): string[] {
   const found: string[] = [];
-  for (const entry of cascade(sheet).filter(({ selector }) => BOUNDED.test(selector))) {
+  for (const entry of cascade(sheet).filter(({ selector }) => bounded(selector))) {
     const { width, style } = borderOf(entry);
     const base = /^\.(input|cmd)$/.test(entry.selector);
     const drawn = (w?: string) => !!w && !/^0(\.0*)?([a-z]+)?$/i.test(w);
