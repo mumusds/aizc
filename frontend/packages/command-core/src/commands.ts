@@ -35,15 +35,14 @@ function normalise(word: string): string {
 // The longest key, in characters: a word longer than it calls up nothing, so a long paste is not folded through.
 const LONGEST = Math.max(...COMMANDS.flatMap((command) => keysOf(command).map((key) => [...key].length)));
 
-/** Whether the word has more characters than any key (folding never shortens: each character folds to one or more). */
+/**
+ * Whether the word has more characters (code points; a lone surrogate is one) than any key: folding never shortens,
+ * each character folding to one or more. A character is at most two UTF-16 units, so a word of more than twice the
+ * longest key's units is longer at once; a shorter one is counted, which is at most that many units.
+ */
 function longerThanAnyKey(word: string): boolean {
-  if (word.length <= LONGEST) return false; // no more characters than UTF-16 units
-  let count = 0;
-  for (let unit = 0; unit < word.length && count <= LONGEST; unit += 1) {
-    const code = word.charCodeAt(unit);
-    if (code < 0xdc00 || code > 0xdfff) count += 1; // a low surrogate ends a character already counted
-  }
-  return count > LONGEST;
+  if (word.length > 2 * LONGEST) return true;
+  return [...word].length > LONGEST;
 }
 
 /**

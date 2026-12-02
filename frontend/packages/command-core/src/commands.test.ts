@@ -112,6 +112,12 @@ test('a word longer than any key calls up nothing at once, and the whole text st
   assert.deepEqual(parsed, { command: null, unknown: true, rest: long });
   assert.ok(took < 50, `${took.toFixed(1)} ms`);
   assert.deepEqual(matchCommands('discovers'), [], 'one character more than the longest key (discover)');
+  // A lone low surrogate is a character of its own (a JavaScript string can hold one): nine of them are nine.
+  assert.deepEqual(matchCommands('discover\udc00'), []);
+  const lone = `/${'\udc00'.repeat(1_048_576)}`;
+  const from = performance.now();
+  assert.deepEqual(parseCommand(lone), { command: null, unknown: true, rest: lone });
+  assert.ok(performance.now() - from < 50, 'lone surrogates are counted, not folded through');
   // Mathematical bold letters fold to ASCII; seven of them are fourteen UTF-16 units but seven characters, no more
   // than the longest key: still matched.
   const bold = String.fromCodePoint(...[...'kaiyuan'].map((letter) => 0x1d41a + letter.charCodeAt(0) - 0x61));
