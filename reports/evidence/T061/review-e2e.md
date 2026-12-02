@@ -115,3 +115,19 @@
 变异检验（受测提交 `6518d3f`）：2 处（先按文本折叠再跟随、链接目标按给的目录读），都抓到。日志 `reports/runtime/mutants-20261202T195218Z-t061e-c2/mutants.log`，SHA-256 `15ec1d10437c9b9c01468b66c9ca89b086fe41df5e4cbf233113abba856b277a`。
 
 高、中级条数：各轮 4、4、4；收口复核 5，再复核 3、1。
+
+## 收口复核之后的复核，第 3 次：没有通过
+
+- 审核的差异：`6dff2ea..b677a4f`
+- 结论：changes_requested；高 1、中 2、低 0；没有后续待办。审核意见：链接目标里的 `..` 已正确处理
+- 原始结果：`reports/runtime/codex-review-20261202T195300Z-rclosing.syMAXT/review.json`（主工作区也存了一份），SHA-256 `4379fe95848311bcd9cd8a71d0f3306f3c54a61678b11c8268da145c20289014`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`ddbcdf7`） |
+|---|---|---|---|---|
+| C3-01 | 高 | 守卫对命令行给的 `--output` 先跟随链接再取上级，而 Playwright 先按文本折叠再清空：同一个值两边算出的目录可能不同 | 成立（上一次修复引入的回退） | 命令行的值先按 Playwright 的方式折叠（`path.resolve`），再求它的真实位置；链接自己的目标仍按文本逐分量跟随。用例：`work/linkout/../design/screenshots`（`linkout` 指向别处），被拒绝 |
+| C3-02 | 中 | 相对 junit 用例的错误落点用固定的 `tests/e2e/reports`，那里原有的东西（悬空链接）会被删掉 | 成立 | 错误落点按本次运行目录的唯一名字算出，结束时只删这个名字 |
+| C3-03 | 中 | `reports/runtime` 被 git 忽略，干净检出里不存在，`mkdtempSync` 会失败 | 成立 | 先 `mkdirSync(..., { recursive: true })` |
+
+变异检验（受测提交 `ddbcdf7`）：1 处（命令行的值不折叠），抓到。日志 `reports/runtime/mutants-20261202T195758Z-t061e-c3/mutants.log`，SHA-256 `7a2d91e4efcf08e08d01ef1a3d7f619dd6a58e1c974f388f0948a61abaf37e17`。
+
+高、中级条数：各轮 4、4、4；收口复核 5，再复核 3、1、3。
