@@ -187,10 +187,16 @@ function specificity(selector: string): number {
   let opened = '';
   for (let at = 0; at < selector.length; at++) {
     if (selector.startsWith(':where(', at)) {
+      // Only the selector's own parentheses count: one inside a quoted attribute value, or escaped, is text.
       let depth = 0;
+      let quote = '';
       for (at += ':where'.length; at < selector.length; at++) {
-        if (selector[at] === '(') depth++;
-        else if (selector[at] === ')' && --depth === 0) break;
+        const char = selector[at];
+        if (char === '\\') at++;
+        else if (quote) quote = char === quote ? '' : quote;
+        else if (char === '"' || char === "'") quote = char;
+        else if (char === '(') depth++;
+        else if (char === ')' && --depth === 0) break;
       }
     } else opened += selector[at];
   }
