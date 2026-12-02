@@ -138,8 +138,9 @@ function pairsOf(sheet: Rule[]): Pair[] {
 }
 // Shapes that hold no text: the status dots.
 const TEXTLESS = /^\.dot\b/;
-// Controls found by their border alone when empty: the border keeps 3:1 against the page (WCAG 1.4.11).
-const BOUNDED = /^\.input\b/;
+// Controls found by their border alone when empty, the command bar among them: the border keeps 3:1 against the
+// page, idle and focused (WCAG 1.4.11).
+const BOUNDED = /^\.(input|cmd)\b(?!__)/;
 const pageText = (sheet: Rule[]) =>
   one(get(sheet.find((rule) => rule.selector === 'body') ?? ({ declarations: [] } as unknown as Rule), 'color')) ??
   'var(--text)';

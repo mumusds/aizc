@@ -1,5 +1,5 @@
 import { type InputHTMLAttributes, type ReactNode, useId } from 'react';
-import { classes } from './classes.ts';
+import { classes, shows } from './classes.ts';
 
 type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'aria-describedby' | 'aria-invalid'> & {
   label: ReactNode;
@@ -7,8 +7,6 @@ type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'aria-describedby' | 'a
   error?: ReactNode;
   mono?: boolean;
 };
-
-const shows = (node: ReactNode) => node != null && node !== false && node !== true && node !== '';
 
 /** A labelled input (docs/39 §5): the label names it, the help and the error describe it, and an error marks it invalid. */
 export function Field({ label, help, error, mono = false, id, className, ...input }: Props) {

@@ -128,10 +128,20 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
     { property: 'transition', value: 'none !important' },
     { property: 'animation', value: 'none !important' },
   ]);
+  // One field may drop its own ring: the command bar's, whose whole bar shows the focus in the mode's colour.
+  const shownByBar = rules.some(
+    ({ selector, declarations }) =>
+      selector === '.cmd:focus-within' &&
+      declarations.some(({ property, value }) => property === 'border-color' && value === 'var(--mode)') &&
+      declarations.some(({ property, value }) => property === 'box-shadow' && value.includes('var(--mode)')),
+  );
   for (const { file, selector, declarations } of rules) {
     for (const { property, value } of declarations) {
-      if (/^outline(-style|-width)?$/.test(property)) {
-        assert.doesNotMatch(value, /^(none|0)\b/, `${file} ${selector} hides the focus outline`);
+      if (/^outline(-style|-width)?$/.test(property) && /^(none|0)\b/.test(value)) {
+        assert.ok(
+          selector === '.cmd__input:focus-visible' && shownByBar,
+          `${file} ${selector} hides the focus outline`,
+        );
       }
     }
   }

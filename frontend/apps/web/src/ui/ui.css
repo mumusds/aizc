@@ -320,3 +320,286 @@ textarea {
 .dot--info {
   background: var(--info);
 }
+
+/* Command bar: the one emphasised element of the site. Its border and glow take the mode's colour when focused;
+   idle, the border keeps 3:1 against the page like any input (WCAG 1.4.11; the prototype's --line-strong does not). */
+.cmd {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-3);
+  padding: var(--s-2);
+  border: 1px solid var(--text-3);
+  border-radius: var(--r-bar);
+  background: var(--bg-raised);
+  transition:
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+.cmd:focus-within {
+  border-color: var(--mode);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode) 24%, transparent);
+}
+.cmd__field {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+}
+.cmd__input {
+  width: 100%;
+  min-height: 28px;
+  max-height: 180px;
+  padding: var(--s-1) 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--fs-lg);
+  line-height: 20px;
+  resize: none;
+}
+/* The bar shows the focus as a whole (.cmd:focus-within), so the field inside does not draw a second ring. */
+.cmd__input:focus-visible {
+  outline: none;
+}
+.cmd__input::placeholder {
+  color: var(--text-3);
+}
+.cmd__hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.cmd__go {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--s-2);
+  height: 28px;
+  padding: 0 var(--s-2);
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.cmd__go:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.cmd--hero {
+  padding: var(--s-3);
+}
+.cmd--hero .cmd__input {
+  min-height: 34px;
+  font-size: var(--fs-xl);
+  line-height: 26px;
+}
+.cmd--hero .mode-label {
+  padding: var(--s-2) var(--s-3);
+  font-size: var(--fs-md);
+}
+.cmd--hero .cmd__go {
+  height: 34px;
+}
+.kbd {
+  display: inline-block;
+  min-width: 20px;
+  padding: 0 var(--s-1);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--r-chip);
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 17px;
+  text-align: center;
+}
+@media (any-pointer: coarse) {
+  .cmd__go {
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+  }
+}
+
+/* Rows: content is a list separated by hairlines, not a grid of identical cards. */
+.list {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+  background: var(--bg-raised);
+  list-style: none;
+}
+.list--flush {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border-bottom: 1px solid var(--line);
+}
+.row:last-child {
+  border-bottom: 0;
+}
+.row:hover {
+  background: var(--bg-hover);
+}
+.list--flush .row {
+  padding-right: var(--s-1);
+  padding-left: var(--s-1);
+}
+.row__body {
+  min-width: 0;
+}
+.row__title {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.row__sub {
+  display: -webkit-box;
+  margin: var(--s-1) 0 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.row__foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1) var(--s-2);
+  margin-top: var(--s-2);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.row__meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--s-1);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  text-align: right;
+  white-space: nowrap;
+}
+/* Below 760px the meta on the right folds away (docs/14 §6). */
+@media (max-width: 760px) {
+  .row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .row__meta {
+    display: none;
+  }
+}
+
+/* Dialog: over a dark shade in both themes (--shade). */
+.shade {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: var(--s-4);
+  background: color-mix(in srgb, var(--shade) 55%, transparent);
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(460px, 100%);
+  max-height: calc(100vh - var(--s-7));
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-bar);
+  background: var(--bg-raised);
+}
+.dialog--wide {
+  width: min(680px, 100%);
+}
+.dialog__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4) var(--s-2);
+}
+.dialog__title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 650;
+}
+.dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  padding: var(--s-1) var(--s-4) var(--s-3);
+  overflow: auto;
+}
+.dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s-2);
+  padding: var(--s-3) var(--s-4);
+  border-top: 1px solid var(--line);
+}
+.icon {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Toasts: above the status bar, inverted, one line and at most one action. */
+.toasts {
+  position: fixed;
+  bottom: calc(var(--statusbar-h) + var(--s-4));
+  left: 50%;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-2);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.toast {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  max-width: min(560px, 92vw);
+  padding: var(--s-2) var(--s-3);
+  border-radius: var(--r-panel);
+  background: var(--text);
+  color: var(--bg);
+  font-size: var(--fs-sm);
+  pointer-events: auto;
+}
+.toast--warn {
+  background: var(--warn);
+  color: var(--bg);
+}
+.toast--danger {
+  background: var(--danger);
+  color: var(--bg);
+}
+/* The toast's button takes the toast's colours, hovered too (.btn:hover would put page colours under it). */
+.toast .btn,
+.toast .btn:hover {
+  border-color: currentColor;
+  background: transparent;
+  color: inherit;
+}
