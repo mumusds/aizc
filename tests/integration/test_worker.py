@@ -750,6 +750,11 @@ def test_each_phase_of_a_job_has_its_own_watchdog_bound(
 
 def test_the_worker_refuses_to_run_as_pid_1(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "getpid", lambda: 1)
+
+    def past_the_check() -> None:  # anything after the check would fork a watchdog and loop on a dead database
+        raise AssertionError("the worker went past its PID 1 check")
+
+    monkeypatch.setattr(worker, "Watchdog", past_the_check)
     before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
     try:
         assert worker.run(database_url="postgresql://nobody:nothing@127.0.0.1:9/none") == 1
