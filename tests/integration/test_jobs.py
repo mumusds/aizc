@@ -4,13 +4,13 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from conftest import LiveDatabase
-from sqlalchemy import Connection, Engine, event, text
+from sqlalchemy import Engine, event, text
 
 from app import jobs
 from app.db import create_db_engine
@@ -249,7 +249,7 @@ def test_an_expired_lease_goes_to_another_worker_and_the_old_result_is_refused(
     new = taken(engine, workspace)
     assert (new.id, new.attempt) == (job_id, 2) and new.lease_token != old.lease_token
 
-    def late_write(conn: Connection) -> None:
+    def late_write(conn: jobs.Writes) -> None:
         conn.execute(text("UPDATE jobs SET priority = 99 WHERE id = :id"), {"id": job_id})
 
     with pytest.raises(jobs.LeaseLost):
@@ -316,8 +316,8 @@ def in_background(action: Callable[[], object]) -> tuple[threading.Thread, list[
 
 def waiting_write(
     workspace: uuid.UUID, key: str, inside: threading.Event, release: threading.Event
-) -> Callable[[Connection], None]:
-    def write(conn: Connection) -> None:
+) -> Callable[[jobs.Writes], None]:
+    def write(conn: jobs.Writes) -> None:
         jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=key)
         inside.set()
         assert release.wait(10)
@@ -367,7 +367,7 @@ def test_writes_that_outlast_the_lease_are_rolled_back_even_when_nobody_took_the
     job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
     assert job is not None
 
-    def slow(conn: Connection) -> None:
+    def slow(conn: jobs.Writes) -> None:
         jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="unreaped")
         while lease_left(live_db, job_id) > timedelta(0):  # nobody reaps; the lease just runs out
             time.sleep(0.05)
@@ -435,23 +435,66 @@ def test_the_heartbeat_renews_while_the_write_runs_and_the_write_back_commits(
     assert count_key(live_db, f"kept-{name}") == 1
 
 
+def an_async_write(conn: jobs.Writes) -> object:
+    async def write() -> None:
+        jobs.enqueue(conn, conn_workspace(conn), "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="never")
+
+    return write()
+
+
+def conn_workspace(conn: jobs.Writes) -> uuid.UUID:
+    return uuid.UUID(str(conn.execute(text("SELECT current_setting('app.workspace_id')")).scalar_one()))
+
+
+def a_generator_write(conn: jobs.Writes) -> object:
+    def rows() -> Iterator[uuid.UUID]:
+        yield jobs.enqueue(conn, conn_workspace(conn), "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="never")
+
+    return rows()
+
+
+def an_async_generator_write(conn: jobs.Writes) -> object:
+    async def rows() -> AsyncIterator[uuid.UUID]:
+        yield jobs.enqueue(conn, conn_workspace(conn), "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="never")
+
+    return rows()
+
+
+@pytest.mark.parametrize("write", [an_async_write, a_generator_write, an_async_generator_write])
 @pytest.mark.parametrize("name", ["complete", "block"])
-def test_an_async_write_is_refused_rather_than_silently_skipped(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+def test_a_write_back_whose_body_would_not_run_is_refused(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, write: jobs.WriteBack
 ) -> None:
     (job_id,) = queue(engine, workspace)
     job = taken(engine, workspace)
-
-    async def write(conn: Connection) -> None:
-        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=f"awaited-{name}")
-
     with pytest.raises(TypeError):
         if name == "complete":
             jobs.complete(engine, job, write)
         else:
             jobs.block(engine, job, "x", write)
     assert row(live_db, job_id)["state"] == "running"
-    assert count_key(live_db, f"awaited-{name}") == 0
+    with live_db.admin() as su:
+        assert su.execute("SELECT count(*) FROM jobs WHERE workspace_id = %s", (workspace,)).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_a_write_back_cannot_commit_ahead_of_the_transition(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+
+    def commits_early(conn: jobs.Writes) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=f"early-{name}")
+        conn.commit()  # type: ignore[attr-defined]  # what a careless handler might try
+
+    with pytest.raises(AttributeError):
+        if name == "complete":
+            jobs.complete(engine, job, commits_early)
+        else:
+            jobs.block(engine, job, "x", commits_early)
+    assert count_key(live_db, f"early-{name}") == 0
+    assert row(live_db, job_id)["state"] == "running"
 
 
 TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
@@ -547,7 +590,7 @@ def test_the_writer_is_not_called_once_the_lease_is_gone(
     else:
         with live_db.admin() as su:  # moved on by a writer that left the lease in place
             su.execute("UPDATE jobs SET state = 'succeeded' WHERE id = %s", (job_id,))
-    called: list[Connection] = []
+    called: list[jobs.Writes] = []
     with pytest.raises(jobs.LeaseLost):
         if name == "complete":
             jobs.complete(engine, old, called.append)
@@ -597,7 +640,7 @@ def test_completion_commits_the_handlers_writes_with_success_or_not_at_all(
     queue(engine, workspace)
     job = taken(engine, workspace)
 
-    def next_stage(conn: Connection) -> None:
+    def next_stage(conn: jobs.Writes) -> None:
         jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4(), "stage": "clean"}, dedupe_key="next")
         raise RuntimeError("the handler's write failed")
 
@@ -664,8 +707,8 @@ def test_a_block_commits_what_the_job_waits_for_together_with_it(
     (job_id,) = queue(engine, workspace)
     job = taken(engine, workspace)
 
-    def request(dedupe_key: str, *, then_fail: bool = False) -> Callable[[Connection], None]:
-        def write(conn: Connection) -> None:
+    def request(dedupe_key: str, *, then_fail: bool = False) -> Callable[[jobs.Writes], None]:
+        def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, workspace, "test_other", {}, dedupe_key=dedupe_key)
             if then_fail:
                 raise RuntimeError("the request could not be written")

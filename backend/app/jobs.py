@@ -35,7 +35,7 @@ integer, or one value of a fixed set, and enqueue refuses anything else. A text 
 import inspect
 import json
 import re
-from collections.abc import Callable, Collection, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Collection, Coroutine, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -43,7 +43,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, Engine, TextClause, text
+from sqlalchemy import Connection, CursorResult, Engine, Executable, TextClause, text
 
 from app.db import WORKSPACE_SETTING
 
@@ -57,6 +57,25 @@ Kind = Literal["uuid", "int"] | frozenset[str]
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")  # FETCH_TIMEOUT (docs/09), lease_expired
 _INT_RANGE = range(-(2**53) + 1, 2**53)
+
+
+class Writes:
+    """What a write-back gets: statements run in the job's transaction (docs/16 section 3).
+
+    It has no commit, rollback or close: the transition that runs the write-back owns the transaction, and commits the
+    writes only together with the job's new state.
+    """
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn: Connection) -> None:
+        self._conn = conn
+
+    def execute(self, statement: Executable, parameters: Mapping[str, Any] | None = None) -> CursorResult[Any]:
+        return self._conn.execute(statement, parameters)
+
+
+WriteBack = Callable[[Writes], object]
 
 
 class LeaseLost(Exception):
@@ -167,7 +186,7 @@ def backoff(attempt: int) -> timedelta:
 
 
 def enqueue(
-    conn: Connection,
+    conn: Connection | Writes,
     workspace_id: UUID,
     job_type: str,
     payload: Mapping[str, Any],
@@ -178,7 +197,7 @@ def enqueue(
     ingestion_id: UUID | None = None,
     item_id: UUID | None = None,
 ) -> UUID:
-    """Queue a job in the caller's transaction, which must be scoped to workspace_id.
+    """Queue a job in the caller's transaction (or a write-back's), which must be scoped to workspace_id.
 
     The same dedupe key returns the job already there when it is the same job: same type, payload, ingestion and
     item. Otherwise DuplicateJob.
@@ -359,16 +378,18 @@ def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
         yield conn
 
 
-def _write_then(conn: Connection, job: Claimed, write: Callable[[Connection], object] | None) -> None:
+def _write_then(conn: Connection, job: Claimed, write: WriteBack | None) -> None:
     """Check the lease, run `write` without holding the job's row, then take the row lock for the final check.
 
     A lease already gone never reaches `write`; the caller's final statement checks the lease again under the lock.
     """
     _transition(conn, STILL_HELD, _held(job))
-    if write is not None and inspect.isawaitable(written := write(conn)):
-        if isinstance(written, Coroutine):
-            written.close()
-        raise TypeError("write must be a plain function: this transaction cannot await it")
+    if write is not None:
+        written = write(Writes(conn))
+        if inspect.isawaitable(written) or inspect.isgenerator(written) or inspect.isasyncgen(written):
+            if isinstance(written, Coroutine | Generator):
+                written.close()
+            raise TypeError("a write-back must be a plain function: its body would not have run")
     conn.execute(LOCK, _held(job))
 
 
@@ -388,7 +409,7 @@ def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime
     return expires
 
 
-def complete(engine: Engine, job: Claimed, write: Callable[[Connection], object] | None = None) -> None:
+def complete(engine: Engine, job: Claimed, write: WriteBack | None = None) -> None:
     """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost.
 
     The lease is checked before the writes run and again, under the row lock and on the database's current time, by
@@ -417,7 +438,7 @@ def fail(engine: Engine, job: Claimed, error_code: str, *, retryable: bool) -> s
     return state
 
 
-def block(engine: Engine, job: Claimed, error_code: str, write: Callable[[Connection], object] | None = None) -> None:
+def block(engine: Engine, job: Claimed, error_code: str, write: WriteBack | None = None) -> None:
     """Park the job outside the queue until whoever blocked it moves it back. Raises LeaseLost.
 
     `write` records what the job waits for (a connector request, for example) in the same transaction, so the
