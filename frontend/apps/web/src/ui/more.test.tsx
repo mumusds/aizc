@@ -9,6 +9,7 @@ import { CommandBar } from './CommandBar.tsx';
 import { Dialog } from './Dialog.tsx';
 import { Row, RowList } from './RowList.tsx';
 import { Toast, Toasts } from './Toast.tsx';
+import { rules } from '../css.testing.ts';
 
 const { document } = dom.window;
 
@@ -19,10 +20,16 @@ async function mount(node: ReactNode, locale: Locale = 'zh-CN'): Promise<{ conta
   return { container, root };
 }
 
-const press = (target: Element, init: KeyboardEventInit) =>
-  act(async () => {
-    target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+/** Presses a key on an element; true when nothing stopped the browser's own handling of it (preventDefault). */
+async function press(target: Element, init: KeyboardEventInit): Promise<boolean> {
+  let handled = true;
+  await act(async () => {
+    handled = target.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }),
+    );
   });
+  return handled;
+}
 
 test('the command bar: its mode in words and colour, named, its action in words, and its key', async () => {
   for (const locale of ['zh-CN', 'en'] as const) {
@@ -129,9 +136,9 @@ test('a dialog is modal and named by its title; focus moves in, wraps, and goes 
   assert.equal(close?.getAttribute('type'), 'button');
   const last = dialog.querySelector<HTMLButtonElement>('.dialog__actions button');
   last?.focus();
-  await press(last as Element, { key: 'Tab' });
+  assert.equal(await press(last as Element, { key: 'Tab' }), false, 'the browser does not move focus on as well');
   assert.equal(document.activeElement, close, 'Tab on the last control wraps to the first');
-  await press(close as Element, { key: 'Tab', shiftKey: true });
+  assert.equal(await press(close as Element, { key: 'Tab', shiftKey: true }), false);
   assert.equal(document.activeElement, last, 'Shift+Tab on the first wraps to the last');
   await press(last as Element, { key: 'Escape', isComposing: true });
   assert.equal(closed, 0, 'not while composing');
@@ -220,4 +227,20 @@ test('rows: a list of items, each with its mark, title, summary, foot and meta w
     'the mark column keeps its place; nothing empty is drawn',
   );
   assert.equal(bare?.querySelector('.row__sub, .row__foot, .row__meta'), null);
+});
+
+test('the narrow layout and the toast button: rows fold their meta, a toast button keeps the toast colours hovered', () => {
+  const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
+  assert.deepEqual(narrow.find(({ selector }) => selector === '.row__meta')?.declarations, [
+    { property: 'display', value: 'none' },
+  ]);
+  assert.deepEqual(narrow.find(({ selector }) => selector === '.row')?.declarations, [
+    { property: 'grid-template-columns', value: 'auto minmax(0, 1fr)' },
+  ]);
+  const toastButton = rules.find(({ selector }) => selector === '.toast .btn, .toast .btn:hover');
+  assert.deepEqual(toastButton?.declarations, [
+    { property: 'border-color', value: 'currentColor' },
+    { property: 'background', value: 'transparent' },
+    { property: 'color', value: 'inherit' },
+  ]);
 });
