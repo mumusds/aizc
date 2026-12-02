@@ -1,0 +1,63 @@
+// T038: the command menu in a real browser, on the home page's command bar. The registry's keys call up their
+// commands; Enter, Tab and Space choose; keys while an input method composes (compositionstart to compositionend) do
+// nothing. A real input method is checked by a person in T099.
+import { expect, type Page, test } from '@playwright/test';
+import { account } from './accounts.ts';
+import { copy } from './copy.ts';
+
+const zh = copy('zh-CN');
+test.use({ locale: 'zh-CN' });
+
+async function home(page: Page) {
+  const { username, password } = account('commands');
+  await page.goto('/login');
+  await page.getByLabel(zh('auth.username')).fill(username);
+  await page.getByLabel(zh('auth.password'), { exact: true }).fill(password);
+  await page.getByRole('button', { name: zh('auth.login') }).click();
+  await expect(page).toHaveURL(/\/$/);
+  return page.getByRole('textbox', { name: zh('command.label') });
+}
+
+test('each kind of key calls up its command; Up, Down and Enter choose from the list', async ({ page }) => {
+  const field = await home(page);
+  await field.fill('/');
+  const options = page.getByRole('option');
+  await expect(options).toHaveCount(15);
+  for (const word of ['开源', 'ky', 'kaiyuan', 'repo', 'g']) {
+    await field.fill(`/${word}`);
+    await expect(options.first()).toContainText('开源');
+    await expect(options.first()).toHaveAttribute('aria-selected', 'true');
+  }
+  await field.fill('/w');
+  await expect(options).toHaveCount(3);
+  await field.press('ArrowDown');
+  await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await field.press('Enter');
+  await expect(field).toHaveValue('/网页 ');
+  await expect(options).toHaveCount(0);
+  await field.fill('/jm');
+  await field.press('Tab');
+  await expect(field).toHaveValue('/加密 ');
+  await expect(page.locator('.mode-label')).toHaveText(zh('command.mode.secret')); // the chosen command's mode
+});
+
+test('while an input method composes, Enter, Tab, Space and the arrows choose nothing', async ({ page }) => {
+  const field = await home(page);
+  await field.fill('/k');
+  const options = page.getByRole('option');
+  await expect(options.first()).toContainText('开源');
+  // Between compositionstart and compositionend the browser marks each key as composing (isComposing).
+  await field.evaluate((element) => {
+    element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    for (const key of ['ArrowDown', 'Enter', 'Tab', ' ', 'Escape']) {
+      element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
+    }
+  });
+  await expect(field).toHaveValue('/k');
+  await expect(options.first()).toHaveAttribute('aria-selected', 'true');
+  await field.evaluate((element) => {
+    element.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await field.press('Enter'); // composition over: Enter chooses again
+  await expect(field).toHaveValue('/开源 ');
+});

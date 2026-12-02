@@ -1,0 +1,169 @@
+// T038: the command menu in the command bar (docs/31 §2.1): generated from the registry, called up by each kind of
+// key, chosen by Enter, Tab or Space, run at once by Enter on an exact key, and deaf to keys while an input method
+// composes.
+import { dom } from '../dom.testing.ts';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { act, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { COMMANDS } from '../../../../packages/command-core/src/commands.ts';
+import { I18nProvider } from '../I18nProvider.tsx';
+import { catalogs, type Locale } from '../i18n.ts';
+import { CommandBar } from './CommandBar.tsx';
+
+const { document } = dom.window;
+
+/** A bar on a page, as a page holds it: what is typed, and what is submitted. */
+async function bar(locale: Locale = 'zh-CN') {
+  const submitted: string[] = [];
+  let typed = '';
+  function Page() {
+    const [value, setValue] = useState('');
+    typed = value;
+    return <CommandBar mode="search" value={value} onChange={setValue} onSubmit={(text) => submitted.push(text)} />;
+  }
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  await act(async () => root.render(<I18nProvider initial={locale}>{<Page />}</I18nProvider>));
+  const field = container.querySelector('textarea');
+  assert.ok(field);
+  const type = (value: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(field, value);
+      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    let handled = true;
+    await act(async () => {
+      handled = field.dispatchEvent(
+        new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+      );
+    });
+    return handled; // false: the bar took the key (the browser's own handling was stopped)
+  };
+  const options = () => [...container.querySelectorAll('[role="option"]')];
+  const names = () => options().map((option) => option.querySelector('.menu__name')?.textContent);
+  const selected = () => options().find((option) => option.getAttribute('aria-selected') === 'true');
+  return { container, root, field, type, press, options, names, selected, submitted, typed: () => typed };
+}
+
+test('/ alone lists every command in the registry order; the field points at the list and the active option', async () => {
+  const page = await bar();
+  await page.type('/');
+  assert.deepEqual(
+    page.names(),
+    COMMANDS.map(({ name_zh }) => name_zh),
+  );
+  const list = page.container.querySelector('[role="listbox"]');
+  assert.equal(page.field.getAttribute('aria-controls'), list?.id);
+  assert.equal(page.field.getAttribute('aria-activedescendant'), page.selected()?.id);
+  assert.equal(page.selected(), page.options()[0]);
+  const foot = page.container.querySelector('.menu__foot')?.textContent ?? '';
+  for (const key of ['key.up', 'key.down', 'key.enter', 'key.tab', 'key.escape', 'command.menu.close'] as const) {
+    assert.ok(foot.includes(catalogs['zh-CN'][key]), key);
+  }
+  await act(async () => page.root.unmount());
+});
+
+test('the Chinese name, pinyin initials, full pinyin, English name and one letter each call up the command', async () => {
+  const page = await bar();
+  for (const word of ['开源', 'ky', 'kaiyuan', 'repo', 'g', 'GitHub', 'ｋｙ']) {
+    await page.type(`/${word}`);
+    assert.equal(page.names()[0], '开源', word);
+  }
+  await page.type('/w');
+  assert.deepEqual(page.names(), ['问', '网页', '网址'], 'an exact key first, then the registry order');
+  assert.ok(page.options()[0]?.querySelector('mark'), 'the part the word matches is marked');
+  await act(async () => page.root.unmount());
+});
+
+test('Up and Down move and wrap; Enter, Tab and Space choose the active command and write it for its content', async () => {
+  const page = await bar();
+  await page.type('/w');
+  assert.equal(await page.press('ArrowDown'), false);
+  assert.equal(page.selected()?.querySelector('.menu__name')?.textContent, '网页');
+  await page.press('ArrowUp');
+  await page.press('ArrowUp');
+  assert.equal(page.selected()?.querySelector('.menu__name')?.textContent, '网址', 'Up from the first is the last');
+  for (const key of ['Enter', 'Tab', ' ']) {
+    await page.type('/wangz');
+    assert.equal(await page.press(key), false, key);
+    assert.equal(page.typed(), '/网址 ', key); // only 网址 (wangzhi) has a key starting so; not exact, so chosen
+    assert.equal(page.options().length, 0, 'the menu closes once a command is chosen');
+  }
+  assert.deepEqual(page.submitted, []);
+  await act(async () => page.root.unmount());
+});
+
+test('Enter on a word that is exactly a key runs that command with nothing after it', async () => {
+  const page = await bar();
+  await page.type('/ky');
+  await page.press('Enter');
+  assert.deepEqual(page.submitted, ['/开源']);
+  await page.type('/排行');
+  await page.press('Enter');
+  assert.deepEqual(page.submitted, ['/开源', '/排行']);
+  await page.type('/ky');
+  await page.press('Tab'); // Tab only chooses
+  assert.equal(page.typed(), '/开源 ');
+  assert.equal(page.submitted.length, 2);
+  await act(async () => page.root.unmount());
+});
+
+test('while an input method composes, no key moves, chooses or closes anything', async () => {
+  const page = await bar();
+  await page.type('/w');
+  for (const key of ['ArrowDown', 'Enter', 'Tab', ' ', 'Escape']) {
+    for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+      assert.equal(await page.press(key, composing), true, `${key} ${JSON.stringify(composing)}`);
+    }
+  }
+  assert.equal(page.typed(), '/w');
+  assert.equal(page.selected()?.querySelector('.menu__name')?.textContent, '问');
+  assert.deepEqual(page.submitted, []);
+  await act(async () => page.root.unmount());
+});
+
+test('Escape closes the menu and keeps the text; Escape again clears it; typing opens it again', async () => {
+  const page = await bar();
+  await page.type('/w');
+  assert.equal(await page.press('Escape'), false);
+  assert.equal(page.options().length, 0);
+  assert.equal(page.typed(), '/w');
+  await page.type('/wa');
+  assert.ok(page.options().length > 0, 'typing opens it again');
+  await page.press('Escape');
+  await page.press('Escape');
+  assert.equal(page.typed(), '');
+  await act(async () => page.root.unmount());
+});
+
+test('a word no command answers to says so, and Enter takes the text as it is', async () => {
+  const page = await bar();
+  await page.type('/zzz');
+  assert.equal(page.options().length, 0);
+  assert.equal(page.container.querySelector('.menu__item--none')?.textContent, catalogs['zh-CN']['command.menu.none']);
+  await page.press('Enter');
+  assert.deepEqual(page.submitted, ['/zzz']);
+  await act(async () => page.root.unmount());
+});
+
+test('in English a command is written by its English name; a press on an option chooses it', async () => {
+  const page = await bar('en');
+  await page.type('/k');
+  assert.equal(page.names()[0], 'repo');
+  await page.press('Enter');
+  assert.equal(page.typed(), '/repo ');
+  await page.type('/s');
+  const option = page.options().find((item) => item.querySelector('.menu__name')?.textContent === 'search');
+  await act(async () => {
+    option?.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  });
+  assert.equal(page.typed(), '/search ');
+  await act(async () => page.root.unmount());
+});
+
+test("every command's English name is one of its keys, so writing it chooses that command", () => {
+  for (const command of COMMANDS)
+    assert.ok((command.aliases as readonly string[]).includes(command.name_en), command.id);
+});
