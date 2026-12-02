@@ -103,7 +103,7 @@ def check_origin(request: Request, config: AppConfig, *, required: bool) -> None
     if origin is None and not required:
         return
     if origin is None or origin.lower() != config.public_origin:
-        raise ApiError(403, "origin_mismatch", "请求来源不被允许。")
+        raise ApiError("origin_mismatch")
 
 
 def _session_principal(conn: Connection, secret: str) -> Principal:
@@ -165,7 +165,7 @@ def authenticate(conn: Connection, request: Request, config: AppConfig, rule: Po
             raise unauthenticated()
         principal = _token_principal(conn, token.strip())
         if rule.access == "session":
-            raise ApiError(403, "session_required", "这个操作只能在网页上登录后进行。")
+            raise ApiError("session_required")
     else:
         secret = request.cookies.get(SESSION_COOKIE)
         if not secret:
@@ -174,10 +174,10 @@ def authenticate(conn: Connection, request: Request, config: AppConfig, rule: Po
         if request.method not in SAFE_METHODS:
             check_origin(request, config, required=True)
             if not same(request.headers.get(CSRF_HEADER, ""), principal.csrf_token):
-                raise ApiError(403, "csrf_failed", "页面已过期，请刷新后重试。")
+                raise ApiError("csrf_failed")
     missing = set(rule.scopes) - principal.scopes
     if missing:
-        raise ApiError(403, "insufficient_scope", "权限不足。", details={"required_scopes": sorted(rule.scopes)})
+        raise ApiError("insufficient_scope", details={"required_scopes": sorted(rule.scopes)})
     return principal
 
 
