@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T054",
+  "current_task": "T061",
   "status": "in_progress",
   "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
   "iteration": 2,
@@ -13,8 +13,11 @@
     "T020",
     "T025",
     "T032",
+    "T054",
     "T062"
   ],
-  "blockers": [],
-  "next_action": "T020 两片审核通过：第 1 片已合并（PR #31），第 2 片（agent/t020-idempotency-layer）跑门禁后合并。之后做 T054（中英文界面与国际化目录），再按依赖做 M1 其余任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
+  "blockers": [
+    "CI：2026-12-02 15:38Z 之后 GitHub Actions 不再为本仓库创建运行（PR #33 的 3a20bbc、c623fc3 都没有检查），main 要求的检查过不了，T054 两片（PR #33 与第 2 片的 PR）合并不了；代理的令牌读不了 Actions 设置（403），要人查看额度或设置。"
+  ],
+  "next_action": "T054 两片审核通过：第 1 片 PR #33、第 2 片（agent/t054-web-i18n，含第 1 片）都等 CI 恢复后合并（CI 恢复后先在新的 HEAD 上重跑门禁）。同时做 T061（设计令牌与基础组件），分支从第 2 片拉出，T054 合并后再把 main 合进来。之后按依赖做 T038、T037、T029、T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
 }
