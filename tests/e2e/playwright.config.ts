@@ -2,7 +2,7 @@
 // reads the junit report it writes to PLAYWRIGHT_JUNIT_OUTPUT_NAME.
 import { defineConfig, devices } from '@playwright/test';
 import path from 'node:path';
-import { outputInDesign } from './no-baseline-writes.ts';
+import { outputInDesign, writesInDesign } from './no-baseline-writes.ts';
 
 const APP = 'http://127.0.0.1:4173';
 const DESIGN = 'http://127.0.0.1:4174';
@@ -18,6 +18,8 @@ process.env.TV_E2E_RUN ??= process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME
 const RUN = process.env.TV_E2E_RUN;
 const JUNIT = process.env.PLAYWRIGHT_JUNIT_OUTPUT_NAME ?? path.join(RUN, 'junit.xml');
 const RESULTS = path.join(RUN, 'e2e-results');
+const writes = writesInDesign([JUNIT, RESULTS]); // PLAYWRIGHT_JUNIT_OUTPUT_NAME comes from outside: it is checked too
+if (writes) throw new Error(writes);
 const LOOKS = /(screenshots|\.look)\.spec\.ts$/;
 
 export default defineConfig({

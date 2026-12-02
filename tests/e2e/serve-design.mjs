@@ -1,10 +1,12 @@
-// Serves design/ (the three working prototypes) for the screenshot check, as validation/test_prototype.py does.
+// Serves design/ (the three working prototypes) for the screenshot check, as validation/test_prototype.py does; only
+// files whose real path is inside the root.
 import { createServer } from 'node:http';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-const root = await realpath(path.resolve(import.meta.dirname, '../../design'));
+// usage: node serve-design.mjs <port> [root]; the root is design/ unless another is given (the tests give one).
 const port = Number(process.argv[2] ?? 4174);
+const root = await realpath(process.argv[3] ?? path.resolve(import.meta.dirname, '../../design'));
 const TYPES = {
   '.html': 'text/html',
   '.js': 'text/javascript',

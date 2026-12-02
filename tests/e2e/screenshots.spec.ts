@@ -3,9 +3,10 @@
 // them; this one renders the prototype's sign-in page, which changes with nothing, so a failure here is the setup's
 // (fonts, viewport, threshold, paths), not a page's.
 import { expect, type FullConfig, test } from '@playwright/test';
-import noBaselineWrites, { DESIGN_DIR, outputInDesign } from './no-baseline-writes.ts';
-import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import noBaselineWrites, { DESIGN_DIR, outputInDesign, writesInDesign } from './no-baseline-writes.ts';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { DESIGN } from './playwright.config.ts';
 
@@ -119,16 +120,65 @@ test('an output directory that is design/, inside it or holds it is refused as t
   expect(outputInDesign(['node', 'playwright', 'test'])).toBeNull();
 });
 
-test('the prototypes are served from design/ only: a link inside it that leads out is refused', async ({ request }) => {
+test('the prototype server serves its root only: a link inside it that leads out is refused', async ({ request }) => {
   expect((await request.get(`${DESIGN}/index.html`)).status()).toBe(200);
   expect((await request.get(`${DESIGN}/..%2F..%2Fpackage.json`)).status()).not.toBe(200);
-  const link = path.join(DESIGN_DIR, 'e2e-link-out.json');
-  symlinkSync(path.join(path.dirname(DESIGN_DIR), 'package.json'), link);
+  // The same server over a throwaway root of its own: a file in it, and links out to a file and to a directory.
+  const work = mkdtempSync(path.join(tmpdir(), 'serve-design-'));
+  const [root, outside] = [path.join(work, 'root'), path.join(work, 'outside')];
+  mkdirSync(root);
+  mkdirSync(outside);
+  writeFileSync(path.join(root, 'in.html'), 'in');
+  writeFileSync(path.join(outside, 'secret.txt'), 'out');
+  symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'file-link.txt'));
+  symlinkSync(outside, path.join(root, 'dir-link'));
+  const server = spawn(process.execPath, ['tests/e2e/serve-design.mjs', '4175', root], { stdio: 'ignore' });
   try {
-    expect((await request.get(`${DESIGN}/e2e-link-out.json`)).status()).toBe(403);
+    await expect
+      .poll(async () => (await request.get('http://127.0.0.1:4175/in.html').catch(() => null))?.status())
+      .toBe(200);
+    expect((await request.get('http://127.0.0.1:4175/file-link.txt')).status()).toBe(403);
+    expect((await request.get('http://127.0.0.1:4175/dir-link/secret.txt')).status()).toBe(403);
   } finally {
-    rmSync(link);
+    server.kill();
+    rmSync(work, { recursive: true, force: true });
   }
+});
+
+test('a junit file or results directory in design/ is refused, links followed', () => {
+  const work = mkdtempSync(path.join(tmpdir(), 'design-guard-'));
+  try {
+    const design = path.join(work, 'design');
+    mkdirSync(path.join(design, 'screenshots', 'light'), { recursive: true });
+    writeFileSync(path.join(design, 'screenshots', 'light', 'page.png'), 'baseline');
+    symlinkSync(design, path.join(work, 'looks-elsewhere'));
+    expect(writesInDesign([path.join(design, 'screenshots', 'light', 'page.png')], design)).toMatch(/overlaps/);
+    expect(writesInDesign([path.join(work, 'looks-elsewhere', 'screenshots')], design)).toMatch(/overlaps/);
+    expect(writesInDesign([path.join(work, 'looks-elsewhere', 'new', 'junit.xml')], design)).toMatch(/overlaps/);
+    expect(outputInDesign(['--output', path.join(work, 'looks-elsewhere', 'screenshots')], design)).toMatch(/overlaps/);
+    expect(
+      writesInDesign([path.join(work, 'reports', 'junit.xml'), path.join(work, 'reports', 'results')], design),
+    ).toBeNull();
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('a run whose junit would land on a baseline stops as the config loads, and the baseline stays', () => {
+  const baseline = path.join(DESIGN_DIR, 'screenshots/light/w19-auth.png');
+  const before = readFileSync(baseline);
+  const run = spawnSync(
+    process.execPath,
+    [path.resolve('node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts'],
+    {
+      encoding: 'utf8',
+      cwd: path.dirname(DESIGN_DIR),
+      env: { ...process.env, TV_E2E_RUN: '', PLAYWRIGHT_JUNIT_OUTPUT_NAME: baseline },
+    },
+  );
+  expect(run.status).not.toBe(0);
+  expect(run.stdout + run.stderr).toMatch(/overlaps/);
+  expect(readFileSync(baseline).equals(before)).toBe(true);
 });
 
 test('a run given an output directory inside design/ stops as the config loads, and design/ stays as it was', () => {
