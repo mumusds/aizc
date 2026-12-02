@@ -66,9 +66,12 @@ def test_the_app_reads_the_registry_as_it_starts(
 
 
 def test_the_package_links_the_registry_to_the_contract_file() -> None:
-    """app/contracts/commands.json is the contract file itself, through a link a built wheel resolves to the file."""
-    assert commands.REGISTRY_FILE.is_symlink()
-    assert commands.REGISTRY_FILE.resolve() == (ROOT / "contracts/commands.json").resolve()
+    """In the source tree app/contracts/commands.json is a link to the contract file (a built wheel carries the file
+    itself); wherever app is imported from, the registry it reads is the contract's, byte for byte."""
+    link = ROOT / "backend/app/contracts/commands.json"
+    assert link.is_symlink()
+    assert link.resolve() == (ROOT / "contracts/commands.json").resolve()
+    assert commands.REGISTRY_FILE.read_bytes() == (ROOT / "contracts/commands.json").read_bytes()
 
 
 def test_a_word_folds_by_nfkc_as_unicode_15_has_it_written_out_for_both_sides() -> None:
