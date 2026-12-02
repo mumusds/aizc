@@ -15,6 +15,7 @@ import httpx2 as httpx
 import pytest
 
 from app.main import SCHEMA_VERSION
+from app.worker import CONNECT_TIMEOUT
 
 START_TIMEOUT = 15.0
 CODE_PATHS = {"PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONPLATLIBDIR"}
@@ -138,6 +139,28 @@ def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker(tm
             proc.kill()
             proc.wait()
     assert b"worker received SIGTERM" in out and b"worker stopped" in out
+
+
+def test_a_database_that_never_answers_does_not_keep_the_worker_from_stopping(tmp_path: Path) -> None:
+    """The port accepts connections (the kernel completes the handshake) and never says a word."""
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(8)
+        port = silent.getsockname()[1]
+        config = write_config(
+            tmp_path,
+            database_url=f"postgresql://nobody:nothing@127.0.0.1:{port}/none",
+            public_origin="https://localhost",
+        )
+        proc = techvault("worker", config=config)
+        try:
+            assert "worker started" in read_line(proc)
+            time.sleep(0.5)  # connecting by now
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            _, rest = proc.communicate(timeout=CONNECT_TIMEOUT + 10)
+    assert proc.returncode == 0
+    assert "worker stopped" in rest
 
 
 @pytest.mark.parametrize("command", ["serve", "migrate", "worker"])
