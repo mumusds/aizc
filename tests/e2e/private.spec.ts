@@ -21,14 +21,17 @@ test('only the directory a process made goes: not one the environment names, who
   const names = ['TV_E2E_PRIVATE', 'TV_E2E_PRIVATE_BY', 'TV_E2E_RUNNER', 'TV_E2E_ACCOUNTS'] as const;
   const saved = names.map((name) => [name, process.env[name]] as const);
   try {
-    // This worker made nothing: whatever the environment says, the teardown removes nothing.
+    // This worker made nothing: whatever the environment names, the teardown removes nothing.
     Object.assign(process.env, {
       TV_E2E_PRIVATE: dir,
       TV_E2E_PRIVATE_BY: String(process.pid),
-      TV_E2E_RUNNER: String(process.pid),
       TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
     });
     removeAccounts();
+    expect(readFileSync(path.join(dir, 'kept.txt'), 'utf8')).toBe('kept');
+    // A process that says it set the run up but kept no path stops, rather than leave the directory behind.
+    process.env.TV_E2E_RUNNER = String(process.pid);
+    expect(() => removeAccounts()).toThrow(/did not keep its path/);
     expect(readFileSync(path.join(dir, 'kept.txt'), 'utf8')).toBe('kept');
     removePrivate(dir); // as the runner that made it
     expect(existsSync(dir)).toBe(false);
@@ -46,6 +49,11 @@ test("a run whose environment holds another run's directory writes nothing into 
   writeFileSync(path.join(dir, 'cert.pem'), 'not this run’s');
   try {
     const root = path.resolve(import.meta.dirname, '../..');
+    const privates = () =>
+      readdirSync(tmpdir())
+        .filter((name) => name.startsWith('techvault-e2e-'))
+        .sort();
+    const before = privates();
     const run = spawnSync(
       process.execPath,
       [path.join(root, 'node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts'],
@@ -62,6 +70,7 @@ test("a run whose environment holds another run's directory writes nothing into 
       },
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
+    expect(privates(), 'a listing starts no server and makes no private directory').toEqual(before);
     expect(readFileSync(path.join(dir, 'cert.pem'), 'utf8')).toBe('not this run’s');
     // Nothing added beside it (the run's own folder aside): no key, no accounts file.
     expect(readdirSync(dir).filter((name) => name !== 'run')).toEqual(['cert.pem']);

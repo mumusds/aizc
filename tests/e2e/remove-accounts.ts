@@ -10,5 +10,10 @@ export function removePrivate(made: unknown = (globalThis as Record<symbol, unkn
 }
 
 export default function removeAccounts() {
-  removePrivate();
+  const made = (globalThis as Record<symbol, unknown>)[MADE];
+  // The runner that set this run up names itself in TV_E2E_RUNNER: it made a directory, so it must know which one.
+  if (process.env.TV_E2E_RUNNER === String(process.pid) && typeof made !== 'string') {
+    throw new Error('this run made a private directory but did not keep its path: it would be left behind');
+  }
+  removePrivate(made);
 }
