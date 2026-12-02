@@ -106,13 +106,12 @@ export function colourOf(value: string, theme: Theme, local: Record<string, stri
   return null;
 }
 
-/** `top` drawn over an opaque `under`. */
-const over = (top: Rgba, under: Rgba): Rgba => ({
-  r: top.r * top.a + under.r * (1 - top.a),
-  g: top.g * top.a + under.g * (1 - top.a),
-  b: top.b * top.a + under.b * (1 - top.a),
-  a: 1,
-});
+/** `top` drawn over `under` (source-over; either may be see-through). */
+const over = (top: Rgba, under: Rgba): Rgba => {
+  const a = top.a + under.a * (1 - top.a);
+  const channel = (key: 'r' | 'g' | 'b') => (a === 0 ? 0 : (top[key] * top.a + under[key] * under.a * (1 - top.a)) / a);
+  return { r: channel('r'), g: channel('g'), b: channel('b'), a };
+};
 const luminance = ({ r, g, b }: Rgba) => {
   const linear = (value: number) => {
     const c = value / 255;
@@ -163,9 +162,11 @@ function compoundOf(selector: string): Set<string> {
 export interface Pair {
   where: string;
   text: string;
-  background: string;
-  /** What shows through `background` where it is see-through: the backgrounds under it, or the page's surfaces. */
-  through: string[];
+  /** The element's own background; undefined when it has none (what is under it shows). */
+  background: string | undefined;
+  /** The backgrounds of its containers, nearest first: where its background lets them through, they show, down to the
+   * first solid one; if none is, the page's surfaces. */
+  chain: string[];
   minimum: number;
   /** The brightness() its element is drawn with (the primary button under the pointer): both colours change. */
   factor: number;
@@ -242,27 +243,25 @@ export function pairsOf(sheet: Rule[]): Pair[] {
     const asText = (value: string | undefined) => (value && /^currentcolor$/i.test(value) ? textOf() : value);
     const own = asText(last(entry, 'background', 'background-color')) ?? undefined;
     const ownColour = own && !NOT_A_COLOUR.test(own) ? own : undefined;
-    const containerGrounds = present(containers.map((c) => colourIn(c, 'background', 'background-color')));
-    const ground = containerGrounds.length ? containerGrounds : SURFACES;
-    const under = [...present(bases.map((b) => colourIn(b, 'background', 'background-color'))), ...ground];
-    const candidates: [string, string, string[], number][] = [];
-    // Its own background replaces what it modifies has: if see-through, what shows through is its container or the
-    // page. With none of its own, the background is what it modifies has, or its container's, or the page's.
-    if (text) for (const bg of ownColour ? [ownColour] : under) candidates.push([text, bg, ground, 4.5]);
-    if (!text && ownColour && !TEXTLESS.test(entry.selector)) {
-      const inherited = present(bases.map((base) => colourIn(base, 'color')));
-      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, ownColour, ground, 4.5]);
-    }
+    // The containers' backgrounds, nearest first (the selector names them farthest first).
+    const chain = present(containers.map((c) => colourIn(c, 'background', 'background-color'))).reverse();
+    const baseGrounds = present(bases.map((b) => colourIn(b, 'background', 'background-color')));
+    const candidates: [string, string | undefined, string[], number][] = [];
+    // Its own background replaces what it modifies has. With none of its own, the background is what it modifies
+    // has, or none at all, letting its containers or the page show.
+    if (text)
+      for (const bg of ownColour ? [ownColour] : [...baseGrounds, undefined]) candidates.push([text, bg, chain, 4.5]);
+    if (!text && ownColour && !TEXTLESS.test(entry.selector)) candidates.push([textOf(), ownColour, chain, 4.5]);
     const outline = last(entry, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
       const ring = splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p));
-      if (ring) for (const surface of SURFACES) candidates.push([ring, surface, SURFACES, 3]);
+      if (ring) for (const surface of SURFACES) candidates.push([ring, surface, [], 3]);
     }
     const edge = bounded(entry.selector) ? asText(borderOf(entry).colour) : undefined;
-    if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, SURFACES, 3]);
+    if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, [], 3]);
     const filter = last(entry, 'filter') ?? present(bases.map((base) => last(base, 'filter')))[0];
     for (const [fg, bg, through, minimum] of candidates)
-      found.push({ where, text: fg, background: bg, through, minimum, factor: brightness(filter), entry });
+      found.push({ where, text: fg, background: bg, chain: through, minimum, factor: brightness(filter), entry });
   }
   return found;
 }
@@ -271,8 +270,8 @@ export function pairsOf(sheet: Rule[]): Pair[] {
 export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Rule[]): string[] {
   const entries = cascade(sheet);
   const failed: string[] = [];
-  for (const { where, text, background, through, minimum, factor, entry } of pairs) {
-    const needed = [...`${text} ${background} ${through.join(' ')}`.matchAll(/var\(--([\w-]+)\)/g)]
+  for (const { where, text, background, chain, minimum, factor, entry } of pairs) {
+    const needed = [...`${text} ${background ?? ''} ${chain.join(' ')}`.matchAll(/var\(--([\w-]+)\)/g)]
       .map((m) => m[1] ?? '')
       .filter((name) => !(name in (themes.light?.tokens ?? {})));
     const contexts = needed.length
@@ -282,28 +281,33 @@ export function failures(pairs: Pair[], themes: Record<string, Theme>, sheet: Ru
     for (const [name, theme] of Object.entries(themes)) {
       for (const local of contexts) {
         const fg = colourOf(text, theme, local);
-        const bg = colourOf(background, theme, local);
-        if (!fg || !bg) {
-          failed.push(`${name}: ${where}: cannot work out ${fg ? background : text}`);
+        const bg = background === undefined ? { r: 0, g: 0, b: 0, a: 0 } : colourOf(background, theme, local);
+        const layers = chain.map((value) => colourOf(value, theme, local));
+        if (!fg || !bg || layers.includes(null)) {
+          failed.push(`${name}: ${where}: cannot work out ${!fg ? text : !bg ? background : chain.join(', ')}`);
           continue;
         }
         if (fg.a < 0.999) {
           failed.push(`${name}: ${where}: see-through text ${text} (${shown(fg)}) cannot be judged`);
           continue;
         }
-        // A see-through background is judged as drawn over each thing that can show through it, and a see-through
-        // one of those over each surface of the page, until the colour is solid.
-        const solid = (value: string): (Rgba | null)[] => {
-          const colour = colourOf(value, theme, local);
-          if (!colour || colour.a >= 0.999) return [colour];
-          return SURFACES.map((surface) => colourOf(surface, theme, local)).map((g) => (g ? over(colour, g) : null));
-        };
-        const grounds = bg.a >= 0.999 ? [bg] : through.flatMap(solid).map((g) => (g ? over(bg, g) : null));
-        for (const ground of grounds) {
-          const ratio = ground ? contrast(brighter(fg, factor), brighter(ground, factor)) : 0;
+        // brightness() changes what the element itself paints, its text and its own background, not what shows
+        // through; then its background is laid over its containers', nearest first, down to the first solid one,
+        // and over each surface of the page if none is.
+        let ground = brighter(bg, factor);
+        for (const layer of layers as Rgba[]) {
+          if (ground.a >= 0.999) break;
+          ground = over(ground, layer);
+        }
+        const grounds =
+          ground.a >= 0.999
+            ? [ground]
+            : SURFACES.map((surface) => colourOf(surface, theme, local)).map((g) => (g ? over(ground, g) : null));
+        for (const solid of grounds) {
+          const ratio = solid ? contrast(brighter(fg, factor), solid) : 0;
           if (ratio < minimum)
             failed.push(
-              `${name}: ${where}: ${text} (${shown(fg)}) on ${background} (${ground ? shown(ground) : '?'}) is ${ratio.toFixed(2)}:1`,
+              `${name}: ${where}: ${text} (${shown(fg)}) on ${background ?? 'what shows through'} (${solid ? shown(solid) : '?'}) is ${ratio.toFixed(2)}:1`,
             );
         }
       }

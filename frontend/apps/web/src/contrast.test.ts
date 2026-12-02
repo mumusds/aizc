@@ -70,6 +70,8 @@ test('the check fails what a reader could not read', () => {
     '.input { border: 1px solid var(--text-3); } .field .input { border: none; }', // reached through its container
     '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(10.8); }',
     '.side { background: var(--brand); color: var(--brand-on); } .side + .note { color: var(--brand-on); }', // a sibling holds nothing
+    '.field { color: var(--bg); background: var(--text); } .field > label { background: currentColor; }', // inherited, on itself
+    '.ghost { color: var(--text-3); background: transparent; filter: brightness(1.08); }', // brighter text, page unchanged
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
@@ -95,6 +97,7 @@ test('the check passes what a reader can read', () => {
     '.input { border: 1px solid var(--text-3); } .input:hover { border-color: var(--text-2); }',
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border-color: var(--danger); }",
     '.tag { background: var(--bg-sunken); } .tag--on { color: var(--accent); background: transparent; }',
+    '.toast { color: var(--bg); background: var(--text); } .toast .wrap { color: inherit; background: transparent; } .toast .wrap .label { color: inherit; background: transparent; }',
     '.btn { color: var(--text); background: var(--bg-raised); } .toast { color: var(--bg); background: var(--text); } .toast .btn { color: inherit; background: transparent; }',
     '.btn--primary, .btn--primary:hover { background: var(--accent); color: var(--accent-contrast); } .btn--primary:hover { filter: brightness(1.08); }',
   ]) {
