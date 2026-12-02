@@ -101,3 +101,17 @@
 变异检验（受测提交 `1b7b7c7`）：29 处，不改入变异时退出码 0；29 处都抓到。日志 `reports/runtime/mutants-20261202T144417Z-t020a-r5/mutants.log`，SHA-256 `78ba6752d191e0bda89dfcfa456c90d78f37fd974eb29ccda019e20a98b1840a`。
 
 高、中级条数：3、2、1、1、1。第 3、4、5 轮都是 1 条，连续两轮没有减少，按规则停审；对本轮的修复做收口复核。
+
+### 第 1 片收口复核：没有通过
+
+- 审核的差异：`a7e3acd..46c4731`（第 5 轮的修复与记录）
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 1 条（`extra_forbidden`，同前）。审核意见：`ApiError` 的只读属性修复正确
+- 原始结果：`reports/runtime/codex-review-20261202T144451Z-rclosing.iF01P9/review.json`，SHA-256 `cde8e9080c8c3c00897c4bd152ceb993738880a23b031d2b42ad68523776aabc`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`f1f17d0`） |
+|---|---|---|---|---|
+| R5-C01 | 中 | 框架 429 可重试没有用例：现有 429 用例走的是 `ApiError("rate_limited")`，绕过了框架异常的处理器；参数表还用 `status >= 500` 推导预期 | 成立 | 加一条抛 `HTTPException(429)` 的测试路由；参数表的预期 retryable 改为独立的一列 |
+
+变异检验（受测提交 `f1f17d0`）：框架异常的三处（429 不可重试、5xx 不可重试、4xx 可重试），不改入变异时退出码 0；三处都抓到。日志 `reports/runtime/mutants-20261202T144822Z-t020a-c/mutants.log`，SHA-256 `821b0c895ca82162e4ad6014a81eef9976ba7f7e1a392d18450b1f544f27fdef`。
+
+按停审以后的做法，修复后只复核修复差异。
