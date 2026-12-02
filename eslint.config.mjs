@@ -14,10 +14,18 @@ const shownBy = (place) =>
     (path) => ({ selector: `${place} > ${path}`, message: COPY }),
   );
 const COPY_ATTRIBUTES =
-  '/^(aria-label|aria-description|aria-placeholder|aria-valuetext|title|alt|placeholder|children)$/';
-// type="submit"、type={'submit'}，或 type 的任一分支可能是按钮（type={x ? 'submit' : 'button'}）。
-const BUTTON_TYPE = 'Literal[value=/^(submit|reset|button)$/]';
-const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(JSXAttribute[name.name='type'] > ${BUTTON_TYPE}, JSXAttribute[name.name='type'] > JSXExpressionContainer ${BUTTON_TYPE})`;
+  '/^(aria-label|aria-description|aria-placeholder|aria-valuetext|title|alt|placeholder|children|defaultMessage)$/';
+// type="submit"、type={'submit'}，或 type 可能取到按钮类型的某个分支（type={x ? 'submit' : 'button'}）；HTML 的类型不分大小写。
+// 只沿可能成为最终值的分支走，不看条件本身（type={mode === 'submit' ? 'hidden' : 'text'} 不是按钮）。
+const BUTTON_TYPE = 'Literal[value=/^(submit|reset|button)$/i]';
+const TYPE_IS_BUTTON = [
+  BUTTON_TYPE,
+  `JSXExpressionContainer > ${BUTTON_TYPE}`,
+  `JSXExpressionContainer > ${BRANCH} > ${BUTTON_TYPE}`,
+  `JSXExpressionContainer > ${BRANCH} > ${BRANCH} > ${BUTTON_TYPE}`,
+  `JSXExpressionContainer > ${BRANCH} > ${BRANCH} > ${BRANCH} > ${BUTTON_TYPE}`,
+].map((path) => `JSXAttribute[name.name='type'] > ${path}`);
+const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(${TYPE_IS_BUTTON.join(', ')})`;
 const noCopyInJsx = [
   { selector: 'JSXText[value=/\\S/]', message: COPY },
   ...shownBy(':matches(JSXElement, JSXFragment) > JSXExpressionContainer'),
@@ -57,6 +65,11 @@ const LOGGED = "CallExpression[callee.object.name='console']";
 const noChineseInSource = [
   { selector: `Literal[value=${HAN}]:not(${LOGGED} Literal)`, message: CHINESE },
   { selector: `TemplateElement[value.raw=${HAN}]:not(${LOGGED} TemplateElement)`, message: CHINESE },
+  // 转义写成的中文（\\u4fdd\\u5b58）：按解码后的值看。
+  {
+    selector: `TemplateElement[value.cooked=${HAN}]:not([value.raw=${HAN}]):not(${LOGGED} TemplateElement)`,
+    message: CHINESE,
+  },
 ];
 // docs/37 §1：测试与日志不受此限。
 const TESTS = ['frontend/**/*.test.{ts,tsx}', 'frontend/**/*.testing.ts'];

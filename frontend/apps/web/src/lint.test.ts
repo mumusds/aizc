@@ -36,6 +36,8 @@ test('copy written into JSX is refused, English or Chinese, as text, literal or 
 test('Chinese anywhere in the source is refused, not only in JSX', async () => {
   const named = "export const brand = '知藏';\n"; // Chinese anywhere: the shown-text rules have no say here
   assert.equal(await refusals(named, 'frontend/apps/web/src/Fixture.ts'), 1);
+  const escaped = 'export const label = `\\u4fdd\\u5b58`;\n'; // 保存, spelled in escapes
+  assert.equal(await refusals(escaped, 'frontend/apps/web/src/Fixture.ts'), 1);
   const template = 'export const t = (n: number) => `已存入 ${n} 条`;\n'; // two Chinese parts, one refusal each
   assert.equal(await refusals(template, 'frontend/apps/web/src/Fixture.ts'), 2);
   const shown = "declare const text: (key: string) => string; document.title = text('app.full_name');\n";
@@ -66,6 +68,10 @@ test("a native control's own visible text is refused; a data value is not", asyn
     ["<input type={x ? 'hidden' : 'text'} value=\"en\" />", 0],
     ['<button children="Save" />', 1],
     ['<div role="slider" aria-valuetext="Half" />', 1],
+    ['<input type="SUBMIT" value="Save" />', 1], // HTML reads the type without regard to case
+    ["<input type={x === 'submit' ? 'hidden' : 'checkbox'} value=\"en\" />", 0], // only the outcomes count
+    ['<FormattedMessage id="draft.save" defaultMessage="Save draft" />', 1],
+    ['<FormattedMessage id="app.full_name" />', 0],
     ['<input type="hidden" value="en" />', 0],
     ['<select><option value="en">{x}</option></select>', 0],
   ];
