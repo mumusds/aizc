@@ -12,54 +12,82 @@ export interface Declaration {
 }
 export interface Rule {
   file: string;
-  selector: string; // inside an at-rule, the rule's own selector; the at-rule is in `context`
-  context: string;
+  selector: string; // a nested rule's selector is resolved against its parent's (& or a descendant)
+  context: string; // the at-rules around it, such as "@media (max-width: 760px)"
   declarations: Declaration[];
 }
 
-/** Every rule of a style sheet, rules inside @media and other blocks included; comments dropped. */
-export function rulesOf(css: string, file = ''): Rule[] {
-  const text = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  const rules: Rule[] = [];
-  const contexts: string[] = [];
-  let start = 0;
-  for (let at = 0; at < text.length; at++) {
-    const char = text[at];
-    if (char === '{') {
-      const head = text.slice(start, at).trim();
-      const close = text.indexOf('}', at);
-      const nextOpen = text.indexOf('{', at + 1);
-      if (head.startsWith('@') || (nextOpen !== -1 && nextOpen < close)) {
-        contexts.push(head); // an at-rule (or any block holding rules): its rules follow
-        start = at + 1;
-        continue;
-      }
-      rules.push({
-        file,
-        selector: head,
-        context: contexts.join(' '),
-        declarations: declarationsOf(text.slice(at + 1, close)),
-      });
-      at = close;
-      start = close + 1;
-    } else if (char === '}') {
-      contexts.pop();
-      start = at + 1;
-    }
-  }
-  return rules;
+interface Frame {
+  selector: string | null; // null: the sheet itself, or an at-rule
+  contexts: string[];
+  declarations: Declaration[];
 }
 
-/** `property: value` pairs; the last one may go without its semicolon. */
-export function declarationsOf(block: string): Declaration[] {
-  return block
-    .split(';')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => {
-      const colon = part.indexOf(':');
-      return { property: part.slice(0, colon).trim().toLowerCase(), value: part.slice(colon + 1).trim() };
-    });
+const declaration = (text: string): Declaration | null => {
+  const colon = text.indexOf(':');
+  if (colon < 0) return null;
+  return { property: text.slice(0, colon).trim().toLowerCase(), value: text.slice(colon + 1).trim() };
+};
+const nest = (parent: string | null, own: string) =>
+  parent === null
+    ? own
+    : own
+        .split(',')
+        .map((part) => (part.includes('&') ? part.trim().replaceAll('&', parent) : `${parent} ${part.trim()}`))
+        .join(', ');
+
+/**
+ * Every rule of a style sheet: rules inside @media and other at-rules, and nested rules, each with its own
+ * declarations; the last declaration may go without its semicolon. A brace left open or closed twice is an error,
+ * reported with the file and the place, rather than a sheet read in part.
+ */
+export function rulesOf(css: string, file = ''): Rule[] {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, (comment) => ' '.repeat(comment.length));
+  const rules: Rule[] = [];
+  const stack: Frame[] = [{ selector: null, contexts: [], declarations: [] }];
+  let buffer = '';
+  for (let at = 0; at < text.length; at++) {
+    const char = text[at] ?? '';
+    const frame = stack[stack.length - 1] as Frame;
+    if (char === '"' || char === "'") {
+      const end = text.indexOf(char, at + 1);
+      if (end < 0) throw new Error(`${file}: a string opened at ${at} is never closed`);
+      buffer += text.slice(at, end + 1);
+      at = end;
+    } else if (char === ';') {
+      const found = frame.selector === null ? null : declaration(buffer);
+      if (found) frame.declarations.push(found);
+      buffer = '';
+    } else if (char === '{') {
+      const head = buffer.trim().replace(/\s+/g, ' ');
+      const atRule = head.startsWith('@');
+      const parent = [...stack].reverse().find((f) => f.selector !== null)?.selector ?? null;
+      stack.push({
+        selector: atRule ? parent : nest(parent, head), // an at-rule inside a rule applies to that rule's selector
+        contexts: atRule ? [...frame.contexts, head] : frame.contexts,
+        declarations: [],
+      });
+      buffer = '';
+    } else if (char === '}') {
+      if (stack.length === 1) throw new Error(`${file}: a brace at ${at} closes nothing`);
+      const found = frame.selector === null ? null : declaration(buffer);
+      if (found) frame.declarations.push(found);
+      buffer = '';
+      stack.pop();
+      if (frame.selector !== null) {
+        rules.push({
+          file,
+          selector: frame.selector,
+          context: frame.contexts.join(' '),
+          declarations: frame.declarations,
+        });
+      }
+    } else {
+      buffer += char;
+    }
+  }
+  if (stack.length > 1) throw new Error(`${file}: ${stack.length - 1} block(s) never closed`);
+  return rules;
 }
 
 /** The style sheets under frontend/apps/web/src, by path relative to it. */

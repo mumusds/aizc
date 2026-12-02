@@ -88,7 +88,8 @@ const get = (rule: Rule, ...properties: string[]) =>
 /**
  * The colour pairs a set of rules puts text on: a rule's text colour on its own background; a text colour with no
  * background of its own on every surface it may sit on; a background with no text colour of its own under the text
- * colour of the rule it modifies (.btn:hover under .btn); the focus ring on every surface. A custom property is taken
+ * colour of the rule it modifies (.btn:hover under .btn), or under the page's text colour when nothing gives one (an
+ * input inherits it); the focus ring, and an input's border, at 3:1 on every surface. A custom property is taken
  * from each rule that defines the ones the pair names (each [data-mode] for the mode label, each .mark--* for a mark).
  */
 function pairsOf(sheet: Rule[]): Pair[] {
@@ -109,12 +110,14 @@ function pairsOf(sheet: Rule[]): Pair[] {
             base.selector.split(',').some((b) => new RegExp(`^${escape(b.trim())}[-:.[]`).test(part.trim())),
           ),
       );
-      for (const base of bases) {
-        const baseText = one(get(base, 'color'));
-        if (baseText) candidates.push([baseText, background, 4.5]);
-      }
+      const inherited = bases.map((base) => one(get(base, 'color'))).filter((value) => value !== undefined);
+      // With no rule of its own giving the text a colour, the text is the page's (input { color: inherit }).
+      if (!inherited.length && !TEXTLESS.test(rule.selector)) inherited.push(pageText(sheet));
+      for (const fg of inherited) candidates.push([fg, background, 4.5]);
     }
     if (outline) for (const surface of SURFACES) candidates.push([outline, surface, 3]);
+    const border = /var\(--[\w-]+\)/.exec(get(rule, 'border', 'border-color') ?? '')?.[0];
+    if (border && BOUNDED.test(rule.selector)) for (const surface of SURFACES) candidates.push([border, surface, 3]);
     for (const [fg, bg, minimum] of candidates) {
       const needed = [...localsIn(fg), ...localsIn(bg)];
       const contexts = needed.length
@@ -133,6 +136,13 @@ function pairsOf(sheet: Rule[]): Pair[] {
   }
   return found;
 }
+// Shapes that hold no text: the status dots.
+const TEXTLESS = /^\.dot\b/;
+// Controls found by their border alone when empty: the border keeps 3:1 against the page (WCAG 1.4.11).
+const BOUNDED = /^\.input\b/;
+const pageText = (sheet: Rule[]) =>
+  one(get(sheet.find((rule) => rule.selector === 'body') ?? ({ declarations: [] } as unknown as Rule), 'color')) ??
+  'var(--text)';
 const escape = (selector: string) => selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function failures(pairs: Pair[]): string[] {
@@ -166,6 +176,8 @@ test('the contrast check reads the pairs from the styles themselves', () => {
     '.btn { color: var(--line); } .btn:hover { background: var(--bg-hover); }',
     '[data-mode="x"] { --m: var(--bg); --ms: var(--bg-raised); } .label { color: var(--m); background: var(--ms); }',
     '.a { outline: 2px solid var(--line); }',
+    'body { color: var(--text); } .input { background: var(--text); }', // inherited text on its own colour
+    '.input { border: 1px solid var(--line-strong); background: var(--bg-raised); }', // an empty input fades away
     '.a { color: var(--nowhere); }',
   ]) {
     assert.notDeepEqual(sample(css), [], css);

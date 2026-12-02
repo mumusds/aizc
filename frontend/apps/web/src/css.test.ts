@@ -76,7 +76,16 @@ test('the check sees through custom properties, logical properties and a last de
   ]) {
     assert.notDeepEqual(sample(css), [], css);
   }
+  // Nested rules are read too, each with its own declarations, and an at-rule inside a rule applies to it.
+  assert.notDeepEqual(sample('.card { color: var(--text); &:hover { padding: 13px } }'), []);
+  assert.notDeepEqual(sample('.card { padding: 13px; &:hover { color: var(--text) } }'), []);
+  assert.notDeepEqual(sample('.card { @media (max-width: 760px) { margin: 3px } }'), []);
+  assert.deepEqual(
+    rulesOf('.card { color: var(--text); .title, &:hover { gap: var(--s-2) } }').map((r) => r.selector),
+    ['.card .title, .card:hover', '.card'],
+  );
   for (const css of [
+    '.a { color: var(--text-3); gap: var(--s-2) }',
     '.a { padding: 0 var(--s-3); gap: var(--s-2); font: var(--fs-md) / var(--lh-ui) var(--font-sans) }',
     '.a { border: 1px solid var(--line); border-radius: 50%; margin: 0 auto; }',
     '.a { --mode: var(--mode-save); box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode) 24%, transparent); }',
@@ -84,6 +93,12 @@ test('the check sees through custom properties, logical properties and a last de
   ]) {
     assert.deepEqual(sample(css), [], css);
   }
+});
+
+test('a brace left open or closed twice stops the check, with the file, instead of a sheet read in part', () => {
+  assert.throws(() => rulesOf('.field { color: var(--text);', 'open.css'), /open\.css: 1 block\(s\) never closed/);
+  assert.throws(() => rulesOf('.a { gap: 0 } }', 'twice.css'), /twice\.css: a brace at \d+ closes nothing/);
+  assert.throws(() => rulesOf(".a { content: '}", 'quote.css'), /quote\.css: a string opened/);
 });
 
 test('every token a style names exists in design/tokens.css or is defined by the styles themselves', () => {
