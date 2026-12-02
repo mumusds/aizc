@@ -17,21 +17,29 @@ body {
   color: var(--text-2);
   font-size: var(--fs-lg);
 }
+/* The prototype's segmented control (design/app.css .seg): the chosen one is bold too, not only coloured. */
 .language-switcher {
-  display: flex;
-  gap: var(--s-2);
+  display: inline-flex;
+  gap: var(--s-1);
   margin-top: var(--s-4);
+  padding: var(--s-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--bg-sunken);
 }
 .language-switcher button {
   font: inherit;
+  font-size: var(--fs-sm);
   padding: var(--s-1) var(--s-3);
-  border: 1px solid var(--line);
+  border: 0;
   border-radius: var(--r-control);
-  background: var(--bg-raised);
-  color: var(--text);
+  background: transparent;
+  color: var(--text-2);
   cursor: pointer;
 }
 .language-switcher button[aria-pressed='true'] {
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--line-strong);
 }

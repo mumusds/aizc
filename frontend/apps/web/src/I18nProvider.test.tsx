@@ -1,11 +1,11 @@
-import { dom } from './dom.testing.ts';
+import { dom, unsupported } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useIntl } from 'react-intl';
 import { App } from './App.tsx';
-import { I18nProvider } from './I18nProvider.tsx';
+import { I18nProvider, useText } from './I18nProvider.tsx';
 import { catalogs } from './i18n.ts';
 
 const WHEN = new Date(Date.UTC(2026, 11, 2, 8, 30));
@@ -14,6 +14,7 @@ const WHEN = new Date(Date.UTC(2026, 11, 2, 8, 30));
 function Probe() {
   const [clicks, setClicks] = useState(0);
   const intl = useIntl();
+  const text = useText();
   return (
     <section>
       <input data-testid="draft" />
@@ -24,6 +25,7 @@ function Probe() {
       <span data-testid="number">{intl.formatNumber(1234567.891)}</span>
       <span data-testid="compact">{intl.formatNumber(12345, { notation: 'compact' })}</span>
       <span data-testid="ago">{intl.formatRelativeTime(-2, 'day')}</span>
+      <span data-testid="message">{text('search.count', { count: 12345, ms: 42 })}</span>
     </section>
   );
 }
@@ -32,8 +34,12 @@ function shown(id: string): string {
   return dom.window.document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '';
 }
 
-function formatted(locale: string) {
+function formatted(locale: 'zh-CN' | 'en') {
+  const message = catalogs[locale]['search.count']
+    .replace('{count}', new Intl.NumberFormat(locale).format(12345))
+    .replace('{ms}', new Intl.NumberFormat(locale).format(42));
   return {
+    message,
     date: new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeZone: 'UTC' }).format(WHEN),
     number: new Intl.NumberFormat(locale).format(1234567.891),
     compact: new Intl.NumberFormat(locale, { notation: 'compact' }).format(12345),
@@ -59,7 +65,14 @@ test('switching the language re-renders in place: no reload, nothing remounted, 
   assert.equal(heading.textContent, catalogs['zh-CN']['app.full_name']);
   assert.equal(document.documentElement.lang, 'zh-CN');
   assert.equal(document.title, catalogs['zh-CN']['app.full_name']);
-  const chinese = { date: shown('date'), number: shown('number'), compact: shown('compact'), ago: shown('ago') };
+  const read = () => ({
+    message: shown('message'),
+    date: shown('date'),
+    number: shown('number'),
+    compact: shown('compact'),
+    ago: shown('ago'),
+  });
+  const chinese = read();
   assert.deepEqual(chinese, formatted('zh-CN'));
 
   draft.value = 'half-typed';
@@ -67,6 +80,7 @@ test('switching the language re-renders in place: no reload, nothing remounted, 
     container.querySelector<HTMLButtonElement>('[data-testid="count"]')?.click();
   });
   const address = dom.window.location.href;
+  const before = unsupported.length;
   const english = container.querySelector<HTMLButtonElement>('button[lang="en"]');
   assert.ok(english);
   assert.equal(english.getAttribute('aria-pressed'), 'false');
@@ -82,7 +96,8 @@ test('switching the language re-renders in place: no reload, nothing remounted, 
   assert.equal(shown('count'), '1');
   assert.equal(english.getAttribute('aria-pressed'), 'true');
   assert.equal(dom.window.location.href, address);
-  const now = { date: shown('date'), number: shown('number'), compact: shown('compact'), ago: shown('ago') };
+  assert.deepEqual(unsupported.slice(before), [], 'no reload or navigation was asked for');
+  const now = read();
   assert.deepEqual(now, formatted('en'));
   assert.notDeepEqual(now, chinese);
   await act(async () => root.unmount());

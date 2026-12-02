@@ -1,9 +1,15 @@
 // A DOM for component tests: import this before anything that imports react-dom, which looks for one when it loads.
-import { JSDOM } from 'jsdom';
+import { JSDOM, VirtualConsole } from 'jsdom';
+
+/** What jsdom could not do (a reload or another navigation among them), in the order it was asked. */
+export const unsupported: string[] = [];
+const virtualConsole = new VirtualConsole();
+virtualConsole.on('jsdomError', (error) => unsupported.push(error.message));
 
 export const dom = new JSDOM('<!doctype html><html><head><title></title></head><body></body></html>', {
   url: 'https://testserver/',
   pretendToBeVisual: true,
+  virtualConsole,
 });
 const globals: Record<string, unknown> = {
   window: dom.window,

@@ -36,8 +36,21 @@ export function useLocale(): LocaleState {
   return state;
 }
 
-/** A catalog message by key, with its placeholders filled (`{count}`): the only way copy reaches the page. */
+/**
+ * A catalog message by key, with its placeholders filled (`{count}`): the only way copy reaches the page. A number is
+ * formatted for the current language first; the catalogs' plain placeholders would otherwise show it bare (12345).
+ */
 export function useText(): (key: MessageKey, values?: Record<string, string | number>) => string {
   const intl = useIntl();
-  return (key, values) => intl.formatMessage({ id: key }, values);
+  return (key, values) => {
+    const shown = values
+      ? Object.fromEntries(
+          Object.entries(values).map(([name, value]) => [
+            name,
+            typeof value === 'number' ? intl.formatNumber(value) : value,
+          ]),
+        )
+      : undefined;
+    return intl.formatMessage({ id: key }, shown);
+  };
 }

@@ -33,13 +33,52 @@ test('copy written into JSX is refused, English or Chinese, as text, literal or 
 });
 
 test('Chinese anywhere in the source is refused, not only in JSX', async () => {
-  assert.equal(await refusals("document.title = '知藏';\n", 'frontend/apps/web/src/Fixture.ts'), 1);
+  const named = "export const brand = '知藏';\n"; // Chinese anywhere: the shown-text rules have no say here
+  assert.equal(await refusals(named, 'frontend/apps/web/src/Fixture.ts'), 1);
   const template = 'export const t = (n: number) => `已存入 ${n} 条`;\n'; // two Chinese parts, one refusal each
   assert.equal(await refusals(template, 'frontend/apps/web/src/Fixture.ts'), 2);
+  const shown = "declare const text: (key: string) => string; document.title = text('app.full_name');\n";
+  assert.equal(await refusals(shown, 'frontend/apps/web/src/Fixture.ts'), 0);
+});
+
+test('copy in a branch that decides what is shown is refused, each branch', async () => {
+  const cases: [string, number][] = [
+    ["<button aria-label={x ? 'Close' : 'Open'} />", 2],
+    ["<p>{x ? 'Open' : 'Closed'}</p>", 2],
+    ["<p>{x && 'None'}</p>", 1],
+    ["<p>{x ? (x === 'a' ? 'A' : 'B') : 'C'}</p>", 3],
+  ];
+  for (const [jsx, count] of cases) assert.equal(await refusals(wrap(jsx)), count, jsx);
+});
+
+test('copy assigned or passed where it is shown, outside JSX, is refused', async () => {
+  const cases: [string, number][] = [
+    ["document.title = 'Settings';\n", 1],
+    ['declare const el: HTMLElement; el.textContent = `${1} saved`;\n', 1],
+    ["declare const el: HTMLElement; declare const x: boolean; el.ariaLabel = x ? 'On' : 'Off';\n", 2],
+    ["alert('Saved');\n", 1],
+    ['declare const n: number; window.confirm(`Delete ${n}?`);\n', 1],
+  ];
+  for (const [code, count] of cases) {
+    assert.equal(await refusals(code, 'frontend/apps/web/src/Fixture.ts'), count, code);
+  }
+});
+
+test('logs may be written in Chinese; the same words shown on the page may not', async () => {
+  assert.equal(await refusals("console.info('语言切换完成');\n", 'frontend/apps/web/src/Fixture.ts'), 0);
+  assert.equal(await refusals('console.warn(`切换失败 ${1}`);\n', 'frontend/apps/web/src/Fixture.ts'), 0);
+  assert.equal(await refusals("document.title = '语言切换完成';\n", 'frontend/apps/web/src/Fixture.ts'), 2);
 });
 
 test('copy from the catalogs, and plain markup, pass', async () => {
-  for (const jsx of ['<p>{x}</p>', '<p> </p>', '<p className="note" data-testid="draft">{x}</p>', '<img alt={x} />']) {
+  for (const jsx of [
+    '<p>{x}</p>',
+    '<p> </p>',
+    '<p className="note" data-testid="draft">{x}</p>',
+    '<img alt={x} />',
+    '<img alt="" />', // a decorative image
+    "<div className={x ? 'open' : 'shut'} />", // not copy
+  ]) {
     assert.equal(await refusals(wrap(jsx)), 0, jsx);
   }
 });
