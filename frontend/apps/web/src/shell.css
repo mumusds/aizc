@@ -17,3 +17,21 @@ body {
   color: var(--text-2);
   font-size: var(--fs-lg);
 }
+.language-switcher {
+  display: flex;
+  gap: var(--s-2);
+  margin-top: var(--s-4);
+}
+.language-switcher button {
+  font: inherit;
+  padding: var(--s-1) var(--s-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-control);
+  background: var(--bg-raised);
+  color: var(--text);
+  cursor: pointer;
+}
+.language-switcher button[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
