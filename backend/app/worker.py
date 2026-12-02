@@ -17,13 +17,16 @@ not hold a long lock). Every wait has a bound:
   each phase of a job (one lease plus two connect timeouts for a database call; the step time plus two connect
   timeouts for the handler and its write-back). When a deadline passes it kills the worker with SIGKILL, before it
   writes anything. It is a separate process, so a handler stuck in native code that holds the GIL, or a server that
-  stopped answering an established connection, cannot keep it from acting. The worker refuses to run as PID 1,
-  which no process in its PID namespace can kill: in a container it runs under an init (compose `init: true`).
+  stopped answering an established connection, cannot keep it from acting. It also writes the stuck exit's note,
+  so the worker never waits on stderr to exit. The worker refuses to run as PID 1, which no process in its PID
+  namespace can kill: in a container it runs under an init (compose `init: true`).
 - The step time is fixed before the handler starts. A handler that comes back after it (native code holding the GIL
   can delay everything else) has its result dropped, not written back, and the worker exits with EXIT_STUCK. A
-  write-back checks the step time again before its final statements, which then run under a statement timeout of
-  what is left; past it, the write-back is rolled back. A COMMIT already on its way when the step time passes still
-  lands: the lease, which is what fences a job, is valid then.
+  write-back checks the step time again before its final statements and sets what is left as their statement
+  timeout; past it, the write-back is rolled back, and nothing more is recorded for the attempt. Known limit: the
+  timeout counts per statement, so the final statements together may run a little past the step time, and a COMMIT
+  sent after it (the writing thread ran late) still lands. Of those statements only the row lock can wait; the ones
+  after it hold the lock. What fences a job is its lease, which the final statement checks under that lock.
 - Every transaction of the worker's database sessions ends after one lease (PostgreSQL 17 transaction_timeout,
   added to the options the connection string sets): a write-back, busy or paused, cannot keep the rows it locked
   for longer. Connecting gives up after CONNECT_TIMEOUT.
@@ -49,7 +52,9 @@ claim, after reaping, and waits for one between cycles: a stop request lets the 
 time, then the worker stops without claiming another. An unreachable database is waited out. A role that could
 bypass row-level security ends the worker, wherever a new connection finds it: in the loop, the heartbeat or the
 write-back. Once a thread has found it, no write-back of the running job goes through: one about to start is
-skipped, one under way is rolled back before its final statements.
+skipped, one under way is rolled back before its final statements, and its failure is not recorded. Known limit: a
+failure whose statement is already waiting for the job's row lock when the role is found may still be recorded;
+that statement changes only the job's own row, by id, workspace and lease token.
 """
 
 import logging
@@ -63,7 +68,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import NoReturn
+from typing import Any, NoReturn, cast
 from uuid import UUID
 
 from sqlalchemy import Engine, text
@@ -141,9 +146,9 @@ def _note(line: str) -> None:
         pass
 
 
-def exit_stuck(job_id: UUID) -> NoReturn:
-    """End the process with EXIT_STUCK now; nothing may wait on the log (a full stderr pipe)."""
-    _note(f"ERROR {log.name} job {job_id} overran its step time; exiting so that a fresh worker takes over")
+def exit_stuck(dog: "Watchdog", job_id: UUID) -> NoReturn:
+    """End the process with EXIT_STUCK now. The watchdog writes the note: stderr may block, even a regular file."""
+    dog.note(f"ERROR {log.name} job {job_id} overran its step time; exiting so that a fresh worker takes over")
     os._exit(EXIT_STUCK)
 
 
@@ -186,6 +191,10 @@ class Watchdog:
         finally:
             os.write(self._pipe, b"disarm\n")
 
+    def note(self, line: str) -> None:
+        """Have the watchdog write one line to stderr (it reads the pipe all the time, so this does not block)."""
+        os.write(self._pipe, f"note {line}\n".encode())
+
 
 def _watch(read: int, parent: int) -> NoReturn:
     """The watchdog process: plain system calls only; it ends when the worker closes the pipe or dies."""
@@ -210,6 +219,8 @@ def _watch(read: int, parent: int) -> NoReturn:
             words = line.decode().split(" ", 2)
             if words[0] == "arm":
                 deadline, what = time.monotonic() + float(words[1]), words[2]
+            elif words[0] == "note":
+                _note(line.decode()[len("note ") :])
             else:
                 deadline = None
 
@@ -285,9 +296,11 @@ def _workspaces(engine: Engine) -> list[UUID]:
 def _within(write: jobs.WriteBack | None, deadline: float) -> jobs.WriteBack:
     """The handler's write-back, then the checks before the final statements, which get what is left of the step."""
 
-    def bounded(conn: jobs.Writes) -> None:
+    def bounded(conn: jobs.Writes) -> Any:
         if write is not None:
-            write(conn)
+            written = cast(Callable[[jobs.Writes], object], write)(conn)
+            if written is not None:  # a coroutine, generator or context manager: jobs refuses it and rolls back
+                return written
         if _Fatal.found.is_set():
             raise RuntimeRoleError("found by a worker thread")
         left_ms = int((deadline - time.monotonic()) * 1000)
@@ -317,6 +330,8 @@ def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception,
         except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
             raise
         except Exception as exc:  # the handler, or its write-back (rolled back), or the database: record it if we can
+            if _Fatal.found.is_set():
+                raise RuntimeRoleError("found by a worker thread") from exc
             if time.monotonic() >= deadline:
                 raise _PastStep from exc  # e.g. cancelled by the statement timeout: nothing more after the step
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
@@ -445,7 +460,7 @@ def run(
                 say(logging.INFO, "database available again")
             available = True
         except _Stuck as stuck:
-            exit_stuck(stuck.job_id)
+            exit_stuck(dog, stuck.job_id)
         except RuntimeRoleError:
             say(logging.ERROR, "the database role could bypass row-level security; stopping")
             return 1

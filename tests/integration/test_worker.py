@@ -20,6 +20,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
@@ -271,7 +272,7 @@ def test_a_handler_past_its_step_time_ends_the_worker_and_the_job_goes_back(
     job_id = put(engine, workspace, "hang")
     with running(live_db, gates, lease=1, step=1) as proc:
         assert proc.proc.wait(timeout=20) == worker.EXIT_STUCK
-        assert proc.logged("overran its step time")
+        wait_for(lambda: proc.logged("overran its step time"), "the watchdog to write the stuck note", timeout=5)
     wait_for(lambda: lease_passed(live_db, job_id), "its lease to run out once nobody renews it", timeout=5)
     assert jobs.reap(engine, workspace) == [job_id]
     assert state_of(live_db, job_id) == ("retry_wait", 1)
@@ -617,6 +618,26 @@ def test_a_block_records_what_it_waits_for(engine: Engine, live_db: LiveDatabase
     assert marks(live_db, workspace) == [0]
 
 
+@pytest.mark.parametrize("outcome", ["done", "block"])
+def test_a_write_back_that_is_not_a_plain_function_is_refused_through_the_worker(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
+) -> None:
+    job_id = put(engine, workspace, "finish")
+
+    def generated(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> Iterator[None]:  # calling it runs nothing
+            jobs.enqueue(conn, workspace, "test_mark", {"attempt": 0}, dedupe_key="never-runs")
+            yield
+
+        writes = cast(jobs.WriteBack, write)
+        return worker.Done(writes) if outcome == "done" else worker.Block("awaiting_connector", writes)
+
+    run_one(engine, workspace, worker.Handler(generated))
+    assert state_of(live_db, job_id) == ("retry_wait", 1)  # not succeeded or blocked with nothing written
+    assert error_code(live_db, job_id) == "handler_error"
+    assert marks(live_db, workspace) == []
+
+
 def test_a_handler_learns_its_lease_is_lost_and_its_result_is_dropped(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
 ) -> None:
@@ -768,6 +789,24 @@ def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
         worker.cycle(engine, {"test_step": handler}, timedelta(seconds=1))
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)  # no write-back after it was found
+
+
+def test_a_write_back_that_fails_after_the_role_was_found_unsafe_records_nothing(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish")
+
+    def found_then_failed(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: jobs.Writes) -> None:
+            worker._Fatal.found.set()  # the heartbeat's new connection found it now
+            raise RuntimeError("and then the write-back failed")
+
+        return worker.Done(write)
+
+    with pytest.raises(RuntimeRoleError):
+        worker.cycle(engine, {"test_step": worker.Handler(found_then_failed)}, timedelta(seconds=2))
+    assert state_of(live_db, job_id) == ("running", 1)
+    assert error_code(live_db, job_id) is None
 
 
 def test_a_write_back_under_way_when_the_role_is_found_unsafe_is_rolled_back(
