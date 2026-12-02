@@ -114,6 +114,7 @@ def _body(
 
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
+_KEPT_HEADERS = ("allow", "retry-after", "www-authenticate")  # still true of the new body; content headers are not
 
 
 def install(app: FastAPI) -> None:
@@ -135,7 +136,7 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        headers = dict(exc.headers or {})  # the framework's own, such as Allow on a 405
+        headers = {name: value for name, value in (exc.headers or {}).items() if name.lower() in _KEPT_HEADERS}
         if exc.status_code in _HTTP_CODES:
             return _response(request, ApiError(_HTTP_CODES[exc.status_code], headers=headers))
         return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", False, {}, headers)

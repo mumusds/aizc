@@ -64,6 +64,11 @@ def failing_app(config: AppConfig) -> FastAPI:
     def teapot() -> None:
         raise HTTPException(418, detail=SENTINEL)
 
+    @app.get("/__test__/headers")
+    def headers() -> None:
+        stale = {"Content-Type": "text/plain", "Content-Length": "3", "Content-Encoding": "gzip"}
+        raise HTTPException(503, detail=SENTINEL, headers={**stale, "Retry-After": "7", "X-Debug": SENTINEL})
+
     @app.post("/__test__/echo")
     def echo(body: Echo) -> None:
         return None
@@ -146,6 +151,16 @@ def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
     assert response.status_code == 405
     assert error_of(contract, response)["code"] == "method_not_allowed"
     assert response.headers["allow"] == "GET"  # the framework's header is kept
+
+
+def test_only_protocol_headers_of_a_framework_error_are_kept(client: TestClient, contract: Contract) -> None:
+    response = client.get("/__test__/headers")
+    assert response.status_code == 503
+    assert error_of(contract, response)["code"] == "http_error"
+    assert response.headers["content-type"] == "application/json"
+    assert int(response.headers["content-length"]) == len(response.content)
+    assert "content-encoding" not in response.headers and "x-debug" not in response.headers
+    assert response.headers["retry-after"] == "7"
 
 
 def test_a_rejected_value_is_named_by_its_field_only(client: TestClient, contract: Contract) -> None:

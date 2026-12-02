@@ -33,8 +33,8 @@ def require(if_match: str, current: int) -> None:
 
 
 def if_match(request: Request) -> str:
-    """Dependency: the If-Match header, every line joined as HTTP joins repeated fields; missing is a 422."""
+    """Dependency: the If-Match header, every line joined as HTTP joins repeated fields; missing or empty is a 422."""
     lines = request.headers.getlist("if-match")
-    if not lines:
+    if lines in ([], [""]):  # the contract's minLength 1
         raise ApiError("invalid_request", details={"fields": ["header.if-match"]})
     return ", ".join(lines)
