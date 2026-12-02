@@ -344,38 +344,44 @@ test('English, Chinese, English: when the first save fails, the last choice is s
   assert.deepEqual(shown(), []);
 });
 
-test('a sign-out answered after the session ended and a new one began leaves the new one', async () => {
-  const asked = waitingServer();
-  const { probe } = await probePage();
-  // Each act() closes at once; the requests stay on their way until the test answers them.
-  let out: Promise<boolean> | undefined;
-  await act(async () => {
-    out = probe.session?.signOut();
+for (const [late, says] of [
+  [401, 'already gone'],
+  [200, 'done'],
+] as const) {
+  test(`a sign-out answered (${says}) after the session ended and a new one began leaves the new one`, async () => {
+    const asked = waitingServer();
+    const { probe } = await probePage();
+    // Each act() closes at once; the requests stay on their way until the test answers them.
+    let out: Promise<boolean> | undefined;
+    await act(async () => {
+      out = probe.session?.signOut();
+    });
+    await act(async () => {
+      void probe.call?.('PUT', '/settings/preferences', { locale: 'en' }).catch(() => undefined);
+    });
+    asked[1]?.answer(json(401, { error: { code: 'not_authenticated' } })); // the session ends meanwhile
+    await settle();
+    assert.equal(probe.session?.session.state, 'out');
+    let back: Promise<void> | undefined;
+    await act(async () => {
+      back = probe.session?.signIn('lin', 'p');
+    });
+    asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
+    await act(async () => back);
+    // The old sign-out comes back last.
+    asked[0]?.answer(late === 401 ? json(401, { error: { code: 'not_authenticated' } }) : json(200, { ok: true }));
+    let result: boolean | undefined;
+    await act(async () => {
+      result = await out;
+    });
+    assert.equal(result, false);
+    assert.equal(probe.session?.session.state, 'in');
+    await act(async () => {
+      void probe.call?.('POST', '/auth/logout').catch(() => undefined);
+    });
+    assert.equal(asked[3]?.token, 'second');
   });
-  await act(async () => {
-    void probe.call?.('PUT', '/settings/preferences', { locale: 'en' }).catch(() => undefined);
-  });
-  asked[1]?.answer(json(401, { error: { code: 'not_authenticated' } })); // the session ends meanwhile
-  await settle();
-  assert.equal(probe.session?.session.state, 'out');
-  let back: Promise<void> | undefined;
-  await act(async () => {
-    back = probe.session?.signIn('lin', 'p');
-  });
-  asked[2]?.answer(json(200, { ...ME, csrf_token: 'second' }));
-  await act(async () => back);
-  asked[0]?.answer(json(401, { error: { code: 'not_authenticated' } })); // the old sign-out comes back last
-  let result: boolean | undefined;
-  await act(async () => {
-    result = await out;
-  });
-  assert.equal(result, false);
-  assert.equal(probe.session?.session.state, 'in');
-  await act(async () => {
-    void probe.call?.('POST', '/auth/logout').catch(() => undefined);
-  });
-  assert.equal(asked[3]?.token, 'second');
-});
+}
 
 test('a write refused for its CSRF token (another tab signed in again) asks who is signed in and takes that session', async () => {
   let me: unknown = ME;
