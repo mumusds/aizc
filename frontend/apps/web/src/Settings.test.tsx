@@ -467,3 +467,33 @@ test("a late 401 to an earlier session's save leaves the language of the session
   assert.equal(pressed(), 'en', "B's language stays");
   assert.equal(probe.session?.session.state, 'in');
 });
+
+test('sign-outs and sign-ins go one at a time: a second sign-out and a sign-in wait for the first answer', async () => {
+  const asked = waitingServer();
+  const { probe } = await probePage();
+  let first: Promise<boolean> | undefined;
+  let second: Promise<boolean> | undefined;
+  let back: Promise<void> | undefined;
+  await act(async () => {
+    first = probe.session?.signOut();
+    second = probe.session?.signOut().catch(() => false);
+    back = probe.session?.signIn('lin', 'p');
+  });
+  await settle();
+  assert.deepEqual(
+    asked.map(({ url }) => url),
+    ['/api/v1/auth/logout'],
+    'only the first is on its way',
+  );
+  asked[0]?.answer(json(200, { ok: true }));
+  await act(async () => first);
+  await settle();
+  assert.equal(asked[1]?.url, '/api/v1/auth/logout');
+  asked[1]?.answer(json(401, { error: { code: 'not_authenticated' } }));
+  await act(async () => second);
+  await settle();
+  assert.equal(asked[2]?.url, '/api/v1/auth/login', 'the sign-in goes last');
+  asked[2]?.answer(json(200, { ...ME, csrf_token: 'third' }));
+  await act(async () => back);
+  assert.equal(probe.session?.session.state, 'in');
+});

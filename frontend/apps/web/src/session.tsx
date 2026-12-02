@@ -49,6 +49,20 @@ export interface LocaleSaves {
 
 const SessionContext = createContext<SessionApi | null>(null);
 
+/**
+ * Sign-ins and sign-outs go one at a time across this site's tabs (the Web Locks API): a sign-out's answer clears the
+ * session cookie, so no sign-in, in this tab or another, may be answered before it. Where the browser has no Web
+ * Locks, one at a time in this page.
+ */
+let inPage: Promise<unknown> = Promise.resolve();
+function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && 'locks' in navigator)
+    return navigator.locks.request('techvault-session', work);
+  const next = inPage.then(work, work);
+  inPage = next.catch(() => undefined);
+  return next;
+}
+
 /** A 401 that ended the session the request was sent in (useApi): not a late answer to an earlier session. */
 export class SessionEnded extends ApiFailure {}
 
@@ -64,7 +78,6 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ state: 'checking' });
   const { setLocale } = useLocale();
   const epoch = useRef(0);
-  const signingOut = useRef<Promise<void>>(Promise.resolve()); // the last sign-out's answer
   const saves = useRef<LocaleSaves>({ queue: Promise.resolve(), confirmed: 'zh-CN', latest: 0 });
   const current = useCallback(() => epoch.current, []);
   const localeSaves = useCallback(() => saves.current, []);
@@ -119,20 +132,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         setAsked((n) => n + 1);
       },
       signIn: async (username, password) => {
-        // A sign-out still on its way is answered first: its answer clears the session cookie, which must not be the
-        // one this sign-in sets.
-        await signingOut.current;
-        start(await api<User>('POST', '/auth/login', { username, password }));
+        // After any sign-out still on its way, in any tab: its answer clears the cookie this sign-in sets.
+        start(await oneAtATime(() => api<User>('POST', '/auth/login', { username, password })));
       },
       signOut: async () => {
         const from = epoch.current;
-        const sent = api('POST', '/auth/logout');
-        signingOut.current = sent.then(
-          () => undefined,
-          () => undefined,
-        );
         try {
-          await sent;
+          await oneAtATime(() => api('POST', '/auth/logout'));
         } catch (failure) {
           if (epoch.current !== from) return false;
           if (refusedToken(failure)) void recheck(from);

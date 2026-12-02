@@ -1,11 +1,14 @@
 // T061: the run's private directory (passwords and certificate, tests/e2e/playwright.config.ts) is the runner's own,
 // and only the directory a process made itself, as its memory has it, is removed.
 import { expect, test } from '@playwright/test';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fork, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import removeAccounts, { removePrivate } from './remove-accounts.ts';
+
+/** The private directories made in `temp`. */
+const privateIn = (temp: string) => readdirSync(temp).filter((name) => name.startsWith('techvault-e2e-'));
 
 test('the runner this worker was forked from made the private directory', () => {
   const accounts = process.env.TV_E2E_ACCOUNTS ?? '';
@@ -49,11 +52,9 @@ test("a run whose environment holds another run's directory writes nothing into 
   writeFileSync(path.join(dir, 'cert.pem'), 'not this run’s');
   try {
     const root = path.resolve(import.meta.dirname, '../..');
-    const privates = () =>
-      readdirSync(tmpdir())
-        .filter((name) => name.startsWith('techvault-e2e-'))
-        .sort();
-    const before = privates();
+    // The child's temporary directory is this test's own: what it makes there is all it made, and no other run's.
+    const temp = path.join(dir, 'tmp');
+    mkdirSync(temp);
     const run = spawnSync(
       process.execPath,
       [path.join(root, 'node_modules/.bin/playwright'), 'test', '--list', '-c', 'tests/e2e/playwright.config.ts'],
@@ -62,6 +63,7 @@ test("a run whose environment holds another run's directory writes nothing into 
         cwd: root,
         env: {
           ...process.env,
+          TMPDIR: temp,
           TV_E2E_RUN: path.join(dir, 'run'),
           TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
           TV_TLS_CERT: path.join(dir, 'cert.pem'),
@@ -70,55 +72,57 @@ test("a run whose environment holds another run's directory writes nothing into 
       },
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
-    expect(privates(), 'a listing starts no server and makes no private directory').toEqual(before);
+    expect(privateIn(temp), 'a listing starts no server and makes no private directory').toEqual([]);
     expect(readFileSync(path.join(dir, 'cert.pem'), 'utf8')).toBe('not this run’s');
     // Nothing added beside it (the run's own folder aside): no key, no accounts file.
-    expect(readdirSync(dir).filter((name) => name !== 'run')).toEqual(['cert.pem']);
+    expect(readdirSync(dir).filter((name) => name !== 'run' && name !== 'tmp')).toEqual(['cert.pem']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a run started with this worker's name as its runner's, but no channel to it, makes its own directory", () => {
-  // A child run whose parent is this worker, told in its environment that its parent is the runner, and given another
-  // run's paths: it is not a worker (no channel), so it makes a directory of its own and writes nothing into the given
-  // one. It names a project there is none of, so it stops right after loading its config, before any server or its
-  // teardown: the test removes what it made.
-  const dir = mkdtempSync(path.join(tmpdir(), 'given-'));
+/**
+ * Starts a Playwright command line whose environment names its parent (this worker) as the runner and holds another
+ * run's paths, with a temporary directory of its own; `withChannel` forks it with a channel, as a program that starts
+ * Playwright that way would. It names a project there is none of, so it stops right after loading its config, before
+ * any server or teardown. Returns what it printed and the private directories it made.
+ */
+async function posingRun(withChannel: boolean, given: string) {
   const root = path.resolve(import.meta.dirname, '../..');
-  const privates = () => readdirSync(tmpdir()).filter((name) => name.startsWith('techvault-e2e-'));
-  const before = new Set(privates());
-  try {
-    const run = spawnSync(
-      process.execPath,
-      [
-        path.join(root, 'node_modules/.bin/playwright'),
-        'test',
-        '-c',
-        'tests/e2e/playwright.config.ts',
-        '--project',
-        'no-such-project',
-      ],
-      {
-        encoding: 'utf8',
-        cwd: root,
-        env: {
-          ...process.env,
-          TV_E2E_RUNNER: String(process.pid), // the child's parent: this worker
-          TV_E2E_RUN: path.join(dir, 'run'),
-          TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
-          TV_TLS_CERT: path.join(dir, 'cert.pem'),
-          TV_TLS_KEY: path.join(dir, 'key.pem'),
-        },
-      },
-    );
-    const made = privates().filter((name) => !before.has(name));
-    for (const name of made) rmSync(path.join(tmpdir(), name), { recursive: true, force: true });
-    expect(run.stdout + run.stderr).toMatch(/no-such-project/);
-    expect(run.stdout + run.stderr).not.toMatch(/already used/); // no server was started
-    expect(made, 'it made a private directory of its own').toHaveLength(1);
-    expect(readdirSync(dir).filter((name) => name !== 'run')).toEqual([]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+  const temp = path.join(given, 'tmp');
+  mkdirSync(temp);
+  const env = {
+    ...process.env,
+    TMPDIR: temp,
+    TV_E2E_RUNNER: String(process.pid), // the child's parent: this worker
+    TV_E2E_RUN: path.join(given, 'run'),
+    TV_E2E_ACCOUNTS: path.join(given, 'accounts.json'),
+    TV_TLS_CERT: path.join(given, 'cert.pem'),
+    TV_TLS_KEY: path.join(given, 'key.pem'),
+  };
+  const cli = path.join(root, 'node_modules/@playwright/test/cli.js');
+  const args = ['test', '-c', 'tests/e2e/playwright.config.ts', '--project', 'no-such-project'];
+  const child = withChannel
+    ? fork(cli, args, { cwd: root, env, silent: true })
+    : spawn(process.execPath, [cli, ...args], { cwd: root, env });
+  let printed = '';
+  child.stdout?.on('data', (chunk: Buffer) => (printed += chunk.toString()));
+  child.stderr?.on('data', (chunk: Buffer) => (printed += chunk.toString()));
+  await new Promise((done) => child.on('exit', done));
+  return { printed, made: privateIn(temp) };
+}
+
+for (const withChannel of [false, true]) {
+  test(`a Playwright run started ${withChannel ? 'with' : 'without'} a channel, posing as a worker, is a runner of its own`, async () => {
+    const given = mkdtempSync(path.join(tmpdir(), 'given-'));
+    try {
+      const { printed, made } = await posingRun(withChannel, given);
+      expect(printed).toMatch(/no-such-project/);
+      expect(printed).not.toMatch(/already used/); // no server was started
+      expect(made, 'it made a private directory of its own').toHaveLength(1);
+      expect(readdirSync(given).filter((name) => !['run', 'tmp'].includes(name))).toEqual([]);
+    } finally {
+      rmSync(given, { recursive: true, force: true }); // its temporary directory, and what the child made in it
+    }
+  });
+}
