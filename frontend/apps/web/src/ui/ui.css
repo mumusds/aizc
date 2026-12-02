@@ -387,7 +387,8 @@ body:has(.statusbar) {
 .cmd__input {
   width: 100%;
   min-height: 28px;
-  max-height: 180px;
+  max-height: 180px; /* then it scrolls: the prototype's limit */
+  overflow-y: auto;
   padding: var(--s-1) 0;
   border: 0;
   background: transparent;
@@ -455,9 +456,13 @@ body:has(.statusbar) {
   text-align: center;
 }
 @media (any-pointer: coarse) {
+  .cmd__go,
+  .cmd__input,
+  .cmd--hero .cmd__input {
+    min-height: var(--s-7);
+  }
   .cmd__go {
     min-width: var(--s-7);
-    min-height: var(--s-7);
   }
 }
 
@@ -633,10 +638,14 @@ body:has(.statusbar) {
   background: var(--danger);
   color: var(--bg);
 }
-/* The toast's button takes the toast's colours, hovered too (.btn:hover would put page colours under it). */
+/* The toast's button takes the toast's colours, hovered too (.btn:hover would put page colours under it), and its
+   focus ring is the toast's text colour, which keeps 3:1 against every toast's background (--focus does not). */
 .toast .btn,
 .toast .btn:hover {
   border-color: currentColor;
   background: transparent;
   color: inherit;
+}
+.toast .btn:focus-visible {
+  outline-color: currentColor;
 }

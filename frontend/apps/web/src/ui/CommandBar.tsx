@@ -1,6 +1,6 @@
 import { type KeyboardEvent, type ReactNode, useId, useSyncExternalStore } from 'react';
 import { useText } from '../I18nProvider.tsx';
-import { classes, shows } from './classes.ts';
+import { classes, composing, shows } from './classes.ts';
 import { type InputMode, ModeLabel } from './ModeLabel.tsx';
 
 // The prototype's narrow layout (design/app.css): at 760px and below the bar gives the short hint.
@@ -32,7 +32,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   const hintId = useId();
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return; // 229: the key while composing, in Safari
+    if (composing(event)) return;
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
       onSubmit();
@@ -44,7 +44,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       <div className="cmd__field">
         <textarea
           className="cmd__input"
-          rows={1}
+          rows={Math.max(1, value.split('\n').length)} // grows with its lines, up to the bar's height limit
           value={value}
           aria-label={text('command.label')}
           aria-describedby={shows(hint) ? hintId : undefined}

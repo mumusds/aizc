@@ -9,7 +9,7 @@ import { CommandBar } from './CommandBar.tsx';
 import { Dialog } from './Dialog.tsx';
 import { Row, RowList } from './RowList.tsx';
 import { Toast, Toasts } from './Toast.tsx';
-import { rules } from '../css.testing.ts';
+import { plain, rules } from '../css.testing.ts';
 
 const { document } = dom.window;
 
@@ -160,10 +160,19 @@ test('a dialog closes on its close button and on a click on the shade, not on a 
     const shade = document.querySelector('.shade');
     const dialog = document.querySelector('.dialog');
     assert.ok(shade && dialog);
-    await act(async () => dialog.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true })));
-    assert.equal(closed, 0);
-    await act(async () => shade.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true })));
-    assert.equal(closed, 1);
+    const click = (down: Element, up: Element, button = 0) =>
+      act(async () => {
+        down.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, button }));
+        up.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button }));
+      });
+    await click(dialog, dialog);
+    assert.equal(closed, 0, 'a click inside');
+    await click(shade, shade, 2);
+    assert.equal(closed, 0, 'the right button on the shade');
+    await click(dialog, shade);
+    assert.equal(closed, 0, 'a drag from inside that ends on the shade');
+    await click(shade, shade);
+    assert.equal(closed, 1, 'a primary click on the shade');
     const ok = dialog.querySelector<HTMLButtonElement>('.dialog__actions button');
     assert.equal(ok?.textContent, catalogs[locale]['common.ok']);
     assert.equal(ok?.className, 'btn btn--primary');
@@ -231,16 +240,117 @@ test('rows: a list of items, each with its mark, title, summary, foot and meta w
 
 test('the narrow layout and the toast button: rows fold their meta, a toast button keeps the toast colours hovered', () => {
   const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
-  assert.deepEqual(narrow.find(({ selector }) => selector === '.row__meta')?.declarations, [
+  assert.deepEqual(plain(narrow.find(({ selector }) => selector === '.row__meta')?.declarations), [
     { property: 'display', value: 'none' },
   ]);
-  assert.deepEqual(narrow.find(({ selector }) => selector === '.row')?.declarations, [
+  assert.deepEqual(plain(narrow.find(({ selector }) => selector === '.row')?.declarations), [
     { property: 'grid-template-columns', value: 'auto minmax(0, 1fr)' },
   ]);
   const toastButton = rules.find(({ selector }) => selector === '.toast .btn, .toast .btn:hover');
-  assert.deepEqual(toastButton?.declarations, [
+  assert.deepEqual(plain(toastButton?.declarations), [
     { property: 'border-color', value: 'currentColor' },
     { property: 'background', value: 'transparent' },
     { property: 'color', value: 'inherit' },
+  ]);
+});
+
+test('a dialog skips hidden controls: focus starts on the first one shown, and Tab wraps at the last one shown', async () => {
+  let closed = 0;
+  await mount(
+    <Dialog
+      title="T"
+      onClose={() => (closed += 1)}
+      actions={
+        <>
+          <button type="button">A</button>
+          <button type="button" hidden>
+            H
+          </button>
+        </>
+      }
+    >
+      <input type="hidden" name="h" />
+      <div hidden>
+        <input data-testid="buried" />
+      </div>
+      <input data-testid="shown" />
+    </Dialog>,
+  );
+  assert.equal(document.activeElement, document.querySelector('[data-testid="shown"]'));
+  const last = [...document.querySelectorAll<HTMLButtonElement>('.dialog__actions button')].find((b) => !b.hidden);
+  last?.focus();
+  assert.equal(await press(last as Element, { key: 'Tab' }), false, 'the last shown control wraps');
+  assert.equal(document.activeElement, document.querySelector('.dialog__head button'));
+  assert.equal(closed, 0);
+});
+
+test('an input method key never closes a dialog: Escape with isComposing, or with keyCode 229 alone', async () => {
+  let closed = 0;
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => (closed += 1)}>
+      <input data-testid="field" />
+    </Dialog>,
+  );
+  const field = document.querySelector('[data-testid="field"]') as Element;
+  await press(field, { key: 'Escape', isComposing: true });
+  await press(field, { key: 'Escape', keyCode: 229 });
+  assert.equal(closed, 0);
+  await press(field, { key: 'Escape' });
+  assert.equal(closed, 1);
+  await act(async () => root.unmount());
+});
+
+test('while a dialog is open the rest of the page is inert, a toast with an undo included, and comes back after', async () => {
+  const page = document.body.appendChild(document.createElement('div'));
+  const already = document.body.appendChild(document.createElement('div'));
+  already.setAttribute('inert', ''); // inert before: left as it was
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => undefined}>
+      <p>B</p>
+    </Dialog>,
+  );
+  const shade = [...document.querySelectorAll('.shade')].at(-1); // this test's: earlier tests leave theirs mounted
+  const others = [...document.body.children].filter((child) => child !== shade);
+  assert.ok(others.includes(page));
+  for (const child of others) assert.equal(child.hasAttribute('inert'), true);
+  assert.equal(shade?.hasAttribute('inert'), false);
+  await act(async () => root.unmount());
+  assert.equal(page.hasAttribute('inert'), false);
+  assert.equal(already.hasAttribute('inert'), true);
+});
+
+test('the command bar grows with its lines; rows treat false as nothing, keeping the mark column', async () => {
+  const { container } = await mount(
+    <>
+      <CommandBar mode="memo" value={'one\ntwo\nthree'} onChange={() => undefined} onSubmit={() => undefined} />
+      <RowList>
+        <Row mark={false} title="T" sub={false} foot={false} meta={false} />
+      </RowList>
+    </>,
+  );
+  assert.equal(container.querySelector('textarea')?.getAttribute('rows'), '3');
+  const row = container.querySelector('.row');
+  assert.deepEqual(
+    [...(row?.children ?? [])].map((part) => part.className || part.tagName),
+    ['SPAN', 'row__body'],
+  );
+  assert.equal(row?.querySelector('.row__sub, .row__foot, .row__meta'), null);
+});
+
+test("touch sizes and the toast focus ring: the bar's field is a touch target high; the ring is the toast's text colour", () => {
+  const coarse = rules.filter(({ context }) => context === '@media (any-pointer: coarse)');
+  for (const selector of ['.cmd__input', '.cmd--hero .cmd__input', '.cmd__go']) {
+    assert.ok(
+      coarse.some(
+        (r) =>
+          r.selector.split(',').some((part) => part.trim() === selector) &&
+          r.declarations.some((d) => d.property === 'min-height' && d.value === 'var(--s-7)'),
+      ),
+      selector,
+    );
+  }
+
+  assert.deepEqual(plain(rules.find(({ selector }) => selector === '.toast .btn:focus-visible')?.declarations), [
+    { property: 'outline-color', value: 'currentColor' },
   ]);
 });
