@@ -10,7 +10,8 @@ import { removePrivate } from './remove-accounts.ts';
 test('this run made its private directory in its main process: a worker inherits it and does not own it', () => {
   const made = process.env.TV_E2E_PRIVATE ?? '';
   expect(path.basename(made)).toMatch(/^techvault-e2e-/);
-  expect(process.env.TV_E2E_PRIVATE_BY).not.toBe(String(process.pid));
+  // Made by the runner, the process this worker was forked from: it removes the directory when the run ends.
+  expect(process.env.TV_E2E_PRIVATE_BY).toBe(String(process.ppid));
   expect(process.env.TV_E2E_ACCOUNTS).toBe(path.join(made, 'accounts.json'));
   expect(existsSync(path.join(made, 'cert.pem'))).toBe(true);
 });

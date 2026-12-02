@@ -163,6 +163,23 @@ test('languages chosen in a row are saved one at a time, in order; the page ends
   assert.ok(notices().includes(catalogs.en['settings.not_saved']));
 });
 
+test('a save overtaken by a later choice changes nothing when it fails: the later one is saved', async () => {
+  const asked = waitingServer();
+  const container = await openSettings();
+  await click(container.querySelector('.language-switcher button[lang="en"]'));
+  await click(container.querySelector('.language-switcher button[lang="zh-CN"]'));
+  // This page's own notices: other tests' pages stay in the document with theirs.
+  const shown = () => [...container.querySelectorAll('.toast')].map((toast) => toast.textContent);
+  asked[0]?.answer(json(500, { error: { code: 'internal' } }));
+  await settle();
+  assert.deepEqual(shown(), [], 'nothing to say: Chinese is still wanted');
+  assert.deepEqual(asked[1]?.body, { locale: 'zh-CN' });
+  asked[1]?.answer(json(200, {}));
+  await settle();
+  assert.equal(container.querySelector('h1')?.textContent, zh['nav.settings']);
+  assert.deepEqual(shown(), []);
+});
+
 test('a 401 answering a request of an earlier session does not end the one signed in since', async () => {
   const asked = waitingServer();
   let probe: { call: ReturnType<typeof useApi>; session: ReturnType<typeof useSession> } | undefined;
@@ -218,7 +235,9 @@ test('while a password change is on its way the dialog stays and its fields hold
   await act(async () => {
     dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   });
-  await click(button(dialog, zh['common.cancel']));
+  const cancel = button(dialog, zh['common.cancel']);
+  assert.equal(cancel?.disabled, true);
+  await click(cancel);
   await click(dialog.querySelector(`button[aria-label="${zh['common.close']}"]`));
   assert.ok(dialog.isConnected, 'Escape, Cancel and the close button wait for the answer');
   assert.ok([current, fresh, again].every((input) => input?.readOnly));
