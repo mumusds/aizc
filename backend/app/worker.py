@@ -25,7 +25,6 @@ out while the stop signals are still taken; a role that could bypass row-level s
 import logging
 import signal
 import threading
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
@@ -88,14 +87,14 @@ class _Stuck(Exception):
 
 
 class _Heartbeat:
-    def __init__(self, engine: Engine, job: jobs.Claimed, lease: timedelta, until: float) -> None:
-        self.engine, self.job, self.lease, self.until = engine, job, lease, until
+    """Renews the lease every third of it until `done` is set: when the handler returns or its step time is up."""
+
+    def __init__(self, engine: Engine, job: jobs.Claimed, lease: timedelta) -> None:
+        self.engine, self.job, self.lease = engine, job, lease
         self.lost, self.done = threading.Event(), threading.Event()
 
     def beat(self) -> None:
         while not self.done.wait(self.lease.total_seconds() / 3):
-            if time.monotonic() >= self.until:
-                return  # step time is up: let the lease run out
             try:
                 jobs.renew(self.engine, self.job, lease=self.lease)
             except jobs.LeaseLost:
@@ -129,7 +128,7 @@ def _apply(engine: Engine, job: jobs.Claimed, outcome: Outcome | BaseException) 
 
 def run_job(engine: Engine, job: jobs.Claimed, handler: Handler, lease: timedelta) -> None:
     """Run one claimed job under a heartbeat and apply its outcome. Raises _Stuck when the step time runs out."""
-    beat = _Heartbeat(engine, job, lease, time.monotonic() + handler.step.total_seconds())
+    beat = _Heartbeat(engine, job, lease)
     result: list[Outcome | BaseException] = []
 
     def call() -> None:
