@@ -70,10 +70,13 @@ def test_the_package_links_the_registry_to_the_contract_file() -> None:
     assert commands.REGISTRY_FILE.resolve() == (ROOT / "contracts/commands.json").resolve()
 
 
-@pytest.mark.parametrize("word", ["\ua7f1", "\u24d6", "k\u0130"])
-def test_a_word_outside_the_stable_repertoire_calls_up_no_command(word: str) -> None:
-    """ASCII, full-width ASCII and CJK unified ideographs only: NFKC maps those the same in every Unicode version
-    (U+A7F1 is NFKC "s" only from Unicode 17), so the API and command-core agree.
-    """
-    assert commands.match_commands(word) == []
-    assert commands.parse_command(f"/{word} 笔记") == {"command": None, "unknown": True, "rest": f"/{word} 笔记"}
+def test_a_word_folds_by_nfkc_as_unicode_15_has_it_written_out_for_both_sides() -> None:
+    """command_fold.json is the fold this Python (3.12, Unicode 15.0) computes: rewrite it with write_fold_table()."""
+    assert json.loads(commands.FOLD_FILE.read_text(encoding="utf-8")) == commands.fold_table()
+    # A circled j is NFKC "j", the encrypt alias: the same command as /j.
+    assert commands.parse_command("/\u24d9 会议纪要") == commands.parse_command("/j 会议纪要")
+    assert commands.parse_command("/\u24d9 会议纪要")["command"] == "encrypt"
+    # U+A7F1 is NFKC "s" only from Unicode 17 on: unassigned in 15.0, it calls up nothing.
+    assert commands.parse_command("/\ua7f1 笔记") == {"command": None, "unknown": True, "rest": "/\ua7f1 笔记"}
+    # A Kangxi radical folds into the CJK ideograph a Chinese name is written with.
+    assert commands.match_commands("排\u2f8f") == ["top"]

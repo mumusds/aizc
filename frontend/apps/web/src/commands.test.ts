@@ -7,8 +7,10 @@ import type { InputMode } from './ui/ModeLabel.tsx';
 
 test("each command's mode is a mode the command bar shows; the import command says it takes folders", () => {
   const modes: readonly InputMode[] = COMMANDS.map(({ mode }) => mode); // compiles only if each mode is an InputMode
-  assert.equal(modes.length, COMMANDS.length);
   const importing = exactCommand('dr');
   assert.ok(importing && 'accepts_folder' in importing);
+  const mode: InputMode = importing.mode;
+  assert.equal(mode, 'import');
+  assert.ok(modes.includes('secret'), 'the encrypt command is the secret mode');
   assert.equal(importing.accepts_folder, true);
 });

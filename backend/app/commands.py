@@ -2,7 +2,7 @@
 
 The API serves it as the contract's CommandList (listCommands). Typed input is matched by the same rules as the web
 app's command-core (frontend/packages/command-core), and contracts/vectors/command_match.json checks both:
-- the command word (after `/`, up to the first space) is NFKC-normalised and lower-cased;
+- the command word (after `/`, up to the first space) is NFKC-normalised (Unicode 15.0, FOLD_FILE) and lower-cased;
 - a command matches when one of its keys (its Chinese name and its aliases) starts with that word;
 - commands with a key equal to the word come first, then the others in the registry's order;
 - `/` alone lists every command.
@@ -87,24 +87,51 @@ def keys(command: dict[str, Any]) -> list[str]:
     return [command["name_zh"], *command["aliases"]]
 
 
-# The characters a command word may hold: ASCII, the full-width forms of ASCII and the CJK unified ideographs of the
-# Basic Multilingual Plane. NFKC maps these the same in every Unicode version, so the API and command-core (whose
-# runtimes carry different versions) agree; a word with anything else calls up no command on either side.
-_REPERTOIRE = re.compile("[\\x00-\\x7f\\uff01-\\uff5e\\u4e00-\\u9fff]*")
+# NFKC as Unicode 15.0 has it (the Unicode of Python 3.12, the version the project pins), written out once: every
+# character whose NFKC form is made of ASCII letters and digits and CJK unified ideographs (what keys are made of),
+# with that form. command-core reads the same file, so the API and the web app fold a command word alike whatever
+# Unicode their runtimes carry. A character not in it cannot fold into a key, and stays as it is. Rewrite the file
+# with write_fold_table() if the pinned Python moves to another Unicode (tests/unit/test_commands.py tells).
+FOLD_FILE = Path(__file__).with_name("command_fold.json")
 
 
-def _normalise(word: str) -> str | None:
-    if not _REPERTOIRE.fullmatch(word):
-        return None
-    return unicodedata.normalize("NFKC", word).lower()
+def _key_character(character: str) -> bool:
+    return (character.isascii() and character.isalnum()) or "\u4e00" <= character <= "\u9fff"
+
+
+def fold_table() -> dict[str, str]:
+    """The fold, from this Python's Unicode data (15.0 under Python 3.12)."""
+    table = {}
+    for code in range(0x110000):
+        character = chr(code)
+        if unicodedata.category(character) == "Cn":
+            continue
+        folded = unicodedata.normalize("NFKC", character)
+        if folded != character and folded and all(_key_character(c) for c in folded):
+            table[character] = folded
+    return table
+
+
+def write_fold_table() -> None:
+    FOLD_FILE.write_text(json.dumps(fold_table(), ensure_ascii=False, indent=0) + "\n", encoding="utf-8")
+
+
+@cache
+def _fold() -> dict[str, str]:
+    loaded: dict[str, str] = json.loads(FOLD_FILE.read_text(encoding="utf-8"))
+    return loaded
+
+
+def _normalise(word: str) -> str:
+    """A command word as it is compared: folded (NFKC, Unicode 15.0), then ASCII letters lower-cased."""
+    folded = "".join(_fold().get(character, character) for character in word)
+    return "".join(c.lower() if "A" <= c <= "Z" else c for c in folded)
 
 
 def match_commands(word: str) -> list[str]:
     """The commands a command word calls up, in menu order (ids)."""
     commands = registry()["commands"]
     w = _normalise(word)
-    if w is None:
-        return []
     if w == "":
         return [c["id"] for c in commands]
     exact = [c["id"] for c in commands if w in keys(c)]

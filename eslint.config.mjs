@@ -109,9 +109,9 @@ const noStyleInSource = [
 ];
 // docs/37 §1：测试与日志不受此限。
 const TESTS = ['frontend/**/*.test.{ts,tsx}', 'frontend/**/*.testing.ts'];
-// 由合同生成的数据（如 command-core 的 registry.generated.ts，来自 contracts/commands.json）与 contracts/i18n 一样是合同，
-// 不是写在源码里的文案；只查样式规则。
-const GENERATED = ['frontend/**/*.generated.ts'];
+// 由合同逐字生成、并有用例核对与合同一致的数据（command-core 的 registry.generated.ts，来自 contracts/commands.json）
+// 与 contracts/i18n 一样是合同，不是写在源码里的文案；只查样式规则。只认这一个文件：别的 *.generated.ts 照常查文案。
+const GENERATED = ['frontend/packages/command-core/src/registry.generated.ts'];
 
 export default defineConfig(
   { ignores: ['**/dist/**', '**/node_modules/**'] },

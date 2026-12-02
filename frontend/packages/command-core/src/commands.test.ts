@@ -89,11 +89,14 @@ test('the typed registry is the contract file, regenerated (generate.ts) wheneve
   assert.equal(readFileSync(GENERATED, 'utf8'), await generated(), 'run src/generate.ts');
 });
 
-test('only ASCII, full-width ASCII and CJK unified ideographs are matched: the same in every Unicode version', () => {
-  // U+A7F1 is NFKC "s" from Unicode 17 on, and unassigned before: outside the set, it calls up nothing anywhere.
-  assert.deepEqual(matchCommands('\ua7f1'), []);
+test('a word folds by NFKC as Unicode 15.0 has it, the same file the API folds by', () => {
+  // A circled j is NFKC "j", the encrypt alias: the same command as /j.
+  assert.deepEqual(parseCommand('/\u24d9 会议纪要'), parseCommand('/j 会议纪要'));
+  assert.equal(parseCommand('/\u24d9 会议纪要').command, 'encrypt');
+  // U+A7F1 is NFKC "s" only from Unicode 17 on: in Unicode 15.0 it is unassigned, so it calls up nothing.
   assert.deepEqual(parseCommand('/\ua7f1 笔记'), { command: null, unknown: true, rest: '/\ua7f1 笔记' });
-  assert.deepEqual(matchCommands('\u24d6'), [], 'a circled g is outside the set too');
+  // A Kangxi radical folds into the CJK ideograph a Chinese name is written with: 排 and the radical for 行.
+  assert.equal(exactCommand('排\u2f8f')?.id, 'top');
 });
 
 test('trimming keeps the space inside: a long run of it, then more text', () => {

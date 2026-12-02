@@ -1,6 +1,7 @@
 // The slash commands (docs/31 §2, decision D05): contracts/commands.json is their only source, read here as the
 // build reads it, so no list of commands is written by hand. The rules are those of docs/31 §2.1, the same as the
 // API's (backend/app/commands.py); contracts/vectors/command_match.json checks both.
+import fold from '../../../../backend/app/command_fold.json' with { type: 'json' };
 import { REGISTRY } from './registry.generated.ts';
 
 /** A command as the registry has it, its fields and values as the contract file gives them (generated, literal). */
@@ -19,17 +20,17 @@ export const emptyActionOf = (command: Command): string | undefined =>
 /** What a command word is compared with: its Chinese name and its aliases. */
 export const keysOf = (command: Command): readonly string[] => [command.name_zh, ...command.aliases];
 
-// The characters a command word may hold: ASCII, the full-width forms of ASCII and the CJK unified ideographs of the
-// Basic Multilingual Plane. NFKC maps these the same in every Unicode version, so command-core and the API (whose
-// runtimes carry different versions) agree; a word with anything else calls up no command on either side.
-const inRepertoire = (word: string) =>
-  [...word].every((character) => {
-    const code = character.codePointAt(0) ?? 0;
-    return code <= 0x7f || (code >= 0xff01 && code <= 0xff5e) || (code >= 0x4e00 && code <= 0x9fff);
-  });
+// NFKC as Unicode 15.0 has it, written out once by the API (backend/app/command_fold.json, from Python 3.12's data):
+// every character whose NFKC form is made of what keys are made of, with that form. Folding by this file, not by the
+// runtime's String.prototype.normalize, makes command-core and the API agree whatever Unicode their runtimes carry.
+const FOLD: Readonly<Record<string, string>> = fold;
 
-/** A command word as it is compared (NFKC-normalised, lower-cased), or null when it holds other characters. */
-const normalise = (word: string) => (inRepertoire(word) ? word.normalize('NFKC').toLowerCase() : null);
+/** A command word as it is compared: folded (NFKC, Unicode 15.0), then ASCII letters lower-cased. */
+function normalise(word: string): string {
+  let folded = '';
+  for (const character of word) folded += FOLD[character] ?? character;
+  return folded.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
 
 /**
  * The commands a command word calls up, in menu order: those with a key equal to the word first, then the others whose
@@ -37,7 +38,6 @@ const normalise = (word: string) => (inRepertoire(word) ? word.normalize('NFKC')
  */
 export function matchCommands(word: string): Command[] {
   const w = normalise(word);
-  if (w === null) return [];
   if (w === '') return [...COMMANDS];
   const exact = COMMANDS.filter((command) => keysOf(command).includes(w));
   const prefix = COMMANDS.filter(
@@ -49,7 +49,7 @@ export function matchCommands(word: string): Command[] {
 /** The command whose name or alias the word is exactly (docs/31 §2.1 rule 7: Enter then runs it), if any. */
 export function exactCommand(word: string): Command | undefined {
   const w = normalise(word);
-  return w === null ? undefined : COMMANDS.find((command) => keysOf(command).includes(w));
+  return COMMANDS.find((command) => keysOf(command).includes(w));
 }
 
 // What separates the command word from the rest, and what is trimmed from the rest: one set, the same as the API's
