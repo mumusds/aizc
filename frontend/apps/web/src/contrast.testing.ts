@@ -229,14 +229,17 @@ export function pairsOf(sheet: Rule[]): Pair[] {
       .map(({ at }) => tokens.slice(0, at + 1).join(' '))
       .flatMap((prefix) => entries.filter((other) => other.selector === prefix && sameContext(other)));
     const present = (values: (string | undefined)[]) => values.filter((value): value is string => !!value);
-    const text = TEXTLESS.test(entry.selector) ? undefined : colourIn(entry, 'color');
+    // `color: inherit` takes the container's colour (the toast's button reads as the toast), not what it modifies.
+    const inheritsColour = /^(inherit|currentcolor)$/i.test(last(entry, 'color') ?? '');
+    const containerText = present(containers.map((container) => colourIn(container, 'color'))).at(-1);
+    const text = TEXTLESS.test(entry.selector)
+      ? undefined
+      : inheritsColour
+        ? (containerText ?? pageText)
+        : colourIn(entry, 'color');
     // The colour the element's text takes: its own, or what it modifies, or its container's, or the page's. A
     // background or border in currentColor is that colour.
-    const textOf = () =>
-      text ??
-      present(bases.map((base) => colourIn(base, 'color')))[0] ??
-      present(containers.map((container) => colourIn(container, 'color'))).at(-1) ??
-      pageText;
+    const textOf = () => text ?? present(bases.map((base) => colourIn(base, 'color')))[0] ?? containerText ?? pageText;
     const asText = (value: string | undefined) => (value && /^currentcolor$/i.test(value) ? textOf() : value);
     const own = asText(last(entry, 'background', 'background-color')) ?? undefined;
     const ownColour = own && !NOT_A_COLOUR.test(own) ? own : undefined;
@@ -244,10 +247,12 @@ export function pairsOf(sheet: Rule[]): Pair[] {
     const ground = containerGrounds.length ? containerGrounds : SURFACES;
     const under = [...present(bases.map((b) => colourIn(b, 'background', 'background-color'))), ...ground];
     const candidates: [string, string, string[], number][] = [];
-    if (text) for (const bg of ownColour ? [ownColour] : under) candidates.push([text, bg, under, 4.5]);
+    // Its own background replaces what it modifies has: if see-through, what shows through is its container or the
+    // page. With none of its own, the background is what it modifies has, or its container's, or the page's.
+    if (text) for (const bg of ownColour ? [ownColour] : under) candidates.push([text, bg, ground, 4.5]);
     if (!text && ownColour && !TEXTLESS.test(entry.selector)) {
       const inherited = present(bases.map((base) => colourIn(base, 'color')));
-      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, ownColour, under, 4.5]);
+      for (const fg of inherited.length ? inherited : [pageText]) candidates.push([fg, ownColour, ground, 4.5]);
     }
     const outline = last(entry, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
