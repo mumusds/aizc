@@ -5,8 +5,10 @@ Their handlers wait on files in a gate directory, so each test decides when an a
 """
 
 import contextlib
+import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -16,6 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from conftest import LiveDatabase
@@ -101,11 +104,12 @@ def wait_for(condition: Callable[[], bool], what: str, timeout: float = 20) -> N
 class Worker:
     """A real worker process; its log goes to a file the test can read while it runs."""
 
-    def __init__(self, live_db: LiveDatabase, gates: Path, *, lease: float, step: float) -> None:
+    def __init__(self, url: str, gates: Path, *, lease: float, step: float) -> None:
         self.log = gates / f"worker-{uuid.uuid4().hex[:8]}.log"
         self.log_file = self.log.open("w")
+        env = {**os.environ, "TECHVAULT_TEST_WORKER_URL": url}  # never on the command line
         self.proc = subprocess.Popen(
-            [sys.executable, str(LAUNCH), live_db.app_url, str(lease), str(step), str(gates)], stderr=self.log_file
+            [sys.executable, str(LAUNCH), str(lease), str(step), str(gates)], stderr=self.log_file, env=env
         )
 
     def logged(self, text: str) -> bool:
@@ -131,8 +135,10 @@ def gates(tmp_path: Path) -> Path:
 
 
 @contextmanager
-def running(live_db: LiveDatabase, gates: Path, *, lease: float = 2, step: float = 60) -> Iterator[Worker]:
-    started = Worker(live_db, gates, lease=lease, step=step)
+def running(
+    live_db: LiveDatabase, gates: Path, *, lease: float = 2, step: float = 60, url: str | None = None
+) -> Iterator[Worker]:
+    started = Worker(url or live_db.app_url, gates, lease=lease, step=step)
     try:
         yield started
     finally:
@@ -188,20 +194,34 @@ def test_a_paused_workers_late_result_is_refused_by_its_token(
     assert marks(live_db, workspace) == [2]
 
 
-def test_a_worker_stuck_inside_its_write_back_does_not_hold_the_job(
+def test_a_worker_paused_inside_its_write_back_does_not_hold_the_job(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
 ) -> None:
     job_id = put(engine, workspace, "gated_write")
     with running(live_db, gates) as first:
-        wait_for(lambda: (gates / f"writing-{job_id}").exists(), "the first write-back to hold the job's row")
-        with running(live_db, gates) as second:  # the database ends the idle write-back; the lease runs out
+        wait_for(lambda: (gates / f"writing-{job_id}").exists(), "the first write-back to begin")
+        first.proc.send_signal(signal.SIGSTOP)  # paused inside its write-back transaction
+        with running(live_db, gates) as second:
             wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "a second worker to finish the job")
             assert second.stop() == 0
         release(gates, f"release-write-{job_id}")
-        wait_for(lambda: first.logged("result not written"), "the first write-back to fail")
+        first.proc.send_signal(signal.SIGCONT)
+        wait_for(lambda: first.logged("lease lost, result dropped"), "the first write-back to be refused")
         assert first.stop() == 0
     assert state_of(live_db, job_id) == ("succeeded", 2)
     assert marks(live_db, workspace) == [2]
+
+
+def test_a_busy_write_back_ends_with_its_transaction_after_one_lease(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    job_id = put(engine, workspace, "busy_write")  # short statements forever, inside one transaction
+    with running(live_db, gates, lease=2) as proc:
+        wait_for(lambda: state_of(live_db, job_id)[0] == "retry_wait", "the write-back to be ended", timeout=10)
+        assert proc.logged("handler raised")
+        assert proc.stop() == 0
+    assert error_code(live_db, job_id) == worker.HANDLER_ERROR
+    assert marks(live_db, workspace) == []
 
 
 def test_the_heartbeat_keeps_a_long_job_past_its_first_lease(
@@ -235,6 +255,64 @@ def test_a_write_back_past_the_step_time_ends_the_worker(
         assert proc.proc.wait(timeout=5) == worker.EXIT_STUCK  # the step time covers the write-back too
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)  # until its lease runs out
+
+
+def test_a_handler_waiting_on_a_thread_pool_does_not_keep_the_worker_from_exiting(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    put(engine, workspace, "hang_in_pool")  # a normal interpreter exit would wait for the pool's thread
+    with running(live_db, gates, lease=2, step=1) as proc:
+        assert proc.proc.wait(timeout=6) == worker.EXIT_STUCK
+
+
+class Freezer:
+    """A TCP relay to the database that can stop passing bytes while keeping every connection open."""
+
+    def __init__(self, target: tuple[str, int]) -> None:
+        self.target, self.frozen = target, threading.Event()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(self.target)
+            for source, sink in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
+
+    def _pipe(self, source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                while self.frozen.is_set():
+                    time.sleep(0.05)
+                sink.sendall(data)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+def test_a_database_that_stops_answering_an_open_connection_ends_the_worker(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    parts = urlsplit(live_db.app_url)
+    relay = Freezer((parts.hostname or "127.0.0.1", parts.port or 5432))
+    try:
+        through = urlunsplit(parts._replace(netloc=f"{parts.netloc.rsplit('@', 1)[0]}@127.0.0.1:{relay.port}"))
+        job_id = put(engine, workspace, "finish")
+        with running(live_db, gates, lease=2, url=through) as proc:
+            wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the worker to work through the relay")
+            relay.frozen.set()  # the server now answers nothing on the open connections
+            assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == worker.EXIT_STUCK
+            assert proc.logged("the database did not answer")
+    finally:
+        relay.frozen.clear()
+        relay.close()
 
 
 def test_a_renewal_stuck_on_the_row_does_not_delay_the_step_time(
@@ -376,6 +454,79 @@ def test_a_handler_learns_its_lease_may_be_gone_when_renewals_keep_failing(
     monkeypatch.setattr(jobs, "renew", unreachable)
     run_one(engine, workspace, worker.Handler(watches), timedelta(seconds=1))
     assert waited and waited[0] <= 1.5  # told within about one lease of the claim
+
+
+def test_a_handler_is_told_before_a_blocked_renewal_returns(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(engine, workspace, "finish")
+    waited: list[float] = []
+
+    def stalls(*_: object, **__: object) -> None:
+        time.sleep(5)  # a renewal stuck on a lock or a silent connection
+
+    def watches(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        begun = time.monotonic()
+        assert lost.wait(5)
+        waited.append(time.monotonic() - begun)
+        return worker.Retry("lease_unconfirmed")
+
+    monkeypatch.setattr(jobs, "renew", stalls)
+    run_one(engine, workspace, worker.Handler(watches), timedelta(seconds=1))
+    assert waited and waited[0] <= 1.5
+
+
+def test_a_constraint_error_in_the_write_back_is_recorded_as_a_handler_error(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish", key="taken-key")
+
+    def collides(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        def write(conn: Connection) -> None:  # the dedupe key is already the running job's: a unique violation
+            conn.execute(
+                text("INSERT INTO jobs(workspace_id, type, payload, dedupe_key) VALUES (:ws, 'test_mark', '{}', :key)"),
+                {"ws": job.workspace_id, "key": "taken-key"},
+            )
+
+        return worker.Done(write)
+
+    run_one(engine, workspace, worker.Handler(collides))
+    assert (state_of(live_db, job_id)[0], error_code(live_db, job_id)) == ("retry_wait", worker.HANDLER_ERROR)
+    assert marks(live_db, workspace) == []
+
+
+def test_a_stop_signal_that_arrives_while_reaping_prevents_the_claim(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    real_reap = jobs.reap
+
+    def reap_then_stop(engine: Engine, ws: uuid.UUID) -> list[uuid.UUID]:
+        reaped = real_reap(engine, ws)
+        if ws == workspace:
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)  # blocked below: stays pending
+        return reaped
+
+    monkeypatch.setattr(jobs, "reap", reap_then_stop)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        worker.cycle(engine, {"test_step": worker.Handler(lambda job, lost: worker.Done())}, timedelta(seconds=2))
+    finally:
+        signal.sigtimedwait({signal.SIGTERM}, 0)
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+    assert state_of(live_db, job_id) == ("queued", 0)
+
+
+def test_the_worker_keeps_the_options_of_its_connection_string(live_db: LiveDatabase) -> None:
+    joiner = "&" if urlsplit(live_db.app_url).query else "?"
+    url = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234"
+    engine = worker.worker_engine(url, timedelta(seconds=2))
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "1234ms"
+            assert conn.execute(text("SHOW transaction_timeout")).scalar_one() == "2s"
+    finally:
+        engine.dispose()
 
 
 def test_a_cycle_takes_one_job_from_each_workspace(engine: Engine, live_db: LiveDatabase) -> None:

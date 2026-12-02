@@ -1,6 +1,8 @@
 """Runs a real worker process for tests/integration/test_worker.py, with handlers only the tests know.
 
-usage: python tests/integration/worker_launch.py <database url> <lease seconds> <step seconds> <gate directory>
+usage: TECHVAULT_TEST_WORKER_URL=<database url> python tests/integration/worker_launch.py <lease seconds>
+       <step seconds> <gate directory>
+The database URL comes from the environment, not the command line, so its password never shows in a process list.
 
 The test job type `test_step` says in its payload what its handler does:
 - finish: succeeds at once;
@@ -10,24 +12,33 @@ The test job type `test_step` says in its payload what its handler does:
 - gated_write: on its first attempt succeeds with a write-back that creates `writing-<job>`, then waits for
   `release-write-<job>` inside the transaction; later attempts succeed at once;
 - hang: never returns.
+- hang_in_pool: waits forever for a thread-pool task that never finishes;
+- busy_write: on its first attempt succeeds with a write-back that keeps running short statements and never ends;
+  later attempts succeed at once.
 Every success records which attempt finished it, as a `test_mark` job queued in the write-back.
 """
 
 import logging
+import os
 import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import Connection
+from sqlalchemy import Connection, text
 
 from app import jobs, worker
 
 STEP = jobs.JobType(
     "test_step",
-    {"mode": frozenset({"finish", "hang_first", "slow_first", "gated", "gated_write", "hang"})},
+    {
+        "mode": frozenset(
+            {"finish", "hang_first", "slow_first", "gated", "gated_write", "hang", "hang_in_pool", "busy_write"}
+        )
+    },
     required=frozenset({"mode"}),
 )
 MARK = jobs.JobType("test_mark", {"attempt": "int"}, required=frozenset({"attempt"}))
@@ -48,6 +59,12 @@ def mark(job: jobs.Claimed, before: Path | None = None) -> worker.Done:
     return worker.Done(write)
 
 
+def busy(conn: Connection) -> None:
+    while True:  # short statements, never idle for long, never done
+        conn.execute(text("SELECT 1"))
+        time.sleep(0.05)
+
+
 def handler(gates: Path) -> Callable[[jobs.Claimed, threading.Event], worker.Outcome]:
     def handle(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         mode = job.payload["mode"]
@@ -60,13 +77,19 @@ def handler(gates: Path) -> Callable[[jobs.Claimed, threading.Event], worker.Out
             wait_for_file(gates / f"release-{job.id}-{job.attempt}")
         if mode == "gated_write" and job.attempt == 1:
             return mark(job, before=gates / f"release-write-{job.id}")
+        if mode == "hang_in_pool":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(threading.Event().wait).result()
+        if mode == "busy_write" and job.attempt == 1:
+            return worker.Done(busy)
         return mark(job)
 
     return handle
 
 
 def main() -> int:
-    url, lease, step, gates = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), Path(sys.argv[4])
+    url = os.environ["TECHVAULT_TEST_WORKER_URL"]
+    lease, step, gates = float(sys.argv[1]), float(sys.argv[2]), Path(sys.argv[3])
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     jobs.register(STEP)
     jobs.register(MARK)
