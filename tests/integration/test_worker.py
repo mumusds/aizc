@@ -317,14 +317,17 @@ def test_a_handler_back_from_native_code_after_its_step_time_writes_nothing_back
     assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
 
 
+@pytest.mark.parametrize("outcome", ["done", "retry"])
 def test_a_handler_back_after_its_step_time_has_its_result_dropped(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
 ) -> None:
     """The check behind the process test above: the worker exits on _Stuck, so here the handler thread outlives it."""
     job_id = put(engine, workspace, "finish")
 
     def slow(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         time.sleep(1.5)  # past its 1 s step, well within its 6 s lease
+        if outcome == "retry":  # no write-back of its own: only the handler thread's check drops it
+            return worker.Retry("upstream_timeout")
 
         def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="late")
@@ -339,6 +342,7 @@ def test_a_handler_back_after_its_step_time_has_its_result_dropped(
     assert not handler_thread.is_alive()
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)
+    assert error_code(live_db, job_id) is None
 
 
 def test_a_handler_that_came_back_late_before_the_main_thread_ran_still_ends_the_worker(
@@ -735,7 +739,7 @@ def test_the_worker_keeps_the_options_of_its_connection_string(live_db: LiveData
         engine.dispose()
 
 
-@pytest.mark.parametrize("where", ["write-back", "heartbeat"])
+@pytest.mark.parametrize("where", ["write-back", "heartbeat", "heartbeat-then-retry"])
 def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
@@ -746,6 +750,8 @@ def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
 
     def told(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         lost.wait(5)
+        if where == "heartbeat-then-retry":  # no write-back of its own: only the check before writing stops it
+            return worker.Retry("upstream_timeout")
 
         def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="unsafe")
