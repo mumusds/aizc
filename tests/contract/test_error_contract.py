@@ -1,0 +1,133 @@
+"""Every error the API can return matches the contract's Error object and reveals nothing internal (T020).
+
+The routes here are mounted only in these tests (ADR-024: T020 is accepted through test routes, not through a
+concrete operation). Each raises one kind of failure carrying a sentinel; the sentinel must never reach the client.
+"""
+
+from typing import Annotated
+
+import pytest
+from conftest import Contract
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import OperationalError
+
+from app.config import AppConfig
+from app.db import RuntimeRoleError
+from app.errors import CODES, ApiError
+from app.main import create_app
+
+SENTINEL = "zc-sentinel-7f3a"  # appears in every internal detail below; must appear in no response
+
+
+class Echo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: Annotated[str, Field(max_length=4)]
+
+
+def failing_app(config: AppConfig) -> FastAPI:
+    app = create_app(config)
+
+    @app.get("/__test__/raise/{code}")
+    def raise_code(code: str) -> None:
+        raise ApiError(code)
+
+    @app.get("/__test__/crash")
+    def crash() -> None:
+        raise RuntimeError(f"{SENTINEL} at /srv/app/secret.py, password '{SENTINEL}'")
+
+    @app.get("/__test__/database")
+    def database() -> None:
+        raise OperationalError(f"SELECT '{SENTINEL}'", {"p": SENTINEL}, ConnectionError(f"host {SENTINEL}:5432"))
+
+    @app.get("/__test__/role")
+    def role() -> None:
+        raise RuntimeRoleError(f"role {SENTINEL} bypasses row-level security")
+
+    @app.get("/__test__/teapot")
+    def teapot() -> None:
+        raise HTTPException(418, detail=SENTINEL)
+
+    @app.post("/__test__/echo")
+    def echo(body: Echo) -> None:
+        return None
+
+    return app
+
+
+@pytest.fixture
+def client(offline_config: AppConfig) -> TestClient:
+    return TestClient(failing_app(offline_config), raise_server_exceptions=False)
+
+
+def error_of(contract: Contract, response: object) -> dict[str, object]:
+    body = response.json()  # type: ignore[attr-defined]
+    contract.validator(contract.schema("Error")).validate(body)
+    assert SENTINEL not in response.text  # type: ignore[attr-defined]
+    assert "Traceback" not in response.text  # type: ignore[attr-defined]
+    error: dict[str, object] = body["error"]
+    assert isinstance(error["trace_id"], str) and len(error["trace_id"]) == 32
+    return error
+
+
+@pytest.mark.parametrize("code", sorted(CODES))
+def test_each_code_has_one_status_and_retryable_flag(client: TestClient, contract: Contract, code: str) -> None:
+    response = client.get(f"/__test__/raise/{code}")
+    assert response.status_code == CODES[code].status
+    error = error_of(contract, response)
+    assert (error["code"], error["message"], error["retryable"], error["details"]) == (
+        code,
+        CODES[code].message,
+        CODES[code].retryable,
+        {},
+    )
+
+
+def test_a_code_missing_from_the_table_cannot_be_raised() -> None:
+    with pytest.raises(KeyError):
+        ApiError("no_such_code")
+
+
+def test_a_call_site_may_give_its_own_message_but_not_its_own_status() -> None:
+    error = ApiError("invalid_request", "过期时间必须晚于现在。")
+    assert (error.status, error.message, error.retryable) == (422, "过期时间必须晚于现在。", False)
+
+
+def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
+    assert {spec.status for spec in CODES.values()} <= {401, 403, 404, 405, 409, 412, 413, 415, 422, 429, 500, 503}
+    assert {code for code, spec in CODES.items() if spec.retryable} == {"rate_limited", "internal_error", "unavailable"}
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "code"),
+    [
+        ("/__test__/crash", 500, "internal_error"),
+        ("/__test__/database", 503, "unavailable"),
+        ("/__test__/role", 503, "unavailable"),
+        ("/__test__/teapot", 418, "http_error"),
+        ("/__test__/nowhere", 404, "not_found"),
+    ],
+)
+def test_internal_failures_become_errors_that_reveal_nothing(
+    client: TestClient, contract: Contract, path: str, status: int, code: str
+) -> None:
+    response = client.get(path)
+    assert response.status_code == status
+    error = error_of(contract, response)
+    assert error["code"] == code
+    assert error["details"] == {}
+
+
+def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
+    response = client.delete("/__test__/crash")
+    assert response.status_code == 405
+    assert error_of(contract, response)["code"] == "method_not_allowed"
+
+
+def test_a_rejected_value_is_named_by_its_field_only(client: TestClient, contract: Contract) -> None:
+    response = client.post("/__test__/echo", json={"password": SENTINEL})  # too long: refused, never echoed
+    assert response.status_code == 422
+    error = error_of(contract, response)
+    assert (error["code"], error["details"]) == ("invalid_request", {"fields": ["body.password"]})

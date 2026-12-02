@@ -51,11 +51,9 @@ def create_token(
     p = ctx.principal
     beyond = set(body.scopes) - p.scopes
     if beyond:
-        raise ApiError(
-            403, "insufficient_scope", "不能授予自己没有的权限。", details={"required_scopes": sorted(beyond)}
-        )
+        raise ApiError("insufficient_scope", "不能授予自己没有的权限。", details={"required_scopes": sorted(beyond)})
     if body.expires_at <= datetime.now(UTC):
-        raise ApiError(422, "invalid_request", "过期时间必须晚于现在。", details={"fields": ["body.expires_at"]})
+        raise ApiError("invalid_request", "过期时间必须晚于现在。", details={"fields": ["body.expires_at"]})
     token = new_api_token()
     row = ctx.conn.execute(
         text(

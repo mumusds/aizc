@@ -290,7 +290,7 @@ def _refuse_model_changes_of_referenced(
         {"ws": ws, "ids": changed},
     ).scalar_one()
     if referenced:
-        raise ApiError(409, "provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
+        raise ApiError("provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
@@ -344,7 +344,7 @@ def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != FOREIGN_KEY_VIOLATION:
             raise
-        raise ApiError(409, "provider_in_use", "模型条目已有使用记录，不能删除，可以停用。") from None
+        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。") from None
 
 
 @router.get(PATH, operation_id="getAISettings")
@@ -381,7 +381,7 @@ def set_ai_settings(
         problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
-        raise ApiError(422, "invalid_request", "AI 设置不符合要求。", details={"fields": problems})
+        raise ApiError("invalid_request", "AI 设置不符合要求。", details={"fields": problems})
     # Only a request that passes every 422 rule meets the 409 (ADR-030); `stored` is the snapshot read before saving.
     _refuse_model_changes_of_referenced(conn, ws, items, stored)
     conn.execute(

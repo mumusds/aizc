@@ -152,11 +152,11 @@ def bootstrap(
     expected = ctx.config.bootstrap_secret
     if expected is None or not same(body.bootstrap_secret, expected):
         limiter.failure(key)
-        raise ApiError(403, "bootstrap_forbidden", "初始化密钥不对。")
+        raise ApiError("bootstrap_forbidden")
     conn = ctx.conn
     conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BOOTSTRAP_LOCK})
     if conn.execute(text("SELECT EXISTS (SELECT 1 FROM users)")).scalar_one():
-        raise ApiError(409, "already_initialized", "已经初始化过了。")
+        raise ApiError("already_initialized")
     workspace_id = conn.execute(
         text("INSERT INTO workspaces(name) VALUES (:name) RETURNING id"), {"name": body.username}
     ).scalar_one()
@@ -202,7 +202,7 @@ def login(
     if user is None or not verified:
         limits.login_user.failure(user_key)
         limits.login_ip.failure(ip_key)
-        raise ApiError(401, "invalid_credentials", "用户名或密码不对。")
+        raise ApiError("invalid_credentials")
     limits.login_user.clear(user_key)
     if needs_rehash(user.password_hash):
         conn.execute(
@@ -249,7 +249,7 @@ def change_password(
     stored = ctx.conn.execute(text("SELECT password_hash FROM users WHERE id = :id"), {"id": p.user_id}).scalar_one()
     if not verify_password(stored, body.current_password):
         limiter.failure(key)
-        raise ApiError(422, "current_password_invalid", "当前密码不对。")
+        raise ApiError("current_password_invalid")
     limiter.clear(key)
     ctx.conn.execute(
         text("UPDATE users SET password_hash = :hash WHERE id = :id"),

@@ -1,0 +1,28 @@
+"""If-Match on replace and delete (docs/07 section 4): a write names the revision it read; any other revision is 412.
+
+The value is the resource's revision as the API returns it, as an entity tag ("3", RFC 9110) or bare (3). `*`, weak
+tags (W/"3"), lists and anything else never match: each would let a write through without naming what it read.
+
+A caller reads the revision under the row lock it updates with, checks it here, and raises the revision in the same
+transaction; of two writes that name the same revision, the second then reads the new one and gets 412.
+"""
+
+import re
+
+from app.errors import ApiError
+
+_REVISION = re.compile(r'"([1-9][0-9]{0,18})"|([1-9][0-9]{0,18})')  # revision is a positive bigint
+
+
+def named_revision(if_match: str) -> int | None:
+    """The revision an If-Match value names, or None when it names none."""
+    found = _REVISION.fullmatch(if_match.strip())
+    if found is None:
+        return None
+    return int(found.group(1) or found.group(2))
+
+
+def require(if_match: str, current: int) -> None:
+    """412 precondition_failed unless If-Match names `current`."""
+    if named_revision(if_match) != current:
+        raise ApiError("precondition_failed")
