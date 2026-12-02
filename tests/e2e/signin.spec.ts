@@ -139,14 +139,17 @@ test('a sign-in in another tab also waits for a sign-out still on its way', asyn
   await page.goto('/login');
   await submit(page, username, password);
   await expect(page).toHaveURL(/\/$/);
+  // A second tab of the same browser, open on Settings before the sign-out starts.
+  const other = await context.newPage();
+  await other.goto('/settings');
+  await expect(other.getByRole('heading', { level: 1 })).toHaveText(zh('nav.settings'));
   const order: string[] = [];
   const signOuts = await holdSignOuts(context, order);
   await page.goto('/settings');
   await page.getByRole('button', { name: zh('settings.account.sign_out') }).click();
   await signOuts.revoked;
-  // A second tab of the same browser: the session is gone there too, and the user signs in again in it.
-  const other = await context.newPage();
-  await other.goto('/settings');
+  // In the second tab a request finds the session gone; the user signs in again there.
+  await other.locator('.language-switcher button[lang="en"]').click();
   await expect(other).toHaveURL(/\/login$/);
   await signInNoWait(other, username, password);
   await other.waitForTimeout(SETTLE_MS);
