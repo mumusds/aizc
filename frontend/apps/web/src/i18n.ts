@@ -11,7 +11,7 @@ export const catalogs: Record<Locale, Record<MessageKey, string>> = { 'zh-CN': z
 /** docs/37 §1: the user's preference wins; otherwise the browser language, and anything that is not Chinese is English. */
 export function pickLocale(preference: Locale | null, browserLanguages: readonly string[]): Locale {
   if (preference) return preference;
-  return browserLanguages[0]?.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+  return browserLanguages[0]?.split('-')[0]?.toLowerCase() === 'zh' ? 'zh-CN' : 'en'; // zh, zh-CN; not zha
 }
 
 /** A language's name in that language (中文, English), from the platform's CLDR data rather than the catalogs. */

@@ -100,5 +100,20 @@ test('switching the language re-renders in place: no reload, nothing remounted, 
   const now = read();
   assert.deepEqual(now, formatted('en'));
   assert.notDeepEqual(now, chinese);
+
+  const chineseButton = container.querySelector<HTMLButtonElement>('button[lang="zh-CN"]');
+  assert.ok(chineseButton);
+  await act(async () => chineseButton.click()); // and back
+  assert.equal(container.querySelector('h1'), heading);
+  assert.equal(heading.textContent, catalogs['zh-CN']['app.full_name']);
+  assert.equal(document.documentElement.lang, 'zh-CN');
+  assert.equal(document.title, catalogs['zh-CN']['app.full_name']);
+  assert.equal(chineseButton.getAttribute('aria-pressed'), 'true');
+  assert.equal(english.getAttribute('aria-pressed'), 'false');
+  assert.equal(container.querySelector('[data-testid="draft"]'), draft);
+  assert.equal(draft.value, 'half-typed');
+  assert.equal(shown('count'), '1');
+  assert.deepEqual(read(), chinese);
+  assert.deepEqual(unsupported.slice(before), []);
   await act(async () => root.unmount());
 });

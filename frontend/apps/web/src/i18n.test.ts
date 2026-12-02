@@ -12,7 +12,7 @@ test('a saved preference wins over the browser language', () => {
 
 test('without a preference, Chinese browsers get Chinese and every other language gets English', () => {
   for (const lang of ['zh', 'zh-CN', 'zh-TW', 'ZH-hk']) assert.equal(pickLocale(null, [lang]), 'zh-CN', lang);
-  for (const lang of ['en-US', 'fr-FR', 'ja', 'de']) assert.equal(pickLocale(null, [lang]), 'en', lang);
+  for (const lang of ['en-US', 'fr-FR', 'ja', 'de', 'zha', 'zh_x']) assert.equal(pickLocale(null, [lang]), 'en', lang);
   assert.equal(pickLocale(null, []), 'en');
 });
 
