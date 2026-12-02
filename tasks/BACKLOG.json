@@ -1773,7 +1773,7 @@
     "requirements": [
       "R054"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "界面所有文案来自 contracts/i18n/zh-CN.json 与 en.json，两份键完全一致；源码里没有硬编码的中文或英文界面文案（lint 规则证明）；切换语言不刷新页面（命令栏里未提交的文字不丢，由 T037 验收）；日期、数字按语言格式化。",
     "reads": [
       "docs/37_I18N.md"

@@ -15,7 +15,7 @@ from app.main import create_app
 from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
-SERVED = ("R025", "R018")  # requirements whose operations are implemented so far
+SERVED = ("R025", "R018", "R054")  # requirements whose operations are implemented so far
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -34,6 +34,8 @@ MODELS: dict[str, type[BaseModel]] = {
         "AISettingsWrite",
         "AIProvider",
         "AIProviderWrite",
+        "Preferences",
+        "PreferencesWrite",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
@@ -59,6 +61,10 @@ def shape(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
         out["enum"] = frozenset(schema["enum"])
     if "items" in schema:
         out["items"] = shape(schema["items"], defs)
+    if "propertyNames" in schema:  # a map's keys are strings; what counts is which
+        out["propertyNames"] = frozenset(schema["propertyNames"].get("enum", ()))
+    if isinstance(schema.get("additionalProperties"), dict):  # a map's values
+        out["values"] = shape(schema["additionalProperties"], defs)
     if "properties" in schema:
         out["properties"] = {name: shape(s, defs) for name, s in schema["properties"].items()}
         out["required"] = frozenset(schema.get("required", ()))

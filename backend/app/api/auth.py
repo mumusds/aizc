@@ -10,12 +10,14 @@ from sqlalchemy import Connection, text
 
 from app.api import schemas
 from app.auth import (
+    LAST_SEEN_RESOLUTION,
     SESSION_LIFETIME,
     AuthContext,
     PublicContext,
     authenticated_transaction,
     policy,
     public_transaction,
+    still_signed_in,
 )
 from app.db import set_context
 from app.errors import ApiError, not_found, rate_limited
@@ -185,20 +187,19 @@ def login(
         if (wait := limiter.retry_after(key)) is not None:
             raise rate_limited(wait)
     conn = ctx.conn
-    user = conn.execute(
-        text(
-            """SELECT u.id, u.password_hash, m.workspace_id
-               FROM users u
-               LEFT JOIN LATERAL (
-                 SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
-                 WHERE m.user_id = u.id AND w.disabled_at IS NULL
-                 ORDER BY m.role = 'owner' DESC, w.created_at LIMIT 1) m ON true
-               WHERE u.username = :name AND u.disabled_at IS NULL"""
-        ),
-        {"name": body.username},
-    ).one_or_none()
+    user = conn.execute(LOGIN_USER, {"name": body.username}).one_or_none()
     stored = user.password_hash if user is not None and user.workspace_id is not None else None
+    # Checked without a lock, the same for every outcome, so neither timing nor waiting reveals an account. Only a
+    # login that passed takes the user row, as a password change does, and confirms under it: a change that committed
+    # meanwhile is checked against, and a change that comes after sees this login's session to revoke.
     verified = verify_password(stored, body.password)  # always runs, so timing does not reveal unknown users
+    if user is not None and verified:
+        locked = conn.execute(text(LOGIN_USER.text + " FOR NO KEY UPDATE OF u"), {"name": body.username}).one_or_none()
+        if locked is None or locked.id != user.id or locked.workspace_id is None:
+            verified = False
+        elif locked.password_hash != user.password_hash:
+            verified = verify_password(locked.password_hash, body.password)
+        user = locked
     if user is None or not verified:
         limits.login_user.failure(user_key)
         limits.login_ip.failure(ip_key)
@@ -212,6 +213,17 @@ def login(
     conn.execute(text("UPDATE users SET last_login_at = now() WHERE id = :id"), {"id": user.id})
     csrf = start_session(ctx, response, user_id=user.id, workspace_id=user.workspace_id)
     return user_body(conn, user_id=user.id, workspace_id=user.workspace_id, csrf=csrf)
+
+
+LOGIN_USER = text(
+    """SELECT u.id, u.password_hash, m.workspace_id
+       FROM users u
+       LEFT JOIN LATERAL (
+         SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
+         WHERE m.user_id = u.id AND w.disabled_at IS NULL
+         ORDER BY m.role = 'owner' DESC, w.created_at LIMIT 1) m ON true
+       WHERE u.username = :name AND u.disabled_at IS NULL"""
+)
 
 
 @router.post("/api/v1/auth/logout", operation_id="logout")
@@ -246,7 +258,12 @@ def change_password(
     key = str(p.user_id)
     if (wait := limiter.retry_after(key)) is not None:
         raise rate_limited(wait)
-    stored = ctx.conn.execute(text("SELECT password_hash FROM users WHERE id = :id"), {"id": p.user_id}).scalar_one()
+    # The user row first, as a login takes it: a login that checked the old password commits its session before this
+    # reads the hash, and the revocation below then sees that session; a later login checks the new password.
+    stored = ctx.conn.execute(
+        text("SELECT password_hash FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": p.user_id}
+    ).scalar_one()
+    still_signed_in(ctx.conn, p)  # a change that held the row first may have revoked this session meanwhile
     if not verify_password(stored, body.current_password):
         limiter.failure(key)
         raise ApiError("current_password_invalid")
@@ -269,11 +286,15 @@ def list_sessions(
     p = ctx.principal
     rows = ctx.conn.execute(
         text(
-            """SELECT id, client, created_at, last_seen_at, expires_at FROM sessions
+            # The current session's use is recorded at the end of this request (touch_session): shown here already.
+            """SELECT id, client, created_at, expires_at,
+                      CASE WHEN id = :current AND last_seen_at < now() - :stale THEN now() ELSE last_seen_at END
+                        AS last_seen_at
+               FROM sessions
                WHERE user_id = :user AND workspace_id = :ws AND revoked_at IS NULL AND expires_at > now()
-               ORDER BY last_seen_at DESC, created_at DESC"""
+               ORDER BY last_seen_at DESC, created_at DESC"""  # last_seen_at: the output column above
         ),
-        {"user": p.user_id, "ws": p.workspace_id},
+        {"user": p.user_id, "ws": p.workspace_id, "current": p.session_id, "stale": LAST_SEEN_RESOLUTION},
     ).all()
     return schemas.SessionList(
         items=[
@@ -297,6 +318,10 @@ def revoke_session(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(REVOKE_SESSION), scope="function")],
 ) -> schemas.OK:
     p = ctx.principal
+    # The user row first, as a password change takes it before it revokes sessions: one user's revocations go one at
+    # a time, and no request ends up holding a session row another one waits for while it waits for one of its own.
+    ctx.conn.execute(text("SELECT 1 FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": p.user_id})
+    still_signed_in(ctx.conn, p)  # a device that held the row first may have signed this one out
     revoked = ctx.conn.execute(
         text(
             """UPDATE sessions SET revoked_at = now()
