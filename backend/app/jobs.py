@@ -30,6 +30,13 @@ The transitions, each one short transaction timed by the database clock:
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
+
+Write-backs are this project's own handler code, not something a user supplies. They get `Writes`, which runs
+statements in the job's transaction and has no transaction methods, and they must not issue transaction control
+(COMMIT, ROLLBACK and the like) as statements either. If one does, the transition notices that its transaction was
+replaced and fails instead of recording the new state; what was committed early stays committed (known limit). The
+consequence stays small because docs/16 section 3 already asks every stage to be repeatable: next-stage jobs keep one
+row each through their dedupe keys, and the job runs again after its lease.
 """
 
 import inspect
@@ -116,9 +123,13 @@ def register(job_type: JobType) -> None:
     """Declare a job type. Declaring the same name twice must give the same definition."""
     if not _NAME.fullmatch(job_type.name) or not job_type.required <= job_type.fields.keys():
         raise ValueError(f"bad job type declaration {job_type.name!r}")
-    for name in job_type.fields:
+    for name, kind in job_type.fields.items():
         if not _NAME.fullmatch(name):
             raise ValueError(f"bad field name {name!r} in job type {job_type.name!r}")
+        if kind not in ("uuid", "int") and not (
+            isinstance(kind, frozenset) and kind and all(isinstance(value, str) for value in kind)
+        ):
+            raise ValueError(f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int or a frozenset of str")
     frozen = JobType(job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required))
     if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
@@ -283,6 +294,10 @@ FROM expired e WHERE j.id = e.id
 RETURNING j.id
 """)
 
+# The id of the current transaction (assigned now if it has none): a write-back that commits or rolls back by statement
+# leaves the transition in another one.
+TRANSACTION_ID = text("SELECT pg_current_xact_id()::text")
+
 # renew, complete, fail and block first take the job's row lock (LOCK), then check the lease in a statement of
 # their own. A statement that waits for a row lock does not re-check its conditions when the holder rolls back, so
 # a lease that ran out during the wait would still pass a check made in the waiting statement.
@@ -385,11 +400,14 @@ def _write_then(conn: Connection, job: Claimed, write: WriteBack | None) -> None
     """
     _transition(conn, STILL_HELD, _held(job))
     if write is not None:
+        before = conn.execute(TRANSACTION_ID).scalar_one()
         written = write(Writes(conn))
         if inspect.isawaitable(written) or inspect.isgenerator(written) or inspect.isasyncgen(written):
             if isinstance(written, Coroutine | Generator):
                 written.close()
             raise TypeError("a write-back must be a plain function: its body would not have run")
+        if conn.execute(TRANSACTION_ID).scalar_one() != before:
+            raise TypeError("a write-back ended the job's transaction; the new state is not recorded")
     conn.execute(LOCK, _held(job))
 
 

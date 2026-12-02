@@ -497,6 +497,29 @@ def test_a_write_back_cannot_commit_ahead_of_the_transition(
     assert row(live_db, job_id)["state"] == "running"
 
 
+@pytest.mark.parametrize("statement", ["COMMIT", "ROLLBACK"])
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_a_write_back_that_ends_the_transaction_by_statement_does_not_record_the_new_state(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, statement: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+    key = f"ended-{name}-{statement}"
+
+    def ends_it(conn: jobs.Writes) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key=key)
+        conn.execute(text(statement))
+
+    with pytest.raises(TypeError):
+        if name == "complete":
+            jobs.complete(engine, job, ends_it)
+        else:
+            jobs.block(engine, job, "x", ends_it)
+    assert row(live_db, job_id)["state"] == "running"  # the job runs again after its lease
+    # A COMMIT by statement keeps what it committed (the module's known limit); a ROLLBACK leaves nothing.
+    assert count_key(live_db, key) == (1 if statement == "COMMIT" else 0)
+
+
 TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
     "renew": lambda engine, job: jobs.renew(engine, job),
     "complete": lambda engine, job: jobs.complete(engine, job),
@@ -800,6 +823,14 @@ def test_a_declaration_cannot_change_after_it_is_registered() -> None:
     with pytest.raises(jobs.BadJob):
         jobs.check_payload("test_frozen", {"resource_id": 7})
     assert jobs.check_payload("test_frozen", {"resource_id": RESOURCE}) == {"resource_id": str(RESOURCE)}
+
+
+@pytest.mark.parametrize(
+    "kind", [{"a", "b"}, frozenset({1, 2}), frozenset(), "text", ["a"]], ids=["set", "ints", "empty", "text", "list"]
+)
+def test_a_field_kind_is_uuid_int_or_a_frozenset_of_strings(kind: object) -> None:
+    with pytest.raises(ValueError):
+        jobs.register(jobs.JobType("test_kinds", {"field": kind}))  # type: ignore[dict-item]
 
 
 def test_an_undeclared_job_type_is_refused() -> None:
