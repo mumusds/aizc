@@ -4,7 +4,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Any
 
@@ -132,9 +132,8 @@ def test_a_claim_starts_a_lease_and_counts_the_attempt(
     assert (job.id, job.attempt, stored["state"], stored["attempt"]) == (job_id, 1, "running", 1)
     assert (stored["lease_token"], stored["lease_expires_at"]) == (job.lease_token, job.lease_expires_at)
     with live_db.admin() as su:
-        assert su.execute("SELECT lease_expires_at - updated_at FROM jobs WHERE id = %s", (job_id,)).fetchone() == (
-            jobs.LEASE,
-        )
+        left = su.execute("SELECT lease_expires_at - clock_timestamp() FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert left and jobs.LEASE - timedelta(seconds=2) < left[0] <= jobs.LEASE
     assert jobs.claim(engine, workspace, TYPES) is None
 
 
@@ -230,27 +229,115 @@ def test_reaping_leaves_live_leases_alone(engine: Engine, live_db: LiveDatabase,
     assert row(live_db, job_id)["lease_expires_at"] == later > job.lease_expires_at
 
 
-def test_a_completion_holding_its_row_wins_over_reaping(
+def test_writes_that_outlast_the_lease_are_rolled_back_with_the_completion(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
 ) -> None:
     (job_id,) = queue(engine, workspace)
     job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
     assert job is not None
     inside, release = threading.Event(), threading.Event()
+    outcome: list[BaseException | None] = []
 
     def slow_write(conn: Connection) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="outlasted")
         inside.set()
         assert release.wait(10)
 
-    completing = threading.Thread(target=jobs.complete, args=(engine, job, slow_write))
-    completing.start()
+    def completing() -> None:
+        try:
+            jobs.complete(engine, job, slow_write)
+            outcome.append(None)
+        except BaseException as exc:  # inspected below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=completing)
+    thread.start()
     assert inside.wait(10)
-    time.sleep(1.5)  # the lease runs out while the completion holds the row
-    assert jobs.reap(engine, workspace) == []  # the locked row is skipped, not waited for
+    time.sleep(1.5)  # the lease runs out while the completion writes
+    assert jobs.reap(engine, workspace) == []  # the row it holds is skipped, not waited for
     release.set()
-    completing.join(10)
-    assert not completing.is_alive()
-    assert row(live_db, job_id)["state"] == "succeeded"
+    thread.join(10)
+    assert isinstance(outcome[0], jobs.LeaseLost)
+    with live_db.admin() as su:
+        assert su.execute("SELECT count(*) FROM jobs WHERE dedupe_key = 'outlasted'").fetchone() == (0,)
+    assert jobs.reap(engine, workspace) == [job_id]
+    assert row(live_db, job_id)["state"] == "retry_wait"
+
+
+TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
+    "renew": lambda engine, job: jobs.renew(engine, job),
+    "complete": lambda engine, job: jobs.complete(engine, job),
+    "fail": lambda engine, job: jobs.fail(engine, job, "boom", retryable=True),
+    "block": lambda engine, job: jobs.block(engine, job, "waiting"),
+}
+
+
+@pytest.mark.parametrize("name", TRANSITIONS)
+def test_a_lease_that_ran_out_while_waiting_for_the_row_is_refused(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
+    assert job is not None
+    outcome: list[BaseException | None] = []
+
+    def transition() -> None:
+        try:
+            TRANSITIONS[name](engine, job)
+            outcome.append(None)
+        except BaseException as exc:  # inspected below
+            outcome.append(exc)
+
+    with live_db.admin() as holder:  # holds the row while the lease is still good, then rolls back
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+        thread = threading.Thread(target=transition)
+        thread.start()
+        time.sleep(1.5)  # the transition waits for the row; the lease runs out meanwhile
+        holder.rollback()
+    thread.join(10)
+    assert isinstance(outcome[0], jobs.LeaseLost)
+    stored = row(live_db, job_id)
+    assert (stored["state"], stored["lease_token"]) == ("running", job.lease_token)
+    assert jobs.reap(engine, workspace) == [job_id]
+
+
+def test_a_lease_counts_from_when_the_claim_gets_its_row(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    queue(engine, workspace)
+    got: list[jobs.Claimed | None] = []
+    with live_db.admin() as holder:  # the claim waits for the table, after its transaction began
+        holder.autocommit = False
+        holder.execute("LOCK TABLE jobs IN SHARE MODE")
+        thread = threading.Thread(target=lambda: got.append(jobs.claim(engine, workspace, TYPES)))
+        thread.start()
+        time.sleep(2)
+        holder.rollback()
+    thread.join(10)
+    job = got[0]
+    assert job is not None
+    with live_db.admin() as su:
+        left = su.execute("SELECT lease_expires_at - clock_timestamp() FROM jobs WHERE id = %s", (job.id,)).fetchone()
+    assert left and left[0] > jobs.LEASE - timedelta(seconds=1)
+
+
+def test_a_backoff_counts_from_when_the_failure_is_recorded(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+    with live_db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+        thread = threading.Thread(target=jobs.fail, args=(engine, job, "upstream_timeout"), kwargs={"retryable": True})
+        thread.start()
+        time.sleep(2)
+        holder.rollback()
+    thread.join(10)
+    with live_db.admin() as su:
+        wait = su.execute("SELECT next_run_at - clock_timestamp() FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert wait and wait[0] > jobs.backoff(1) - timedelta(seconds=1)
 
 
 def test_a_cancelled_job_refuses_its_old_worker(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
@@ -355,13 +442,48 @@ def test_a_blocked_job_leaves_the_queue_until_moved_back(
     assert jobs.claim(engine, workspace, TYPES) is None
 
 
-def test_error_codes_are_codes_not_messages(engine: Engine, workspace: uuid.UUID) -> None:
-    queue(engine, workspace)
+def test_a_block_commits_what_the_job_waits_for_together_with_it(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+
+    def request(dedupe_key: str, *, then_fail: bool = False) -> Callable[[Connection], None]:
+        def write(conn: Connection) -> None:
+            jobs.enqueue(conn, workspace, "test_other", {}, dedupe_key=dedupe_key)
+            if then_fail:
+                raise RuntimeError("the request could not be written")
+
+        return write
+
+    with pytest.raises(RuntimeError):
+        jobs.block(engine, job, "awaiting_connector", request("broken", then_fail=True))
+    assert row(live_db, job_id)["state"] == "running"
+    jobs.block(engine, job, "awaiting_connector", request("asked"))
+    assert row(live_db, job_id)["state"] == "blocked"
+    with pytest.raises(jobs.LeaseLost):
+        jobs.block(engine, job, "awaiting_connector", request("late"))
+    with live_db.admin() as su:
+        keys = su.execute("SELECT dedupe_key FROM jobs WHERE type = 'test_other' AND workspace_id = %s", (workspace,))
+        assert [key for (key,) in keys] == ["asked"]
+
+
+@pytest.mark.parametrize("code", ["FETCH_TIMEOUT", "waiting_connector"])
+def test_error_codes_are_kept_as_given(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, code: str) -> None:
+    (first, second) = queue(engine, workspace, 2)
+    jobs.fail(engine, taken(engine, workspace), code, retryable=False)
+    jobs.block(engine, taken(engine, workspace), code)
+    assert [row(live_db, job)["error_code"] for job in (first, second)] == [code, code]
+
+
+def test_error_codes_are_codes_not_messages(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
+    (job_id,) = queue(engine, workspace)
     job = taken(engine, workspace)
     with pytest.raises(ValueError):
         jobs.fail(engine, job, "connection refused at 10.0.0.5", retryable=True)
     with pytest.raises(ValueError):
-        jobs.block(engine, job, "Waiting")
+        jobs.block(engine, job, "waiting: connector")
+    assert row(live_db, job_id)["state"] == "running"
 
 
 # ---------------------------------------------------------------- payloads hold references only
@@ -399,9 +521,14 @@ def test_a_payload_is_stored_as_its_declared_references(
     ],
     ids=["text", "extra", "secret", "stage", "int-text", "bool", "big", "nested", "list", "missing"],
 )
-def test_a_payload_with_anything_but_declared_references_is_refused(payload: dict[str, Any]) -> None:
-    with pytest.raises(jobs.BadJob):
-        jobs.check_payload("test_fetch", payload)
+def test_a_payload_with_anything_but_declared_references_is_refused(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, payload: dict[str, Any]
+) -> None:
+    with pytest.raises(jobs.BadJob), engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        jobs.enqueue(conn, workspace, "test_fetch", payload, dedupe_key="refused")
+    with live_db.admin() as su:
+        assert su.execute("SELECT count(*) FROM jobs WHERE workspace_id = %s", (workspace,)).fetchone() == (0,)
 
 
 def test_an_undeclared_job_type_is_refused() -> None:

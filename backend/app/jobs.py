@@ -6,22 +6,24 @@ The transitions, each one short transaction timed by the database clock:
   asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
 - claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles.
   FOR UPDATE SKIP LOCKED, so two workers never take the same job. It starts a lease: a fresh lease_token, and
-  lease_expires_at = now() + the lease.
-- renew, complete, fail, block: each first matches the job with `state = 'running' AND lease_token = <its token>
-  AND lease_expires_at > clock_timestamp()`. No match means the lease is gone: it expired and was reaped, an
-  administrator cancelled the job, or another worker took it over. The transaction then rolls back, with whatever
-  the handler wrote in it, and LeaseLost is raised; a late result from an old worker changes nothing.
-- complete runs the handler's writes (data changes, next-stage enqueues) in that same transaction after locking
-  the row, so they commit only together with `succeeded`. While the row lock is held, nobody can reap or claim
-  the job, even if the lease runs out meanwhile: the lock, not the clock, fences the commit.
-- fail: a retryable failure with attempts left waits in retry_wait with exponential backoff; any other ends failed.
-- block: the job waits for something outside the queue (a connector reply, for example). The lease is cleared;
-  whoever blocked it moves it back.
+  lease_expires_at = the database's current time + the lease.
+- renew, complete, fail, block: each first takes the job's row lock, then matches the job with `state = 'running'
+  AND lease_token = <its token> AND lease_expires_at > clock_timestamp()` in a statement of its own, so the
+  check uses the time after any wait for the lock. No match means the lease is gone: it ran out (reaped or not),
+  an administrator cancelled the job, or another worker took it over. The transaction then rolls back, with
+  whatever the handler wrote in it, and LeaseLost is raised; a late result from an old worker changes nothing.
+- complete runs the handler's writes (data changes, next-stage enqueues) in that same transaction, and the
+  statement that marks the job succeeded checks the lease again: the writes commit only together with
+  `succeeded`, and only while the lease holds (docs/16 section 2).
+- fail: a retryable failure with attempts left waits in retry_wait, with exponential backoff counted from the
+  database's current time; any other failure ends the job failed.
+- block: the job waits for something outside the queue (a connector reply, for example). What it waits for is
+  written in the same transaction. The lease is cleared; whoever blocked it moves it back.
 - reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
-  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped,
-  so a worker completing under its row lock wins. Nothing else takes an expired job back: no job stays running
-  past its lease only while something reaps. The worker loop (T019's second slice) reaps each workspace before
-  it claims there.
+  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped:
+  a worker inside a transition keeps the row, and its own lease check decides. Nothing else takes an expired
+  job back, so no job stays running past its lease only while something reaps. The worker loop (T019's second
+  slice) reaps each workspace before it claims there.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
@@ -29,13 +31,14 @@ integer, or one value of a fixed set, and enqueue refuses anything else. A text 
 
 import json
 import re
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, TextClause, text
 
 from app.db import WORKSPACE_SETTING
 
@@ -45,7 +48,8 @@ BACKOFF_CAP = timedelta(hours=1)
 LEASE_EXPIRED = "lease_expired"
 
 Kind = Literal["uuid", "int"] | frozenset[str]
-_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")  # FETCH_TIMEOUT (docs/09), lease_expired
 _INT_RANGE = range(-(2**53) + 1, 2**53)
 
 
@@ -85,10 +89,10 @@ _TYPES: dict[str, JobType] = {}
 
 def register(job_type: JobType) -> None:
     """Declare a job type. Declaring the same name twice must give the same definition."""
-    if not _CODE.fullmatch(job_type.name) or not job_type.required <= job_type.fields.keys():
+    if not _NAME.fullmatch(job_type.name) or not job_type.required <= job_type.fields.keys():
         raise ValueError(f"bad job type declaration {job_type.name!r}")
     for name in job_type.fields:
-        if not _CODE.fullmatch(name):
+        if not _NAME.fullmatch(name):
             raise ValueError(f"bad field name {name!r} in job type {job_type.name!r}")
     if _TYPES.setdefault(job_type.name, job_type) != job_type:
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
@@ -136,7 +140,7 @@ def _is_uuid(value: str) -> bool:
 
 def _code(error_code: str) -> str:
     if not _CODE.fullmatch(error_code):
-        raise ValueError("error_code must be a short lowercase code")
+        raise ValueError("error_code must be a short code, not a message")
     return error_code
 
 
@@ -205,7 +209,7 @@ WITH candidate AS (
 )
 UPDATE jobs j
 SET state = 'running', attempt = attempt + 1,
-    lease_token = :token, lease_expires_at = now() + :lease,
+    lease_token = :token, lease_expires_at = clock_timestamp() + :lease,
     updated_at = now()
 FROM candidate c WHERE j.id = c.id
 RETURNING j.id, j.workspace_id, j.type, j.payload, j.attempt, j.max_attempts, j.lease_token, j.lease_expires_at
@@ -225,7 +229,17 @@ FROM expired e WHERE j.id = e.id
 RETURNING j.id
 """)
 
-# renew, complete, fail and block act only on a job whose lease this worker still holds.
+# renew, complete, fail and block first take the job's row lock (LOCK), then check the lease in a statement of
+# their own. A statement that waits for a row lock does not re-check its conditions when the holder rolls back, so
+# a lease that ran out during the wait would still pass a check made in the waiting statement.
+LOCK = text("SELECT 1 FROM jobs WHERE id = :id AND workspace_id = :ws FOR UPDATE")
+
+STILL_HELD = text("""
+SELECT 1 FROM jobs
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+""")
+
 RENEW = text("""
 UPDATE jobs SET lease_expires_at = clock_timestamp() + :lease, updated_at = now()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
@@ -233,20 +247,15 @@ WHERE id = :id AND workspace_id = :ws AND state = 'running'
 RETURNING lease_expires_at
 """)
 
-LOCK_HELD = text("""
-SELECT 1 FROM jobs
-WHERE id = :id AND workspace_id = :ws AND state = 'running'
-  AND lease_token = :token AND lease_expires_at > clock_timestamp()
-FOR UPDATE
-""")
-
 SUCCEED = text("""
 UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = now()
-WHERE id = :id AND workspace_id = :ws
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+RETURNING id
 """)
 
 FAIL = text("""
-UPDATE jobs SET state = :state, next_run_at = CASE WHEN :again THEN now() + :wait ELSE next_run_at END,
+UPDATE jobs SET state = :state, next_run_at = CASE WHEN :again THEN clock_timestamp() + :wait ELSE next_run_at END,
     lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = now()
 WHERE id = :id AND workspace_id = :ws AND state = 'running'
   AND lease_token = :token AND lease_expires_at > clock_timestamp()
@@ -296,51 +305,70 @@ def _held(job: Claimed) -> dict[str, Any]:
     return {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
 
 
-def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime:
-    """Extend the lease from now; returns the new expiry. Raises LeaseLost."""
+@contextmanager
+def _holding(engine: Engine, job: Claimed) -> Iterator[Connection]:
+    """A transaction scoped to the job's workspace that holds the job's row lock."""
     with engine.begin() as conn:
         _scope(conn, job.workspace_id)
-        expires = conn.execute(RENEW, {**_held(job), "lease": lease}).scalar_one_or_none()
-    if expires is None:
+        conn.execute(LOCK, _held(job))
+        yield conn
+
+
+def _transition(conn: Connection, statement: TextClause, params: dict[str, Any]) -> Any:
+    """Run a transition under the row lock; LeaseLost (rolling the transaction back) when the lease is gone."""
+    result = conn.execute(statement, params).scalar_one_or_none()
+    if result is None:
         raise LeaseLost
-    return expires  # type: ignore[no-any-return]
+    return result
+
+
+def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime:
+    """Extend the lease from the database's current time; returns the new expiry. Raises LeaseLost."""
+    with _holding(engine, job) as conn:
+        expires: datetime = _transition(conn, RENEW, {**_held(job), "lease": lease})
+    return expires
 
 
 def complete(engine: Engine, job: Claimed, write: Callable[[Connection], object] | None = None) -> None:
-    """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost."""
-    with engine.begin() as conn:
-        _scope(conn, job.workspace_id)
-        if conn.execute(LOCK_HELD, _held(job)).first() is None:
-            raise LeaseLost
+    """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost.
+
+    The lease is checked before the writes run and again, on the database's current time, by the statement that
+    marks the job succeeded: writes that take the job past its lease are rolled back with it.
+    """
+    with _holding(engine, job) as conn:
+        _transition(conn, STILL_HELD, _held(job))
         if write is not None:
             write(conn)
-        conn.execute(SUCCEED, _held(job))
+        _transition(conn, SUCCEED, _held(job))
 
 
 def fail(engine: Engine, job: Claimed, error_code: str, *, retryable: bool) -> str:
-    """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost."""
+    """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost.
+
+    The backoff counts from the database's current time when the failure is recorded.
+    """
     again = retryable and job.attempt < job.max_attempts
-    with engine.begin() as conn:
-        _scope(conn, job.workspace_id)
-        state = conn.execute(
-            FAIL,
-            {
-                **_held(job),
-                "state": "retry_wait" if again else "failed",
-                "again": again,
-                "wait": backoff(job.attempt),
-                "code": _code(error_code),
-            },
-        ).scalar_one_or_none()
-    if state is None:
-        raise LeaseLost
-    return state  # type: ignore[no-any-return]
+    params = {
+        **_held(job),
+        "state": "retry_wait" if again else "failed",
+        "again": again,
+        "wait": backoff(job.attempt),
+        "code": _code(error_code),
+    }
+    with _holding(engine, job) as conn:
+        state: str = _transition(conn, FAIL, params)
+    return state
 
 
-def block(engine: Engine, job: Claimed, error_code: str) -> None:
-    """Park the job outside the queue until whoever blocked it moves it back. Raises LeaseLost."""
-    with engine.begin() as conn:
-        _scope(conn, job.workspace_id)
-        done = conn.execute(BLOCK, {**_held(job), "code": _code(error_code)}).first()
-    if done is None:
-        raise LeaseLost
+def block(engine: Engine, job: Claimed, error_code: str, write: Callable[[Connection], object] | None = None) -> None:
+    """Park the job outside the queue until whoever blocked it moves it back. Raises LeaseLost.
+
+    `write` records what the job waits for (a connector request, for example) in the same transaction, so the
+    request exists exactly when the job is blocked on it.
+    """
+    code = _code(error_code)
+    with _holding(engine, job) as conn:
+        _transition(conn, STILL_HELD, _held(job))
+        if write is not None:
+            write(conn)
+        _transition(conn, BLOCK, {**_held(job), "code": code})
