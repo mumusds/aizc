@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import removeAccounts, { removePrivate } from './remove-accounts.ts';
 
+/** This run's environment for a child run, less this run's report: the child's goes in its own run folder. */
+const withoutReport = () =>
+  Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'PLAYWRIGHT_JUNIT_OUTPUT_NAME'));
+
 /** The private directories made in `temp`. */
 const privateIn = (temp: string) => readdirSync(temp).filter((name) => name.startsWith('techvault-e2e-'));
 
@@ -62,7 +66,7 @@ test("a run whose environment holds another run's directory writes nothing into 
         encoding: 'utf8',
         cwd: root,
         env: {
-          ...process.env,
+          ...withoutReport(),
           TMPDIR: temp,
           TV_E2E_RUN: path.join(dir, 'run'),
           TV_E2E_ACCOUNTS: path.join(dir, 'accounts.json'),
@@ -92,7 +96,7 @@ async function posingRun(how: 'spawn' | 'fork' | 'fork as a worker entry', given
   const temp = path.join(given, 'tmp');
   mkdirSync(temp);
   const env = {
-    ...process.env,
+    ...withoutReport(),
     TMPDIR: temp,
     TV_E2E_RUNNER: String(process.pid), // the child's parent: this worker
     TV_E2E_RUN: path.join(given, 'run'),
@@ -106,7 +110,8 @@ async function posingRun(how: 'spawn' | 'fork' | 'fork as a worker entry', given
   const entry = path.join(given, 'workerProcessEntry.js');
   writeFileSync(
     entry,
-    `process.argv = [process.argv[0], ${JSON.stringify(cli)}, ...${JSON.stringify(args)}];\nrequire(${JSON.stringify(cli)});\n`,
+    // argv[1] stays this script, as it is in a worker; the command line reads its arguments from argv[2] on
+    `process.argv = [process.argv[0], __filename, ...${JSON.stringify(args)}];\nrequire(${JSON.stringify(cli)});\n`,
   );
   const child =
     how === 'spawn'
