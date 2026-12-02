@@ -76,19 +76,26 @@ def effective_policies(conn: Connection, ws: UUID, resource_ids: Sequence[UUID])
     not a resource of the workspace, rather than leaving it out of the decision; the error does not say which, nor
     whether it exists elsewhere. No ids means no resource content (a synthetic probe, say)."""
     wanted = set(resource_ids)
-    resources = conn.execute(text(READ_POLICIES), {"ws": ws, "ids": list(wanted)}).all()
-    if {r.id for r in resources} != wanted:
+    rows = conn.execute(text(READ_POLICIES), {"ws": ws, "ids": list(wanted)}).all()
+    return effective_from_rows([(r.id, r.type, r.ai_policy, r.preferences) for r in rows], wanted)
+
+
+def effective_from_rows(rows: Iterable[tuple[UUID, str, str, Any]], wanted: set[UUID]) -> dict[UUID, Effective]:
+    """The effective policies from READ_POLICIES rows (id, type, ai_policy, preferences), for a caller that reads them
+    as part of a larger statement. Raises ResourceNotFound unless the rows are exactly the wanted resources."""
+    rows = list(rows)
+    if {resource_id for resource_id, *_ in rows} != wanted:
         raise ResourceNotFound
     out = {}
-    for r in resources:
-        if r.type == "secret":
-            out[r.id] = Effective("disabled", explicit=True, secret=True)
-        elif r.ai_policy != "inherit":
-            out[r.id] = Effective(r.ai_policy, explicit=True, secret=False)
+    for resource_id, resource_type, ai_policy, preferences in rows:
+        if resource_type == "secret":
+            out[resource_id] = Effective("disabled", explicit=True, secret=True)
+        elif ai_policy != "inherit":
+            out[resource_id] = Effective(cast(Policy, ai_policy), explicit=True, secret=False)
         else:
-            members = r.preferences or [None]  # json_agg gives one null per member without a preference row
-            inherited = _strictest([_preference(prefs, r.type) for prefs in members])
-            out[r.id] = Effective(inherited, explicit=False, secret=False)
+            members = preferences or [None]  # json_agg gives one null per member without a preference row
+            inherited = _strictest([_preference(prefs, resource_type) for prefs in members])
+            out[resource_id] = Effective(inherited, explicit=False, secret=False)
     return out
 
 
