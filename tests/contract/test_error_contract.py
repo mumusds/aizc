@@ -67,6 +67,10 @@ def failing_app(config: AppConfig) -> FastAPI:
     def teapot() -> None:
         raise HTTPException(418, detail=SENTINEL)
 
+    @app.get("/__test__/busy")
+    def busy() -> None:
+        raise HTTPException(429, detail=SENTINEL)
+
     @app.get("/__test__/headers")
     def headers() -> None:
         stale = {"Content-Type": "text/plain", "Content-Length": "3", "Content-Encoding": "gzip"}
@@ -134,22 +138,23 @@ def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "status", "code"),
+    ("path", "status", "code", "retryable"),
     [
-        ("/__test__/crash", 500, "internal_error"),
-        ("/__test__/database", 503, "unavailable"),
-        ("/__test__/role", 503, "unavailable"),
-        ("/__test__/teapot", 418, "http_error"),  # and a 4xx is not
-        ("/__test__/nowhere", 404, "not_found"),
+        ("/__test__/crash", 500, "internal_error", True),
+        ("/__test__/database", 503, "unavailable", True),
+        ("/__test__/role", 503, "unavailable", True),
+        ("/__test__/teapot", 418, "http_error", False),  # a framework 4xx is not retryable
+        ("/__test__/busy", 429, "http_error", True),  # but a framework 429 is, as rate_limited is
+        ("/__test__/nowhere", 404, "not_found", False),
     ],
 )
 def test_internal_failures_become_errors_that_reveal_nothing(
-    client: TestClient, contract: Contract, path: str, status: int, code: str
+    client: TestClient, contract: Contract, path: str, status: int, code: str, retryable: bool
 ) -> None:
     response = client.get(path)
     assert response.status_code == status
     error = error_of(contract, response)
-    assert (error["code"], error["retryable"]) == (code, status >= 500)
+    assert (error["code"], error["retryable"]) == (code, retryable)
     assert error["details"] == {}
 
 
