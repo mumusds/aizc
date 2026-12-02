@@ -1,5 +1,6 @@
 """The `techvault` command starts the API and the worker as real processes and stops them cleanly."""
 
+import fcntl
 import json
 import os
 import select
@@ -16,6 +17,7 @@ import pytest
 from app.main import SCHEMA_VERSION
 
 START_TIMEOUT = 15.0
+CODE_PATHS = {"PYTHONPATH", "PYTHONHOME", "PYTHONSAFEPATH", "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONPLATLIBDIR"}
 
 
 def free_port() -> int:
@@ -88,6 +90,46 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals) -> None:
     assert proc.returncode == 0
     assert f"worker received {stop_signal.name}" in rest
     assert "worker stopped" in rest
+
+
+def test_a_stop_signal_that_arrives_inside_a_log_write_still_stops_the_worker() -> None:
+    """The worker's first log line is stuck in a full stderr pipe when SIGTERM arrives. A Python signal handler runs
+    inside that write, and one that logs fails there with a reentrant write and never stops the worker (the timing
+    behind a G2 failure under load); a signal taken with sigwait waits until the write is done."""
+    read_end, write_end = os.pipe()
+    size = fcntl.fcntl(write_end, fcntl.F_SETPIPE_SZ, 4096)  # the kernel may round up to its page size
+    assert os.write(write_end, b"x" * size) == size  # full: the worker's first write blocks
+    # Of the PYTHON* settings only those that choose which code runs: stderr stays buffered (unbuffered writes skip
+    # the layer where the old handler failed), and nothing but the worker writes to it (import timing, warnings or
+    # verbose output would block on the full pipe).
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k != "TECHVAULT_CONFIG_FILE" and (not k.startswith("PYTHON") or k in CODE_PATHS)
+    }
+    proc = subprocess.Popen([sys.executable, "-m", "app.cli", "worker"], stderr=write_end, env=env)
+    os.close(write_end)
+    out, deadline = b"", time.monotonic() + START_TIMEOUT
+    try:
+        wchan = Path(f"/proc/{proc.pid}/wchan")
+        while not wchan.read_text().endswith("pipe_write") and time.monotonic() < deadline:  # anon_pipe_write too
+            time.sleep(0.01)
+        assert wchan.read_text().endswith("pipe_write")
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.2)  # time for a handler to run inside the blocked write
+        while time.monotonic() < deadline:  # drain until the worker exits and closes its end
+            if select.select([read_end], [], [], 0.1)[0]:
+                chunk = os.read(read_end, 65536)
+                if not chunk:
+                    break
+                out += chunk
+        assert proc.wait(timeout=1) == 0
+    finally:
+        os.close(read_end)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert b"worker received SIGTERM" in out and b"worker stopped" in out
 
 
 @pytest.mark.parametrize("command", ["serve", "migrate"])
