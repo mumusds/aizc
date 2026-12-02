@@ -903,3 +903,11 @@ R2-04 的新用例推翻了第 1 轮的做法：setAISettings 先改条目（不
 - 原始日志：`reports/runtime/mutants-20261202T013132Z-egress/mutants.log`，SHA-256 `5a09546aa0aff3abc81591ebfc9756118926f0978f0fcf1d6b450b46e3ff8055`。
 
 **再复核未通过（中 1）。** 条数 4、3、1，在收敛。我的决定：修好后对这次修复（`95f866f..`）再做一次收口复核。
+
+### 第 5 片收口复核的再复核（第 3 次）：通过
+
+- 审核的差异：`95f866f..b759117`（C5R2-01 的修复与记录）
+- 结论：pass；高 0、中 0、低 0；没有后续待办。审核意见：声明分块的 204 在响应头空行处结束、记 `succeeded`，新增用例能抓住旧实现的错误；响应头截断的 204 仍记 `unknown`
+- 原始结果：`reports/runtime/codex-review-20261202T013345Z-rclosing.0cs7vg/review.json`，SHA-256 `b5f7e3fd6b569baab350a102d8e9cb7a639fd2a42a218003495f7bb01156bfa3`
+
+**结论：第 5 片收口复核通过（受审提交 `b759117`）。** 按人选的 (c)，等 ADR-031（PR #26）合并进 main 以后，把 main 合进来、跑门禁、合并。
