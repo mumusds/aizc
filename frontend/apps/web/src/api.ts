@@ -17,7 +17,10 @@ export const rememberCsrfToken = (token: string) => {
   csrfToken = token;
 };
 
-/** `signal` gives the request up (the answer's body included); it then fails as unreachable. */
+/**
+ * `signal` gives the request up (the answer's body included): it then fails as unreachable, or, when the answer's
+ * status had come and was a yes, as `incomplete` with that status (its cookies have taken effect).
+ */
 export async function api<T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
