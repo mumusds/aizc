@@ -167,3 +167,18 @@ test("every command's English name is one of its keys, so writing it chooses tha
   for (const command of COMMANDS)
     assert.ok((command.aliases as readonly string[]).includes(command.name_en), command.id);
 });
+
+test('leaving the field closes the menu; typing again opens it', async () => {
+  const page = await bar();
+  await page.type('/k');
+  assert.ok(page.options().length > 0);
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.FocusEvent('blur'));
+    page.field.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }));
+  });
+  assert.equal(page.options().length, 0);
+  assert.equal(page.typed(), '/k', 'the text stays');
+  await page.type('/ky');
+  assert.ok(page.options().length > 0);
+  await act(async () => page.root.unmount());
+});
