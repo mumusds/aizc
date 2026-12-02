@@ -116,3 +116,17 @@ T018 第 5 片收口复核未通过后，人 2026-12-01 选 (c)：先写一份 A
 - 原始日志：`reports/runtime/mutants-20261202T004444Z-egress/mutants.log`（主工作区），SHA-256 `46925e528f47b9970e55fa93a7028098473c9b8aa249363404b4f08341286617`。
 
 高、中级条数：6、6、4、3、2、3。第 6 轮比第 5 轮多，但还没有连续两轮不减少；第 7 轮再不减少就按规则停审。
+
+## 第 7 轮
+
+- 审核的提交：`5a439a8...ae09e12`，重点是 `e700b58..ae09e12`；实现分支当时在 `6ec3b4c`
+- 结论：changes_requested；高 0、中 2、低 1；后续待办 1 条（T053 的同源核对，已记）。审核意见：除已明写的边界外，没有发现新增规则让 local_only 或 disabled 内容外发
+- 原始结果：`reports/runtime/codex-review-20261202T004722Z-r7.RfGYWJ/review.json`（主工作区也存了一份），SHA-256 `edaab52e13fb282defaff0854655c1cd76f6b7005586e13f1df407c298780ea8`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（ADR 本提交，实现不变） |
+|---|---|---|---|---|
+| R7-01 | 中 | `lock_timeout`、`statement_timeout` 只限数据库服务端；语句执行完、回包迟迟不到时出口一直等，持锁事务也不结束 | 成立 | 列进第 3 条的例外，写明后果：修改方跟着等 |
+| R7-02 | 中 | 读完回复以后还有一次截止检查，收齐了而检查已过截止记 `unknown`（`timed_out`），ADR 写成 `succeeded`（`tests/security/test_outbound.py` 已有这个用例） | 成立 | 成功条件加上“读完以后最后一次检查时仍在截止之前”，写明这时记 `unknown`（`timed_out`） |
+| R7-03 | 低 | 读响应头时遇到连接复位，原因是 `connection_failed` | 成立 | `incomplete_reply` 限于对端正常关闭；被复位打断的写成 `connection_failed` |
+
+这一轮只改文字，实现与用例不变，沿用第 6 轮的变异检验。高、中级条数：6、6、4、3、2、3、2。
