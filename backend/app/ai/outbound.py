@@ -231,8 +231,14 @@ class _BoundedResponse(http.client.HTTPResponse):
         super().begin()
         # A field value may carry optional whitespace (RFC 9110 section 5.5); http.client compares the raw value, so
         # "chunked " would be read as a body without length, its chunk framing left in. Nothing of the body is read yet.
+        # A 204 (or 304) ends with its headers whatever it announces, as http.client already has it (length 0).
         encoding = self.headers.get("transfer-encoding")
-        if not self.chunked and encoding is not None and encoding.strip(" \t").lower() == "chunked":
+        if (
+            not self.chunked
+            and self.status not in (204, 304)
+            and encoding is not None
+            and encoding.strip(" \t").lower() == "chunked"
+        ):
             self.chunked, self.chunk_left, self.length = True, None, None
 
     def cut_off(self) -> bool:

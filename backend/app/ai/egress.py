@@ -309,9 +309,10 @@ def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mappin
 def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
     """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
-    # One copy of the body and of its resources is checked, hashed and sent. The resources are taken before and after
-    # the body is copied: a caller that changes them meanwhile has handed over no consistent call, so nothing is
-    # decided. A body that cannot be sent as UTF-8 JSON is refused before deciding too (ADR-031 point 4).
+    # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
+    # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
+    # resources are taken before and after the body is copied as a further check, which finds a change still in place
+    # at the second look, not one already undone; a body that cannot be sent as UTF-8 JSON is refused before deciding.
     resource_ids = tuple(call.resource_ids)
     try:
         payload = json.loads(json.dumps(call.payload, allow_nan=False))

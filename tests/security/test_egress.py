@@ -806,32 +806,35 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
 
 
 @pytest.mark.parametrize(
-    ("reply", "outcome"),
+    ("reply", "outcome", "body"),
     [
         # the status line, then the connection ends: the headers never reached their blank line
-        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "incomplete_reply"})),
-        (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}", ("unknown", {"error": "unframed_reply"})),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200})),
+        (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        # neither a length nor chunked: it ends where the connection does
+        (b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\n{}", ("unknown", {"error": "unframed_reply"}), None),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200}), b""),
         # a length was announced, but the headers never reached their blank line
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"})),
-        # 204 has no body by definition, so its end is where its headers end
-        (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204})),
-        (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"})),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        # 204 has no body by definition, so its end is where its headers end, whatever it announces
+        (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked \r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
-        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200})),
+        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
         # optional whitespace around the field value: still chunked, and decoded
-        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200})),
-        (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"})),
-        (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"})),
+        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
+        (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
+        (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"}), None),
         # chunked announced, then cut before the headers' blank line
-        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"})),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"}), None),
     ],
-    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut", "chunked",
-         "chunked-with-whitespace", "chunked-no-end", "chunked-trailer-cut", "chunked-headers-cut"],
+    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-announcing-chunked",
+         "204-cut", "chunked", "chunked-with-whitespace", "chunked-no-end", "chunked-trailer-cut",
+         "chunked-headers-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    reply: bytes, outcome: tuple[str, dict[str, Any]],
+    reply: bytes, outcome: tuple[str, dict[str, Any]], body: bytes | None,
 ) -> None:  # fmt: skip
     """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
     reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds, and so does a 204,
@@ -846,7 +849,7 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
         framed = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="f")
         to_host = entry(live_db, account, "host", address, model="f")
         if outcome[0] == "succeeded":
-            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body in (b"", b"{}")
+            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == body
         else:
             assert refused(engine, cfg(live_config, framed), call(account, to_host)) == outcome[1]["error"]
         answering.result(timeout=10)
