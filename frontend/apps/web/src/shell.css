@@ -43,8 +43,8 @@ body {
   font-weight: 600;
   box-shadow: 0 0 0 1px var(--line-strong);
 }
-/* docs/14 §6: a touch target is at least 44px; on touch screens each button is (--s-7 is 48px). */
-@media (pointer: coarse) {
+/* docs/14 §6: a touch target is at least 44px; wherever touch is possible each button is (--s-7 is 48px). */
+@media (any-pointer: coarse) {
   .language-switcher button {
     min-height: var(--s-7);
   }

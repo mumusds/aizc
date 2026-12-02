@@ -62,6 +62,10 @@ test("a native control's own visible text is refused; a data value is not", asyn
     ['<select><optgroup label="Settings"><option label="English" value="en" /></optgroup></select>', 2],
     ['<input type={\'submit\'} value="Save" />', 1],
     ['<input type={\'hidden\'} value="en" />', 0],
+    ["<input type={x ? 'submit' : 'button'} value=\"Save\" />", 1],
+    ["<input type={x ? 'hidden' : 'text'} value=\"en\" />", 0],
+    ['<button children="Save" />', 1],
+    ['<div role="slider" aria-valuetext="Half" />', 1],
     ['<input type="hidden" value="en" />', 0],
     ['<select><option value="en">{x}</option></select>', 0],
   ];

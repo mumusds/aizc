@@ -13,10 +13,11 @@ const shownBy = (place) =>
   [TEXT, `${BRANCH} > ${TEXT}`, `${BRANCH} > ${BRANCH} > ${TEXT}`, `${BRANCH} > ${BRANCH} > ${BRANCH} > ${TEXT}`].map(
     (path) => ({ selector: `${place} > ${path}`, message: COPY }),
   );
-const COPY_ATTRIBUTES = '/^(aria-label|aria-description|aria-placeholder|title|alt|placeholder)$/';
-// type="submit" 或 type={'submit'}：两种写法都认。
+const COPY_ATTRIBUTES =
+  '/^(aria-label|aria-description|aria-placeholder|aria-valuetext|title|alt|placeholder|children)$/';
+// type="submit"、type={'submit'}，或 type 的任一分支可能是按钮（type={x ? 'submit' : 'button'}）。
 const BUTTON_TYPE = 'Literal[value=/^(submit|reset|button)$/]';
-const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(JSXAttribute[name.name='type'] > ${BUTTON_TYPE}, JSXAttribute[name.name='type'] > JSXExpressionContainer > ${BUTTON_TYPE})`;
+const BUTTON_INPUT = `JSXOpeningElement[name.name='input']:has(JSXAttribute[name.name='type'] > ${BUTTON_TYPE}, JSXAttribute[name.name='type'] > JSXExpressionContainer ${BUTTON_TYPE})`;
 const noCopyInJsx = [
   { selector: 'JSXText[value=/\\S/]', message: COPY },
   ...shownBy(':matches(JSXElement, JSXFragment) > JSXExpressionContainer'),
