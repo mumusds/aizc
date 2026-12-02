@@ -20,6 +20,20 @@ from app.main import create_app
 
 SENTINEL = "zc-sentinel-7f3a"  # appears in every internal detail below; must appear in no response
 
+# What docs/07 section 1 promises, written out here rather than read from the table under test.
+PROMISED = {
+    "unauthenticated": (401, False),
+    "insufficient_scope": (403, False),
+    "not_found": (404, False),
+    "method_not_allowed": (405, False),
+    "idempotency_conflict": (409, False),
+    "precondition_failed": (412, False),
+    "invalid_request": (422, False),
+    "rate_limited": (429, True),
+    "internal_error": (500, True),
+    "unavailable": (503, True),
+}
+
 
 class Echo(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -85,6 +99,13 @@ def test_each_code_has_one_status_and_retryable_flag(client: TestClient, contrac
     )
 
 
+@pytest.mark.parametrize("code", sorted(PROMISED))
+def test_the_promised_codes_answer_with_their_status(client: TestClient, contract: Contract, code: str) -> None:
+    response = client.get(f"/__test__/raise/{code}")
+    error = error_of(contract, response)
+    assert (response.status_code, error["retryable"]) == PROMISED[code]
+
+
 def test_a_code_missing_from_the_table_cannot_be_raised() -> None:
     with pytest.raises(KeyError):
         ApiError("no_such_code")
@@ -124,6 +145,7 @@ def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
     response = client.delete("/__test__/crash")
     assert response.status_code == 405
     assert error_of(contract, response)["code"] == "method_not_allowed"
+    assert response.headers["allow"] == "GET"  # the framework's header is kept
 
 
 def test_a_rejected_value_is_named_by_its_field_only(client: TestClient, contract: Contract) -> None:

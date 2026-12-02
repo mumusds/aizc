@@ -13,7 +13,7 @@ from typing import Annotated, Any
 
 import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
-from fastapi import Depends, FastAPI, Header
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
@@ -40,7 +40,7 @@ def precondition_app(config: AppConfig) -> FastAPI:
     def replace(
         reminder_id: uuid.UUID,
         body: Content,
-        if_match: Annotated[str, Header()],
+        if_match: Annotated[str, Depends(precondition.if_match)],
         ctx: Annotated[AuthContext, Depends(authenticated_transaction(REPLACE), scope="function")],
     ) -> dict[str, int]:
         where = {"ws": ctx.principal.workspace_id, "id": reminder_id}
@@ -125,6 +125,22 @@ def test_a_write_naming_another_revision_is_412_and_changes_nothing(
         {},
     )
     assert stored(live_db, reminder_id) == ("second", 2)
+
+
+@pytest.mark.parametrize("lines", [['"1"', '"1"'], ['"1"', '"2"'], ["1", "1"]])
+def test_if_match_sent_twice_is_a_list_and_never_matches(
+    app: FastAPI, live_db: LiveDatabase, make_account: Any, lines: list[str]
+) -> None:
+    account = make_account()
+    reminder_id = reminder(live_db, account)
+    client, headers = signed_in(app, account)
+    response = client.put(
+        f"/__test__/reminders/{reminder_id}",
+        json={"content": "second"},
+        headers=[*headers.items(), *(("If-Match", line) for line in lines)],
+    )
+    assert (response.status_code, response.json()["error"]["code"]) == (412, "precondition_failed")
+    assert stored(live_db, reminder_id) == ("first", 1)
 
 
 def test_of_two_writes_naming_the_same_revision_exactly_one_passes(

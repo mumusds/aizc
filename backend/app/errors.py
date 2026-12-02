@@ -135,9 +135,10 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        headers = dict(exc.headers or {})  # the framework's own, such as Allow on a 405
         if exc.status_code in _HTTP_CODES:
-            return _response(request, ApiError(_HTTP_CODES[exc.status_code]))
-        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", False, {})
+            return _response(request, ApiError(_HTTP_CODES[exc.status_code], headers=headers))
+        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", False, {}, headers)
 
     @app.exception_handler(RuntimeRoleError)
     async def unsafe_role(request: Request, exc: RuntimeRoleError) -> JSONResponse:
