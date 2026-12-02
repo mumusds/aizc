@@ -45,3 +45,20 @@
 变异检验（受测提交 `d650964`）：16 处（第 1 轮的 12 处，加 4 处：不检查输出目录、放过包含 `design/` 的上级目录、只留 Chromium、跟随链接），抓到 14 处；没抓到的两处（不检查输出目录、只留 Chromium）是因为只有判断函数的用例、没有核对配置本身，`cb043bd` 补上，重跑都抓到。日志 `reports/runtime/mutants-20261202T190138Z-t061e-r2/mutants.log`，SHA-256 `b2ee0bf32a9a4a56007e9b7902eb523052797d90419b89752a4b3693301db9fe`；`reports/runtime/mutants-20261202T190541Z-t061e-r2b/mutants.log`，SHA-256 `fc94772b796d9a6a3b59b63ff66c641328bc018a4f82753fdd04414be6508d60`。
 
 高、中级条数：4、4。
+
+## 第 3 轮
+
+- 审核的提交：`f9cd3ab...819829d`，重点是 `b7b9081..819829d`
+- 结论：changes_requested；高 1、中 3、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T190621Z-r3.F4oBqv/review.json`（主工作区也存了一份），SHA-256 `f974b7f900601c589290538718d05c35ce71b3b01295e5353b1521289a4dbf60`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`7e1ae73`、`017c965`） |
+|---|---|---|---|---|
+| R3-01 | 高 | 输出路径的上级是指向 `design/` 的符号链接时，字符串比较会放行，基准图仍会被清掉 | 成立 | 按真实位置比较：取最近一个存在的上级的真实路径，再接上不存在的部分，与 `design/` 的真实路径双向比较。用例在临时目录里建一个指向“设计目录”的链接，经它写出的输出、junit 都被拒绝 |
+| R3-02 | 中 | `PLAYWRIGHT_JUNIT_OUTPUT_NAME` 指向基准图时，比较全部通过以后 junit 报告会把它覆盖成 XML | 成立 | 配置加载时用同一个检查核对 junit 文件与结果目录，重叠就停。子进程用例把 junit 指向 `design/` 里一个不存在的文件，核对运行失败、那里没有写出任何东西 |
+| R3-03 | 中 | 符号链接用例在真实的 `design/` 里建链接，进程被杀会留下文件、下次运行失败 | 成立 | 原型服务器可以指定根目录；用例在临时目录建根、一个文件、指向外面文件与目录的两个链接，另起一个服务器核对 403，不再往 `design/` 写任何东西 |
+| R3-04 | 中 | G1 的类型检查只覆盖网页端，E2E 的 TypeScript 没有严格检查 | 成立 | `tests/e2e/tsconfig.json`（strict、noEmit）；`npm run typecheck` 在各工作区之后跑它 |
+
+变异检验（受测提交 `7e1ae73`；命令先 `tsc -p tests/e2e` 再 `npm run test:e2e`）：18 处（第 2 轮的 15 处，加 3 处：按字面路径比较、不检查 junit、服务器忽略指定的根），18 处都抓到。**事故：**“不检查 junit”这个变异让当时的用例真的把 junit 写到了 `design/screenshots/light/w19-auth.png` 上（用例把 junit 指向了真实的基准图），用例因此失败，但基准图被改了；同时一次运行把 junit 写成了 `tests/e2e/junit.xml` 并被 `7e1ae73` 误提交。已用 git 还原基准图，SHA-256 `f954fef10f1cb902fc5816ed292cb1a5b3fbf96450e70e7e8aed3e207a88a1c8` 与原来一致；`017c965` 删掉误提交的 junit，子进程用例改为指向 `design/` 里不存在的路径并核对那里什么都没出现，空的 `TV_E2E_RUN` 当作没设。按新用例重跑这 4 处，都抓到，`design/` 没有变化。日志 `reports/runtime/mutants-20261202T191433Z-t061e-r3/mutants.log`，SHA-256 `fbb2cdcf2129bbced001fb847af825961768d4dd7c3f95407609f72d250a9040`；`reports/runtime/mutants-20261202T191946Z-t061e-r3b/mutants.log`，SHA-256 `7cbe9343d7d16df7586e7588ae391c6d47d6fafa9c4136d9548855b66b30f665`。
+
+高、中级条数：4、4、4。第 3 轮不少于第 2 轮，第 2 轮不少于第 1 轮，按规则停审，不再加轮；对本轮的修复差异做收口复核。
