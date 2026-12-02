@@ -4,9 +4,9 @@ The transitions, each one short transaction timed by the database clock:
 
 - enqueue: inserts a queued job in the caller's transaction, so a job exists exactly when the data change that
   asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
-- claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles.
-  FOR UPDATE SKIP LOCKED, so two workers never take the same job. It starts a lease: a fresh lease_token, and
-  lease_expires_at = the database's current time + the lease.
+- claim: docs/16 section 2's statement for one workspace, limited to the job types the worker handles, locking
+  with FOR NO KEY UPDATE SKIP LOCKED (the update changes no key column), so two workers never take the same job.
+  It starts a lease: a fresh lease_token, and lease_expires_at = the database's current time + the lease.
 - renew, complete, fail, block: each first takes the job's row lock, then matches the job with `state = 'running'
   AND lease_token = <its token> AND lease_expires_at > clock_timestamp()` in a statement of its own, so the
   check uses the time after any wait for the lock. No match means the lease is gone: it ran out (reaped or not),
@@ -217,9 +217,11 @@ ON CONFLICT (workspace_id, dedupe_key) DO NOTHING
 RETURNING id
 """)
 
-# FOR SHARE: the job found stays there until the caller's transaction ends.
+# FOR KEY SHARE keeps the job found from being deleted until the caller's transaction ends, without holding up the
+# claim and the transitions, which lock with FOR NO KEY UPDATE: a replayed enqueue never delays a heartbeat or a claim.
 EXISTING_JOB = text("""
-SELECT id, type, payload, ingestion_id, item_id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key FOR SHARE
+SELECT id, type, payload, ingestion_id, item_id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key
+FOR KEY SHARE
 """)
 
 
@@ -232,7 +234,7 @@ WITH candidate AS (
     AND next_run_at <= now()
     AND attempt < max_attempts
   ORDER BY priority DESC, created_at ASC, id ASC
-  FOR UPDATE SKIP LOCKED LIMIT 1
+  FOR NO KEY UPDATE SKIP LOCKED LIMIT 1
 )
 UPDATE jobs j
 SET state = 'running', attempt = attempt + 1,
@@ -246,7 +248,7 @@ REAP = text("""
 WITH expired AS (
   SELECT id FROM jobs
   WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
-  FOR UPDATE SKIP LOCKED
+  FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs j
 SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed' END,
@@ -259,7 +261,7 @@ RETURNING j.id
 # renew, complete, fail and block first take the job's row lock (LOCK), then check the lease in a statement of
 # their own. A statement that waits for a row lock does not re-check its conditions when the holder rolls back, so
 # a lease that ran out during the wait would still pass a check made in the waiting statement.
-LOCK = text("SELECT 1 FROM jobs WHERE id = :id AND workspace_id = :ws FOR UPDATE")
+LOCK = text("SELECT 1 FROM jobs WHERE id = :id AND workspace_id = :ws FOR NO KEY UPDATE")
 
 STILL_HELD = text("""
 SELECT 1 FROM jobs
@@ -302,6 +304,8 @@ def claim(engine: Engine, workspace_id: UUID, types: Collection[str], *, lease: 
 
     A worker names the types it has handlers for, so a job no running worker can handle waits instead of failing.
     """
+    if isinstance(types, str):
+        raise TypeError("types is a collection of job type names, not one name")
     params = {"ws": workspace_id, "types": list(types), "token": uuid4(), "lease": _positive(lease)}
     with engine.begin() as conn:
         _scope(conn, workspace_id)

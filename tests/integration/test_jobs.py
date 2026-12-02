@@ -179,7 +179,24 @@ def test_a_claim_starts_a_lease_and_counts_the_attempt(
 def test_a_claim_sees_only_its_own_workspace(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
     queue(engine, new_workspace(live_db))
     assert jobs.claim(engine, workspace, TYPES) is None
-    assert jobs.reap(engine, workspace) == []
+
+
+def test_reaping_stays_in_its_workspace(engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
+    other = new_workspace(live_db)
+    (mine,), (theirs,) = queue(engine, workspace), queue(engine, other)
+    taken(engine, workspace)
+    kept = taken(engine, other)
+    expire(live_db, mine)
+    expire(live_db, theirs)
+    assert jobs.reap(engine, workspace) == [mine]
+    stored = row(live_db, theirs)
+    assert (stored["state"], stored["lease_token"]) == ("running", kept.lease_token)
+
+
+def test_a_single_type_name_is_refused_not_spelled_out(engine: Engine, workspace: uuid.UUID) -> None:
+    queue(engine, workspace)
+    with pytest.raises(TypeError):
+        jobs.claim(engine, workspace, "test_fetch")
 
 
 def test_a_claim_leaves_jobs_of_types_the_worker_does_not_handle(
@@ -675,6 +692,32 @@ def test_the_same_dedupe_key_for_another_ingestion_item_conflicts(
     assert put(first) == job_id
     with pytest.raises(jobs.DuplicateJob):
         put(second)
+
+
+@pytest.mark.parametrize("then", ["renew", "claim"])
+def test_a_replayed_enqueue_holds_up_neither_a_heartbeat_nor_a_claim(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, then: str
+) -> None:
+    (job_id,) = queue(engine, workspace, dedupe_key_prefix="replay")
+    job = taken(engine, workspace) if then == "renew" else None
+    done: list[object] = []
+
+    def act() -> None:
+        done.append(jobs.renew(engine, job) if job is not None else jobs.claim(engine, workspace, TYPES))
+
+    with engine.connect() as replaying, replaying.begin():  # the replay stays open, holding what it found
+        replaying.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        assert (
+            jobs.enqueue(replaying, workspace, "test_fetch", {"resource_id": RESOURCE}, dedupe_key="replay-0") == job_id
+        )
+        thread = threading.Thread(target=act)
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive(), "the replayed enqueue held it up"
+    thread.join(10)
+    assert len(done) == 1 and done[0] is not None
+    if then == "claim":
+        assert isinstance(done[0], jobs.Claimed) and done[0].id == job_id
 
 
 def test_a_job_removed_between_the_insert_and_the_lookup_is_queued_again(
