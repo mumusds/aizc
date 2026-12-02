@@ -1,10 +1,10 @@
 {
   "schema_version": "2.0",
   "spec_version": "2.1",
-  "phase": "M0",
+  "phase": "M1",
   "current_task": "T019",
   "status": "in_progress",
-  "last_verified_commit": "b786f51c95ec70770a306dbcaa080665123cf892",
+  "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
   "iteration": 2,
   "completed_tasks": [
     "T000",
@@ -14,5 +14,5 @@
     "T062"
   ],
   "blockers": [],
-  "next_action": "T018 完成（第 5b 片与证据随本 PR 合并）。下一步：M0 检查点，在 main 上跑 M0 的门禁，写 reports/evidence/milestone-M0.md（软检查点，写完继续）；然后做 M1：T019 第 1 片（agent/t019-jobs，任务队列的数据库操作）在审核中，第 2 片是 worker 循环与 kill -9 恢复。"
+  "next_action": "M0 出关（软检查点，报告 reports/evidence/milestone-M0.md，门禁证据 milestone-M0.gates.json）。M1：T019 第 1 片（agent/t019-jobs）在审核中，之后第 2 片（worker 循环、心跳、单步超时、kill -9 恢复）；然后 T020、T054。M1 是硬检查点，出关时停下等人批准。"
 }
