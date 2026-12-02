@@ -39,11 +39,17 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     if (!element) return;
     // Measured and written on the element itself (rows is the field's own attribute, not React's), every time.
     const measure = () => {
-      element.rows = 1; // the height one line needs: what scrollHeight exceeds it by is the rest
+      element.rows = 1;
+      const lines = Math.max(value.split('\n').length, 1);
+      // What fits in one row stays one row: the field's min-height can be taller than a line, and that room is not text.
+      if (element.scrollHeight <= element.clientHeight) {
+        element.rows = lines;
+        return;
+      }
       const style = getComputedStyle(element);
       const line = parseFloat(style.lineHeight) || 20;
       const inner = element.scrollHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
-      element.rows = Math.max(value.split('\n').length, Math.ceil(inner / line), 1);
+      element.rows = Math.max(lines, Math.ceil(inner / line));
     };
     measure();
     if (typeof ResizeObserver !== 'function') return;

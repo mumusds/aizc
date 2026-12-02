@@ -1,7 +1,7 @@
 import { dom } from '../dom.testing.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { act, type ReactNode, useState } from 'react';
+import { act, type ReactNode, StrictMode, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nProvider } from '../I18nProvider.tsx';
 import { catalogs, type Locale } from '../i18n.ts';
@@ -736,4 +736,49 @@ test('when the control that had focus goes, the open dialog still takes Escape a
   assert.equal(await press(document.activeElement ?? document.body, { key: 'Escape' }), false);
   assert.equal(closed, 1);
   await act(async () => root.unmount());
+});
+
+test('in StrictMode too, closing a dialog opened from a dialog gives focus back to the button in the first', async () => {
+  function Nested() {
+    const [inner, setInner] = useState(false);
+    return (
+      <Dialog title="A" onClose={() => undefined} actions={<button onClick={() => setInner(true)}>open B</button>}>
+        <p>A</p>
+        {inner && (
+          <Dialog title="B" onClose={() => setInner(false)}>
+            <input data-testid="b" />
+          </Dialog>
+        )}
+      </Dialog>
+    );
+  }
+  const { root } = await mount(
+    <StrictMode>
+      <Nested />
+    </StrictMode>,
+  );
+  const opener = [...document.querySelectorAll('button')].find((b) => b.textContent === 'open B');
+  opener?.focus();
+  await act(async () => opener?.click());
+  const b = document.querySelector<HTMLInputElement>('[data-testid="b"]');
+  assert.ok(document.activeElement === b, 'B takes focus');
+  assert.equal(await press(b as Element, { key: 'Escape' }), true);
+  assert.ok(document.activeElement === opener, "back to A's button");
+  await act(async () => root.unmount());
+});
+
+test('the command bar stays one row while one row holds the text, however tall its min-height', async () => {
+  const proto = dom.window.HTMLTextAreaElement.prototype as unknown as Record<string, unknown>;
+  // The home bar under 760px: min-height 34px, a 24px line and 4px padding. One line fits: scrollHeight is the box.
+  Object.defineProperty(proto, 'scrollHeight', { configurable: true, get: () => 34 });
+  Object.defineProperty(proto, 'clientHeight', { configurable: true, get: () => 34 });
+  try {
+    const { container } = await mount(
+      <CommandBar hero mode="search" value="a" onChange={() => undefined} onSubmit={() => undefined} />,
+    );
+    assert.equal(container.querySelector('textarea')?.getAttribute('rows'), '1');
+  } finally {
+    delete proto.scrollHeight;
+    delete proto.clientHeight;
+  }
 });
