@@ -30,3 +30,22 @@
 变异检验（受测提交 `cceec29`，命令 `npm test --workspace frontend/apps/web`）：19 处（lint 选择器逐条去掉或放宽、日志不豁免、`alt=""` 拒绝、数字不格式化、切换时刷新等），不改入变异时退出码 0、14 个用例通过；19 处都抓到。日志 `reports/runtime/mutants-20261202T162724Z-t054b-r1/mutants.log`，SHA-256 `c72a076b0afb033a569938e7ee765451101c0325faf2a51ebfb10f790eee8c8b`。
 
 高、中级条数：6。
+
+## 第 2 片第 2 轮
+
+- 审核的提交：`origin/main...` 第 1 轮记录之后的 HEAD
+- 结论：changes_requested；高 2、中 2、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261202T162831Z-r2.rKOR44/review.json`，SHA-256 `268aac5dffba1e0e21464c872003739828ee39aacea7d557078dc62bb45d772b`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`a5294b9`） |
+|---|---|---|---|---|
+| R2-01 | 高 | 原生控件自己显示的文字不在规则里：`<input type="submit" value="Save">`、`<optgroup label="Settings">` | 成立 | 按钮式 `input`（submit、reset、button）的 `value`、`option` 与 `optgroup` 的 `label` 算文案；`<option value="en">`、隐藏字段的 `value` 是数据，放行 |
+| R2-02 | 高 | 分支规则一头漏一头误：`alert(failed ? 'Save failed' : 'Saved')` 放过，`text(locked ? 'vault.unlock' : 'vault.lock_now')` 里的目录键被拦 | 成立 | 所有显示文字的去处用同一个生成函数：字面量本身，以及沿条件、逻辑表达式往下三层的分支；只沿分支走、不进调用，所以 `text(...)` 里的键放行 |
+| R2-03 | 中 | 日志豁免只认直接参数，对象字段与条件分支里的中文日志被拦 | 成立 | `console` 调用里任意深度的中文都算日志；同时赋给界面文字的（`console.info(el.textContent = '完成')`）仍被显示规则拦下 |
+| R2-04 | 中 | 组件测试只从中文切到英文，切换控件退化成只能选英文也能通过 | 成立 | 同一次挂载里再切回中文，核对文档语言、标题、两个按钮的状态、草稿、计数与原节点 |
+
+后续待办：`pickLocale` 用前缀判断中文，`zha`（壮语）会被当成中文：顺手修了，按主语言子标签比较，用例加上 `zha`。
+
+变异检验（受测提交 `a5294b9`，命令 `npm test --workspace frontend/apps/web`）：23 处（去掉分支检查、只查一层、分支检查越过调用、按钮 value 不查或所有 input 都查、日志只豁免直接参数、按前缀判断中文等），不改入变异时退出码 0、15 个用例通过；23 处都抓到。日志 `reports/runtime/mutants-20261202T163812Z-t054b-r2/mutants.log`，SHA-256 `df1d7037c9026e853b4d0e6047615e28095a0aea906eb4133f8a69a9473c9d99`。
+
+高、中级条数：6、4。
