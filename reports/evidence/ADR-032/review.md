@@ -1,0 +1,22 @@
+# ADR-032 审核记录（分支 agent/t061-i18n-keys）
+
+给 T061 的界面在两份文案目录里加键。改的是合同，由人合并。规则见 `.claude/skills/codex-review/SKILL.md`；只动文案，按规则 7 用 high。分支从 main 拉出，不依赖 T054 的两个未合并 PR；T061 的实现分支把它合进去用。
+
+## 第 1 轮
+
+- 审核的提交：`origin/main...331adad`
+- 结论：changes_requested；高 0、中 4、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261202T175757Z-r1.hR6opu/review.json`（主工作区也存了一份），SHA-256 `85a18b1cf1348dbad04faa09d249d9f059dfbc7070f577ce5bc42d744301cf52`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（本提交） |
+|---|---|---|---|---|
+| R1-01 | 中 | 登录页的英文口号在原型里是两行（Save anything. / Find it anytime.），与首页单行的 `app.tagline` 不同 | 成立 | 加 `auth.tagline`，中文与首页相同，英文保留换行 |
+| R1-02 | 中 | 命令栏在 760 像素及以下用短提示（写点什么，或输入 /），目录里没有 | 成立 | 加 `command.placeholder.short` |
+| R1-03 | 中 | 登录页的语言按钮要显示语言的自称（中文、English），目录里没有 | 不改 | T054 第 2 片（PR #34，已审核通过）用平台的 CLDR 数据（`Intl.DisplayNames`）给出每种语言的自称，不进目录；本分支从 main 拉出，看不到它。ADR 写明这一点 |
+| R1-04 | 中 | ADR 说 `i18n.test.ts` 格式化两份目录的每一条，main 上的测试没有这么做 | 成立 | 改写：那是 T054 第 2 片的测试，合并之前 main 上只核对 `app.full_name`；Python 的目录检查按实际写全 |
+
+另外，T061 第 1 片的审核（T061-06）指出标签要说明是谁加的（原型 `design/core.js` 的 `title`：AI 加的、你加的），一并加 `tag.by_ai`、`tag.by_user`。共 33 个键，目录 320 个键。
+
+后续待办：现有的 `command.hint.weak` 与原型 `design/core.js` 第 212 行的弱信号提示措辞不同（原型告诉使用者可以用 /加密），接入这个交互的任务（T037）按 docs/37 对齐。
+
+高、中级条数：4。
