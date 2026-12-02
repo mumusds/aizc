@@ -251,13 +251,15 @@ def change_password(
         limiter.failure(key)
         raise ApiError("current_password_invalid")
     limiter.clear(key)
-    ctx.conn.execute(
-        text("UPDATE users SET password_hash = :hash WHERE id = :id"),
-        {"hash": hash_password(body.new_password), "id": p.user_id},
-    )
+    # Sessions first, then the user row: the order every request takes (authentication may update its own session
+    # first, and setPreferences writes users.locale after it), so the two cannot wait on each other.
     ctx.conn.execute(
         text("UPDATE sessions SET revoked_at = now() WHERE user_id = :user AND id <> :id AND revoked_at IS NULL"),
         {"user": p.user_id, "id": p.session_id},
+    )
+    ctx.conn.execute(
+        text("UPDATE users SET password_hash = :hash WHERE id = :id"),
+        {"hash": hash_password(body.new_password), "id": p.user_id},
     )
     return schemas.OK(ok=True)
 

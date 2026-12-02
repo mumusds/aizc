@@ -6,16 +6,20 @@ the user in one workspace (user_settings). Without a user_settings row the user 
 
 setPreferences writes only the fields the request gives, and each replaces what is stored: appearance and
 default_ai_policy as a whole, so an empty default_ai_policy removes every override. Appearance keys that were never
-set are not returned; the interface uses its own defaults for them. default_ai_policy feeds the effective privacy
+set are not returned; the interface uses its own defaults for them. Rows written around this API are read the way the
+egress reads them: a default_ai_policy value that is not a policy, and any value for secret, shows as disabled (as
+app.ai.policy counts it), and a key that is no resource type, or an appearance entry the contract does not allow, is
+not shown. default_ai_policy feeds the effective privacy
 policy (docs/12), which the egress reads in its last decision, in one statement with the resources: the writer first
 takes the workspace row FOR NO KEY UPDATE (ADR-031 point 2), so a change waits for a request being written to finish,
 and every request decided after it sees the change.
 """
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, cast, get_args
 
 from fastapi import APIRouter, Depends
+from pydantic import ValidationError
 from sqlalchemy import Connection, text
 
 from app.api import schemas
@@ -40,6 +44,8 @@ DEFAULTS: dict[str, Any] = {
 }
 SETTINGS = tuple(DEFAULTS)  # the user_settings columns a write may set; also the only names put into SQL below
 JSON_COLUMNS = frozenset({"appearance", "default_ai_policy"})
+RESOURCE_TYPES = frozenset(get_args(schemas.ResourceType))
+POLICIES = frozenset(get_args(schemas.PreferencePolicy))
 
 READ = text(
     """SELECT u.locale, s.timezone, s.auto_encrypt_weak, s.short_text_enter, s.live_search_guard, s.ai_output_locale,
@@ -63,9 +69,31 @@ def _read(conn: Connection, ws: Any, user: Any) -> schemas.Preferences:
         short_text_enter=stored["short_text_enter"],
         live_search_guard=stored["live_search_guard"],
         ai_output_locale=stored["ai_output_locale"],
-        appearance=schemas.Appearance.model_validate(stored["appearance"]),  # only the keys that were set
-        default_ai_policy=stored["default_ai_policy"],
+        appearance=_stored_appearance(stored["appearance"]),  # only the keys that were set
+        default_ai_policy=_stored_policies(stored["default_ai_policy"]),
     )
+
+
+def _stored_policies(stored: dict[str, Any]) -> dict[schemas.ResourceType, schemas.PreferencePolicy]:
+    """The overrides as the egress counts them (app.ai.policy): anything but a policy is disabled, secret always is."""
+    shown = {
+        kind: value if kind != "secret" and isinstance(value, str) and value in POLICIES else "disabled"
+        for kind, value in stored.items()
+        if kind in RESOURCE_TYPES
+    }
+    return cast(dict[schemas.ResourceType, schemas.PreferencePolicy], shown)
+
+
+def _stored_appearance(stored: dict[str, Any]) -> schemas.Appearance:
+    """The stored appearance entries the contract allows; others are not shown, and the interface uses its defaults."""
+    kept = {}
+    for name, value in stored.items():
+        try:
+            schemas.Appearance.model_validate({name: value})
+        except ValidationError:
+            continue
+        kept[name] = value
+    return schemas.Appearance.model_validate(kept)
 
 
 @router.get(PATH, operation_id="getPreferences", response_model_exclude_unset=True)

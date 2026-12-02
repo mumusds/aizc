@@ -7,17 +7,17 @@ validate every response body against the contract.
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import available_timezones
 
 from pydantic import (
     AfterValidator,
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictBool,
     StrictFloat,
-    StrictInt,
     field_validator,
     model_validator,
 )
@@ -218,12 +218,24 @@ ResourceType = Literal["project", "article", "website", "document", "note", "ima
 PreferencePolicy = Literal["disabled", "local_only", "remote_allowed"]
 
 
+_ZONES = frozenset(available_timezones())  # IANA names and their aliases; not posix/, right/ or localtime
+
+
 def _iana_zone(name: str) -> str:
-    try:
-        ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError("not an IANA time zone") from None
+    if name not in _ZONES:
+        raise ValueError("not an IANA time zone")
     return name
+
+
+def _whole_number(value: object) -> object:
+    """JSON Schema's integer is a whole number however it is written (18, 18.0, 1.8e1); strings and booleans are not."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError("a whole number is required")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError("a whole number is required")
+        return int(value)
+    return value
 
 
 def _secret_stays_disabled(policies: dict[ResourceType, PreferencePolicy]) -> dict[ResourceType, PreferencePolicy]:
@@ -240,7 +252,7 @@ class Appearance(Body):
     """Every key is optional; a key not given is not stored, and the interface uses its own default."""
 
     theme: Literal["system", "light", "dark"] = "system"
-    reader_font_size: Annotated[StrictInt, Field(ge=14, le=24)] = 16
+    reader_font_size: Annotated[int, Field(ge=14, le=24), BeforeValidator(_whole_number)] = 16
     list_density: Literal["comfortable", "compact"] = "comfortable"
 
 

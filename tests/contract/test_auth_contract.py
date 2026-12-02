@@ -61,6 +61,10 @@ def shape(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
         out["enum"] = frozenset(schema["enum"])
     if "items" in schema:
         out["items"] = shape(schema["items"], defs)
+    if "propertyNames" in schema:  # a map's keys are strings; what counts is which
+        out["propertyNames"] = frozenset(schema["propertyNames"].get("enum", ()))
+    if isinstance(schema.get("additionalProperties"), dict):  # a map's values
+        out["values"] = shape(schema["additionalProperties"], defs)
     if "properties" in schema:
         out["properties"] = {name: shape(s, defs) for name, s in schema["properties"].items()}
         out["required"] = frozenset(schema.get("required", ()))
