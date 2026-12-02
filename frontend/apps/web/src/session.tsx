@@ -1,0 +1,80 @@
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { api, ApiFailure, rememberCsrfToken } from './api.ts';
+import { useLocale } from './I18nProvider.tsx';
+import type { Locale } from './i18n.ts';
+
+/** The signed-in user, as currentUser and login return it (contracts/openapi.yaml, User); the fields used here. */
+export interface User {
+  username: string;
+  csrf_token: string;
+  locale: Locale;
+}
+
+export type Session =
+  | { state: 'checking' }
+  | { state: 'out'; ended: boolean } // ended: the server ended the session, rather than the user signing out
+  | { state: 'in'; user: User };
+
+interface SessionApi {
+  session: Session;
+  signIn: (username: string, password: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  /** Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. */
+  ended: () => void;
+}
+
+const SessionContext = createContext<SessionApi | null>(null);
+
+/**
+ * Who is signed in, from the session cookie (currentUser on start). Signing in takes the user's interface language
+ * (users.locale, docs/37 §1); the CSRF token goes with every write.
+ */
+export function SessionProvider({ children }: { children: ReactNode }) {
+  const [session, setSession] = useState<Session>({ state: 'checking' });
+  const { setLocale } = useLocale();
+  const start = useCallback(
+    (user: User) => {
+      rememberCsrfToken(user.csrf_token);
+      setLocale(user.locale);
+      setSession({ state: 'in', user });
+    },
+    [setLocale],
+  );
+  useEffect(() => {
+    let current = true;
+    api<User>('GET', '/auth/me').then(
+      (user) => current && start(user),
+      () => current && setSession({ state: 'out', ended: false }),
+    );
+    return () => {
+      current = false;
+    };
+  }, [start]);
+  const value = useMemo<SessionApi>(
+    () => ({
+      session,
+      signIn: async (username, password) => start(await api<User>('POST', '/auth/login', { username, password })),
+      signOut: async () => {
+        try {
+          await api('POST', '/auth/logout');
+        } catch (failure) {
+          if (!(failure instanceof ApiFailure && failure.status === 401)) throw failure; // already gone: signed out
+        }
+        rememberCsrfToken('');
+        setSession({ state: 'out', ended: false });
+      },
+      ended: () => {
+        rememberCsrfToken('');
+        setSession({ state: 'out', ended: true });
+      },
+    }),
+    [session, start],
+  );
+  return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
+}
+
+export function useSession(): SessionApi {
+  const value = useContext(SessionContext);
+  if (!value) throw new Error('useSession needs a SessionProvider');
+  return value;
+}

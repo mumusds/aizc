@@ -1,0 +1,18 @@
+import { useEffect } from 'react';
+import { App } from './App.tsx';
+import { navigate, usePath } from './router.ts';
+import { useSession } from './session.tsx';
+import { SignIn } from './SignIn.tsx';
+
+/** Signed out, every address shows the sign-in page at /login; signed in, /login moves on to the home page. */
+export function Root() {
+  const { session } = useSession();
+  const path = usePath();
+  useEffect(() => {
+    if (session.state === 'out' && path !== '/login') navigate('/login', { replace: true });
+    if (session.state === 'in' && path === '/login') navigate('/', { replace: true });
+  }, [session.state, path]);
+  if (session.state === 'checking') return null;
+  if (session.state === 'out') return <SignIn />;
+  return <App />;
+}

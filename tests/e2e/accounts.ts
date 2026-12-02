@@ -1,0 +1,16 @@
+// The accounts tests/e2e/backend.py made for this run, one per test file that changes what an account can do.
+import { readFileSync } from 'node:fs';
+
+export interface Account {
+  username: string;
+  password: string;
+}
+
+export function account(name: 'signin' | 'account' | 'throttled'): Account {
+  const file = process.env.TV_E2E_ACCOUNTS;
+  if (!file) throw new Error('TV_E2E_ACCOUNTS is not set: run the tests with tests/e2e/playwright.config.ts');
+  const accounts = JSON.parse(readFileSync(file, 'utf8')) as Record<string, Account>;
+  const found = accounts[name];
+  if (!found) throw new Error(`no ${name} account in ${file}`);
+  return found;
+}

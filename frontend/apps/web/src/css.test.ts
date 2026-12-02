@@ -30,9 +30,11 @@ const COLOURLESS = new Set([
   'light-dark',
   'in',
   'srgb',
+  'underline', // text-decoration's line, not a colour
 ]);
+// Letter spacing is not on the list: it is tracking in em (the wordmark's 0.08em), which the 4–64px scale cannot give.
 const SCALED =
-  /^((padding|margin|inset)(-[a-z-]+)?|(row-|column-)?gap|font(-size)?|border(-[a-z-]+)?-radius|letter-spacing|text-indent)$/;
+  /^((padding|margin|inset)(-[a-z-]+)?|(row-|column-)?gap|font(-size)?|border(-[a-z-]+)?-radius|text-indent)$/;
 const TIMED = /^(transition|animation)(-[a-z-]+)?$/;
 // Any number with a unit (px, rem, dvh, cqi …): only tokens, 0, auto and percentages are allowed here.
 const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(e[+-]?\d+)?[a-z]+\b/i;

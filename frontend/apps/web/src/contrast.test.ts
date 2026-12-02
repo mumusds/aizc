@@ -54,6 +54,7 @@ test('the check fails what a reader could not read', () => {
     '.a { color: color-mix(in srgb, var(--text) 30%, transparent); }', // see-through text cannot be judged
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
+    '.side { background: var(--brand); } .side .note { color: color-mix(in srgb, var(--brand-on) 10%, var(--brand)); }',
     // Borders an empty input is found by.
     '.input { border: 0 solid var(--text-3); }',
     '.input { border: none; }',
@@ -73,6 +74,7 @@ test('the check passes what a reader can read', () => {
     '.a { color: light-dark(var(--text), var(--text)); }',
     '.a { color: color-mix(in srgb, var(--text) 90%, var(--text-2)); }',
     '.input { border: 1px solid var(--text-3); } .input:hover { border-color: var(--text-2); }',
+    '.side { background: var(--brand); color: var(--brand-on); } .side .note { color: color-mix(in srgb, var(--brand-on) 70%, var(--brand)); }',
   ]) {
     assert.deepEqual(sample(css), [], css);
   }

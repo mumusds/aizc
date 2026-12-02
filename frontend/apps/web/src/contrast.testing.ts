@@ -104,8 +104,9 @@ export const contrast = (a: string, b: string) => {
 
 const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var(--${name})`);
 const NOT_A_COLOUR = /^(inherit|currentcolor|unset|initial|revert|none)$/i;
-// Shapes that hold no text: the status dots.
-const TEXTLESS = /^\.dot\b/;
+// Shapes that hold no text, and decoration not meant to be read (WCAG 1.4.3 leaves it out): the status dots, and the
+// faint 藏 behind the sign-in page's words.
+const TEXTLESS = /^(\.dot\b|\.auth__side::after$)/;
 /** Controls found by their border alone when empty (WCAG 1.4.11): inputs, and the command bar. */
 export const BOUNDED = /^\.(input|cmd)\b(?!__)/;
 
@@ -149,7 +150,7 @@ export function pairsOf(sheet: Rule[]): Pair[] {
   for (const entry of entries) {
     const where = `${entry.selector}${entry.context ? ` in ${entry.context}` : ''}`;
     const colour = last(entry, 'color');
-    const text = colour && !NOT_A_COLOUR.test(colour) ? colour : undefined;
+    const text = colour && !NOT_A_COLOUR.test(colour) && !TEXTLESS.test(entry.selector) ? colour : undefined;
     const bases = entries.filter(
       (base) =>
         (base.context === entry.context || !base.context) &&
@@ -163,8 +164,21 @@ export function pairsOf(sheet: Rule[]): Pair[] {
     const own = backgroundOf(entry);
     const candidates: [string, string, number][] = [];
     if (text && own) candidates.push([text, own, 4.5]);
-    if (text && !own)
-      for (const bg of [...SURFACES, ...bases.map(backgroundOf)]) if (bg) candidates.push([text, bg, 4.5]);
+    // Inside a container that has a background of its own (.auth__side .auth__pitch), text sits on that background;
+    // otherwise on any of the page's surfaces.
+    const steps = splitTop(entry.selector, ' ').filter((step) => !/^[>+~]$/.test(step));
+    const containers = steps
+      .slice(0, -1)
+      .map((_, at) => steps.slice(0, at + 1).join(' '))
+      .flatMap((prefix) =>
+        entries.filter((other) => other.selector === prefix && (!other.context || other.context === entry.context)),
+      )
+      .map(backgroundOf)
+      .filter((value): value is string => value !== undefined);
+    if (text && !own) {
+      for (const bg of [...(containers.length ? containers : SURFACES), ...bases.map(backgroundOf)])
+        if (bg) candidates.push([text, bg, 4.5]);
+    }
     if (!text && own && !TEXTLESS.test(entry.selector)) {
       const inherited = bases
         .map((base) => last(base, 'color'))

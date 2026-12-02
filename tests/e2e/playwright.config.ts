@@ -1,9 +1,14 @@
 // G4, the real-browser end-to-end gate (ADR-020: built by T061). `npm run test:e2e` runs it; scripts/run_gates.py
 // reads the junit report it writes to PLAYWRIGHT_JUNIT_OUTPUT_NAME.
 import { defineConfig, devices } from '@playwright/test';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 const APP = 'http://127.0.0.1:4173';
+const API = 'http://127.0.0.1:8080';
 const DESIGN = 'http://127.0.0.1:4174';
+// Where the API process writes the accounts it made (tests/e2e/backend.py); outside reports/, which CI keeps.
+process.env.TV_E2E_ACCOUNTS ??= path.join(tmpdir(), `techvault-e2e-${process.pid}.json`);
 
 export default defineConfig({
   testDir: '.',
@@ -26,6 +31,15 @@ export default defineConfig({
   use: { ...devices['Desktop Chrome'], baseURL: APP, trace: 'retain-on-failure' },
   projects: [{ name: 'chromium' }],
   webServer: [
+    {
+      // The real API on a new database (needs TECHVAULT_TEST_DATABASE_URL, as G3 and G6 do); dropped when stopped.
+      command: `uv run --frozen python tests/e2e/backend.py 8080 ${APP} ${process.env.TV_E2E_ACCOUNTS}`,
+      cwd: '../..',
+      url: `${API}/health/live`,
+      reuseExistingServer: false,
+      timeout: 120_000,
+      gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
+    },
     {
       // The built app, served as it ships.
       command:
