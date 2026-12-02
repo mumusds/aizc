@@ -78,3 +78,19 @@ export function useSession(): SessionApi {
   if (!value) throw new Error('useSession needs a SessionProvider');
   return value;
 }
+
+/** The API as a signed-in page calls it: a 401 means the server ended the session, so the sign-in page comes back. */
+export function useApi(): typeof api {
+  const { ended } = useSession();
+  return useCallback(
+    async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> => {
+      try {
+        return await api<T>(method, path, body);
+      } catch (failure) {
+        if (failure instanceof ApiFailure && failure.status === 401) ended();
+        throw failure;
+      }
+    },
+    [ended],
+  ) as typeof api;
+}

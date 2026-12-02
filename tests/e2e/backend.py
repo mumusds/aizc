@@ -22,7 +22,7 @@ from app.config import AppConfig
 from app.main import create_app
 from app.security.passwords import hash_password
 
-ACCOUNTS = ("signin", "account", "throttled")  # one per test file that changes what an account can do
+ACCOUNTS = ("signin", "shell", "account", "throttled")  # one per test file that changes what an account is
 
 
 def add_account(db: LiveDatabase, name: str) -> dict[str, str]:

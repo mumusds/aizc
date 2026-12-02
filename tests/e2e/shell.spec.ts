@@ -22,7 +22,7 @@ for (const [browser, first, second, firstLocale, secondLocale] of [
     test('opens in its language and switches both ways in place', async ({ page }) => {
       // The shell is the signed-in app. This account's language is its default (users.locale, zh-CN), so an English
       // browser shows English only until sign-in: the shell is checked after it, from the account's language.
-      const { username, password } = account('signin');
+      const { username, password } = account('shell');
       await page.goto('/login');
       await page.locator('input[name="username"]').fill(username);
       await page.locator('input[name="password"]').fill(password);

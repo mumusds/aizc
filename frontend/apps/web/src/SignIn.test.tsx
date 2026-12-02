@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { I18nProvider } from './I18nProvider.tsx';
+import { Providers } from './Providers.tsx';
 import { catalogs } from './i18n.ts';
 import { Root } from './Root.tsx';
-import { SessionProvider, useSession } from './session.tsx';
+import { useSession } from './session.tsx';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
@@ -32,11 +32,9 @@ async function open() {
   const container = document.body.appendChild(document.createElement('div'));
   await act(async () =>
     createRoot(container).render(
-      <I18nProvider initial="zh-CN">
-        <SessionProvider>
-          <Root />
-        </SessionProvider>
-      </I18nProvider>,
+      <Providers locale="zh-CN">
+        <Root />
+      </Providers>,
     ),
   );
   return container;
@@ -109,12 +107,10 @@ test('when the server ends the session, the sign-in page says so', async () => {
   const container = document.body.appendChild(document.createElement('div'));
   await act(async () =>
     createRoot(container).render(
-      <I18nProvider initial="zh-CN">
-        <SessionProvider>
-          <Probe />
-          <Root />
-        </SessionProvider>
-      </I18nProvider>,
+      <Providers locale="zh-CN">
+        <Probe />
+        <Root />
+      </Providers>,
     ),
   );
   assert.equal(container.querySelector('h1')?.textContent, zh['app.full_name']);
