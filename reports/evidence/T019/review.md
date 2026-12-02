@@ -111,7 +111,7 @@
 
 ### 第 5 轮
 
-- 审核的提交：`origin/main...` 第 4 轮的记录提交，重点是 `2872f27..` 那次提交
+- 审核的提交：`origin/main...331e779`，重点是 `2872f27..331e779`
 - 结论：changes_requested；高 0、中 3、低 0；没有后续待办
 - 原始结果：`reports/runtime/codex-review-20261202T075750Z-r5.3m7rwd/review.json`，SHA-256 `707fde5edeedc11381ced1e7b6734994fa2be8bd2973c74183960b98b263a7f5`
 
