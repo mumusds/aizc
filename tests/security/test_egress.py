@@ -817,6 +817,7 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # 204 has no body by definition, so its end is where its headers end, whatever it announces
         (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", ("succeeded", {"status": 204}), b""),
         (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked \r\n\r\n", ("succeeded", {"status": 204}), b""),
         (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
@@ -828,9 +829,9 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         # chunked announced, then cut before the headers' blank line
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"}), None),
     ],
-    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-announcing-chunked",
-         "204-cut", "chunked", "chunked-with-whitespace", "chunked-no-end", "chunked-trailer-cut",
-         "chunked-headers-cut"],
+    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-chunked",
+         "204-chunked-with-whitespace", "204-cut", "chunked", "chunked-with-whitespace", "chunked-no-end",
+         "chunked-trailer-cut", "chunked-headers-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
