@@ -1,7 +1,7 @@
 // design/ holds the baselines (docs/39 §6), part of the contract: they change only through the contract process. A
 // run must neither write them nor delete them.
 import type { FullConfig } from '@playwright/test';
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
 
 export const DESIGN_DIR = path.resolve(import.meta.dirname, '../../design');
@@ -15,22 +15,34 @@ const isLink = (file: string) => {
 };
 
 /**
- * Where a path really is, links followed: the real path of its nearest existing ancestor, then the rest of it. A link
- * whose target does not exist yet is followed too: writing through it would create the target.
+ * Where a path really is, as the file system would reach it: from the root, component by component, every link that
+ * exists followed where it stands (a link's own target read from the real directory it is in, its `..` taken after
+ * the links before them), a link whose target does not exist yet followed too (writing through it creates the
+ * target); past the first component that does not exist, nothing can be a link, so the rest is added as written.
  */
 export function realLocation(target: string, depth = 0): string {
-  let existing = path.resolve(target);
-  const rest: string[] = [];
-  while (!existsSync(existing) && path.dirname(existing) !== existing) {
-    if (isLink(existing) && depth < 40) {
-      // A relative target is read from the directory the link really is in (its parent may itself be a link).
-      const from = realpathSync(path.dirname(existing));
-      return realLocation(path.join(path.resolve(from, readlinkSync(existing)), ...rest), depth + 1);
+  if (depth > 40) throw new Error(`too many links under ${target}`);
+  // Joined as text, not resolved: resolving would fold `link/..` before the link is followed.
+  const whole = path.isAbsolute(target) ? target : `${process.cwd()}${path.sep}${target}`;
+  const parts = whole.split(path.sep).filter(Boolean);
+  let real = path.parse(whole).root;
+  for (const [at, part] of parts.entries()) {
+    if (part === '.') continue;
+    if (part === '..') {
+      real = path.dirname(real);
+      continue;
     }
-    rest.unshift(path.basename(existing));
-    existing = path.dirname(existing);
+    const next = path.join(real, part);
+    if (isLink(next)) {
+      const rest = parts.slice(at + 1);
+      const pointed = readlinkSync(next);
+      const from = path.isAbsolute(pointed) ? pointed : `${real}${path.sep}${pointed}`;
+      return realLocation([from, ...rest].join(path.sep), depth + 1);
+    }
+    if (!existsSync(next)) return path.resolve(next, ...parts.slice(at + 1)); // no links past here: plain folding
+    real = next;
   }
-  return path.join(realpathSync(existing), ...rest);
+  return real;
 }
 
 /** Whether a directory or file the run writes is design/, inside it, or holds it, by where they really are. */

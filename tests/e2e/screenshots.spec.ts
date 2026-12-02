@@ -194,6 +194,12 @@ test('a junit file or results directory in design/ is refused, links followed', 
     );
     // From work/real/deep, ../../design is work/design (read from work/alias it would seem to be outside work).
     expect(writesInDesign([path.join(work, 'alias', 'rel.xml')], design)).toMatch(/overlaps/);
+    // A link through a directory link and back up: current/.. is design/screenshots/.., that is design/ itself, not
+    // work/outer, which folding the text first would give.
+    mkdirSync(path.join(work, 'outer'));
+    symlinkSync(path.join(design, 'screenshots'), path.join(work, 'outer', 'current'));
+    symlinkSync(['current', '..', 'junit.xml'].join(path.sep), path.join(work, 'outer', 'report.xml')); // not folded
+    expect(writesInDesign([path.join(work, 'outer', 'report.xml')], design)).toMatch(/overlaps/);
     expect(
       writesInDesign([path.join(work, 'reports', 'junit.xml'), path.join(work, 'reports', 'results')], design),
     ).toBeNull();
@@ -228,16 +234,21 @@ test('a run given an output directory inside design/ stops as the config loads',
 });
 
 test('a relative junit path is where the run starts from: the report is written there and nowhere else', () => {
-  const run = mkdtempSync(path.join(tmpdir(), 'e2e-run-'));
+  // Both places it could land are folders this test owns: the run's, under reports/runtime, and the same path read
+  // from the config's folder, which must not appear (and is removed if it does).
+  const root = path.dirname(DESIGN_DIR);
+  const run = mkdtempSync(path.join(root, 'reports', 'runtime', 'e2e-relative-'));
+  const relative = path.relative(root, path.join(run, 'report', 'junit.xml'));
+  const misplaced = path.join(root, 'tests', 'e2e', 'reports');
+  expect(existsSync(misplaced)).toBe(false);
   try {
-    const root = path.dirname(DESIGN_DIR);
-    const relative = path.relative(root, path.join(run, 'report', 'junit.xml'));
     const child = childRun([], { TV_E2E_RUN: run, PLAYWRIGHT_JUNIT_OUTPUT_NAME: relative });
     expect(child.status, child.stdout + child.stderr).toBe(0);
     expect(existsSync(path.join(run, 'report', 'junit.xml'))).toBe(true);
-    expect(existsSync(path.resolve(root, 'tests/e2e', relative))).toBe(false); // not read from the config's folder
+    expect(existsSync(misplaced)).toBe(false);
   } finally {
     rmSync(run, { recursive: true, force: true });
+    rmSync(misplaced, { recursive: true, force: true });
   }
 });
 
