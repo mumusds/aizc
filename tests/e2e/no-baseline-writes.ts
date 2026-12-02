@@ -18,12 +18,12 @@ export default function noBaselineWrites(config: FullConfig) {
 }
 
 /**
- * Playwright empties the output directory before anything else runs, global setup included, so an `--output` (`-o`)
- * that is design/, inside it, or holds it is refused as the config loads: the message, or null when the run may go.
+ * Playwright empties the output directory before anything else runs, global setup included, so an `--output` that
+ * is design/, inside it, or holds it is refused as the config loads: the message, or null when the run may go.
  */
 export function outputInDesign(argv: readonly string[], design = DESIGN_DIR): string | null {
   for (const [at, arg] of argv.entries()) {
-    const value = /^--output=(.+)$/.exec(arg)?.[1] ?? (arg === '--output' || arg === '-o' ? argv[at + 1] : undefined);
+    const value = /^--output=(.+)$/.exec(arg)?.[1] ?? (arg === '--output' ? argv[at + 1] : undefined);
     if (value === undefined) continue;
     const output = path.resolve(value);
     const inside = (dir: string, of: string) => dir === of || dir.startsWith(of + path.sep);
