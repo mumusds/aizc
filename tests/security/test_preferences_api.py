@@ -109,6 +109,21 @@ def test_the_language_is_the_users_and_the_rest_stays_in_its_workspace(
     assert [(owner.workspace_id, owner.user_id)] == [row for row in rows if owner.workspace_id in row]
 
 
+def test_another_members_preferences_in_the_same_workspace_are_not_read_as_mine(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    owner, colleague = make_account(), make_account()
+    with live_db.admin() as su:  # the colleague saved preferences in the owner's workspace; the owner saved none
+        su.execute("INSERT INTO memberships VALUES (%s, %s, 'member')", (owner.workspace_id, colleague.user_id))
+        su.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, auto_encrypt_weak, timezone)"
+            " VALUES (%s, %s, 'prompt', %s)",
+            (owner.workspace_id, colleague.user_id, "Europe/Berlin"),
+        )
+    page, _ = signed_in(app, owner)
+    assert contract.check("getPreferences", page.get(PATH)) == FACTORY
+
+
 @pytest.mark.parametrize(
     ("body", "field"),
     [
