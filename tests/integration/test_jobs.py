@@ -5,6 +5,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -460,7 +461,23 @@ def an_async_generator_write(conn: jobs.Writes) -> object:
     return rows()
 
 
-@pytest.mark.parametrize("write", [an_async_write, a_generator_write, an_async_generator_write])
+def a_context_manager_write(conn: jobs.Writes) -> object:
+    @contextmanager
+    def rows() -> Iterator[None]:
+        jobs.enqueue(conn, conn_workspace(conn), "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="never")
+        yield
+
+    return rows()
+
+
+def a_value_returning_write(conn: jobs.Writes) -> object:
+    return "a write-back that returns something has a different shape than the transition expects"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [an_async_write, a_generator_write, an_async_generator_write, a_context_manager_write, a_value_returning_write],
+)
 @pytest.mark.parametrize("name", ["complete", "block"])
 def test_a_write_back_whose_body_would_not_run_is_refused(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str, write: jobs.WriteBack
@@ -518,6 +535,25 @@ def test_a_write_back_that_ends_the_transaction_by_statement_does_not_record_the
     assert row(live_db, job_id)["state"] == "running"  # the job runs again after its lease
     # A COMMIT by statement keeps what it committed (the module's known limit); a ROLLBACK leaves nothing.
     assert count_key(live_db, key) == (1 if statement == "COMMIT" else 0)
+
+
+def test_an_early_commit_on_the_last_attempt_ends_the_job_failed_and_keeps_what_it_committed(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    (job_id,) = queue(engine, workspace, max_attempts=1)
+    job = taken(engine, workspace)
+
+    def commits_early(conn: jobs.Writes) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="child-last")
+        conn.execute(text("COMMIT"))
+
+    with pytest.raises(TypeError):
+        jobs.complete(engine, job, commits_early)
+    expire(live_db, job_id)
+    assert jobs.reap(engine, workspace) == [job_id]
+    assert row(live_db, job_id)["state"] == "failed"  # no attempts left: an explicit retry is needed
+    with live_db.admin() as su:
+        assert su.execute("SELECT state FROM jobs WHERE dedupe_key = 'child-last'").fetchone() == ("queued",)
 
 
 TRANSITIONS: dict[str, Callable[[Engine, jobs.Claimed], object]] = {
@@ -673,11 +709,10 @@ def test_completion_commits_the_handlers_writes_with_success_or_not_at_all(
     with live_db.admin() as su:
         assert su.execute("SELECT count(*) FROM jobs WHERE dedupe_key = 'next'").fetchone() == (0,)
 
-    jobs.complete(
-        engine,
-        job,
-        lambda conn: jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="next"),
-    )
+    def next_stage_only(conn: jobs.Writes) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="next")
+
+    jobs.complete(engine, job, next_stage_only)
     stored = row(live_db, job.id)
     assert (stored["state"], stored["lease_token"], stored["lease_expires_at"]) == ("succeeded", None, None)
     with live_db.admin() as su:
