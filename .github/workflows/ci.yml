@@ -1,7 +1,7 @@
 # 门禁 CI（T062、T032，docs/40 第 7 节，ADR-017、ADR-018）。
 # 第一步是规格验证（G0：docs、reference、design 三档），规格作业里还核对改合同必须写 ADR；授权核验是随后的独立作业，规格作业失败也运行；其余作业等两者通过。
 # 门禁由 scripts/run_gates.py 按 quality/gates.json 执行与判定，原始结果作为构件保存 30 天。
-# prototype 档要浏览器、约 6 分钟，留在开发虚拟机与发布前跑；G4、G5、G7、G8、G9 的测试目录建起来以后再接进来。
+# prototype 档要浏览器、约 6 分钟，留在开发虚拟机与发布前跑；G4（真实浏览器 E2E，T061 建立）在 e2e 作业；G5、G7、G8、G9 的测试目录建起来以后再接进来。
 # 第三方 Action 固定到提交号，版本发布满两周（与 uv 的 exclude-newer 同一原则）。
 name: ci
 
@@ -107,6 +107,38 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gates-app
+          path: reports/runtime/
+          retention-days: 30
+          if-no-files-found: warn
+
+  e2e:
+    name: G4 真实浏览器 E2E
+    needs: [spec, authority]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # 截图比对（docs/39 第 9 节，差异不超过 2%）：基准图是用 Noto CJK（含各字重）、Inter 与 JetBrains Mono 渲染的，
+      # 缺这些字体时中文落到别的字体上，差异远超阈值。浏览器用锁文件里 @playwright/test 那一版自带的 Chromium。
+      - name: 字体与浏览器
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-cjk-extra fonts-inter fonts-jetbrains-mono
+          node_modules/.bin/playwright install --with-deps chromium
+      - name: G4
+        run: python3 scripts/run_gates.py --gates G4 --run-id ci-g4
+      - name: 保存门禁原始结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-e2e
           path: reports/runtime/
           retention-days: 30
           if-no-files-found: warn
