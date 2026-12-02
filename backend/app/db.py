@@ -52,6 +52,9 @@ def create_db_engine(
         hide_parameters=True,
         # The reset listener below replaces the default rollback-on-return with a fuller reset.
         pool_reset_on_return=None,
+        # Whatever the server's or role's default: code that reads again after a lock or a lost race (jobs, the
+        # idempotency layer) must see what others committed meanwhile. psycopg applies it in each BEGIN.
+        isolation_level="READ COMMITTED",
     )
     event.listen(engine, "reset", _reset_session_state)
     if check_runtime_role:

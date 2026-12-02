@@ -9,7 +9,9 @@ import secrets
 import threading
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
@@ -36,6 +38,8 @@ class Reminder(BaseModel):
 
     content: str
     timezone: str = "Asia/Shanghai"
+    remind_at: datetime = datetime(2030, 1, 1, tzinfo=UTC)
+    about: uuid.UUID | None = None  # dates and ids: the body is hashed in JSON mode
 
 
 class Import(BaseModel):
@@ -67,16 +71,16 @@ def idempotency_app(config: AppConfig) -> FastAPI:
                 text(
                     """INSERT INTO reminders(workspace_id, user_id, content, remind_at, timezone, parse_method,
                                              idempotency_key, payload_hash)
-                       VALUES (:ws, :user, :content, now() + interval '1 day', :tz, 'explicit', :key, :hash)
+                       VALUES (:ws, :user, :content, :at, :tz, 'explicit', :key, :hash)
                        RETURNING id"""
                 ),
                 {"ws": p.workspace_id, "user": p.user_id, "content": body.content, "tz": body.timezone}
-                | {"key": key, "hash": digest},
+                | {"at": body.remind_at, "key": key, "hash": digest},
             ).scalar_one()
             return new
 
         made = idempotency.create_once(
-            ctx.conn, idempotency.REMINDER, workspace_id=p.workspace_id, key=key, body=body.model_dump(), create=create
+            ctx.conn, idempotency.REMINDER, workspace_id=p.workspace_id, key=key, body=body, create=create
         )
         return {"id": str(made.id), "replayed": made.replayed}
 
@@ -101,7 +105,7 @@ def idempotency_app(config: AppConfig) -> FastAPI:
             return new
 
         made = idempotency.create_once(
-            ctx.conn, idempotency.IMPORT, workspace_id=p.workspace_id, key=key, body=body.model_dump(), create=create
+            ctx.conn, idempotency.IMPORT, workspace_id=p.workspace_id, key=key, body=body, create=create
         )
         return {"id": str(made.id), "replayed": made.replayed}
 
@@ -114,6 +118,8 @@ def idempotency_app(config: AppConfig) -> FastAPI:
         p = ctx.principal
 
         def create(digest: str) -> uuid.UUID:  # two rows: the secret's resource, then the item
+            if (hold := getattr(app.state, "before_insert", None)) is not None:
+                hold()  # a test lines up two creations that both found no record
             resource = ctx.conn.execute(
                 text(
                     """INSERT INTO resources(workspace_id, type, title, source_kind, ai_policy)
@@ -139,7 +145,7 @@ def idempotency_app(config: AppConfig) -> FastAPI:
             workspace_id=p.workspace_id,
             owner_id=p.user_id,
             key=key,
-            body=body.model_dump(),
+            body=body,
             create=create,
         )
         return {"id": str(made.id), "replayed": made.replayed}
@@ -150,6 +156,20 @@ def idempotency_app(config: AppConfig) -> FastAPI:
 @pytest.fixture
 def app(live_config: AppConfig) -> Iterator[FastAPI]:
     built = idempotency_app(live_config)
+    yield built
+    built.state.engine.dispose()
+
+
+def repeatable_read_by_default(url: str) -> str:
+    joiner = "&" if urlsplit(url).query else "?"
+    return f"{url}{joiner}options=-c%20default_transaction_isolation%3Drepeatable%5C%20read"
+
+
+@pytest.fixture
+def rr_app(live_db: LiveDatabase, live_config: AppConfig) -> Iterator[FastAPI]:
+    """The same routes on a server whose sessions default to REPEATABLE READ."""
+    url = repeatable_read_by_default(live_db.app_url)
+    built = idempotency_app(live_config.model_copy(update={"database_url": url}))
     yield built
     built.state.engine.dispose()
 
@@ -206,6 +226,20 @@ def test_the_same_key_and_body_create_once_and_return_the_same_record(
     assert first.status_code == again.status_code == defaulted.status_code == 200
     assert first.json() == {"id": first.json()["id"], "replayed": False}
     assert again.json() == defaulted.json() == {"id": first.json()["id"], "replayed": True}
+    assert count(live_db, "reminders", account.workspace_id) == 1
+
+
+def test_dates_and_ids_in_the_body_replay_and_conflict_like_any_field(
+    app: FastAPI, live_db: LiveDatabase, make_account: Any
+) -> None:
+    account = make_account()
+    client, headers = signed_in(app, account)
+    body = {"content": "call", "remind_at": "2031-05-06T07:08:09+08:00", "about": str(uuid.uuid4())}
+    first = post(client, headers, "/__test__/reminders", "k-8", body)
+    again = post(client, headers, "/__test__/reminders", "k-8", dict(reversed(body.items())))
+    other = post(client, headers, "/__test__/reminders", "k-8", {**body, "about": str(uuid.uuid4())})
+    assert first.status_code == again.status_code == 200 and other.status_code == 409
+    assert again.json() == {"id": first.json()["id"], "replayed": True}
     assert count(live_db, "reminders", account.workspace_id) == 1
 
 
@@ -308,30 +342,58 @@ def test_a_key_sent_twice_or_not_at_all_is_refused(app: FastAPI, live_db: LiveDa
 
 @pytest.mark.parametrize("same_body", [True, False])
 def test_concurrent_requests_with_one_key(
-    app: FastAPI, live_db: LiveDatabase, make_account: Any, same_body: bool
+    rr_app: FastAPI, live_db: LiveDatabase, make_account: Any, same_body: bool
 ) -> None:
-    account = make_account()
+    owner = make_account()
+    vault_key(live_db, owner)
+    both_found_nothing = threading.Barrier(2, timeout=10)
+    rr_app.state.before_insert = both_found_nothing.wait  # neither inserts before both looked
     results: list[Any] = []
-    start = threading.Barrier(2)
 
-    def send(content: str) -> None:
-        client, headers = signed_in(app, account)
-        start.wait()
-        results.append(post(client, headers, "/__test__/reminders", "k-race", {"content": content}))
+    def send(ciphertext: str) -> None:
+        client, headers = signed_in(rr_app, owner)
+        results.append(post(client, headers, "/__test__/vault-items", "vault-race", {"ciphertext": ciphertext}))
 
-    contents = ("call", "call") if same_body else ("call", "write")
-    senders = [threading.Thread(target=send, args=(content,)) for content in contents]
+    bodies = ("aa" * 17, "aa" * 17) if same_body else ("aa" * 17, "bb" * 17)
+    senders = [threading.Thread(target=send, args=(body,)) for body in bodies]
     for sender in senders:
         sender.start()
     for sender in senders:
         sender.join(20)
-    assert count(live_db, "reminders", account.workspace_id) == 1
+    assert not both_found_nothing.broken
     statuses = sorted(response.status_code for response in results)
     if same_body:
         assert statuses == [200, 200]
         assert len({response.json()["id"] for response in results}) == 1
+        assert sorted(response.json()["replayed"] for response in results) == [False, True]
     else:
         assert statuses == [200, 409]
+    assert count(live_db, "vault_items", owner.workspace_id) == 1
+    assert count(live_db, "resources", owner.workspace_id) == 1  # the loser's resource went with its savepoint
+
+
+def test_every_engine_reads_committed_whatever_the_servers_default(rr_app: FastAPI, live_db: LiveDatabase) -> None:
+    with psycopg.connect(repeatable_read_by_default(live_db.app_url)) as raw:
+        assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)  # the default took
+    for _ in range(2):  # a fresh connection, then the same one after the pool's reset
+        with rr_app.state.engine.begin() as conn:
+            assert conn.execute(text("SHOW transaction_isolation")).scalar_one() == "read committed"
+
+
+def test_create_once_refuses_a_transaction_that_could_not_see_the_winner(rr_app: FastAPI, make_account: Any) -> None:
+    account = make_account()
+    engine = rr_app.state.engine
+    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
+        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+        with pytest.raises(RuntimeError, match="READ COMMITTED"):
+            idempotency.create_once(
+                conn,
+                idempotency.REMINDER,
+                workspace_id=account.workspace_id,
+                key="k-rr",
+                body=Reminder(content="call"),
+                create=lambda digest: pytest.fail("not created"),
+            )
 
 
 def test_each_operations_constraint_is_the_unique_key_in_the_schema(live_db: LiveDatabase) -> None:
@@ -360,7 +422,7 @@ def test_a_replay_keeps_its_record_from_being_deleted_until_it_commits(
             idempotency.REMINDER,
             workspace_id=account.workspace_id,
             key="k-7",
-            body={"content": "call", "timezone": "Asia/Shanghai"},
+            body=Reminder(content="call"),
             create=lambda digest: pytest.fail("a replay creates nothing"),
         )
         assert (str(replay.id), replay.replayed) == (first.json()["id"], True)
@@ -380,6 +442,6 @@ def test_an_owner_is_given_exactly_for_the_operations_scoped_by_owner(
             workspace_id=uuid.uuid4(),
             owner_id=owner,
             key="k",
-            body={},
+            body=Reminder(content="x"),
             create=lambda digest: pytest.fail("not created"),
         )

@@ -8,14 +8,15 @@ import sessions, per workspace and owner for vault items. Within that scope:
 - one key used by two operations creates a record in each, since each has its own table;
 - a deleted record frees its key.
 
-The normalised body is the JSON of what the operation validated, with keys sorted and no insignificant whitespace,
-hashed with SHA-256 (as validation/reference.py's IdempotencyStore does): the same fields in another order are the
-same body. Each operation passes the body as its request model dumps it, so two spellings the model reads the same
-(an omitted field and its default) are the same body too.
+The normalised body is the operation's validated request model in JSON mode (dates and ids as strings), with keys
+sorted and no insignificant whitespace, hashed with SHA-256 (as validation/reference.py's IdempotencyStore does): the
+same fields in another order are the same body, and so are two spellings the model reads the same (an omitted field
+and its default).
 
 Concurrent requests with one key: whichever creates first wins; the other waits on the unique constraint, then finds
 the winner's record (the same body replays it, another body is 409). A creation runs under a savepoint, so the loser
-leaves nothing behind, however many rows its creation wrote.
+leaves nothing behind, however many rows its creation wrote. Finding the winner needs READ COMMITTED, which every
+engine sets (app.db); create_once refuses any other isolation.
 """
 
 import hashlib
@@ -26,6 +27,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import Request
+from pydantic import BaseModel
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
@@ -81,7 +83,7 @@ def create_once(
     *,
     workspace_id: UUID,
     key: str,
-    body: Mapping[str, Any],
+    body: BaseModel,
     create: Callable[[str], UUID],
     owner_id: UUID | None = None,
 ) -> Created:
@@ -92,13 +94,18 @@ def create_once(
     """
     if operation.per_owner != (owner_id is not None):
         raise ValueError(f"{operation.table}: owner_id is {'required' if operation.per_owner else 'not used'}")
-    digest = payload_hash(body)
-    for _ in range(TRIES):
+    isolation = conn.execute(text("SHOW transaction_isolation")).scalar_one()
+    if isolation != "read committed":
+        raise RuntimeError(f"create_once needs READ COMMITTED, not {isolation}: it must see a winner that committed")
+    digest = payload_hash(body.model_dump(mode="json"))
+    for attempt in range(TRIES + 1):  # each lost race is followed by a look, the last one too
         found = _existing(conn, operation, workspace_id, owner_id, key)
         if found is not None:
             if found.payload_hash != digest:
                 raise ApiError("idempotency_conflict")
             return Created(found.id, replayed=True)
+        if attempt == TRIES:
+            break
         try:
             with conn.begin_nested():  # a lost race rolls back this creation only
                 return Created(create(digest), replayed=False)
