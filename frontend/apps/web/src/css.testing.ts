@@ -97,6 +97,23 @@ export const sheets = readdirSync(SOURCE, { recursive: true, encoding: 'utf8' })
 
 export const rules: Rule[] = sheets.flatMap(({ file, css }) => rulesOf(css, file));
 
-const tokensCss = readFileSync(path.join(ROOT, 'design/tokens.css'), 'utf8');
+export const TOKENS = 'design/tokens.css';
+export const tokensCss = readFileSync(path.join(ROOT, TOKENS), 'utf8');
 /** The names design/tokens.css defines. */
 export const tokenNames = new Set([...tokensCss.matchAll(/--([\w-]+):/g)].map((match) => match[1] ?? ''));
+
+const declared = (block: string) =>
+  Object.fromEntries(
+    [...block.matchAll(/--([\w-]+):\s*([^;]+);/g)].map((match) => [match[1] ?? '', match[2]?.trim() ?? '']),
+  );
+const block = (start: string, end: string) => {
+  const from = tokensCss.indexOf(start);
+  if (from < 0) throw new Error(`${TOKENS} has no ${start}`);
+  return tokensCss.slice(from + start.length, tokensCss.indexOf(end, from + start.length));
+};
+/** The tokens of each block of design/tokens.css: the light theme with the constants, and the two dark ones. */
+export const tokenBlocks = {
+  light: declared(block(':root {', '\n}')),
+  darkBySystem: declared(block(':root:not([data-theme="light"]) {', '\n  }')),
+  darkByChoice: declared(block(':root[data-theme="dark"] {', '\n}')),
+};

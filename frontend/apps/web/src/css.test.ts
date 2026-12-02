@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
+import { cascade, last } from './contrast.testing.ts';
 import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
@@ -33,7 +34,8 @@ const COLOURLESS = new Set([
 const SCALED =
   /^((padding|margin|inset)(-[a-z-]+)?|(row-|column-)?gap|font(-size)?|border(-[a-z-]+)?-radius|letter-spacing|text-indent)$/;
 const TIMED = /^(transition|animation)(-[a-z-]+)?$/;
-const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(px|rem|em|pt|pc|cm|mm|in|vh|vw|vmin|vmax|ch|ex|lh)\b/i;
+// Any number with a unit (px, rem, dvh, cqi …): only tokens, 0, auto and percentages are allowed here.
+const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(e[+-]?\d+)?[a-z]+\b/i;
 const OWN_TIME = /(^|[\s(,])(\d*\.)?\d+m?s\b/i;
 
 function problems(sheet: Rule[]): string[] {
@@ -73,6 +75,8 @@ test('the check sees through custom properties, logical properties and a last de
     '.a { border-left: 3px solid #1f3a6e; }',
     '.a { transition: opacity 120ms; }',
     '.a { --pause: 0.2s; }',
+    '.field { padding: 2dvh; }',
+    '.field { margin: 1cqi 0; }',
   ]) {
     assert.notDeepEqual(sample(css), [], css);
   }
@@ -144,5 +148,20 @@ test('keyboard focus is visible everywhere, and motion stops when the system ask
         );
       }
     }
+  }
+});
+
+test('a button answers the pointer: hovering changes how it looks, the primary one too (as in the prototype)', () => {
+  const entries = cascade(rules).filter(({ context }) => context === '');
+  const of = (selector: string) => entries.find((entry) => entry.selector === selector);
+  const look = (selector: string) => {
+    const entry = of(selector);
+    return JSON.stringify(
+      ['background', 'background-color', 'color', 'border-color', 'filter'].map((p) => entry && last(entry, p)),
+    );
+  };
+  for (const button of ['.btn', '.btn--primary']) {
+    assert.ok(of(`${button}:hover`), `${button} has no hover state`);
+    assert.notEqual(look(`${button}:hover`), look(button), `${button} looks the same under the pointer`);
   }
 });
