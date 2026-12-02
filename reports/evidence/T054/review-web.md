@@ -98,3 +98,19 @@
 变异检验（受测提交 `2d839da`）：36 处，不改入变异时退出码 0、16 个用例通过；36 处都抓到。日志 `reports/runtime/mutants-20261202T171545Z-t054b-r5/mutants.log`，SHA-256 `27c4509191c08bb31a9a40912f15b687d5d66523dcb3ede374a838e9c065247d`。
 
 高、中级条数：6、4、3、2、2。
+
+## 第 2 片第 6 轮
+
+- 审核的提交：`origin/main...7168c6a`
+- 结论：changes_requested；高 0、中 2、低 1；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T171720Z-r6.EwYYoK/review.json`，SHA-256 `f5a33b4e484366a7b99998675ef772bba6bf12d3980e7269b867a2ddb0068eb1`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`038fabf`） |
+|---|---|---|---|---|
+| R6-01 | 中 | 消息对象里的 `defaultMessage`（`intl.formatMessage({ id, defaultMessage: 'Save draft' })`）漏检 | 成立 | 对象属性 `defaultMessage` 与 JSX 属性同样检查；用例：带默认文案拒绝、只给目录键放行 |
+| R6-02 | 中 | 无插值的模板 `type={`submit`}` 漏检；条件里的 `'submit'`（`(on && 'submit') ? 'hidden' : 'text'`）被误认成取值 | 成立 | 生成 `type` 可能取值的位置：表达式本身、条件表达式的两个结果、逻辑表达式的两边，嵌套三层，不含条件本身；无插值模板按它的字符串算。用例覆盖这两种与嵌套的结果 |
+| R6-03 | 低 | `window.console.warn('切换失败')` 的中文日志被拦 | 成立 | `window.console`、`globalThis.console` 的调用也算日志 |
+
+变异检验（受测提交 `038fabf`）：38 处，不改入变异时退出码 0、16 个用例通过；38 处都抓到。日志 `reports/runtime/mutants-20261202T172456Z-t054b-r6/mutants.log`，SHA-256 `cba4708527de0d6b678d5655746d38c6802d989a3dcbcd21222ece34d06c7c61`。
+
+高、中级条数：6、4、3、2、2、2。第 5、6 轮都是 2 条（连续两轮不减少），按规则停审；对本轮的修复做收口复核。这几轮的意见都是静态规则的覆盖面：lint 认得出写在源码里的文案，认不出经变量、函数或运行时拼出来的文案，这是 lint 的固有边界（合同里已写明）；收口复核再出同类意见时按停审以后的做法写成已知边界。
