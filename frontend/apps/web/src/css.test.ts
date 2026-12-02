@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { test } from 'node:test';
 import { brightness, cascade, last } from './contrast.testing.ts';
-import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
+import { plain, type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
 // Widths, offsets and mix percentages are not colours: what is left is the words.
@@ -121,14 +121,14 @@ test('every token a style names exists in design/tokens.css or is defined by the
 test('keyboard focus is visible everywhere, and motion stops when the system asks for less', () => {
   const ui = rules.filter(({ file }) => file === path.join('ui', 'ui.css'));
   const focus = ui.find(({ selector, context }) => selector === ':focus-visible' && context === '');
-  assert.deepEqual(focus?.declarations, [
+  assert.deepEqual(plain(focus?.declarations), [
     { property: 'outline', value: '2px solid var(--focus)' },
     { property: 'outline-offset', value: '2px' },
   ]);
   const calm = ui.find(({ context }) => context === '@media (prefers-reduced-motion: reduce)');
   assert.ok(calm);
   assert.match(calm.selector.replace(/\s+/g, ' '), /^\*, \*::before, \*::after$/);
-  assert.deepEqual(calm.declarations, [
+  assert.deepEqual(plain(calm.declarations), [
     { property: 'transition', value: 'none !important' },
     { property: 'animation', value: 'none !important' },
   ]);

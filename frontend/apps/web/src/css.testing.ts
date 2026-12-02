@@ -9,6 +9,8 @@ const SOURCE = path.join(ROOT, 'frontend/apps/web/src');
 export interface Declaration {
   property: string;
   value: string;
+  /** Where it ends in its sheet: the source order, which the cascade needs (nested rules are reported inner first). */
+  at?: number;
 }
 export interface Rule {
   file: string;
@@ -23,10 +25,10 @@ interface Frame {
   declarations: Declaration[];
 }
 
-const declaration = (text: string): Declaration | null => {
+const declaration = (text: string, at: number): Declaration | null => {
   const colon = text.indexOf(':');
   if (colon < 0) return null;
-  return { property: text.slice(0, colon).trim().toLowerCase(), value: text.slice(colon + 1).trim() };
+  return { property: text.slice(0, colon).trim().toLowerCase(), value: text.slice(colon + 1).trim(), at };
 };
 const nest = (parent: string | null, own: string) =>
   parent === null
@@ -55,7 +57,7 @@ export function rulesOf(css: string, file = ''): Rule[] {
       buffer += text.slice(at, end + 1);
       at = end;
     } else if (char === ';') {
-      const found = frame.selector === null ? null : declaration(buffer);
+      const found = frame.selector === null ? null : declaration(buffer, at);
       if (found) frame.declarations.push(found);
       buffer = '';
     } else if (char === '{') {
@@ -70,7 +72,7 @@ export function rulesOf(css: string, file = ''): Rule[] {
       buffer = '';
     } else if (char === '}') {
       if (stack.length === 1) throw new Error(`${file}: a brace at ${at} closes nothing`);
-      const found = frame.selector === null ? null : declaration(buffer);
+      const found = frame.selector === null ? null : declaration(buffer, at);
       if (found) frame.declarations.push(found);
       buffer = '';
       stack.pop();
@@ -96,6 +98,10 @@ export const sheets = readdirSync(SOURCE, { recursive: true, encoding: 'utf8' })
   .map((file) => ({ file, css: readFileSync(path.join(SOURCE, file), 'utf8') }));
 
 export const rules: Rule[] = sheets.flatMap(({ file, css }) => rulesOf(css, file));
+
+/** Declarations without their places, to compare with what a test expects. */
+export const plain = (declarations: Declaration[] | undefined) =>
+  declarations?.map(({ property, value }) => ({ property, value }));
 
 export const TOKENS = 'design/tokens.css';
 export const tokensCss = readFileSync(path.join(ROOT, TOKENS), 'utf8');

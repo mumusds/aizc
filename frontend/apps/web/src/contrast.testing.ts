@@ -32,23 +32,40 @@ export function splitTop(value: string, separator: ',' | ' '): string[] {
   return parts.map((part) => part.trim()).filter(Boolean);
 }
 
-/** One entry per selector (a group `a, b` gives two) and context; inside an at-rule, the selector's rules outside it apply first. */
+/**
+ * One entry per selector (a group `a, b` gives two) and context. An entry inside an at-rule also holds the selector's
+ * declarations outside it, wherever they are written: in the cascade they apply in their order, before or after.
+ */
 export function cascade(sheet: Rule[]): Entry[] {
-  const entries = new Map<string, Entry>();
-  let order = 0;
+  const own = new Map<string, Entry>();
+  // Source order across the sheets: the sheet's place, then the declaration's place in it (a rule nested in another is
+  // reported before the one around it closes, but its declarations keep their place in the text).
+  const files = [...new Set(sheet.map((rule) => rule.file))];
+  let read = 0;
   for (const rule of sheet) {
     for (const selector of splitTop(rule.selector, ',')) {
       const key = `${rule.context}\n${selector}`;
-      let entry = entries.get(key);
-      if (!entry) {
-        const outside = rule.context ? (entries.get(`\n${selector}`)?.declarations ?? []) : [];
-        entry = { selector, context: rule.context, declarations: [...outside] };
-        entries.set(key, entry);
-      }
-      entry.declarations.push(...rule.declarations.map((d) => ({ ...d, order: (order += 1) })));
+      const entry = own.get(key) ?? { selector, context: rule.context, declarations: [] };
+      own.set(key, entry);
+      entry.declarations.push(
+        ...rule.declarations.map((d) => ({
+          ...d,
+          order: files.indexOf(rule.file) * 1e9 + (d.at ?? (read += 1)),
+        })),
+      );
     }
   }
-  return [...entries.values()];
+  for (const entry of own.values()) entry.declarations.sort((a, b) => a.order - b.order);
+  return [...own.values()].map((entry) =>
+    entry.context
+      ? {
+          ...entry,
+          declarations: [...(own.get(`\n${entry.selector}`)?.declarations ?? []), ...entry.declarations].sort(
+            (a, b) => a.order - b.order,
+          ),
+        }
+      : entry,
+  );
 }
 
 export const last = (entry: Entry, ...properties: string[]) =>
@@ -165,8 +182,20 @@ function compoundOf(selector: string): Set<string> {
 
 /** CSS specificity as one number: ids, then classes, attributes and pseudo-classes, then types and pseudo-elements. */
 function specificity(selector: string): number {
-  const elements = selector.match(/::[\w-]+/g)?.length ?? 0;
-  const plain = selector.replace(/::[\w-]+/g, '');
+  // :where(), with all inside its parentheses however nested, adds nothing; :is(), :not() and :has() count as one
+  // class, as their one-class arguments here do.
+  let opened = '';
+  for (let at = 0; at < selector.length; at++) {
+    if (selector.startsWith(':where(', at)) {
+      let depth = 0;
+      for (at += ':where'.length; at < selector.length; at++) {
+        if (selector[at] === '(') depth++;
+        else if (selector[at] === ')' && --depth === 0) break;
+      }
+    } else opened += selector[at];
+  }
+  const elements = opened.match(/::[\w-]+/g)?.length ?? 0;
+  const plain = opened.replace(/::[\w-]+/g, '');
   const ids = plain.match(/#[\w-]+/g)?.length ?? 0;
   const classes = plain.match(/\.[\w-]+|\[[^\]]*\]|:[\w-]+(\([^)]*\))?/g)?.length ?? 0;
   const types = plain.match(/(^|[\s>+~])[a-z][\w-]*/gi)?.length ?? 0;

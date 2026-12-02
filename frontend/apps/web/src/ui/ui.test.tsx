@@ -12,7 +12,7 @@ import { type InputMode, ModeLabel } from './ModeLabel.tsx';
 import { StatusBar } from './StatusBar.tsx';
 import { Tag } from './Tag.tsx';
 import { MARKED_TYPES, TypeMark } from './TypeMark.tsx';
-import { rules } from '../css.testing.ts';
+import { plain as withoutPlaces, rules } from '../css.testing.ts';
 
 const enums = JSON.parse(readFileSync(new URL('../../../../../contracts/enums.json', import.meta.url), 'utf8')) as {
   input_modes: InputMode[];
@@ -177,9 +177,10 @@ test("the status bar shows each segment's words, its dot only repeating them", a
   for (const dot of bar.querySelectorAll('i')) assert.equal(dot.getAttribute('aria-hidden'), 'true');
   // Below 760px the secondary segments fold away, as in the prototype; what still does not fit is cut, not pushed out.
   const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
-  assert.deepEqual(narrow.find(({ selector }) => selector === '.statusbar__item--secondary')?.declarations, [
-    { property: 'display', value: 'none' },
-  ]);
+  assert.deepEqual(
+    withoutPlaces(narrow.find(({ selector }) => selector === '.statusbar__item--secondary')?.declarations),
+    [{ property: 'display', value: 'none' }],
+  );
   assert.ok(
     rules.some(
       ({ selector, declarations }) =>
