@@ -36,3 +36,14 @@
 变异检验（受测提交 `1d7c18f`）：原有 14 处，改写 2 处，另加 6 处，共 20 处。不改入变异时退出码 0；20 处都抓到。日志 `reports/runtime/mutants-20261202T141225Z-t020a-r1/mutants.log`，SHA-256 `e88e2efb35b81d509ea56f83b7f297c608e1549836279c6d93de3a4592bca9a6`。
 
 高、中级条数：3。
+
+## 第 2 片：幂等层
+
+分支 `agent/t020-idempotency-layer`，叠在第 1 片上（审核时以第 1 片的 `a317bab` 为基点）。交付 `backend/app/idempotency.py`：按操作的唯一约束（保险箱按所有者）查键、比较载荷哈希、同体重放、异体 409、在保存点里创建；以及只在测试里挂载的三条创建路由（提醒、导入、保险箱条目）在真实表上的验收。
+
+开审前的变异检验（受测提交 `e37a497`，测试解释器 Python 3.12.14（uv），PostgreSQL 17 容器 tv-pg17）：
+- 命令：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/integration/test_idempotency.py`
+- 不改入变异：退出码 0。12 处抓到 10 处。日志 `reports/runtime/mutants-20261202T141616Z-t020b/mutants.log`，SHA-256 `732e990f08623f674165324dff471215b2eead2faab8bbc0f4ef619788e37a20`。
+- 没抓到的两处：
+  - 哈希不排序键：路由对请求模型的输出求哈希，字段顺序由模型固定，经路由分不出；`00d464b` 补单元用例，用字面的规范串钉死格式（键在各层排序、无空白、UTF-8 原样），这处变异与“转义非 ASCII”都被它抓到；
+  - 查键时不带所有者条件：近似等价，保险箱的行级安全本来只让所有者看到自己的行，SQL 里的条件是多一层保险。
