@@ -52,6 +52,7 @@ export function openModal(shade: Element, back: HTMLElement | null) {
     watcher = new MutationObserver(settle);
     watcher.observe(document.body, { childList: true, subtree: true, attributeFilter: ['inert'] });
   }
+  closedBack.delete(shade); // open again (React's StrictMode opens, closes and opens each dialog as it first mounts)
   open.push({ shade, back });
   settle();
 }
