@@ -3,7 +3,7 @@
 // them; this one renders the prototype's sign-in page, which changes with nothing, so a failure here is the setup's
 // (fonts, viewport, threshold, paths), not a page's.
 import { expect, test } from '@playwright/test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { DESIGN } from './playwright.config.ts';
 
 interface Page {
@@ -56,3 +56,15 @@ for (const [share, passes] of [
     else await expect(comparison).rejects.toThrow(/pixels \(ratio [\d.]+ of all image pixels\) are different/);
   });
 }
+
+test('a page with no baseline fails, and no baseline is written for it', async ({ page }) => {
+  const [width, height] = auth?.viewport ?? [0, 0];
+  await page.setViewportSize({ width, height });
+  await page.goto(`${DESIGN}/${auth?.file}?theme=light&lang=zh&fresh=1#${auth?.route}`);
+  await expect(page.locator('form')).toBeVisible();
+  const missing = new URL('../../design/screenshots/light/no-such-page.png', import.meta.url);
+  await expect(expect(page).toHaveScreenshot(['light', 'no-such-page.png'], { timeout: 2_000 })).rejects.toThrow(
+    /snapshot doesn't exist/,
+  );
+  expect(existsSync(missing)).toBe(false);
+});
