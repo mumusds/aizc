@@ -5,8 +5,10 @@ Their handlers wait on files in a gate directory, so each test decides when an a
 """
 
 import contextlib
+import fcntl
 import os
 import random
+import select
 import signal
 import socket
 import subprocess
@@ -298,11 +300,53 @@ def test_a_handler_stuck_in_native_code_holding_the_gil_is_killed_by_the_watchdo
 ) -> None:
     job_id = put(engine, workspace, "hold_gil")  # no Python thread runs while it does
     with running(live_db, gates, lease=1, step=1) as proc:
-        limit = worker.job_bound(timedelta(seconds=1), timedelta(seconds=1)) + 8
+        limit = 1 + 2 * worker.CONNECT_TIMEOUT + 8  # step time, the watchdog's margin, slack
         assert proc.proc.wait(timeout=limit) == -signal.SIGKILL
         assert proc.logged("worker watchdog:")
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
+
+
+def test_a_handler_back_from_native_code_after_its_step_time_writes_nothing_back(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    job_id = put(engine, workspace, "hold_gil_briefly")  # holds the GIL past its 1 s step, then succeeds
+    with running(live_db, gates, lease=6, step=1) as proc:
+        wait_for(lambda: proc.logged("past its step time") or proc.proc.poll() is not None, "the handler to return")
+        time.sleep(1)  # time for a write-back, were there one
+        assert marks(live_db, workspace) == []
+        assert state_of(live_db, job_id)[0] == "running"
+
+
+@pytest.mark.parametrize("stderr", ["full", "closed"])
+def test_the_watchdog_kills_even_when_stderr_is_blocked_or_gone(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path, stderr: str
+) -> None:
+    put(engine, workspace, "hold_gil")
+    read_end, write_end = os.pipe()
+    env = {**os.environ, "TECHVAULT_TEST_WORKER_URL": live_db.app_url}
+    proc = subprocess.Popen([sys.executable, str(LAUNCH), "1", "1", str(gates)], stderr=write_end, env=env)
+    try:
+        seen = b""
+        while b"worker started" not in seen:
+            assert select.select([read_end], [], [], 15)[0], "no start-up line"
+            seen += os.read(read_end, 65536)
+        while select.select([read_end], [], [], 0.3)[0]:  # drain what is left
+            seen += os.read(read_end, 65536)
+        if stderr == "full":
+            capacity = fcntl.fcntl(write_end, fcntl.F_GETPIPE_SZ)
+            assert os.write(write_end, b"x" * capacity) == capacity  # nobody reads it any more
+        else:
+            os.close(read_end)
+            read_end = -1
+        assert proc.wait(timeout=1 + 2 * worker.CONNECT_TIMEOUT + 8) == -signal.SIGKILL
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(write_end)
+        if read_end != -1:
+            os.close(read_end)
 
 
 class Freezer:
@@ -640,6 +684,77 @@ def test_a_claim_whose_reply_came_late_is_renewed_before_the_handler_starts(
 
     worker.run_job(engine, job, worker.Handler(look), lease, claimed_at - 1.5)  # its first renewal was due already
     assert seen and seen[0] > job.lease_expires_at  # renewed before the handler started
+
+
+def test_a_late_claim_whose_renewal_is_not_confirmed_does_not_start_the_handler(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(engine, workspace, "finish")
+    lease = timedelta(seconds=3)
+    job, claimed_at = claim_one(engine, workspace, lease)
+
+    def unreachable(*_: object, **__: object) -> None:
+        raise OperationalError("renew", {}, ConnectionError("the connection broke"))
+
+    monkeypatch.setattr(jobs, "renew", unreachable)
+    called: list[bool] = []
+
+    def record(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        called.append(True)
+        return worker.Done()
+
+    worker.run_job(engine, job, worker.Handler(record), lease, claimed_at - 1.5)  # the local lease still has time
+    assert called == []
+
+
+def test_failed_renewals_stay_a_third_of_the_lease_apart(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(engine, workspace, "finish")
+    attempts: list[float] = []
+
+    def unreachable(*_: object, **__: object) -> None:
+        attempts.append(time.monotonic())
+        raise OperationalError("renew", {}, ConnectionError("refused at once"))
+
+    monkeypatch.setattr(jobs, "renew", unreachable)
+
+    def until_lost(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        return worker.Retry("x") if lost.wait(5) else worker.Done()
+
+    run_one(engine, workspace, worker.Handler(until_lost), timedelta(seconds=1.5))
+    assert 1 <= len(attempts) <= 4  # 0.5 s apart within a 1.5 s lease, not a tight loop
+
+
+def test_each_phase_of_a_job_has_its_own_watchdog_bound(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    put(engine, workspace, "finish")
+    lease, step = timedelta(seconds=3), timedelta(seconds=7)
+    job, claimed_at = claim_one(engine, workspace, lease)
+    armed: list[tuple[float, str]] = []
+
+    @contextlib.contextmanager
+    def recording(seconds: float, what: str) -> Iterator[None]:
+        armed.append((seconds, what.replace(str(job.id), "").strip()))
+        yield
+
+    handler = worker.Handler(lambda job, lost: worker.Done(), step=step)
+    worker.run_job(engine, job, handler, lease, claimed_at - 1.5, recording)  # a late reply: renewal first
+    assert armed == [
+        (worker.db_bound(lease), "renewing job"),
+        (step.total_seconds() + 2 * worker.CONNECT_TIMEOUT, "job"),
+        (worker.db_bound(lease), "the last renewal of job"),
+    ]
+
+
+def test_the_worker_refuses_to_run_as_pid_1(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(os, "getpid", lambda: 1)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    try:
+        assert worker.run(database_url="postgresql://nobody:nothing@127.0.0.1:9/none") == 1
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 def test_a_cycle_takes_one_job_from_each_workspace(engine: Engine, live_db: LiveDatabase) -> None:

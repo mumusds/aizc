@@ -13,18 +13,22 @@ not hold a long lock). Every wait has a bound:
   thread pools it uses). The exit closes its database connections, which rolls back any write-back. Its supervisor
   starts a fresh worker; the job's lease runs out and the job goes back to the queue, or ends failed when its
   attempts are used up. A renewal still running once the job is over ends the process the same way.
-- A watchdog process, forked before any thread starts, holds a deadline for each database call of the loop (one
-  lease plus two connect timeouts) and for each job (its step time, plus a lease, plus the same margin). When a
-  deadline passes it kills the worker with SIGKILL. It is a separate process, so a handler stuck in native code
-  that holds the GIL, or a server that stopped answering an established connection, cannot keep it from acting.
+- A watchdog process, forked before any thread starts, holds a deadline for each database call of the loop and for
+  each phase of a job (one lease plus two connect timeouts for a database call; the step time plus two connect
+  timeouts for the handler and its write-back). When a deadline passes it kills the worker with SIGKILL, before it
+  writes anything. It is a separate process, so a handler stuck in native code that holds the GIL, or a server that
+  stopped answering an established connection, cannot keep it from acting. The worker refuses to run as PID 1,
+  which no process in its PID namespace can kill: in a container it runs under an init (compose `init: true`).
+- The step time is fixed before the handler starts; a handler that comes back after it (native code holding the GIL
+  can delay everything else) has its result dropped, not written back.
 - Every transaction of the worker's database sessions ends after one lease (PostgreSQL 17 transaction_timeout,
   added to the options the connection string sets): a write-back, busy or paused, cannot keep the rows it locked
   for longer. Connecting gives up after CONNECT_TIMEOUT.
 - The heartbeat tells the handler its lease is lost (the `lost` event) when renewal is refused, and, from a timer
   of its own, as soon as no renewal has been confirmed within the last confirmed lease, however long a renewal call
-  takes: from then on another worker may hold the job. A claim whose reply came so late that its first renewal is
-  due is renewed before the handler starts; if that is refused, or the lease may already be gone, the handler
-  never starts.
+  takes: from then on another worker may hold the job. Renewals, failed ones too, stay a third of the lease apart. A
+  claim whose reply came so late that its first renewal is due is renewed before the handler starts; unless the
+  database confirms that renewal, the handler never starts.
 A worker killed outright (kill -9, a crash, the machine) leaves its job to the lease expiry. Either way no job stays
 running past its lease while some worker runs: every worker reaps before it claims.
 
@@ -49,7 +53,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import NoReturn
@@ -143,11 +147,6 @@ def db_bound(lease: timedelta) -> float:
     return lease.total_seconds() + 2 * CONNECT_TIMEOUT
 
 
-def job_bound(step: timedelta, lease: timedelta) -> float:
-    """How long one job may take, write-back and last renewal included, before the watchdog acts."""
-    return step.total_seconds() + db_bound(lease)
-
-
 class Watchdog:
     """A process forked before any thread starts; it kills this one with SIGKILL when an armed deadline passes."""
 
@@ -175,8 +174,12 @@ def _watch(read: int, parent: int) -> NoReturn:
     while True:
         wait = None if deadline is None else max(deadline - time.monotonic(), 0)
         if not select.select([read], [], [], wait)[0]:
-            os.write(2, f"worker watchdog: {what} took too long; killing the worker\n".encode())
-            os.kill(parent, signal.SIGKILL)
+            os.kill(parent, signal.SIGKILL)  # first: a blocked or closed stderr must not stop it
+            try:
+                os.set_blocking(2, False)
+                os.write(2, f"worker watchdog: {what} took too long; killed the worker\n".encode())
+            except OSError:
+                pass
             os._exit(0)
         chunk = os.read(read, 4096)
         if not chunk:
@@ -196,6 +199,9 @@ def _unguarded(seconds: float, what: str) -> Iterator[None]:
     yield
 
 
+Guard = Callable[[float, str], AbstractContextManager[None]]
+
+
 class _Fatal:
     """A role that could bypass row-level security, found by a background thread; the loop stops on it."""
 
@@ -208,17 +214,18 @@ class _Heartbeat:
     def __init__(self, engine: Engine, job: jobs.Claimed, lease: timedelta, claimed_at: float) -> None:
         self.engine, self.job, self.lease = engine, job, lease
         self.confirmed_at = claimed_at  # measured from before the claim: conservative
+        self.attempted_at = claimed_at  # renewals, failed ones too, stay a third of the lease apart
         self.lost, self.done = threading.Event(), threading.Event()
 
     @property
     def confirmed_until(self) -> float:
         return self.confirmed_at + self.lease.total_seconds()
 
-    def renew_now(self) -> None:
-        asked = time.monotonic()
+    def renew_now(self) -> bool:
+        """True when the database confirmed the renewal."""
+        asked = self.attempted_at = time.monotonic()
         try:
             jobs.renew(self.engine, self.job, lease=self.lease)
-            self.confirmed_at = asked
         except jobs.LeaseLost:
             self.lost.set()
         except RuntimeRoleError:
@@ -226,10 +233,14 @@ class _Heartbeat:
             self.lost.set()
         except DBAPIError:
             log.warning("job %s: lease not renewed, database unavailable", self.job.id)
+        else:
+            self.confirmed_at = asked
+            return True
+        return False
 
     def beat(self) -> None:
         while not self.lost.is_set():
-            due = self.confirmed_at + self.lease.total_seconds() / 3
+            due = self.attempted_at + self.lease.total_seconds() / 3
             if self.done.wait(max(due - time.monotonic(), 0)):
                 return
             self.renew_now()
@@ -277,35 +288,56 @@ def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception)
         log.warning("job %s: result not written, database unavailable; its lease will run out", job.id)
 
 
-def run_job(engine: Engine, job: jobs.Claimed, handler: Handler, lease: timedelta, claimed_at: float) -> None:
-    """Run one claimed job and write its outcome back under a heartbeat. Raises _Stuck past the step time."""
+def run_job(
+    engine: Engine,
+    job: jobs.Claimed,
+    handler: Handler,
+    lease: timedelta,
+    claimed_at: float,
+    guard: Guard | None = None,
+) -> None:
+    """Run one claimed job and write its outcome back under a heartbeat. Raises _Stuck past the step time.
+
+    `guard` (the watchdog's) bounds each phase: a late claim's first renewal by one database call, the handler and its
+    write-back by the step time plus a margin, the last renewal by one database call.
+    """
+    guard = guard or _unguarded
     beat = _Heartbeat(engine, job, lease, claimed_at)
     if time.monotonic() >= claimed_at + lease.total_seconds() / 3:
-        beat.renew_now()  # the claim's reply came late: renew before anything starts
+        with guard(db_bound(lease), f"renewing job {job.id}"):  # the claim's reply came late
+            if not beat.renew_now():
+                log.info("job %s: lease not confirmed before its handler started", job.id)
+                return
     if beat.lost.is_set() or time.monotonic() >= beat.confirmed_until:
         log.info("job %s: lease lost before its handler started", job.id)
         return
+    deadline = time.monotonic() + handler.step.total_seconds()  # fixed before the handler can take the GIL
 
     def call() -> None:
         try:
             outcome: Outcome | Exception = handler.run(job, beat.lost)
         except Exception as exc:  # written back as a failed attempt
             outcome = exc
+        if time.monotonic() > deadline:
+            log.warning("job %s: handler finished past its step time, result dropped", job.id)
+            return
         _write_back(engine, job, outcome)
 
     renewing = threading.Thread(target=beat.beat, name=f"lease-{job.id}", daemon=True)
     watching = threading.Thread(target=beat.watch, name=f"watch-{job.id}", daemon=True)
     working = threading.Thread(target=call, name=f"job-{job.id}", daemon=True)
-    renewing.start()
-    watching.start()
-    working.start()
-    working.join(handler.step.total_seconds())
-    beat.done.set()
-    if working.is_alive():
-        raise _Stuck(job.id)
-    renewing.join(lease.total_seconds())  # an in-flight renewal ends within its transaction timeout
-    if renewing.is_alive():
-        raise _Stuck(job.id)  # its connection stopped answering: do not leave it behind
+    with guard(handler.step.total_seconds() + 2 * CONNECT_TIMEOUT, f"job {job.id}"):
+        renewing.start()
+        watching.start()
+        working.start()
+        working.join(max(deadline - time.monotonic(), 0))
+        beat.done.set()
+        if working.is_alive():
+            raise _Stuck(job.id)
+    with guard(db_bound(lease), f"the last renewal of job {job.id}"):
+        renewing.join(lease.total_seconds())  # an in-flight renewal ends within its transaction timeout
+        if renewing.is_alive():
+            raise _Stuck(job.id)  # its connection stopped answering: do not leave it behind
 
 
 def stop_requested() -> bool:
@@ -329,9 +361,7 @@ def cycle(engine: Engine, handlers: Mapping[str, Handler], lease: timedelta, dog
         with guard(bound, "claiming"):
             job = jobs.claim(engine, workspace, list(handlers), lease=lease)
         if job is not None:
-            handler = handlers[job.type]
-            with guard(job_bound(handler.step, lease), f"job {job.id}"):
-                run_job(engine, job, handler, lease, claimed_at)
+            run_job(engine, job, handlers[job.type], lease, claimed_at, guard)
             worked = True
         if _Fatal.found.is_set():
             raise RuntimeRoleError("found by a worker thread")
@@ -346,6 +376,9 @@ def run(
     poll: float = 1.0,
 ) -> int:
     signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)  # before any thread starts, so all of them inherit it
+    if os.getpid() == 1:
+        log.error("the worker must not be PID 1 (its watchdog could not kill it); run it under an init")
+        return 1
     handlers = dict(handlers or {})
     if database_url is None:  # a configuration error ends the process here, as it does for serve and migrate
         from app.config import load_app_config

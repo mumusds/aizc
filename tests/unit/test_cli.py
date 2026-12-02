@@ -163,6 +163,13 @@ def test_a_database_that_never_answers_does_not_keep_the_worker_from_stopping(tm
     assert "worker stopped" in rest
 
 
+def test_the_production_template_runs_the_worker_under_an_init() -> None:
+    """The worker refuses to be PID 1, where its watchdog could not kill it (T019)."""
+    template = Path("ops/compose.production.template.yaml").read_text(encoding="utf-8")
+    worker = template[template.index("\n  worker:\n") :].split("\n  embed:\n")[0]  # the worker service block
+    assert "\n    init: true" in worker
+
+
 @pytest.mark.parametrize("command", ["serve", "migrate", "worker"])
 def test_commands_refuse_to_start_without_configuration(command: str) -> None:
     proc = techvault(command, "--port", str(free_port())) if command == "serve" else techvault(command)

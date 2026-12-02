@@ -15,7 +15,8 @@ The test job type `test_step` says in its payload what its handler does:
 - hang_in_pool: waits forever for a thread-pool task that never finishes;
 - busy_write: on its first attempt succeeds with a write-back that keeps running short statements and never ends;
   later attempts succeed at once;
-- hold_gil: runs native code that holds the GIL and never returns.
+- hold_gil: runs native code that holds the GIL and never returns;
+- hold_gil_briefly: holds the GIL in native code for a few seconds, then succeeds.
 The test job type `test_stage` is a two-stage pipeline (J08): the first stage records an artifact and queues the
 second stage with a reference to it, in one write-back; the second stage creates `entered-<job>-<attempt>` and, on
 its first attempt, hangs; later attempts record a `test_result` that names the artifact.
@@ -51,6 +52,7 @@ STEP = jobs.JobType(
                 "hang_in_pool",
                 "busy_write",
                 "hold_gil",
+                "hold_gil_briefly",
             }
         )
     },
@@ -103,6 +105,8 @@ def handler(gates: Path) -> Callable[[jobs.Claimed, threading.Event], worker.Out
             return worker.Done(busy)
         if mode == "hold_gil":
             re.match(r"(a+)+$", "a" * 64 + "b")  # catastrophic backtracking inside the regex engine
+        if mode == "hold_gil_briefly":
+            sum(range(4 * 10**8))  # a C loop: no other Python thread runs for a few seconds
         return mark(job)
 
     return handle
