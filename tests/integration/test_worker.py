@@ -16,22 +16,22 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from conftest import LiveDatabase
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Engine, text
 from sqlalchemy.exc import OperationalError
-from worker_launch import MARK, STEP
+from worker_launch import MARK, RESULT, STAGE, STEP
 
 from app import jobs, worker
-from app.db import create_db_engine
+from app.db import RuntimeRoleError, create_db_engine
 
 LAUNCH = Path(__file__).with_name("worker_launch.py")
-jobs.register(STEP)
-jobs.register(MARK)
+for declared in (STEP, MARK, STAGE, RESULT):
+    jobs.register(declared)
 
 
 @pytest.fixture(scope="module")
@@ -43,12 +43,13 @@ def engine(live_db: LiveDatabase) -> Iterator[Engine]:
 
 @pytest.fixture(autouse=True)
 def leave_no_test_jobs(live_db: LiveDatabase) -> Iterator[None]:
-    """No test job is left for the next test's worker to pick up."""
+    """No test job is left for the next test's worker to pick up, and no fatal flag for the next test's cycle."""
     yield
+    worker._Fatal.found.clear()
     with live_db.admin() as su:
         su.execute(
             "UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL"
-            " WHERE type = 'test_step' AND state IN ('queued', 'retry_wait', 'running', 'blocked')"
+            " WHERE type IN ('test_step', 'test_stage') AND state IN ('queued', 'retry_wait', 'running', 'blocked')"
         )
 
 
@@ -156,19 +157,46 @@ def release(gates: Path, name: str) -> None:
 # ---------------------------------------------------------------- real worker processes
 
 
-def test_a_job_whose_worker_is_killed_is_taken_over_after_its_lease(
+def jobs_of(live_db: LiveDatabase, ws: uuid.UUID, job_type: str) -> list[tuple[uuid.UUID, str, int, dict[str, str]]]:
+    with live_db.admin() as su:
+        return [
+            (row[0], row[1], row[2], row[3])
+            for row in su.execute(
+                "SELECT id, state, attempt, payload FROM jobs"
+                " WHERE workspace_id = %s AND type = %s ORDER BY created_at",
+                (ws, job_type),
+            )
+        ]
+
+
+def test_a_killed_worker_is_taken_over_from_the_last_stage_it_committed(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
 ) -> None:
-    job_id = put(engine, workspace, "hang_first")
-    with running(live_db, gates) as first:
-        wait_for(lambda: state_of(live_db, job_id) == ("running", 1), "the first worker to take the job")
-        first.proc.kill()  # kill -9: no chance to give the job back
-        first.proc.wait()
-    with running(live_db, gates) as second:
-        wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the second worker to finish the job")
-        assert second.stop() == 0
-    assert state_of(live_db, job_id) == ("succeeded", 2)
-    assert marks(live_db, workspace) == [2]
+    """J08: the first stage committed its artifact and queued the second; the worker dies inside the second."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        first = jobs.enqueue(conn, workspace, "test_stage", {"stage": "first"}, dedupe_key="first")
+
+    def second_entered() -> bool:
+        stage = [job for job in jobs_of(live_db, workspace, "test_stage") if job[0] != first]
+        return bool(stage) and (gates / f"entered-{stage[0][0]}-1").exists()
+
+    with running(live_db, gates) as dying:
+        wait_for(second_entered, "the second stage to start")
+        dying.proc.kill()  # kill -9 inside the second stage
+        dying.proc.wait()
+    with running(live_db, gates) as taking_over:
+        wait_for(lambda: bool(jobs_of(live_db, workspace, "test_result")), "the second stage to finish elsewhere")
+        assert taking_over.stop() == 0
+    artifacts = jobs_of(live_db, workspace, "test_mark")
+    stages = {job[0]: job for job in jobs_of(live_db, workspace, "test_stage")}
+    second = next(job for job in stages.values() if job[0] != first)
+    results = jobs_of(live_db, workspace, "test_result")
+    assert len(artifacts) == 1  # the first stage ran once: its committed artifact was not made again
+    assert stages[first][1:3] == ("succeeded", 1)
+    assert second[1:3] == ("succeeded", 2)  # resumed at the second stage, by the other worker
+    assert second[3]["artifact_id"] == str(artifacts[0][0])
+    assert len(results) == 1 and results[0][3]["artifact_id"] == str(artifacts[0][0])
 
 
 def test_a_paused_workers_late_result_is_refused_by_its_token(
@@ -265,6 +293,18 @@ def test_a_handler_waiting_on_a_thread_pool_does_not_keep_the_worker_from_exitin
         assert proc.proc.wait(timeout=6) == worker.EXIT_STUCK
 
 
+def test_a_handler_stuck_in_native_code_holding_the_gil_is_killed_by_the_watchdog(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, gates: Path
+) -> None:
+    job_id = put(engine, workspace, "hold_gil")  # no Python thread runs while it does
+    with running(live_db, gates, lease=1, step=1) as proc:
+        limit = worker.job_bound(timedelta(seconds=1), timedelta(seconds=1)) + 8
+        assert proc.proc.wait(timeout=limit) == -signal.SIGKILL
+        assert proc.logged("worker watchdog:")
+    assert marks(live_db, workspace) == []
+    assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
+
+
 class Freezer:
     """A TCP relay to the database that can stop passing bytes while keeping every connection open."""
 
@@ -308,8 +348,8 @@ def test_a_database_that_stops_answering_an_open_connection_ends_the_worker(
         with running(live_db, gates, lease=2, url=through) as proc:
             wait_for(lambda: state_of(live_db, job_id)[0] == "succeeded", "the worker to work through the relay")
             relay.frozen.set()  # the server now answers nothing on the open connections
-            assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == worker.EXIT_STUCK
-            assert proc.logged("the database did not answer")
+            assert proc.proc.wait(timeout=worker.db_bound(timedelta(seconds=2)) + 8) == -signal.SIGKILL
+            assert proc.logged("worker watchdog:")
     finally:
         relay.frozen.clear()
         relay.close()
@@ -372,7 +412,7 @@ def raises(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
 
 
 def write_raises(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-    def write(conn: Connection) -> None:
+    def write(conn: jobs.Writes) -> None:
         jobs.enqueue(conn, job.workspace_id, "test_mark", {"attempt": job.attempt}, dedupe_key="never")
         raise RuntimeError("a write-back bug")
 
@@ -407,7 +447,7 @@ def test_a_block_records_what_it_waits_for(engine: Engine, live_db: LiveDatabase
     job_id = put(engine, workspace, "finish")
 
     def waits(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-        def write(conn: Connection) -> None:
+        def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, workspace, "test_mark", {"attempt": 0}, dedupe_key="waiting-for")
 
         return worker.Block("awaiting_connector", write)
@@ -473,7 +513,8 @@ def test_a_handler_is_told_before_a_blocked_renewal_returns(
         return worker.Retry("lease_unconfirmed")
 
     monkeypatch.setattr(jobs, "renew", stalls)
-    run_one(engine, workspace, worker.Handler(watches), timedelta(seconds=1))
+    with pytest.raises(worker._Stuck):  # and the stalled renewal is not left behind: the worker ends (R3-03)
+        run_one(engine, workspace, worker.Handler(watches), timedelta(seconds=1))
     assert waited and waited[0] <= 1.5
 
 
@@ -483,7 +524,7 @@ def test_a_constraint_error_in_the_write_back_is_recorded_as_a_handler_error(
     job_id = put(engine, workspace, "finish", key="taken-key")
 
     def collides(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
-        def write(conn: Connection) -> None:  # the dedupe key is already the running job's: a unique violation
+        def write(conn: jobs.Writes) -> None:  # the dedupe key is already the running job's: a unique violation
             conn.execute(
                 text("INSERT INTO jobs(workspace_id, type, payload, dedupe_key) VALUES (:ws, 'test_mark', '{}', :key)"),
                 {"ws": job.workspace_id, "key": "taken-key"},
@@ -518,16 +559,87 @@ def test_a_stop_signal_that_arrives_while_reaping_prevents_the_claim(
     assert state_of(live_db, job_id) == ("queued", 0)
 
 
-def test_the_worker_keeps_the_options_of_its_connection_string(live_db: LiveDatabase) -> None:
+@pytest.mark.parametrize(
+    "query",
+    ["options=-c%20lock_timeout%3D1234", "options=-c+lock_timeout%3D1234", "%6Fptions=-c%20lock_timeout%3D1234"],
+    ids=["percent-20", "plus", "encoded-name"],
+)
+def test_the_worker_keeps_the_options_of_its_connection_string(live_db: LiveDatabase, query: str) -> None:
     joiner = "&" if urlsplit(live_db.app_url).query else "?"
-    url = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234"
-    engine = worker.worker_engine(url, timedelta(seconds=2))
+    engine = worker.worker_engine(f"{live_db.app_url}{joiner}{query}", timedelta(seconds=2))
     try:
         with engine.connect() as conn:
             assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "1234ms"
             assert conn.execute(text("SHOW transaction_timeout")).scalar_one() == "2s"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("where", ["write-back", "heartbeat"])
+def test_a_role_found_unsafe_by_a_worker_thread_stops_the_loop(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    put(engine, workspace, "finish")
+
+    def unsafe(*_: object, **__: object) -> None:
+        raise RuntimeRoleError("a new connection found a role that bypasses row-level security")
+
+    if where == "write-back":
+        monkeypatch.setattr(jobs, "complete", unsafe)
+        handler = worker.Handler(lambda job, lost: worker.Done())
+    else:
+        monkeypatch.setattr(jobs, "renew", unsafe)
+        handler = worker.Handler(lambda job, lost: worker.Retry("stopped") if lost.wait(5) else worker.Done())
+    with pytest.raises(RuntimeRoleError):
+        worker.cycle(engine, {"test_step": handler}, timedelta(seconds=1))
+
+
+def test_a_claim_whose_reply_came_after_the_lease_does_not_start_the_handler(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    lease = timedelta(seconds=2)
+    late, claimed_at = claim_one(engine, workspace, lease)
+    with live_db.admin() as su:  # meanwhile the lease ran out and another worker took the job
+        su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+    jobs.reap(engine, workspace)
+    claim_one(engine, workspace, lease)
+    called: list[bool] = []
+
+    def record(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        called.append(True)
+        return worker.Done()
+
+    handler = worker.Handler(record)
+    worker.run_job(engine, late, handler, lease, claimed_at - 2.5)  # its reply arrived 2.5 s after it was sent
+    assert called == []
+    assert state_of(live_db, job_id) == ("running", 2)
+
+
+def test_a_claim_whose_reply_came_late_is_renewed_before_the_handler_starts(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = put(engine, workspace, "finish")
+    lease = timedelta(seconds=3)
+    job, claimed_at = claim_one(engine, workspace, lease)
+    real_renew = jobs.renew
+
+    def slow_renew(*args: object, **kwargs: object) -> object:
+        time.sleep(0.5)  # a renewal that takes a moment: the handler must not start meanwhile
+        return real_renew(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(jobs, "renew", slow_renew)
+    seen: list[datetime] = []
+
+    def look(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        with live_db.admin() as su:
+            expiry = su.execute("SELECT lease_expires_at FROM jobs WHERE id = %s", (job_id,)).fetchone()
+        assert expiry
+        seen.append(expiry[0])
+        return worker.Done()
+
+    worker.run_job(engine, job, worker.Handler(look), lease, claimed_at - 1.5)  # its first renewal was due already
+    assert seen and seen[0] > job.lease_expires_at  # renewed before the handler started
 
 
 def test_a_cycle_takes_one_job_from_each_workspace(engine: Engine, live_db: LiveDatabase) -> None:
