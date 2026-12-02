@@ -133,9 +133,11 @@ def stages(gates: Path) -> Callable[[jobs.Claimed, threading.Event], worker.Outc
         if job.attempt == 1:
             threading.Event().wait()  # until the process is killed
         artifact = job.payload["artifact_id"]
-        return worker.Done(
-            lambda conn: jobs.enqueue(conn, job.workspace_id, "test_result", {"artifact_id": artifact}, dedupe_key="r")
-        )
+
+        def second(conn: jobs.Writes) -> None:  # a write-back returns None (slice 1)
+            jobs.enqueue(conn, job.workspace_id, "test_result", {"artifact_id": artifact}, dedupe_key="r")
+
+        return worker.Done(second)
 
     return handle
 

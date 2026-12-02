@@ -513,7 +513,11 @@ def test_a_handler_learns_its_lease_is_lost_and_its_result_is_dropped(
             conn.execute(text("SELECT * FROM admin_job_action(:id, 'cancel')"), {"id": job.id})
         # The next renewal (a second away) is refused; the lease itself would last 3 s.
         noticed.append(lost.wait(2))
-        return worker.Done(lambda conn: jobs.enqueue(conn, workspace, "test_mark", {"attempt": 9}, dedupe_key="x"))
+
+        def write(conn: jobs.Writes) -> None:  # a write-back returns None (slice 1)
+            jobs.enqueue(conn, workspace, "test_mark", {"attempt": 9}, dedupe_key="x")
+
+        return worker.Done(write)
 
     run_one(engine, workspace, worker.Handler(cancelled_meanwhile), timedelta(seconds=3))
     assert noticed == [True]
