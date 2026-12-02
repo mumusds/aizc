@@ -6,7 +6,6 @@
     "node": ">=24.11.0"
   },
   "workspaces": [
-    "frontend/packages/command-core",
     "frontend/apps/web",
     "extension"
   ],

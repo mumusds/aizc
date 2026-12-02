@@ -3,21 +3,24 @@
 // API's (backend/app/commands.py); contracts/vectors/command_match.json checks both.
 import registry from '../../../../contracts/commands.json' with { type: 'json' };
 
-/** A command as the registry has it; TypeScript checks the registry has these fields. */
+/**
+ * A command as the registry has it. The registry is assigned to it without a cast, so TypeScript checks the JSON has
+ * these fields of these types; which values direction and mode take is the API contract's (checked in the tests).
+ */
 export interface Command {
   id: string;
   name_zh: string;
   name_en: string;
   aliases: readonly string[];
-  direction: 'save' | 'find' | 'both';
+  direction: string;
   mode: string;
   description_zh: string;
   description_en: string;
-  empty_action: string | null;
+  empty_action?: string; // what the command does with nothing after it, where it opens a view (docs/31 §2.3)
   accepts_files?: readonly string[];
 }
 
-export const COMMANDS: readonly Command[] = registry.commands as readonly Command[];
+export const COMMANDS: readonly Command[] = registry.commands;
 export const TRIGGER: string = registry.trigger;
 
 /** What a command word is compared with: its Chinese name and its aliases. */
@@ -46,7 +49,37 @@ export function exactCommand(word: string): Command | undefined {
   return COMMANDS.find((command) => keysOf(command).includes(w));
 }
 
-const PATTERN = new RegExp(registry.parse.pattern);
+// What separates the command word from the rest, and what is trimmed from the rest: one set, the same as the API's
+// (backend/app/commands.py). The registry's pattern says \s, which JavaScript and Python read differently (U+FEFF is
+// space to JavaScript only, U+0085 to Python only), so both read it as this set: the union.
+const SPACE = String.fromCodePoint(
+  ...[0x09, 0x0a, 0x0b, 0x0c, 0x0d], // tab, line feed, vertical tab, form feed, carriage return
+  ...[0x1c, 0x1d, 0x1e, 0x1f], // the four information separators: space to Python
+  0x20,
+  0x85, // next line: space to Python
+  0xa0,
+  0x1680,
+  ...Array.from({ length: 11 }, (_, i) => 0x2000 + i),
+  0x2028,
+  0x2029,
+  0x202f,
+  0x205f,
+  0x3000,
+  0xfeff, // byte order mark: space to JavaScript
+);
+
+/** The registry's pattern with \s and \S read as SPACE and everything else; [\s\S] is any character either way. */
+function spacesAsOneSet(pattern: string): string {
+  const anything = '[\\s\\S]';
+  return pattern
+    .split(anything)
+    .map((part) => part.replaceAll('\\S', `[^${SPACE}]`).replaceAll('\\s', `[${SPACE}]`))
+    .join(anything);
+}
+
+const PATTERN = new RegExp(spacesAsOneSet(registry.parse.pattern));
+const EDGES = new RegExp(`^[${SPACE}]+|[${SPACE}]+$`, 'g');
+const trim = (text: string) => text.replace(EDGES, '');
 
 export interface Parsed {
   command: string | null; // the command chosen: the first the word calls up
@@ -63,5 +96,5 @@ export function parseCommand(text: string): Parsed {
   if (word === '') return { command: null, unknown: false, rest };
   const [first] = matchCommands(word);
   if (!first) return { command: null, unknown: true, rest: text };
-  return { command: first.id, unknown: false, rest: rest.trim() };
+  return { command: first.id, unknown: false, rest: trim(rest) };
 }

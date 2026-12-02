@@ -2,12 +2,15 @@
 
 import json
 import unicodedata
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import ROOT
 
 from app import commands
+from app.config import AppConfig
+from app.main import create_app
 
 VECTORS: dict[str, Any] = json.loads((ROOT / "contracts/vectors/command_match.json").read_text(encoding="utf-8"))
 
@@ -39,3 +42,23 @@ def test_a_full_width_or_upper_case_word_is_normalised_before_matching() -> None
 
 def test_what_follows_the_command_word_is_trimmed_at_both_ends() -> None:
     assert commands.parse_command("/s  向量数据库 \n") == {"command": "search", "unknown": False, "rest": "向量数据库"}
+
+
+@pytest.mark.parametrize("space", ["\u0085", "\ufeff"])
+def test_what_separates_the_word_from_the_rest_is_one_set_on_both_sides(space: str) -> None:
+    """U+0085 is space to Python only and U+FEFF to JavaScript only: both sides read both as space (command-core)."""
+    assert commands.parse_command(f"/j{space}memo") == {"command": "encrypt", "unknown": False, "rest": "memo"}
+    assert commands.parse_command(f"/s 向量{space}") == {"command": "search", "unknown": False, "rest": "向量"}
+
+
+def test_the_app_reads_the_registry_as_it_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline_config: AppConfig
+) -> None:
+    """A tree without contracts/commands.json stops as the app is made, not at the first listCommands."""
+    commands.registry.cache_clear()
+    monkeypatch.setattr(commands, "REGISTRY_FILE", tmp_path / "missing.json")
+    try:
+        with pytest.raises(FileNotFoundError):
+            create_app(offline_config)
+    finally:
+        commands.registry.cache_clear()

@@ -21,7 +21,3 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
-
-# The slash-command registry the API serves (app/commands.py): the contract file itself, packaged beside the module.
-[tool.hatch.build.targets.wheel.force-include]
-"../contracts/commands.json" = "app/contracts/commands.json"

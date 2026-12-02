@@ -68,3 +68,15 @@ test("each command's id, direction and mode are values the API contract allows",
 test('what follows the command word is trimmed at both ends', () => {
   assert.deepEqual(parseCommand('/s  向量数据库 \n'), { command: 'search', unknown: false, rest: '向量数据库' });
 });
+
+test('what separates the word from the rest is one set on both sides: U+0085 and U+FEFF are space', () => {
+  for (const space of ['\u0085', '\ufeff']) {
+    assert.deepEqual(parseCommand(`/j${space}memo`), { command: 'encrypt', unknown: false, rest: 'memo' });
+    assert.deepEqual(parseCommand(`/s 向量${space}`), { command: 'search', unknown: false, rest: '向量' });
+  }
+});
+
+test('a command with nothing to open has no empty action; one that opens a view says which', () => {
+  assert.equal(exactCommand('search')?.empty_action, undefined);
+  assert.equal(exactCommand('ky')?.empty_action, 'list_projects');
+});

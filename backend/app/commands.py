@@ -15,10 +15,31 @@ from functools import cache
 from pathlib import Path
 from typing import Any, TypedDict
 
-# In a built wheel the registry is packaged beside this module (backend/pyproject.toml); in the source tree it is the
-# contract file itself. Either way the same bytes: there is no second copy to keep in step.
-_PACKAGED = Path(__file__).with_name("contracts") / "commands.json"
-_SOURCE = Path(__file__).resolve().parents[2] / "contracts" / "commands.json"
+# The contract file itself, read from the source tree the API runs from (no second copy to keep in step). The app
+# reads it as it starts (app.main), so a tree without it stops there rather than at the first request.
+REGISTRY_FILE = Path(__file__).resolve().parents[2] / "contracts" / "commands.json"
+
+# What separates the command word from the rest, and what is trimmed from the rest: one set, the same as command-core's
+# (frontend/packages/command-core/src/commands.ts). The registry's pattern says \s, which Python and JavaScript read
+# differently (U+0085 is space to Python only, U+FEFF to JavaScript only), so both read it as this set: the union.
+SPACE = "".join(
+    chr(c)
+    for c in (
+        *range(0x09, 0x0E),  # tab, line feed, vertical tab, form feed, carriage return
+        *range(0x1C, 0x20),  # the four information separators: space to Python
+        0x20,
+        0x85,  # next line: space to Python
+        0xA0,
+        0x1680,
+        *range(0x2000, 0x200B),
+        0x2028,
+        0x2029,
+        0x202F,
+        0x205F,
+        0x3000,
+        0xFEFF,  # byte order mark: space to JavaScript
+    )
+)
 
 # The fields of a command the contract's Command schema has (contracts/openapi.yaml): listCommands serves these.
 COMMAND_FIELDS = (
@@ -42,9 +63,16 @@ class Parsed(TypedDict):
 
 @cache
 def registry() -> dict[str, Any]:
-    path = _PACKAGED if _PACKAGED.exists() else _SOURCE
-    loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    loaded: dict[str, Any] = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
     return loaded
+
+
+def _spaces_as_one_set(pattern: str) -> str:
+    """The registry's pattern with \\s and \\S read as SPACE and everything else. [\\s\\S] is any character either
+    way, and stays as it is (inside a class, a class would nest)."""
+    anything = "[\\s\\S]"
+    parts = pattern.split(anything)
+    return anything.join(part.replace("\\S", f"[^{SPACE}]").replace("\\s", f"[{SPACE}]") for part in parts)
 
 
 def command_list() -> dict[str, Any]:
@@ -71,7 +99,11 @@ def match_commands(word: str) -> list[str]:
 
 @cache
 def _pattern() -> re.Pattern[str]:
-    return re.compile(registry()["parse"]["pattern"])
+    return re.compile(_spaces_as_one_set(registry()["parse"]["pattern"]))
+
+
+def _trim(text: str) -> str:
+    return text.strip(SPACE)
 
 
 def parse_command(text: str) -> Parsed:
@@ -85,4 +117,4 @@ def parse_command(text: str) -> Parsed:
     matched = match_commands(word)
     if not matched:
         return {"command": None, "unknown": True, "rest": text}
-    return {"command": matched[0], "unknown": False, "rest": rest.strip()}
+    return {"command": matched[0], "unknown": False, "rest": _trim(rest)}
