@@ -48,8 +48,13 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "provider_in_use": Code(409, "模型条目已有使用记录。"),
         "idempotency_conflict": Code(409, "这个幂等键已经用于另一份不同的请求。"),
         "precondition_failed": Code(412, "内容已被修改，请刷新后重试。"),
+        "payload_too_large": Code(413, "内容超出大小限制。"),
+        "unsupported_media_type": Code(415, "不支持这种类型。"),
         "invalid_request": Code(422, "请求格式不对。"),
         "current_password_invalid": Code(422, "当前密码不对。"),
+        # Plaintext secrets in a short input (docs/07 section 1, docs/32 section 5): not saved; the command bar and the
+        # extension encrypt on the device. Which inputs count is T001's and T037's.
+        "secret_in_plaintext": Code(422, "内容里有明文密钥，没有保存。请在知藏的命令栏或扩展里保存，它们在本机加密。"),
         "rate_limited": Code(429, "尝试次数过多，请稍后再试。", retryable=True),
         "internal_error": Code(500, "服务出错了。", retryable=True),
         "unavailable": Code(503, "服务暂不可用。", retryable=True),
@@ -59,7 +64,11 @@ HTTP_ERROR = "http_error"  # any other status the framework itself raises; its s
 
 
 class ApiError(Exception):
-    """An error from the code table; raising a code that is not in it fails at once (KeyError)."""
+    """An error from the code table; raising a code that is not in it fails at once (KeyError).
+
+    Its code is read-only, and its status and retryable flag are read from the table each time: no caller can turn
+    a 412 into anything else.
+    """
 
     def __init__(
         self,
@@ -71,9 +80,21 @@ class ApiError(Exception):
     ) -> None:
         spec = CODES[code]
         super().__init__(code)
-        self.status, self.code, self.retryable = spec.status, code, spec.retryable
+        self._code = code
         self.message = message or spec.message
         self.details, self.headers = details or {}, headers
+
+    @property
+    def code(self) -> str:
+        return self._code
+
+    @property
+    def status(self) -> int:
+        return CODES[self._code].status
+
+    @property
+    def retryable(self) -> bool:
+        return CODES[self._code].retryable
 
 
 def unauthenticated() -> ApiError:
@@ -114,6 +135,7 @@ def _body(
 
 
 _HTTP_CODES = {404: "not_found", 405: "method_not_allowed"}
+_KEPT_HEADERS = ("allow", "retry-after", "www-authenticate")  # still true of the new body; content headers are not
 
 
 def install(app: FastAPI) -> None:
@@ -135,14 +157,15 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        headers = dict(exc.headers or {})  # the framework's own, such as Allow on a 405
+        headers = {name: value for name, value in (exc.headers or {}).items() if name.lower() in _KEPT_HEADERS}
         if exc.status_code in _HTTP_CODES:
             return _response(request, ApiError(_HTTP_CODES[exc.status_code], headers=headers))
-        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", False, {}, headers)
+        retryable = exc.status_code == 429 or exc.status_code >= 500
+        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", retryable, {}, headers)
 
     @app.exception_handler(RuntimeRoleError)
     async def unsafe_role(request: Request, exc: RuntimeRoleError) -> JSONResponse:
-        log.error("refusing to serve: %s", exc)
+        log.error("refusing to serve (trace %s): %s", trace_id(request), exc)
         return _response(request, ApiError("unavailable"))
 
     @app.exception_handler(OperationalError)

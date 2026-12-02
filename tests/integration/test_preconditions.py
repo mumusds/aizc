@@ -186,8 +186,10 @@ def test_without_if_match_the_write_is_refused_and_another_workspace_sees_404(
     reminder_id = reminder(live_db, owner)
     client, headers = signed_in(app, owner)
     missing = client.put(f"/__test__/reminders/{reminder_id}", json={"content": "x"}, headers=headers)
-    assert missing.status_code == 422
-    assert missing.json()["error"]["details"] == {"fields": ["header.if-match"]}
+    empty = client.put(f"/__test__/reminders/{reminder_id}", json={"content": "x"}, headers={**headers, "If-Match": ""})
+    for refused in (missing, empty):
+        assert refused.status_code == 422
+        assert refused.json()["error"]["details"] == {"fields": ["header.if-match"]}
     other, other_headers = signed_in(app, stranger)
     elsewhere = other.put(
         f"/__test__/reminders/{reminder_id}", json={"content": "x"}, headers={**other_headers, "If-Match": "1"}

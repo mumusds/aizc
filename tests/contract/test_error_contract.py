@@ -28,7 +28,10 @@ PROMISED = {
     "method_not_allowed": (405, False),
     "idempotency_conflict": (409, False),
     "precondition_failed": (412, False),
+    "payload_too_large": (413, False),
+    "unsupported_media_type": (415, False),
     "invalid_request": (422, False),
+    "secret_in_plaintext": (422, False),
     "rate_limited": (429, True),
     "internal_error": (500, True),
     "unavailable": (503, True),
@@ -63,6 +66,15 @@ def failing_app(config: AppConfig) -> FastAPI:
     @app.get("/__test__/teapot")
     def teapot() -> None:
         raise HTTPException(418, detail=SENTINEL)
+
+    @app.get("/__test__/busy")
+    def busy() -> None:
+        raise HTTPException(429, detail=SENTINEL)
+
+    @app.get("/__test__/headers")
+    def headers() -> None:
+        stale = {"Content-Type": "text/plain", "Content-Length": "3", "Content-Encoding": "gzip"}
+        raise HTTPException(503, detail=SENTINEL, headers={**stale, "Retry-After": "7", "X-Debug": SENTINEL})
 
     @app.post("/__test__/echo")
     def echo(body: Echo) -> None:
@@ -114,6 +126,10 @@ def test_a_code_missing_from_the_table_cannot_be_raised() -> None:
 def test_a_call_site_may_give_its_own_message_but_not_its_own_status() -> None:
     error = ApiError("invalid_request", "过期时间必须晚于现在。")
     assert (error.status, error.message, error.retryable) == (422, "过期时间必须晚于现在。", False)
+    for name, value in (("status", 200), ("retryable", True), ("code", "not_found")):
+        with pytest.raises(AttributeError):
+            setattr(error, name, value)
+    assert (error.status, error.code, error.retryable) == (422, "invalid_request", False)
 
 
 def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
@@ -122,23 +138,33 @@ def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "status", "code"),
+    ("path", "status", "code", "retryable"),
     [
-        ("/__test__/crash", 500, "internal_error"),
-        ("/__test__/database", 503, "unavailable"),
-        ("/__test__/role", 503, "unavailable"),
-        ("/__test__/teapot", 418, "http_error"),
-        ("/__test__/nowhere", 404, "not_found"),
+        ("/__test__/crash", 500, "internal_error", True),
+        ("/__test__/database", 503, "unavailable", True),
+        ("/__test__/role", 503, "unavailable", True),
+        ("/__test__/teapot", 418, "http_error", False),  # a framework 4xx is not retryable
+        ("/__test__/busy", 429, "http_error", True),  # but a framework 429 is, as rate_limited is
+        ("/__test__/nowhere", 404, "not_found", False),
     ],
 )
 def test_internal_failures_become_errors_that_reveal_nothing(
-    client: TestClient, contract: Contract, path: str, status: int, code: str
+    client: TestClient, contract: Contract, path: str, status: int, code: str, retryable: bool
 ) -> None:
     response = client.get(path)
     assert response.status_code == status
     error = error_of(contract, response)
-    assert error["code"] == code
+    assert (error["code"], error["retryable"]) == (code, retryable)
     assert error["details"] == {}
+
+
+@pytest.mark.parametrize("path", ["/__test__/crash", "/__test__/database", "/__test__/role"])
+def test_the_log_of_an_internal_failure_carries_the_trace_id_the_client_got(
+    client: TestClient, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    with caplog.at_level("WARNING", logger="techvault.api"):
+        trace = client.get(path).json()["error"]["trace_id"]
+    assert any(trace in record.getMessage() for record in caplog.records)
 
 
 def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
@@ -146,6 +172,17 @@ def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
     assert response.status_code == 405
     assert error_of(contract, response)["code"] == "method_not_allowed"
     assert response.headers["allow"] == "GET"  # the framework's header is kept
+
+
+def test_only_protocol_headers_of_a_framework_error_are_kept(client: TestClient, contract: Contract) -> None:
+    response = client.get("/__test__/headers")
+    assert response.status_code == 503
+    error = error_of(contract, response)
+    assert (error["code"], error["retryable"]) == ("http_error", True)  # a framework 5xx, like ours, is retryable
+    assert response.headers["content-type"] == "application/json"
+    assert int(response.headers["content-length"]) == len(response.content)
+    assert "content-encoding" not in response.headers and "x-debug" not in response.headers
+    assert response.headers["retry-after"] == "7"
 
 
 def test_a_rejected_value_is_named_by_its_field_only(client: TestClient, contract: Contract) -> None:
