@@ -218,7 +218,9 @@ ResourceType = Literal["project", "article", "website", "document", "note", "ima
 PreferencePolicy = Literal["disabled", "local_only", "remote_allowed"]
 
 
-_ZONES = frozenset(available_timezones())  # IANA names and their aliases; not posix/, right/ or localtime
+# IANA names and their aliases. available_timezones() leaves out posix/ and right/; some systems still list the local
+# links, which name no zone of their own.
+_ZONES = frozenset(available_timezones()) - {"localtime", "posixrules"}
 
 
 def _iana_zone(name: str) -> str:

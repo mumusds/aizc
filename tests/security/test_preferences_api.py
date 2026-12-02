@@ -12,6 +12,8 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+from sqlalchemy import event
 
 from app.api.preferences import DEFAULTS
 from app.config import AppConfig
@@ -130,6 +132,13 @@ def test_another_members_preferences_in_the_same_workspace_are_not_read_as_mine(
         ({}, "body"),
         ({"timezone": "Mars/Olympus"}, "body.timezone"),
         ({"timezone": "../../etc/passwd"}, "body.timezone"),
+        ({"timezone": "posix/Europe/Berlin"}, "body.timezone"),
+        ({"timezone": "right/UTC"}, "body.timezone"),
+        ({"timezone": "localtime"}, "body.timezone"),
+        ({"timezone": "posixrules"}, "body.timezone"),
+        ({"default_ai_policy": {"note": "public"}}, "body.default_ai_policy.note"),
+        ({"appearance": {"reader_font_size": 18.5}}, "body.appearance.reader_font_size"),
+        ({"appearance": {"reader_font_size": True}}, "body.appearance.reader_font_size"),
         ({"default_ai_policy": {"secret": "remote_allowed"}}, "body.default_ai_policy"),
         ({"default_ai_policy": {"video": "remote_allowed"}}, "body.default_ai_policy.video.[key]"),
         ({"appearance": {"reader_font_size": "18"}}, "body.appearance.reader_font_size"),
@@ -149,6 +158,95 @@ def test_a_write_the_contract_refuses_is_422_and_changes_nothing(
     assert response.status_code == 422, response.text
     assert field in contract.check("setPreferences", response)["error"]["details"]["fields"]
     assert contract.check("getPreferences", page.get(PATH)) == FACTORY
+
+
+def test_every_policy_value_and_any_whole_number_font_size_is_accepted(
+    app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    account = make_account()
+    page, csrf = signed_in(app, account)
+    policies = {"document": "local_only", "article": "remote_allowed", "note": "disabled"}
+    for size in ("18", "18.0", "1.8e1"):  # the same JSON integer however it is written
+        raw = f'{{"appearance": {{"reader_font_size": {size}}}, "default_ai_policy": {json.dumps(policies)}}}'
+        response = page.put(PATH, content=raw, headers=writes(csrf) | {"Content-Type": "application/json"})
+        assert response.status_code == 200, response.text
+        body = contract.check("setPreferences", response)
+        assert (body["appearance"], body["default_ai_policy"]) == ({"reader_font_size": 18}, policies)
+    assert put(page, csrf, {"timezone": "America/Argentina/Buenos_Aires"}).json()["timezone"] == (
+        "America/Argentina/Buenos_Aires"
+    )
+
+
+def test_rows_written_around_the_api_read_as_the_egress_counts_them(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    account = make_account()
+    stored = {"article": None, "note": "bogus", "video": "remote_allowed", "secret": "remote_allowed"}
+    stored |= {"image": "local_only"}
+    appearance = {"theme": "neon", "list_density": "compact", "x": 1}
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy, appearance) VALUES (%s, %s, %s, %s)",
+            (account.workspace_id, account.user_id, Jsonb(stored), Jsonb(appearance)),
+        )
+    page, csrf = signed_in(app, account)
+    shown = contract.check("getPreferences", page.get(PATH))
+    counted = {"article": "disabled", "note": "disabled", "secret": "disabled", "image": "local_only"}
+    assert shown["default_ai_policy"] == counted
+    assert shown["appearance"] == {"list_density": "compact"}
+    assert put(page, csrf, {"locale": "en"}).status_code == 200  # such a row does not block other writes either
+
+
+def test_changing_the_language_and_the_password_at_once_from_two_sessions(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """Both take the session rows before the user row: no deadlock (review T054-02)."""
+    account = make_account()
+    first, first_csrf = signed_in(app, account)
+    second, second_csrf = signed_in(app, account)
+    with live_db.admin() as su:  # the first session is old enough that authentication updates (and locks) it
+        su.execute(
+            """UPDATE sessions SET last_seen_at = now() - interval '10 minutes'
+               WHERE id = (SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at LIMIT 1)""",
+            (account.user_id,),
+        )
+    at_user_row, go_on = threading.Event(), threading.Event()
+
+    def pause(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith("UPDATE users SET locale"):
+            at_user_row.set()
+            go_on.wait(10)
+
+    results: dict[str, int] = {}
+    event.listen(app.state.engine, "before_cursor_execute", pause)
+    try:
+        language = threading.Thread(
+            target=lambda: results.__setitem__("locale", put(first, first_csrf, {"locale": "en"}).status_code)
+        )
+        language.start()
+        assert at_user_row.wait(10)  # it holds its session row and is about to write the user row
+        password = threading.Thread(
+            target=lambda: results.__setitem__(
+                "password",
+                second.post(
+                    "/api/v1/auth/password",
+                    json={"current_password": account.password, "new_password": "n" * 16},
+                    headers=writes(second_csrf),
+                ).status_code,
+            )
+        )
+        password.start()
+        deadline = time.monotonic() + 10
+        while lock_waiters(live_db) < 1:  # the password change waits for the first session's row
+            assert time.monotonic() < deadline, "the password change did not wait"
+            time.sleep(0.02)
+        go_on.set()
+        language.join(15)
+        password.join(15)
+    finally:
+        go_on.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"locale": 200, "password": 200}
 
 
 def test_secret_may_be_written_only_as_disabled(app: FastAPI, make_account: Callable[..., Account]) -> None:
@@ -191,19 +289,56 @@ def test_a_write_waits_for_a_request_holding_the_workspace_row(
     with live_db.admin() as egress:
         egress.autocommit = False
         egress.execute("SELECT 1 FROM workspaces WHERE id = %s FOR SHARE", (account.workspace_id,))
-        body = {"default_ai_policy": {"note": "remote_allowed"}}
+        body = {"locale": "en", "default_ai_policy": {"note": "remote_allowed"}}
         writer = threading.Thread(target=lambda: results.append(put(page, csrf, body).status_code))
         writer.start()
         deadline = time.monotonic() + 10
         while not egress_blocks(live_db, egress.info.backend_pid):
             assert time.monotonic() < deadline, "the write did not wait for the workspace row"
             time.sleep(0.02)
-        assert saved_rows(live_db, account) == 0  # nothing of the write is visible while it waits
+        assert written_tables(live_db, egress.info.backend_pid) == set()  # the lock comes before any write
         egress.rollback()
     writer.join(10)
     assert results == [200]
 
     assert saved_rows(live_db, account) == 1
+
+
+def test_a_foreign_key_check_on_the_workspace_does_not_hold_a_write_up(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    """FOR NO KEY UPDATE, not FOR UPDATE: an insert into the workspace (its key check holds FOR KEY SHARE) goes on."""
+    account = make_account()
+    page, csrf = signed_in(app, account)
+    results: list[int] = []
+    with live_db.admin() as inserting:
+        inserting.autocommit = False
+        inserting.execute("SELECT 1 FROM workspaces WHERE id = %s FOR KEY SHARE", (account.workspace_id,))
+        writer = threading.Thread(target=lambda: results.append(put(page, csrf, {"locale": "en"}).status_code))
+        writer.start()
+        writer.join(5)
+        assert results == [200]  # done while the key share is still held
+        inserting.rollback()
+
+
+def written_tables(live_db: LiveDatabase, holder: int) -> set[str]:
+    """Of users and user_settings, those the session waiting behind `holder` has written (row exclusive locks)."""
+    with live_db.admin() as su:
+        rows = su.execute(
+            """SELECT c.relname FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+               WHERE l.pid IN (SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))
+                 AND l.mode = 'RowExclusiveLock' AND c.relname IN ('users', 'user_settings')""",
+            (holder,),
+        ).fetchall()
+    return {row[0] for row in rows}
+
+
+def lock_waiters(live_db: LiveDatabase) -> int:
+    with live_db.admin() as su:
+        row = su.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = %s AND wait_event_type = 'Lock'", (live_db.app_role,)
+        ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def egress_blocks(live_db: LiveDatabase, holder: int) -> bool:
