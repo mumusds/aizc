@@ -48,6 +48,8 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "provider_in_use": Code(409, "模型条目已有使用记录。"),
         "idempotency_conflict": Code(409, "这个幂等键已经用于另一份不同的请求。"),
         "precondition_failed": Code(412, "内容已被修改，请刷新后重试。"),
+        "payload_too_large": Code(413, "内容超出大小限制。"),
+        "unsupported_media_type": Code(415, "不支持这种类型。"),
         "invalid_request": Code(422, "请求格式不对。"),
         "current_password_invalid": Code(422, "当前密码不对。"),
         "rate_limited": Code(429, "尝试次数过多，请稍后再试。", retryable=True),
@@ -143,7 +145,7 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(RuntimeRoleError)
     async def unsafe_role(request: Request, exc: RuntimeRoleError) -> JSONResponse:
-        log.error("refusing to serve: %s", exc)
+        log.error("refusing to serve (trace %s): %s", trace_id(request), exc)
         return _response(request, ApiError("unavailable"))
 
     @app.exception_handler(OperationalError)

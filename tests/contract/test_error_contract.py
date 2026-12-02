@@ -28,6 +28,8 @@ PROMISED = {
     "method_not_allowed": (405, False),
     "idempotency_conflict": (409, False),
     "precondition_failed": (412, False),
+    "payload_too_large": (413, False),
+    "unsupported_media_type": (415, False),
     "invalid_request": (422, False),
     "rate_limited": (429, True),
     "internal_error": (500, True),
@@ -144,6 +146,15 @@ def test_internal_failures_become_errors_that_reveal_nothing(
     error = error_of(contract, response)
     assert error["code"] == code
     assert error["details"] == {}
+
+
+@pytest.mark.parametrize("path", ["/__test__/crash", "/__test__/database", "/__test__/role"])
+def test_the_log_of_an_internal_failure_carries_the_trace_id_the_client_got(
+    client: TestClient, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    with caplog.at_level("WARNING", logger="techvault.api"):
+        trace = client.get(path).json()["error"]["trace_id"]
+    assert any(trace in record.getMessage() for record in caplog.records)
 
 
 def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
