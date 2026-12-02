@@ -36,3 +36,18 @@
 变异检验（受测提交 `1d7c18f`）：原有 14 处，改写 2 处，另加 6 处，共 20 处。不改入变异时退出码 0；20 处都抓到。日志 `reports/runtime/mutants-20261202T141225Z-t020a-r1/mutants.log`，SHA-256 `e88e2efb35b81d509ea56f83b7f297c608e1549836279c6d93de3a4592bca9a6`。
 
 高、中级条数：3。
+
+### 第 1 片第 2 轮
+
+- 审核的提交：`origin/main...a317bab`，重点是 `5ce94b0..a317bab`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 1 条（同第 1 轮的 `extra_forbidden`）
+- 原始结果：`reports/runtime/codex-review-20261202T141258Z-r2.nRGfLz/review.json`，SHA-256 `e6050082017828a3a8d9b805b97dd9e03b79ffa97ce9edcb89e5e1aeb13cd5e4`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`e2bc053`） |
+|---|---|---|---|---|
+| R2-01 | 中 | 单行的空 If-Match 返回 412；合同要求这个必填头至少 1 个字符，格式错误应是 422 | 成立 | 缺头与单行空值都是 422 `invalid_request`；多行仍按列表处理、412。用例：空头 422，内容与 revision 不变 |
+| R2-02 | 中 | 为保留 `Allow`，框架异常的响应头全量带上，`Content-Type`、`Content-Length`、`Content-Encoding` 会和新的 Error 正文冲突 | 成立 | 只保留 `Allow`、`Retry-After`、`WWW-Authenticate`；用例：异常带冲突的内容头与一个调试头，响应的类型与长度对应 JSON 正文，没有 `Content-Encoding` 与调试头，`Retry-After` 保留 |
+
+变异检验（受测提交 `e2bc053`）：22 处（改写 2 处，另加 2 处），不改入变异时退出码 0；22 处都抓到。日志 `reports/runtime/mutants-20261202T142103Z-t020a-r2/mutants.log`，SHA-256 `789e01546cf294e59c2844738d9865808961009f958ccaf51df079039a90fd10`。
+
+高、中级条数：3、2。
