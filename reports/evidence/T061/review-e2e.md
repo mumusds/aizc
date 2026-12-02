@@ -1,6 +1,6 @@
 # T061 设计令牌与基础组件：G4 的 E2E 入口与截图比对（审核记录）
 
-审核者 Codex（只读）。本片改了 CI（`.github/workflows/ci.yml`），是护栏改动，由人合并，审核强度 xhigh；规则与停审以后的做法同 `reports/evidence/T061/review.md`。
+审核者 Codex（只读）。本片改了 CI（`.github/workflows/ci.yml`），是护栏改动，由人合并，审核强度 xhigh；规则见 `.claude/skills/codex-review/SKILL.md`，停审以后的做法同 `reports/evidence/T054/review.md`（T061 第 1 片的审核记录在它自己的分支上）。
 
 分支 `agent/t061-e2e`，从 T054 第 2 片（PR #34）拉出，审核范围是 `f9cd3ab` 之后的改动。交付：
 - G4 的入口（ADR-020）：根 `package.json` 加 `@playwright/test` 1.63.0 与 `npm run test:e2e`，用例在 `tests/e2e`；门禁执行器从 `PLAYWRIGHT_JUNIT_OUTPUT_NAME` 读 junit；

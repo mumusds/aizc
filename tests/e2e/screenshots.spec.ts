@@ -179,6 +179,21 @@ test('a junit file or results directory in design/ is refused, links followed', 
     symlinkSync(path.join(design, 'screenshots', 'light', 'not-yet.xml'), path.join(work, 'reports', 'dangling.xml'));
     expect(writesInDesign([path.join(work, 'reports', 'dangling.xml')], design)).toMatch(/overlaps/);
     expect(outputInDesign(['--output', '/'], design)).toMatch(/overlaps/); // the root holds design/ too
+    // A name that starts with two dots is a name, not the way up: inside design/ it is inside.
+    expect(writesInDesign([path.join(design, '..junit.xml')], design)).toMatch(/overlaps/);
+    const holder = path.join(work, 'holder');
+    mkdirSync(path.join(holder, '..work', 'design'), { recursive: true });
+    expect(outputInDesign(['--output', holder], path.join(holder, '..work', 'design'))).toMatch(/overlaps/);
+    // A dangling link with a relative target, reached through a directory that is itself a link: the target is read
+    // from where the link really is.
+    mkdirSync(path.join(work, 'real', 'deep'), { recursive: true });
+    symlinkSync(path.join(work, 'real', 'deep'), path.join(work, 'alias'));
+    symlinkSync(
+      path.join('..', '..', 'design', 'screenshots', 'light', 'later.xml'),
+      path.join(work, 'real', 'deep', 'rel.xml'),
+    );
+    // From work/real/deep, ../../design is work/design (read from work/alias it would seem to be outside work).
+    expect(writesInDesign([path.join(work, 'alias', 'rel.xml')], design)).toMatch(/overlaps/);
     expect(
       writesInDesign([path.join(work, 'reports', 'junit.xml'), path.join(work, 'reports', 'results')], design),
     ).toBeNull();
@@ -210,6 +225,20 @@ test('a run given an output directory inside design/ stops as the config loads',
   expect(run.status).not.toBe(0);
   expect(run.stdout + run.stderr).toMatch(/overlaps/);
   expect(existsSync(probe)).toBe(false);
+});
+
+test('a relative junit path is where the run starts from: the report is written there and nowhere else', () => {
+  const run = mkdtempSync(path.join(tmpdir(), 'e2e-run-'));
+  try {
+    const root = path.dirname(DESIGN_DIR);
+    const relative = path.relative(root, path.join(run, 'report', 'junit.xml'));
+    const child = childRun([], { TV_E2E_RUN: run, PLAYWRIGHT_JUNIT_OUTPUT_NAME: relative });
+    expect(child.status, child.stdout + child.stderr).toBe(0);
+    expect(existsSync(path.join(run, 'report', 'junit.xml'))).toBe(true);
+    expect(existsSync(path.resolve(root, 'tests/e2e', relative))).toBe(false); // not read from the config's folder
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
 });
 
 test('a run whose junit would land in design/ stops as the config loads, and writes nothing there', () => {

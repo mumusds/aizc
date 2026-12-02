@@ -23,7 +23,9 @@ export function realLocation(target: string, depth = 0): string {
   const rest: string[] = [];
   while (!existsSync(existing) && path.dirname(existing) !== existing) {
     if (isLink(existing) && depth < 40) {
-      return realLocation(path.join(path.resolve(path.dirname(existing), readlinkSync(existing)), ...rest), depth + 1);
+      // A relative target is read from the directory the link really is in (its parent may itself be a link).
+      const from = realpathSync(path.dirname(existing));
+      return realLocation(path.join(path.resolve(from, readlinkSync(existing)), ...rest), depth + 1);
     }
     rest.unshift(path.basename(existing));
     existing = path.dirname(existing);
@@ -36,7 +38,8 @@ export function overlapsDesign(target: string, design = DESIGN_DIR): boolean {
   const [where, baselines] = [realLocation(target), realLocation(design)];
   const inside = (dir: string, of: string) => {
     const relative = path.relative(of, dir);
-    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    const up = relative === '..' || relative.startsWith('..' + path.sep); // not a name like ..junit.xml
+    return relative === '' || (!up && !path.isAbsolute(relative));
   };
   return inside(where, baselines) || inside(baselines, where);
 }
