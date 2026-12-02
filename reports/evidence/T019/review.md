@@ -183,3 +183,11 @@
 - 原始日志：`reports/runtime/mutants-20261202T091623Z-t019a-r8/mutants.log`，SHA-256 `47e3c2f9a0bab7ecb5098143b96b5abf614792eb19becc57ba0092837f979921`。
 
 高、中级条数：7、5、3、2、3、2、2、2。8 轮用满，按规则对第 8 轮之后的修复（`30c7c8d..`）做收口复核。
+
+### 第 1 片收口复核：通过
+
+- 审核的差异：`30c7c8d..78b516d`（R8-F1、R8-F2 的修复与记录）
+- 结论：pass；高 0、中 0、低 0；没有后续待办。审核意见：`complete` 与 `block` 都在改状态之前拒绝非 None 的写回结果；最后一次尝试提前提交后，回收把父任务置为 failed，已提交的子任务仍在队列；新增用例覆盖了这两处
+- 原始结果：`reports/runtime/codex-review-20261202T091944Z-rclosing.Y81b7r/review.json`，SHA-256 `fe2aee9be409906eda8afc8135eb9b3beb5585bf6f95d86cc3420f6667ee0d12`
+
+**结论：第 1 片收口复核通过（受审提交 `78b516d`）。** 把 main 合进来、跑门禁、合并。第 2 片（worker 循环）在 `agent/t019-worker` 上继续审核。
