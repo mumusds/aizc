@@ -52,6 +52,9 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "unsupported_media_type": Code(415, "不支持这种类型。"),
         "invalid_request": Code(422, "请求格式不对。"),
         "current_password_invalid": Code(422, "当前密码不对。"),
+        # Plaintext secrets in a short input (docs/07 section 1, docs/32 section 5): not saved; the command bar and the
+        # extension encrypt on the device. Which inputs count is T001's and T037's.
+        "secret_in_plaintext": Code(422, "内容里有明文密钥，没有保存。请在知藏的命令栏或扩展里保存，它们在本机加密。"),
         "rate_limited": Code(429, "尝试次数过多，请稍后再试。", retryable=True),
         "internal_error": Code(500, "服务出错了。", retryable=True),
         "unavailable": Code(503, "服务暂不可用。", retryable=True),

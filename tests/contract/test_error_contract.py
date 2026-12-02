@@ -31,6 +31,7 @@ PROMISED = {
     "payload_too_large": (413, False),
     "unsupported_media_type": (415, False),
     "invalid_request": (422, False),
+    "secret_in_plaintext": (422, False),
     "rate_limited": (429, True),
     "internal_error": (500, True),
     "unavailable": (503, True),
