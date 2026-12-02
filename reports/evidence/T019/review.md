@@ -67,3 +67,22 @@
 - 原始日志：`reports/runtime/mutants-20261202T071756Z-t019a-r2/mutants.log`，SHA-256 `0cbf7b6a3ffccfc066fa9b74289b0a5a8c1ff664d51f47a8099f6ca89a0ec3fb`。
 
 高、中级条数：7、5。
+
+### 第 3 轮
+
+- 审核的提交：`origin/main...2e07d78`，重点是 `2d5a9cf..2e07d78`
+- 结论：changes_requested；高 0、中 3、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T071940Z-r3.dFBWVG/review.json`，SHA-256 `48bc46440bf771666c489ac292292cc203826d90b4dd069723730fba259a0d43`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`d4dacc3`） |
+|---|---|---|---|---|
+| R3-F1 | 中 | 重放入队用 `FOR SHARE` 锁住已有任务，挡住运行中任务的续租与完成（它们拿 `FOR UPDATE`）；入队事务拖久了，心跳会在拿到锁时发现租约已过 | 成立 | 去重查找改用 `FOR KEY SHARE`（仍防删除）；迁移的行锁与领取、回收的候选锁改用 `FOR NO KEY UPDATE`（这些更新不改键列）。领取也要改，否则重放事务开着时，`FOR UPDATE SKIP LOCKED` 会跳过这个任务。用例：重放入队的事务开着时，续租与领取都不被挡住 |
+| R3-F2 | 中 | 只传一个类型名的字符串时，`list(types)` 拆成单个字符，领取悄悄返回空 | 成立 | 传字符串时报 TypeError；用例 |
+| R3-F3 | 中 | 回收隔离的用例里，另一个工作区没有可回收的任务，断言测不出越界 | 成立 | 两个工作区各有一个过期的运行中任务，回收一个工作区只返回本区的任务，另一个仍在运行、令牌不变 |
+
+变异检验（受测提交 `d4dacc3`，测试解释器 Python 3.12.14（uv），PostgreSQL 17 容器 tv-pg17）：
+- 不改入变异：退出码 0，62 个通过。
+- 37 处变异都抓到，每处退出码 1。新增 5 处：去重查找改回 `FOR SHARE`、迁移的行锁改回 `FOR UPDATE`、领取改回 `FOR UPDATE SKIP LOCKED`、不拒绝字符串、回收不设工作区上下文。
+- 原始日志：`reports/runtime/mutants-20261202T072721Z-t019a-r3/mutants.log`，SHA-256 `df9d94176bf6ffa3d157aa4f583c692445c21744ff2e8cc9d69df03d6a95ad45`。
+
+高、中级条数：7、5、3。
