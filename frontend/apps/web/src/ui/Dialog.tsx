@@ -3,20 +3,23 @@ import { createPortal } from 'react-dom';
 import { useText } from '../I18nProvider.tsx';
 import { Button } from './Button.tsx';
 import { classes, composing } from './classes.ts';
+import { closeModal, openModal } from './modal.ts';
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
 
 /**
  * The controls Tab reaches inside `box`, in order: not disabled (a disabled fieldset disables what it holds), not
- * hidden by an attribute or by CSS (checkVisibility, where the browser has it), not inside something inert.
+ * taken out of the Tab order (a negative tabindex), not hidden by an attribute or by CSS (display, visibility:
+ * checkVisibility, where the browser has it), not inside something inert.
  */
 const reachable = (box: HTMLElement) =>
   [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
     (item) =>
       !item.matches(':disabled') &&
+      item.tabIndex >= 0 &&
       !item.closest('[hidden], [inert]') &&
-      (typeof item.checkVisibility !== 'function' || item.checkVisibility()),
+      (typeof item.checkVisibility !== 'function' ||
+        item.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true })),
   );
 
 interface Props {
@@ -43,33 +46,27 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
   const [before] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
   useEffect(() => {
     const shade = box.current?.parentElement;
-    // Everything else on the page is inert while the dialog is open, what appears later too (a toast with an undo).
-    const made: Element[] = [];
-    const quiet = (element: Element) => {
-      if (element === shade || element.hasAttribute('inert')) return;
-      element.setAttribute('inert', '');
-      made.push(element);
-    };
-    [...document.body.children].forEach(quiet);
-    // A dialog opened from this one comes after it and is not quieted: it makes this one inert in turn.
-    const watcher = new MutationObserver((changes) =>
-      changes.forEach((change) =>
-        change.addedNodes.forEach((node) => node instanceof Element && !node.matches('.shade') && quiet(node)),
-      ),
-    );
-    watcher.observe(document.body, { childList: true });
-    const body = box.current?.querySelector<HTMLElement>('.dialog__body');
+    if (!shade) return;
+    // Everything else on the page is inert while the dialog is open (modal.ts), what appears later too.
+    openModal(shade);
     if (!box.current?.contains(document.activeElement)) {
-      const start = (body && reachable(body)[0]) ?? (box.current && reachable(box.current)[0]) ?? box.current;
-      start?.focus();
+      // The first control that really takes focus: of the body, then of the dialog, then the dialog itself.
+      const body = box.current?.querySelector<HTMLElement>('.dialog__body');
+      const candidates = [...(body ? reachable(body) : []), ...(box.current ? reachable(box.current) : [])];
+      for (const candidate of [...candidates, box.current]) {
+        candidate?.focus();
+        if (document.activeElement === candidate) break;
+      }
     }
     return () => {
-      watcher.disconnect();
-      for (const element of made) element.removeAttribute('inert');
-      before?.focus();
+      // Focus goes back only from the top dialog: one closing below another leaves focus where the user is.
+      if (closeModal(shade)) before?.focus();
     };
   }, [before]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // A dialog opened from this one is rendered elsewhere in the page, but its keys still bubble up here through
+    // React: only keys from this dialog's own elements are this dialog's to handle.
+    if (!(event.target instanceof Node) || !box.current?.contains(event.target)) return;
     if (composing(event)) return;
     if (event.key === 'Escape') {
       event.stopPropagation();

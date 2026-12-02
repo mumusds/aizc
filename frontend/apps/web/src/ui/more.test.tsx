@@ -482,3 +482,124 @@ test('a dialog opened from a dialog is the live one: the first goes inert behind
   assert.equal(outer?.hasAttribute('inert'), false);
   await act(async () => root.unmount());
 });
+
+test('the command bar keeps its rows as more is typed on the last line', async () => {
+  function Bar() {
+    const [value, setValue] = useState('one\ntwo\nthree');
+    return (
+      <>
+        <CommandBar mode="memo" value={value} onChange={setValue} onSubmit={() => undefined} />
+        <button type="button" data-testid="more" onClick={() => setValue(`${value}!`)}>
+          +
+        </button>
+      </>
+    );
+  }
+  const { container } = await mount(<Bar />);
+  const rows = () => container.querySelector('textarea')?.getAttribute('rows');
+  assert.equal(rows(), '3');
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="more"]')?.click());
+  assert.equal(container.querySelector('textarea')?.value, 'one\ntwo\nthree!');
+  assert.equal(rows(), '3', 'measured again, written again');
+});
+
+test('in a dialog opened from a dialog, Tab moves freely and wraps inside the inner one', async () => {
+  function Nested() {
+    const [inner, setInner] = useState(false);
+    return (
+      <Dialog
+        title="A"
+        onClose={() => undefined}
+        actions={
+          <button type="button" onClick={() => setInner(true)}>
+            open
+          </button>
+        }
+      >
+        {inner && (
+          <Dialog title="B" onClose={() => setInner(false)}>
+            <input data-testid="inner" />
+          </Dialog>
+        )}
+      </Dialog>
+    );
+  }
+  const { root } = await mount(<Nested />);
+  await act(async () => document.querySelector<HTMLButtonElement>('.dialog__actions button')?.click());
+  const field = document.querySelector('[data-testid="inner"]') as HTMLElement;
+  assert.equal(document.activeElement, field);
+  assert.equal(await press(field, { key: 'Tab' }), true, 'forward from the middle: the browser moves on');
+  assert.equal(await press(field, { key: 'Tab', shiftKey: true }), true, 'and back');
+  const shades = [...document.querySelectorAll('.shade')];
+  const innerShade = shades.at(-1) as Element;
+  const ok = [...innerShade.querySelectorAll<HTMLButtonElement>('.dialog__actions button')].at(-1) as HTMLElement;
+  ok.focus();
+  assert.equal(await press(ok, { key: 'Tab' }), false, 'at the inner end it wraps');
+  assert.equal(document.activeElement, innerShade.querySelector('.dialog__head button'));
+  await act(async () => root.unmount());
+});
+
+test('a dialog leaves out controls Tab skips, and moves on when the first one cannot take focus', async () => {
+  const { root } = await mount(
+    <Dialog
+      title="T"
+      onClose={() => undefined}
+      actions={
+        <>
+          <button type="button">A</button>
+          <button type="button" tabIndex={-1}>
+            skipped
+          </button>
+        </>
+      }
+    >
+      <input data-testid="first" />
+      <input data-testid="second" />
+    </Dialog>,
+  );
+  const shade = [...document.querySelectorAll('.shade')].at(-1) as Element;
+  const [a] = [...shade.querySelectorAll<HTMLButtonElement>('.dialog__actions button')];
+  a?.focus();
+  assert.equal(await press(a as Element, { key: 'Tab' }), false, 'A is the last Tab reaches: it wraps');
+  await act(async () => root.unmount());
+
+  // The first control refuses focus (as a visibility:hidden one does): the next one gets it.
+  const original = dom.window.HTMLInputElement.prototype.focus;
+  dom.window.HTMLInputElement.prototype.focus = function focus(this: HTMLInputElement, ...args) {
+    if (this.dataset.testid !== 'first') original.apply(this, args);
+  };
+  try {
+    const { root: again } = await mount(
+      <Dialog title="T" onClose={() => undefined}>
+        <input data-testid="first" />
+        <input data-testid="second" />
+      </Dialog>,
+    );
+    assert.equal(document.activeElement, document.querySelector('.shade:last-of-type [data-testid="second"]'));
+    await act(async () => again.unmount());
+  } finally {
+    dom.window.HTMLInputElement.prototype.focus = original;
+  }
+});
+
+test('two dialogs opened one after the other: closing the lower one first keeps the page inert and focus on top', async () => {
+  const page = document.body.appendChild(document.createElement('button'));
+  page.focus();
+  const lower = await mount(
+    <Dialog title="L" onClose={() => undefined}>
+      <input data-testid="lower" />
+    </Dialog>,
+  );
+  const upper = await mount(
+    <Dialog title="U" onClose={() => undefined}>
+      <input data-testid="upper" />
+    </Dialog>,
+  );
+  const top = document.querySelector('[data-testid="upper"]');
+  assert.equal(document.activeElement, top);
+  await act(async () => lower.root.unmount());
+  assert.equal(page.hasAttribute('inert'), true, 'the page stays inert under the upper dialog');
+  assert.equal(document.activeElement, top, 'focus stays on top');
+  await act(async () => upper.root.unmount());
+  assert.equal(page.hasAttribute('inert'), false);
+});
