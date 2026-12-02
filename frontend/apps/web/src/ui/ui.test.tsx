@@ -122,20 +122,30 @@ test('the mode label says every input mode in words, in its colour, and is read 
   }
 });
 
-test('a tag shows who added it, and whether it is chosen', async () => {
-  const shown = await render(
-    <>
-      <Tag by="user">a</Tag>
-      <Tag by="ai">b</Tag>
-      <Tag by="user" on>
-        c
-      </Tag>
-    </>,
-  );
-  assert.deepEqual(
-    [...shown.querySelectorAll('span')].map((tag) => tag.className),
-    ['tag', 'tag tag--ai', 'tag tag--on'],
-  );
+test('a tag shows who added it, by its border, on hover and to a screen reader, and whether it is chosen', async () => {
+  for (const locale of LOCALES) {
+    const shown = await render(
+      <>
+        <Tag by="user">a</Tag>
+        <Tag by="ai">b</Tag>
+        <Tag by="user" on>
+          c
+        </Tag>
+      </>,
+      locale,
+    );
+    const tags = [...shown.querySelectorAll(':scope > .tag')];
+    const [user, ai] = [catalogs[locale]['tag.by_user'], catalogs[locale]['tag.by_ai']];
+    assert.deepEqual(
+      tags.map((tag) => [tag.className, tag.getAttribute('title'), tag.querySelector('.sr-only')?.textContent]),
+      [
+        ['tag', user, user],
+        ['tag tag--ai', ai, ai],
+        ['tag tag--on', user, user],
+      ],
+    );
+    assert.equal(tags[1]?.firstChild?.textContent, 'b', 'the tag itself comes first');
+  }
 });
 
 test("the status bar shows each segment's words, its dot only repeating them", async () => {
