@@ -738,6 +738,6 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）；网页端 `frontend/apps/web/src/i18n.test.ts` 用国际化库格式化两份目录的每一条。命令菜单的界面用例在 T038 第 2 片。
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用国际化库格式化两份目录每一条的前端测试来自 T054 第 2 片（PR #34，已合并进 main）；本分支叠在 ADR-032 上、早于它，分支上的 `frontend/apps/web/src/i18n.test.ts` 只核对 `app.full_name`，合并进 main 以后这四个键才经过那项逐条格式化。命令菜单的界面用例在 T038 第 2 片。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
