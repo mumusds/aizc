@@ -123,5 +123,8 @@ export default defineConfig(
     },
   },
   { files: TESTS, languageOptions: { globals: { ...globals.browser, ...globals.node } } },
-  { files: ['extension/**/*.mjs', 'eslint.config.mjs'], languageOptions: { globals: globals.node } },
+  {
+    files: ['extension/**/*.mjs', 'eslint.config.mjs', 'tests/e2e/**/*.{ts,mjs}'],
+    languageOptions: { globals: globals.node },
+  },
 );
