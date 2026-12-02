@@ -132,8 +132,8 @@ const shown = ({ r, g, b, a }: Rgba) =>
 
 const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var(--${name})`);
 const NOT_A_COLOUR = /^(inherit|currentcolor|unset|initial|revert|none)$/i;
-// Shapes that hold no text: the status dots.
-const TEXTLESS = /^\.dot\b/;
+// Shapes that hold no text: the status dots, and the shade behind a dialog (the dialog on it has its own background).
+const TEXTLESS = /^(\.dot\b|\.shade$)/;
 /** Controls found by their border alone when empty (WCAG 1.4.11): inputs and the command bar, however the selector
  * reaches them (.input, .field .input, .cmd:focus-within). */
 export const bounded = (selector: string) => {
