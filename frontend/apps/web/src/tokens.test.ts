@@ -1,11 +1,12 @@
 // T061, docs/39 §2 and §4: the web app uses design/tokens.css itself, not a copy with values of its own (the extension
 // ships the same file, extension/test); what it defines is contracts/design-tokens.json; and each colour pair the
-// components put text on passes AA in both themes.
+// styles put text on, read from the styles themselves, passes AA in both themes.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { type Rule, rules, rulesOf } from './css.testing.ts';
 
 const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const read = (file: string) => readFileSync(path.join(ROOT, file), 'utf8');
@@ -63,37 +64,117 @@ const contrast = (a: string, b: string) => {
   return (high + 0.05) / (low + 0.05);
 };
 
-// [text, background, minimum]: every pair ui.css and shell.css put text on (AA: 4.5 for text, 3 for the focus ring),
-// and each mode, type and state colour on its own soft background (mode label, type mark, status).
-const PAIRS: [string, string, number][] = [
-  ['text', 'bg', 4.5],
-  ['text-2', 'bg', 4.5],
-  ['text', 'bg-raised', 4.5],
-  ['text', 'bg-hover', 4.5],
-  ['text', 'bg-sunken', 4.5],
-  ['text-2', 'bg-sunken', 4.5], // status bar, tag, language switcher
-  ['accent-contrast', 'accent', 4.5], // primary button
-  ['accent', 'bg', 4.5], // chosen tag
-  ['danger', 'bg', 4.5], // a field's error
-  ['danger', 'bg-raised', 4.5], // danger button
-  ['focus', 'bg', 3],
-  ['focus', 'bg-raised', 3],
-  ...Object.keys(json.aliases).map((alias): [string, string, number] => [alias, `${alias}-soft`, 4.5]),
-];
+const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var(--${name})`);
+const THEMES = { light, dark: { ...light, ...darkByChoice } };
 
-test('every pair the components put text on passes AA in both themes', () => {
-  for (const [theme, values] of [
-    ['light', light],
-    ['dark', { ...light, ...darkByChoice }],
-  ] as const) {
-    const colour = (name: string): string => {
-      const value = values[name] ?? '';
-      const alias = /^var\(--([\w-]+)\)$/.exec(value);
-      return alias ? colour(alias[1] ?? '') : value;
-    };
-    for (const [text, background, minimum] of PAIRS) {
-      const ratio = contrast(colour(text), colour(background));
-      assert.ok(ratio >= minimum, `${theme}: ${text} on ${background} is ${ratio.toFixed(2)}:1`);
+interface Pair {
+  where: string;
+  text: string;
+  background: string;
+  minimum: number;
+  locals: Record<string, string>; // the custom properties in force: --mode on a mode label, --c on a type mark
+}
+
+const one = (value: string | undefined) => (value && /^var\(--[\w-]+\)$/.test(value) ? value : undefined);
+const localsIn = (value: string) =>
+  [...value.matchAll(/var\(--([\w-]+)\)/g)].map((m) => m[1] ?? '').filter((n) => !(n in light));
+const own = (rule: Rule) =>
+  Object.fromEntries(
+    rule.declarations.filter((d) => d.property.startsWith('--')).map((d) => [d.property.slice(2), d.value]),
+  );
+const get = (rule: Rule, ...properties: string[]) =>
+  rule.declarations.findLast((d) => properties.includes(d.property))?.value;
+
+/**
+ * The colour pairs a set of rules puts text on: a rule's text colour on its own background; a text colour with no
+ * background of its own on every surface it may sit on; a background with no text colour of its own under the text
+ * colour of the rule it modifies (.btn:hover under .btn); the focus ring on every surface. A custom property is taken
+ * from each rule that defines the ones the pair names (each [data-mode] for the mode label, each .mark--* for a mark).
+ */
+function pairsOf(sheet: Rule[]): Pair[] {
+  const found: Pair[] = [];
+  for (const rule of sheet) {
+    const where = `${rule.file} ${rule.selector}`;
+    const text = one(get(rule, 'color'));
+    const background = one(get(rule, 'background-color', 'background'));
+    const outline = /var\(--[\w-]+\)/.exec(get(rule, 'outline', 'outline-color') ?? '')?.[0];
+    const candidates: [string, string, number][] = [];
+    if (text && background) candidates.push([text, background, 4.5]);
+    if (text && !background) for (const surface of SURFACES) candidates.push([text, surface, 4.5]);
+    if (!text && background) {
+      const bases = sheet.filter((base) =>
+        rule.selector
+          .split(',')
+          .some((part) =>
+            base.selector.split(',').some((b) => new RegExp(`^${escape(b.trim())}[-:.[]`).test(part.trim())),
+          ),
+      );
+      for (const base of bases) {
+        const baseText = one(get(base, 'color'));
+        if (baseText) candidates.push([baseText, background, 4.5]);
+      }
     }
+    if (outline) for (const surface of SURFACES) candidates.push([outline, surface, 3]);
+    for (const [fg, bg, minimum] of candidates) {
+      const needed = [...localsIn(fg), ...localsIn(bg)];
+      const contexts = needed.length
+        ? sheet.filter((other) => needed.every((name) => name in own(other))).map(own)
+        : [own(rule)];
+      if (!contexts.length)
+        found.push({
+          where: `${where} (no rule defines ${needed.join(', ')})`,
+          text: fg,
+          background: bg,
+          minimum: Infinity,
+          locals: {},
+        });
+      for (const locals of contexts) found.push({ where, text: fg, background: bg, minimum, locals });
+    }
+  }
+  return found;
+}
+const escape = (selector: string) => selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function failures(pairs: Pair[]): string[] {
+  const failed: string[] = [];
+  for (const [theme, values] of Object.entries(THEMES)) {
+    const colour = (value: string, locals: Record<string, string>, depth = 0): string => {
+      const name = /^var\(--([\w-]+)\)$/.exec(value)?.[1];
+      if (!name || depth > 8) return value;
+      return colour(locals[name] ?? values[name] ?? '', locals, depth + 1);
+    };
+    for (const { where, text, background, minimum, locals } of pairs) {
+      const [fg, bg] = [colour(text, locals), colour(background, locals)];
+      const ratio = /^#[0-9a-f]{6}$/i.test(fg) && /^#[0-9a-f]{6}$/i.test(bg) ? contrast(fg, bg) : 0;
+      if (ratio < minimum) failed.push(`${theme}: ${where}: ${text} on ${background} is ${ratio.toFixed(2)}:1`);
+    }
+  }
+  return failed;
+}
+
+test('every colour pair the styles put text on passes AA in both themes, and so does the focus ring', () => {
+  const pairs = pairsOf(rules);
+  assert.ok(pairs.length > 40, `only ${pairs.length} pairs found`);
+  assert.deepEqual(failures(pairs), []);
+});
+
+test('the contrast check reads the pairs from the styles themselves', () => {
+  const sample = (css: string) => failures(pairsOf(rulesOf(css, 'sample.css')));
+  for (const css of [
+    '.btn--primary { background: var(--accent); color: var(--accent); }', // the text vanishes
+    '.a { color: var(--bg-hover); }', // on its own surface
+    '.btn { color: var(--line); } .btn:hover { background: var(--bg-hover); }',
+    '[data-mode="x"] { --m: var(--bg); --ms: var(--bg-raised); } .label { color: var(--m); background: var(--ms); }',
+    '.a { outline: 2px solid var(--line); }',
+    '.a { color: var(--nowhere); }',
+  ]) {
+    assert.notDeepEqual(sample(css), [], css);
+  }
+  for (const css of [
+    '.btn--primary { background: var(--accent); color: var(--accent-contrast); }',
+    '.mark { --c: var(--hue-slate); --cs: var(--hue-slate-soft); color: var(--c); background: var(--cs); }',
+    '.a { color: var(--text-2); background: transparent; }',
+  ]) {
+    assert.deepEqual(sample(css), [], css);
   }
 });

@@ -8,13 +8,18 @@ type Props = Omit<InputHTMLAttributes<HTMLInputElement>, 'aria-describedby' | 'a
   mono?: boolean;
 };
 
+const shows = (node: ReactNode) => node != null && node !== false && node !== true && node !== '';
+
 /** A labelled input (docs/39 §5): the label names it, the help and the error describe it, and an error marks it invalid. */
 export function Field({ label, help, error, mono = false, id, className, ...input }: Props) {
   const ownId = useId();
   const inputId = id ?? ownId;
   const helpId = `${inputId}-help`;
   const errorId = `${inputId}-error`;
-  const describedBy = classes(help != null && helpId, error != null && errorId);
+  // `error={failed && text(key)}` passes false when all is well: only something to show counts.
+  const hasHelp = shows(help);
+  const hasError = shows(error);
+  const describedBy = classes(hasHelp && helpId, hasError && errorId);
   return (
     <div className="field">
       <label htmlFor={inputId}>{label}</label>
@@ -23,14 +28,14 @@ export function Field({ label, help, error, mono = false, id, className, ...inpu
         id={inputId}
         className={classes('input', mono && 'input--mono', className)}
         aria-describedby={describedBy || undefined}
-        aria-invalid={error != null ? true : undefined}
+        aria-invalid={hasError ? true : undefined}
       />
-      {help != null && (
+      {hasHelp && (
         <p id={helpId} className="field__help">
           {help}
         </p>
       )}
-      {error != null && (
+      {hasError && (
         <p id={errorId} className="field__error">
           {error}
         </p>

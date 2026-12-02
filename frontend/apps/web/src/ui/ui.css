@@ -248,9 +248,21 @@ textarea {
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
 }
+/* docs/14 §6: a touch target is at least 44px. Wherever touch is possible, controls get --s-7 (48px) both ways; the
+   prototype's sizes stay for mouse-only screens. */
+@media (any-pointer: coarse) {
+  .btn,
+  .input {
+    min-height: var(--s-7);
+  }
+  .btn {
+    min-width: var(--s-7);
+  }
+}
 
 /* Status bar: fixed to the bottom, one segment per fact; the dot repeats in colour what the words say. */
 .statusbar {
+  overflow: hidden;
   position: fixed;
   right: 0;
   bottom: 0;
@@ -280,6 +292,12 @@ textarea {
 .statusbar__item--grow {
   flex: 1;
   border-right: 0;
+}
+/* Below 760px only the first facts stay; the secondary ones fold away, as in the prototype (docs/39 §8). */
+@media (max-width: 760px) {
+  .statusbar__item--secondary {
+    display: none;
+  }
 }
 .dot {
   flex: none;

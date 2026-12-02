@@ -12,6 +12,7 @@ import { type InputMode, ModeLabel } from './ModeLabel.tsx';
 import { StatusBar } from './StatusBar.tsx';
 import { Tag } from './Tag.tsx';
 import { MARKED_TYPES, TypeMark } from './TypeMark.tsx';
+import { rules } from '../css.testing.ts';
 
 const enums = JSON.parse(readFileSync(new URL('../../../../../contracts/enums.json', import.meta.url), 'utf8')) as {
   input_modes: InputMode[];
@@ -144,7 +145,7 @@ test("the status bar shows each segment's words, its dot only repeating them", a
         { id: 'sync', label: 'S', tone: 'ok' },
         { id: 'space', label: '', grow: true },
         { id: 'vault', label: 'V', tone: 'idle' },
-        { id: 'plain', label: 'P' },
+        { id: 'plain', label: 'P', secondary: true },
       ]}
     />,
   );
@@ -157,11 +158,54 @@ test("the status bar shows each segment's words, its dot only repeating them", a
       ['statusbar__item', 'S'],
       ['statusbar__item statusbar__item--grow', ''],
       ['statusbar__item', 'V'],
-      ['statusbar__item', 'P'],
+      ['statusbar__item statusbar__item--secondary', 'P'],
     ],
   );
   assert.equal(items[0]?.querySelector('i')?.className, 'dot dot--ok');
   assert.equal(items[2]?.querySelector('i')?.className, 'dot');
   assert.equal(items[3]?.querySelector('i'), null);
   for (const dot of bar.querySelectorAll('i')) assert.equal(dot.getAttribute('aria-hidden'), 'true');
+  // Below 760px the secondary segments fold away, as in the prototype; what still does not fit is cut, not pushed out.
+  const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
+  assert.deepEqual(narrow.find(({ selector }) => selector === '.statusbar__item--secondary')?.declarations, [
+    { property: 'display', value: 'none' },
+  ]);
+  assert.ok(
+    rules.some(
+      ({ selector, declarations }) =>
+        selector === '.statusbar' && declarations.some((d) => d.property === 'overflow' && d.value === 'hidden'),
+    ),
+  );
+});
+
+test('a field shows an error only when there is one: false, empty or none leaves it valid', async () => {
+  const container = dom.window.document.body.appendChild(dom.window.document.createElement('div'));
+  const root = createRoot(container);
+  const show = (error: ReactNode) =>
+    act(async () =>
+      root.render(
+        <I18nProvider initial="zh-CN">
+          <Field label="L" error={error} />
+        </I18nProvider>,
+      ),
+    );
+  const state = () => {
+    const input = container.querySelector('input');
+    return [
+      input?.getAttribute('aria-invalid'),
+      input?.getAttribute('aria-describedby'),
+      container.querySelectorAll('p').length,
+    ];
+  };
+  for (const none of [false, '', null, undefined, true]) {
+    await show(none);
+    assert.deepEqual(state(), [null, null, 0], String(none));
+  }
+  await show('E');
+  const [invalid, describedBy, shown] = state();
+  assert.equal(invalid, 'true');
+  assert.equal(container.ownerDocument.getElementById(String(describedBy))?.textContent, 'E');
+  assert.equal(shown, 1);
+  await show(false);
+  assert.deepEqual(state(), [null, null, 0]);
 });

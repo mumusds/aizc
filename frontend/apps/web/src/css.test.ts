@@ -2,22 +2,10 @@
 // use the tokens of design/tokens.css, and every token they name exists. Keyboard focus shows and motion stops when the
 // system asks (docs/39 §8).
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { type Rule, rules, rulesOf, tokenNames } from './css.testing.ts';
 
-const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const SOURCE = path.join(ROOT, 'frontend/apps/web/src');
-const sheets = readdirSync(SOURCE, { recursive: true, encoding: 'utf8' })
-  .filter((file) => file.endsWith('.css'))
-  .map((file) => ({ file, css: readFileSync(path.join(SOURCE, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '') }));
-const tokens = new Set(
-  [...readFileSync(path.join(ROOT, 'design/tokens.css'), 'utf8').matchAll(/--([\w-]+):/g)].map((m) => m[1]),
-);
-
-const declarationsOf = (css: string) =>
-  [...css.matchAll(/([\w-]+)\s*:\s*([^;{}]+);/g)].map((m) => ({ property: m[1] ?? '', value: (m[2] ?? '').trim() }));
 const withoutTokens = (value: string) => value.replace(/var\(--[\w-]+\)/g, ' ');
 // Widths, offsets and mix percentages are not colours: what is left is the words.
 const wordsOf = (value: string) =>
@@ -26,7 +14,7 @@ const wordsOf = (value: string) =>
     .match(/[a-z][\w-]*/gi) ?? [];
 
 const COLOURED =
-  /^(color|background(-color)?|border(-(top|right|bottom|left))?(-color)?|outline(-color)?|box-shadow|fill|stroke|caret-color|accent-color|text-decoration-color)$/;
+  /^(color|background(-color)?|border(-(top|right|bottom|left|block|inline)(-(start|end))?)?(-color)?|outline(-color)?|box-shadow|text-shadow|fill|stroke|caret-color|accent-color|text-decoration(-color)?|column-rule(-color)?)$/;
 // What may stand in a coloured property besides tokens: no colour of its own, only keywords, widths and mixes of tokens.
 const COLOURLESS = new Set([
   'transparent',
@@ -43,55 +31,93 @@ const COLOURLESS = new Set([
   'srgb',
 ]);
 const SCALED =
-  /^(font(-size)?|padding(-(top|right|bottom|left|inline|block))?|margin(-(top|right|bottom|left|inline|block))?|gap|row-gap|column-gap|border(-(top|bottom)-(left|right))?-radius)$/;
-const TIMED = /^(transition|animation)(-duration|-delay)?$/;
+  /^((padding|margin|inset)(-[a-z-]+)?|(row-|column-)?gap|font(-size)?|border(-[a-z-]+)?-radius|letter-spacing|text-indent)$/;
+const TIMED = /^(transition|animation)(-[a-z-]+)?$/;
+const OWN_LENGTH = /(^|[\s(,/-])(\d*\.)?\d+(px|rem|em|pt|pc|cm|mm|in|vh|vw|vmin|vmax|ch|ex|lh)\b/i;
+const OWN_TIME = /(^|[\s(,])(\d*\.)?\d+m?s\b/i;
 
-test('colours come only from the tokens', () => {
-  for (const { file, css } of sheets) {
-    assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b/i, `${file} writes a colour in hex`);
-    for (const { property, value } of declarationsOf(css)) {
-      if (!COLOURED.test(property) && !property.startsWith('--')) continue; // a custom property may carry a colour
-      assert.doesNotMatch(value, /\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i, `${file}: ${property}: ${value}`);
-      for (const word of wordsOf(value))
-        assert.ok(COLOURLESS.has(word.toLowerCase()), `${file}: ${property}: ${value} names the colour ${word}`);
+function problems(sheet: Rule[]): string[] {
+  const found: string[] = [];
+  for (const { file, selector, declarations } of sheet) {
+    for (const { property, value } of declarations) {
+      const where = `${file} ${selector} { ${property}: ${value} }`;
+      const custom = property.startsWith('--'); // a custom property may carry any of these: it is checked for all
+      if (COLOURED.test(property) || custom) {
+        if (/#[0-9a-f]{3,8}\b/i.test(value)) found.push(`hex colour: ${where}`);
+        if (/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/i.test(value)) found.push(`colour function: ${where}`);
+        for (const word of wordsOf(value))
+          if (!COLOURLESS.has(word.toLowerCase())) found.push(`colour name ${word}: ${where}`);
+      }
+      if ((SCALED.test(property) || custom) && OWN_LENGTH.test(withoutTokens(value))) found.push(`length: ${where}`);
+      if ((TIMED.test(property) || custom) && OWN_TIME.test(withoutTokens(value))) found.push(`duration: ${where}`);
     }
   }
+  return found;
+}
+
+test('colours, font sizes, spacing, radii and durations come only from the tokens', () => {
+  assert.deepEqual(problems(rules), []);
 });
 
-test('font sizes, spacing, radii and durations come only from the tokens', () => {
-  for (const { file, css } of sheets) {
-    for (const { property, value } of declarationsOf(css)) {
-      const own = withoutTokens(value);
-      if (SCALED.test(property)) {
-        // 0, auto and percentages are not sizes of their own; a font shorthand keeps its family and weight.
-        assert.doesNotMatch(
-          own,
-          /(^|[\s(-])(0?\.\d+|[1-9]\d*(\.\d+)?)(px|rem|em|pt|vh|vw)\b/,
-          `${file}: ${property}: ${value}`,
-        );
-      }
-      if (TIMED.test(property)) assert.doesNotMatch(own, /\d(ms|s)\b/, `${file}: ${property}: ${value}`);
-    }
+test('the check sees through custom properties, logical properties and a last declaration without its semicolon', () => {
+  const sample = (css: string) => problems(rulesOf(css, 'sample.css'));
+  for (const css of [
+    '.a { --local-gap: 13px; gap: var(--local-gap); }',
+    '.a { padding-inline-start: 13px; }',
+    '.a { margin-block: 2px 0 }',
+    '.a { padding: 13px }',
+    '@media (max-width: 760px) { .a { font-size: 11px } }',
+    '.a { border-start-start-radius: 7px; }',
+    '.a { --tint: rgb(0 0 0 / 0.5); }',
+    '.a { color: black; }',
+    '.a { border-left: 3px solid #1f3a6e; }',
+    '.a { transition: opacity 120ms; }',
+    '.a { --pause: 0.2s; }',
+  ]) {
+    assert.notDeepEqual(sample(css), [], css);
+  }
+  for (const css of [
+    '.a { padding: 0 var(--s-3); gap: var(--s-2); font: var(--fs-md) / var(--lh-ui) var(--font-sans) }',
+    '.a { border: 1px solid var(--line); border-radius: 50%; margin: 0 auto; }',
+    '.a { --mode: var(--mode-save); box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode) 24%, transparent); }',
+    '.a { transition: border-color var(--dur-fast) var(--ease); }',
+  ]) {
+    assert.deepEqual(sample(css), [], css);
   }
 });
 
 test('every token a style names exists in design/tokens.css or is defined by the styles themselves', () => {
-  const local = new Set(sheets.flatMap(({ css }) => [...css.matchAll(/(?<![\w-])--([\w-]+)\s*:/g)].map((m) => m[1])));
-  for (const { file, css } of sheets) {
-    for (const [, name] of css.matchAll(/var\(--([\w-]+)/g)) {
-      assert.ok(tokens.has(name) || local.has(name), `${file} names --${name}, which no one defines`);
+  const local = new Set(
+    rules.flatMap(({ declarations }) => declarations.map(({ property }) => property).filter((p) => p.startsWith('--'))),
+  );
+  for (const { file, selector, declarations } of rules) {
+    for (const { value } of declarations) {
+      for (const [, name] of value.matchAll(/var\(--([\w-]+)/g)) {
+        assert.ok(tokenNames.has(name ?? '') || local.has(`--${name}`), `${file} ${selector} names --${name}`);
+      }
     }
   }
 });
 
 test('keyboard focus is visible everywhere, and motion stops when the system asks for less', () => {
-  const ui = sheets.find(({ file }) => file === path.join('ui', 'ui.css'))?.css ?? '';
-  assert.match(ui, /:focus-visible\s*\{\s*outline:\s*2px solid var\(--focus\);/);
-  assert.match(
-    ui,
-    /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\*,\s*\*::before,\s*\*::after\s*\{\s*transition: none !important;\s*animation: none !important;/,
-  );
-  for (const { file, css } of sheets) {
-    assert.doesNotMatch(css, /outline(-style|-width)?:\s*(none|0)\b/, `${file} hides the focus outline`);
+  const ui = rules.filter(({ file }) => file === path.join('ui', 'ui.css'));
+  const focus = ui.find(({ selector, context }) => selector === ':focus-visible' && context === '');
+  assert.deepEqual(focus?.declarations, [
+    { property: 'outline', value: '2px solid var(--focus)' },
+    { property: 'outline-offset', value: '2px' },
+  ]);
+  const calm = ui.find(({ context }) => context === '@media (prefers-reduced-motion: reduce)');
+  assert.ok(calm);
+  assert.match(calm.selector.replace(/\s+/g, ' '), /^\*, \*::before, \*::after$/);
+  assert.deepEqual(calm.declarations, [
+    { property: 'transition', value: 'none !important' },
+    { property: 'animation', value: 'none !important' },
+  ]);
+  for (const { file, selector, declarations } of rules) {
+    for (const { property, value } of declarations) {
+      if (/^outline(-style|-width)?$/.test(property)) {
+        assert.doesNotMatch(value, /^(none|0)\b/, `${file} ${selector} hides the focus outline`);
+      }
+    }
   }
 });

@@ -16,3 +16,14 @@ test('on touch screens each language button is at least 44px high', () => {
   assert.ok(value, `${token} is not a px token`);
   assert.ok(Number(value[1]) >= 44, `${token} is ${value[1]}px`);
 });
+
+test('on touch screens buttons and inputs are at least 44px high, and a button at least 44px wide', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const size = (name: string) => Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1] ?? 0);
+  const coarse =
+    /@media \(any-pointer: coarse\) \{\s*\.btn,\s*\.input \{\s*min-height: var\(--([\w-]+)\);\s*\}\s*\.btn \{\s*min-width: var\(--([\w-]+)\);/.exec(
+      ui,
+    );
+  assert.ok(coarse, 'no touch-screen size for buttons and inputs');
+  assert.ok(size(coarse[1] ?? '') >= 44 && size(coarse[2] ?? '') >= 44, `${coarse[1]}, ${coarse[2]}`);
+});
