@@ -57,6 +57,7 @@ skipped, one under way rolls back at its check before COMMIT (the same check as 
 """
 
 import logging
+import math
 import os
 import random
 import select
@@ -305,7 +306,7 @@ def _within(write: jobs.WriteBack | None, deadline: float) -> jobs.WriteBack:
     """The handler's write-back under what is left of the step as its statement timeout, the final ones too."""
 
     def bounded(conn: jobs.Writes) -> Any:
-        left_ms = int((deadline - time.monotonic()) * 1000)
+        left_ms = math.ceil((deadline - time.monotonic()) * 1000)  # up: a cancel never comes before the step time
         if left_ms <= 0:  # 0 would mean no timeout at all
             raise _PastStep
         conn.execute(text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(left_ms)})

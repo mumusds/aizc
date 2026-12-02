@@ -411,6 +411,8 @@ def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_ro
 def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    with engine.connect() as conn:  # so only the statement timeout can end the wait
+        assert conn.execute(text("SHOW lock_timeout")).scalar_one() == "0"
     job_id = put(engine, workspace, "finish")
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
     with live_db.admin() as holder:  # the write-back's final row lock waits for this
@@ -828,7 +830,7 @@ def blocked_behind(live_db: LiveDatabase, holder_pid: int) -> None:
     pytest.fail("nothing started waiting for the held lock")
 
 
-@pytest.mark.parametrize("outcome", ["done", "block", "retry"])
+@pytest.mark.parametrize("outcome", ["done", "block", "retry", "raise"])
 def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write_back_back(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
 ) -> None:
@@ -839,6 +841,8 @@ def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write
     def writes(claimed: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, workspace, "test_mark", {"attempt": claimed.attempt}, dedupe_key="behind-the-lock")
+            if outcome == "raise":  # then handler_error is what waits for the row lock
+                raise RuntimeError("a write-back bug")
 
         if outcome == "retry":
             return worker.Retry("upstream_timeout")
