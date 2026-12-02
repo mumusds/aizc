@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
@@ -318,9 +318,23 @@ def test_a_handler_back_from_native_code_after_its_step_time_writes_nothing_back
     assert state_of(live_db, job_id) == ("running", 1)  # until its lease is reaped
 
 
+def spy_on_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Names of the jobs write calls (complete, fail, block) that start from now on."""
+    started: list[str] = []
+    for name in ("complete", "fail", "block"):
+        real = getattr(jobs, name)
+
+        def spy(*args: Any, _name: str = name, _real: Callable[..., Any] = real, **kwargs: Any) -> Any:
+            started.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(jobs, name, spy)
+    return started
+
+
 @pytest.mark.parametrize("outcome", ["done", "retry"])
 def test_a_handler_back_after_its_step_time_has_its_result_dropped(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The check behind the process test above: the worker exits on _Stuck, so here the handler thread outlives it."""
     job_id = put(engine, workspace, "finish")
@@ -336,11 +350,13 @@ def test_a_handler_back_after_its_step_time_has_its_result_dropped(
         return worker.Done(write)
 
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
+    started = spy_on_writes(monkeypatch)
     with pytest.raises(worker._Stuck):
         worker.run_job(engine, job, worker.Handler(slow, step=timedelta(seconds=1)), timedelta(seconds=6), claimed_at)
     handler_thread = next(t for t in threading.enumerate() if t.name == f"job-{job.id}")
     handler_thread.join(5)
     assert not handler_thread.is_alive()
+    assert started == []  # dropped before any write-back starts
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)
     assert error_code(live_db, job_id) is None
@@ -393,7 +409,7 @@ def test_a_write_back_that_reaches_its_final_statements_past_the_step_time_is_ro
 
 
 def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_id = put(engine, workspace, "finish")
     job, claimed_at = claim_one(engine, workspace, timedelta(seconds=6))
@@ -401,13 +417,16 @@ def test_the_final_statements_of_a_write_back_wait_no_longer_than_the_step_time(
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
         handler = worker.Handler(lambda claimed, lost: worker.Done(), step=timedelta(seconds=1))
+        started = spy_on_writes(monkeypatch)
         with contextlib.suppress(worker._Stuck):
             worker.run_job(engine, job, handler, timedelta(seconds=6), claimed_at)
         handler_thread = next((t for t in threading.enumerate() if t.name == f"job-{job.id}"), None)
-        time.sleep(2)  # held 2 s past the step time, within the lease
+        if handler_thread is not None:
+            handler_thread.join(1)  # the statement timeout ends its wait at the step time, not at the release
+            assert not handler_thread.is_alive()
+        time.sleep(1)  # still held past the step time, within the lease
         holder.rollback()
-    if handler_thread is not None:
-        handler_thread.join(5)
+    assert started == ["complete"]  # no second transaction to record handler_error after the step time
     assert state_of(live_db, job_id) == ("running", 1)  # cancelled at the step time, not committed once released
     assert error_code(live_db, job_id) is None
 
@@ -809,7 +828,7 @@ def blocked_behind(live_db: LiveDatabase, holder_pid: int) -> None:
     pytest.fail("nothing started waiting for the held lock")
 
 
-@pytest.mark.parametrize("outcome", ["done", "block"])
+@pytest.mark.parametrize("outcome", ["done", "block", "retry"])
 def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write_back_back(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, outcome: str
 ) -> None:
@@ -821,6 +840,8 @@ def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write
         def write(conn: jobs.Writes) -> None:
             jobs.enqueue(conn, workspace, "test_mark", {"attempt": claimed.attempt}, dedupe_key="behind-the-lock")
 
+        if outcome == "retry":
+            return worker.Retry("upstream_timeout")
         return worker.Done(write) if outcome == "done" else worker.Block("awaiting_connector", write)
 
     errors: list[BaseException] = []
@@ -843,34 +864,40 @@ def test_a_role_found_unsafe_while_the_final_row_lock_is_awaited_rolls_the_write
     assert not running_job.is_alive() and errors == []
     assert marks(live_db, workspace) == []
     assert state_of(live_db, job_id) == ("running", 1)
+    assert error_code(live_db, job_id) is None
 
 
 @pytest.mark.parametrize("pipe", ["full", "closed"])
 def test_the_stuck_exit_does_not_wait_on_the_watchdog_pipe(pipe: str) -> None:
+    """As in worker.run: a job's guard raises _Stuck, the loop calls exit_stuck; the pipe fails in between."""
     script = """
 import os, sys, uuid
 from app import worker
 read, write = os.pipe()
 dog = worker.Watchdog.__new__(worker.Watchdog)  # its pipe only, no process
 dog._pipe = write
-if sys.argv[1] == "full":  # the watchdog stopped reading
-    os.set_blocking(write, False)
-    try:
-        while True:
-            os.write(write, b"x" * 65536)
-    except BlockingIOError:
-        pass
-    os.set_blocking(write, True)
-else:  # the watchdog is gone
-    os.close(read)
-worker.exit_stuck(dog, uuid.uuid4())
+try:
+    with dog.guard(60, "a job"):
+        if sys.argv[1] == "full":  # the watchdog stopped reading
+            os.set_blocking(write, False)
+            try:
+                while True:
+                    os.write(write, b"x" * 65536)
+            except BlockingIOError:
+                pass
+            os.set_blocking(write, True)
+        else:  # the watchdog is gone
+            os.close(read)
+        raise worker._Stuck(uuid.uuid4())
+except worker._Stuck as stuck:
+    worker.exit_stuck(dog, stuck.job_id)
 """
     proc = subprocess.run([sys.executable, "-c", script, pipe], capture_output=True, timeout=10)
     assert proc.returncode == worker.EXIT_STUCK, proc.stderr.decode()[-500:]
 
 
 def test_a_write_back_that_fails_after_the_role_was_found_unsafe_records_nothing(
-    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job_id = put(engine, workspace, "finish")
 
@@ -881,8 +908,10 @@ def test_a_write_back_that_fails_after_the_role_was_found_unsafe_records_nothing
 
         return worker.Done(write)
 
+    started = spy_on_writes(monkeypatch)
     with pytest.raises(RuntimeRoleError):
         worker.cycle(engine, {"test_step": worker.Handler(found_then_failed)}, timedelta(seconds=2))
+    assert started == ["complete"]  # no transaction started to record handler_error
     assert state_of(live_db, job_id) == ("running", 1)
     assert error_code(live_db, job_id) is None
 

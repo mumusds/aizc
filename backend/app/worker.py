@@ -190,8 +190,12 @@ class Watchdog:
         os.write(self._pipe, f"arm {seconds:.3f} {what}\n".encode())
         try:
             yield
-        finally:
+        except _Stuck:
+            raise  # no disarm: the worker exits next, and a full or closed pipe must not stop it; the deadline stands
+        except BaseException:
             os.write(self._pipe, b"disarm\n")
+            raise
+        os.write(self._pipe, b"disarm\n")
 
     def note(self, line: str) -> None:
         """Have the watchdog write one line to stderr. On the way out only: it leaves the pipe non-blocking, so a full
@@ -346,6 +350,7 @@ def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception,
             raise
         except Exception as exc:  # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
+            last()  # no new transaction for what would be rolled back; checked again under the lock
             jobs.fail(engine, job, HANDLER_ERROR, retryable=True, before_commit=last)
     except _PastStep:
         log.warning("job %s: write-back past its step time, rolled back", job.id)
