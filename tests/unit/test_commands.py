@@ -1,6 +1,7 @@
 """The slash commands' rules in the API (docs/31 §2.1): every case of contracts/vectors/command_match.json."""
 
 import json
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -84,7 +85,11 @@ def test_a_word_folds_by_nfkc_as_unicode_15_has_it_written_out_for_both_sides() 
 
 def test_a_word_longer_than_any_key_calls_up_nothing_and_the_whole_text_stays() -> None:
     long = "/9j/" + "Ab0/" * 524_287  # 2 MiB, the most a request may carry, with no space
-    assert commands.parse_command(long) == {"command": None, "unknown": True, "rest": long}
+    started = time.perf_counter()
+    parsed = commands.parse_command(long)
+    took = time.perf_counter() - started
+    assert parsed == {"command": None, "unknown": True, "rest": long}
+    assert took < 0.05, f"{took * 1000:.1f} ms"  # about 5 ms; folding the word through takes over 100
     assert commands.match_commands("discovers") == []  # one character more than the longest key
     bold = "".join(chr(0x1D41A + ord(letter) - ord("a")) for letter in "kaiyuan")  # mathematical bold letters
     assert commands.match_commands(bold) == ["open_source"]
