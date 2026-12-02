@@ -521,6 +521,43 @@ def test_a_privacy_write_queued_behind_the_egress_is_refused_once_its_session_is
     assert contract.check("getPreferences", other.get(PATH))["default_ai_policy"] == {"note": "local_only"}
 
 
+def test_a_write_of_language_and_policy_waiting_on_a_password_change_is_refused(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """The session check comes after the last lock the write waits for: here the user row (review C01)."""
+    account = make_account()
+    changer, changer_csrf = signed_in(app, account)
+    writer, writer_csrf = signed_in(app, account)
+    assert put(writer, writer_csrf, {"default_ai_policy": {"note": "local_only"}}).status_code == 200
+    reached, release, pause = paused_at(app, "UPDATE users SET password_hash")  # the change holds the user row
+    results: dict[str, int] = {}
+    try:
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.update(
+                change=changer.post("/api/v1/auth/password", json=change, headers=writes(changer_csrf)).status_code
+            )
+        )
+        changing.start()
+        assert reached.wait(10)
+        both = {"locale": "en", "default_ai_policy": {"note": "remote_allowed"}}
+        writing = threading.Thread(target=lambda: results.update(write=put(writer, writer_csrf, both).status_code))
+        writing.start()
+        deadline = time.monotonic() + 10
+        while not waits_behind(live_db, "SELECT 1 FROM users"):  # behind the change, the only other session here
+            assert time.monotonic() < deadline, "the write did not wait for the user row the change holds"
+            time.sleep(0.02)
+        release.set()
+        changing.join(15)
+        writing.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results == {"change": 200, "write": 401}  # the change signed the writer out before its turn
+    kept = contract.check("getPreferences", changer.get(PATH))
+    assert (kept["locale"], kept["default_ai_policy"]) == ("zh-CN", {"note": "local_only"})
+
+
 def test_a_password_change_whose_session_ran_out_while_it_waited_is_refused(
     app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
 ) -> None:
@@ -708,11 +745,12 @@ def written_tables(live_db: LiveDatabase, holder: int) -> set[str]:
 def waits_behind(live_db: LiveDatabase, waiting: str, holding: str = "") -> bool:
     """Whether a session running a statement that starts with `waiting` waits for one whose last statement starts
     with `holding` (any, when empty)."""
-    with live_db.admin() as su:
+    with live_db.admin() as su:  # only this test database's sessions of this run's runtime role
         row = su.execute(
             """SELECT count(*) FROM pg_stat_activity w JOIN pg_stat_activity h ON h.pid = ANY(pg_blocking_pids(w.pid))
-               WHERE ltrim(w.query) LIKE %s AND ltrim(h.query) LIKE %s""",
-            (waiting + "%", holding + "%"),
+               WHERE w.datname = current_database() AND h.datname = current_database()
+                 AND w.usename = %s AND h.usename = %s AND ltrim(w.query) LIKE %s AND ltrim(h.query) LIKE %s""",
+            (live_db.app_role, live_db.app_role, waiting + "%", holding + "%"),
         ).fetchone()
     return bool(row and row[0] > 0)
 
@@ -720,7 +758,9 @@ def waits_behind(live_db: LiveDatabase, waiting: str, holding: str = "") -> bool
 def lock_waiters(live_db: LiveDatabase) -> int:
     with live_db.admin() as su:
         row = su.execute(
-            "SELECT count(*) FROM pg_stat_activity WHERE usename = %s AND wait_event_type = 'Lock'", (live_db.app_role,)
+            "SELECT count(*) FROM pg_stat_activity"
+            " WHERE datname = current_database() AND usename = %s AND wait_event_type = 'Lock'",
+            (live_db.app_role,),
         ).fetchone()
     return int(row[0]) if row else 0
 
