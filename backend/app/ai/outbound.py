@@ -415,9 +415,11 @@ def post_json(
                 # A reply with neither Content-Length nor chunked encoding ends where the connection does, so one cut
                 # off cannot be told from a complete one (a 204 has a length of 0 by definition).
                 framed = response.chunked or response.length is not None
-                data = _read_capped(response)
+                bounded = cast(_BoundedResponse, response)
+                # headers cut off: no body is read, as a body framed by them (chunked, say) would only fail differently
+                data = b"" if bounded.cut_off() else _read_capped(response)
                 missing = response.length
-                cut = cast(_BoundedResponse, response).cut_off()
+                cut = bounded.cut_off()
     except _ReplyTooLarge:
         reason = "timed_out" if deadline.passed() else "reply_too_large"
         raise Unavailable(reason, sent=writing, status=conn.status) from None

@@ -779,9 +779,11 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200})),
         (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"})),
         (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"})),
+        # chunked announced, then cut before the headers' blank line
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"})),
     ],
     ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut", "chunked",
-         "chunked-no-end", "chunked-trailer-cut"],
+         "chunked-no-end", "chunked-trailer-cut", "chunked-headers-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
