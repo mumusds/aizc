@@ -28,3 +28,20 @@
 变异检验（受测提交 `b20f2f8`）：12 处（开审前的 7 处，加 5 处：去掉 `globalSetup`、只在失败时保留 trace 与截图、阈值改为 2.1% 与 1.9%、守卫放过 all），不改入变异时退出码 0；12 处都抓到，`design/screenshots` 没有多出文件。日志 `reports/runtime/mutants-20261202T184339Z-t061e-r1/mutants.log`，SHA-256 `9b1a6e41566e65ebba47c5527ca097510ad9f23cf56fc29a6cbabcf0f2fbdcfd`。
 
 高、中级条数：4。
+
+## 第 2 轮
+
+- 审核的提交：`f9cd3ab...b7b9081`，重点是 `56681b1..b7b9081`
+- 结论：changes_requested；高 0、中 4、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T184550Z-r2.0LGloG/review.json`（主工作区也存了一份），SHA-256 `5d9af8d76a3a858bb61a08c53731e639c5f82ab621ff75ef5a656235d4828e44`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`d650964`、`cb043bd`） |
+|---|---|---|---|---|
+| R2-01 | 中 | `--output` 指向 `design/screenshots` 或它的上级时，Playwright 在比较之前就清空输出目录，基准图会被删掉；守卫只看 `updateSnapshots` | 成立，且比说的更早：Playwright 清空输出目录排在 `globalSetup` 之前 | 在配置加载时检查命令行的 `--output`：与 `design/` 重叠（是它、在它里面、或包含它）就抛错，什么都不做。用例：判断函数覆盖四种重叠与两种正常情形；另起一个 `playwright test --list --output design/screenshots`，核对它失败、说明原因、基准图字节不变 |
+| R2-02 | 中 | 手工运行 `npm run test:e2e` 时结果目录与 junit 固定，重跑会覆盖上一次的差异图与 trace | 成立 | 手工运行时每次新建 `reports/runtime/e2e-<时间>/`，junit 与结果都放在里面（工作进程继承同一个目录）；门禁运行照旧放在门禁的目录里。本次变异检验的 18 次手工运行各留一个目录 |
+| R2-03 | 中 | 只注册了 Chromium，docs/40 第 1 节要求端到端测试三种浏览器都跑 | 成立 | Chromium、Firefox、WebKit 三个项目；截图比对的文件（`screenshots.spec.ts`、`*.look.spec.ts`）只在 Chromium 上跑（基准图是无头 Chrome 渲染的）；CI 装三种引擎。用例核对三个项目与各自的引擎 |
+| R2-04 | 中 | 原型服务器只看请求路径的字面位置，`design/` 里指向外面的符号链接会被跟出去 | 成立 | 先取真实路径再判断是否在 `design/` 里面；用例临时在 `design/` 放一个指向仓库 `package.json` 的链接，核对返回 403，结束后删掉 |
+
+变异检验（受测提交 `d650964`）：16 处（第 1 轮的 12 处，加 4 处：不检查输出目录、放过包含 `design/` 的上级目录、只留 Chromium、跟随链接），抓到 14 处；没抓到的两处（不检查输出目录、只留 Chromium）是因为只有判断函数的用例、没有核对配置本身，`cb043bd` 补上，重跑都抓到。日志 `reports/runtime/mutants-20261202T190138Z-t061e-r2/mutants.log`，SHA-256 `b2ee0bf32a9a4a56007e9b7902eb523052797d90419b89752a4b3693301db9fe`；`reports/runtime/mutants-20261202T190541Z-t061e-r2b/mutants.log`，SHA-256 `fc94772b796d9a6a3b59b63ff66c641328bc018a4f82753fdd04414be6508d60`。
+
+高、中级条数：4、4。
