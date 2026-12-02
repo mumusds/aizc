@@ -445,3 +445,40 @@ test('the command bar grows with wrapped lines too, measured from its height', a
     if (original) Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollHeight', original);
   }
 });
+
+test('a dialog opened from a dialog is the live one: the first goes inert behind it, and comes back when it closes', async () => {
+  function Nested() {
+    const [inner, setInner] = useState(false);
+    return (
+      <Dialog
+        title="A"
+        onClose={() => undefined}
+        actions={
+          <button type="button" onClick={() => setInner(true)}>
+            open
+          </button>
+        }
+      >
+        <p>a</p>
+        {inner && (
+          <Dialog title="B" onClose={() => setInner(false)}>
+            <input data-testid="inner" />
+          </Dialog>
+        )}
+      </Dialog>
+    );
+  }
+  const { root } = await mount(<Nested />);
+  const [outer] = [...document.querySelectorAll('.shade')].slice(-1);
+  await act(async () => document.querySelector<HTMLButtonElement>('.dialog__actions button')?.click());
+  await act(() => new Promise((done) => setTimeout(done, 0)));
+  const shades = [...document.querySelectorAll('.shade')];
+  const inner = shades.at(-1);
+  assert.notEqual(inner, outer);
+  assert.equal(inner?.hasAttribute('inert'), false, 'the new dialog can be used');
+  assert.equal(outer?.hasAttribute('inert'), true, 'the first one waits behind it');
+  assert.equal(document.activeElement, document.querySelector('[data-testid="inner"]'));
+  await press(document.activeElement as Element, { key: 'Escape' });
+  assert.equal(outer?.hasAttribute('inert'), false);
+  await act(async () => root.unmount());
+});
