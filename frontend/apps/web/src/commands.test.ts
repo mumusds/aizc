@@ -2,7 +2,7 @@
 // command's mode is a mode the command bar shows, and a field only some commands have is there to read on those.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { COMMANDS, exactCommand } from '../../../packages/command-core/src/commands.ts';
+import { COMMANDS, type CommandId, exactCommand, parseCommand } from '../../../packages/command-core/src/commands.ts';
 import type { InputMode } from './ui/ModeLabel.tsx';
 
 test("each command's mode is a mode the command bar shows; the import command says it takes folders", () => {
@@ -13,4 +13,11 @@ test("each command's mode is a mode the command bar shows; the import command sa
   assert.equal(mode, 'import');
   assert.ok(modes.includes('secret'), 'the encrypt command is the secret mode');
   assert.equal(importing.accepts_folder, true);
+});
+
+test('a parsed command is a command id as the registry has it', () => {
+  const chosen = parseCommand('/s 向量').command;
+  assert.ok(chosen);
+  const id: CommandId = chosen; // compiles only if the parsed command is typed as a command id
+  assert.equal(id, 'search');
 });

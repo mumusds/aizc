@@ -67,3 +67,18 @@
 变异检验（受测提交 `00e4e10`）：6 处（Python：不按表折叠、不转小写；TypeScript：不按表折叠、改用运行时的 NFKC；表与当前 Python 算出的不一致；lint 豁免全部生成文件），全部抓到（“运行时的 NFKC”由 U+A7F1 的用例抓到：Node 26 带的是 Unicode 17）。日志 `reports/runtime/mutants-20261202T233503Z-t038a-r3/mutants.log`，SHA-256 `c48460a08a10c84ffcbc7f5c043f0e95900ab9ece7c352bd8e2e99fda2fc0a2b`。
 
 高、中级条数：4、4、3。
+
+## 第 4 轮
+
+- 审核的提交：`f25e41e...3db5549`，重点是 `00e4e10`
+- 结论：changes_requested；高 0、中 1、低 1；后续待办 2 条（同前：接口按 OpenAPI 投影；打包任务核对分发产物）。审核意见：两端都通过全部 39 条向量
+- 原始结果：`reports/runtime/codex-review-20261202T233503Z-r4.OidkGl/review.json`（主工作区也存了一份），SHA-256 `a35b598f8374f6b7c316638e4cac2a011b26e66fb646e3adccdd920fa03c8fe5`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`6688144`、`31308a7`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 已不可能匹配的长命令词仍逐字符折叠全文：2 MiB 无空白的粘贴，前端解析一次 95–154 毫秒，超过一帧 | 成立 | 从注册表算出最长的键（8 个字符，discover）；命令词的字符数超过它就不再折叠，直接不调出命令（折叠不会变短：每个字符折成一个或更多）。前端按 UTF-16 单元先粗判，超过时再按码点数（代理对算一个）。两端的用例：2 MiB 的输入照样判为未知、原文完整保留，耗时不到 50 毫秒（Python 约 5 毫秒，不提前停是一百多毫秒）；九个字符的词不调出命令；七个数学粗体字母（14 个 UTF-16 单元）仍折成 kaiyuan |
+| R4-02 | 低 | 解析结果的命令类型是 `string`，丢了生成的 `CommandId` | 成立 | `Parsed.command` 改为 `CommandId \| null`；网页端用例在编译期核对 |
+
+变异检验：受测提交 `6688144`，3 处（前端不提前停、前端按 UTF-16 单元数判断、Python 不提前停），抓到 2 处；“Python 不提前停”没抓到：结果对、只是慢，Python 的用例没有量时间。`31308a7` 给它加上耗时上限，重跑这一处，抓到。日志 `reports/runtime/mutants-20261202T234643Z-t038a-r4/mutants.log`，SHA-256 `5e0d524516ac0e7b9a5fbd61b1356cff587b383349560d8342cb69e6daa6817e`；`reports/runtime/mutants-20261202T234643Z-t038a-r4b/mutants.log`，SHA-256 `47a5ae4aeaad208289613b392140bbd914b433c1765e49b9cac42cf0504c0102`。
+
+高、中级条数：4、4、3、1。
