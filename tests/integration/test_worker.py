@@ -427,10 +427,11 @@ def test_a_handler_learns_its_lease_is_lost_and_its_result_is_dropped(
         with engine.begin() as conn:  # an administrator cancels the running job (ADR-011)
             conn.execute(text("SELECT set_config('app.instance_admin', 'on', true)"))
             conn.execute(text("SELECT * FROM admin_job_action(:id, 'cancel')"), {"id": job.id})
-        noticed.append(lost.wait(5))  # the next heartbeat finds the lease gone
+        # The next renewal (a second away) is refused; the lease itself would last 3 s.
+        noticed.append(lost.wait(2))
         return worker.Done(lambda conn: jobs.enqueue(conn, workspace, "test_mark", {"attempt": 9}, dedupe_key="x"))
 
-    run_one(engine, workspace, worker.Handler(cancelled_meanwhile), timedelta(seconds=1))
+    run_one(engine, workspace, worker.Handler(cancelled_meanwhile), timedelta(seconds=3))
     assert noticed == [True]
     assert state_of(live_db, job_id)[0] == "cancelled"
     assert marks(live_db, workspace) == []

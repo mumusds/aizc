@@ -32,7 +32,7 @@ ids, codes and exception type names are logged.
 
 Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never caught by a signal handler (a handler
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
-reap and each claim and waits for one between cycles: a stop request lets the running job finish within its step
+claim, after reaping, and waits for one between cycles: a stop request lets the running job finish within its step
 time, then the worker stops without claiming another. An unreachable database is waited out; a role that could
 bypass row-level security ends the worker.
 """
@@ -262,8 +262,6 @@ def cycle(engine: Engine, handlers: Mapping[str, Handler], lease: timedelta, dog
     with guard(bound, "listing workspaces"):
         spaces = _workspaces(engine)
     for workspace in spaces:
-        if stop_requested():
-            break
         with guard(bound, "reaping"):
             jobs.reap(engine, workspace)
         if stop_requested():
