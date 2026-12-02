@@ -82,3 +82,19 @@
 变异检验（受测提交 `4dc2118`）：32 处，不改入变异时退出码 0、16 个用例通过；32 处都抓到。日志 `reports/runtime/mutants-20261202T170023Z-t054b-r4/mutants.log`，SHA-256 `00234728f7bf4b6f710179d7bb5690d670e8f7a3f24f86ed953433502f248ade`。
 
 高、中级条数：6、4、3、2。
+
+## 第 2 片第 5 轮
+
+- 审核的提交：`origin/main...` 第 4 轮记录之后的 HEAD
+- 结论：changes_requested；高 0、中 2、低 1；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T170133Z-r5.AfBOcT/review.json`，SHA-256 `8d8ded0434a35e86edab26d38c716cb7b51769bafed5628f8384b3c3e21faa8c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`2d839da`） |
+|---|---|---|---|---|
+| R5-01 | 中 | react-intl 的 `defaultMessage` 属性能把英文写进源码，目录里没有这个键时中文界面显示它 | 成立 | `defaultMessage` 算文案属性；用例：带 `defaultMessage` 拒绝、只用目录键放行 |
+| R5-02 | 中 | 按钮类型的判断会在条件的比较里找到 `'submit'`（误拦数据值），又漏掉大写的 `type="SUBMIT"` | 成立 | 类型不分大小写；只沿 `type` 可能取到的值的分支看，不看条件本身；用例覆盖这两种 |
+| R5-03 | 低 | 模板里用 `保存` 转义写的中文漏检 | 成立 | 按解码后的值再查一次（原文里已有中文的不重复计数）；用例覆盖 |
+
+变异检验（受测提交 `2d839da`）：36 处，不改入变异时退出码 0、16 个用例通过；36 处都抓到。日志 `reports/runtime/mutants-20261202T171545Z-t054b-r5/mutants.log`，SHA-256 `27c4509191c08bb31a9a40912f15b687d5d66523dcb3ede374a838e9c065247d`。
+
+高、中级条数：6、4、3、2、2。
