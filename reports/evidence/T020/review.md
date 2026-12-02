@@ -68,3 +68,21 @@
 - 查键时不带所有者条件：近似等价，同开审前。
 
 高、中级条数：4。
+
+### 第 2 片第 2 轮
+
+- 审核的提交：`a317bab...` 第 1 轮记录之后的 HEAD
+- 结论：changes_requested；高 0、中 3、低 0；后续待办 2 条（同第 1 轮）。审核意见：保存点回滚与最后一次冲突后的重查符合设计
+- 原始结果：`reports/runtime/codex-review-20261202T143550Z-r2.qpVALp/review.json`，SHA-256 `f2de6b1496a71acbd3a9d132b1034c115f762231818d6a2730c2cff09bdc23a3`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`3350a1e`） |
+|---|---|---|---|---|
+| R2-01 | 中 | 同一作用域里只用过一个键；查找时去掉 `idempotency_key` 条件，用例照样通过 | 成立 | 用例：同一账户用两个键提交同样的载荷，两次都新建、两条记录，各自的键各自重放 |
+| R2-02 | 中 | 测试往已有 `options` 的连接串再追加一个 `options`，与测试库原有设置冲突 | 成立 | 把隔离级别合并进原有 `options`；用例：预设 `lock_timeout` 的连接串，两项设置都生效 |
+| R2-03 | 中 | 673 个用例通过的说法没有命令、退出码、日志与 SHA-256 | 成立 | 在 `3350a1e` 上重跑并留下日志，见下 |
+
+全部测试（受测提交 `3350a1e`，Python 3.12.14（uv），PostgreSQL 17 容器 tv-pg17）：命令 `uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/unit tests/contract tests/integration tests/security`，退出码 0，674 个通过。日志 `reports/runtime/fullrun-20261202T144612Z-t020b/pytest.log`（首行是提交号、命令与环境，末行是退出码），SHA-256 `f20b97177713c481eae31358bdc1a247fd3d8aec41368016bab8d3093fdfa43b`。
+
+变异检验（受测提交 `3350a1e`）：17 处（加了查找不看键），不改入变异时退出码 0；抓到 16 处，剩下的是近似等价的“查键时不带所有者条件”。日志 `reports/runtime/mutants-20261202T144552Z-t020b-r2/mutants.log`，SHA-256 `3edf6ac83f57856ffdbba8a962d929b3aaba4114c42fa6f5e3fd877d1ef1da65`。
+
+高、中级条数：4、3。
