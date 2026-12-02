@@ -705,21 +705,22 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **影响的文件。** `docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；实现在 T018 第 5 片：`backend/app/ai/egress.py`、`backend/app/ai/outbound.py`（1xx、回复是否完整、沿用调用的截止时间）、`tests/security/test_egress.py`。不新增接口、表、列、命令、类型、枚举值。
 
-## ADR-032｜T061：命令栏、登录页与设置“偏好 → 账号”的文案键｜接受
+## ADR-032｜T061：命令栏、标签、登录页与设置“偏好 → 账号”的文案键｜接受
 
 **背景。** T061 实现基础组件、登录页（`w19-auth` 的登录部分）与设置的“偏好”分区（修改登录密码、退出登录）。界面文案只来自 `contracts/i18n`（D19），这些界面上的句子目录里还没有。docs/37 第 1 节：“目录里还没有的句子从对照表取并起键名”，改目录是改合同。
 
-**决定。** 两份目录同时加 29 个键，中文取原型的原句（`contracts/i18n/prototype-strings.json` 里有的），英文取原型的英文：
+**决定。** 两份目录同时加 33 个键，中文取原型的原句（`contracts/i18n/prototype-strings.json` 里有的），英文取原型的英文：
 
-- 命令栏：`command.label`（命令栏的无障碍名称，原型 `design/core.js` 的 `aria-label`）、`key.enter`（主操作旁的按键名，两种语言都是 Enter）。
-- 登录页：`auth.pitch.box`、`auth.pitch.private`、`auth.pitch.encrypted`（左侧的三句说明；第一句与首页的 `app.lead` 措辞不同，按原型各用各的）、`auth.invite_only`、`auth.theme`（页脚的“切换主题”，与状态栏图标按钮的 `common.theme` 不是同一处）、`auth.fill`（没填用户名或密码）。
+- 命令栏：`command.label`（命令栏的无障碍名称，原型 `design/core.js` 的 `aria-label`）、`command.placeholder.short`（760 像素及以下的短提示）、`key.enter`（主操作旁的按键名，两种语言都是 Enter）。
+- 标签：`tag.by_ai`、`tag.by_user`（悬停与读屏时说明标签是谁加的，原型 `design/core.js` 的 `title`）。
+- 登录页：`auth.tagline`（左侧的口号；英文在原型里是两行，与首页单行的 `app.tagline` 不同，中文相同）、`auth.pitch.box`、`auth.pitch.private`、`auth.pitch.encrypted`（左侧的三句说明；第一句与首页的 `app.lead` 措辞不同，按原型各用各的）、`auth.invite_only`、`auth.theme`（页脚的“切换主题”，与状态栏图标按钮的 `common.theme` 不是同一处）、`auth.fill`（没填用户名或密码）。
 - 设置：`settings.section.prefs`、`settings.pref.language`、`settings.account`、`settings.account.note`、`settings.account.change_password`、`settings.account.sign_out`，修改登录密码对话框的 `settings.password.title`、`.current`、`.new`、`.again`、`.submit`、`.fill_current`、`.too_short`、`.mismatch`、`.changed`。
 - 原型没有、接上真实接口才出现的情形，新写的句子：`auth.failed`（用户名或密码不对；不存在的账号与错误的密码是同一句，不透露账号是否存在）、`auth.too_many`（被限流）、`auth.unavailable`（连不上服务器）、`auth.session_ended`（会话失效回到登录页）、`settings.password.wrong_current`（现在的密码不对）、`settings.not_saved`（偏好没有保存）。
 
-**代价。** 目录从 287 个键增加到 316 个。新写的六句没有原型可以对照，措辞以后可以改；改的时候两份同时改。
+**代价。** 目录从 287 个键增加到 320 个。新写的六句没有原型可以对照，措辞以后可以改；改的时候两份同时改。
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、占位符一致、英文里没有中文）；前端 `frontend/apps/web/src/i18n.test.ts` 用国际化库格式化两份目录的每一条。
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。T054 第 2 片（PR #34）的前端测试 `frontend/apps/web/src/i18n.test.ts` 还会用国际化库格式化两份目录的每一条；它合并之前，main 上的 `i18n.test.ts` 只核对 `app.full_name`。界面里每种语言用它自己的名字（中文、English）称呼，取自平台的 CLDR 数据（T054 第 2 片的 `ownName`），不进目录。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
