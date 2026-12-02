@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M0",
-  "current_task": "M0 检查点",
+  "current_task": "T019",
   "status": "in_progress",
   "last_verified_commit": "b786f51c95ec70770a306dbcaa080665123cf892",
   "iteration": 2,
