@@ -305,6 +305,29 @@ textarea {
     --statusbar-h: var(--s-7);
   }
 }
+/* A button in the bar (the prototype's language and theme buttons) reads as part of the bar: no box of its own, the
+   bar's text and colour, the full text colour under the pointer. */
+.statusbar__item button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.statusbar__item button:hover {
+  color: var(--text);
+}
+/* On touch screens it is a full touch target itself, not only the bar around it. */
+@media (any-pointer: coarse) {
+  .statusbar__item button {
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+  }
+}
 /* The bar is fixed over the page: a page that shows it keeps the same room at its foot, so its end is never hidden. */
 body:has(.statusbar) {
   padding-bottom: var(--statusbar-h);
