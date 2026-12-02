@@ -120,10 +120,6 @@ def _session_principal(conn: Connection, secret: str) -> Principal:
     ).one_or_none()
     if row is None:
         raise unauthenticated()
-    conn.execute(
-        text("UPDATE sessions SET last_seen_at = now() WHERE id = :id AND last_seen_at < now() - :stale"),
-        {"id": row.id, "stale": LAST_SEEN_RESOLUTION},
-    )
     return Principal(
         user_id=row.user_id,
         workspace_id=row.workspace_id,
@@ -215,5 +211,20 @@ def authenticated_transaction(rule: Policy) -> Callable[[Request], Iterator[Auth
             principal = authenticate(conn, request, config, rule)
             set_context(conn, workspace_id=principal.workspace_id, user_id=principal.user_id)
             yield AuthContext(conn, request, config, principal)
+            if principal.session_id is not None:  # the request's last statement, see touch_session
+                touch_session(conn, principal.session_id)
 
     return dependency
+
+
+def touch_session(conn: Connection, session_id: UUID) -> None:
+    """Records that the session was used, at most every LAST_SEEN_RESOLUTION.
+
+    It locks the session row, so it comes last in the request: a request takes a user's row (logins, password
+    changes, the language preference) before any session row, and a password change revokes the user's other
+    sessions only after it holds the user row, so no two requests wait on each other.
+    """
+    conn.execute(
+        text("UPDATE sessions SET last_seen_at = now() WHERE id = :id AND last_seen_at < now() - :stale"),
+        {"id": session_id, "stale": LAST_SEEN_RESOLUTION},
+    )

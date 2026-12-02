@@ -9,7 +9,7 @@ default_ai_policy as a whole, so an empty default_ai_policy removes every overri
 set are not returned; the interface uses its own defaults for them. Rows written around this API are read the way the
 egress reads them: a default_ai_policy value that is not a policy, and any value for secret, shows as disabled (as
 app.ai.policy counts it), and a key that is no resource type, or an appearance entry the contract does not allow, is
-not shown. default_ai_policy feeds the effective privacy
+not shown; a time zone that is not an IANA name shows as the default, UTC. default_ai_policy feeds the effective privacy
 policy (docs/12), which the egress reads in its last decision, in one statement with the resources: the writer first
 takes the workspace row FOR NO KEY UPDATE (ADR-031 point 2), so a change waits for a request being written to finish,
 and every request decided after it sees the change.
@@ -64,7 +64,7 @@ def _read(conn: Connection, ws: Any, user: Any) -> schemas.Preferences:
     stored = {name: getattr(row, name) for name in SETTINGS} if row.saved else DEFAULTS
     return schemas.Preferences(
         locale=row.locale,
-        timezone=stored["timezone"],
+        timezone=stored["timezone"] if stored["timezone"] in schemas.ZONES else DEFAULTS["timezone"],
         auto_encrypt_weak=stored["auto_encrypt_weak"],
         short_text_enter=stored["short_text_enter"],
         live_search_guard=stored["live_search_guard"],

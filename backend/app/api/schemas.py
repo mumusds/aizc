@@ -220,11 +220,11 @@ PreferencePolicy = Literal["disabled", "local_only", "remote_allowed"]
 
 # IANA names and their aliases. available_timezones() leaves out posix/ and right/; some systems still list the local
 # links, which name no zone of their own.
-_ZONES = frozenset(available_timezones()) - {"localtime", "posixrules"}
+ZONES = frozenset(available_timezones()) - {"localtime", "posixrules"}
 
 
 def _iana_zone(name: str) -> str:
-    if name not in _ZONES:
+    if name not in ZONES:
         raise ValueError("not an IANA time zone")
     return name
 

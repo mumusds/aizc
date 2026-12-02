@@ -193,7 +193,8 @@ def login(
                  SELECT m.workspace_id FROM memberships m JOIN workspaces w ON w.id = m.workspace_id
                  WHERE m.user_id = u.id AND w.disabled_at IS NULL
                  ORDER BY m.role = 'owner' DESC, w.created_at LIMIT 1) m ON true
-               WHERE u.username = :name AND u.disabled_at IS NULL"""
+               WHERE u.username = :name AND u.disabled_at IS NULL
+               FOR NO KEY UPDATE OF u"""  # one user's logins and password changes go one at a time
         ),
         {"name": body.username},
     ).one_or_none()
@@ -246,20 +247,22 @@ def change_password(
     key = str(p.user_id)
     if (wait := limiter.retry_after(key)) is not None:
         raise rate_limited(wait)
-    stored = ctx.conn.execute(text("SELECT password_hash FROM users WHERE id = :id"), {"id": p.user_id}).scalar_one()
+    # The user row first, as a login takes it: a login that checked the old password commits its session before this
+    # reads the hash, and the revocation below then sees that session; a later login checks the new password.
+    stored = ctx.conn.execute(
+        text("SELECT password_hash FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": p.user_id}
+    ).scalar_one()
     if not verify_password(stored, body.current_password):
         limiter.failure(key)
         raise ApiError("current_password_invalid")
     limiter.clear(key)
-    # Sessions first, then the user row: the order every request takes (authentication may update its own session
-    # first, and setPreferences writes users.locale after it), so the two cannot wait on each other.
-    ctx.conn.execute(
-        text("UPDATE sessions SET revoked_at = now() WHERE user_id = :user AND id <> :id AND revoked_at IS NULL"),
-        {"user": p.user_id, "id": p.session_id},
-    )
     ctx.conn.execute(
         text("UPDATE users SET password_hash = :hash WHERE id = :id"),
         {"hash": hash_password(body.new_password), "id": p.user_id},
+    )
+    ctx.conn.execute(
+        text("UPDATE sessions SET revoked_at = now() WHERE user_id = :user AND id <> :id AND revoked_at IS NULL"),
+        {"user": p.user_id, "id": p.session_id},
     )
     return schemas.OK(ok=True)
 

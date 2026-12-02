@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import TEST_ORIGIN, Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
@@ -18,6 +18,7 @@ from sqlalchemy import event
 from app.api.preferences import DEFAULTS
 from app.config import AppConfig
 from app.main import create_app
+from app.security.credentials import SESSION_COOKIE, digest, new_session_secret
 
 PATH = "/api/v1/settings/preferences"
 FACTORY = {
@@ -200,7 +201,7 @@ def test_rows_written_around_the_api_read_as_the_egress_counts_them(
 def test_changing_the_language_and_the_password_at_once_from_two_sessions(
     app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
 ) -> None:
-    """Both take the session rows before the user row: no deadlock (review T054-02)."""
+    """The user row before any session row, in both: no deadlock (review T054-02, T054-R2-01)."""
     account = make_account()
     first, first_csrf = signed_in(app, account)
     second, second_csrf = signed_in(app, account)
@@ -237,8 +238,8 @@ def test_changing_the_language_and_the_password_at_once_from_two_sessions(
         )
         password.start()
         deadline = time.monotonic() + 10
-        while lock_waiters(live_db) < 1:  # the password change waits for the first session's row
-            assert time.monotonic() < deadline, "the password change did not wait"
+        while "password" not in results and lock_waiters(live_db) < 1:  # done, or waiting for the user row
+            assert time.monotonic() < deadline, "the password change neither finished nor waited"
             time.sleep(0.02)
         go_on.set()
         language.join(15)
@@ -247,6 +248,129 @@ def test_changing_the_language_and_the_password_at_once_from_two_sessions(
         go_on.set()
         event.remove(app.state.engine, "before_cursor_execute", pause)
     assert results == {"locale": 200, "password": 200}
+
+
+def paused_at(app: FastAPI, prefix: str) -> tuple[threading.Event, threading.Event, Callable[..., None]]:
+    """A hook that holds the request whose next statement starts with `prefix` until released."""
+    reached, release = threading.Event(), threading.Event()
+
+    def pause(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if statement.lstrip().startswith(prefix) and not release.is_set():
+            reached.set()
+            release.wait(10)
+
+    event.listen(app.state.engine, "before_cursor_execute", pause)
+    return reached, release, pause
+
+
+def login(app: FastAPI, account: Account, password: str) -> tuple[TestClient, int]:
+    client = browser(app)
+    response = client.post(
+        "/api/v1/auth/login", json={"username": account.username, "password": password}, headers={"Origin": TEST_ORIGIN}
+    )
+    return client, response.status_code
+
+
+def test_a_login_that_checked_the_old_password_loses_its_session_to_a_password_change(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    page, csrf = signed_in(app, account)
+    reached, release, pause = paused_at(app, "UPDATE users SET last_login_at")  # checked, not yet committed
+    results: dict[str, Any] = {}
+    try:
+        logging_in = threading.Thread(target=lambda: results.update(login=login(app, account, account.password)))
+        logging_in.start()
+        assert reached.wait(10)
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.__setitem__(
+                "change", page.post("/api/v1/auth/password", json=change, headers=writes(csrf)).status_code
+            )
+        )
+        changing.start()
+        deadline = time.monotonic() + 10
+        while lock_waiters(live_db) < 1:  # the change waits for the user row the login holds
+            assert time.monotonic() < deadline, "the password change did not wait for the login"
+            time.sleep(0.02)
+        release.set()
+        logging_in.join(15)
+        changing.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    client, status = results["login"]
+    assert (status, results["change"]) == (200, 200)
+    assert client.get("/api/v1/auth/me").status_code == 401  # its session was revoked with the others
+
+
+def test_a_login_waiting_on_a_password_change_is_checked_against_the_new_password(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase
+) -> None:
+    account = make_account()
+    page, csrf = signed_in(app, account)
+    reached, release, pause = paused_at(app, "UPDATE users SET password_hash")
+    results: dict[str, Any] = {}
+    try:
+        change = {"current_password": account.password, "new_password": "n" * 16}
+        changing = threading.Thread(
+            target=lambda: results.__setitem__(
+                "change", page.post("/api/v1/auth/password", json=change, headers=writes(csrf)).status_code
+            )
+        )
+        changing.start()
+        assert reached.wait(10)
+        logging_in = threading.Thread(target=lambda: results.update(login=login(app, account, account.password)))
+        logging_in.start()
+        deadline = time.monotonic() + 10
+        while lock_waiters(live_db) < 1:  # the login waits for the user row before it reads the hash
+            assert time.monotonic() < deadline, "the login did not wait for the password change"
+            time.sleep(0.02)
+        release.set()
+        changing.join(15)
+        logging_in.join(15)
+    finally:
+        release.set()
+        event.remove(app.state.engine, "before_cursor_execute", pause)
+    assert results["change"] == 200
+    assert results["login"][1] == 401  # the old password, checked against the hash that committed
+
+
+def test_the_language_follows_the_user_into_another_workspace_and_the_rest_stays(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    account, other = make_account(), make_account()
+    page, csrf = signed_in(app, account)  # in the account's own workspace
+    secret = new_session_secret()
+    with live_db.admin() as su:  # the same user, also a member of another workspace, with a session there
+        su.execute("INSERT INTO memberships VALUES (%s, %s, 'member')", (other.workspace_id, account.user_id))
+        su.execute(
+            """INSERT INTO sessions(workspace_id, user_id, secret_hash, expires_at, client)
+               VALUES (%s, %s, %s, now() + interval '1 day', 'test')""",
+            (other.workspace_id, account.user_id, digest(secret)),
+        )
+    there = browser(app)
+    there.cookies.set(SESSION_COOKIE, secret)
+    assert put(page, csrf, {"locale": "en", "auto_encrypt_weak": "prompt"}).status_code == 200
+    assert contract.check("getPreferences", there.get(PATH)) == FACTORY | {"locale": "en"}
+    assert contract.check("getPreferences", page.get(PATH))["auto_encrypt_weak"] == "prompt"
+
+
+@pytest.mark.parametrize("zone", ["", "Mars/Olympus", "posix/Europe/Berlin", "x" * 80])
+def test_a_stored_zone_that_is_no_iana_name_reads_as_utc_and_does_not_block_writes(
+    app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract, zone: str
+) -> None:
+    account = make_account()
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, timezone) VALUES (%s, %s, %s)",
+            (account.workspace_id, account.user_id, zone),
+        )
+    page, csrf = signed_in(app, account)
+    assert contract.check("getPreferences", page.get(PATH))["timezone"] == "UTC"
+    written = put(page, csrf, {"default_ai_policy": {"note": "disabled"}})
+    assert written.status_code == 200
+    assert contract.check("getPreferences", page.get(PATH))["default_ai_policy"] == {"note": "disabled"}
 
 
 def test_secret_may_be_written_only_as_disabled(app: FastAPI, make_account: Callable[..., Account]) -> None:
