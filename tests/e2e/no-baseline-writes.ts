@@ -1,16 +1,30 @@
 // design/ holds the baselines (docs/39 §6), part of the contract: they change only through the contract process. A
 // run must neither write them nor delete them.
 import type { FullConfig } from '@playwright/test';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 export const DESIGN_DIR = path.resolve(import.meta.dirname, '../../design');
 
-/** Where a path really is, links followed: the real path of its nearest existing ancestor, then the rest of it. */
-export function realLocation(target: string): string {
+const isLink = (file: string) => {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Where a path really is, links followed: the real path of its nearest existing ancestor, then the rest of it. A link
+ * whose target does not exist yet is followed too: writing through it would create the target.
+ */
+export function realLocation(target: string, depth = 0): string {
   let existing = path.resolve(target);
   const rest: string[] = [];
   while (!existsSync(existing) && path.dirname(existing) !== existing) {
+    if (isLink(existing) && depth < 40) {
+      return realLocation(path.join(path.resolve(path.dirname(existing), readlinkSync(existing)), ...rest), depth + 1);
+    }
     rest.unshift(path.basename(existing));
     existing = path.dirname(existing);
   }
@@ -20,7 +34,10 @@ export function realLocation(target: string): string {
 /** Whether a directory or file the run writes is design/, inside it, or holds it, by where they really are. */
 export function overlapsDesign(target: string, design = DESIGN_DIR): boolean {
   const [where, baselines] = [realLocation(target), realLocation(design)];
-  const inside = (dir: string, of: string) => dir === of || dir.startsWith(of + path.sep);
+  const inside = (dir: string, of: string) => {
+    const relative = path.relative(of, dir);
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  };
   return inside(where, baselines) || inside(baselines, where);
 }
 

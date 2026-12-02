@@ -4,7 +4,16 @@
 // (fonts, viewport, threshold, paths), not a page's.
 import { expect, type FullConfig, test } from '@playwright/test';
 import noBaselineWrites, { DESIGN_DIR, outputInDesign, writesInDesign } from './no-baseline-writes.ts';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -132,13 +141,22 @@ test('the prototype server serves its root only: a link inside it that leads out
   writeFileSync(path.join(outside, 'secret.txt'), 'out');
   symlinkSync(path.join(outside, 'secret.txt'), path.join(root, 'file-link.txt'));
   symlinkSync(outside, path.join(root, 'dir-link'));
-  const server = spawn(process.execPath, ['tests/e2e/serve-design.mjs', '4175', root], { stdio: 'ignore' });
+  // A free port of its own, read from what it prints once listening: never a server left over from another run.
+  const server = spawn(process.execPath, ['tests/e2e/serve-design.mjs', '0', root], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
   try {
-    await expect
-      .poll(async () => (await request.get('http://127.0.0.1:4175/in.html').catch(() => null))?.status())
-      .toBe(200);
-    expect((await request.get('http://127.0.0.1:4175/file-link.txt')).status()).toBe(403);
-    expect((await request.get('http://127.0.0.1:4175/dir-link/secret.txt')).status()).toBe(403);
+    const port = await new Promise<string>((resolve, reject) => {
+      server.stdout.on('data', (chunk: Buffer) => {
+        const found = /listening on (\d+)/.exec(String(chunk));
+        if (found?.[1]) resolve(found[1]);
+      });
+      server.on('exit', (code) => reject(new Error(`the server stopped (${code}) before listening`)));
+    });
+    const at = `http://127.0.0.1:${port}`;
+    expect((await request.get(`${at}/in.html`)).status()).toBe(200);
+    expect((await request.get(`${at}/file-link.txt`)).status()).toBe(403);
+    expect((await request.get(`${at}/dir-link/secret.txt`)).status()).toBe(403);
   } finally {
     server.kill();
     rmSync(work, { recursive: true, force: true });
@@ -156,6 +174,11 @@ test('a junit file or results directory in design/ is refused, links followed', 
     expect(writesInDesign([path.join(work, 'looks-elsewhere', 'screenshots')], design)).toMatch(/overlaps/);
     expect(writesInDesign([path.join(work, 'looks-elsewhere', 'new', 'junit.xml')], design)).toMatch(/overlaps/);
     expect(outputInDesign(['--output', path.join(work, 'looks-elsewhere', 'screenshots')], design)).toMatch(/overlaps/);
+    // A link whose target is not there yet: writing through it would create the target inside design/.
+    mkdirSync(path.join(work, 'reports'));
+    symlinkSync(path.join(design, 'screenshots', 'light', 'not-yet.xml'), path.join(work, 'reports', 'dangling.xml'));
+    expect(writesInDesign([path.join(work, 'reports', 'dangling.xml')], design)).toMatch(/overlaps/);
+    expect(outputInDesign(['--output', '/'], design)).toMatch(/overlaps/); // the root holds design/ too
     expect(
       writesInDesign([path.join(work, 'reports', 'junit.xml'), path.join(work, 'reports', 'results')], design),
     ).toBeNull();
@@ -190,11 +213,21 @@ test('a run given an output directory inside design/ stops as the config loads',
 });
 
 test('a run whose junit would land in design/ stops as the config loads, and writes nothing there', () => {
-  const probe = path.join(DESIGN_DIR, 'screenshots', 'light', 'e2e-junit-probe.xml');
-  const run = childRun([], { PLAYWRIGHT_JUNIT_OUTPUT_NAME: probe });
-  const written = existsSync(probe);
-  if (written) rmSync(probe);
-  expect(run.status).not.toBe(0);
-  expect(run.stdout + run.stderr).toMatch(/overlaps/);
-  expect(written).toBe(false);
+  // A name no one has used, checked free first; the run's own folder outside design/, so only the junit is in question;
+  // given relative to where the run starts, as a person would type it.
+  const name = `e2e-junit-probe-${process.pid}-${Date.now()}.xml`;
+  const probe = path.join(DESIGN_DIR, 'screenshots', 'light', name);
+  expect(() => lstatSync(probe)).toThrow();
+  const run = mkdtempSync(path.join(tmpdir(), 'e2e-run-'));
+  try {
+    const child = childRun([], {
+      TV_E2E_RUN: run,
+      PLAYWRIGHT_JUNIT_OUTPUT_NAME: path.relative(path.dirname(DESIGN_DIR), probe),
+    });
+    expect(child.status).not.toBe(0);
+    expect(child.stdout + child.stderr).toContain(probe);
+    expect(() => lstatSync(probe)).toThrow(); // nothing was written there
+  } finally {
+    rmSync(run, { recursive: true, force: true });
+  }
 });
