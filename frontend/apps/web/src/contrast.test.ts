@@ -127,6 +127,12 @@ test('specificity follows CSS: :where() adds nothing', () => {
     [],
     'nested parentheses too',
   );
+  const quoted =
+    '.btn:where([aria-label*="("]):hover { color: var(--bg); background: var(--bg); } .btn { color: var(--text); }';
+  assert.equal(sample(quoted).length, 2, 'a parenthesis in a quoted value is text: :hover still counts, --bg on --bg');
+  const escaped =
+    '.btn:where([data-x=a\\(b]):hover { color: var(--bg); background: var(--bg); } .btn { color: var(--text); }';
+  assert.equal(sample(escaped).length, 2, 'an escaped one too');
 });
 
 test('a rule nested in another keeps its place: the later declaration wins, whichever is inside', () => {
