@@ -35,3 +35,7 @@ def test_the_registry_is_the_contract_file_and_each_key_belongs_to_one_command()
 def test_a_full_width_or_upper_case_word_is_normalised_before_matching() -> None:
     assert commands.match_commands("\uff2b\uff39") == ["open_source"]  # full-width K and Y, NFKC
     assert commands.match_commands("Repo") == ["open_source"]
+
+
+def test_what_follows_the_command_word_is_trimmed_at_both_ends() -> None:
+    assert commands.parse_command("/s  向量数据库 \n") == {"command": "search", "unknown": False, "rest": "向量数据库"}

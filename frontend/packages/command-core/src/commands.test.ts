@@ -64,3 +64,7 @@ test("each command's id, direction and mode are values the API contract allows",
     assert.ok(allowed('mode').includes(mode), `${id}: ${mode}`);
   }
 });
+
+test('what follows the command word is trimmed at both ends', () => {
+  assert.deepEqual(parseCommand('/s  向量数据库 \n'), { command: 'search', unknown: false, rest: '向量数据库' });
+});
