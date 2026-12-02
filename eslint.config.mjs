@@ -9,10 +9,14 @@ import tseslint from 'typescript-eslint';
 const COPY = '界面文案来自 contracts/i18n，不能写在源码里（docs/37_I18N.md）';
 const TEXT = ':matches(Literal[value=/\\S/], TemplateLiteral)';
 const BRANCH = ':matches(ConditionalExpression, LogicalExpression)';
-const shownBy = (place) =>
-  [TEXT, `${BRANCH} > ${TEXT}`, `${BRANCH} > ${BRANCH} > ${TEXT}`, `${BRANCH} > ${BRANCH} > ${BRANCH} > ${TEXT}`].map(
-    (path) => ({ selector: `${place} > ${path}`, message: COPY }),
-  );
+// `field` limits the first step to one field of `place` (a property's value, not its key).
+const shownBy = (place, field = '') =>
+  [
+    TEXT,
+    `${BRANCH}${field} > ${TEXT}`,
+    `${BRANCH}${field} > ${BRANCH} > ${TEXT}`,
+    `${BRANCH}${field} > ${BRANCH} > ${BRANCH} > ${TEXT}`,
+  ].map((path, level) => ({ selector: `${place} > ${level === 0 ? `${path}${field}` : path}`, message: COPY }));
 const COPY_ATTRIBUTES =
   '/^(aria-label|aria-description|aria-placeholder|aria-valuetext|title|alt|placeholder|children|defaultMessage)$/';
 // type 可能取到的值：表达式本身、条件表达式的两个结果、逻辑表达式的两边，嵌套到三层；条件表达式的条件不是取值
@@ -70,8 +74,8 @@ const noCopyShown = [
   ...shownBy(`CallExpression[callee.property.name=${PROMPTS}]`),
   ...shownBy(`CallExpression[callee.property.value=${PROMPTS}]`),
   // react-intl 消息对象里的 defaultMessage：intl.formatMessage({ id, defaultMessage: 'Save' })。
-  ...shownBy("Property[key.name='defaultMessage']"),
-  ...shownBy("Property[key.value='defaultMessage']"),
+  ...shownBy("Property[key.name='defaultMessage']", ':matches(.value)'),
+  ...shownBy("Property[key.value='defaultMessage']", ':matches(.value)'),
 ];
 
 // 中文文案在任何地方都不许写进源码（拼出来的字符串、传给组件的参数）；英文没法逐字认出，靠上面两组规则。
@@ -79,8 +83,9 @@ const noCopyShown = [
 // = '完成')）仍由上面的规则拦下。
 const CHINESE = '中文文案来自 contracts/i18n，不能写在源码里（docs/37_I18N.md）';
 const HAN = '/[\\u3400-\\u9fff\\uf900-\\ufaff]/';
+// console.x(...), window.console.x(...), globalThis.console.x(...); not some other object's `console` property.
 const LOGGED =
-  ":matches(CallExpression[callee.object.name='console'], CallExpression[callee.object.property.name='console'])";
+  ":matches(CallExpression[callee.object.name='console'], CallExpression[callee.object.object.name=/^(window|globalThis)$/][callee.object.property.name='console'])";
 const noChineseInSource = [
   { selector: `Literal[value=${HAN}]:not(${LOGGED} Literal)`, message: CHINESE },
   { selector: `TemplateElement[value.raw=${HAN}]:not(${LOGGED} TemplateElement)`, message: CHINESE },

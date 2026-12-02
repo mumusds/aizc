@@ -11,6 +11,7 @@ const eslint = new ESLint({ cwd: ROOT });
 async function refusals(code: string, file = 'frontend/apps/web/src/Fixture.tsx'): Promise<number> {
   const [result] = await eslint.lintText(code, { filePath: join(ROOT, file) });
   assert.ok(result);
+  assert.equal(result.fatalErrorCount, 0, `the sample does not parse: ${code}`); // zero refusals must mean something
   return result.messages.filter((message) => message.ruleId === 'no-restricted-syntax').length;
 }
 
@@ -92,6 +93,14 @@ test('copy assigned or passed where it is shown, outside JSX, is refused', async
       "declare const intl: { formatMessage: (d: object) => string }; intl.formatMessage({ id: 'x', defaultMessage: 'Save draft' });\n",
       1,
     ],
+    [
+      "declare const intl: { formatMessage: (d: object) => string }; intl.formatMessage({ id: 'x', 'defaultMessage': 'Save draft' });\n",
+      1,
+    ],
+    [
+      "declare const intl: { formatMessage: (d: object) => string }; declare const text: (k: string) => string; intl.formatMessage({ id: 'x', 'defaultMessage': text('app.full_name') });\n",
+      0,
+    ],
     ["declare const intl: { formatMessage: (d: object) => string }; intl.formatMessage({ id: 'app.full_name' });\n", 0],
     ["declare const failed: boolean; alert(failed ? 'Save failed' : 'Saved');\n", 2],
     ["document['title'] = 'Settings';\n", 1],
@@ -109,6 +118,8 @@ test('logs may be written in Chinese; the same words shown on the page may not',
   assert.equal(await refusals("console.info({ message: '切换完成' });\n", 'frontend/apps/web/src/Fixture.ts'), 0);
   assert.equal(await refusals("window.console.warn('切换失败');\n", 'frontend/apps/web/src/Fixture.ts'), 0);
   assert.equal(await refusals("globalThis.console.warn('切换失败');\n", 'frontend/apps/web/src/Fixture.ts'), 0);
+  const pane = "const panes = { console: document.body }; panes.console.append('就绪');\n"; // not a log: shown
+  assert.equal(await refusals(pane, 'frontend/apps/web/src/Fixture.ts'), 1);
   const either = "declare const ok: boolean; console.warn(ok ? '成功' : '失败');\n";
   assert.equal(await refusals(either, 'frontend/apps/web/src/Fixture.ts'), 0);
   const both = "declare const el: HTMLElement; console.info((el.textContent = '完成'));\n"; // logged, and shown
