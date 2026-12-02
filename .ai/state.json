@@ -2,7 +2,7 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T020",
+  "current_task": "T054",
   "status": "in_progress",
   "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
   "iteration": 2,
@@ -10,10 +10,11 @@
     "T000",
     "T018",
     "T019",
+    "T020",
     "T025",
     "T032",
     "T062"
   ],
   "blockers": [],
-  "next_action": "T019 两片都审核通过：第 1 片已合并（PR #29），第 2 片（agent/t019-worker）跑门禁后合并。之后做 T020（幂等与错误合同）、T054（中英文界面与国际化目录）。M1 是硬检查点，出关时停下等人批准。"
+  "next_action": "T020 两片审核通过：第 1 片已合并（PR #31），第 2 片（agent/t020-idempotency-layer）跑门禁后合并。之后做 T054（中英文界面与国际化目录），再按依赖做 M1 其余任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
 }
