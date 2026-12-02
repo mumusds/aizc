@@ -163,13 +163,18 @@ def app(live_config: AppConfig) -> Iterator[FastAPI]:
 def repeatable_read_by_default(url: str) -> str:
     """The URL with REPEATABLE READ as its sessions' default, added to any options it already sets.
 
-    Only percent escapes are decoded, as libpq does: a literal + stays a +. Other parameters keep their spelling.
+    Only percent escapes are decoded, in names and values, as libpq does: a literal + stays a +. Other parameters keep
+    their spelling.
     """
     parts = urlsplit(url)
     items = [item for item in parts.query.split("&") if item]
-    given = [unquote(item.partition("=")[2]) for item in items if item.partition("=")[0] == "options"]
+
+    def is_options(item: str) -> bool:
+        return unquote(item.partition("=")[0]) == "options"
+
+    given = [unquote(item.partition("=")[2]) for item in items if is_options(item)]
     options = " ".join([*given, "-c default_transaction_isolation=repeatable\\ read"])
-    rest = [item for item in items if item.partition("=")[0] != "options"]
+    rest = [item for item in items if not is_options(item)]
     return urlunsplit(parts._replace(query="&".join([*rest, f"options={quote(options, safe='')}"])))
 
 
@@ -399,11 +404,14 @@ def test_concurrent_requests_with_one_key(
     assert count(live_db, "resources", owner.workspace_id) == 1  # the loser's resource went with its savepoint
 
 
-def test_every_engine_reads_committed_whatever_the_servers_default(rr_app: FastAPI, live_db: LiveDatabase) -> None:
+@pytest.mark.parametrize("name", ["options", "%6Fptions"])
+def test_every_engine_reads_committed_whatever_the_servers_default(
+    rr_app: FastAPI, live_db: LiveDatabase, name: str
+) -> None:
     with psycopg.connect(repeatable_read_by_default(live_db.app_url)) as raw:
         assert raw.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)  # the default took
     joiner = "&" if urlsplit(live_db.app_url).query else "?"
-    preset = f"{live_db.app_url}{joiner}options=-c%20lock_timeout%3D1234%20-c%20TimeZone%3DEtc/GMT+8"
+    preset = f"{live_db.app_url}{joiner}{name}=-c%20lock_timeout%3D1234%20-c%20TimeZone%3DEtc/GMT+8"
     with psycopg.connect(repeatable_read_by_default(preset)) as raw:  # options already there are kept, + and all
         assert raw.execute("SHOW lock_timeout").fetchone() == ("1234ms",)
         assert raw.execute("SHOW TimeZone").fetchone() == ("Etc/GMT+8",)
