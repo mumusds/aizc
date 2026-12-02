@@ -160,10 +160,12 @@ test('a dialog closes on its close button and on a click on the shade, not on a 
     const shade = document.querySelector('.shade');
     const dialog = document.querySelector('.dialog');
     assert.ok(shade && dialog);
+    // As a browser sends them: press, release, and the click on the element holding both (the shade, for a drag).
     const click = (down: Element, up: Element, button = 0) =>
       act(async () => {
         down.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, button }));
-        up.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button }));
+        up.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true, button }));
+        (down === up ? up : shade).dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button }));
       });
     await click(dialog, dialog);
     assert.equal(closed, 0, 'a click inside');
@@ -171,6 +173,8 @@ test('a dialog closes on its close button and on a click on the shade, not on a 
     assert.equal(closed, 0, 'the right button on the shade');
     await click(dialog, shade);
     assert.equal(closed, 0, 'a drag from inside that ends on the shade');
+    await click(shade, dialog);
+    assert.equal(closed, 0, 'a drag from the shade that ends inside');
     await click(shade, shade);
     assert.equal(closed, 1, 'a primary click on the shade');
     const ok = dialog.querySelector<HTMLButtonElement>('.dialog__actions button');
@@ -256,7 +260,7 @@ test('the narrow layout and the toast button: rows fold their meta, a toast butt
 
 test('a dialog skips hidden controls: focus starts on the first one shown, and Tab wraps at the last one shown', async () => {
   let closed = 0;
-  await mount(
+  const { root } = await mount(
     <Dialog
       title="T"
       onClose={() => (closed += 1)}
@@ -282,6 +286,7 @@ test('a dialog skips hidden controls: focus starts on the first one shown, and T
   assert.equal(await press(last as Element, { key: 'Tab' }), false, 'the last shown control wraps');
   assert.equal(document.activeElement, document.querySelector('.dialog__head button'));
   assert.equal(closed, 0);
+  await act(async () => root.unmount()); // an open dialog keeps the page inert: each test closes its own
 });
 
 test('an input method key never closes a dialog: Escape with isComposing, or with keyCode 229 alone', async () => {
@@ -353,4 +358,90 @@ test("touch sizes and the toast focus ring: the bar's field is a touch target hi
   assert.deepEqual(plain(rules.find(({ selector }) => selector === '.toast .btn:focus-visible')?.declarations), [
     { property: 'outline-color', value: 'currentColor' },
   ]);
+});
+
+test('a dialog skips controls a disabled fieldset holds and ones CSS hides, at both ends', async () => {
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => undefined} actions={<button type="button">A</button>}>
+      <fieldset disabled>
+        <input data-testid="off" />
+      </fieldset>
+      <input data-testid="on" />
+      <button type="button" data-testid="css-hidden">
+        X
+      </button>
+    </Dialog>,
+  );
+  assert.equal(document.activeElement, document.querySelector('[data-testid="on"]'), 'past the disabled fieldset');
+  // jsdom lays nothing out: stand in for display:none where the browser would say so.
+  const hidden = document.querySelector<HTMLElement>('[data-testid="css-hidden"]');
+  const actions = document.querySelector<HTMLElement>('.dialog__actions');
+  assert.ok(hidden && actions);
+  Object.assign(actions.querySelector('button') as HTMLElement, { checkVisibility: () => false });
+  Object.assign(hidden, { checkVisibility: () => true });
+  hidden.focus();
+  assert.equal(
+    await press(hidden, { key: 'Tab' }),
+    false,
+    'the last shown control wraps, the CSS-hidden one is skipped',
+  );
+  assert.equal(document.activeElement, document.querySelector('.dialog__head button'));
+  await act(async () => root.unmount());
+});
+
+test('what appears on the page while a dialog is open is inert too, and comes back after', async () => {
+  const { root } = await mount(
+    <Dialog title="T" onClose={() => undefined}>
+      <p>B</p>
+    </Dialog>,
+  );
+  const late = document.body.appendChild(document.createElement('div'));
+  late.appendChild(document.createElement('button'));
+  await act(() => new Promise((done) => setTimeout(done, 0))); // the observer reports
+  assert.equal(late.hasAttribute('inert'), true);
+  await act(async () => root.unmount());
+  assert.equal(late.hasAttribute('inert'), false);
+});
+
+test('focus goes back to the button that opened the dialog, even when a field inside takes it at once', async () => {
+  function Opener() {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <button type="button" data-testid="open" onClick={() => setOpen(true)}>
+          O
+        </button>
+        {open && (
+          <Dialog title="T" onClose={() => setOpen(false)}>
+            <input data-testid="auto" autoFocus />
+          </Dialog>
+        )}
+      </>
+    );
+  }
+  const { container } = await mount(<Opener />);
+  const opener = container.querySelector<HTMLButtonElement>('[data-testid="open"]');
+  opener?.focus();
+  await act(async () => opener?.click());
+  const field = document.querySelector('[data-testid="auto"]');
+  assert.equal(document.activeElement, field);
+  await press(field as Element, { key: 'Escape' });
+  assert.equal(document.activeElement, opener);
+});
+
+test('the command bar grows with wrapped lines too, measured from its height', async () => {
+  const original = Object.getOwnPropertyDescriptor(dom.window.HTMLElement.prototype, 'scrollHeight');
+  Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get: () => 100,
+  });
+  try {
+    const { container } = await mount(
+      <CommandBar mode="memo" value="one long paragraph" onChange={() => undefined} onSubmit={() => undefined} />,
+    );
+    assert.equal(container.querySelector('textarea')?.getAttribute('rows'), '5', '100px of text at 20px a line');
+  } finally {
+    delete (dom.window.HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    if (original) Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollHeight', original);
+  }
 });

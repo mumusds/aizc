@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useId, useRef } from 'react';
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useText } from '../I18nProvider.tsx';
 import { Button } from './Button.tsx';
@@ -7,9 +7,17 @@ import { classes, composing } from './classes.ts';
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** The controls Tab reaches inside `box`, in order: hidden ones (or inside something hidden or inert) are left out. */
+/**
+ * The controls Tab reaches inside `box`, in order: not disabled (a disabled fieldset disables what it holds), not
+ * hidden by an attribute or by CSS (checkVisibility, where the browser has it), not inside something inert.
+ */
 const reachable = (box: HTMLElement) =>
-  [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((item) => !item.closest('[hidden], [inert]'));
+  [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (item) =>
+      !item.matches(':disabled') &&
+      !item.closest('[hidden], [inert]') &&
+      (typeof item.checkVisibility !== 'function' || item.checkVisibility()),
+  );
 
 interface Props {
   title: ReactNode;
@@ -30,19 +38,37 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
   const titleId = useId();
   const box = useRef<HTMLDivElement>(null);
   const pressedOnShade = useRef(false);
+  const releasedOnShade = useRef(false);
+  // Where focus was when the dialog opened: read as it first renders, before a control inside takes it (autoFocus).
+  const [before] = useState(() => (document.activeElement instanceof HTMLElement ? document.activeElement : null));
   useEffect(() => {
-    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const shade = box.current?.parentElement;
-    const outside = [...document.body.children].filter((child) => child !== shade && !child.hasAttribute('inert'));
-    for (const element of outside) element.setAttribute('inert', '');
+    // Everything else on the page is inert while the dialog is open, what appears later too (a toast with an undo).
+    const made: Element[] = [];
+    const quiet = (element: Element) => {
+      if (element === shade || element.hasAttribute('inert')) return;
+      element.setAttribute('inert', '');
+      made.push(element);
+    };
+    [...document.body.children].forEach(quiet);
+    // A dialog opened from this one comes after it and is not quieted: it makes this one inert in turn.
+    const watcher = new MutationObserver((changes) =>
+      changes.forEach((change) =>
+        change.addedNodes.forEach((node) => node instanceof Element && !node.matches('.shade') && quiet(node)),
+      ),
+    );
+    watcher.observe(document.body, { childList: true });
     const body = box.current?.querySelector<HTMLElement>('.dialog__body');
-    const start = (body && reachable(body)[0]) ?? (box.current && reachable(box.current)[0]) ?? box.current;
-    start?.focus();
+    if (!box.current?.contains(document.activeElement)) {
+      const start = (body && reachable(body)[0]) ?? (box.current && reachable(box.current)[0]) ?? box.current;
+      start?.focus();
+    }
     return () => {
-      for (const element of outside) element.removeAttribute('inert');
+      watcher.disconnect();
+      for (const element of made) element.removeAttribute('inert');
       before?.focus();
     };
-  }, []);
+  }, [before]);
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (composing(event)) return;
     if (event.key === 'Escape') {
@@ -64,7 +90,8 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
       first.focus();
     }
   };
-  // Only a primary click that starts and ends on the shade itself closes: not a right button, not a drag from inside.
+  // Only a primary press and release both on the shade itself close it: not a right button, not a drag in either
+  // direction (a click after a drag goes to the shade, the common ancestor, so where the release was is kept apart).
   const onShade = (event: MouseEvent<HTMLDivElement>) => event.button === 0 && event.target === event.currentTarget;
   return createPortal(
     <div
@@ -72,9 +99,13 @@ export function Dialog({ title, children, onClose, actions, wide = false }: Prop
       onMouseDown={(event) => {
         pressedOnShade.current = onShade(event);
       }}
+      onMouseUp={(event) => {
+        releasedOnShade.current = onShade(event);
+      }}
       onClick={(event) => {
-        if (pressedOnShade.current && onShade(event)) onClose();
+        if (pressedOnShade.current && releasedOnShade.current && onShade(event)) onClose();
         pressedOnShade.current = false;
+        releasedOnShade.current = false;
       }}
     >
       <div
