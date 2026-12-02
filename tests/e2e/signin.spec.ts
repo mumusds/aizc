@@ -10,10 +10,14 @@ const zh = JSON.parse(readFileSync(new URL('../../contracts/i18n/zh-CN.json', im
 >;
 test.use({ locale: 'zh-CN' });
 
+/** Signs in and waits for the API's answer, so what is checked next is about this attempt, not an earlier one. */
 async function submit(page: Page, username: string, password: string) {
   await page.getByLabel(zh['auth.username'] ?? '').fill(username);
   await page.getByLabel(zh['auth.password'] ?? '', { exact: true }).fill(password);
-  await page.getByRole('button', { name: zh['auth.login'] }).click();
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith('/api/v1/auth/login')),
+    page.getByRole('button', { name: zh['auth.login'] }).click(),
+  ]);
 }
 
 test('signed out, any address shows the sign-in page at /login', async ({ page }) => {
@@ -24,13 +28,16 @@ test('signed out, any address shows the sign-in page at /login', async ({ page }
 
 test('a wrong password and an unknown account get the same answer, and nothing else is said', async ({ page }) => {
   const { username } = account('signin');
-  await page.goto('/login');
-  await submit(page, username, 'not the password');
-  const alert = page.getByRole('alert');
-  await expect(alert).toHaveText(zh['auth.failed'] ?? '');
-  await submit(page, `nobody-${Date.now()}`, 'not the password');
-  await expect(alert).toHaveText(zh['auth.failed'] ?? '');
-  await expect(page).toHaveURL(/\/login$/);
+  const answers: string[] = [];
+  for (const name of [username, `nobody-${Date.now()}`]) {
+    await page.goto('/login'); // each from a page with nothing said yet
+    await expect(page.getByRole('alert')).toHaveText('');
+    await submit(page, name, 'not the password');
+    await expect(page.getByRole('alert')).toHaveText(zh['auth.failed'] ?? '');
+    await expect(page).toHaveURL(/\/login$/);
+    answers.push((await page.getByRole('alert').textContent()) ?? '');
+  }
+  expect(answers[0]).toBe(answers[1]);
 });
 
 test('empty fields are asked for before anything is sent', async ({ page }) => {

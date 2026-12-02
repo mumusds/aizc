@@ -7,6 +7,7 @@ Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do.
 """
 
 import json
+import os
 import secrets
 import signal
 import sys
@@ -45,10 +46,15 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with build_database() as db:
         accounts = {name: add_account(db, name) for name in ACCOUNTS}
-        accounts_file.parent.mkdir(parents=True, exist_ok=True)
-        accounts_file.write_text(json.dumps(accounts), encoding="utf-8")
-        app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
-        uvicorn.run(app, host="127.0.0.1", port=port, server_header=False, log_level="warning")
+        # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
+        handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as out:
+                json.dump(accounts, out)
+            app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
+            uvicorn.run(app, host="127.0.0.1", port=port, server_header=False, log_level="warning")
+        finally:
+            accounts_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

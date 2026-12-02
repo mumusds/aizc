@@ -17,14 +17,17 @@ const zh = catalogs['zh-CN'];
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-/** Serves currentUser with `me`, and login with each of `logins` in turn. */
-function server(me: Response, ...logins: (() => Response)[]) {
-  globalThis.fetch = (async (url: string) => {
-    if (url.endsWith('/auth/me')) return me.clone();
+/** Serves currentUser with `me`, and login with each of `logins` in turn; returns the login bodies sent. */
+function server(me: Response | (() => Response), ...logins: (() => Response)[]) {
+  const sent: unknown[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me')) return typeof me === 'function' ? me() : me.clone();
+    sent.push(JSON.parse(String(init?.body)));
     const next = logins.shift();
     if (!next) throw new Error(`unexpected ${url}`);
     return next();
   }) as typeof fetch;
+  return sent;
 }
 
 async function open() {
@@ -68,7 +71,9 @@ test('signed out, the page moves to /login; each failure says what it can, and s
   const container = await open();
   assert.equal(dom.window.location.pathname, '/login');
   const alert = () => container.querySelector('[role="alert"]')?.textContent;
-  await submit(container, ' ', 'x');
+  await submit(container, '', 'x');
+  assert.equal(alert(), zh['auth.fill']);
+  await submit(container, 'u', '');
   assert.equal(alert(), zh['auth.fill']);
   for (const expected of ['auth.failed', 'auth.too_many', 'auth.unavailable', 'auth.unavailable'] as const) {
     await submit(container, 'u', 'p');
@@ -117,4 +122,28 @@ test('when the server ends the session, the sign-in page says so', async () => {
   await act(async () => end?.());
   assert.equal(dom.window.location.pathname, '/login');
   assert.equal(container.querySelector('[role="alert"]')?.textContent, zh['auth.session_ended']);
+});
+
+test('the username goes as typed, spaces and all: the API takes any non-empty name', async () => {
+  const sent = server(json(401, { error: { code: 'not_authenticated' } }), () =>
+    json(200, { username: ' lin ', csrf_token: 't', locale: 'zh-CN' }),
+  );
+  const container = await open();
+  await submit(container, ' lin ', 'p');
+  assert.deepEqual(sent, [{ username: ' lin ', password: 'p' }]);
+  assert.equal(dom.window.location.pathname, '/');
+});
+
+test('a server that cannot say who is signed in keeps the address, says so, and is asked again on request', async () => {
+  const answers = [
+    json(503, { error: { code: 'unavailable' } }),
+    json(200, { username: 'u', csrf_token: 't', locale: 'zh-CN' }),
+  ];
+  server(() => answers.shift() ?? json(500, {}));
+  const container = await open();
+  assert.equal(dom.window.location.pathname, '/settings', 'not sent to /login');
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, zh['auth.unavailable']);
+  await act(async () => container.querySelector<HTMLButtonElement>('button')?.click());
+  assert.equal(dom.window.location.pathname, '/settings');
+  assert.equal(container.querySelector('h1')?.textContent, zh['nav.settings']);
 });

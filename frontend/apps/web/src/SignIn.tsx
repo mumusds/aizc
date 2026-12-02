@@ -33,13 +33,14 @@ export function SignIn() {
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!username.trim() || !password) {
+    // The username goes as typed: the API takes any non-empty name, spaces included (LoginRequest).
+    if (!username || !password) {
       setProblem('auth.fill');
       return;
     }
     setBusy(true);
     try {
-      await signIn(username.trim(), password);
+      await signIn(username, password);
     } catch (failure) {
       setProblem(why(failure));
       setBusy(false);

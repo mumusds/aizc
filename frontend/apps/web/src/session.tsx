@@ -12,11 +12,14 @@ export interface User {
 
 export type Session =
   | { state: 'checking' }
+  | { state: 'unreachable' } // the server could not say who is signed in: nothing is decided until it can
   | { state: 'out'; ended: boolean } // ended: the server ended the session, rather than the user signing out
   | { state: 'in'; user: User };
 
 interface SessionApi {
   session: Session;
+  /** Asks the server again who is signed in (after it could not be reached). */
+  check: () => void;
   signIn: (username: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   /** Call when a request came back 401 while signed in: the session is gone, so the sign-in page comes back. */
@@ -40,19 +43,29 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     },
     [setLocale],
   );
+  const [asked, setAsked] = useState(0);
   useEffect(() => {
     let current = true;
     api<User>('GET', '/auth/me').then(
       (user) => current && start(user),
-      () => current && setSession({ state: 'out', ended: false }),
+      (failure: unknown) => {
+        if (!current) return;
+        // Only the server saying "not signed in" signs out; a server that cannot answer decides nothing.
+        if (failure instanceof ApiFailure && failure.status === 401) setSession({ state: 'out', ended: false });
+        else setSession({ state: 'unreachable' });
+      },
     );
     return () => {
       current = false;
     };
-  }, [start]);
+  }, [start, asked]);
   const value = useMemo<SessionApi>(
     () => ({
       session,
+      check: () => {
+        setSession({ state: 'checking' });
+        setAsked((n) => n + 1);
+      },
       signIn: async (username, password) => start(await api<User>('POST', '/auth/login', { username, password })),
       signOut: async () => {
         try {
