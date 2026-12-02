@@ -69,3 +69,17 @@
 变异检验（受测提交 `8020825`）：25 处，不改入变异时退出码 0；25 处都抓到。日志 `reports/runtime/mutants-20261202T142726Z-t020a-r3/mutants.log`，SHA-256 `754369bf204a91c19d8971e4d8b345ddcb1d4ce5254ee61988e8b9e3be2dce6b`。
 
 高、中级条数：3、2、1。
+
+### 第 1 片第 4 轮
+
+- 审核的提交：第 3 轮记录之后的 HEAD，重点是 `e1b1fb5..`（`8020825` 是修复）
+- 结论：changes_requested；高 0、中 1、低 0；后续待办 2 条（`extra_forbidden`、Idempotency-Key 长度矛盾，同前）
+- 原始结果：`reports/runtime/codex-review-20261202T142757Z-r4.L8AEPD/review.json`，SHA-256 `551b63909d8b245608f3b1fdc5ee8d1ebd3c0b29d43fdd03c1ab590c71adeb5c`。审核意见：413、415 与日志 trace_id 已补齐
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`bca3eae`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 码表漏了合同点名的 422 `secret_in_plaintext`（docs/07 第 1 节，R001、R016），抛出它会变成 500 | 成立 | 登记 `secret_in_plaintext`（422、不可重试，提示改在命令栏或扩展里存），加入承诺表；哪些输入算明文密钥由 T001、T037 判定。另把 docs 与合同里点名的错误码都扫了一遍：只剩 docs/07 第 7 节的 `CURSOR_EXPIRED`，没写状态码，由实现分页的任务登记 |
+
+变异检验（受测提交 `bca3eae`）：26 处，不改入变异时退出码 0；26 处都抓到。日志 `reports/runtime/mutants-20261202T143402Z-t020a-r4/mutants.log`，SHA-256 `f1414056a1a83f9041ec739fd152c4138eea9994db53809e65db31d3ce5b42a3`。
+
+高、中级条数：3、2、1、1。
