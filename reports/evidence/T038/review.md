@@ -27,3 +27,24 @@
 变异检验（受测提交 `fdafaeb`；命令：Python 的向量、启动、接口与合同用例，再网页端测试）：5 处（Python 与 TypeScript 各：按本语言的 `\s` 切分、按本语言的空白去两端；应用启动时不读注册表），全部抓到。日志 `reports/runtime/mutants-20261202T231902Z-t038a-r1/mutants.log`，SHA-256 `8bbfdc719af00747da6b8137902dd193f668ca7c87ece64f9195d987aea763ae`。
 
 高、中级条数：4。
+
+## 第 2 轮
+
+- 审核的提交：`f25e41e...8b98cc0`，重点是 `fdafaeb`
+- 结论：changes_requested；高 1、中 3、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261202T231923Z-r2.sDrw2B/review.json`（主工作区也存了一份），SHA-256 `dd34a2033ee6ef7e132318eac02f4d4cd6f7bf04b582fa92dd355d38f7f579a9`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`ac0dcd4`） |
+|---|---|---|---|---|
+| R2-01 | 高 | 应用启动时按源码目录找注册表，从 wheel 安装以后找不到，整个 API 起不来 | 成立 | 注册表放进包里：`backend/app/contracts/commands.json` 是指向合同文件的链接，与 `app/migrations/sql/0001_initial.sql` 指向 `database/001_initial.sql` 的做法相同，从源码树构建的 wheel 带的是文件本身。核对：`uv build --wheel` 后装进源码树之外的新环境，在那里读到 15 个命令、`create_app` 成功。用例：包里的注册表是指向合同文件的链接 |
+| R2-02 | 中 | 两端运行时的 Unicode 版本不同，NFKC 结果不同（U+A7F1 在 Unicode 17 归一为 s，在 Python 3.12 的 Unicode 里未分配），同一输入选到的命令不同 | 成立 | 命令词只在由 ASCII、全角 ASCII 与基本平面的中日韩统一表意文字组成时才参与匹配：这些字符的 NFKC 在各版本里相同，其他字符的命令词在两端都不调出任何命令。两边的用例：U+A7F1、带圈的 g |
+| R2-03 | 中 | 去尾部空白的正则在正文内部有长段空白时是平方时间 | 成立 | 改为从两端各扫描一次再切片。用例：内部 10 万个空格的正文，内部空白原样保留 |
+| R2-04 | 中 | 手写的 `Command` 类型丢了字面量与部分字段，模式传不给命令栏 | 成立 | `registry.generated.ts` 由 `generate.ts` 从合同文件生成（保留字面量的常量），类型从它推出；用例核对生成的文件与合同一致（合同改了没重新生成就失败）。网页端的用例：每个命令的模式都能直接当作命令栏的 `InputMode`，导入命令可以读 `accepts_folder`。生成的文件里有合同里的中文，lint 对 `*.generated.ts` 只查样式规则，与 `contracts/i18n` 一样当作合同数据 |
+
+后续待办：`validation/reference_v2.py` 与 `design/command-core.js` 仍按各自语言的空白规则解析；以后同步参考实现时核对 U+0085、U+FEFF 与本片显式空白集合的差异（参考实现与原型是护栏与设计，不在本片改）。
+
+另：从 sdist 构建 wheel 在 T025 起就不成：sdist 里没有 `app/migrations/sql/0001_initial.sql` 链接指向的文件；注册表的链接同样如此。仓库里还没有任何地方构建 sdist 或 wheel，打包随构建镜像的任务（ops）一起做。
+
+变异检验（受测提交 `ac0dcd4`）：5 处（Python 与 TypeScript 各：任何字符都参与匹配；只去开头的空白；生成的注册表与合同不一致；按源码目录找注册表），全部抓到。日志 `reports/runtime/mutants-20261202T232755Z-t038a-r2/mutants.log`，SHA-256 `bb821db1f91af13f737232a8b1e0c4c0dd64392b074615ed373069c781b55f5a`。
+
+高、中级条数：4、4。第 2 轮没有比第 1 轮少；若第 3 轮仍不少于 4，按规则停审。
