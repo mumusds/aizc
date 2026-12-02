@@ -529,6 +529,12 @@ def test_a_write_of_language_and_policy_waiting_on_a_password_change_is_refused(
     changer, changer_csrf = signed_in(app, account)
     writer, writer_csrf = signed_in(app, account)
     assert put(writer, writer_csrf, {"default_ai_policy": {"note": "local_only"}}).status_code == 200
+    with live_db.admin() as su:  # the writer's session is due a refresh: taken before the user row, it would deadlock
+        su.execute(
+            """UPDATE sessions SET last_seen_at = now() - interval '10 minutes'
+               WHERE id = (SELECT id FROM sessions WHERE user_id = %s ORDER BY created_at DESC LIMIT 1)""",
+            (account.user_id,),
+        )
     reached, release, pause = paused_at(app, "UPDATE users SET password_hash")  # the change holds the user row
     results: dict[str, int] = {}
     try:
