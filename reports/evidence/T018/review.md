@@ -838,6 +838,26 @@ R2-04 的新用例推翻了第 1 轮的做法：setAISettings 先改条目（不
 |---|---|---|---|---|
 | 5b-R1-01 | 中 | 第 4 项文档那一步里，普通成员已经有文章偏好行，而且值恰好等于文档的出厂默认；把别的类型的偏好当成文档偏好的错误测不出来，也没有覆盖“普通成员完全没有偏好行” | 成立 | 文档那一步改在另一个工作区：所有者把文档放宽为 remote_allowed，普通成员先完全没有偏好行（断言行数为 0），再只设文章为 remote_allowed，两次都拒绝；同一端点收到那个工作区文章的请求作阳性对照 |
 
-变异检验：5 处变异都抓到（缺类型时取同一行别的类型的值、取最宽松的成员、explicit_per_resource 失效、偏好算作逐资源授权、没有偏好行的成员不参与比较）。
+变异检验：5 处变异都抓到（缺类型时取同一行别的类型的值、取最宽松的成员、explicit_per_resource 失效、偏好算作逐资源授权、没有偏好行的成员不参与比较）。这一轮当时没有留下日志，第 2 轮在修复后的提交上重跑并留了日志，见下。
 
 高、中级条数：1。
+
+### 第 2 轮
+
+- 审核的提交：`agent/t018-egress...437e341`，重点是 `0561faa..437e341`
+- 结论：changes_requested；高 0、中 2、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261202T000236Z-r2.vVpmLS/review.json`（主工作区也存了一份），SHA-256 `a50e2cb9c2ed7842134a9404e39c1a1bf6717e719fa7ef2302cae8c2539ac905`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1590c17`） |
+|---|---|---|---|---|
+| 5b-R2-01 | 中 | 第 4 项两个工作区共用一个记录端点，只数了请求次数，第二次成功的请求重发了第一篇文章也测不出来 | 成立 | 两个用例都按顺序解析端点收到的请求体，逐条核对带的是哪篇文章的标记 |
+| 5b-R2-02 | 中 | 变异检验的结论没有命令、环境、退出码与日志 | 成立 | 改用记日志的脚本：在干净、已提交的工作区逐个改入变异、清掉字节码缓存、运行用例、还原，记下改动、命令、退出码与失败的用例 |
+
+变异检验（受测提交 `1590c17`，测试解释器 Python 3.12.14（uv），PostgreSQL 17 容器 tv-pg17）：5 处变异都抓到，每处退出码 1。
+- 命令：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress.py -k "workspace_mode or strictest_member"`
+- 原始日志：`reports/runtime/mutants-20261202T000532Z-5b/mutants.log`（主工作区也存了一份），SHA-256 `2377b116726092ec9976683fac713e0b63b0a84ec2d3c302e7257b6c424bb4f0`
+- 抓到各处变异的用例：
+  - 缺类型时取同一行别的类型的值、取最宽松的成员、没有偏好行的成员不参与比较：被 `test_an_inherited_policy_follows_the_strictest_member_whoever_sends` 抓到。
+  - explicit_per_resource 失效、偏好算作逐资源授权：被 `test_the_workspace_mode_decides_which_inherited_content_may_go_remote` 抓到。
+
+高、中级条数：1、2。
