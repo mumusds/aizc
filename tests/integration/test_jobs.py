@@ -104,7 +104,13 @@ def test_concurrent_workers_take_every_job_exactly_once(engine: Engine, workspac
 
 def test_a_claim_skips_a_job_another_transaction_holds(engine: Engine, live_db: LiveDatabase) -> None:
     ws = new_workspace(live_db)
-    first, second = queue(engine, ws, 2)
+    queued = queue(engine, ws, 2)
+    with live_db.admin() as su:  # the job the claim's ORDER BY reaches first (same priority and created_at)
+        found = su.execute(
+            "SELECT id FROM jobs WHERE workspace_id = %s ORDER BY priority DESC, created_at, id LIMIT 1", (ws,)
+        ).fetchone()
+    assert found
+    first, second = found[0], next(job for job in queued if job != found[0])
     with live_db.admin() as holder:
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (first,))
@@ -258,6 +264,25 @@ def test_a_cancelled_job_refuses_its_old_worker(engine: Engine, live_db: LiveDat
     with pytest.raises(jobs.LeaseLost):
         jobs.complete(engine, job)
     assert row(live_db, job_id)["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled", "blocked", "retry_wait", "queued"])
+def test_a_job_that_left_running_refuses_its_old_worker_even_with_its_token_left_behind(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, state: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = taken(engine, workspace)
+    with live_db.admin() as su:  # a later writer that moves the job on but forgets to clear the lease
+        su.execute("UPDATE jobs SET state = %s WHERE id = %s", (state, job_id))
+    for stale in (
+        lambda: jobs.renew(engine, job),
+        lambda: jobs.complete(engine, job),
+        lambda: jobs.fail(engine, job, "boom", retryable=True),
+        lambda: jobs.block(engine, job, "waiting"),
+    ):
+        with pytest.raises(jobs.LeaseLost):
+            stale()
+    assert row(live_db, job_id)["state"] == state
 
 
 # ---------------------------------------------------------------- completing, failing, blocking
