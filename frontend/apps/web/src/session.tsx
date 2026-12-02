@@ -64,20 +64,23 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
- * How long each request of a sign-in or sign-out may hold the others back. Then it is given up: it fails as
- * unreachable, or as incomplete when the answer's status had come (api.ts).
+ * How long one turn (a sign-in, a sign-out, or asking who is signed in) may hold the others back, counted from when it
+ * gets its turn, all its requests together. Then they are given up: a request fails as unreachable, or as incomplete
+ * when the answer's status had come (api.ts).
  */
 export const AUTH_TURN_MS = 20_000;
 
-/** A request of a sign-in or sign-out, given up after AUTH_TURN_MS so that one that hangs does not hold every tab back. */
-async function inTurn<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const giveUp = new AbortController();
-  const timer = setTimeout(() => giveUp.abort(), AUTH_TURN_MS);
-  try {
-    return await api<T>(method, path, body, giveUp.signal);
-  } finally {
-    clearTimeout(timer);
-  }
+/** One turn: the others wait (oneAtATime), and its requests share one AUTH_TURN_MS limit through `signal`. */
+function oneTurn<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  return oneAtATime(async () => {
+    const giveUp = new AbortController();
+    const timer = setTimeout(() => giveUp.abort(), AUTH_TURN_MS);
+    try {
+      return await work(giveUp.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 }
 
 /** The server said yes (a 2xx status, its cookies applied), but the answer's body never came whole. */
@@ -116,31 +119,36 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // another tab), so this page asks the server who is signed in and takes that session, its token included. The write
   // itself is not sent again: the user does it again, seeing whose account it is.
   const recheck = useCallback(
-    async (from: number) => {
-      try {
-        const user = await api<User>('GET', '/auth/me');
-        if (epoch.current === from) start(user);
-      } catch (failure) {
-        if (epoch.current !== from || !(failure instanceof ApiFailure && failure.status === 401)) return;
-        epoch.current += 1;
-        rememberCsrfToken('');
-        setSession({ state: 'out', ended: true });
-      }
-    },
+    (from: number) =>
+      oneTurn(async (signal) => {
+        try {
+          const user = await api<User>('GET', '/auth/me', undefined, signal);
+          if (epoch.current === from) start(user);
+        } catch (failure) {
+          if (epoch.current !== from || !(failure instanceof ApiFailure && failure.status === 401)) return;
+          epoch.current += 1;
+          rememberCsrfToken('');
+          setSession({ state: 'out', ended: true });
+        }
+      }),
     [start],
   );
   const [asked, setAsked] = useState(0);
+  // Who is signed in, on start and on each retry: in a turn of its own, so no other tab signs in or out between the
+  // answer and taking it, and given up with the turn's limit (then the page offers to ask again).
   useEffect(() => {
     let current = true;
-    api<User>('GET', '/auth/me').then(
-      (user) => current && start(user),
-      (failure: unknown) => {
+    void oneTurn(async (signal) => {
+      try {
+        const user = await api<User>('GET', '/auth/me', undefined, signal);
+        if (current) start(user);
+      } catch (failure) {
         if (!current) return;
         // Only the server saying "not signed in" signs out; a server that cannot answer decides nothing.
         if (failure instanceof ApiFailure && failure.status === 401) setSession({ state: 'out', ended: false });
         else setSession({ state: 'unreachable' });
-      },
-    );
+      }
+    });
     return () => {
       current = false;
     };
@@ -156,15 +164,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // After any sign-out still on its way, in any tab (its answer clears the cookie this sets), and in one turn
         // with taking the session: no other tab signs in or out between the answer and the page taking it, so the
         // answer is the browser's session.
-        await oneAtATime(async () => {
+        await oneTurn(async (signal) => {
           let user: User;
           try {
-            user = await inTurn<User>('POST', '/auth/login', { username, password });
+            user = await api<User>('POST', '/auth/login', { username, password }, signal);
           } catch (failure) {
             if (!answeredYes(failure)) throw failure;
-            // Signed in (the cookie is set) but the answer's body never came: the server says who is signed in.
+            // Signed in (the cookie is set) but the answer's body never came: the server says who is signed in, in
+            // what is left of the turn.
             try {
-              user = await inTurn<User>('GET', '/auth/me');
+              user = await api<User>('GET', '/auth/me', undefined, signal);
             } catch (asking) {
               if (asking instanceof ApiFailure && asking.status === 401) throw asking; // not signed in after all
               // It cannot say: nothing is decided, and the page offers to ask again (Unreachable).
@@ -179,12 +188,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const from = epoch.current;
         let sent = false;
         try {
-          await oneAtATime(async () => {
+          await oneTurn(async (signal) => {
             // Its turn may come after the session changed (another account came in meanwhile): that one's is not
             // this sign-out's to end, so nothing is sent.
             if (epoch.current !== from) return;
             sent = true;
-            await inTurn('POST', '/auth/logout');
+            await api('POST', '/auth/logout', undefined, signal);
           });
         } catch (failure) {
           if (epoch.current !== from) return false;
