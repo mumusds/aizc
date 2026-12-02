@@ -727,3 +727,17 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。T054 第 2 片（PR #34）的前端测试 `frontend/apps/web/src/i18n.test.ts` 还会用国际化库格式化两份目录的每一条；它合并之前，main 上的 `i18n.test.ts` 只核对 `app.full_name`。界面里每种语言用它自己的名字（中文、English）称呼，取自平台的 CLDR 数据（T054 第 2 片的 `ownName`），不进目录。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-033｜T038：命令菜单页脚的按键名｜接受
+
+**背景。** T038 做命令菜单（`w02-command-menu`）。原型的菜单页脚是三组按键说明：`↑ ↓ 移动`、`Enter Tab 选中`、`Esc 关闭`（`design/core.js` 的 `cmdbarHTML`）。说明文字已有键（`command.menu.move`、`.select`、`.close`），按键名只有 `key.enter`（ADR-032）。界面文案只来自 `contracts/i18n`（D19），lint 拒绝写在源码里的任何可见文字，箭头符号也不例外；改目录是改合同。
+
+**决定。** 两份目录在 `key.enter` 之后同时加 4 个键，取原型的按键名，两种语言相同：`key.up`（↑）、`key.down`（↓）、`key.tab`（Tab）、`key.escape`（Esc）。
+
+**代价。** 目录从 332 个键增加到 336 个。按键名不随语言变化，两份目录写同样的值。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）；网页端 `frontend/apps/web/src/i18n.test.ts` 用国际化库格式化两份目录的每一条。命令菜单的界面用例在 T038 第 2 片。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
