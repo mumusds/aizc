@@ -359,6 +359,45 @@ def test_writes_that_outlast_the_lease_are_rolled_back_and_the_job_can_be_taken_
     assert (stored["state"], stored["attempt"], stored["lease_token"]) == ("running", 2, taken_over.lease_token)
 
 
+@pytest.mark.parametrize("name", ["complete", "block"])
+def test_writes_that_outlast_the_lease_are_rolled_back_even_when_nobody_took_the_job(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID, name: str
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    job = jobs.claim(engine, workspace, TYPES, lease=timedelta(seconds=1))
+    assert job is not None
+
+    def slow(conn: Connection) -> None:
+        jobs.enqueue(conn, workspace, "test_fetch", {"resource_id": uuid.uuid4()}, dedupe_key="unreaped")
+        while lease_left(live_db, job_id) > timedelta(0):  # nobody reaps; the lease just runs out
+            time.sleep(0.05)
+
+    with pytest.raises(jobs.LeaseLost):
+        if name == "complete":
+            jobs.complete(engine, job, slow)
+        else:
+            jobs.block(engine, job, "x", slow)
+    assert count_key(live_db, "unreaped") == 0
+    assert row(live_db, job_id)["state"] == "running"
+
+
+def test_reaping_skips_a_row_another_transaction_holds_instead_of_waiting(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    (job_id,) = queue(engine, workspace)
+    taken(engine, workspace)
+    expire(live_db, job_id)
+    with live_db.admin() as holder:  # a worker in the final statements of its transition
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job_id,))
+        thread, outcome = in_background(lambda: jobs.reap(engine, workspace))
+        thread.join(5)
+        assert not thread.is_alive(), "reaping waited for the held row"
+        assert outcome == [[]]
+        holder.rollback()
+    assert jobs.reap(engine, workspace) == [job_id]
+
+
 def test_the_heartbeat_renews_while_the_write_runs_and_the_completion_commits(
     engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
 ) -> None:
