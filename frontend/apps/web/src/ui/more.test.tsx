@@ -753,10 +753,16 @@ test('in StrictMode too, closing a dialog opened from a dialog gives focus back 
       </Dialog>
     );
   }
-  const { root } = await mount(
-    <StrictMode>
-      <Nested />
-    </StrictMode>,
+  // Mounted as main.tsx mounts the app: StrictMode at the root, around the providers.
+  const root = createRoot(document.body.appendChild(document.createElement('div')));
+  await act(async () =>
+    root.render(
+      <StrictMode>
+        <I18nProvider initial="zh-CN">
+          <Nested />
+        </I18nProvider>
+      </StrictMode>,
+    ),
   );
   const opener = [...document.querySelectorAll('button')].find((b) => b.textContent === 'open B');
   opener?.focus();
