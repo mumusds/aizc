@@ -35,4 +35,5 @@ test('on touch screens the status bar is a touch target high, so a button in it 
   const value = new RegExp(`--${bar[1]}:\\s*(\\d+)px`).exec(tokens);
   assert.ok(Number(value?.[1]) >= 44, `--${bar[1]} is ${value?.[1]}px`);
   assert.match(ui, /\.statusbar \{[^}]*height: var\(--statusbar-h\);/, 'the bar takes its height from --statusbar-h');
+  assert.match(ui, /body:has\(\.statusbar\) \{\s*padding-bottom: var\(--statusbar-h\);/, 'the page keeps room for it');
 });

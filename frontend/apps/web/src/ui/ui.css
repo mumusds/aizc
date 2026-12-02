@@ -198,6 +198,10 @@ textarea {
   background: var(--accent);
   color: var(--accent-contrast);
 }
+/* As the prototype: the primary button brightens a little under the pointer. */
+.btn--primary:hover {
+  filter: brightness(1.08);
+}
 .btn--ghost {
   border-color: transparent;
   background: transparent;
@@ -295,12 +299,15 @@ textarea {
   flex: 1;
   border-right: 0;
 }
-/* On touch screens the bar is as high as a touch target, so a button in it is not cut (docs/14 §6); the page keeps
-   the same room at its foot, since it reads the same --statusbar-h. */
+/* On touch screens the bar is as high as a touch target, so a button in it is not cut (docs/14 §6). */
 @media (any-pointer: coarse) {
   :root {
     --statusbar-h: var(--s-7);
   }
+}
+/* The bar is fixed over the page: a page that shows it keeps the same room at its foot, so its end is never hidden. */
+body:has(.statusbar) {
+  padding-bottom: var(--statusbar-h);
 }
 /* Below 760px only the first facts stay; the secondary ones fold away, as in the prototype (docs/39 §8). */
 @media (max-width: 760px) {
