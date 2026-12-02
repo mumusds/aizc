@@ -65,3 +65,20 @@
 变异检验（受测提交 `4b05020`）：28 处，不改入变异时退出码 0、16 个用例通过；28 处都抓到。日志 `reports/runtime/mutants-20261202T165030Z-t054b-r3/mutants.log`，SHA-256 `6eb21ddfe42dfabff58997a42a58e76f36a28c581aa9c0607ec6d996ac69720a`。
 
 高、中级条数：6、4、3。
+
+## 第 2 片第 4 轮
+
+- 审核的提交：`origin/main...` 第 3 轮记录之后的 HEAD
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261202T165147Z-r4.l8Ojel/review.json`，SHA-256 `2ad58efc7c3a127aef387c75179e311d2d3fa2ab45a808938682a76e4aa405b6`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`4dc2118`） |
+|---|---|---|---|---|
+| R4-01 | 中 | `type={editing ? 'submit' : 'button'}` 由条件选出按钮类型时，`value` 里的英文漏检 | 成立 | `type` 的花括号里任一处可能是按钮类型，就按按钮处理；用例：条件里有按钮类型的拒绝，两个分支都是数据类型的放行 |
+| R4-02 | 中 | `(pointer: coarse)` 只看主指针，主指针是鼠标的触屏设备拿不到 44 像素 | 成立 | 改为 `(any-pointer: coarse)`；用例改为要求这个写法 |
+
+后续待办：`children` 与 `aria-valuetext` 两个属性也会显示或读出文字：顺手加进文案属性，用例核对。
+
+变异检验（受测提交 `4dc2118`）：32 处，不改入变异时退出码 0、16 个用例通过；32 处都抓到。日志 `reports/runtime/mutants-20261202T170023Z-t054b-r4/mutants.log`，SHA-256 `00234728f7bf4b6f710179d7bb5690d670e8f7a3f24f86ed953433502f248ade`。
+
+高、中级条数：6、4、3、2。
