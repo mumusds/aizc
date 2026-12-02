@@ -75,7 +75,8 @@ export default function noBaselineWrites(config: FullConfig) {
 export function outputInDesign(argv: readonly string[], design = DESIGN_DIR): string | null {
   for (const [at, arg] of argv.entries()) {
     const value = /^--output=(.+)$/.exec(arg)?.[1] ?? (arg === '--output' ? argv[at + 1] : undefined);
-    if (value !== undefined && overlapsDesign(value, design))
+    // Playwright folds the value it is given (path.resolve) before it empties that folder: check the same folder.
+    if (value !== undefined && overlapsDesign(path.resolve(value), design))
       return `the output directory ${path.resolve(value)} overlaps ${design}; Playwright would empty it before the run`;
   }
   return null;

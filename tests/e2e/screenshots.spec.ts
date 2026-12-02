@@ -192,6 +192,13 @@ test('a junit file or results directory in design/ is refused, links followed', 
       path.join('..', '..', 'design', 'screenshots', 'light', 'later.xml'),
       path.join(work, 'real', 'deep', 'rel.xml'),
     );
+    // `link/..` given on the command line is folded first, as Playwright folds it before emptying the folder:
+    // work/linkout/../design/screenshots is design/screenshots, though following linkout first would lead elsewhere.
+    const elsewhere = path.join(work, 'elsewhere', 'dir');
+    mkdirSync(elsewhere, { recursive: true });
+    symlinkSync(elsewhere, path.join(work, 'linkout'));
+    const typed = [work, 'linkout', '..', 'design', 'screenshots'].join(path.sep); // not folded here
+    expect(outputInDesign(['--output', typed], design)).toMatch(/overlaps/);
     // From work/real/deep, ../../design is work/design (read from work/alias it would seem to be outside work).
     expect(writesInDesign([path.join(work, 'alias', 'rel.xml')], design)).toMatch(/overlaps/);
     // A link through a directory link and back up: current/.. is design/screenshots/.., that is design/ itself, not
@@ -234,21 +241,23 @@ test('a run given an output directory inside design/ stops as the config loads',
 });
 
 test('a relative junit path is where the run starts from: the report is written there and nowhere else', () => {
-  // Both places it could land are folders this test owns: the run's, under reports/runtime, and the same path read
-  // from the config's folder, which must not appear (and is removed if it does).
+  // The run's folder is new and this test's own; the wrong place the report could land, the same path read from the
+  // config's folder, then has a name no one else uses: only what this run made there is removed.
   const root = path.dirname(DESIGN_DIR);
+  mkdirSync(path.join(root, 'reports', 'runtime'), { recursive: true }); // ignored by git: absent in a fresh checkout
   const run = mkdtempSync(path.join(root, 'reports', 'runtime', 'e2e-relative-'));
   const relative = path.relative(root, path.join(run, 'report', 'junit.xml'));
-  const misplaced = path.join(root, 'tests', 'e2e', 'reports');
-  expect(existsSync(misplaced)).toBe(false);
+  const wrong = path.resolve(root, 'tests', 'e2e', relative);
+  const wrongRun = path.resolve(root, 'tests', 'e2e', path.relative(root, run));
+  expect(existsSync(wrongRun)).toBe(false);
   try {
     const child = childRun([], { TV_E2E_RUN: run, PLAYWRIGHT_JUNIT_OUTPUT_NAME: relative });
     expect(child.status, child.stdout + child.stderr).toBe(0);
     expect(existsSync(path.join(run, 'report', 'junit.xml'))).toBe(true);
-    expect(existsSync(misplaced)).toBe(false);
+    expect(existsSync(wrong)).toBe(false);
   } finally {
     rmSync(run, { recursive: true, force: true });
-    rmSync(misplaced, { recursive: true, force: true });
+    rmSync(wrongRun, { recursive: true, force: true }); // named after this run's folder: nothing else's
   }
 });
 
