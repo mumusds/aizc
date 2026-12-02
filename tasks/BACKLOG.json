@@ -631,7 +631,7 @@
     "requirements": [
       "R019"
     ],
-    "status": "in_progress",
+    "status": "done",
     "acceptance": "任务表用 SKIP LOCKED 领取并带租约；杀掉 worker 后租约过期由其他 worker 接管；迟到的旧结果因租约令牌不符被拒；没有永远停在 running 的任务。",
     "reads": [
       "docs/16_BACKEND_JOBS.md"

@@ -2,17 +2,18 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T019",
+  "current_task": "T020",
   "status": "in_progress",
   "last_verified_commit": "3354d32886c75284ba015d46b474091dc7bac100",
   "iteration": 2,
   "completed_tasks": [
     "T000",
     "T018",
+    "T019",
     "T025",
     "T032",
     "T062"
   ],
   "blockers": [],
-  "next_action": "T019 第 1 片（agent/t019-jobs，任务表上的五种迁移与回收）收口复核通过，跑门禁后合并；第 2 片（agent/t019-worker，worker 循环、心跳、单步时限、进程外看门狗、kill -9 恢复）在审核中，合并第 1 片后把 main 合进去继续；T019 完成后做 T020、T054。"
+  "next_action": "T019 两片都审核通过：第 1 片已合并（PR #29），第 2 片（agent/t019-worker）跑门禁后合并。之后做 T020（幂等与错误合同）、T054（中英文界面与国际化目录）。M1 是硬检查点，出关时停下等人批准。"
 }
