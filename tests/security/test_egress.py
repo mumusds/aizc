@@ -760,6 +760,9 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
         assert len(endpoint.requests) == 1
 
 
+CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
+
+
 @pytest.mark.parametrize(
     ("reply", "outcome"),
     [
@@ -772,8 +775,13 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
         # 204 has no body by definition, so its end is where its headers end
         (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204})),
         (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"})),
+        # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
+        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200})),
+        (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"})),
+        (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"})),
     ],
-    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut"],
+    ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut", "chunked",
+         "chunked-no-end", "chunked-trailer-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
@@ -781,7 +789,8 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
 ) -> None:  # fmt: skip
     """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
     reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds, and so does a 204,
-    which has no body; either one cut off before the blank line that ends its headers is unknown."""
+    which has no body; either one cut off before the blank line that ends its headers is unknown. A chunked 200 counts
+    only with the blank line that ends it after the last chunk (and any trailer)."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
@@ -791,7 +800,7 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
         framed = HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="f")
         to_host = entry(live_db, account, "host", address, model="f")
         if outcome[0] == "succeeded":
-            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body == b""
+            assert send(engine, cfg(live_config, framed), call(account, to_host), timeout=5).body in (b"", b"{}")
         else:
             assert refused(engine, cfg(live_config, framed), call(account, to_host)) == outcome[1]["error"]
         answering.result(timeout=10)

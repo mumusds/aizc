@@ -198,8 +198,9 @@ class _HeadersCut(http.client.HTTPException):
 
 
 class _Lines:
-    """The reply's file while its status and headers are read, noting a line read at end of file: http.client ends the
-    headers there as it would at their blank line, so a reply cut off inside them would otherwise look whole."""
+    """The reply's file, noting a line read at end of file. http.client ends the headers there as it would at their
+    blank line, and a chunked body's trailer too, so a reply cut off inside either would otherwise look whole. Other
+    body reads do not read lines; a chunk cut off inside its size line or data is already an error."""
 
     def __init__(self, fp: Any) -> None:
         self.fp = fp
@@ -221,22 +222,23 @@ class _BoundedResponse(http.client.HTTPResponse):
     Each final status line read is handed to `seen`, so a failure while the headers are read still knows the status.
     Interim 1xx responses (100 Continue, 103 Early Hints, ...) are skipped with their headers: the final status is the
     first one of 200 or above (ADR-031 point 4). http.client itself skips only 100. Headers that end at end of file,
-    not at their blank line, are a reply cut off (_HeadersCut), whatever they announced."""
+    not at their blank line, are a reply cut off (_HeadersCut), whatever they announced; `cut_off()` says the same of
+    a chunked body's trailer once the body is read."""
 
     def __init__(self, sock: socket.socket, *args: Any, seen: Callable[[int], None], **kwargs: Any) -> None:
         super().__init__(sock, *args, **kwargs)
         self._seen = seen
 
     def begin(self) -> None:
-        lines = _Lines(self.fp)
-        self.fp = cast(Any, lines)
-        try:
-            super().begin()
-        finally:
-            if cast(Any, self.fp) is lines:  # closed while the headers were read (None) stays closed
-                self.fp = lines.fp
-        if lines.ended:
+        self._lines = _Lines(self.fp)
+        self.fp = cast(Any, self._lines)
+        super().begin()
+        if self._lines.ended:
             raise _HeadersCut
+
+    def cut_off(self) -> bool:
+        """Whether a line was read at end of file: after `begin`, only a chunked body's trailer can do that."""
+        return self._lines.ended
 
     def _read_status(self) -> tuple[str, int, str]:
         while True:  # a stream of interim responses ends at the call's deadline, which shuts the socket down
@@ -417,10 +419,11 @@ def post_json(
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
                 # A reply with neither Content-Length nor chunked encoding ends where the connection does, so one cut
-                # off (even inside its headers, which end at end of file too) cannot be told from a complete one.
+                # off cannot be told from a complete one (a 204 has a length of 0 by definition).
                 framed = response.chunked or response.length is not None
                 data = _read_capped(response)
                 missing = response.length
+                cut = cast(_BoundedResponse, response).cut_off()
     except _HeadersCut:
         raise Unavailable(
             "timed_out" if deadline.passed() else "incomplete_reply", sent=True, status=conn.status
@@ -437,7 +440,7 @@ def post_json(
         raise Unavailable("timed_out", sent=True, status=response.status)
     if len(data) > MAX_REPLY:
         raise Unavailable("reply_too_large", sent=True, status=response.status)
-    if missing:  # bytes the Content-Length announced that never came
+    if missing or cut:  # bytes the Content-Length announced that never came; a chunked trailer cut off
         raise Unavailable("incomplete_reply", sent=True, status=response.status)
     if not framed:
         raise Unavailable("unframed_reply", sent=True, status=response.status)
