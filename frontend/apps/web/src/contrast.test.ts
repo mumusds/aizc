@@ -121,6 +121,19 @@ test('specificity follows CSS: :where() adds nothing', () => {
   const css =
     '.btn:hover { color: var(--text); background: var(--bg); } .btn:where(:focus) { color: var(--bg); background: var(--text); } .btn:hover:where(:focus) { background: var(--text); }';
   assert.notDeepEqual(sample(css), [], 'the :hover text wins over the later :where(:focus) one, onto --text');
+  assert.notDeepEqual(
+    sample(css.replaceAll(':where(:focus)', ':where(:not(:disabled))')),
+    [],
+    'nested parentheses too',
+  );
+});
+
+test('a rule nested in another keeps its place: the later declaration wins, whichever is inside', () => {
+  const narrow = (css: string) => check(rulesOf(css, 'sample.css')).filter((f) => f.includes('in @media'));
+  const later = '.btn { background: var(--bg); color: var(--text); @media (max-width: 760px) { color: var(--bg); } }';
+  const earlier = '.btn { background: var(--bg); @media (max-width: 760px) { color: var(--bg); } color: var(--text); }';
+  assert.equal(narrow(later).length, 2, 'the query, written after, gives --bg on --bg in both themes');
+  assert.deepEqual(narrow(earlier), [], 'the outer --text, written after the query, wins there');
 });
 
 test('the check passes what a reader can read', () => {
