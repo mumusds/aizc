@@ -64,7 +64,11 @@ HTTP_ERROR = "http_error"  # any other status the framework itself raises; its s
 
 
 class ApiError(Exception):
-    """An error from the code table; raising a code that is not in it fails at once (KeyError)."""
+    """An error from the code table; raising a code that is not in it fails at once (KeyError).
+
+    Its code is read-only, and its status and retryable flag are read from the table each time: no caller can turn
+    a 412 into anything else.
+    """
 
     def __init__(
         self,
@@ -76,9 +80,21 @@ class ApiError(Exception):
     ) -> None:
         spec = CODES[code]
         super().__init__(code)
-        self.status, self.code, self.retryable = spec.status, code, spec.retryable
+        self._code = code
         self.message = message or spec.message
         self.details, self.headers = details or {}, headers
+
+    @property
+    def code(self) -> str:
+        return self._code
+
+    @property
+    def status(self) -> int:
+        return CODES[self._code].status
+
+    @property
+    def retryable(self) -> bool:
+        return CODES[self._code].retryable
 
 
 def unauthenticated() -> ApiError:
@@ -144,7 +160,8 @@ def install(app: FastAPI) -> None:
         headers = {name: value for name, value in (exc.headers or {}).items() if name.lower() in _KEPT_HEADERS}
         if exc.status_code in _HTTP_CODES:
             return _response(request, ApiError(_HTTP_CODES[exc.status_code], headers=headers))
-        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", False, {}, headers)
+        retryable = exc.status_code == 429 or exc.status_code >= 500
+        return _body(request, exc.status_code, HTTP_ERROR, "请求无法处理。", retryable, {}, headers)
 
     @app.exception_handler(RuntimeRoleError)
     async def unsafe_role(request: Request, exc: RuntimeRoleError) -> JSONResponse:

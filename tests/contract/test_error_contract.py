@@ -122,6 +122,10 @@ def test_a_code_missing_from_the_table_cannot_be_raised() -> None:
 def test_a_call_site_may_give_its_own_message_but_not_its_own_status() -> None:
     error = ApiError("invalid_request", "过期时间必须晚于现在。")
     assert (error.status, error.message, error.retryable) == (422, "过期时间必须晚于现在。", False)
+    for name, value in (("status", 200), ("retryable", True), ("code", "not_found")):
+        with pytest.raises(AttributeError):
+            setattr(error, name, value)
+    assert (error.status, error.code, error.retryable) == (422, "invalid_request", False)
 
 
 def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
@@ -135,7 +139,7 @@ def test_the_table_uses_only_the_statuses_docs_07_lists() -> None:
         ("/__test__/crash", 500, "internal_error"),
         ("/__test__/database", 503, "unavailable"),
         ("/__test__/role", 503, "unavailable"),
-        ("/__test__/teapot", 418, "http_error"),
+        ("/__test__/teapot", 418, "http_error"),  # and a 4xx is not
         ("/__test__/nowhere", 404, "not_found"),
     ],
 )
@@ -145,7 +149,7 @@ def test_internal_failures_become_errors_that_reveal_nothing(
     response = client.get(path)
     assert response.status_code == status
     error = error_of(contract, response)
-    assert error["code"] == code
+    assert (error["code"], error["retryable"]) == (code, status >= 500)
     assert error["details"] == {}
 
 
@@ -168,7 +172,8 @@ def test_a_wrong_method_is_405(client: TestClient, contract: Contract) -> None:
 def test_only_protocol_headers_of_a_framework_error_are_kept(client: TestClient, contract: Contract) -> None:
     response = client.get("/__test__/headers")
     assert response.status_code == 503
-    assert error_of(contract, response)["code"] == "http_error"
+    error = error_of(contract, response)
+    assert (error["code"], error["retryable"]) == ("http_error", True)  # a framework 5xx, like ours, is retryable
     assert response.headers["content-type"] == "application/json"
     assert int(response.headers["content-length"]) == len(response.content)
     assert "content-encoding" not in response.headers and "x-debug" not in response.headers
