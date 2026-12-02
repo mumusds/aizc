@@ -17,9 +17,10 @@ from app.auth import (
     authenticated_transaction,
     policy,
     public_transaction,
+    still_signed_in,
 )
 from app.db import set_context
-from app.errors import ApiError, not_found, rate_limited, unauthenticated
+from app.errors import ApiError, not_found, rate_limited
 from app.security.credentials import SESSION_COOKIE, csrf_token, digest, new_session_secret, same
 from app.security.passwords import hash_password, needs_rehash, verify_password
 from app.security.ratelimit import FailureLimiter
@@ -214,9 +215,6 @@ def login(
     return user_body(conn, user_id=user.id, workspace_id=user.workspace_id, csrf=csrf)
 
 
-SESSION_STILL_VALID = text(
-    "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = :id AND revoked_at IS NULL AND expires_at > now())"
-)
 LOGIN_USER = text(
     """SELECT u.id, u.password_hash, m.workspace_id
        FROM users u
@@ -265,9 +263,7 @@ def change_password(
     stored = ctx.conn.execute(
         text("SELECT password_hash FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": p.user_id}
     ).scalar_one()
-    # A password change that held the row before this one may have revoked this very session meanwhile.
-    if not ctx.conn.execute(SESSION_STILL_VALID, {"id": p.session_id}).scalar_one():
-        raise unauthenticated()
+    still_signed_in(ctx.conn, p)  # a change that held the row first may have revoked this session meanwhile
     if not verify_password(stored, body.current_password):
         limiter.failure(key)
         raise ApiError("current_password_invalid")
@@ -325,6 +321,7 @@ def revoke_session(
     # The user row first, as a password change takes it before it revokes sessions: one user's revocations go one at
     # a time, and no request ends up holding a session row another one waits for while it waits for one of its own.
     ctx.conn.execute(text("SELECT 1 FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": p.user_id})
+    still_signed_in(ctx.conn, p)  # a device that held the row first may have signed this one out
     revoked = ctx.conn.execute(
         text(
             """UPDATE sessions SET revoked_at = now()

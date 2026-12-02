@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from sqlalchemy import Connection, text
 
 from app.api import schemas
-from app.auth import AuthContext, authenticated_transaction, policy
+from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import not_found
 
 router = APIRouter()
@@ -111,6 +111,7 @@ def set_preferences(
     conn, p = ctx.conn, ctx.principal
     given = body.model_dump(exclude_unset=True)
     conn.execute(LOCK_WORKSPACE, {"ws": p.workspace_id})
+    still_signed_in(conn, p)  # the session may have been revoked while this waited for the workspace row
     if "locale" in given:
         conn.execute(SET_LOCALE, {"locale": given["locale"], "user": p.user_id})
     columns = [name for name in SETTINGS if name in given]
