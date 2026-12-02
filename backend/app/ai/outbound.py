@@ -229,6 +229,11 @@ class _BoundedResponse(http.client.HTTPResponse):
         self._lines = _Lines(self.fp)
         self.fp = cast(Any, self._lines)
         super().begin()
+        # A field value may carry optional whitespace (RFC 9110 section 5.5); http.client compares the raw value, so
+        # "chunked " would be read as a body without length, its chunk framing left in. Nothing of the body is read yet.
+        encoding = self.headers.get("transfer-encoding")
+        if not self.chunked and encoding is not None and encoding.strip(" \t").lower() == "chunked":
+            self.chunked, self.chunk_left, self.length = True, None, None
 
     def cut_off(self) -> bool:
         """Whether a line was read at end of file: in the headers, or in a chunked body's trailer."""

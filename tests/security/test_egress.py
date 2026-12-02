@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -27,6 +28,7 @@ from test_ai_settings_api import AI, add_connector, as_written, put, signed_in, 
 from test_ai_settings_api import settings as settings_body
 from test_outbound import LOOPBACK, Recorder, allow, own_private_address
 
+from app.ai import egress as egress_module
 from app.ai import outbound
 from app.ai.egress import Blocked, Call, send
 from app.config import AppConfig, HostModel
@@ -645,6 +647,46 @@ def test_a_preference_committed_while_the_last_decision_waits_for_the_workspace_
     assert runs(live_db, account)[-1] == ("failed", {"error": "policy_forbids_remote"})
 
 
+@pytest.mark.parametrize("change", ["cleared", "added"])
+def test_resources_changed_while_the_call_is_handed_over_are_refused(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:  # fmt: skip
+    """ADR-031 point 4. While the egress copies the body, another thread of the caller changes the call: it clears the
+    resources of a body that carries a local_only document, or adds that document's text and id to a call that had
+    none. Either way the call handed over was never one consistent call: nothing is decided, the remote model gets
+    nothing and no run is left (a call handed over unchanged afterwards goes)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    document = add_resource(live_db, account, "document")
+    messages = [{"role": "user", "content": "PRIVATE" if change == "cleared" else "public"}]
+    resources = [document] if change == "cleared" else []
+    handed = Call(account.workspace_id, account.user_id, to_remote, resources, "summarize", "p1",
+                  {"messages": messages})  # fmt: skip
+    copies: list[str] = []
+
+    def dumps(value: Any, **kwargs: Any) -> str:
+        if not copies and change == "added":  # right before the body is copied
+            messages.append({"role": "user", "content": "PRIVATE"})
+            resources.append(document)
+        copies.append("dumps")
+        return json.dumps(value, **kwargs)
+
+    def loads(text: str) -> Any:
+        if change == "cleared":  # right after the body is copied
+            resources.clear()
+        return json.loads(text)
+
+    monkeypatch.setattr(egress_module, "json", SimpleNamespace(dumps=dumps, loads=loads))
+    assert refused(engine, config, handed) == "call_changed"
+    monkeypatch.undo()
+    assert remote.requests == [] and runs(live_db, account) == []
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
+
+
 @pytest.mark.parametrize(
     "payload",
     [{"text": "\ud800"}, {"temperature": float("nan")}, {"stop": {"a", "b"}}],
@@ -680,7 +722,7 @@ def test_a_2xx_reply_counts_only_within_the_size_cap(
     reply is not taken: the model ran, so the run is unknown."""
     account = make_account()
     settings(live_db, account)
-    size = outbound.MAX_REPLY + over
+    size = 8 * 1024 * 1024 + over  # ADR-031 point 4, not the implementation's own constant
     reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size
     server = socket.create_server(("127.0.0.1", 0))
     address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
@@ -777,13 +819,15 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"})),
         # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
         (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200})),
+        # optional whitespace around the field value: still chunked, and decoded
+        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200})),
         (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"})),
         (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"})),
         # chunked announced, then cut before the headers' blank line
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n", ("unknown", {"error": "incomplete_reply"})),
     ],
     ids=["status-line-only", "no-length", "empty-with-length", "length-then-cut", "204", "204-cut", "chunked",
-         "chunked-no-end", "chunked-trailer-cut", "chunked-headers-cut"],
+         "chunked-with-whitespace", "chunked-no-end", "chunked-trailer-cut", "chunked-headers-cut"],
 )  # fmt: skip
 def test_a_2xx_reply_counts_only_when_its_end_is_known(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
@@ -1123,11 +1167,16 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     document = add_resource(live_db, account, "document")
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (document,))
+        let_go = threading.Timer(3.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
         started = time.monotonic()
-        with pytest.raises(Blocked, match="policy_forbids_remote"):
-            send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote, document), timeout=1)
-        assert time.monotonic() - started < 2.5
-    assert remote.requests == []
+        try:
+            with pytest.raises(Blocked, match="policy_forbids_remote"):
+                send(engine, cfg(live_config, allowed=allow(remote)), call(account, to_remote, document), timeout=1)
+            took = time.monotonic() - started
+        finally:
+            let_go.cancel()
+    assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
             "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
