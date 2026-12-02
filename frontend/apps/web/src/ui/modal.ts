@@ -11,9 +11,10 @@ interface Layer {
 const open: Layer[] = [];
 const madeInert = new Set<Element>();
 let watcher: MutationObserver | null = null;
-// Closed dialogs' shades, and where focus went (or would have gone) when each closed. Focus that was inside a dialog
-// since closed belongs where that dialog's went: a dialog closed below another, or replaced by another in one update
-// (the new one first renders, and notes the focus, while the old one is still on the page).
+// Closed dialogs' shades, and where focus went (or would have gone) when each closed. Focus noted inside a dialog that
+// has closed since belongs where that dialog's went: a dialog closed below another, or one replaced by another in one
+// update (the new one renders, and notes the focus, while the old one is still on the page). It is looked up when a
+// dialog closes, so either order works.
 const closedBack = new WeakMap<Element, HTMLElement | null>();
 
 /** Where focus can go back to: `back` itself, or, while it sits in a closed dialog, where that dialog's focus went. */
@@ -51,7 +52,7 @@ export function openModal(shade: Element, back: HTMLElement | null) {
     watcher = new MutationObserver(settle);
     watcher.observe(document.body, { childList: true, subtree: true, attributeFilter: ['inert'] });
   }
-  open.push({ shade, back: resolve(back) });
+  open.push({ shade, back });
   settle();
 }
 
