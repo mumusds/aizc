@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { COMMANDS, exactCommand, keysOf, matchCommands, parseCommand } from './commands.ts';
+import { COMMANDS, emptyActionOf, exactCommand, keysOf, matchCommands, parseCommand } from './commands.ts';
+import { GENERATED, generated } from './generate.ts';
 
 interface Vectors {
   match: { token: string; expect: string[] }[];
@@ -77,6 +78,25 @@ test('what separates the word from the rest is one set on both sides: U+0085 and
 });
 
 test('a command with nothing to open has no empty action; one that opens a view says which', () => {
-  assert.equal(exactCommand('search')?.empty_action, undefined);
-  assert.equal(exactCommand('ky')?.empty_action, 'list_projects');
+  const search = exactCommand('search');
+  const repo = exactCommand('ky');
+  assert.ok(search && repo);
+  assert.equal(emptyActionOf(search), undefined);
+  assert.equal(emptyActionOf(repo), 'list_projects');
+});
+
+test('the typed registry is the contract file, regenerated (generate.ts) whenever the contract changes', async () => {
+  assert.equal(readFileSync(GENERATED, 'utf8'), await generated(), 'run src/generate.ts');
+});
+
+test('only ASCII, full-width ASCII and CJK unified ideographs are matched: the same in every Unicode version', () => {
+  // U+A7F1 is NFKC "s" from Unicode 17 on, and unassigned before: outside the set, it calls up nothing anywhere.
+  assert.deepEqual(matchCommands('\ua7f1'), []);
+  assert.deepEqual(parseCommand('/\ua7f1 笔记'), { command: null, unknown: true, rest: '/\ua7f1 笔记' });
+  assert.deepEqual(matchCommands('\u24d6'), [], 'a circled g is outside the set too');
+});
+
+test('trimming keeps the space inside: a long run of it, then more text', () => {
+  const inside = ' '.repeat(100_000);
+  assert.deepEqual(parseCommand(`/s a${inside}b `), { command: 'search', unknown: false, rest: `a${inside}b` });
 });

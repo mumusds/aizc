@@ -62,3 +62,18 @@ def test_the_app_reads_the_registry_as_it_starts(
             create_app(offline_config)
     finally:
         commands.registry.cache_clear()
+
+
+def test_the_package_links_the_registry_to_the_contract_file() -> None:
+    """app/contracts/commands.json is the contract file itself, through a link a built wheel resolves to the file."""
+    assert commands.REGISTRY_FILE.is_symlink()
+    assert commands.REGISTRY_FILE.resolve() == (ROOT / "contracts/commands.json").resolve()
+
+
+@pytest.mark.parametrize("word", ["\ua7f1", "\u24d6", "k\u0130"])
+def test_a_word_outside_the_stable_repertoire_calls_up_no_command(word: str) -> None:
+    """ASCII, full-width ASCII and CJK unified ideographs only: NFKC maps those the same in every Unicode version
+    (U+A7F1 is NFKC "s" only from Unicode 17), so the API and command-core agree.
+    """
+    assert commands.match_commands(word) == []
+    assert commands.parse_command(f"/{word} 笔记") == {"command": None, "unknown": True, "rest": f"/{word} 笔记"}

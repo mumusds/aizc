@@ -15,9 +15,10 @@ from functools import cache
 from pathlib import Path
 from typing import Any, TypedDict
 
-# The contract file itself, read from the source tree the API runs from (no second copy to keep in step). The app
-# reads it as it starts (app.main), so a tree without it stops there rather than at the first request.
-REGISTRY_FILE = Path(__file__).resolve().parents[2] / "contracts" / "commands.json"
+# The registry inside the package, so a built API has it: app/contracts/commands.json is a link to the contract file,
+# as app/migrations/sql/0001_initial.sql is to database/001_initial.sql (a wheel built from the tree carries the
+# file itself). The app reads it as it starts (app.main), so a package without it stops there, not at a request.
+REGISTRY_FILE = Path(__file__).with_name("contracts") / "commands.json"
 
 # What separates the command word from the rest, and what is trimmed from the rest: one set, the same as command-core's
 # (frontend/packages/command-core/src/commands.ts). The registry's pattern says \s, which Python and JavaScript read
@@ -86,10 +87,24 @@ def keys(command: dict[str, Any]) -> list[str]:
     return [command["name_zh"], *command["aliases"]]
 
 
+# The characters a command word may hold: ASCII, the full-width forms of ASCII and the CJK unified ideographs of the
+# Basic Multilingual Plane. NFKC maps these the same in every Unicode version, so the API and command-core (whose
+# runtimes carry different versions) agree; a word with anything else calls up no command on either side.
+_REPERTOIRE = re.compile("[\\x00-\\x7f\\uff01-\\uff5e\\u4e00-\\u9fff]*")
+
+
+def _normalise(word: str) -> str | None:
+    if not _REPERTOIRE.fullmatch(word):
+        return None
+    return unicodedata.normalize("NFKC", word).lower()
+
+
 def match_commands(word: str) -> list[str]:
     """The commands a command word calls up, in menu order (ids)."""
     commands = registry()["commands"]
-    w = unicodedata.normalize("NFKC", word).lower()
+    w = _normalise(word)
+    if w is None:
+        return []
     if w == "":
         return [c["id"] for c in commands]
     exact = [c["id"] for c in commands if w in keys(c)]
