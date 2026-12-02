@@ -1,0 +1,338 @@
+"""Durable jobs: the jobs table as the queue (docs/16 sections 1-3, T019).
+
+The transitions, each one short transaction timed by the database clock:
+
+- enqueue: inserts a queued job in the caller's transaction, so a job exists exactly when the data change that
+  asked for it commits (docs/16 section 3). The same dedupe key returns the job already there.
+- claim: docs/16 section 2's statement for one workspace. FOR UPDATE SKIP LOCKED, so two workers never take the
+  same job. It starts a lease: a fresh lease_token, and lease_expires_at = now() + the lease.
+- renew, complete, fail, block: each first matches the job with `state = 'running' AND lease_token = <its token>
+  AND lease_expires_at > clock_timestamp()`. No match means the lease is gone: it expired and was reaped, an
+  administrator cancelled the job, or another worker took it over. The transaction then rolls back, with whatever
+  the handler wrote in it, and LeaseLost is raised; a late result from an old worker changes nothing.
+- complete runs the handler's writes (data changes, next-stage enqueues) in that same transaction after locking
+  the row, so they commit only together with `succeeded`. While the row lock is held, nobody can reap or claim
+  the job, even if the lease runs out meanwhile: the lock, not the clock, fences the commit.
+- fail: a retryable failure with attempts left waits in retry_wait with exponential backoff; any other ends failed.
+- block: the job waits for something outside the queue (a connector reply, for example). The lease is cleared;
+  whoever blocked it moves it back.
+- reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
+  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped,
+  so a worker completing under its row lock wins. Every worker reaps before it claims, so while any worker runs,
+  no job stays running past its lease.
+
+Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
+integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
+"""
+
+import json
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Literal
+from uuid import UUID, uuid4
+
+from sqlalchemy import Connection, Engine, text
+
+from app.db import WORKSPACE_SETTING
+
+LEASE = timedelta(seconds=90)  # docs/16 section 2
+BACKOFF_BASE = timedelta(seconds=30)
+BACKOFF_CAP = timedelta(hours=1)
+LEASE_EXPIRED = "lease_expired"
+
+Kind = Literal["uuid", "int"] | frozenset[str]
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_INT_RANGE = range(-(2**53) + 1, 2**53)
+
+
+class LeaseLost(Exception):
+    """The job is no longer this worker's: its lease expired, was cancelled, or another worker holds it."""
+
+
+class BadJob(ValueError):
+    """The job type is unknown or its payload carries something other than its declared references."""
+
+
+class DuplicateJob(Exception):
+    """The dedupe key already names a job with a different type or payload."""
+
+
+@dataclass(frozen=True)
+class JobType:
+    name: str
+    fields: Mapping[str, Kind]
+    required: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class Claimed:
+    id: UUID
+    workspace_id: UUID
+    type: str
+    payload: Mapping[str, Any]
+    attempt: int
+    max_attempts: int
+    lease_token: UUID
+    lease_expires_at: datetime
+
+
+_TYPES: dict[str, JobType] = {}
+
+
+def register(job_type: JobType) -> None:
+    """Declare a job type. Declaring the same name twice must give the same definition."""
+    if not _CODE.fullmatch(job_type.name) or not job_type.required <= job_type.fields.keys():
+        raise ValueError(f"bad job type declaration {job_type.name!r}")
+    for name in job_type.fields:
+        if not _CODE.fullmatch(name):
+            raise ValueError(f"bad field name {name!r} in job type {job_type.name!r}")
+    if _TYPES.setdefault(job_type.name, job_type) != job_type:
+        raise ValueError(f"job type {job_type.name!r} is already declared differently")
+
+
+def check_payload(job_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The payload as stored: only declared fields, each of its declared kind. Raises BadJob otherwise."""
+    declared = _TYPES.get(job_type)
+    if declared is None:
+        raise BadJob("unknown job type")
+    if not isinstance(payload, Mapping) or not all(isinstance(key, str) for key in payload):
+        raise BadJob("payload must be an object")
+    if unknown := payload.keys() - declared.fields.keys():
+        raise BadJob(f"undeclared payload fields: {sorted(unknown)}")
+    if missing := declared.required - payload.keys():
+        raise BadJob(f"missing payload fields: {sorted(missing)}")
+    stored: dict[str, Any] = {}
+    for key, value in payload.items():
+        kept = _reference(declared.fields[key], value)
+        if kept is None:
+            raise BadJob(f"payload field {key!r} is not of its declared kind")
+        stored[key] = kept
+    return stored
+
+
+def _reference(kind: Kind, value: object) -> str | int | None:
+    """The value as stored when it is of its declared kind, else None."""
+    if kind == "uuid":
+        if isinstance(value, UUID):
+            return str(value)
+        if isinstance(value, str) and _is_uuid(value):
+            return str(UUID(value))
+        return None
+    if kind == "int":
+        return value if type(value) is int and value in _INT_RANGE else None
+    return value if isinstance(value, str) and value in kind else None
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _code(error_code: str) -> str:
+    if not _CODE.fullmatch(error_code):
+        raise ValueError("error_code must be a short lowercase code")
+    return error_code
+
+
+def _scope(conn: Connection, workspace_id: UUID) -> None:
+    conn.execute(text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(workspace_id)})
+
+
+def backoff(attempt: int) -> timedelta:
+    """Wait before attempt + 1: 30 s after the first failure, doubling, at most an hour."""
+    return min(BACKOFF_BASE * (1 << min(max(attempt - 1, 0), 7)), BACKOFF_CAP)  # 30 s * 2**7 passes the cap
+
+
+def enqueue(
+    conn: Connection,
+    workspace_id: UUID,
+    job_type: str,
+    payload: Mapping[str, Any],
+    *,
+    dedupe_key: str,
+    priority: int = 0,
+    max_attempts: int = 3,
+    ingestion_id: UUID | None = None,
+    item_id: UUID | None = None,
+) -> UUID:
+    """Queue a job in the caller's transaction, which must be scoped to workspace_id."""
+    stored = check_payload(job_type, payload)
+    params = {
+        "ws": workspace_id,
+        "ingestion": ingestion_id,
+        "item": item_id,
+        "type": job_type,
+        "payload": json.dumps(stored),
+        "key": dedupe_key,
+        "priority": priority,
+        "max": max_attempts,
+    }
+    new = conn.execute(
+        text(
+            "INSERT INTO jobs(workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)"
+            " VALUES (:ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key, :priority, :max)"
+            " ON CONFLICT (workspace_id, dedupe_key) DO NOTHING RETURNING id"
+        ),
+        params,
+    ).scalar_one_or_none()
+    if new is not None:
+        return UUID(str(new))
+    there = conn.execute(
+        text("SELECT id, type, payload FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key"),
+        {"ws": workspace_id, "key": dedupe_key},
+    ).one()
+    if there.type != job_type or there.payload != stored:
+        raise DuplicateJob("the dedupe key names another job")
+    return UUID(str(there.id))
+
+
+CLAIM = text("""
+WITH candidate AS (
+  SELECT id FROM jobs
+  WHERE workspace_id = :ws
+    AND state IN ('queued', 'retry_wait')
+    AND next_run_at <= now()
+    AND attempt < max_attempts
+  ORDER BY priority DESC, created_at ASC, id ASC
+  FOR UPDATE SKIP LOCKED LIMIT 1
+)
+UPDATE jobs j
+SET state = 'running', attempt = attempt + 1,
+    lease_token = :token, lease_expires_at = now() + :lease,
+    updated_at = now()
+FROM candidate c WHERE j.id = c.id
+RETURNING j.id, j.workspace_id, j.type, j.payload, j.attempt, j.max_attempts, j.lease_token, j.lease_expires_at
+""")
+
+REAP = text("""
+WITH expired AS (
+  SELECT id FROM jobs
+  WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs j
+SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed' END,
+    next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+    error_code = :code, updated_at = now()
+FROM expired e WHERE j.id = e.id
+RETURNING j.id
+""")
+
+# renew, complete, fail and block act only on a job whose lease this worker still holds.
+RENEW = text("""
+UPDATE jobs SET lease_expires_at = clock_timestamp() + :lease, updated_at = now()
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+RETURNING lease_expires_at
+""")
+
+LOCK_HELD = text("""
+SELECT 1 FROM jobs
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+FOR UPDATE
+""")
+
+SUCCEED = text("""
+UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = now()
+WHERE id = :id AND workspace_id = :ws
+""")
+
+FAIL = text("""
+UPDATE jobs SET state = :state, next_run_at = CASE WHEN :again THEN now() + :wait ELSE next_run_at END,
+    lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = now()
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+RETURNING state
+""")
+
+BLOCK = text("""
+UPDATE jobs SET state = 'blocked', lease_token = NULL, lease_expires_at = NULL, error_code = :code, updated_at = now()
+WHERE id = :id AND workspace_id = :ws AND state = 'running'
+  AND lease_token = :token AND lease_expires_at > clock_timestamp()
+RETURNING id
+""")
+
+
+def claim(engine: Engine, workspace_id: UUID, *, lease: timedelta = LEASE) -> Claimed | None:
+    """Take the next due job of one workspace and start its lease, or None when none is due."""
+    with engine.begin() as conn:
+        _scope(conn, workspace_id)
+        row = conn.execute(CLAIM, {"ws": workspace_id, "token": uuid4(), "lease": lease}).one_or_none()
+    if row is None:
+        return None
+    return Claimed(
+        id=row.id,
+        workspace_id=row.workspace_id,
+        type=row.type,
+        payload=row.payload,
+        attempt=row.attempt,
+        max_attempts=row.max_attempts,
+        lease_token=row.lease_token,
+        lease_expires_at=row.lease_expires_at,
+    )
+
+
+def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
+    """End the leases that have passed in one workspace; returns the jobs taken back."""
+    with engine.begin() as conn:
+        _scope(conn, workspace_id)
+        return [row.id for row in conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED})]
+
+
+def _held(job: Claimed) -> dict[str, Any]:
+    return {"id": job.id, "ws": job.workspace_id, "token": job.lease_token}
+
+
+def renew(engine: Engine, job: Claimed, *, lease: timedelta = LEASE) -> datetime:
+    """Extend the lease from now; returns the new expiry. Raises LeaseLost."""
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        expires = conn.execute(RENEW, {**_held(job), "lease": lease}).scalar_one_or_none()
+    if expires is None:
+        raise LeaseLost
+    return expires  # type: ignore[no-any-return]
+
+
+def complete(engine: Engine, job: Claimed, write: Callable[[Connection], object] | None = None) -> None:
+    """Commit the handler's writes together with `succeeded`, or nothing at all. Raises LeaseLost."""
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        if conn.execute(LOCK_HELD, _held(job)).first() is None:
+            raise LeaseLost
+        if write is not None:
+            write(conn)
+        conn.execute(SUCCEED, _held(job))
+
+
+def fail(engine: Engine, job: Claimed, error_code: str, *, retryable: bool) -> str:
+    """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost."""
+    again = retryable and job.attempt < job.max_attempts
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        state = conn.execute(
+            FAIL,
+            {
+                **_held(job),
+                "state": "retry_wait" if again else "failed",
+                "again": again,
+                "wait": backoff(job.attempt),
+                "code": _code(error_code),
+            },
+        ).scalar_one_or_none()
+    if state is None:
+        raise LeaseLost
+    return state  # type: ignore[no-any-return]
+
+
+def block(engine: Engine, job: Claimed, error_code: str) -> None:
+    """Park the job outside the queue until whoever blocked it moves it back. Raises LeaseLost."""
+    with engine.begin() as conn:
+        _scope(conn, job.workspace_id)
+        done = conn.execute(BLOCK, {**_held(job), "code": _code(error_code)}).first()
+    if done is None:
+        raise LeaseLost
