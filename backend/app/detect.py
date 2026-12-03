@@ -83,7 +83,7 @@ TRAILING_PUNCT = "。，；、,;)）】》>"
 _IP_RE = re.compile(rf"(?<![0-9.])(?:{_OCTET}\.){{3}}{_OCTET}(?::{_DIGIT}{{1,5}})?(?![0-9.])")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
-_CONN_RE = re.compile(rf"{_B}[a-zA-Z][a-zA-Z0-9+.\-]*://[^{SPACE}/:@]+:[^{SPACE}/@]+@[^{SPACE}/]+{_NS}*")
+_CONN_RE = re.compile(rf"{_B}[a-zA-Z][a-zA-Z0-9+.\-]*://([^{SPACE}/:@]+):([^{SPACE}/@]+)@[^{SPACE}/]+{_NS}*")
 _KEY_RES = [
     re.compile(rf"{_B}sk-[A-Za-z0-9_\-]{{16,}}"),
     re.compile(rf"{_B}gh[pousr]_[A-Za-z0-9]{{20,}}"),
@@ -118,8 +118,10 @@ _LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRONG = {"api_key", "private_key", "connection", "credential"}
 _PRE_TRIGGER = re.compile(
     rf"{_B}"  # the edge the credential rules use: （password: is as near a password as password:
-    rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|{_API_KEY}"
-    rf"|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')})"  # every key name the key rule knows
+    rf"{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}"
+    rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
+    # Every key name the key rule knows, with its edges: none on the left (service_token= is a key's name too).
+    rf"|(?:{_API_KEY}|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')}|{_ci('token')})"
     rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
     rf"|(?:{_zh('username', 'password', 'key')}){_MARK}[!-~]"
 )
@@ -216,7 +218,7 @@ def detect_secret(text: str) -> Secret:
 
     outside = work = _blanked(text, spans)  # the private keys blanked whole; their lines are no values
     for found in _CONN_RE.finditer(work):
-        hit("connection", *found.span(), found.group())
+        hit("connection", *found.span(), *found.group(0, 1, 2))  # the string, its user and its password
     connections = list(spans)
     work = _blanked(work, spans)
     for pattern in _KEY_RES:
@@ -230,7 +232,7 @@ def detect_secret(text: str) -> Secret:
     urls = [
         (m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT))
         for m in URL_RE.finditer(outside)
-        if not any(start < m.end() and m.start() < end for start, end in connections)
+        if not any(start <= m.start() < end for start, end in connections)  # a link inside one stays a link
     ]
     for start, end, _url in urls:
         for found in _IP_RE.finditer(work[start:end]):
@@ -256,7 +258,8 @@ def detect_secret(text: str) -> Secret:
         # A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
         spans.extend(found.span() for found in usernames)
         values.update(n for f in usernames if len(n := f.group(f.lastindex or 0)) >= VALUE_MIN)
-        spans.extend(found.span() for found in _KNOWN_USER_RE.finditer(work))
+        for found in _KNOWN_USER_RE.finditer(work):
+            hit("credential", *found.span(), found.group())
     work = _blanked(work, spans)
 
     for found in _IP_RE.finditer(work):

@@ -225,6 +225,9 @@ test('the values the rules captured leave the label', () => {
     ['token=Example4242 https://Example4242.org/x', ''],
     ['https://example.org/sk-abcdefghijklmnop1234/private-report.pdf', 'example.org'],
     ['https://node-192.0.2.1:443/x', ''],
+    ['postgres://app:S3cret@db.internal/prod 备份 S3cret', '备份'], // a connection string's password
+    ['admin Example42 adminbox https://admin.example/p', 'box'], // an admin name found with a password
+    ['https://docs.example.org/guide/setup?next=postgres://u:p@db/x', 'docs.example.org'], // one inside a link
     ['账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan', '公司 VPN'], // a user name
     ['https://u:pw@db.example/x', ''], // a link that is a connection string leaves no host
     ['root Abc@12345 note Abc@12345', 'note'], // the password after an admin name
@@ -248,4 +251,20 @@ test('a private key’s lines are no values even when a credential spans the blo
 test('every key name the key rule knows stops live search', () => {
   for (const text of ['access_key: abc', 'secret-key=x', 'ACCESS-KEY：a'])
     assert.equal(liveSearchAllowed(text), false, text);
+});
+
+test('an address inside a link’s host is found, and the host left out', () => {
+  for (const text of ['https://node-192.0.2.1:443/x', 'https://node-192.0.2.1-lab.example/a']) {
+    const { kinds, strength, label } = detectSecret(text);
+    assert.deepEqual({ kinds, strength, label }, { kinds: ['ip'], strength: 'weak', label: '' }, text);
+    assert.equal(detectMode(text).mode, 'secret');
+  }
+});
+
+test('a key field with a prefix stops live search from its first character', () => {
+  const value = 'service_token=Demo1234';
+  assert.deepEqual(detectSecret(value).kinds, ['api_key']);
+  for (let end = 'service_token='.length; end <= value.length; end += 1) {
+    assert.equal(liveSearchAllowed(value.slice(0, end)), false, value.slice(0, end));
+  }
 });

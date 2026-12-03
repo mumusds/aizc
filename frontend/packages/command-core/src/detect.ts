@@ -87,7 +87,10 @@ const IP_RE = new RegExp(IP, 'gu');
 const IP_WHOLE = new RegExp(`^(?:${IP})$`, 'u');
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gu;
 const PEM_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu;
-const CONN_RE = new RegExp(`${B}[a-zA-Z][a-zA-Z0-9+.\\-]*://[^${SPACE}/:@]+:[^${SPACE}/@]+@[^${SPACE}/]+${NS}*`, 'gu');
+const CONN_RE = new RegExp(
+  `${B}[a-zA-Z][a-zA-Z0-9+.\\-]*://([^${SPACE}/:@]+):([^${SPACE}/@]+)@[^${SPACE}/]+${NS}*`,
+  'gu',
+);
 const KEY_RES = [
   `${B}sk-[A-Za-z0-9_\\-]{16,}`,
   `${B}gh[pousr]_[A-Za-z0-9]{20,}`,
@@ -123,8 +126,10 @@ const LINE_BREAK = new RegExp(
 const STRONG: ReadonlySet<SecretKind> = new Set(['api_key', 'private_key', 'connection', 'credential']);
 const PRE_TRIGGER = new RegExp(
   `${B}` + // the edge the credential rules use: （password: is as near a password as password:
-    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|${API_KEY}` +
-    `|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')})` + // every key name the key rule knows
+    `${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}` +
+    `(?![A-Za-z0-9_])${MARK}[!-~]` +
+    // Every key name the key rule knows, with its edges: none on the left (service_token= is a key's name too).
+    `|(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')})` +
     `(?![A-Za-z0-9_])${MARK}[!-~]` +
     `|(?:${zh('username', 'password', 'key')})${MARK}[!-~]`,
   'u',
@@ -253,7 +258,9 @@ export function detectSecret(text: string): Secret {
 
   const outside = blanked(text, spans); // the private keys blanked whole; their lines are no values
   let work = outside;
-  for (const found of all(CONN_RE, work)) hit('connection', ...span(found), found[0]);
+  for (const found of all(CONN_RE, work)) {
+    hit('connection', ...span(found), found[0], found[1] ?? '', found[2] ?? ''); // the string, its user, its password
+  }
   const connections = spans.slice();
   work = blanked(work, spans);
   for (const pattern of KEY_RES) {
@@ -273,7 +280,7 @@ export function detectSecret(text: string): Secret {
       while (url !== '' && TRAILING_PUNCT.includes(url.charAt(url.length - 1))) url = url.slice(0, -1);
       return { start: found.index, end: found.index + found[0].length, url };
     })
-    .filter(({ start, end }) => !connections.some(([from, to]) => from < end && start < to));
+    .filter(({ start }) => !connections.some(([from, to]) => from <= start && start < to)); // one inside a link stays a link
   for (const { start, end } of urls) {
     for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start), ...addresses(found[0]));
   }
@@ -306,7 +313,7 @@ export function detectSecret(text: string): Secret {
       spans.push(span(found));
       if (last(found).length >= VALUE_MIN) values.add(last(found));
     }
-    for (const found of all(KNOWN_USER_RE, work)) spans.push(span(found));
+    for (const found of all(KNOWN_USER_RE, work)) hit('credential', ...span(found), found[0]);
   }
   work = blanked(work, spans);
 

@@ -240,7 +240,9 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("pwd=Example42 confirm Example42", "confirm"),  # the password as the rule captured it, with no space before
         ("token=Example4242 https://Example4242.org/x", ""),  # a key's value inside a host name
         ("https://example.org/sk-abcdefghijklmnop1234/private-report.pdf", "example.org"),  # a key does not cut a link
-        ("https://node-192.0.2.1:443/x", ""),  # an address with its port found, the host holds it without
+        ("postgres://app:S3cret@db.internal/prod 备份 S3cret", "备份"),  # a connection string's password
+        ("admin Example42 adminbox https://admin.example/p", "box"),  # an admin name found with a password
+        ("https://docs.example.org/guide/setup?next=postgres://u:p@db/x", "docs.example.org"),  # one inside a link
         ("账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan", "公司 VPN"),  # a user name
         ("https://u:pw@db.example/x", ""),  # a link that is a connection string leaves no host
         ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
@@ -263,3 +265,18 @@ def test_a_private_key_s_lines_are_no_values_even_when_a_credential_spans_the_bl
 @pytest.mark.parametrize("text", ["access_key: abc", "secret-key=x", "ACCESS-KEY：a"])
 def test_every_key_name_the_key_rule_knows_stops_live_search(text: str) -> None:
     assert detect.live_search_allowed(text) is False
+
+
+def test_an_address_inside_a_link_s_host_is_found_and_the_host_left_out() -> None:
+    for text in ("https://node-192.0.2.1:443/x", "https://node-192.0.2.1-lab.example/a"):
+        found = detect.detect_secret(text)
+        assert (found["kinds"], found["strength"], found["label"]) == (["ip"], "weak", ""), text
+        assert detect.detect_mode(text)["mode"] == "secret"
+
+
+def test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character() -> None:
+    """service_token= is a key's name to the key rule; live search stops as soon as a value begins."""
+    value = "service_token=Demo1234"
+    assert detect.detect_secret(value)["kinds"] == ["api_key"]
+    for end in range(len("service_token="), len(value) + 1):
+        assert detect.live_search_allowed(value[:end]) is False, value[:end]
