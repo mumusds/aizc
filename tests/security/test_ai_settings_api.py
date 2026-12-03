@@ -1176,6 +1176,16 @@ def test_an_entry_s_version_changes_with_its_model_or_prices_and_not_with_its_na
 def test_an_api_key_that_cannot_go_into_an_authorization_header_is_refused(
     ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract, key: str
 ) -> None:
-    """ADR-036: visible ASCII only, a final line feed included; the field is named whatever T029 does with keys."""
+    """ADR-036: visible ASCII only, a final line feed included. The request model itself refuses it: with another
+    field wrong in the same entry, only the bad key adds its own field to the model's errors (a well-formed key does
+    not), so this holds before T029 lets keys be saved (re-check R2)."""
     page, csrf = signed_in(ai_app, make_account())
     assert refused(put(page, csrf, settings([REMOTE | {"api_key": key}])), contract) == ["body.providers.0.api_key"]
+    unnamed = REMOTE | {"name": ""}
+    assert refused(put(page, csrf, settings([unnamed | {"api_key": "sk-proj_ABC.123~!"}])), contract) == [
+        "body.providers.0.name"
+    ]
+    assert sorted(refused(put(page, csrf, settings([unnamed | {"api_key": key}])), contract)) == [
+        "body.providers.0.api_key",
+        "body.providers.0.name",
+    ]
