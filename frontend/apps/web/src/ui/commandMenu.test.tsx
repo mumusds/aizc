@@ -10,6 +10,7 @@ import { COMMANDS } from '../../../../packages/command-core/src/commands.ts';
 import { I18nProvider } from '../I18nProvider.tsx';
 import { catalogs, type Locale } from '../i18n.ts';
 import { CommandBar } from './CommandBar.tsx';
+import { CommandMenu } from './CommandMenu.tsx';
 
 const { document } = dom.window;
 
@@ -181,4 +182,68 @@ test('leaving the field closes the menu; typing again opens it', async () => {
   await page.type('/ky');
   assert.ok(page.options().length > 0);
   await act(async () => page.root.unmount());
+});
+
+test('after Escape twice, / opens the whole menu again', async () => {
+  const page = await bar();
+  await page.type('/');
+  await page.press('Escape');
+  await page.press('Escape');
+  assert.equal(page.typed(), '');
+  await page.type('/');
+  assert.equal(page.options().length, COMMANDS.length);
+  await act(async () => page.root.unmount());
+});
+
+test('any change of the text starts again at the first command: back to /w, Enter runs ask', async () => {
+  const page = await bar();
+  await page.type('/w');
+  await page.press('ArrowDown');
+  assert.equal(page.selected()?.querySelector('.menu__name')?.textContent, '网页');
+  await page.type('/wy');
+  await page.type('/w');
+  assert.equal(page.selected(), page.options()[0]);
+  await page.press('Enter');
+  assert.deepEqual(page.submitted, ['/问']); // w is exactly a key of ask
+  await act(async () => page.root.unmount());
+});
+
+test('the active option is scrolled into sight as Up and Down move it', async () => {
+  const scrolled: string[] = [];
+  const prototype = dom.window.HTMLElement.prototype as unknown as {
+    scrollIntoView: ((options?: unknown) => void) | undefined;
+  };
+  const original = prototype.scrollIntoView;
+  prototype.scrollIntoView = function (this: HTMLElement) {
+    scrolled.push(this.textContent ?? '');
+  };
+  try {
+    const page = await bar();
+    await page.type('/');
+    await page.press('ArrowUp'); // from the first to the last, at the far end of the list
+    const last = page.options().at(-1);
+    assert.equal(page.selected(), last);
+    assert.equal(scrolled.at(-1), last?.textContent);
+    await act(async () => page.root.unmount());
+  } finally {
+    prototype.scrollIntoView = original;
+  }
+});
+
+test('with no option to mark, a word too long for any key is not folded through', async () => {
+  const long = `9j/${'Ab0/'.repeat(524_287)}`;
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const started = performance.now();
+  await act(async () =>
+    root.render(
+      <I18nProvider initial="zh-CN">
+        <CommandMenu id="m" word={long} commands={[]} active={0} onPick={() => undefined} />
+      </I18nProvider>,
+    ),
+  );
+  const took = performance.now() - started;
+  assert.ok(container.querySelector('.menu__item--none'));
+  assert.ok(took < 60, `${took.toFixed(1)} ms`); // folding it would take over 100
+  await act(async () => root.unmount());
 });

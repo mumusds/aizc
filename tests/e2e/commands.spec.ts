@@ -61,3 +61,19 @@ test('while an input method composes, Enter, Tab, Space and the arrows choose no
   await field.press('Enter'); // composition over: Enter chooses again
   await expect(field).toHaveValue('/开源 ');
 });
+
+test('the highlight stays in sight: Up from the first command shows the last, inside the list', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 768 });
+  const field = await home(page);
+  await field.fill('/');
+  await field.press('ArrowUp');
+  const last = page.getByRole('option').last();
+  await expect(last).toHaveAttribute('aria-selected', 'true');
+  const list = await page.getByRole('listbox').boundingBox();
+  const shown = await last.boundingBox();
+  expect(list && shown).toBeTruthy();
+  if (list && shown) {
+    expect(shown.y).toBeGreaterThanOrEqual(list.y - 1);
+    expect(shown.y + shown.height).toBeLessThanOrEqual(list.y + list.height + 1);
+  }
+});

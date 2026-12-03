@@ -24,7 +24,9 @@ export const nameOf = (command: Command, locale: string) => (locale === 'en' ? c
 export function CommandMenu({ id, word, commands, active, onPick }: Props) {
   const text = useText();
   const { locale } = useLocale();
-  const typed = normalise(word); // as the word is compared with the keys
+  // As the word is compared with the keys, to mark the part each key shares; with no options, nothing to mark (and a
+  // word too long for any key is not folded through).
+  const typed = commands.length > 0 ? normalise(word) : '';
   return (
     <div className="menu">
       <ul className="menu__list" id={id} role="listbox" aria-label={text('command.label')}>

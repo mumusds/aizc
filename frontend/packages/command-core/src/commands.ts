@@ -129,9 +129,10 @@ export function parseCommand(text: string): Parsed {
  * The command word being typed: the whole text is the trigger and a word with no space yet (`/`, `/ky`). While it is,
  * the command menu is open (docs/31 §2.1 rule 1); once a space follows, the command is chosen and the rest is content.
  */
+const HAS_SPACE = new RegExp(`[${SPACE}]`); // one native search: a long paste is not walked character by character
+
 export function commandWord(text: string): string | null {
   if (!text.startsWith(TRIGGER)) return null;
   const word = text.slice(TRIGGER.length);
-  for (const character of word) if (SPACES.has(character)) return null;
-  return word;
+  return HAS_SPACE.test(word) ? null : word;
 }

@@ -9,7 +9,8 @@ export function App() {
   const text = useText();
   const [typed, setTyped] = useState('');
   // A chosen command decides the mode; recognising the mode of other text, and running what is submitted, are T037's.
-  const chosen = COMMANDS.find(({ id }) => id === parseCommand(typed).command);
+  const parsed = parseCommand(typed).command;
+  const chosen = COMMANDS.find(({ id }) => id === parsed);
   return (
     <main className="shell">
       <h1 className="shell-title">{text('app.full_name')}</h1>

@@ -57,17 +57,29 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   const menuId = useId();
   const word = commandWord(value);
   const commands = useMemo(() => (word === null ? [] : matchCommands(word)), [word]);
-  // Closed by Escape, or by leaving the field, for this text: typing opens it again.
+  // Closed by Escape, or by leaving the field, until the text changes.
   const [closedFor, setClosedFor] = useState<string | null>(null);
   const open = word !== null && closedFor !== value;
-  // The active option belongs to the word it was moved on: a new word starts at the first command.
-  const [cursor, setCursor] = useState({ word: '', index: 0 });
-  const active = cursor.word === word ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
+  // The active option, moved on this text: any change of the text starts again at the first command.
+  const [cursor, setCursor] = useState<{ text: string; index: number }>({ text: '', index: 0 });
+  const active = cursor.text === value ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
+  /** The bar changes the text: the menu opens again (if the text is a command word) at its first command. */
+  const edit = (next: string) => {
+    setClosedFor(null);
+    setCursor({ text: '', index: 0 });
+    onChange(next);
+  };
   const choose = (command: Command, run: boolean) => {
     const chosen = `${TRIGGER}${nameOf(command, locale)}`;
     if (run) onSubmit(chosen);
-    else onChange(`${chosen} `);
+    else edit(`${chosen} `);
   };
+  // The active option stays in sight as Up and Down move it through a list taller than its box.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const option = document.getElementById(optionId(menuId, active));
+    if (option && typeof option.scrollIntoView === 'function') option.scrollIntoView({ block: 'nearest' });
+  }, [open, menuId, active]);
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
   // The field grows with what is typed, wrapped lines included, as the prototype's does (design/core.js); the bar's
   // max-height (180px) then lets it scroll. Measured again when the text or the field's width changes.
@@ -101,7 +113,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && commands.length > 0) {
         event.preventDefault();
         const step = event.key === 'ArrowDown' ? 1 : commands.length - 1;
-        setCursor({ word, index: (active + step) % commands.length });
+        setCursor({ text: value, index: (active + step) % commands.length });
         return;
       }
       const command = commands[active];
@@ -118,7 +130,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       }
     } else if (event.key === 'Escape' && value !== '') {
       event.preventDefault();
-      onChange('');
+      edit('');
       return;
     }
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -138,7 +150,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           aria-describedby={shows(hint) ? hintId : undefined}
           placeholder={text(narrow ? 'command.placeholder.short' : 'command.placeholder')}
           spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => edit(event.target.value)}
           onKeyDown={onKeyDown}
           onBlur={() => setClosedFor(value)}
           aria-autocomplete="list"
