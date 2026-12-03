@@ -23,10 +23,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`；`c480d54`（第 2 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 的 SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`。
 
-- 受测提交：`c480d54`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`
+- 受测提交：`9ccb2cf`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr38-verify-20261203T140641Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `6e9a4f4e80b0197ba4a1e442b06ddd0d613184ee1af39f021c5347e00a8770f8`
 
 | 命令 | 结果 |
 |---|---|
@@ -40,11 +40,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T135744-manifest` | `result.json` `e694d68eb768938a0bb42e2f7227a72b1215f13564d5ca823a636a76b1aa3d2e` |
-| docs | `20261203T135744-docs` | `result.json` `bd41c69a69bff58ff09b04bd67b04a8f5bde697d51ac39232a92b18c075adc4a`；`pytest-docs.log` `89e18e961ffc5df515b1aad591c15bc32c38b73177cc17a247372f0bb0439f27` |
-| reference | `20261203T135815-reference` | `result.json` `a6cb7a9b3a1d92a586d4b04f9ed410ebe39095d68725ab51eca3c40dfa13b86d`；`pytest-reference.log` `82a63a663aaadae643f9dff0b8de34eccdeeb8e8e4f998179c12ca2dd5b46b9c` |
-| design | `20261203T135823-design` | `result.json` `4b93650aa89b67d0bfa26c92dcb7d8d0615ee166afc21bd7bcc26ebf247b83dd`；`pytest-design.log` `64620d6323e9ad05d54c9d9dfdbd8b63b13f26422bba5803058c5bdca0d76b8c` |
-| db | `20261203T135824-db` | `result.json` `d32cdcd26fa0d13b653750467891d93f093935e9c1b1b5f9ad7f264709dc1a86`；`pytest-db.log` `f7996a5d3ed497602fba82498f9ecd8a09f24c9f36dc3bb4858763c582520b08` |
+| manifest | `20261203T140641-manifest` | `result.json` `b015649fcef9cfe7cfacad9a4cfa6feb22c2981be1d6173147df74a38b5d5a99` |
+| docs | `20261203T140641-docs` | `result.json` `73a9f9881ced64e6e179ec1184cccf75cfbd179165aedcac60accf7203d2e378`；`pytest-docs.log` `974049d98f23dded0fda687d096c324fede199aa1d3ddbccd2d273f2d14080cd` |
+| reference | `20261203T140712-reference` | `result.json` `0a6a28436b70315cfbc4aae5a2861056e23d4d3ecd65524e0c1bcec0739bd549`；`pytest-reference.log` `704a852730c47b221c1c04fbe45b9627abf20b0db0ffc9b24ba993d014f81afe` |
+| design | `20261203T140720-design` | `result.json` `f18464d98ae682673688244aa031d71e53c1c7b4e737612c011064236f9a652d`；`pytest-design.log` `64620d6323e9ad05d54c9d9dfdbd8b63b13f26422bba5803058c5bdca0d76b8c` |
+| db | `20261203T140721-db` | `result.json` `efa8be6a3c876ceabbd7bd8991227988ad79f21c4c3b8c88ab22a6b460109029`；`pytest-db.log` `c282cf90d05e49fefc4c88d91cbf7a41160787ec1f06eafd7a806f451da091a1` |
 
 ## 第 1 轮
 
@@ -74,3 +74,16 @@
 后续待办：ADR-034 分支也修改了 T061 的同一步骤和 T099 的验收。合并两个分支时需同时保留首页、命令菜单、回执整页及普通链接回执区域的比对要求。
 
 高、中级条数：1。
+
+## 第 3 轮
+
+- 审核的提交：`f89ef66...31a89d0`
+- 结论：changes_requested；高 0、中 2；后续待办 1 条（与 ADR-034 合并时保留四项比对，同第 2 轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T135852Z-r3.OU2DLU/review.json`，SHA-256 `4a29e1400ee6d1c9613b6a575b17532d5e9259293002b98e64b33d4a3dab3653`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`9ccb2cf`） |
+|---|---|---|---|---|
+| ADR038-06 | 中 | T099 的回执区域截图在产品换上网页标题以后会比不过；截图的时机也没定 | 属实：原型回执一直显示链接 | T099 的验收写明：用受控的文章页，网页标题与所存的链接相同；两端都显示完成以后截取区块标题与这一条回执 |
+| ADR038-07 | 中 | “取到标题以后换成标题”交给了 T006、T007，任务表里没有这一条 | 属实 | 归 T007（取网页标题），它的步骤加上：用受控页面（网页标题与链接不同）在端到端测试里验证同一条回执从链接换成网页标题 |
+
+高、中级条数：2。
