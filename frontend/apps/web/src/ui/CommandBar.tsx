@@ -1,6 +1,7 @@
 import {
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useId,
   useLayoutEffect,
   useMemo,
@@ -39,19 +40,21 @@ interface Props {
   onSubmit: (text: string) => void; // what to run: the text, or `/name` when Enter runs a command chosen exactly
   hint?: ReactNode;
   hero?: boolean; // the home page's large bar
+  onTab?: () => boolean; // Tab with the menu closed: true if the page took it (it moves between modes, docs/31 §1)
+  fieldRef?: RefObject<HTMLTextAreaElement | null>; // the field, for a page that focuses it
 }
 
 /**
  * docs/39 §5 command bar: the mode label, the input and the main action, the border and glow in the mode's colour.
  * Enter submits and Shift+Enter starts a new line; while an input method is composing, no key does anything
- * (docs/14 §4). Which mode the text means is T037's.
+ * (docs/14 §4). The page says which mode the text means (the home page detects it, T037) and what Tab does.
  *
  * The command menu (docs/31 §2.1, T038) is open while the text is `/` and a word with no space yet. Up and Down move;
  * Enter, Tab and Space choose the active command, writing `/name ` for its content, except that Enter on a word that is
  * exactly one of the command's keys runs it with nothing after it. With no command for the word, Enter submits the
  * text as it is. Escape closes the menu and keeps the text; Escape again clears it. Leaving the field closes it too.
  */
-export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false }: Props) {
+export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false, onTab, fieldRef }: Props) {
   const text = useText();
   const { locale } = useLocale();
   const hintId = useId();
@@ -89,7 +92,8 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
   // The field grows with what is typed, wrapped lines included, as the prototype's does (design/core.js); the bar's
   // max-height (180px) then lets it scroll. Measured again when the text or the field's width changes.
-  const field = useRef<HTMLTextAreaElement>(null);
+  const ownField = useRef<HTMLTextAreaElement>(null);
+  const field = fieldRef ?? ownField;
   useLayoutEffect(() => {
     const element = field.current;
     if (!element) return;
@@ -112,7 +116,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [value]);
+  }, [value, field]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // Composing: the key says so, or it comes between compositionstart and compositionend without saying so.
     if (composing(event) || composingNow.current) return;
@@ -144,6 +148,10 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     } else if (event.key === 'Escape' && value !== '') {
       event.preventDefault();
       edit('');
+      return;
+    }
+    if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && onTab?.()) {
+      event.preventDefault();
       return;
     }
     if (event.key === 'Enter' && !event.shiftKey) {

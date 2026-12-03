@@ -1,0 +1,274 @@
+// T037 on the home page: the mode label before Enter (D06), Tab between modes, live search that waits for the text to
+// rest and never sends what looks sensitive (D13), Enter by mode, the keys that reach the bar, and the text kept across
+// a language switch. The end-to-end tests check the same against the real API (tests/e2e/search.spec.ts).
+import { dom } from './dom.testing.ts';
+import assert from 'node:assert/strict';
+import { afterEach, type TestContext, test } from 'node:test';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { catalogs } from './i18n.ts';
+import { Providers } from './Providers.tsx';
+import { Root } from './Root.tsx';
+import { LIVE_SEARCH_DEBOUNCE_MS } from './search.ts';
+
+const { document } = dom.window;
+const original = globalThis.fetch;
+const zh = catalogs['zh-CN'];
+const en = catalogs.en;
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const HIT = {
+  resource_id: '00000000-0000-4000-8000-000000000001',
+  resource_type: 'note',
+  resource_subtype: 'memo',
+  title: '向量数据库的笔记',
+  original_url: null,
+  snippet: '关于 pgvector',
+  content_version_id: null,
+  block_ids: [],
+  rank_score: 1,
+  match_reasons: ['title'],
+  is_encrypted: false,
+};
+let mounted: (() => Promise<void>) | null = null;
+afterEach(async () => {
+  await mounted?.();
+  mounted = null;
+  globalThis.fetch = original;
+});
+
+interface Asked {
+  method: string;
+  path: string;
+  body: unknown;
+}
+
+/** The home page signed in, with these preferences; every search is answered with HIT. */
+async function home(t: TestContext, preferences: Record<string, unknown> = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout'] }); // time moves only when the test says
+  const searches: Asked[] = [];
+  const asked: Asked[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const path = url.replace('/api/v1', '');
+    const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const request = { method: init?.method ?? 'GET', path, body };
+    asked.push(request);
+    if (path === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
+    if (path === '/settings/preferences' && request.method === 'GET') {
+      return json(200, { auto_encrypt_weak: 'encrypt', short_text_enter: 'search', ...preferences });
+    }
+    if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
+    if (path === '/search') {
+      searches.push(request);
+      return json(200, { query: '', results: [HIT], answer: null, degraded_reasons: [], next_cursor: null });
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as typeof fetch;
+  dom.window.history.replaceState(null, '', '/');
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <Providers locale="zh-CN">
+        <Root />
+      </Providers>,
+    ),
+  );
+  await settle();
+  mounted = async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    t.mock.timers.reset();
+  };
+  const field = container.querySelector('textarea');
+  assert.ok(field, `the command bar is on the home page: ${container.innerHTML.slice(0, 300)}`);
+  const type = (value: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(field, value);
+      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+  const press = async (key: string, init: KeyboardEventInit = {}, target: EventTarget = field) => {
+    let passed = true;
+    await act(async () => {
+      passed = target.dispatchEvent(
+        new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+      );
+    });
+    return passed; // false: the page took the key
+  };
+  const wait = async (ms: number) => {
+    await act(async () => t.mock.timers.tick(ms));
+    await settle();
+  };
+  const label = () => container.querySelector('.mode-label')?.textContent;
+  const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
+  const titles = () => [...container.querySelectorAll('.row__title')].map((title) => title.textContent);
+  return { container, field, type, press, wait, label, hint, titles, searches, asked };
+}
+
+const settle = () =>
+  act(async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  });
+
+test('the mode label says what Enter will do before it is pressed, by the user’s preferences', async (t) => {
+  const page = await home(t);
+  assert.equal(page.label(), zh['command.mode.search']); // nothing typed
+  for (const [text, mode] of [
+    ['向量数据库', 'search'],
+    ['ai 编程 https://github.com/xxx/xxx', 'save'],
+    ['pgvector 怎么建索引？', 'ask'],
+    ['root Abc@123', 'secret'],
+    ['name@example.com', 'secret'], // a weak signal, encrypted by default
+    ['/备忘 周三前过一遍文案', 'memo'],
+  ] as const) {
+    await page.type(text);
+    assert.equal(page.label(), zh[`command.mode.${mode}`], text);
+  }
+  await page.type('root Abc@123');
+  assert.equal(page.hint(), zh['command.hint.secret']);
+});
+
+test('with weak signals only prompted, an email is searched or kept as a memo, and the bar asks about encrypting', async (t) => {
+  const page = await home(t, { auto_encrypt_weak: 'prompt', short_text_enter: 'memo' });
+  await page.type('name@example.com');
+  assert.equal(page.label(), zh['command.mode.memo']);
+  assert.equal(page.hint(), zh['command.hint.weak']);
+  assert.equal(await page.press('Enter'), false);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  assert.equal(page.searches.length, 0, 'a memo sends no search (saving it is T043’s)');
+  assert.equal(page.field.value, 'name@example.com');
+});
+
+test('Tab moves between the detected mode and search, only between save, memo and search', async (t) => {
+  const page = await home(t);
+  await page.type('向量数据库');
+  assert.equal(await page.press('Tab'), false);
+  assert.equal(page.label(), zh['command.mode.save']);
+  await page.type('向量数据库 索引'); // the choice holds while the text stays switchable
+  assert.equal(page.label(), zh['command.mode.save']);
+  assert.equal(await page.press('Tab'), false);
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.type('root Abc@123');
+  assert.equal(await page.press('Tab'), true, 'secret mode leaves Tab to the browser');
+  assert.equal(page.label(), zh['command.mode.secret']);
+  await page.type('向量'); // leaving a switchable text drops the choice
+  assert.equal(page.label(), zh['command.mode.search']);
+  assert.equal(await page.press('Tab', { shiftKey: true }), true);
+});
+
+test('Tab with short text kept as memos moves between memo and search', async (t) => {
+  const page = await home(t, { short_text_enter: 'memo' });
+  await page.type('周三前过一遍文案');
+  assert.equal(page.label(), zh['command.mode.memo']);
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.memo']);
+});
+
+test('live search asks once, with the final text, after it has rested 250 ms', async (t) => {
+  const page = await home(t);
+  await page.type('向');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  await page.type('向量');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  await page.type(' 向量数据库 ');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  assert.equal(page.searches.length, 0, 'not before the text has rested');
+  await page.wait(1);
+  assert.deepEqual(page.searches, [
+    { method: 'POST', path: '/search', body: { query: '向量数据库', mode: 'keyword', scope: 'all' } },
+  ]);
+  assert.deepEqual(page.titles(), [HIT.title]);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 4);
+  assert.equal(page.searches.length, 1);
+});
+
+test('what live search may not send is never sent, however long the text rests', async (t) => {
+  const page = await home(t);
+  for (const text of [
+    'root Abc@123', // sensitive
+    'name@example.com', // a weak signal
+    'password: x', // a credential being typed
+    '笔记（password: x',
+    '令牌 x',
+    '/搜 向量', // a command: Enter runs it
+    '/加密 向量',
+    '向量数据库是什么？', // ask
+  ]) {
+    await page.type(text);
+    await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+    assert.equal(page.searches.length, 0, text);
+  }
+  await page.type('向量');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  await page.type('向量 password: x'); // a pending search is dropped when the text turns sensitive
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+});
+
+test('Enter searches at once in search mode, exactly once, and sends nothing in secret mode', async (t) => {
+  const page = await home(t);
+  await page.type('向量数据库');
+  await page.press('Enter');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2); // the live search Enter overtook is not sent too
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
+  );
+  assert.deepEqual(page.titles(), [HIT.title]);
+  await page.type('/网址 github');
+  await page.press('Enter');
+  assert.deepEqual(page.searches[1]?.body, { query: 'github', mode: 'keyword', scope: 'urls' });
+  for (const text of ['name@example.com', '/加密 公司 VPN', 'root Abc@123']) {
+    await page.type(text);
+    await page.press('Enter');
+    await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+    assert.equal(page.searches.length, 2, text);
+    assert.equal(page.field.value, text, 'the text stays in the bar');
+  }
+});
+
+test('with weak signals prompted and short text searched, Enter on an email searches it once', async (t) => {
+  const page = await home(t, { auto_encrypt_weak: 'prompt' });
+  await page.type('name@example.com');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+  await page.press('Enter');
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: 'name@example.com', mode: 'keyword', scope: 'all' }],
+  );
+});
+
+test('/ anywhere outside a field, and Ctrl+K or ⌘+K anywhere, go to the command bar', async (t) => {
+  const page = await home(t);
+  page.field.blur();
+  assert.equal(await page.press('/', {}, document.body), false);
+  assert.equal(document.activeElement, page.field);
+  assert.equal(page.field.value, '/');
+  assert.ok(page.container.querySelector('[role="listbox"]'), 'the command menu opens');
+  page.field.blur();
+  for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+    assert.equal(await page.press('k', modifier, document.body), false);
+    assert.equal(document.activeElement, page.field);
+    page.field.blur();
+  }
+  const other = page.container.appendChild(document.createElement('input'));
+  other.focus();
+  assert.equal(await page.press('/', {}, other), true, 'typing / in another field types it');
+  assert.equal(document.activeElement, other);
+});
+
+test('text typed but not submitted stays in the bar when the language changes', async (t) => {
+  const page = await home(t);
+  await page.type('还没提交的文字');
+  const english = [...page.container.querySelectorAll('button')].find((b) => b.textContent === 'English');
+  assert.ok(english, 'the language switcher');
+  await act(async () => english.click());
+  await page.wait(0);
+  assert.equal(page.label(), en['command.mode.search']);
+  assert.equal(page.field.value, '还没提交的文字');
+});
