@@ -704,3 +704,55 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 第 4 条：复制请求体的同时，调用方清空资源列表，或者加进私有正文与它的资源 id（复制之后没有复原），都拒绝（`call_changed`），没有记录，端点零次；写完运行记录、提交之前中断，没有记录，端点零次；只有状态行就断开的 200、`Content-Length: 0` 之后在空行之前断开的 200、在空行之前断开的 204 记 `unknown`（`incomplete_reply`），没有长度信息的 200 记 `unknown`（`unframed_reply`），完整的 `Content-Length: 0` 的 200 与完整的 204（即使它声明了分块）记 `succeeded`；完整的分块 200 记 `succeeded`，在最后一块之后、在结尾字段中途、或在响应头的空行之前断开的记 `unknown`（`incomplete_reply`）；写完运行记录、交给最后一跳之前耽误到截止时间以后，什么都不写出，记 `failed`（`timed_out`）；含孤立代理项、NaN 或集合的请求体被拒绝（`bad_payload`），没有记录，端点零次；恰好 8 MiB 的 200 回复记 `succeeded`，多 1 字节记 `unknown`（`reply_too_large`）；连不上记 `failed`；写完运行记录以后、最后一次判定取不到连接时记 `failed`（`timed_out`），端点零次；302 的状态行到了而响应没读完，记 `failed`（`http_status`）；只收到 100 或 103 就断开记 `unknown`，103 之后的 200 记 `succeeded`；local_only 资源的行被占时发往远端，按时拒绝，记录是 `failed`/`policy_forbids_remote`，不带资源；判定之后、写记录之前资源被删掉，记录同样保留拒绝原因、不带资源。
 
 **影响的文件。** `docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；实现在 T018 第 5 片：`backend/app/ai/egress.py`、`backend/app/ai/outbound.py`（1xx、回复是否完整、沿用调用的截止时间）、`tests/security/test_egress.py`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-039｜T015：生成的文章在 M1 怎么存，引用资源的归属；访问令牌与已登录设备的文案键｜接受
+
+**背景。** T015 的验收：外部程序用带 `ingest:write` 的令牌提交 Markdown 得到 202，来源标为 `ai_generated`；只读令牌得到 403；引用的资源不属于本工作区时拒绝；设置的“访问令牌”分区能创建令牌（明文只显示一次）、列出与撤销令牌、列出与撤销已登录的设备。步骤：`generated_content` 走与手动存入相同的管线，版本作者标为 ai；校验 `source_resource_ids` 的归属。合同在这里有几处没有说清或做不到：
+
+1. M1 没有把 Markdown 变成正文版本的解析阶段：`content_versions` 要规范 AST（`contracts/content.schema.json`），建立正文版本的是 T007（M2，正文清洗与保真）与 T033（M2，文档转成清洁正文）。手动存入在 M1 也只有资源与原始输入，没有正文版本。`content_versions.author_kind` 只能是 `parser` 或 `user`（`database/001_initial.sql`），没有 `ai`，步骤里的“版本作者标为 ai”现在写不进去。
+2. 生成的内容做成什么资源、在资源建成之前回执的标题与类型是什么，没有写（ADR-037 把它们留给 T015）；Markdown 存在哪里也没有写。AGENTS.md 要求原件、清洁正文、用户写的、AI 生成的四样分开存。
+3. `source_resource_ids` 不属于本工作区时用哪个错误码，没有写；docs/11 只说 AI 文章与原文“由 derived_from 关联”。
+4. 生成的文章由引用的资源导出，引用的资源是私人的（`local_only`、`disabled`）时，文章按 `article` 的出厂默认是 `remote_allowed`，会让私人内容的派生物发往第三方模型（D14）。
+5. 设置页“访问令牌”分区的文字不在 `contracts/i18n` 里（D19：界面文案只来自目录）。原型（`design/web/app2.js` 的 `tokens()`）有令牌与已登录设备两块。
+
+**决定。**
+
+- `createIngestion` 收下 `generated_content`（OpenAPI 已要求它配 `source_kind=ai_generated`）。T001 现在按字段拒收它，T015 接上：
+  - 一次存入只有一项，没有链接；请求里的 `input_text`（可以没有）原样存为这次存入来源的原始输入（`resource_sources.raw_input`），不另拆出链接项。
+  - Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为 AI 生成内容的原件，M1 不复制到别处。
+  - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`user_note` 为空，`processing_state` 为 `partial`（正文版本还没有）。
+  - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
+  - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
+- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算）。有一个不是，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
+- 关系：资源建好时，为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
+- AI 策略：生成的文章不比它引用的任何资源宽。它的 `ai_policy` 先取请求的 `options.ai_policy`（默认 `inherit`）；引用的资源里只要有一个的有效策略比这篇文章的有效策略严，就把文章的 `ai_policy` 写成那些资源有效策略里最严的一个，并且是显式的值，不再随偏好变化。有效策略按 `app.ai.policy` 的规则算（ADR-028）。
+- 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。
+- 两份目录各加 30 个键，放在 `settings.pref.weak_encrypt.prompt` 之后。前 24 个是访问令牌一块，取原型原句的有 21 个：
+  - `settings.section.tokens`：访问令牌 / Access tokens；
+  - `settings.tokens.note`：给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。/ For the browser extension, the command-line tool and MCP. A token is shown once, when created.；
+  - 列表的表头：`settings.tokens.name`：名称 / Name；`settings.tokens.scopes`：权限 / Scopes；`settings.tokens.expires`：到期 / Expires；
+  - `settings.tokens.create`：创建令牌 / Create a token；`settings.tokens.revoke`：吊销 / Revoke；
+  - 创建对话框：`settings.tokens.dialog_title`：创建访问令牌 / Create an access token；`settings.tokens.valid_for`：有效期 / Valid for；`settings.tokens.days_30`：30 天 / 30 days；`settings.tokens.days_90`：90 天 / 90 days；`settings.tokens.days_365`：一年 / One year；`settings.tokens.submit`：创建 / Create；`settings.tokens.need_name`：起个名字 / Give it a name；`settings.tokens.need_scope`：至少选一个权限 / Pick at least one scope；
+  - 创建以后：`settings.tokens.created`：令牌已创建 / Token created；`settings.tokens.shown_once`：只显示这一次，请现在复制。/ Shown only once. Copy it now.；`settings.tokens.copy`：复制令牌 / Copy token；`settings.tokens.saved`：我已保存 / Saved it；
+  - 吊销的确认：`settings.tokens.revoke_title`：吊销这个令牌 / Revoke this token；`settings.tokens.revoke_note`：用它的程序将立即无法访问。/ Anything using it loses access at once.
+
+  接上真实接口才有的 3 个是新写的：`listTokens` 也列出已吊销与已过期的令牌，原型只有有效的。
+  - `settings.tokens.revoked`：已吊销 / Revoked；
+  - `settings.tokens.expired`：已过期 / Expired；
+  - `settings.tokens.none`：还没有访问令牌 / No access tokens yet。
+
+  后 6 个是已登录设备一块，全取原型原句：
+  - `settings.devices.title`：已登录的设备 / Signed-in devices；
+  - `settings.devices.device`：设备 / Device；`settings.devices.last_used`：最近使用 / Last used；
+  - `settings.devices.current`：当前 / This one；
+  - `settings.devices.sign_out`：让它下线 / Sign out；`settings.devices.signed_out`：已让它下线 / Signed out。
+
+  权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
+
+**代价。** M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。引用私人资源的文章被写成显式的私人策略，以后偏好放宽也不会跟着放宽。两份目录各多 30 个键。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查、`derived_from` 关系、策略与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。

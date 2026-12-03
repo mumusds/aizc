@@ -525,7 +525,7 @@
       "J07"
     ],
     "steps": [
-      "generated_content 走与手动存入相同的管线，版本作者标为 ai。",
+      "generated_content 走与手动存入相同的管线，做成 source_kind 为 ai_generated 的 article，Markdown 原样留在存入记录里；它的正文版本（作者标为 ai）由建立正文版本的 T007、T033 做出（ADR-039）。",
       "校验 source_resource_ids 的归属。",
       "合同测试覆盖 examples.json 的相关样例。",
       "设置页“访问令牌”分区：个人访问令牌（选权限范围、明文只显示一次）与已登录设备，扩展（T028）与 MCP（T016）用这里创建的令牌。"
