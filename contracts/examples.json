@@ -80,7 +80,7 @@
     }
   },
   {
-    "name": "generated_as_a_memo",
+    "name": "generated_as_a_note",
     "schema": "IngestionRequest",
     "valid": false,
     "value": {
@@ -90,9 +90,38 @@
         "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
       },
       "hints": {
-        "type_hint": "note",
+        "type_hint": "note"
+      }
+    }
+  },
+  {
+    "name": "generated_with_a_subtype",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "hints": {
         "subtype": "memo"
       }
+    }
+  },
+  {
+    "name": "generated_with_assets",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "asset_ids": [
+        "0f8fad5b-d9cb-469f-a165-70867728950e"
+      ]
     }
   },
   {

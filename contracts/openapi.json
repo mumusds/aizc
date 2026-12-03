@@ -12753,6 +12753,9 @@
                 "source_kind": {
                   "const": "ai_generated"
                 },
+                "asset_ids": {
+                  "maxItems": 0
+                },
                 "options": {
                   "properties": {
                     "link_extract": {

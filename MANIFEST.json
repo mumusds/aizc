@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T20:55:54Z",
+  "created_at": "2026-12-03T21:02:34Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14419618,
+  "total_bytes": 14421331,
   "files": [
     {
       "path": ".gitignore",
@@ -74,8 +74,8 @@
     },
     {
       "path": "contracts/examples.json",
-      "bytes": 24385,
-      "sha256": "6da34ce042d4ceb10e982c46fdadb81e4c63d3127320ba7111631040f0ae2411"
+      "bytes": 25104,
+      "sha256": "8bf34818c7b7241f081af5fde7ff5ccc6f9c198ff776f3752457659da8e5b893"
     },
     {
       "path": "contracts/i18n/en.json",
@@ -104,13 +104,13 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 484347,
-      "sha256": "64b15df9218f584951adae12b0b4233107de9f85374de4673ef9bd3dab5571d4"
+      "bytes": 484429,
+      "sha256": "5dc68baa6865e4fc07d62eab6eae6345721646449ee647da4a75750dc01ac954"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 302822,
-      "sha256": "4da6d24f5ee7195645e18baac4c7f26ebc8b1a95e8ad2299ed36a218019d03ae"
+      "bytes": 302871,
+      "sha256": "7b99146cd5327710def519c022d094f78ff0b8398ea7de43ce2a14dad093a2e0"
     },
     {
       "path": "contracts/requirements.json",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 26188,
-      "sha256": "cf6b43f096886d5e1a5c2660b5ad9e77edac98818db2d62d798d8c8f16db4d91"
+      "bytes": 26215,
+      "sha256": "b0f75f28dfbdf7b41553879df5d6f4951427371e933072e77b1bc3daf9ebbb51"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 139559,
-      "sha256": "4b733f514d0217687a2c0119ba97be2fcd571668d598fad17a570bec5da78cb2"
+      "bytes": 140323,
+      "sha256": "644d927e6a47dc7e45619c87b28ae0615e68dfbe3e94184b29726b6c5aae914a"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -769,8 +769,8 @@
     },
     {
       "path": "docs/32_VAULT_ENCRYPTION.md",
-      "bytes": 11144,
-      "sha256": "fe89f45f2c5215106ff38c5a4ef574e89de8d70429f2d212f5f0871fe8711d41"
+      "bytes": 11216,
+      "sha256": "5fc496d5440da449888a355ab84267d4d0fdce325aac70a9ee892bc512f2bd68"
     },
     {
       "path": "docs/33_REMINDERS_READ_LATER.md",
