@@ -93,6 +93,7 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("git@gitlab.com:g/sub/repo.git x", ["git@gitlab.com:g/sub/repo.git"], "x"),
         ("https://docs.example/O'Reilly 书", ["https://docs.example/O'Reilly"], "书"),  # an apostrophe inside
         ("见 'https://e.org/x' 好", ["https://e.org/x"], "见 '' 好"),  # quoted: the quote that opened it ends it
+        ("见'https://e.org/x'好", ["https://e.org/x"], "见''好"),  # with nothing between the quote and the words
         ("https://", [], "https://"),  # a scheme alone is no link
         ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
     ],
@@ -174,3 +175,9 @@ def test_a_note_with_a_long_run_of_spaces_before_a_closing_link_is_trimmed_in_li
     started = time.perf_counter()
     assert links.note_of(text) == "开头" + " " * 200_000 + "正文"
     assert time.perf_counter() - started < 1.0
+
+
+def test_counting_links_stops_one_past_the_limit() -> None:
+    text = " ".join(f"https://e.org/{i}" for i in range(5000))
+    assert len(links.links_in(text, 200)) == 201
+    assert len(links.links_in(text)) == 5000
