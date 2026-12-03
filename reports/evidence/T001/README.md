@@ -45,6 +45,7 @@
 | 门禁与规格校验 | `scripts/run_gates.py --established`、`scripts/verify.py` 六档 | `a0dae44`（第 2 片） | G0 至 G6、六档都是 PASS；`gates.json` SHA-256 `6b02e036…7c523` |
 | 端到端（存入） | `playwright test -c tests/e2e/playwright.config.ts tests/e2e/ingest.spec.ts` | `88d9a6a`（第 3 片；此后只改了下一行的测试） | 三种引擎 30 通过 |
 | 测试库与夹具 | `pytest tests/integration/test_test_database.py tests/unit/test_e2e_holds.py` | `3bcac15`（第 3 片） | 7 + 2 通过，测试库的用例连跑三次 |
+| 集成测试（G3 的命令） | `uv run --frozen python -m pytest tests/integration -q -W error` | `2c53f46`（第 3 片） | 232 通过 |
 
 第 3 片最终提交的门禁与规格校验写在它的 PR 里。
 

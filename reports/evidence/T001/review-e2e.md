@@ -246,6 +246,18 @@
 - `mut-testdb-k4` 的 3 个变异都被抓到：`drop-does-not-wait-for-the-making`、`making-holds-no-lock`、`first-connect-unbounded`。
 - 服务器上没有留下这些测试的库或角色；`template1` 的说明没有变。
 
+## 通过以后的一处修复
+
+审核通过以后，对 `cd8c70b` 跑门禁，G3 失败了 2 个用例。原始结果在 `reports/runtime/20261203T173401-gates/gates.json`，SHA-256 `bc32f497e55fd6f48987093cfe874beb4ac9c0fdf9002434de602b6bfe68780a`。
+
+- **原因**：G3 用 `-W error` 运行。测试用的中继在管道结束以后没有关闭它开的套接字，被回收时发出 `ResourceWarning`。所以失败的是中继的用例，和恰好在回收时运行的另一个用例（`test_worker.py` 的看门狗用例）。
+- **修复**（`2c53f46`）：中继记下它开的每个套接字，关闭时一起关掉。
+- **验证**：
+  - G3 的命令 `uv run --frozen python -m pytest tests/integration -q -W error` 232 个通过；
+  - `tests/integration/test_test_database.py` 单独加 `-W error` 连跑三次，都通过。
+
+只改了测试代码，没有再送审。
+
 ## 过程中的失误
 
 两次在变异批跑着的时候，改了同一个工作区里的文件。按 `codex-review-rounds` 里记下的做法，这是不该做的：
