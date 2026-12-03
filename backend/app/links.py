@@ -259,7 +259,11 @@ def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int
                 # after the link's parenthesis, so a target is read once however they nest (R8-01, re-check F1, F2).
                 begins = end + 2 + input_text.startswith("<", end + 2)
                 scheme = START.match(input_text, begins)
-                if scheme is not None and not scheme.group(0).startswith("git@") and target[0] > scheme.end():
+                if scheme is not None and (
+                    SCP.fullmatch(input_text, begins, target[0])  # git@host:path/repo, the whole of it (re-check 3)
+                    if scheme.group(0).startswith("git@")
+                    else target[0] > scheme.end()
+                ):
                     spans.append((begins, target[0]))
                     if limit is not None and len(spans) > limit:
                         break

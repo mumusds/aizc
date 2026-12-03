@@ -941,6 +941,11 @@ def test_a_note_named_by_the_request_without_a_subtype_is_a_snippet(
             ("project", None),
         ),
         ("https://www.youtube.com./watch?v=abc", "https://www.youtube.com./watch?v=abc", ("website", "video")),  # R8-03
+        (
+            "[https://github.com/owner/repo](git@github.com:owner/repo.git)",  # a git target (re-check 3)
+            "https://github.com/owner/repo",
+            ("project", None),
+        ),
     ],
 )
 def test_a_link_s_type_is_read_from_the_host_it_is_saved_with(
