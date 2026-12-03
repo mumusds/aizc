@@ -126,7 +126,7 @@ _PRE_TRIGGER = re.compile(
 # A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
 # Looked for in links too, where the key rule finds keys (?service_token=…).
 _KEY_FIELD = re.compile(rf"{_KEY_NAME}{_SET}[!-~]")
-_QUERY_KEY = re.compile(rf"{_KEY_NAME}{_SET}([^&#{SPACE}]+)")  # a key field in a link's query, its value up to & or #
+_KEY_NAMED = re.compile(rf"{_KEY_NAME}$")  # a field's name that ends in a key's name, as the key rule reads one
 _QUESTION = ("?", "\uff1f")  # ? and the full-width question mark
 _HOST_NAME = re.compile("[A-Za-z0-9.-]+")
 _WORD_CHARACTERS = frozenset(
@@ -168,6 +168,14 @@ def host_of(url: str) -> str:
 
 def _ascii_lower(text: str) -> str:
     return "".join(c.lower() if "A" <= c <= "Z" else c for c in text)
+
+
+def _query_keys(url: str) -> list[str]:
+    """Every key field's value in a link's query (after ? and before #, fields split at &), however short: values to
+    take out of the label (?token=xy&api_key=…). Whether the text is sensitive is the key rule's alone."""
+    query = url.partition("#")[0].partition("?")[2]
+    fields = (field.partition("=") for field in query.split("&"))
+    return [value for name, mark, value in fields if mark and value and _KEY_NAMED.search(name)]
 
 
 def _label_host(url: str, values: set[str]) -> str:
@@ -260,13 +268,10 @@ def detect_secret(text: str) -> Secret:
         keys = list(pattern.finditer(work))
         for found in keys:
             hit("api_key", *found.span(), found.group(found.lastindex or 0))
-            if any(start <= found.start() < end for start, end, _url in urls):
-                # In a link's query a key field's value ends at & or #, and more fields may follow: each value counts,
-                # however short (?token=xy&api_key=…).
-                values.update(field.group(1) for field in _QUERY_KEY.finditer(found.group()))
         work = _blanked(work, [found.span() for found in keys])  # what one pattern found, the next does not see
 
-    for start, end, _url in urls:
+    for start, end, url in urls:
+        values.update(_query_keys(url))
         for found in _IP_RE.finditer(work[start:end]):
             hit("ip", start + found.start(), start + found.end(), *_addresses(found.group()))
     work = _blanked(work, [(start, end) for start, end, _url in urls])
@@ -322,8 +327,10 @@ def detect_secret(text: str) -> Secret:
         label = label[: LABEL_MAX_CHARS - 1] + "…"
     # Taking parts out, or cutting the label, may leave a short value standing as a word of its own (a password glued
     # to its user name, in readerxy; or cut off before the rest of a word): looked for again in the label returned.
-    standing = [span for value in values if len(value) < VALUE_MIN for span in _occurrences(label, value)]
-    label = _SPACES_RE.sub(" ", _blanked(label, standing)).strip(_LABEL_EDGES)
+    # Each pass takes a character out at least, so the label's length bounds the passes (ha!ha! leaves ha! standing).
+    brief = [value for value in values if len(value) < VALUE_MIN]
+    while standing := [span for value in brief for span in _occurrences(label, value)]:
+        label = _SPACES_RE.sub(" ", _blanked(label, standing)).strip(_LABEL_EDGES)
     fallback = next(kind for kind in _FALLBACK_ORDER if kind in kinds)
     return {"short": True, "kinds": kinds, "strength": strength, "label": label, "fallback_kind": fallback}
 

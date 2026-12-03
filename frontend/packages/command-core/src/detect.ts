@@ -135,7 +135,7 @@ const PRE_TRIGGER = new RegExp(
 // A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
 // Looked for in links too, where the key rule finds keys (?service_token=…).
 const KEY_FIELD = new RegExp(`${KEY_NAME}${SET}[!-~]`, 'u');
-const QUERY_KEY = new RegExp(`${KEY_NAME}${SET}([^&#${SPACE}]+)`, 'gu'); // a key field in a link's query, up to & or #
+const KEY_NAMED = new RegExp(`${KEY_NAME}$`, 'u'); // a field's name that ends in a key's name, as the key rule reads one
 const HAS_URL = new RegExp(URL_SOURCE, 'u');
 const HAS_GIT_SCP = new RegExp(GIT_SCP_SOURCE, 'u');
 const GIT_SCP_AT = new RegExp(GIT_SCP_SOURCE, 'uy'); // a repository's address starting where lastIndex says
@@ -194,6 +194,25 @@ export function hostOf(url: string): string {
   const percent = host.indexOf('%');
   const name = percent < 0 ? host : host.slice(0, percent);
   return asciiLower(name) + host.slice(name.length);
+}
+
+/**
+ * Every key field's value in a link's query (after ? and before #, fields split at &), however short: values to take
+ * out of the label (?token=xy&api_key=…). Whether the text is sensitive is the key rule's alone.
+ */
+function queryKeys(url: string): string[] {
+  const hash = url.indexOf('#');
+  const before = hash < 0 ? url : url.slice(0, hash);
+  const question = before.indexOf('?');
+  if (question < 0) return [];
+  return before
+    .slice(question + 1)
+    .split('&')
+    .flatMap((field) => {
+      const mark = field.indexOf('=');
+      const value = mark < 0 ? '' : field.slice(mark + 1);
+      return mark >= 0 && value !== '' && KEY_NAMED.test(field.slice(0, mark)) ? [value] : [];
+    });
 }
 
 /**
@@ -296,20 +315,14 @@ export function detectSecret(text: string): Secret {
     .filter(({ start }) => !connections.some(([from, to]) => from <= start && start < to)); // one inside a link stays a link
   for (const pattern of KEY_RES) {
     const keys = all(pattern, work);
-    for (const found of keys) {
-      hit('api_key', ...span(found), last(found));
-      if (urls.some(({ start, end }) => start <= found.index && found.index < end)) {
-        // In a link's query a key field's value ends at & or #, and more fields may follow: each value counts,
-        // however short (?token=xy&api_key=…).
-        for (const field of all(QUERY_KEY, found[0])) values.add(field[1] ?? '');
-      }
-    }
+    for (const found of keys) hit('api_key', ...span(found), last(found));
     work = blanked(
       work,
       keys.map((found) => span(found)),
     ); // what one pattern found, the next does not see
   }
-  for (const { start, end } of urls) {
+  for (const { start, end, url } of urls) {
+    for (const value of queryKeys(url)) values.add(value);
     for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start), ...addresses(found[0]));
   }
   work = blanked(
@@ -375,9 +388,13 @@ export function detectSecret(text: string): Secret {
   }
   // Taking parts out, or cutting the label, may leave a short value standing as a word of its own (a password glued
   // to its user name, in readerxy; or cut off before the rest of a word): looked for again in the label returned.
-  const standing = [...values].filter((value) => Array.from(value).length < VALUE_MIN);
-  const left = standing.flatMap((value) => occurrences(label, value));
-  label = stripEdges(blanked(label, left).replace(SPACES_RE, ' '));
+  // Each pass takes a character out at least, so the label's length bounds the passes (ha!ha! leaves ha! standing).
+  const brief = [...values].filter((value) => Array.from(value).length < VALUE_MIN);
+  for (;;) {
+    const standing = brief.flatMap((value) => occurrences(label, value));
+    if (standing.length === 0) break;
+    label = stripEdges(blanked(label, standing).replace(SPACES_RE, ' '));
+  }
   const fallback = FALLBACK_ORDER.find((kind) => kinds.includes(kind)) ?? null;
   return { short: true, kinds, strength, label, fallback_kind: fallback };
 }
