@@ -82,7 +82,7 @@ function searchOf(value: string, command: string | null): { query: string; scope
 export function App() {
   const text = useText();
   const call = useApi();
-  // The signed-in user in their workspace: the receipts are theirs, and so is the bar's text kept across pages.
+  // The signed-in user in their workspace: the receipts are kept for them (the bar's text is not kept across pages).
   const { session } = useSession();
   const user = session.state === 'in' ? session.user : null;
   const owner =

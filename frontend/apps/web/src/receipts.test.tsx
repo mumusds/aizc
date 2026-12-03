@@ -1081,7 +1081,7 @@ test('the same user in a new session: the draft can come back at once, even if t
   assert.equal(page.field.value, 'https://e.org/a');
 });
 
-test('another account found while another page shows: the bar kept for the home page goes too', async (t) => {
+test('another account found while another page shows: nothing of the first comes back on the way back', async (t) => {
   let asked = 0;
   let answer: () => void = () => {};
   const page = await home(t, {
