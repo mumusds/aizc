@@ -8,7 +8,7 @@ import {
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Draft, keepBar, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { type Draft, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -87,9 +87,8 @@ export function App() {
   const user = session.state === 'in' ? session.user : null;
   const owner =
     typeof user?.id === 'string' && typeof user.workspace_id === 'string' ? `${user.id}:${user.workspace_id}` : '';
-  // What the page kept of the bar comes back once the server says it is still this user's session (useReceipts).
   const [typed, setTyped] = useState('');
-  // pasted or dropped: they wait for uploads (T048), and are kept with the text across pages
+  // pasted or dropped: they wait for uploads (T048)
   const [files, setFiles] = useState<File[]>([]);
   // Tab's choice, while the text stays switchable
   const [forced, setForced] = useState<AutoMode | null>(null);
@@ -114,28 +113,13 @@ export function App() {
     });
     return () => setDropBar(null);
   }, []);
-  const receipts = useReceipts(
-    owner,
-    (draft) => {
-      if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
-      barNow.current = { typed: draft.text, files: 0 };
-      keepBar(owner, { typed: draft.text, forced: draft.forced, files: [] }); // now: the page may be going (a 401)
-      setTyped(draft.text);
-      setForced(draft.forced);
-      return true;
-    },
-    (bar) => {
-      if (barNow.current.typed !== '' || barNow.current.files > 0) return; // typed meanwhile: that wins
-      barNow.current = { typed: bar.typed, files: bar.files.length };
-      setTyped(bar.typed);
-      setFiles(bar.files);
-      setForced(bar.forced);
-    },
-  );
-  // Kept for the other pages once it is known to be this session's (before, it would overwrite what was kept).
-  useEffect(() => {
-    if (receipts.checked) keepBar(owner, { typed, forced, files });
-  }, [receipts.checked, owner, typed, forced, files]);
+  const receipts = useReceipts(owner, (draft) => {
+    if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
+    barNow.current = { typed: draft.text, files: 0 };
+    setTyped(draft.text);
+    setForced(draft.forced);
+    return true;
+  });
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -239,7 +223,6 @@ export function App() {
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
     };
     barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
-    keepBar(owner, { typed: '', forced: null, files: [] });
     setTyped('');
     setForced(null);
     receipts.save(draft, sent);
