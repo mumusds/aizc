@@ -19,7 +19,6 @@ from pydantic import (
     Field,
     StrictBool,
     StrictFloat,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -506,16 +505,6 @@ class Hints(Body):
     category_ids: list[Uuid] = Field(default_factory=list, max_length=10)
     type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
     subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
-
-    @field_validator("subtype")
-    @classmethod
-    def _subtype_of_its_type(cls, value: str, info: ValidationInfo) -> str:
-        """A subtype goes with its type (resources' CHECK): memo and snippet with note, bookmark and video with
-        website; a subtype needs the type it belongs to (F03). The refusal names the subtype (ADR-039); a type_hint
-        that is itself wrong is named on its own, and this check waits for a right one."""
-        if "type_hint" in info.data and SUBTYPE_OF[value] != info.data["type_hint"]:
-            raise ValueError("a subtype goes with its type (memo, snippet: note; bookmark, video: website)")
-        return value
 
 
 class IngestionOptions(Body):

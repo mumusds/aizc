@@ -64,6 +64,11 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         if wrong:
             raise ApiError("invalid_request", "生成的内容只能存成一篇文章。", details={"fields": wrong})
         return []  # the text is kept as it came, its links no items of their own
+    hints = body.hints
+    if "subtype" in hints.model_fields_set and schemas.SUBTYPE_OF[hints.subtype] != hints.type_hint:
+        # a subtype goes with its type (resources' CHECK), and needs it named (F03): a rule across two fields the
+        # contract's schema does not write, so it comes after the secret, naming the subtype (ADR-039)
+        raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
     if "asset_ids" in given and body.asset_ids:
         raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
     links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)

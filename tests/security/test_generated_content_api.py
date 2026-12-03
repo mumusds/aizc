@@ -4,6 +4,7 @@ cites must be the workspace's own and no secret, checked once, by the request th
 idempotency decision; the worker writes a derived_from relation to each cited resource still there, under a lock that
 keeps a permanent deletion from failing it; an article that cites resources is explicitly disabled for every model."""
 
+import base64
 import functools
 import json
 import logging
@@ -19,7 +20,7 @@ import pytest
 from conftest import ROOT, Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from test_ingestions_api import PATH, PEM, SEARCH, Saver
+from test_ingestions_api import PATH, SEARCH, Saver
 
 from app import idempotency, pipeline, worker
 from app.db import create_db_engine
@@ -27,6 +28,11 @@ from app.db import create_db_engine
 TITLE = "内存设计笔记"
 MARKDOWN = "# 内存设计\n\n整理自两篇收藏：分层缓存与写回。"
 CITED = ["body.generated_content.source_resource_ids"]
+# a key block that is no short input by its raw size (12 lines, about 750 characters); its lines are what must not
+# come back in a response or a log, escaped or not
+BODY = base64.b64encode(bytes(range(256)) * 2).decode()
+KEY_LINES = [BODY[i : i + 64] for i in range(0, len(BODY), 64)]
+PEM = "\n".join(["-----BEGIN PRIVATE KEY-----", *KEY_LINES, "-----END PRIVATE KEY-----"])
 REFUSED = [
     example
     for example in json.loads((ROOT / "contracts/examples.json").read_text(encoding="utf-8"))
@@ -366,38 +372,37 @@ def test_the_request_that_waited_for_the_key_replays_the_winner_s_receipt_after_
 ) -> None:
     """R015: two requests with one key and body have both found no key yet; the first commits and gets 202; then the
     cited resource is permanently deleted; the second still gets the same receipt (ingestion_id and job_id), and there
-    is one first job. The second looks for the key again only once the resource is gone: it never checks it."""
+    is one first job. The second is held right after its first look, which found nothing, and goes on only once the
+    resource is gone: whatever it checked from there on would see it gone, so it checks nothing."""
     source = add_resource(saver)
     second = Saver(browser(live_app), "", saver.account, saver.db, saver.contract)
     second.csrf = sign_in(second.page, saver.account)
     looks: dict[int, list[bool]] = {}
-    gone = threading.Event()
+    held: list[int] = []
+    looked, go = threading.Event(), threading.Event()
     real = idempotency._existing
 
     def existing(*args: Any) -> Any:
-        mine = looks.setdefault(threading.get_ident(), [])
-        if mine and not gone.wait(20):  # a look after losing the race waits for the deletion
-            raise RuntimeError("the deletion never came")
         found = real(*args)
-        mine.append(found is not None)
+        me = threading.get_ident()
+        looks.setdefault(me, []).append(found is not None)
+        if not held:  # the first request to look: it has found no key, and waits here
+            held.append(me)
+            looked.set()
+            if not go.wait(20):
+                raise RuntimeError("never let go on")
         return found
 
     monkeypatch.setattr(idempotency, "_existing", existing)
-    requests = _race(saver, second, article(source), "raced")
-    for _ in range(400):
-        done = [request for request in requests if not request.is_alive()]
-        if done:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("neither request finished")
-    (winner,) = done
-    won = accepted(saver, winner.finish())
+    waiting_one = Background(functools.partial(second.post, article(source), "raced"))
+    assert looked.wait(20)
+    won = accepted(saver, saver.post(article(source), "raced"))  # the other one, from its own look to its commit
     saver.rows("DELETE FROM resources WHERE id = %s RETURNING id", source)
-    gone.set()
-    (loser,) = [request for request in requests if request is not winner]
-    assert accepted(saver, loser.finish()) == won
-    assert sorted(looks.values()) == [[False], [False, True]]  # neither found the key at first; the loser then did
+    go.set()
+    assert accepted(saver, waiting_one.finish()) == won
+    (first,) = held
+    assert looks[first] == [False, True]  # it found no key, then, its creation refused, the winner's
+    assert [found for me, found in looks.items() if me != first] == [[False]]  # the winner found none either
     assert saver.counts() == (1, 1, 1)
     assert saver.rows("SELECT id::text FROM jobs WHERE ingestion_id = %s", won["ingestion_id"]) == [(won["job_id"],)]
 
@@ -519,18 +524,23 @@ def test_a_generated_example_with_every_allowed_field_is_saved(saver: Saver, run
     assert made(saver, receipt["ingestion_id"])["row"][:4] == ("article", None, "内存设计笔记", "ai_generated")
 
 
-@pytest.mark.parametrize("field", ["markdown", "title"])
-def test_a_short_title_or_markdown_with_a_private_key_is_refused_and_leaves_nothing(
-    saver: Saver, caplog: pytest.LogCaptureFixture, field: str
+@pytest.mark.parametrize(
+    ("field", "value", "telltales"),
+    [("markdown", PEM, KEY_LINES), ("title", "root Abc@123", ["Abc@123"])],
+    ids=["markdown_only_a_key_block", "title_with_a_password"],
+)
+def test_a_short_title_or_markdown_with_a_strong_secret_is_refused_and_leaves_nothing(
+    saver: Saver, caplog: pytest.LogCaptureFixture, field: str, value: str, telltales: list[str]
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    assert len(PEM.splitlines()) > 5 and len(PEM) > 300  # short only once the key block is taken out
     body = article()
-    body["generated_content"][field] = PEM if field == "markdown" else "root Abc@123"
+    body["generated_content"][field] = value
     response = saver.post(body)
     assert refused(saver, response)["code"] == "secret_in_plaintext"
     assert saver.counts() == (0, 0, 0)
-    secret = body["generated_content"][field]
-    assert secret not in caplog.text and secret not in response.text
+    for telltale in telltales:
+        assert telltale not in caplog.text and telltale not in response.text
 
 
 def test_a_markdown_past_the_short_input_rule_is_saved_with_its_key_block(saver: Saver) -> None:

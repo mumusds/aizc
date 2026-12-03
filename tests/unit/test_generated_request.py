@@ -5,6 +5,7 @@ and its title and Markdown go through the plaintext-secret rule input_text goes 
 Every example of contracts/examples.json that carries generated_content is taken or refused here as it says, with the
 fields the API's 422 would name (app.errors joins a validation error's location the same way)."""
 
+import base64
 import json
 from typing import Any
 
@@ -18,7 +19,12 @@ from app.errors import ApiError
 from app.pipeline import kind_of, title_of
 
 ARTICLE = {"title": "内存设计笔记", "markdown": "# 内存设计\n\n正文。"}
-PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+# a key block long enough that the text is no short input by its raw size (12 lines, about 750 characters): only once
+# the block is taken out is the rest short, so the rule has to count what is left (ADR-039, docs/32 section 5)
+BODY = base64.b64encode(bytes(range(256)) * 2).decode()
+PEM = "\n".join(
+    ["-----BEGIN PRIVATE KEY-----", *(BODY[i : i + 64] for i in range(0, len(BODY), 64)), "-----END PRIVATE KEY-----"]
+)
 EXAMPLES = [
     example
     for example in json.loads((ROOT / "contracts/examples.json").read_text(encoding="utf-8"))
@@ -78,7 +84,11 @@ def test_each_generated_example_is_taken_or_refused_by_its_own_field(example: di
         (generated(options={"link_extract": "github"}), ["body.options.link_extract"]),
         (generated(hints={"type_hint": "website"}), ["body.hints.type_hint"]),
         (generated(hints={"type_hint": "article", "subtype": "memo"}), ["body.hints.subtype"]),
-        # a type that is itself wrong is named alone: the subtype's check waits for a right one
+        (
+            generated(hints={"subtype": "memo"}, options={"link_extract": "any"}),
+            ["body.hints.subtype", "body.options.link_extract"],
+        ),
+        # a type that is itself wrong is named alone: the schema refuses it before any rule across two fields
         (generated(hints={"type_hint": "secret", "subtype": "memo"}), ["body.hints.type_hint"]),
         (
             generated(hints={"type_hint": "note", "subtype": "memo"}, options={"link_extract": "any"}),
@@ -111,6 +121,14 @@ def test_defaults_written_out_and_the_other_fields_are_taken(body: dict[str, Any
     assert outcome(body) is None
 
 
+@pytest.mark.parametrize("hints", [{"subtype": "memo"}, {"type_hint": "article", "subtype": "video"}])
+def test_a_subtype_without_its_type_is_refused_by_the_subtype(hints: dict[str, Any]) -> None:
+    assert outcome({"source_kind": "manual", "input_text": "x", "hints": hints}) == (
+        "invalid_request",
+        ["body.hints.subtype"],
+    )
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -121,9 +139,12 @@ def test_defaults_written_out_and_the_other_fields_are_taken(body: dict[str, Any
         generated(input_text="root Abc@123"),  # input_text is checked as before
         # a secret is named before anything else the request gets wrong (docs/32 section 5)
         generated(generated_content={"markdown": PEM}, options={"link_extract": "any"}),
+        generated(generated_content={"markdown": PEM}, hints={"type_hint": "article", "subtype": "memo"}),
+        {"source_kind": "manual", "input_text": "root Abc@123", "hints": {"subtype": "memo"}},
     ],
 )
 def test_a_short_title_or_markdown_with_a_strong_secret_is_refused_as_such(body: dict[str, Any]) -> None:
+    assert len(PEM.splitlines()) > 5 and len(PEM) > 300  # no short input by its raw size
     assert outcome(body) == ("secret_in_plaintext", [])
 
 
