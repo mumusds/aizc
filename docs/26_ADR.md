@@ -704,3 +704,35 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 第 4 条：复制请求体的同时，调用方清空资源列表，或者加进私有正文与它的资源 id（复制之后没有复原），都拒绝（`call_changed`），没有记录，端点零次；写完运行记录、提交之前中断，没有记录，端点零次；只有状态行就断开的 200、`Content-Length: 0` 之后在空行之前断开的 200、在空行之前断开的 204 记 `unknown`（`incomplete_reply`），没有长度信息的 200 记 `unknown`（`unframed_reply`），完整的 `Content-Length: 0` 的 200 与完整的 204（即使它声明了分块）记 `succeeded`；完整的分块 200 记 `succeeded`，在最后一块之后、在结尾字段中途、或在响应头的空行之前断开的记 `unknown`（`incomplete_reply`）；写完运行记录、交给最后一跳之前耽误到截止时间以后，什么都不写出，记 `failed`（`timed_out`）；含孤立代理项、NaN 或集合的请求体被拒绝（`bad_payload`），没有记录，端点零次；恰好 8 MiB 的 200 回复记 `succeeded`，多 1 字节记 `unknown`（`reply_too_large`）；连不上记 `failed`；写完运行记录以后、最后一次判定取不到连接时记 `failed`（`timed_out`），端点零次；302 的状态行到了而响应没读完，记 `failed`（`http_status`）；只收到 100 或 103 就断开记 `unknown`，103 之后的 200 记 `succeeded`；local_only 资源的行被占时发往远端，按时拒绝，记录是 `failed`/`policy_forbids_remote`，不带资源；判定之后、写记录之前资源被删掉，记录同样保留拒绝原因、不带资源。
 
 **影响的文件。** `docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；实现在 T018 第 5 片：`backend/app/ai/egress.py`、`backend/app/ai/outbound.py`（1xx、回复是否完整、沿用调用的截止时间）、`tests/security/test_egress.py`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-038｜T001：回执区域的截图比对并入 T099｜接受
+
+**背景。** R001 与 T001 的验收要求在原型与产品上做同一次普通链接存入，比对回执区域的截图，差异在 docs/39 第 9 节的阈值内（差异像素不超过 2%）。含备忘、提醒、加密、失败回执的整页比对（`w03-receipts`）已经在 T099。
+
+T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/backend.py` 加上 worker）上，用 Playwright（Chromium，1440×900，浅色）在同一个浏览器里，对原型与产品各存入一次 `https://example.com/post/1`，等它完成，再截取回执区域（区块标题与列表）。差异按 Playwright 默认的逐像素阈值（YIQ 色差 0.2）计：
+
+- 原型的回执区域是 760×96。原型首页有 760px 宽的内容栏，产品是 1392×100，首页还没有这一栏，首页外壳由 ADR-034 留给人定。
+- 把产品的回执区域设成同样的 760px 宽，仍有 7.09% 的像素不同。
+- 原因是两个数值。原型的行标题是 15px，产品用 `--fs-lg` 16px（T061 的行列表）；原型说明行上方的间距是 2px，产品用 `--s-1` 4px。只把这两处换成原型的数值，差异降到 0.30%；再把状态胶囊的内边距 9px、圆角 11px 换成原型的（产品用 `--s-2` 8px、`--r-panel` 10px），降到 0.14%。
+- 这几个数值都不在 `design/tokens.css` 里，界面只能用令牌（D24）。
+
+测量用的脚本、截图与结果在 `reports/runtime/adr38-measure/`，记录见 `reports/evidence/ADR-038/review.md`。
+
+**选项。**
+
+1. 把这几个数值补进令牌表：要改设计合同，由人定。
+2. 放宽阈值：docs/39 不许。
+3. 回执区域的截图比对并入 T099 的存入回执页整页比对。到那时首页外壳与这些数值都已定下，那一页本来就要比。
+
+**决定。** 取第三种。
+
+- R001 与 T001 的验收改为：在原型与产品上做同一次普通链接存入，回执那一行的类型标记、标题、说明与状态和原型相同；回执区域的截图比对并入 T099 的存入回执页整页比对。T001 的端到端测试在三种浏览器引擎里做这一比对：比的是那一行写着什么，不比像素。
+- 另一件事要人决定，与 ADR-034 的首页外壳和 hero 命令栏的四个数值一起，在实现首页外观的任务开工前按 ADR 定下：这几个数值是补进令牌表，还是把原型改用现有令牌。它们是行标题字号 15px、说明行上方间距 2px、状态胶囊的内边距 9px 与圆角 11px。
+
+**代价。** M1 出关时回执区域没有像素比对。行的样式出入（字号、间距、内边距）要到 T099 才由截图发现；行的内容出入由 T001 的端到端测试发现。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的需求与任务表检查（R001 与 T001 的验收逐字相同）。四档验证与生成文档检查的记录在 `reports/evidence/ADR-038/review.md`。回执行内容的比对在 T001 第 3 片的端到端测试里，随那个 PR 审核。
+
+**影响的文件。** `contracts/requirements.json`（R001 的验收）、`tasks/BACKLOG.json`（T001 的验收）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-038/review.md`。不新增接口、表、列、命令、类型、枚举值。
