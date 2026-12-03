@@ -49,6 +49,7 @@ interface Asked {
 interface Hold {
   preferences?: Promise<void>; // the preferences are answered once this settles
   preferencesFail?: boolean; // the preferences are answered 503
+  preferencesBody?: unknown; // the preferences are answered 200 with this body, as it is
   search?: (body: { query: string }) => Promise<void>; // each search is answered once its promise settles
 }
 
@@ -65,6 +66,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
     if (path === '/settings/preferences' && request.method === 'GET') {
       await hold.preferences;
       if (hold.preferencesFail) return json(503, { error: { code: 'unavailable' } });
+      if ('preferencesBody' in hold) return json(200, hold.preferencesBody);
       return json(200, { auto_encrypt_weak: 'encrypt', short_text_enter: 'search', ...preferences });
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
@@ -760,4 +762,67 @@ test('Enter on a slash word no command matches searches the text and closes the 
   assert.equal(page.field.value, '/zzz');
   await page.press('Escape');
   assert.equal(page.field.value, '');
+});
+
+test('preferences answered in another shape than the contract’s leave the defaults: an email is not searched', async (t) => {
+  for (const body of [{ auto_encrypt_weak: null, short_text_enter: 'search' }, null, { short_text_enter: 'memo' }]) {
+    const page = await home(t, {}, { preferencesBody: body });
+    await page.type('name@example.com');
+    assert.equal(page.label(), zh['command.mode.secret'], JSON.stringify(body));
+    await page.press('Enter');
+    assert.equal(page.searches.length, 0, JSON.stringify(body));
+    await page.type('周三前过一遍文案');
+    await page.press('Enter');
+    assert.deepEqual(
+      page.searches.map((s) => s.body),
+      [{ query: '周三前过一遍文案', mode: 'keyword', scope: 'all' }],
+      JSON.stringify(body),
+    );
+    await mounted?.();
+    mounted = null;
+  }
+});
+
+test('text an input method is composing is not searched however long it rests; the composed text is, once', async (t) => {
+  const page = await home(t);
+  const compose = (type: 'compositionstart' | 'compositionend') =>
+    act(async () => page.field.dispatchEvent(new dom.window.CompositionEvent(type, { bubbles: true })));
+  await compose('compositionstart');
+  await page.type('xiang');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  await page.type('xiangliang');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+  await page.type('向量');
+  await compose('compositionend');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  assert.equal(page.searches.length, 0, 'it rests from the end of the composition');
+  await page.wait(1);
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量', mode: 'keyword', scope: 'all' }],
+  );
+});
+
+test('the result Up and Down stand on is scrolled into sight', async (t) => {
+  const scrolled: string[] = [];
+  const prototype = dom.window.HTMLElement.prototype as unknown as {
+    scrollIntoView: ((options?: unknown) => void) | undefined;
+  };
+  const original = prototype.scrollIntoView;
+  prototype.scrollIntoView = function (this: HTMLElement, options?: unknown) {
+    scrolled.push(`${this.querySelector('.row__title')?.textContent ?? ''} ${JSON.stringify(options)}`);
+  };
+  try {
+    const page = await home(t);
+    page.field.focus();
+    await page.type('三条');
+    await page.press('Enter');
+    await page.press('ArrowUp');
+    await page.press('ArrowDown');
+    assert.deepEqual(scrolled, ['3 {"block":"nearest"}', '1 {"block":"nearest"}']);
+    assert.ok(document.activeElement === page.field, 'the focus stays in the field'); // (no jsdom node in a diff)
+  } finally {
+    prototype.scrollIntoView = original;
+  }
 });

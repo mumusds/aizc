@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
@@ -65,6 +65,7 @@ export function App() {
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
+  const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
@@ -85,7 +86,10 @@ export function App() {
     // are (weak signals encrypted, short text searched); an answer that comes later is not taken. The label says what
     // Enter then does, and Enter does it. A 401 ends the session (useApi).
     const timer = setTimeout(() => settle(DEFAULTS), PREFERENCES_WAIT_MS);
-    call<Preferences>('GET', '/settings/preferences').then(settle, () => settle(DEFAULTS));
+    call<unknown>('GET', '/settings/preferences').then(
+      (body) => settle(preferencesOf(body)),
+      () => settle(DEFAULTS),
+    );
     return () => {
       current = false;
       clearTimeout(timer);
@@ -96,13 +100,15 @@ export function App() {
   useEffect(() => {
     const query = trim(typed);
     // A command word being typed (the menu open, / alone included) is no search yet: Enter decides what it is.
+    // Text an input method is still composing (pinyin before its characters are chosen) is not sent either: the
+    // search waits for the composed text and rests from there.
     const sendable = query !== '' && commandWord(typed) === null && !tooLong(query) && liveSearchAllowed(typed);
-    if (preferences && mode === 'search' && found.command === null && sendable) {
+    if (preferences && mode === 'search' && found.command === null && sendable && !composing) {
       later(query);
     } else {
       clear();
     }
-  }, [typed, preferences, mode, found.command, later, clear]);
+  }, [typed, preferences, mode, found.command, composing, later, clear]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -123,9 +129,11 @@ export function App() {
     };
     const started = () => {
       composingNow.current = true;
+      setComposing(true);
     };
     const ended = () => {
       composingNow.current = false;
+      setComposing(false);
     };
     document.addEventListener('keydown', onKey);
     document.addEventListener('compositionstart', started);
@@ -157,6 +165,12 @@ export function App() {
   const results = shown?.results ?? null;
   const activeIndex = shown && active?.answer === shown ? active.index : -1;
   const optionOf = (index: number) => `${listId}-${index}`;
+  // The result Up and Down stand on is scrolled into sight, the focus staying in the field (as the menu's options).
+  useLayoutEffect(() => {
+    if (activeIndex < 0) return;
+    const row = document.getElementById(`${listId}-${activeIndex}`);
+    if (row && typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' });
+  }, [listId, activeIndex, shown]);
   const onListKey = (pressed: 'ArrowUp' | 'ArrowDown' | 'Escape') => {
     const open = shown ?? failed;
     if (!open) return false;
@@ -263,3 +277,14 @@ export function App() {
 }
 
 const DEFAULTS: Preferences = { auto_encrypt_weak: 'encrypt', short_text_enter: 'search' }; // user_settings' defaults
+
+/** The two preferences the bar reads, from the answer as it came: anything else than their values (a field missing or
+ * null, a body that is no object) leaves the defaults, as preferences that cannot be read do. */
+function preferencesOf(body: unknown): Preferences {
+  const given = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
+  const weak = given.auto_encrypt_weak;
+  const short = given.short_text_enter;
+  return (weak === 'encrypt' || weak === 'prompt') && (short === 'search' || short === 'memo')
+    ? { auto_encrypt_weak: weak, short_text_enter: short }
+    : DEFAULTS;
+}
