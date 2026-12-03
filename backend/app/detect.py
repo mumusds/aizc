@@ -245,13 +245,13 @@ def detect_secret(text: str) -> Secret:
     for found in usernames:
         after = _NEXT_TOKEN_RE.match(work, found.end())
         if after and _password_like(after.group(1)):
-            hit("credential", found.start(), after.end(), found.group(found.lastindex or 0), after.group(1))
+            hit("credential", found.start(), after.end(), after.group(1))  # the name: below
     for found in _KNOWN_USER_TOKEN_RE.finditer(work):
         if _password_like(found.group(1)):
             hit("credential", *found.span(), found.group(1))
     if urls and usernames:
         for found in usernames:
-            hit("credential", *found.span(), found.group(found.lastindex or 0))
+            hit("credential", *found.span())  # the name: below
     if "credential" in kinds:
         # A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
         spans.extend(found.span() for found in usernames)

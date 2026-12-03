@@ -230,6 +230,7 @@ test('the values the rules captured leave the label', () => {
     ['root Abc@12345 note Abc@12345', 'note'], // the password after an admin name
     ['username zhangsan Abc@1234 again Abc@1234', 'again'], // the password after a user name
     ['https://example.com/u user: zhangsan zhangsan.example', 'example.com'], // a user name beside a link
+    ['账号 ab 密码 Qw7#pLz2 table', 'table'], // a name of two letters is not taken out of words
   ]) {
     assert.equal(detectSecret(text ?? '').label, label, text);
   }

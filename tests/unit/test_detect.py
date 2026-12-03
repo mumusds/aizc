@@ -246,6 +246,7 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
         ("username zhangsan Abc@1234 again Abc@1234", "again"),  # the password after a user name
         ("https://example.com/u user: zhangsan zhangsan.example", "example.com"),  # a user name beside a link
+        ("账号 ab 密码 Qw7#pLz2 table", "table"),  # a name of two letters is not taken out of words
     ],
 )
 def test_the_values_the_rules_captured_leave_the_label(text: str, label: str) -> None:

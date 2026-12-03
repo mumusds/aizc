@@ -291,14 +291,14 @@ export function detectSecret(text: string): Secret {
     NEXT_TOKEN_RE.lastIndex = found.index + found[0].length;
     const after = NEXT_TOKEN_RE.exec(work);
     if (after && passwordLike(after[1] ?? '')) {
-      hit('credential', found.index, NEXT_TOKEN_RE.lastIndex, last(found), after[1] ?? '');
+      hit('credential', found.index, NEXT_TOKEN_RE.lastIndex, after[1] ?? ''); // the name: below
     }
   }
   for (const found of all(KNOWN_USER_TOKEN_RE, work)) {
     if (passwordLike(found[1] ?? '')) hit('credential', ...span(found), found[1] ?? '');
   }
   if (urls.length && usernames.length) {
-    for (const found of usernames) hit('credential', ...span(found), last(found));
+    for (const found of usernames) hit('credential', ...span(found)); // the name: below
   }
   if (kinds.includes('credential')) {
     // A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
