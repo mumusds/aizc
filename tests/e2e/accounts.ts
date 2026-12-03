@@ -9,7 +9,17 @@ export interface Account {
 }
 
 export type Name =
-  'signin' | 'shell' | 'account' | 'language' | 'throttled' | 'commands' | 'search' | 'search_prompt' | 'search_memo';
+  | 'signin'
+  | 'shell'
+  | 'account'
+  | 'language'
+  | 'throttled'
+  | 'commands'
+  | 'search'
+  | 'search_prompt'
+  | 'search_memo'
+  | 'ingest'
+  | 'ingest_en';
 
 export function account(name: Name): Account {
   const file = process.env.TV_E2E_ACCOUNTS;
