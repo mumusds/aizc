@@ -132,6 +132,7 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             '[影片]( "标题")',
         ),
         ("[a](https://e.org/x\u3002y 'z')", ["https://e.org/x\u3002y"], "[a]( 'z')"),
+        ('[a](https://e.org/x(y\u3002z "t")', ["https://e.org/x(y"], '[a](\u3002z "t")'),  # left open: plain
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:

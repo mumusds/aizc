@@ -294,9 +294,10 @@ def _host(host: str) -> str | None:
     it ignores dropped: a soft hyphen; R4-02, R5-02, R6-03), then each label still not ASCII punycoded (faß is
     xn--fa-hia, not fass); None when the host cannot be (a character UTS #46 refuses)."""
     try:
-        # escapes first, as a browser reads a host: bü%63her is bücher (R7-01); bytes that are no UTF-8 are no host
-        mapped = idna.uts46_remap(unquote(host, errors="strict"), std3_rules=False)  # non-transitional, as idna has it
-    except (UnicodeDecodeError, idna.IDNAError):
+        # escapes first, as a browser reads a host: bü%63her is bücher (R7-01); bytes that are no UTF-8 decode to
+        # U+FFFD, which UTS #46 refuses, so they are no host
+        mapped = idna.uts46_remap(unquote(host), std3_rules=False)  # non-transitional, as idna has it
+    except idna.IDNAError:
         return None
     labels = []
     for label in mapped.split("."):
