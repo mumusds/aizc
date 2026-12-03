@@ -333,10 +333,13 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   const send = useCallback(
     (receipt: Receipt) => {
       const { id, sent, key, unsure } = receipt;
+      // asked before its receipt changes, not inside the change: filling the bar may change another receipt (the one
+      // whose draft the bar held before is offered again)
       const putBackNow = () => store.putBack?.(receipt) ?? false;
       update(id, () => ({ phase: 'sending' }));
       if (!unsure && typeof navigator !== 'undefined' && navigator.onLine === false) {
-        update(id, () => ({ phase: 'offline', back: putBackNow() })); // not sent: nothing was written
+        const back = putBackNow();
+        update(id, () => ({ phase: 'offline', back })); // not sent: nothing was written
         return;
       }
       const wait = new AbortController();
@@ -364,9 +367,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
             if (status === 401) {
               // the session ended (a first try was not written); the page goes, the receipt stays in the store
               // (a late one, after the same user signed in again, goes back into the bar if it is empty)
-              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure, back: !unsure && putBackNow() }));
+              const back = !unsure && putBackNow();
+              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure, back }));
             } else if (unsure ? REFUSED.has(status) : status >= 400 && status < 500) {
-              update(id, () => ({ phase: 'refused', unsure: false, back: putBackNow() }));
+              const back = putBackNow();
+              update(id, () => ({ phase: 'refused', unsure: false, back }));
             } else {
               update(id, () => ({ phase: 'unknown', unsure: true }));
             }

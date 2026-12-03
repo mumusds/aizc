@@ -114,11 +114,13 @@ export function App() {
     return () => setDropBar(null);
   }, []);
   // The receipt whose draft was put back into the bar: the bar is not kept across pages, so leaving the page its
-  // receipt offers the draft again (nothing of it is lost, edited or not), unless it was saved anew from the bar.
+  // receipt offers the draft again (nothing of it is lost, edited or not), unless it was saved anew from the bar. The
+  // same when another draft takes the emptied bar: the one before is offered again by its receipt.
   const fromReceipt = useRef<number | null>(null);
   const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
     barNow.current = { typed: receipt.draft.text, files: 0 };
+    if (fromReceipt.current !== null) reopen(fromReceipt.current);
     fromReceipt.current = receipt.id;
     setTyped(receipt.draft.text);
     setForced(receipt.draft.forced);

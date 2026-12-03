@@ -1145,6 +1145,33 @@ test('a first try answered 401 after the same user signed in again goes back int
   assert.equal(page.bar()?.value, 'https://e.org/late');
 });
 
+test('a draft put back and then replaced in the emptied bar by another is offered again: only one saved anew is not', async (t) => {
+  const answers: ((response: Response) => void)[] = [];
+  const page = await home(t, {
+    post: (_, n) => (n <= 2 ? new Promise<Response>((resolve) => answers.push(resolve)) : json(202, RECEIPT)),
+  });
+  const first = 'https://e.org/a\n第二行：回执行只显示第一行';
+  await page.type(first);
+  await page.enter();
+  await page.type('https://e.org/b');
+  await page.enter();
+  await act(async () => answers[0]?.(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, first, 'the first back in the empty bar');
+  await page.type(''); // emptied by hand
+  await act(async () => answers[1]?.(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the second takes the emptied bar');
+  await page.enter(); // the second saved anew
+  assert.equal(page.posts.length, 3);
+  assert.equal(page.button(zh['receipt.restore'])?.disabled, false, 'the first offered again by its receipt');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, first, 'all of the first back in the empty bar, not the second saved anew');
+});
+
 test('a draft of spaces and line breaks is a draft: a refused input does not overwrite it', async (t) => {
   let answer: (response: Response) => void = () => {};
   const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });
