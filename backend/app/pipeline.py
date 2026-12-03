@@ -358,14 +358,13 @@ REPO_PAGES = frozenset(
         "stargazers", "watchers", "forks", "labels", "milestones", "deployments", "packages", "activity",
     }
 )  # fmt: skip
-# GitHub's own namespaces, which are no owner's (beyond links.GITHUB_RESERVED): a page there is no repository's
-GITHUB_SITE = frozenset(
+# GitHub's own namespaces, which are no owner's: links.GITHUB_RESERVED and more; a page there is no repository's
+GITHUB_SITE = links.GITHUB_RESERVED | frozenset(
     {
-        "codespaces", "apps", "sponsors", "settings", "notifications", "organizations", "enterprise", "enterprises",
-        "readme", "trending", "security", "new", "account", "dashboard", "features", "marketplace", "topics",
-        "collections", "orgs", "users", "login", "logout", "signup", "join", "search", "explore", "about", "pricing",
-        "site", "team", "copilot", "solutions", "resources", "partners", "stars", "watching", "events", "issues",
-        "pulls", "discussions", "sessions", "contact", "customer-stories", "mobile", "home",
+        "codespaces", "apps", "notifications", "organizations", "enterprise", "enterprises", "readme", "trending",
+        "security", "new", "account", "dashboard", "signup", "logout", "join", "site", "team", "copilot", "solutions",
+        "resources", "partners", "stars", "watching", "events", "issues", "pulls", "discussions", "sessions", "contact",
+        "customer-stories", "mobile", "home",
     }
 )  # fmt: skip
 DIGESTED = re.compile(rf".{{{NAME_ROOM - 65}}}~[0-9a-f]{{64}}", re.DOTALL)  # tag_key's form for a name too long
@@ -428,7 +427,7 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
     if any(DOT_SEGMENT.fullmatch(segment) for segment in segments):
         return None
     owner, name = segments[0].lower(), segments[1].lower().removesuffix(".git")
-    if owner in links.GITHUB_RESERVED or owner in GITHUB_SITE or not links.OWNER.fullmatch(owner):
+    if owner in GITHUB_SITE or not links.OWNER.fullmatch(owner):
         return None
     if name in ("", ".", "..") or name.endswith(".git") or not links.REPO.fullmatch(name):
         return None
