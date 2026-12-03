@@ -459,10 +459,12 @@ test('a press on the main button begun while composing submits nothing on releas
   await mouse('click');
   assert.deepEqual(page.submitted, []);
   await tick();
+  await act(async () => go?.click()); // a click alone (assistive technology): that press's note is gone
+  assert.deepEqual(page.submitted, ['/ka']);
   await mouse('mousedown');
   await mouse('mouseup');
   await mouse('click');
-  assert.deepEqual(page.submitted, ['/ka']);
+  assert.deepEqual(page.submitted, ['/ka', '/ka']);
   await act(async () => page.root.unmount());
 });
 
