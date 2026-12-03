@@ -53,6 +53,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, CursorResult, Engine, Executable, TextClause, text
+from sqlalchemy.exc import OperationalError
 
 from app.db import WORKSPACE_SETTING
 
@@ -318,12 +319,22 @@ WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_tim
 """)
 
 FAIL_EXPIRED = text("""
-UPDATE jobs SET state = 'failed', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+WITH held AS (
+  SELECT id FROM jobs
+  WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
+    AND lease_expires_at <= clock_timestamp()
+  FOR NO KEY UPDATE SKIP LOCKED
+)
+UPDATE jobs j SET state = 'failed', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
     error_code = :code, updated_at = clock_timestamp()
-WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
-  AND lease_expires_at <= clock_timestamp()
-RETURNING id
+FROM held h WHERE j.id = h.id
+RETURNING j.id
 """)
+
+# How long reaping waits for a row another transaction holds (a write-back of the job it reaps, say) before it leaves
+# that job to the next round: the worker's cycle is not held up by one job (closing check F3).
+REAP_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '200ms'")
+LOCK_NOT_AVAILABLE = "55P03"  # lock_timeout ran out
 
 # The id of the current transaction (assigned now if it has none): a write-back that commits or rolls back by statement
 # leaves the transition in another one.
@@ -402,22 +413,33 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
 
     A job with attempts left waits to be retried. A job whose last lease ran out fails for good, each in a transaction
     of its own: its type's record first, then the job's row, locked and checked again (still running on that lease),
-    which is the order a worker's write-back takes (the type's rows, then the job's). A write-back still running when
-    the lease ran out and the reaping wait on each other one way only, never in a circle (R8-04); the one that loses
-    the check leaves nothing behind.
+    which is the order a worker's write-back takes (the type's rows, then the job's), so the two never wait on each
+    other in a circle (R8-04). Reaping does not wait for either: a row another transaction holds past
+    REAP_LOCK_TIMEOUT, or a job row held at all, leaves the job to the next round, its record rolled back with it; so
+    does a job that finished, was renewed or was reaped meanwhile.
     """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
         taken: list[UUID] = list(conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).scalars())
         last = conn.execute(EXPIRED_FOR_GOOD, {"ws": workspace_id}).all()
     for row in last:
-        with engine.connect() as conn, conn.begin() as transaction:
-            _scope(conn, workspace_id)
-            _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
-            params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
-            if conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is None:
-                transaction.rollback()  # finished, renewed or reaped meanwhile: its record goes too
+        with engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                _scope(conn, workspace_id)
+                conn.execute(REAP_LOCK_TIMEOUT)
+                _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
+                params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
+                failed = conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is not None
+            except OperationalError as error:
+                transaction.rollback()
+                if getattr(error.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+                    raise
+                continue  # a row held past the timeout: the next round
+            if not failed:
+                transaction.rollback()
                 continue
+            transaction.commit()
         taken.append(row.id)
     return taken
 

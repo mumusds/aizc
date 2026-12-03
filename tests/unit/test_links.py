@@ -139,6 +139,11 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             ["https://github.com/owner/repo"],
             "[https://github.com/owner/repo]()",
         ),
+        (
+            "[https://example.org/Yahoo!](https://example.org/Yahoo!)",  # the label's own mark (closing check F1)
+            ["https://example.org/Yahoo!"],
+            "[https://example.org/Yahoo!]()",
+        ),
         ("见 [链接 https://a.com] 好", ["https://a.com"], "见 [链接 ] 好"),
         ("[http://[::1]/x] y", ["http://[::1]/x"], "[] y"),  # a bracket it opens itself stays
     ],
@@ -273,3 +278,8 @@ def test_marked_out_links_and_host_dots_are_found_in_linear_time(text: str) -> N
     started = time.perf_counter()
     links.links_in(text)
     assert time.perf_counter() - started < 1.0
+
+
+def test_markdown_links_whose_labels_are_links_count_once() -> None:
+    text = " ".join("[https://example.org/Yahoo!](https://example.org/Yahoo!)" for _ in range(101))
+    assert len(links.links_in(text, 200)) == 101  # a batch within the limit stays within it (closing check F1)

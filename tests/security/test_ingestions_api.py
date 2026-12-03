@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -20,6 +20,7 @@ from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
+from sqlalchemy import text as sql
 
 from app import jobs, pipeline, worker
 from app.api import schemas
@@ -955,28 +956,33 @@ def test_a_link_s_type_is_read_from_the_host_it_is_saved_with(
     ]
 
 
-def test_a_last_lease_reaped_while_the_worker_writes_back_ends_one_way_without_a_deadlock(
-    saver: Saver, live_db: LiveDatabase
+@pytest.mark.parametrize("held", ["the ingestion", "the ingestion and its items"])
+def test_a_last_lease_reaped_while_the_worker_writes_back_is_left_to_the_next_round(
+    saver: Saver, live_db: LiveDatabase, held: str
 ) -> None:
-    """The worker holds the ingestion's rows, writing back, when its last lease runs out and the reaper comes: the
-    reaper waits for those rows before it takes the job's, the order the worker takes them in, so the worker loses its
-    lease and the reaper fails the job, with no deadlock for the database to break (R8-04)."""
+    """The worker holds the ingestion's rows, writing back, when its last lease has run out and the reaper comes: the
+    reaper does not wait on them (nor in a circle with the worker, R8-04): it leaves the job, its record rolled back,
+    and takes it on the next round, once the worker has lost its lease (closing check F2, F3)."""
     receipt = saver.save(REPO)
     ws, ingestion = saver.account.workspace_id, uuid.UUID(receipt["ingestion_id"])
     with saver.db.admin() as su:
         su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (receipt["job_id"],))
     engine = create_db_engine(live_db.app_url, pool_size=3)
     try:
-        claimed = jobs.claim(engine, ws, [pipeline.INGEST], lease=timedelta(seconds=1))
+        claimed = jobs.claim(engine, ws, [pipeline.INGEST])
         assert claimed is not None
-        writing, reaping = threading.Event(), threading.Event()
+        holding, release = threading.Event(), threading.Event()
         outcomes: list[object] = []
 
         def write(w: jobs.Writes) -> None:
-            pipeline._make(w, ws, ingestion)  # the ingestion's and its items' rows, held until the end
-            writing.set()
-            assert reaping.wait(10)
-            time.sleep(0.5)  # the reaper is waiting now, on these rows
+            if held == "the ingestion":
+                w.execute(sql("SELECT 1 FROM ingestions WHERE id = :id FOR UPDATE"), {"id": ingestion})
+            else:
+                pipeline._make(w, ws, ingestion)
+            holding.set()
+            assert release.wait(5)
+            if held == "the ingestion":
+                pipeline._make(w, ws, ingestion)
 
         def work() -> None:
             try:
@@ -984,27 +990,23 @@ def test_a_last_lease_reaped_while_the_worker_writes_back_ends_one_way_without_a
                 outcomes.append("completed")
             except jobs.LeaseLost:
                 outcomes.append("lease lost")
-            except Exception as failure:  # a deadlock, say: recorded, and the assertion below fails on it
-                outcomes.append(failure)
-
-        def reap() -> None:
-            try:
-                outcomes.append(jobs.reap(engine, ws))
-            except Exception as failure:  # as above
-                outcomes.append(failure)
 
         worker_thread = threading.Thread(target=work)
         worker_thread.start()
-        assert writing.wait(10)
-        time.sleep(max(0.0, (claimed.lease_expires_at - datetime.now(UTC)).total_seconds()) + 0.2)
-        reaper_thread = threading.Thread(target=reap)
-        reaper_thread.start()
-        reaping.set()
+        assert holding.wait(10)
+        with saver.db.admin() as su:  # the lease runs out now, while the worker holds the rows
+            su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (claimed.id,))
+        started = time.perf_counter()
+        assert jobs.reap(engine, ws) == []  # left to the next round, without waiting for the worker
+        assert time.perf_counter() - started < 2.0
+        assert saver.rows("SELECT state FROM jobs WHERE id = %s", claimed.id) == [("running",)]
+        release.set()
         worker_thread.join(20)
-        reaper_thread.join(20)
+        assert outcomes == ["lease lost"]
+        assert jobs.reap(engine, ws) == [claimed.id]
     finally:
+        release.set()
         engine.dispose()
-    assert sorted(map(str, outcomes)) == sorted(["lease lost", str([claimed.id])])
     status = saver.status(receipt["ingestion_id"])
     assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
         "failed",
@@ -1013,33 +1015,31 @@ def test_a_last_lease_reaped_while_the_worker_writes_back_ends_one_way_without_a
     assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", ws) == [(0,)]
 
 
-def test_a_last_lease_cancelled_while_it_is_reaped_leaves_no_failure_behind(
+def test_a_last_lease_whose_job_is_held_is_left_to_the_next_round_and_its_record_rolled_back(
     saver: Saver, live_db: LiveDatabase
 ) -> None:
-    """The job changed while the reaper wrote its record (an administrator cancelled it): the job is not failed, and
-    the record goes with it (R8-04)."""
+    """Another transaction holds the job's row (an administrator cancelling it): the reaper writes the ingestion's
+    failure, finds the job held, and rolls the record back; once the cancel is in, there is nothing to reap (R8-04)."""
     receipt = saver.save(REPO)
     ws = saver.account.workspace_id
     with saver.db.admin() as su:
         su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (receipt["job_id"],))
     engine = create_db_engine(live_db.app_url, pool_size=2)
     try:
-        claimed = jobs.claim(engine, ws, [pipeline.INGEST], lease=timedelta(milliseconds=1))
+        claimed = jobs.claim(engine, ws, [pipeline.INGEST])
         assert claimed is not None
-        time.sleep(0.05)
-        taken: list[list[uuid.UUID]] = []
+        with saver.db.admin() as su:
+            su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (claimed.id,))
         with saver.db.admin() as holder:
             holder.autocommit = False
-            holder.execute("UPDATE jobs SET state = 'cancelled' WHERE id = %s", (receipt["job_id"],))
-            reaper = threading.Thread(target=lambda: taken.append(jobs.reap(engine, ws)))
-            reaper.start()
-            time.sleep(0.5)  # the reaper has written its record and waits for the job's row
+            holder.execute("UPDATE jobs SET state = 'cancelled' WHERE id = %s", (claimed.id,))
+            assert jobs.reap(engine, ws) == []
+            assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("accepted",)]
+            assert saver.rows(
+                "SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", receipt["ingestion_id"]
+            ) == [("queued", None)]
             holder.commit()
-        reaper.join(20)
+        assert jobs.reap(engine, ws) == []
     finally:
         engine.dispose()
-    assert taken == [[]]
-    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("accepted",)]
-    assert saver.rows(
-        "SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", receipt["ingestion_id"]
-    ) == [("queued", None)]
+    assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"

@@ -41,6 +41,10 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     take this failure's code (R5-03). An explicit retry (retryJob, not served yet) puts them back to processing when
     it queues the job again."""
     ingestion = UUID(str(payload["ingestion_id"]))
+    # the ingestion's row first, then its items: the order the job itself takes them in (_make; closing check F2)
+    w.execute(
+        text("SELECT 1 FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": ingestion}
+    )
     w.execute(
         text(
             """UPDATE ingestion_items SET state = 'failed', error_code = :code

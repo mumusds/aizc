@@ -217,6 +217,8 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
                 break
             depth -= 1
         end += 1
+    if opener == "[" and text.startswith("](", end):
+        return end, plain_from  # a Markdown link's label, whole: its marks are its own, not a sentence's (F1)
     count = {c: text.count(c, start, end) for c in "()[]{}"}
     while end > start:
         last = text[end - 1]
