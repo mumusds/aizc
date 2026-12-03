@@ -44,7 +44,12 @@ interface Asked {
 }
 
 /** The home page signed in, with these preferences; every search is answered with HIT. */
-async function home(t: TestContext, preferences: Record<string, unknown> = {}) {
+interface Hold {
+  preferences?: Promise<void>; // the preferences are answered once this settles
+  search?: (body: { query: string }) => Promise<void>; // each search is answered once its promise settles
+}
+
+async function home(t: TestContext, preferences: Record<string, unknown> = {}, hold: Hold = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] }); // time moves only when the test says
   const searches: Asked[] = [];
   const asked: Asked[] = [];
@@ -55,12 +60,16 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}) {
     asked.push(request);
     if (path === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
     if (path === '/settings/preferences' && request.method === 'GET') {
+      await hold.preferences;
       return json(200, { auto_encrypt_weak: 'encrypt', short_text_enter: 'search', ...preferences });
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
     if (path === '/search') {
       searches.push(request);
-      return json(200, { query: '', results: [HIT], answer: null, degraded_reasons: [], next_cursor: null });
+      const query = (body as { query: string }).query;
+      await hold.search?.({ query });
+      const hit = { ...HIT, title: `${HIT.title}：${query}` };
+      return json(200, { query, results: [hit], answer: null, degraded_reasons: [], next_cursor: null });
     }
     throw new Error(`unexpected ${url}`);
   }) as typeof fetch;
@@ -180,7 +189,7 @@ test('live search asks once, with the final text, after it has rested 250 ms', a
   assert.deepEqual(page.searches, [
     { method: 'POST', path: '/search', body: { query: '向量数据库', mode: 'keyword', scope: 'all' } },
   ]);
-  assert.deepEqual(page.titles(), [HIT.title]);
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量数据库`]);
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 4);
   assert.equal(page.searches.length, 1);
 });
@@ -217,7 +226,7 @@ test('Enter searches at once in search mode, exactly once, and sends nothing in 
     page.searches.map((s) => s.body),
     [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
   );
-  assert.deepEqual(page.titles(), [HIT.title]);
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量数据库`]);
   await page.type('/网址 github');
   await page.press('Enter');
   assert.deepEqual(page.searches[1]?.body, { query: 'github', mode: 'keyword', scope: 'urls' });
@@ -271,4 +280,53 @@ test('text typed but not submitted stays in the bar when the language changes', 
   await page.wait(0);
   assert.equal(page.label(), en['command.mode.search']);
   assert.equal(page.field.value, '还没提交的文字');
+});
+
+test('nothing is sent before the preferences are known', async (t) => {
+  let answer: (() => void) | undefined;
+  const preferences = new Promise<void>((resolve) => {
+    answer = () => resolve();
+  });
+  const page = await home(t, {}, { preferences });
+  await page.type('向量数据库');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  await page.press('Enter');
+  assert.equal(page.searches.length, 0);
+  await act(async () => answer?.());
+  await settle();
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
+  );
+});
+
+test('an older search’s answer that comes late is dropped: the results are the latest search’s', async (t) => {
+  const answers = new Map<string, () => void>();
+  const search = ({ query }: { query: string }) =>
+    new Promise<void>((resolve) => {
+      answers.set(query, resolve);
+    });
+  const page = await home(t, {}, { search });
+  await page.type('向量');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  await page.type('向量数据库');
+  await page.press('Enter');
+  await act(async () => answers.get('向量数据库')?.());
+  await settle();
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量数据库`]);
+  await act(async () => answers.get('向量')?.());
+  await settle();
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量数据库`], 'the late answer to 向量 changes nothing');
+});
+
+test('while a dialog is open, / and Ctrl+K are the dialog’s', async (t) => {
+  const page = await home(t);
+  page.field.blur();
+  page.container.setAttribute('inert', ''); // what an open dialog does to the rest of the page (ui/modal.ts)
+  assert.equal(await page.press('/', {}, document.body), true);
+  assert.equal(await page.press('k', { ctrlKey: true }, document.body), true);
+  assert.notEqual(document.activeElement, page.field);
+  assert.equal(page.field.value, '');
+  page.container.removeAttribute('inert');
 });
