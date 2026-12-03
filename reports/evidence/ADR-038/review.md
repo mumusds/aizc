@@ -23,10 +23,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`；`c480d54`（第 2 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 的 SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`；`c480d54`（第 2 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 的 SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`；`9ccb2cf`（第 3 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T140641Z/`，`run.txt` 的 SHA-256 `6e9a4f4e80b0197ba4a1e442b06ddd0d613184ee1af39f021c5347e00a8770f8`。
 
-- 受测提交：`9ccb2cf`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr38-verify-20261203T140641Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `6e9a4f4e80b0197ba4a1e442b06ddd0d613184ee1af39f021c5347e00a8770f8`
+- 受测提交：`43ca9ca`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr38-verify-20261203T141202Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `ae2bf8ee269ef874897200eed70d9308818b02db6f5b1177f77a239913441f4b`
 
 | 命令 | 结果 |
 |---|---|
@@ -40,11 +40,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T140641-manifest` | `result.json` `b015649fcef9cfe7cfacad9a4cfa6feb22c2981be1d6173147df74a38b5d5a99` |
-| docs | `20261203T140641-docs` | `result.json` `73a9f9881ced64e6e179ec1184cccf75cfbd179165aedcac60accf7203d2e378`；`pytest-docs.log` `974049d98f23dded0fda687d096c324fede199aa1d3ddbccd2d273f2d14080cd` |
-| reference | `20261203T140712-reference` | `result.json` `0a6a28436b70315cfbc4aae5a2861056e23d4d3ecd65524e0c1bcec0739bd549`；`pytest-reference.log` `704a852730c47b221c1c04fbe45b9627abf20b0db0ffc9b24ba993d014f81afe` |
-| design | `20261203T140720-design` | `result.json` `f18464d98ae682673688244aa031d71e53c1c7b4e737612c011064236f9a652d`；`pytest-design.log` `64620d6323e9ad05d54c9d9dfdbd8b63b13f26422bba5803058c5bdca0d76b8c` |
-| db | `20261203T140721-db` | `result.json` `efa8be6a3c876ceabbd7bd8991227988ad79f21c4c3b8c88ab22a6b460109029`；`pytest-db.log` `c282cf90d05e49fefc4c88d91cbf7a41160787ec1f06eafd7a806f451da091a1` |
+| manifest | `20261203T141202-manifest` | `result.json` `33306c3fd98fc84d9d9e94ea51d01b7200054e99fdf0e54c90142804b89faecc` |
+| docs | `20261203T141202-docs` | `result.json` `951a4a75e27d461b4c95878b98b137a7f77c342f14b54e077d192be8bf98ff24`；`pytest-docs.log` `974049d98f23dded0fda687d096c324fede199aa1d3ddbccd2d273f2d14080cd` |
+| reference | `20261203T141233-reference` | `result.json` `eef890b8450941eb5cf2b7ccbc96c219ef98bf2faebc7c6f890a091059526c22`；`pytest-reference.log` `02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0` |
+| design | `20261203T141241-design` | `result.json` `aeee278ea4a499ce0533426a0d8f8735daeb57aa216e64e4e2a7520079227b5a`；`pytest-design.log` `2247db1478c41d68a41a284f3c03df1ff5cc2f7d33b156623a9823163c61e2bc` |
+| db | `20261203T141241-db` | `result.json` `285930109409bf37fe5d31f583ce35f6cfc3b167c654c00929251a5f36d0edc7`；`pytest-db.log` `79dd689901f904ee0211adc1e750ce2ee9b82c00484fb041a8a8c21a8a8c61a0` |
 
 ## 第 1 轮
 
@@ -87,3 +87,16 @@
 | ADR038-07 | 中 | “取到标题以后换成标题”交给了 T006、T007，任务表里没有这一条 | 属实 | 归 T007（取网页标题），它的步骤加上：用受控页面（网页标题与链接不同）在端到端测试里验证同一条回执从链接换成网页标题 |
 
 高、中级条数：2。
+
+## 第 4 轮
+
+- 审核的提交：`31a89d0...a60629a`
+- 结论：changes_requested；高 0、中 2；后续待办 1 条（与 ADR-034 合并时保留四项比对，同前两轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T140749Z-r4.cMEvqH/review.json`，SHA-256 `58d891bf68d7412305741316277fcf62a9844434ea327d31fdd25eb53ac4d044`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`43ca9ca`） |
+|---|---|---|---|---|
+| ADR038-08 | 中 | 等完成以后再比“标题仍是链接”：T007 接入以后，产品在完成前就换成网页标题，这条端到端测试会把正确的行为判错 | 属实 | 验收分成两个时点：取到网页标题之前比类型标记、标题与说明，处理完成以后比状态；T007 的步骤加上：接入时这条测试改用受控文章页、延迟返回正文，先比前三项，放行以后比状态 |
+| ADR038-09 | 中 | T099 的回执区域截图只固定了标题，模型生成的标签（R009）会让产品多出原型没有的内容 | 属实 | 截图条件加上：干净的工作区，没有显式标签与自动加标签的规则，文章的有效 `ai_policy` 是 disabled，不生成标签与简介；标签的展示仍由 R009 验收 |
+
+高、中级条数：2。第 3、4 轮都是 2（第 2 轮 1），连续两轮没有减少，按规则停审，做收口复核。
