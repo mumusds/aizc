@@ -23,11 +23,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Request
 from sqlalchemy import Connection, text
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import detect, idempotency, jobs
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.errors import ApiError
+from app.errors import ApiError, error_response
 from app.links import links_in
 from app.pipeline import INGEST, first_job_id, first_job_key
 
@@ -37,6 +39,7 @@ CREATE = policy("createIngestion", scopes=("ingest:write",))
 READ = policy("getIngestion", scopes=("jobs:read",))
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
+PATH = "/api/v1/ingestions"
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
@@ -97,17 +100,50 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
     return created.id
 
 
-async def _within_bytes(request: Request) -> None:
-    """A request body of at most request_text_max_bytes (2 MiB, docs/09 section 5): counted in bytes as received, with
-    or without a Content-Length, before the body is read as the model (docs/11: bytes and characters are two limits).
-    Earlier than the body: FastAPI resolves this dependency before it validates the body (F04)."""
-    if len(await request.body()) > REQUEST_BYTES_MAX:
-        raise ApiError("payload_too_large")
+class BodyLimit:
+    """An ASGI middleware: createIngestion's request body is at most request_text_max_bytes (2 MiB, docs/09 section 5),
+    counted in bytes as received, before anything reads it as JSON (docs/11: bytes and characters are two limits).
+    A Content-Length over it is answered 413 at once, nothing read; a body sent in chunks is read up to the limit and
+    answered 413 the moment it goes past, the rest not read. A body within the limit is handed to the route as it came
+    (R2-01)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != PATH:
+            await self.app(scope, receive, send)
+            return
+        declared = Headers(scope=scope).get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > REQUEST_BYTES_MAX:
+            await self._refuse(scope, receive, send)
+            return
+        messages: list[Message] = []
+        size = 0
+        while True:
+            message = await receive()
+            messages.append(message)
+            if message["type"] != "http.request":
+                break
+            size += len(message.get("body", b""))
+            if size > REQUEST_BYTES_MAX:
+                await self._refuse(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+        replay = iter(messages)
+
+        async def replayed() -> Message:
+            return next(replay, None) or await receive()
+
+        await self.app(scope, replayed, send)
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        await error_response(Request(scope, receive), ApiError("payload_too_large"))(scope, receive, send)
 
 
-@router.post(
-    "/api/v1/ingestions", operation_id="createIngestion", status_code=202, dependencies=[Depends(_within_bytes)]
-)
+@router.post(PATH, operation_id="createIngestion", status_code=202)
 def create_ingestion(
     body: schemas.IngestionRequest,
     key: Annotated[str, Depends(idempotency.key_header(1, idempotency.KEY_COLUMN_LENGTH))],
@@ -124,20 +160,17 @@ def create_ingestion(
     )
 
 
-# One statement, so the ingestion and its items come from one snapshot (F07). The first job's end counts when the
-# ingestion never got its own: a first job that failed for good (retries spent, the last lease lost) or was cancelled
-# leaves the ingestion failed and its unfinished items failed, with the job's error code as their warning (F02).
+# One statement, so the ingestion and its items come from one snapshot (F07). A first job that failed for good has
+# already marked them failed (app.pipeline), so what is stored is what is shown, after the job is cleaned away too.
 READ_STATUS = """
-    SELECT g.state, j.state AS job_state, j.error_code AS job_error,
+    SELECT g.state,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, r.type, i.error_code)
                                      ORDER BY i.ordinal)
                      FROM ingestion_items i
                      LEFT JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
                      WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id), '[]') AS items
     FROM ingestions g
-    LEFT JOIN jobs j ON j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key
     WHERE g.workspace_id = :ws AND g.id = :id"""
-UNFINISHED = ("queued", "processing")
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -146,23 +179,17 @@ def get_ingestion(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
 ) -> schemas.IngestionStatus:
     """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too)."""
-    row = ctx.conn.execute(
-        text(READ_STATUS),
-        {"ws": ctx.principal.workspace_id, "id": ingestion_id, "job_key": first_job_key(ingestion_id)},
-    ).one_or_none()
+    row = ctx.conn.execute(text(READ_STATUS), {"ws": ctx.principal.workspace_id, "id": ingestion_id}).one_or_none()
     if row is None:
         raise ApiError("not_found")
-    ended = row.job_state in ("failed", "cancelled") and row.state in ("accepted", "processing")
-    items = []
-    for item_id, state, resource_id, warnings, resource_type, error_code in row.items:
-        notes = list(warnings) + ([error_code] if error_code else [])
-        if ended and state in UNFINISHED:
-            state, notes = "failed", [*notes, row.job_error or "JOB_FAILED"]
-        items.append(
-            schemas.IngestionItem(
-                id=item_id, status=state, resource_id=resource_id, warnings=notes, resource_type=resource_type
-            )
+    items = [
+        schemas.IngestionItem(
+            id=item_id,
+            status=state,
+            resource_id=resource_id,
+            warnings=list(warnings) + ([error_code] if error_code else []),  # an item's error code is its warning
+            resource_type=resource_type,
         )
-    return schemas.IngestionStatus(
-        id=ingestion_id, status="failed" if ended else row.state, items=items, total=len(items)
-    )
+        for item_id, state, resource_id, warnings, resource_type, error_code in row.items
+    ]
+    return schemas.IngestionStatus(id=ingestion_id, status=row.state, items=items, total=len(items))

@@ -2,13 +2,14 @@
 items the worker turns into resources, idempotency under concurrency, and plaintext secrets refused before anything
 is written."""
 
+import asyncio
 import hashlib
 import json
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -371,8 +372,8 @@ def test_a_link_keeps_the_brackets_it_opened_and_a_bad_item_fails_alone(
     wiki, ipv6 = "https://en.wikipedia.org/wiki/Function_(mathematics)", "http://[2001:db8::1]/v1"
     made = pipeline._resource
 
-    def refused_for_the_wiki(raw: dict[str, Any], link: str | None) -> dict[str, Any]:
-        out = made(raw, link)
+    def refused_for_the_wiki(raw: dict[str, Any], link: str | None, around: str) -> dict[str, Any]:
+        out = made(raw, link, around)
         return out | {"subtype": "memo"} if link == wiki else out  # an article cannot be a memo: the CHECK refuses
 
     receipt = saver.save(f"见 {wiki}。另 {ipv6}，完")
@@ -388,16 +389,40 @@ def test_a_link_keeps_the_brackets_it_opened_and_a_bad_item_fails_alone(
     ]
 
 
-def test_a_first_job_that_failed_for_good_shows_the_ingestion_failed(saver: Saver) -> None:
-    """Its retries spent or its last lease lost, T019 marks the job failed: the receipt says so (R1 F02)."""
-    receipt = saver.save(REPO)
-    with saver.db.admin() as su:
-        su.execute("UPDATE jobs SET state = 'failed', error_code = 'handler_error' WHERE id = %s", (receipt["job_id"],))
-    status = saver.status(receipt["ingestion_id"])
-    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
-        "failed",
-        [("failed", ["handler_error"])],
-    )
+def test_a_first_job_that_failed_for_good_leaves_the_ingestion_failed_after_the_job_is_gone(
+    saver: Saver, live_db: LiveDatabase
+) -> None:
+    """Its last attempt failed, or its last lease ran out (T019 reaps it): the ingestion and its unfinished items are
+    marked failed with the job's code, in the same transaction, and stay so once the job is cleaned away and the
+    receipt replayed (R2-02)."""
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        failed = saver.save(REPO, "fails")
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+        assert claimed is not None
+        assert jobs.fail(engine, claimed, "handler_error", retryable=False) == "failed"
+        reaped = saver.save("另一条 https://e.org/z", "reaped")
+        with saver.db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (reaped["job_id"],))
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST], lease=timedelta(milliseconds=1))
+        assert claimed is not None and str(claimed.id) == reaped["job_id"]
+        time.sleep(0.05)
+        assert jobs.reap(engine, saver.account.workspace_id) == [claimed.id]
+    finally:
+        engine.dispose()
+    for receipt, code in ((failed, "handler_error"), (reaped, "lease_expired")):
+        with saver.db.admin() as su:
+            su.execute("DELETE FROM jobs WHERE id = %s", (receipt["job_id"],))
+        status = saver.status(receipt["ingestion_id"])
+        assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+            "failed",
+            [("failed", [code])],
+        )
+        assert saver.save(REPO if code == "handler_error" else "另一条 https://e.org/z", receipt_key(code)) == receipt
+
+
+def receipt_key(code: str) -> str:
+    return "fails" if code == "handler_error" else "reaped"
 
 
 @pytest.mark.parametrize(
@@ -497,3 +522,114 @@ def test_the_stored_payload_hash_is_the_winner_s_whole_body(saver: Saver, live_a
     assert saver.rows("SELECT payload_hash FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [(expected,)]
     other = saver.post(first | {"options": {"read_later": False}}, "hash-key")
     assert other.status_code == 409  # the same text with another option is another body
+
+
+@pytest.mark.parametrize(
+    ("text", "link", "kind"),
+    [
+        ("HTTPS://GitHub.com/Owner/Repo", "HTTPS://GitHub.com/Owner/Repo", "project"),  # a scheme in capitals
+        ("请存“https://github.com/owner/repo”", "https://github.com/owner/repo", "project"),  # curly quotes around it
+    ],
+)
+def test_a_link_is_found_however_its_scheme_is_written_and_whatever_quotes_it(
+    saver: Saver, run_jobs: Callable[[], None], text: str, link: str, kind: str
+) -> None:
+    receipt = saver.save(text)
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == kind
+    assert saver.rows("SELECT input_url FROM ingestion_items WHERE id = %s", item["id"]) == [(link,)]
+
+
+@pytest.mark.parametrize("text", ["https://github.com/a/b", "https://www.youtube.com/watch?v=abc"])
+def test_whatever_link_saved_only_as_an_address_is_a_bookmark(
+    saver: Saver, run_jobs: Callable[[], None], text: str
+) -> None:
+    receipt = saver.save(text, options={"fetch_content": False})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == "website"
+    assert saver.rows("SELECT subtype FROM resources WHERE id = %s", item["resource_id"]) == [("bookmark",)]
+
+
+def test_a_git_ssh_address_is_saved_with_an_address_a_browser_opens(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    receipt = saver.save("git@github.com:owner/repo.git")
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows("SELECT type, original_url FROM resources WHERE id = %s", item["resource_id"]) == [
+        ("project", "https://github.com/owner/repo")
+    ]
+    hits = saver.page.post(
+        SEARCH, json={"query": "repo", "mode": "keyword", "scope": "urls"}, headers=writes(saver.csrf)
+    )
+    assert [h["original_url"] for h in hits.json()["results"]] == ["https://github.com/owner/repo"]
+
+
+def test_a_note_keeps_its_own_indentation_and_line_breaks(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    for text, note in (
+        ("    缩进的代码\nhttps://e.org/a", "    缩进的代码"),  # the line break before a closing link goes with it
+        ("https://e.org/b\n  第二行缩进\n", "  第二行缩进\n"),  # the one after an opening link, nothing else
+    ):
+        receipt = saver.save(text)
+        run_jobs()
+        (item,) = saver.status(receipt["ingestion_id"])["items"]
+        assert saver.rows("SELECT user_note FROM resources WHERE id = %s", item["resource_id"]) == [(note,)]
+
+
+@pytest.mark.parametrize(
+    ("fields", "field"),
+    [
+        ({"source_url": "/relative/page"}, "source_url"),
+        ({"source_url": "not a uri"}, "source_url"),
+        ({"hints": {"note": "a\u0000b"}}, "note"),
+        ({"hints": {"tags": ["ok", "a\u0000b"]}}, "tags"),
+    ],
+)
+def test_a_field_jsonb_or_the_contract_cannot_take_is_refused_before_anything_is_written(
+    saver: Saver, fields: dict[str, Any], field: str
+) -> None:
+    response = saver.post({"input_text": REPO, "source_kind": "manual", **fields})
+    assert response.status_code == 422 and saver.counts() == (0, 0, 0)
+    assert any(field in path for path in response.json()["error"]["details"]["fields"])
+
+
+def test_the_body_limit_stops_reading_where_the_body_passes_2_mib() -> None:
+    """At the ASGI level (R2-01): a declared Content-Length over the limit is answered 413 with nothing read; a body in
+    chunks is read up to the limit, answered 413, its later chunks never asked for, even when it is not JSON; the
+    route never runs. Within the limit, the route gets the body as it came."""
+    from app.api.ingestions import REQUEST_BYTES_MAX, BodyLimit
+
+    def scope(length: int | None) -> dict[str, Any]:
+        headers = [] if length is None else [(b"content-length", str(length).encode())]
+        return {"type": "http", "method": "POST", "path": PATH, "headers": headers, "query_string": b""}
+
+    def run(length: int | None, chunks: list[bytes]) -> tuple[int, int, list[bytes]]:
+        asked = 0
+        reached: list[bytes] = []
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal asked
+            asked += 1
+            body = chunks[asked - 1] if asked <= len(chunks) else b""
+            return {"type": "http.request", "body": body, "more_body": asked < len(chunks)}
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(dict(message))
+
+        async def route(scope: Any, receive: Any, send: Any) -> None:
+            while True:
+                message = await receive()
+                reached.append(message["body"])
+                if not message.get("more_body"):
+                    break
+            await send({"type": "http.response.start", "status": 202, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        asyncio.run(BodyLimit(route)(scope(length), receive, send))
+        return sent[0]["status"], asked, reached
+
+    half = b"{" + b"x" * (REQUEST_BYTES_MAX // 2)  # not JSON, and never finished
+    assert run(REQUEST_BYTES_MAX + 1, [half, half, half]) == (413, 0, [])
+    assert run(None, [half, half, half, half]) == (413, 2, [])
+    assert run(None, [b"{}", b"  "]) == (202, 2, [b"{}", b"  "])

@@ -2,6 +2,7 @@
 contracts/vectors/url_kind.json, and the reference implementation agreeing on more inputs."""
 
 import json
+import time
 from typing import Any
 
 import pytest
@@ -80,6 +81,10 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("第一行\n  https://e.org/x\n第三行", ["https://e.org/x"], "第一行\n  \n第三行"),
         ("git@github.com:o/r.git, then https://e.org", ["git@github.com:o/r.git", "https://e.org"], ", then"),
         ("no link here", [], "no link here"),
+        ("HTTPS://GitHub.com/Owner/Repo 看", ["HTTPS://GitHub.com/Owner/Repo"], "看"),  # the scheme in capitals
+        ("请存\u201chttps://github.com/o/r\u201d吧", ["https://github.com/o/r"], "请存\u201c\u201d吧"),  # curly quotes
+        ("    缩进\nhttps://e.org", ["https://e.org"], "    缩进"),  # the line break before a closing link goes
+        ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
@@ -89,3 +94,23 @@ def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, 
 
 def test_an_address_urlsplit_cannot_read_is_an_article() -> None:
     assert links.classify_url("http://[2001:db8::1/x") == "article"
+
+
+@pytest.mark.parametrize(
+    ("link", "opened"),
+    [
+        ("git@github.com:owner/repo.git", "https://github.com/owner/repo"),
+        ("git@GitLab.com:group/project", "https://gitlab.com/group/project"),
+        ("https://e.org/a", "https://e.org/a"),
+    ],
+)
+def test_a_git_address_opens_as_https(link: str, opened: str) -> None:
+    assert links.openable(link) == opened
+
+
+def test_trimming_a_long_run_of_closers_takes_linear_time() -> None:
+    """R2-03: one pass from the end, brackets counted once. 200,000 closers trim in well under a second."""
+    link = "https://e.org/a" + ")" * 200_000
+    started = time.perf_counter()
+    assert links.links_in(link) == ["https://e.org/a"]
+    assert time.perf_counter() - started < 1.0

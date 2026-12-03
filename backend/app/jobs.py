@@ -100,11 +100,18 @@ class DuplicateJob(Exception):
     """The dedupe key already names a job with a different type or payload."""
 
 
+# What a job type does once one of its jobs has failed for good (its retries spent, its last lease lost): runs in the
+# transaction that records `failed`, with the workspace, the payload and the error code (T001: the ingestion it was
+# to make says so, as the job may later be cleaned away).
+WhenFailed = Callable[["Writes", UUID, Mapping[str, Any], str], None]
+
+
 @dataclass(frozen=True)
 class JobType:
     name: str
     fields: Mapping[str, Kind]
     required: frozenset[str] = field(default_factory=frozenset)
+    when_failed: WhenFailed | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +140,9 @@ def register(job_type: JobType) -> None:
             isinstance(kind, frozenset) and kind and all(isinstance(value, str) for value in kind)
         ):
             raise ValueError(f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int or a frozenset of str")
-    frozen = JobType(job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required))
+    frozen = JobType(
+        job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed
+    )
     if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
 
@@ -298,7 +307,7 @@ SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed'
     next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
     error_code = :code, updated_at = clock_timestamp()
 FROM expired e WHERE j.id = e.id
-RETURNING j.id
+RETURNING j.id, j.state, j.type, j.payload
 """)
 
 # The id of the current transaction (assigned now if it has none): a write-back that commits or rolls back by statement
@@ -377,7 +386,18 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
     """End the leases that have passed in one workspace; returns the jobs taken back."""
     with engine.begin() as conn:
         _scope(conn, workspace_id)
-        return [row.id for row in conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED})]
+        taken = conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).all()
+        for row in taken:
+            if row.state == "failed":
+                _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
+        return [row.id for row in taken]
+
+
+def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """The job type's own record of a job that failed for good, in the transaction that marks it failed."""
+    declared = _TYPES.get(job_type)
+    if declared is not None and declared.when_failed is not None:
+        declared.when_failed(Writes(conn), workspace_id, payload, code)
 
 
 def _held(job: Claimed) -> dict[str, Any]:
@@ -467,6 +487,8 @@ def fail(
     }
     with _holding(engine, job) as conn:
         state: str = _transition(conn, FAIL, params)
+        if state == "failed":
+            _when_failed(conn, job.type, job.workspace_id, job.payload, params["code"])
         if before_commit is not None:
             before_commit()
     return state

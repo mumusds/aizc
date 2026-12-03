@@ -32,7 +32,30 @@ from app import jobs, links, worker
 
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
-jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"})))
+
+
+def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """The first job failed for good (its retries spent, its last lease lost): the ingestion and its unfinished items
+    say so, with the job's error code, so the receipt stays true after the job is cleaned away (R2-02). An explicit
+    retry (retryJob, not served yet) puts them back to processing when it queues the job again."""
+    ingestion = UUID(str(payload["ingestion_id"]))
+    w.execute(
+        text(
+            """UPDATE ingestion_items SET state = 'failed', error_code = :code
+               WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'processing')"""
+        ),
+        {"ws": ws, "id": ingestion, "code": code},
+    )
+    w.execute(
+        text(
+            """UPDATE ingestions SET state = 'failed', updated_at = now()
+               WHERE workspace_id = :ws AND id = :id AND state IN ('accepted', 'processing')"""
+        ),
+        {"ws": ws, "id": ingestion},
+    )
+
+
+jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
 KINDS = {  # classify_url's kind: (type, subtype)
@@ -66,8 +89,9 @@ def _first_line(value: str) -> str:
     return next((line.strip() for line in value.splitlines() if line.strip()), value.strip())
 
 
-def _resource(raw: Mapping[str, Any], link: str | None) -> dict[str, Any]:
-    """The resource an item makes: type, subtype, title, link, note, state."""
+def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
+    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
+    worked out once for the ingestion."""
     text_in = str(raw.get("input_text") or "")
     hints = raw.get("hints") or {}
     options = raw.get("options") or {}
@@ -76,15 +100,16 @@ def _resource(raw: Mapping[str, Any], link: str | None) -> dict[str, Any]:
         title, note, state = _first_line(text_in), "", "ready"
     else:
         kind = KINDS[links.classify_url(link)]
-        if kind[0] == "article" and options.get("fetch_content") is False:
-            kind = ("website", "bookmark")  # only the link is kept, nothing fetched (IngestionOptions.fetch_content)
-        title, note, state = link, links.note_of(text_in), "partial"
+        if options.get("fetch_content") is False:  # only the link is kept, whatever it is (R039; R2-04)
+            kind = ("website", "bookmark")
+        title, note, state = link, around, "partial"
     if hints.get("type_hint"):
         kind = (hints["type_hint"], hints.get("subtype"))
     # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
     extra = hints.get("note") or ""
     note = "\n\n".join(part for part in (note, extra) if part)
-    return {"type": kind[0], "subtype": kind[1], "title": _title(title or link or "…"), "url": link, "note": note,
+    url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
+    return {"type": kind[0], "subtype": kind[1], "title": _title(title or link or "…"), "url": url, "note": note,
             "state": state}  # fmt: skip
 
 
@@ -104,13 +129,14 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         ),
         {"ws": ws, "id": ingestion},
     ).all()
+    around = links.note_of(str(raw.get("input_text") or ""))  # once for every item (R2-03)
     for item in items:
         # Each item in a savepoint of its own: one whose data cannot be made into a resource (a value a column refuses,
         # an address no reading can take) fails on its own, with its error code, and the others are made (F01).
         # Anything else (a timeout, a lost connection) still ends the job, to be retried.
         w.execute(text("SAVEPOINT item"))
         try:
-            _make_item(w, ws, ingestion, raw, capture, item)
+            _make_item(w, ws, ingestion, raw, capture, item, around)
         except (IntegrityError, DataError, ValueError):
             w.execute(text("ROLLBACK TO SAVEPOINT item"))
             w.execute(
@@ -133,10 +159,12 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     )
 
 
-def _make_item(w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any) -> None:
+def _make_item(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, around: str
+) -> None:
     """One item made into its resource, its source recorded, the item marked succeeded."""
     options = raw.get("options") or {}
-    made = _resource(raw, item.input_url)
+    made = _resource(raw, item.input_url, around)
     resource: UUID = w.execute(
         text(
             """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,

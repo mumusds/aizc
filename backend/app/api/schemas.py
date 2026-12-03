@@ -481,13 +481,27 @@ class SearchResponse(Body):
 
 # ---------------------------------------------------------------- saving (createIngestion, getIngestion; R001)
 
+URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+")  # RFC 3986: a scheme, then no space or control
+
+
+def _absolute_uri(value: str | None) -> str | None:
+    """OpenAPI's format: uri, an absolute URI (RFC 3986): a scheme and the rest, nothing relative, no space (R2-08)."""
+    if value is not None and not URI.fullmatch(value):
+        raise ValueError("an absolute URI is required")
+    return value
+
+
 INPUT_TEXT_MAX = 2 * 1024 * 1024  # IngestionRequest.input_text's maxLength, in characters: 2 MiB (docs/09 section 5)
 SUBTYPE_OF = {"memo": "note", "snippet": "note", "bookmark": "website", "video": "website"}
 
 
 class Hints(Body):
-    tags: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=20)
+    tags: list[Annotated[str, Field(min_length=1, max_length=80), AfterValidator(_no_nul)]] = Field(
+        default_factory=list, max_length=20
+    )
     note: str | None = Field(default=None, max_length=20000)
+
+    _text = field_validator("note")(_no_nul)  # jsonb cannot hold U+0000 (R2-09)
     category_ids: list[Uuid] = Field(default_factory=list, max_length=10)
     type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
     subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
@@ -524,7 +538,9 @@ class IngestionRequest(Body):
     input_text: str = Field(default=NOT_GIVEN, max_length=INPUT_TEXT_MAX)
     asset_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
     source_kind: Literal["manual", "extension", "api", "import", "ai_generated"]
-    source_url: str | None = Field(default=None, json_schema_extra={"format": "uri"})
+    source_url: Annotated[str | None, AfterValidator(_absolute_uri)] = Field(
+        default=None, json_schema_extra={"format": "uri"}
+    )
     hints: Hints = Field(default_factory=Hints)
     options: IngestionOptions = Field(default_factory=IngestionOptions)
     generated_content: GeneratedContent = Field(default=NOT_GIVEN)
@@ -534,7 +550,7 @@ class IngestionRequest(Body):
     ] = Field(default=NOT_GIVEN)  # fmt: skip
     client: Literal["web", "extension", "cli", "api", "mcp"] = Field(default=NOT_GIVEN)
 
-    _text = field_validator("input_text", "source_url")(_no_nul)
+    _text = field_validator("input_text")(_no_nul)
 
     @model_validator(mode="after")
     def _something_to_save(self) -> "IngestionRequest":
