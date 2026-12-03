@@ -91,9 +91,12 @@ test('a link’s host is read by hand, as Python’s urlsplit reads it (no punyc
 });
 
 test('a long run of space after a keyword, a long private key or many small ones take linear time', () => {
-  const pem = (size: number) => `-----BEGIN PRIVATE KEY-----${'A'.repeat(size)}-----END PRIVATE KEY-----`;
+  const pem = (body: string) => `-----BEGIN PRIVATE KEY-----${body}-----END PRIVATE KEY-----`;
+  // Each line of this key is its own value: none is looked for.
+  const linesOfAKey = Array.from({ length: 30_000 }, (_, i) => String(i).padStart(63, '0')).join('\n');
+  const tails = [' '.repeat(200_000), '\n'.repeat(200_000), ` ${pem('A'.repeat(200_000))}`, pem('').repeat(40_000)];
   for (const text of ['password', '账号', 'pwd :', 'admin', 'token=']) {
-    for (const tail of [' '.repeat(200_000), '\n'.repeat(200_000), ` ${pem(200_000)}`, pem(0).repeat(40_000)]) {
+    for (const tail of [...tails, ` ${pem(linesOfAKey)}`]) {
       const started = performance.now();
       liveSearchAllowed(text + tail);
       detectMode(text + tail);

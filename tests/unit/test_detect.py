@@ -84,15 +84,16 @@ def test_a_link_s_host_is_read_by_hand_as_urlsplit_reads_it(url: str, host: str)
 @pytest.mark.parametrize("text", ["password", "账号", "pwd :", "admin", "token="])
 def test_a_long_run_of_space_is_crossed_once(text: str) -> None:
     """A credential's keyword followed by a long run of space, a long private key or many small ones: linear time."""
-    for tail in (" " * 200_000, "\n" * 200_000, " " + _pem(200_000), _pem(0) * 40_000):
+    lines_of_a_key = "\n".join(f"{i:063d}" for i in range(30_000))  # each line its own value: none is looked for
+    for tail in (" " * 200_000, "\n" * 200_000, " " + _pem(200_000), _pem(0) * 40_000, " " + _pem(lines_of_a_key)):
         started = time.perf_counter()
         detect.live_search_allowed(text + tail)
         detect.detect_mode(text + tail)
         assert time.perf_counter() - started < 5.0  # quadratic would take minutes
 
 
-def _pem(size: int) -> str:
-    return "-----BEGIN PRIVATE KEY-----" + "A" * size + "-----END PRIVATE KEY-----"
+def _pem(body: int | str) -> str:
+    return "-----BEGIN PRIVATE KEY-----" + ("A" * body if isinstance(body, int) else body) + "-----END PRIVATE KEY-----"
 
 
 @pytest.mark.parametrize(
