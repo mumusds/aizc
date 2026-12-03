@@ -419,7 +419,7 @@ test('two first tries refused for their session both wait; a retry refused so wa
       ['https://e.org/c', zh['receipt.unknown']],
     ],
   );
-  assert.equal(page.bar()?.value, 'https://e.org/a', 'the first one answered, into the empty bar');
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the latest, into the empty bar');
   assert.equal(page.button(zh['error.retry']), null, 'from an earlier session: not retried');
   assert.equal(page.container.querySelectorAll('.receipts button.linkish:not([disabled])').length, 1, 'only Clear');
 });
@@ -963,7 +963,7 @@ test('following stops when the session ends, and starts again when the same user
   assert.ok(page.gets.length > asked, 'followed again');
 });
 
-test('attachments stay in the bar through another page and back, and Enter still sends nothing', async (t) => {
+test('nothing typed is kept across pages: text and attachments are gone together, nothing half left to send', async (t) => {
   const page = await home(t);
   await page.type('https://e.org/with-file');
   const file = new dom.window.File(['x'], 'a.png', { type: 'image/png' });
@@ -976,14 +976,8 @@ test('attachments stay in the bar through another page and back, and Enter still
   await settle();
   await act(async () => navigate('/'));
   await settle();
-  assert.equal(page.hint(), zh['command.hint.files']);
-  const bar = page.bar();
-  assert.ok(bar);
-  await act(async () => {
-    bar.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-  });
-  await settle();
-  assert.equal(page.posts.length, 0);
+  assert.equal(page.bar()?.value, '');
+  assert.equal(page.container.querySelectorAll('.cmd__files button').length, 0);
 });
 
 test('each unknown save offers its draft back once its own day is over', async (t) => {
@@ -1152,28 +1146,33 @@ test('a draft of spaces and line breaks is a draft: a refused input does not ove
 
 test('back on the home page after another tab signed in as someone else, nothing of the first account shows', async (t) => {
   let other = false;
+  let hold = false;
+  let answer: () => void = () => {};
   const me = lin();
   const page = await home(t, {
     users: [me],
     post: () => json(503, { error: { code: 'unavailable' } }),
     me: () => (other ? { ...lin(), username: 'wang' } : me),
+    // only the check on the way back is held (the page's own catching up after it is not)
+    meWait: () => (hold ? ((hold = false), new Promise<void>((resolve) => (answer = resolve))) : Promise.resolve()),
   });
   await page.type('https://e.org/甲的收藏');
   await page.enter();
-  await page.type('甲的私人草稿');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
   await settle();
-  assert.equal(page.bar()?.value, '甲的私人草稿', 'still this session: all back');
-  assert.ok(page.container.textContent?.includes('甲的收藏'));
+  assert.ok(page.container.textContent?.includes('甲的收藏'), 'still this session: shown once the server says so');
   await act(async () => navigate('/settings'));
   await settle();
   other = true; // another tab signs in as wang: this page is not told
+  hold = true;
   await act(async () => navigate('/'));
   await settle();
-  assert.ok(!page.container.textContent?.includes('甲的'), 'neither the draft nor the receipt');
-  assert.equal(page.bar()?.value ?? '', '');
+  assert.ok(!page.container.textContent?.includes('甲的'), 'not while the server is asked');
+  await act(async () => answer());
+  await settle();
+  assert.ok(!page.container.textContent?.includes('甲的'), 'nor once it has said who is signed in');
 });
 
 test('the same user signed in again before the next read: the following goes on at once in the new session', async (t) => {
@@ -1230,6 +1229,66 @@ test('the title of a row is the first line that is not blank, read only that far
   const started = performance.now();
   for (let i = 0; i < 12; i += 1) firstLine(long);
   assert.ok(performance.now() - started < 16, 'twelve drafts of 2 MiB within a frame');
+});
+
+test('back on the page offline, a new save shows at once and its input comes back, the earlier ones once checked', async (t) => {
+  let down = false;
+  const page = await home(t, {
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    meWait: () => (down ? Promise.reject(new TypeError('offline')) : Promise.resolve()),
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  down = true;
+  offline();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.section(), null, 'the earlier receipt waits for the check');
+  await page.type('https://e.org/now');
+  await page.enter();
+  assert.deepEqual(
+    page.rows().map((r) => [r.title, r.sub]),
+    [['https://e.org/now', zh['receipt.offline']]],
+  );
+  assert.equal(page.bar()?.value, 'https://e.org/now');
+  down = false;
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await page.wait(5000); // asked again
+  assert.deepEqual(
+    page.rows().map((r) => r.title),
+    ['https://e.org/now', 'https://e.org/earlier'],
+  );
+});
+
+test('a 202 that comes once the same user is back and checked is followed at once', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : new Promise<Response>((resolve) => (late = resolve)),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter(); // on its way
+  await page.type('https://e.org/ends');
+  await page.enter(); // the session ends
+  await page.signIn(); // the same user, checked
+  await act(async () => late(json(202, RECEIPT)));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.rows().find((r) => r.title === 'https://github.com/xxx/xxx')?.meta, zh['receipt.done']);
+});
+
+test('a long blank first line is passed over once, not over and over', () => {
+  const text = `${' '.repeat(200_000)}\nhttps://e.org/a`;
+  const started = performance.now();
+  assert.equal(firstLine(text), 'https://e.org/a');
+  assert.ok(performance.now() - started < 16);
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {
