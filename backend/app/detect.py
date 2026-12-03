@@ -6,10 +6,14 @@ These are validation/reference_v2.py's rules. The web app's command-core holds t
 both. Where Python and JavaScript would read a pattern differently, both spell it out the same way:
 - space is the one set app.commands.SPACE, in patterns, in trimming and in splitting lines;
 - letters match in either case for ASCII only, and an IP address's digits are ASCII;
-- a word character (at a word's edge) is a letter, a number or `_`;
+- a word's edge is an ASCII one (the reference's \b is Unicode, which also lets a key glued to Chinese text, as in
+  我的密钥是sk-…, go unseen, and which each runtime reads with its own Unicode version);
 - lengths count characters (code points);
-- a link's host is read by hand, as urlsplit reads it.
-A run of space is crossed once by every pattern, so a long paste is looked at in linear time.
+- a link's host is read by hand, as urlsplit reads it, and kept in the label only as a plain ASCII host name.
+Nothing here depends on a runtime's Unicode data. Beyond the reference, for the label's hard rule (docs/32 §4.4: no
+sensitive part in it): a value found sensitive is taken out wherever else it appears too, and a host is left out when
+it holds one. A private-key block in a long text still counts (docs/32 §4.3), with no label. A run of space is crossed
+once by every pattern, so a long paste is looked at in linear time.
 """
 
 import json
@@ -46,8 +50,7 @@ _NS = f"[^{SPACE}]"  # one character that is not space
 # space" would try every split of the run when what follows fails (quadratic in the run).
 _MARK = f"{_S}*(?:([:：=]){_S}*)?"
 _SET = f"{_S}*[:：=]{_S}*"  # a mark that must be there
-_B, _E = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"  # ASCII word edges
-_WB, _WE = r"(?<!\w)", r"(?!\w)"  # word edges, a word character being a letter, a number or _
+_B, _E = r"(?<![A-Za-z0-9_])", r"(?![A-Za-z0-9_])"  # word edges (ASCII)
 _ASCII = r"[!-~]+"
 
 
@@ -74,19 +77,19 @@ _OCTET = f"(?:25[0-5]|2[0-4]{_DIGIT}|1?{_DIGIT}?{_DIGIT})"
 
 URL_RE = re.compile(f"https?://[^{SPACE}<>\"']+")
 GIT_SCP_RE = re.compile(
-    rf"{_WB}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?=$|[{SPACE},，;；])"
+    rf"{_B}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?=$|[{SPACE},，;；])"
 )
 TRAILING_PUNCT = "。，；、,;)）】》>"
 _IP_RE = re.compile(rf"(?<![0-9.])(?:{_OCTET}\.){{3}}{_OCTET}(?::{_DIGIT}{{1,5}})?(?![0-9.])")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
-_CONN_RE = re.compile(rf"{_WB}[a-zA-Z][a-zA-Z0-9+.\-]*://[^{SPACE}/:@]+:[^{SPACE}/@]+@[^{SPACE}/]+{_NS}*")
+_CONN_RE = re.compile(rf"{_B}[a-zA-Z][a-zA-Z0-9+.\-]*://[^{SPACE}/:@]+:[^{SPACE}/@]+@[^{SPACE}/]+{_NS}*")
 _KEY_RES = [
-    re.compile(rf"{_WB}sk-[A-Za-z0-9_\-]{{16,}}"),
-    re.compile(rf"{_WB}gh[pousr]_[A-Za-z0-9]{{20,}}"),
-    re.compile(rf"{_WB}github_pat_[A-Za-z0-9_]{{20,}}"),
-    re.compile(rf"{_WB}AKIA[0-9A-Z]{{16}}{_WE}"),
-    re.compile(rf"{_WB}xox[baprs]-[A-Za-z0-9\-]{{10,}}"),
+    re.compile(rf"{_B}sk-[A-Za-z0-9_\-]{{16,}}"),
+    re.compile(rf"{_B}gh[pousr]_[A-Za-z0-9]{{20,}}"),
+    re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,}}"),
+    re.compile(rf"{_B}AKIA[0-9A-Z]{{16}}{_E}"),
+    re.compile(rf"{_B}xox[baprs]-[A-Za-z0-9\-]{{10,}}"),
     re.compile(
         rf"(?:{_API_KEY}|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')}"
         rf"|{_ci('token')}|{_zh('key')}){_SET}[!-~]{{8,}}"
@@ -114,12 +117,14 @@ _LABEL_EDGES = " ,，;；:：-—|/"
 _LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRONG = {"api_key", "private_key", "connection", "credential"}
 _PRE_TRIGGER = re.compile(
-    rf"(?:^|[{SPACE}:：=,，])"
+    rf"{_B}"  # the edge the credential rules use: （password: is as near a password as password:
     rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|{_API_KEY})"
     rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
     rf"|(?:{_zh('username', 'password', 'key')}){_MARK}[!-~]"
 )
 _QUESTION = ("?", "\uff1f")  # ? and the full-width question mark
+_HOST_NAME = re.compile("[A-Za-z0-9.-]+")
+_VALUE = re.compile("[!-~]{4,}")  # a value inside a sensitive part: printable ASCII, four or more
 
 
 def trim(text: str) -> str:
@@ -131,17 +136,30 @@ def lines(text: str) -> list[str]:
     return [line for line in _LINE_BREAK.split(text) if trim(line)]
 
 
+def _host_info(url: str) -> str:
+    """What follows `//` up to the path, query or fragment, after its last `@`."""
+    return re.split("[/?#]", url.split("://", 1)[-1], maxsplit=1)[0].rpartition("@")[2]
+
+
 def host_of(url: str) -> str:
     """A link's host as urllib's urlsplit(url).hostname reads it, written out so command-core reads it alike (a
     browser's URL would turn a host into punycode, and urlsplit refuses some links): after `//` and before the path,
-    query or fragment; after the last `@`; inside brackets after the first `[`, or else before the first `:`;
-    lower-cased, but not a zone after `%`."""
-    netloc = re.split("[/?#]", url.split("://", 1)[-1], maxsplit=1)[0]
-    info = netloc.rpartition("@")[2]
+    query or fragment; after the last `@`; inside brackets after the first `[`, or else before the first `:`; ASCII
+    letters lower-cased (urlsplit lower-cases every letter, by the runtime's Unicode), but not a zone after `%`."""
+    info = _host_info(url)
     _, bracket, inside = info.partition("[")
     host = inside.partition("]")[0] if bracket else info.partition(":")[0]
     name, percent, zone = host.partition("%")
-    return name.lower() + percent + zone
+    return "".join(c.lower() if "A" <= c <= "Z" else c for c in name) + percent + zone
+
+
+def _label_host(url: str, values: set[str]) -> str:
+    """The host a link leaves in the label: a plain ASCII host name, not an IP address, holding no value found
+    sensitive; anything else (brackets, other characters, an address inside the name) leaves nothing."""
+    host = host_of(url)
+    if "[" in _host_info(url) or not _HOST_NAME.fullmatch(host) or _IP_RE.fullmatch(host):
+        return ""
+    return "" if any(value.lower() in host for value in values) else host
 
 
 def _blanked(text: str, spans: list[tuple[int, int]]) -> str:
@@ -184,9 +202,12 @@ def detect_secret(text: str) -> Secret:
         and len(trim(residual)) <= LIMITS["secret_short_max_chars"]
     )
     if not short:
+        if spans:  # a private-key block counts in a long text too (docs/32 §4.3); the rest is not looked at: no label
+            return {"short": False, "kinds": kinds, "strength": "strong", "label": "", "fallback_kind": "private_key"}
         return {"short": False, "kinds": [], "strength": None, "label": "", "fallback_kind": None}
 
-    work = _blanked(text, spans)
+    keys_at = len(spans)  # the spans before this are private-key blocks
+    outside = work = _blanked(text, spans)
     for found in _CONN_RE.finditer(work):
         hit("connection", *found.span())
     work = _blanked(work, spans)
@@ -196,12 +217,9 @@ def detect_secret(text: str) -> Secret:
             hit("api_key", start, end)
         work = _blanked(work, keys)  # what one pattern found, the next does not see
 
-    # Links: their host kept for the label, then taken out of the text, so a path's user or login is no keyword.
+    # Links: their host goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
     urls = [(m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT)) for m in URL_RE.finditer(work)]
-    hosts: list[str] = []
-    for start, end, url in urls:
-        host = host_of(url)
-        hosts.append("" if _IP_RE.fullmatch(host) else host)
+    for start, end, _url in urls:
         for found in _IP_RE.finditer(work[start:end]):
             hit("ip", start + found.start(), start + found.end())
     work = _blanked(work, [(start, end) for start, end, _url in urls])
@@ -230,20 +248,28 @@ def detect_secret(text: str) -> Secret:
     for found in _IP_RE.finditer(work):
         hit("ip", *found.span())
     for found in _EMAIL_RE.finditer(work):
-        if found.group().split("@", 1)[0] == "git" and work[found.end() : found.end() + 1] == ":":
-            continue  # git@host:owner/repo is a repository's address, not an email
+        if GIT_SCP_RE.match(work, found.start()):
+            continue  # git@host:owner/repo is a repository's address, not an email (a whole one: git@host: is not)
         hit("email", *found.span())
 
     strength: Strength | None = "strong" if _STRONG & set(kinds) else ("weak" if kinds else None)
     if strength is None:
         return {"short": True, "kinds": [], "strength": None, "label": "", "fallback_kind": None}
 
-    # The label: sensitive parts blanked, each link replaced by its host, the rest kept.
+    # The label: sensitive parts blanked, each link replaced by its host, the rest kept. No sensitive part may stay
+    # (docs/32 §4.4): a value inside one goes wherever else it appears (a password typed twice), outside the private
+    # keys, which are blanked whole, and a host holding one is left out.
+    values = {run for start, end in spans[keys_at:] for run in _VALUE.findall(text, start, end)}
+    for value in values:
+        at = outside.find(value)
+        while at >= 0:
+            spans.append((at, at + len(value)))
+            at = outside.find(value, at + 1)
     base = _blanked(text, spans)
     pieces: list[str] = []
     at = 0
-    for (start, end, _url), keep in zip(urls, hosts, strict=True):
-        pieces += [base[at:start], f" {keep} "]
+    for start, end, url in urls:
+        pieces += [base[at:start], f" {_label_host(url, values)} "]
         at = end
     pieces.append(base[at:])
     label = _SPACES_RE.sub(" ", _LABEL_NOISE.sub(" ", "".join(pieces))).strip(_LABEL_EDGES)

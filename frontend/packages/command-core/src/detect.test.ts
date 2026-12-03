@@ -78,7 +78,6 @@ const HOSTS: Record<string, string> = {
   'https://[2001:db8::1]:443/x': '2001:db8::1',
   'https://[fe80::1%eTH0]/x': 'fe80::1%eTH0',
   'https://例子.测试/路径': '例子.测试',
-  'https://ÉXAMPLE.de': 'éxample.de',
   'https://a:b:c/d': 'a',
   'https://a@b@c.org:1': 'c.org',
   'http://': '',
@@ -88,7 +87,7 @@ const HOSTS: Record<string, string> = {
 
 test('a link’s host is read by hand, as Python’s urlsplit reads it (no punycode)', () => {
   for (const [url, host] of Object.entries(HOSTS)) assert.equal(hostOf(url), host, url);
-  assert.equal(detectSecret('https://例子.测试/x 1.2.3.4').label, '例子.测试');
+  assert.equal(hostOf('https://ÉXAMPLE.de/x'), 'Éxample.de'); // ASCII letters alone, as the API
 });
 
 test('a long run of space after a keyword, a long private key or many small ones take linear time', () => {
@@ -152,10 +151,12 @@ test('what one key pattern found, the next does not see', () => {
   assert.equal(detectSecret('token: sk-abcdefghijklmnop1234').label, 'token');
 });
 
-test('a word’s edge is Unicode, as the reference’s \\b reads it', () => {
-  assert.deepEqual(detectSecret('中sk-abcdefghijklmnop1234').kinds, []);
+test('a word’s edge is an ASCII one: a key glued to Chinese text is found, one glued to ASCII is not a key', () => {
+  assert.deepEqual(detectSecret('我的密钥是sk-abcdefghijklmnop1234').kinds, ['api_key']);
   assert.deepEqual(detectSecret('中 sk-abcdefghijklmnop1234').kinds, ['api_key']);
-  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}中`).kinds, []);
+  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}中`).kinds, ['api_key']);
+  assert.deepEqual(detectSecret('mysk-abcdefghijklmnop1234').kinds, []);
+  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}x`).kinds, []);
 });
 
 test('a Chinese keyword with something after it stops live search', () => {
@@ -168,4 +169,49 @@ test('a Chinese keyword with something after it stops live search', () => {
     assert.equal(liveSearchAllowed(text ?? ''), false, text);
     assert.equal(liveSearchAllowed(word ?? ''), true, word);
   }
+});
+
+test('a link leaves its host in the label only as a plain host name without sensitive values', () => {
+  for (const [text, label] of [
+    ['https://Example.COM/x 1.2.3.4', 'example.com'],
+    ['https://例子.测试/x 1.2.3.4', ''],
+    ['https://[notes]/p 1.2.3.4', ''],
+    ['https://account\uff20example.org/p 1.2.3.4', ''],
+    ['https://node-192.0.2.1-lab.example/a', ''],
+  ]) {
+    assert.equal(detectSecret(text ?? '').label, label, text);
+  }
+});
+
+test('a value found sensitive leaves the label wherever it appears', () => {
+  const found = detectSecret('password: Example42 confirm: Example42');
+  assert.deepEqual(found.kinds, ['credential']);
+  assert.equal(found.label, 'confirm');
+});
+
+test('a private key in a long text still counts, with no label', () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----';
+  for (const text of [`${'x'.repeat(301)}\n${pem}`, `a\nb\nc\nd\ne\nf\n${pem}`]) {
+    assert.deepEqual(detectSecret(text), {
+      short: false,
+      kinds: ['private_key'],
+      strength: 'strong',
+      label: '',
+      fallback_kind: 'private_key',
+    });
+    assert.equal(detectMode(text).mode, 'secret');
+    assert.equal(liveSearchAllowed(text), false);
+  }
+});
+
+test('a credential keyword after a bracket stops live search', () => {
+  assert.equal(liveSearchAllowed('笔记（password: x'), false);
+  assert.equal(liveSearchAllowed('笔记（password'), true);
+});
+
+test('only a whole repository address is no email', () => {
+  assert.deepEqual(detectSecret('git@example.org: contact').kinds, ['email']);
+  assert.equal(detectMode('git@example.org: contact').mode, 'secret');
+  assert.deepEqual(detectSecret('git@example.org:owner/repo').kinds, []);
+  assert.equal(detectMode('git@example.org:owner/repo').mode, 'save');
 });
