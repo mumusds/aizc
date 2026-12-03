@@ -16,9 +16,9 @@ from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
 SERVED = ("R025", "R018", "R054", "R038", "R001", "R037")  # requirements whose operations are implemented so far
-# Operations served before the rest of their requirement (none now: R037's searchKnowledge came with T037, its
-# createIngestion with T001).
-SERVED_AHEAD: dict[str, str] = {}
+# Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
+# readiness comes with its own task. (R037's searchKnowledge came with T037, its createIngestion with T001.)
+SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -116,18 +116,22 @@ def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, c
         assert rule.access == expected, operation_id
         assert list(rule.scopes) == op["x-required-scopes"], operation_id
         checked += 1
-    # an operation two served requirements share (createIngestion: R001 and R037) is served, and counted, once
-    assert checked == len({o for r in SERVED for o in REQUIREMENTS[r]["operation_ids"]} | set(SERVED_AHEAD))
+    # an operation two served requirements share (createIngestion: R001 and R037) is served, and counted, once;
+    # liveness, public and outside the access rules, is not counted
+    whole = {o for r in SERVED for o in REQUIREMENTS[r]["operation_ids"]}
+    assert checked == len((whole | set(SERVED_AHEAD)) - {"liveness"})
 
 
 def test_an_operation_served_ahead_belongs_to_a_requirement_not_yet_served(offline_config: AppConfig) -> None:
-    """Once the whole requirement is served it moves to SERVED, and the operation leaves this list (a loop, not a
-    parametrisation: an empty list must not be a skipped test)."""
+    """What is served beyond the served requirements is exactly SERVED_AHEAD, checked whatever the list holds (R5-05);
+    each such operation belongs to a requirement not yet whole, which moves to SERVED, and the operation leaves this
+    list, once the rest of it is served."""
     served = set(served_operations(offline_config))
+    whole = {o for r in SERVED for o in REQUIREMENTS[r]["operation_ids"]}
+    assert served - whole == set(SERVED_AHEAD)
     for operation_id, requirement in SERVED_AHEAD.items():
         assert operation_id in REQUIREMENTS[requirement]["operation_ids"]
         assert requirement not in SERVED
-        assert operation_id in served
         assert not set(REQUIREMENTS[requirement]["operation_ids"]) <= served
 
 

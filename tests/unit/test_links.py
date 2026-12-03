@@ -96,6 +96,11 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("见'https://e.org/x'好", ["https://e.org/x"], "见''好"),  # with nothing between the quote and the words
         ("https://", [], "https://"),  # a scheme alone is no link
         ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
+        # any space the command bar reads as one ends a link (R5-01): full-width, no-break, narrow no-break, ideographic
+        ("https://a.com/x\u3000https://b.com/y", ["https://a.com/x", "https://b.com/y"], ""),  # as with " "
+        ("https://a.com/x\u00a0备注", ["https://a.com/x"], "备注"),  # what set the link apart goes with it
+        ("备注\u202fhttps://a.com/x", ["https://a.com/x"], "备注"),
+        ("甲\u2003https://a.com/x\ufeff乙", ["https://a.com/x"], "甲\u2003\ufeff乙"),  # inside the text: kept
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
@@ -160,6 +165,9 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ("https://e.org/%E4%B8%AD/中", "https://e.org/%E4%B8%AD/%E4%B8%AD"),  # escapes already there are kept
         ("git@gitlab.com:g/sub/repo.git", "https://gitlab.com/g/sub/repo"),
         ("https://faß.example/", "https://xn--fa-hia.example/"),  # non-transitional, as browsers
+        ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
+        ("https://例子\uff61测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a half-width ideographic one too
+        ("https://\uff45\uff58\uff0e\uff4f\uff52\uff47/", "https://ex.org/"),  # full-width letters and dot
         ("https://\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com/", "https://example.com/"),  # full-width, NFKC
         ("https://e.org/s?tag[]=1", "https://e.org/s?tag%5B%5D=1"),
         ("https://e.org/100%", "https://e.org/100%25"),  # a lone % escaped

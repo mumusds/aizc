@@ -18,6 +18,8 @@ import unicodedata
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from app.commands import SPACE
+
 Kind = Literal["project", "video", "article", "website"]
 
 TRACKING = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"})
@@ -114,14 +116,16 @@ def classify_url(url: str) -> Kind:
     return "article"
 
 
-# A link as typed: http(s), its scheme in any case, up to the first space or a mark that ends a sentence around it
-# (the full-width comma, full stop, semicolon, enumeration comma, exclamation and question marks, parentheses,
-# quotation brackets and curly quotation marks), or git@host:path/to/repo (nested groups included)
+# A link as typed: http(s), its scheme in any case, up to the first space (any the command bar reads as one: the
+# full-width space, a no-break space; R5-01) or a mark that ends a sentence around it (the full-width comma, full
+# stop, semicolon, enumeration comma, exclamation and question marks, parentheses, quotation brackets and curly
+# quotation marks), or git@host:path/to/repo (nested groups included)
 SENTENCE_MARKS = (
     "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b\u201c\u201d\u2018\u2019"
 )
 START = re.compile(r"(?i:https?)://|\bgit@[A-Za-z0-9.-]+:")  # where a link may begin
-STOPS = frozenset(' \t\r\n\f\v<>"' + SENTENCE_MARKS)  # what a link never holds (an apostrophe it may: O'Reilly)
+STOPS = frozenset(SPACE + '<>"' + SENTENCE_MARKS)  # what a link never holds (an apostrophe it may: O'Reilly)
+GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
 SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
 TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
@@ -185,13 +189,13 @@ def links_in(input_text: str, limit: int | None = None) -> list[str]:
 
 def _after_link(text: str) -> str:
     """The spaces, then the one line break, that set apart a link before this text."""
-    text = text.lstrip(" \t")
+    text = text.lstrip(GAP)
     return text[2:] if text.startswith("\r\n") else text[1:] if text.startswith("\n") else text
 
 
 def _before_link(text: str) -> str:
     """The spaces, then the one line break, that set apart a link after this text (from the end, in one pass: R3-07)."""
-    text = text.rstrip(" \t")
+    text = text.rstrip(GAP)
     return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
 
 
@@ -222,21 +226,22 @@ URI_SAFE = "!$&'()*+,;=:@/?-._~%"
 BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
+# What UTS #46 reads as the dot between two labels: the full stop, the ideographic one, and their full-width and
+# half-width forms (the full-width one is NFKC's full stop already)
+IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def _host(host: str) -> str | None:
-    """A host as a browser reaches it: each label of another script normalised (NFKC) and lower-cased, then, if it
-    is still not ASCII, punycoded on its own, non-transitionally as UTS #46 has it (faß is xn--fa-hia, not fass;
-    R4-02); None when a label cannot be."""
+    """A host as a browser reaches it: normalised (NFKC) and lower-cased, split into labels at any dot UTS #46 reads
+    as one (R5-02), and each label still not ASCII punycoded on its own, non-transitionally as UTS #46 has it (faß is
+    xn--fa-hia, not fass; R4-02); None when a label cannot be."""
     labels = []
-    for label in host.split("."):
-        if label.isascii():
-            labels.append(label.lower())
-            continue
-        mapped = unicodedata.normalize("NFKC", label).lower()
-        if mapped.isascii():  # full-width letters, say: ASCII once normalised
-            labels.append(mapped)
+    for label in unicodedata.normalize("NFKC", host).lower().translate(IDNA_DOTS).split("."):
+        if label.isascii():  # full-width letters, say: ASCII once normalised
+            labels.append(label)
             continue
         try:
-            labels.append("xn--" + mapped.encode("punycode").decode("ascii"))
+            labels.append("xn--" + label.encode("punycode").decode("ascii"))
         except UnicodeError:
             return None
     return ".".join(labels)

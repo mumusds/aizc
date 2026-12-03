@@ -813,6 +813,7 @@ def test_a_retried_or_cancelled_first_job_shows_before_the_worker_runs(saver: Sa
         ("https://faß.example/x", "https://xn--fa-hia.example/x"),  # as a browser reaches it, not fass
         ("https://e.org/s?tag[]=python", "https://e.org/s?tag%5B%5D=python"),  # brackets belong to hosts only
         ("https://docs.example/O'Reilly", "https://docs.example/O'Reilly"),  # an apostrophe in a path
+        ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
     ],
 )
 def test_a_saved_link_is_the_uri_a_browser_opens_and_the_search_gives_back(
@@ -842,3 +843,63 @@ def test_a_website_named_by_the_request_is_a_bookmark(saver: Saver, run_jobs: Ca
     assert saver.rows("SELECT type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [
         ("website", "bookmark")
     ]
+
+
+def test_links_set_apart_by_a_full_width_or_no_break_space_are_items_of_their_own(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    """Any space the command bar reads as one ends a link (R5-01): two links a full-width space divides are two items,
+    and a no-break space between a link and its words leaves the words as the note."""
+    two = saver.save("https://a.example/x\u3000https://b.example/y")
+    one = saver.save("https://c.example/z\u00a0备注")
+    run_jobs()
+    made = {}
+    for receipt in (two, one):
+        items = saver.status(receipt["ingestion_id"])["items"]
+        made[receipt["ingestion_id"]] = [
+            saver.rows("SELECT original_url, user_note FROM resources WHERE id = %s", i["resource_id"])[0]
+            for i in items
+        ]
+    assert made[two["ingestion_id"]] == [("https://a.example/x", ""), ("https://b.example/y", "")]
+    assert made[one["ingestion_id"]] == [("https://c.example/z", "备注")]
+
+
+def test_a_retry_that_fails_again_shows_its_own_code_after_the_job_is_gone(saver: Saver, live_db: LiveDatabase) -> None:
+    """A first job retried after a final failure fails for good again before it makes anything: the items show the
+    new failure's code, not the old one, while the job is there and after it is cleaned away (R5-03)."""
+
+    def admin(job_id: str, action: str) -> None:
+        with saver.db.admin() as su:
+            su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+            su.execute("SELECT * FROM admin_job_action(%s, %s)", (job_id, action))
+
+    def shown() -> tuple[str, list[tuple[str, list[str]]]]:
+        status = saver.status(receipt["ingestion_id"])
+        return status["status"], [(i["status"], i["warnings"]) for i in status["items"]]
+
+    receipt = saver.save(REPO)
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        for code in ("handler_error", "upstream_timeout"):
+            claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+            assert claimed is not None and str(claimed.id) == receipt["job_id"]
+            assert jobs.fail(engine, claimed, code, retryable=False) == "failed"
+            assert shown() == ("failed", [("failed", [code])])
+            if code == "handler_error":
+                admin(receipt["job_id"], "retry")
+    finally:
+        engine.dispose()
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM jobs WHERE id = %s", (receipt["job_id"],))
+    assert shown() == ("failed", [("failed", ["upstream_timeout"])])
+
+
+@pytest.mark.parametrize("text", ["一段笔记 https://e.org/n", "一段没有链接的笔记"])
+def test_a_note_named_by_the_request_without_a_subtype_is_a_snippet(
+    saver: Saver, run_jobs: Callable[[], None], text: str
+) -> None:
+    receipt = saver.save(text, hints={"type_hint": "note"})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == "note"
+    assert saver.rows("SELECT type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [("note", "snippet")]

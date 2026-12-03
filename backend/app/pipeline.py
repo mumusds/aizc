@@ -36,13 +36,16 @@ ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error c
 
 def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
     """The first job failed for good (its retries spent, its last lease lost): the ingestion and its unfinished items
-    say so, with the job's error code, so the receipt stays true after the job is cleaned away (R2-02). An explicit
-    retry (retryJob, not served yet) puts them back to processing when it queues the job again."""
+    say so, with the job's error code, so the receipt stays true after the job is cleaned away (R2-02). A retry the
+    job failed again after, before it ran (its run and its end are one transaction), finds them failed still: they
+    take this failure's code (R5-03). An explicit retry (retryJob, not served yet) puts them back to processing when
+    it queues the job again."""
     ingestion = UUID(str(payload["ingestion_id"]))
     w.execute(
         text(
             """UPDATE ingestion_items SET state = 'failed', error_code = :code
-               WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'processing')"""
+               WHERE workspace_id = :ws AND ingestion_id = :id
+                 AND (state IN ('queued', 'processing') OR (state = 'failed' AND resource_id IS NULL))"""
         ),
         {"ws": ws, "id": ingestion, "code": code},
     )
@@ -58,6 +61,7 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
+DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
 KINDS = {  # classify_url's kind: (type, subtype)
     "project": ("project", None),
     "video": ("website", "video"),
@@ -108,8 +112,9 @@ def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str
         # (a link-only save of a website stays a bookmark: R3-04)
         named = hints["type_hint"]
         kind = (named, hints.get("subtype") or (kind[1] if kind[0] == named else None))
-    if kind[0] == "website" and kind[1] is None:
-        kind = ("website", "bookmark")  # a website is a video or else a bookmark (D07; R4-05)
+    if kind[1] is None and kind[0] in DEFAULT_SUBTYPE:
+        # a website is a video or else a bookmark (R4-05); a note, a memo or else a snippet (R5-04)
+        kind = (kind[0], DEFAULT_SUBTYPE[kind[0]])
     # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
     extra = hints.get("note") or ""
     note = "\n\n".join(part for part in (note, extra) if part)
