@@ -488,8 +488,9 @@ LOOKED_THROUGH = re.compile(r"strpos\(lower\((?:COALESCE\()?[rp]\.(?:title|origi
 
 def test_links_and_notes_are_looked_through_only_for_resources_the_filters_keep(searcher: Searcher) -> None:
     """scope=urls: the filters (here a tag) keep their resources first, and only those resources' titles, links and
-    notes are looked through for the words; the rest of the workspace is not. 2,000 linked resources with notes, 100
-    of them tagged, with fresh statistics, run by the app's own role."""
+    notes are looked through for the words; the rest of the workspace is not. 2,000 linked resources with notes, half
+    of them tagged (enough for the planner to scan them all and filter after), with fresh statistics, run by the app's
+    own role."""
     with searcher.db.admin() as su:
         made_tag = su.execute(
             "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%(ws)s, '计划', '计划') RETURNING id",
