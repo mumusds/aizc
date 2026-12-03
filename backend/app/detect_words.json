@@ -1,0 +1,7 @@
+{
+  "note": "The Chinese keywords the detection rules look for (docs/31 §3, validation/reference_v2.py), by what they name: matching patterns, not interface text. backend/app/detect.py and command-core's detect.ts both read this file; the English keywords are written in the patterns.",
+  "password": ["密码", "口令"],
+  "username": ["账号", "帐号", "用户名"],
+  "username_marked": ["用户"],
+  "key": ["密钥", "令牌"]
+}

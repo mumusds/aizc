@@ -1,0 +1,336 @@
+// What typed text is (docs/31 §3 and §4; decisions D06, D13): sensitive content and the label kept in its place,
+// whether live search may send the text, and the mode Enter will use. Rules only: no model is asked.
+//
+// The API holds the same rules (backend/app/detect.py, from validation/reference_v2.py), and
+// contracts/vectors/secret_detect.json and mode_detect.json check both. Where JavaScript and Python would read a
+// pattern differently, both spell it out the same way:
+// - space is the one set SPACE, in patterns, in trimming and in splitting lines;
+// - letters match in either case for ASCII only, and an IP address's digits are ASCII;
+// - a word character (at a word's edge) is a letter, a number or `_`, as Python's \w;
+// - lengths count characters (code points), not UTF-16 units;
+// - a link's host is read by hand, as Python's urlsplit reads it.
+// A run of space is crossed once by every pattern, so a long paste is looked at in linear time.
+import words from '../../../../backend/app/detect_words.json' with { type: 'json' };
+import enums from '../../../../contracts/enums.json' with { type: 'json' };
+import { COMMANDS, type CommandMode, type CommandId, parseCommand, SPACE, trim } from './commands.ts';
+
+export const SECRET_KINDS = ['api_key', 'private_key', 'credential', 'connection', 'ip', 'email'] as const;
+export type SecretKind = (typeof SECRET_KINDS)[number];
+export type Strength = 'strong' | 'weak';
+export const AUTO_MODES = ['save', 'search', 'ask', 'secret', 'memo'] as const;
+export type AutoMode = (typeof AUTO_MODES)[number];
+
+export interface Secret {
+  short: boolean; // short enough to be looked at (secret_short_max_lines, secret_short_max_chars)
+  kinds: SecretKind[]; // what was found, in the order found
+  strength: Strength | null;
+  label: string; // the text with every sensitive part taken out: kept in clear, searchable
+  fallback_kind: SecretKind | null; // what to call it when the label is empty
+}
+
+export interface Mode {
+  mode: AutoMode | CommandMode;
+  command: CommandId | null;
+  prompt_encrypt: boolean; // a weak signal under "only prompt": the bar asks whether to encrypt
+}
+
+export interface ModeOptions {
+  hasFiles?: boolean;
+  autoEncryptWeak?: 'encrypt' | 'prompt';
+  shortTextEnter?: 'search' | 'memo';
+}
+
+const LIMITS = enums.limits;
+
+const S = `[${SPACE}]`; // one space character
+const NS = `[^${SPACE}]`; // one character that is not space
+// A mark and the space around it, written so that a long run of space is crossed once: "space, an optional mark,
+// space" would try every split of the run when what follows fails (quadratic in the run).
+const MARK = `${S}*(?:([:：=])${S}*)?`;
+const SET = `${S}*[:：=]${S}*`; // a mark that must be there
+const B = '(?<![A-Za-z0-9_])';
+const E = '(?![A-Za-z0-9_])'; // ASCII word edges
+const W = '[\\p{L}\\p{N}_]';
+const WB = `(?<!${W})`;
+const WE = `(?!${W})`; // word edges, a word character being a letter, a number or _
+const ASCII = '[!-~]+';
+
+/**
+ * Words in either case of ASCII letters only. A case-insensitive flag would also let U+017F (long s) be s and
+ * U+212A (Kelvin sign) be k, in Python alone U+0131 (dotless i) be i, and let [!-~] take those letters.
+ */
+function ci(...words: string[]): string {
+  const spelled = words.map((word) =>
+    Array.from(word, (c) => (/^[A-Za-z]$/.test(c) ? `[${c.toLowerCase()}${c.toUpperCase()}]` : c)).join(''),
+  );
+  return `(?:${spelled.join('|')})`;
+}
+
+// The Chinese keywords, by what they name: the API reads the same file (backend/app/detect_words.json).
+type Role = 'password' | 'username' | 'username_marked' | 'key';
+const zh = (...roles: Role[]): string => roles.flatMap((role) => words[role]).join('|');
+
+const API_KEY = `${ci('api')}[_-]?${ci('key')}`;
+const DIGIT = '[0-9]';
+const OCTET = `(?:25[0-5]|2[0-4]${DIGIT}|1?${DIGIT}?${DIGIT})`;
+const IP = `(?<![0-9.])(?:${OCTET}\\.){3}${OCTET}(?::${DIGIT}{1,5})?(?![0-9.])`;
+const URL_SOURCE = `https?://[^${SPACE}<>"']+`;
+const GIT_SCP_SOURCE = `${WB}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?(?=$|[${SPACE},，;；])`;
+const TRAILING_PUNCT = '。，；、,;)）】》>';
+const KNOWN_USERS = `${B}${ci('root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql')}${E}`;
+const PW_KW = `(?:${zh('password')}|${B}${ci('password', 'passwd', 'pwd', 'pass')}${E})`;
+
+const all = (pattern: RegExp, text: string): RegExpExecArray[] => Array.from(text.matchAll(pattern));
+const URL_RE = new RegExp(URL_SOURCE, 'gu');
+const IP_RE = new RegExp(IP, 'gu');
+const IP_WHOLE = new RegExp(`^(?:${IP})$`, 'u');
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gu;
+const PEM_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu;
+const CONN_RE = new RegExp(`${WB}[a-zA-Z][a-zA-Z0-9+.\\-]*://[^${SPACE}/:@]+:[^${SPACE}/@]+@[^${SPACE}/]+${NS}*`, 'gu');
+const KEY_RES = [
+  `${WB}sk-[A-Za-z0-9_\\-]{16,}`,
+  `${WB}gh[pousr]_[A-Za-z0-9]{20,}`,
+  `${WB}github_pat_[A-Za-z0-9_]{20,}`,
+  `${WB}AKIA[0-9A-Z]{16}${WE}`,
+  `${WB}xox[baprs]-[A-Za-z0-9\\-]{10,}`,
+  `(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')}|${zh('key')})` +
+    `${SET}[!-~]{8,}`,
+].map((source) => new RegExp(source, 'gu'));
+// A user name: after a strong keyword it may follow directly; "user" and "login" are common words, so they need a mark.
+const USERNAME_RE = new RegExp(
+  `(?:(?:${zh('username')}|${B}${ci('username')}${E})${MARK}` +
+    `|(?:${zh('username_marked')}|${B}${ci('user', 'login')}${E})${SET})(${ASCII})`,
+  'gu',
+);
+const CREDENTIAL_RE = new RegExp(`${PW_KW}${MARK}(${ASCII})`, 'gu');
+const NEXT_TOKEN_RE = new RegExp(`${S}+(${ASCII})`, 'uy');
+const KNOWN_USER_TOKEN_RE = new RegExp(`${KNOWN_USERS}${S}+(${ASCII})`, 'gu');
+const KNOWN_USER_RE = new RegExp(KNOWN_USERS, 'gu');
+const FALLBACK_ORDER: readonly SecretKind[] = ['private_key', 'api_key', 'connection', 'credential', 'ip', 'email'];
+export const LABEL_MAX_CHARS = 200; // OpenAPI VaultItemWrite.label's maxLength, in characters
+const LABEL_NOISE = new RegExp(
+  `(?:${zh('password', 'username')}|${B}${ci('password', 'passwd', 'pwd', 'pass', 'username')}${E})${S}*[:：=]?`,
+  'gu',
+);
+const SPACES_RE = new RegExp(`${S}+`, 'gu');
+const LABEL_EDGES = new Set(' ,，;；:：-—|/');
+// Where lines break: Python's str.splitlines, written out (\r\n, then each single breaker).
+const LINE_BREAK = new RegExp(
+  `\r\n|[${String.fromCodePoint(0x0a, 0x0d, 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029)}]`,
+  'u',
+);
+const STRONG: ReadonlySet<SecretKind> = new Set(['api_key', 'private_key', 'connection', 'credential']);
+const PRE_TRIGGER = new RegExp(
+  `(?:^|[${SPACE}:：=,，])` +
+    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|${API_KEY})` +
+    `(?![A-Za-z0-9_])${MARK}[!-~]` +
+    `|(?:${zh('username', 'password', 'key')})${MARK}[!-~]`,
+  'u',
+);
+const HAS_URL = new RegExp(URL_SOURCE, 'u');
+const HAS_GIT_SCP = new RegExp(GIT_SCP_SOURCE, 'u');
+
+/** The lines that hold something other than space. */
+export function lines(text: string): string[] {
+  return text.split(LINE_BREAK).filter((line) => trim(line) !== '');
+}
+
+/** Whether the text has more characters (code points, as Python counts) than the limit. */
+function longerThan(text: string, limit: number): boolean {
+  if (text.length <= limit) return false;
+  if (text.length > 2 * limit) return true; // a character is one or two UTF-16 units
+  return Array.from(text).length > limit;
+}
+
+function stripEdges(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && LABEL_EDGES.has(text.charAt(start))) start += 1;
+  while (end > start && LABEL_EDGES.has(text.charAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+}
+
+/**
+ * A link's host as Python's urlsplit(url).hostname reads it, so the API reads it alike (a browser's URL would turn a
+ * host into punycode, and refuse some links): after `//` and before the path, query or fragment; after the last `@`;
+ * inside brackets after the first `[`, or else before the first `:`; lower-cased, but not a zone after `%`.
+ */
+export function hostOf(url: string): string {
+  const scheme = url.indexOf('://');
+  const netloc = (scheme < 0 ? url : url.slice(scheme + 3)).split(/[/?#]/u, 1)[0] ?? '';
+  const info = netloc.slice(netloc.lastIndexOf('@') + 1);
+  const bracket = info.indexOf('[');
+  let host: string;
+  if (bracket >= 0) {
+    const inside = info.slice(bracket + 1);
+    const close = inside.indexOf(']');
+    host = close < 0 ? inside : inside.slice(0, close);
+  } else {
+    const colon = info.indexOf(':');
+    host = colon < 0 ? info : info.slice(0, colon);
+  }
+  const percent = host.indexOf('%');
+  return percent < 0 ? host.toLowerCase() : host.slice(0, percent).toLowerCase() + host.slice(percent);
+}
+
+/**
+ * The text with every span written over by space, made in one pass (a copy per span would be quadratic in the number
+ * of private-key blocks).
+ */
+function blanked(text: string, spans: readonly [number, number][]): string {
+  let out = '';
+  let at = 0;
+  for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+    const from = Math.max(start, at);
+    if (end > from) {
+      out += text.slice(at, from) + ' '.repeat(end - from);
+      at = end;
+    }
+  }
+  return out + text.slice(at);
+}
+
+/** Likely a password: printable ASCII, six or more, of two kinds of character at least, or digits only. */
+function passwordLike(token: string): boolean {
+  if (token.length < 6 || !/^[!-~]+$/u.test(token)) return false;
+  const kinds = [/[A-Za-z]/u, /[0-9]/u, /[^A-Za-z0-9]/u].filter((pattern) => pattern.test(token)).length;
+  return kinds >= 2 || /^[0-9]+$/u.test(token);
+}
+
+const span = (found: RegExpExecArray, offset = 0): [number, number] => [
+  offset + found.index,
+  offset + found.index + found[0].length,
+];
+
+/** Whether the text holds something sensitive, how strongly, of which kinds, and the label made from the rest. */
+export function detectSecret(text: string): Secret {
+  const none = (short: boolean): Secret => ({ short, kinds: [], strength: null, label: '', fallback_kind: null });
+  const spans: [number, number][] = [];
+  const kinds: SecretKind[] = [];
+  const hit = (kind: SecretKind, start: number, end: number) => {
+    spans.push([start, end]);
+    if (!kinds.includes(kind)) kinds.push(kind);
+  };
+
+  for (const found of all(PEM_RE, text)) hit('private_key', ...span(found));
+  const residual = text.replace(PEM_RE, ' ');
+  const short =
+    lines(residual).length <= LIMITS.secret_short_max_lines &&
+    !longerThan(trim(residual), LIMITS.secret_short_max_chars);
+  if (!short) return none(false);
+
+  let work = blanked(text, spans);
+  for (const found of all(CONN_RE, work)) hit('connection', ...span(found));
+  work = blanked(work, spans);
+  for (const pattern of KEY_RES) {
+    const keys = all(pattern, work).map((found) => span(found));
+    for (const [start, end] of keys) hit('api_key', start, end);
+    work = blanked(work, keys); // what one pattern found, the next does not see
+  }
+
+  // Links: their host kept for the label, then taken out of the text, so a path's user or login is no keyword.
+  const urls = all(URL_RE, work).map((found) => {
+    let url = found[0];
+    while (url !== '' && TRAILING_PUNCT.includes(url.charAt(url.length - 1))) url = url.slice(0, -1);
+    return { start: found.index, end: found.index + found[0].length, url };
+  });
+  const hosts: string[] = [];
+  for (const { start, end, url } of urls) {
+    const host = hostOf(url);
+    hosts.push(IP_WHOLE.test(host) ? '' : host);
+    for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start));
+  }
+  work = blanked(
+    work,
+    urls.map(({ start, end }) => [start, end]),
+  );
+
+  for (const found of all(CREDENTIAL_RE, work)) {
+    const token = found[2] ?? '';
+    if ((found[1] && token.length >= 4) || passwordLike(token)) hit('credential', ...span(found));
+  }
+  const usernames = all(USERNAME_RE, work);
+  for (const found of usernames) {
+    NEXT_TOKEN_RE.lastIndex = found.index + found[0].length;
+    const after = NEXT_TOKEN_RE.exec(work);
+    if (after && passwordLike(after[1] ?? '')) hit('credential', found.index, NEXT_TOKEN_RE.lastIndex);
+  }
+  for (const found of all(KNOWN_USER_TOKEN_RE, work)) {
+    if (passwordLike(found[1] ?? '')) hit('credential', ...span(found));
+  }
+  if (urls.length && usernames.length) for (const found of usernames) hit('credential', ...span(found));
+  if (kinds.includes('credential')) {
+    // A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
+    for (const found of usernames) spans.push(span(found));
+    for (const found of all(KNOWN_USER_RE, work)) spans.push(span(found));
+  }
+  work = blanked(work, spans);
+
+  for (const found of all(IP_RE, work)) hit('ip', ...span(found));
+  for (const found of all(EMAIL_RE, work)) {
+    const end = found.index + found[0].length;
+    if (found[0].split('@', 1)[0] === 'git' && work.charAt(end) === ':') continue; // git@host:owner/repo: a repository
+    hit('email', found.index, end);
+  }
+
+  const strength: Strength | null = kinds.some((kind) => STRONG.has(kind)) ? 'strong' : kinds.length ? 'weak' : null;
+  if (strength === null) return none(true);
+
+  // The label: sensitive parts blanked, each link replaced by its host, the rest kept.
+  const base = blanked(text, spans);
+  let kept = '';
+  let at = 0;
+  urls.forEach(({ start, end }, i) => {
+    kept += `${base.slice(at, start)} ${hosts[i] ?? ''} `;
+    at = end;
+  });
+  kept += base.slice(at);
+  let label = stripEdges(kept.replace(LABEL_NOISE, ' ').replace(SPACES_RE, ' '));
+  if (longerThan(label, LABEL_MAX_CHARS))
+    label =
+      Array.from(label)
+        .slice(0, LABEL_MAX_CHARS - 1)
+        .join('') + '…';
+  const fallback = FALLBACK_ORDER.find((kind) => kinds.includes(kind)) ?? null;
+  return { short: true, kinds, strength, label, fallback_kind: fallback };
+}
+
+/**
+ * Live search sends the text to the server: not when it holds something sensitive, nor when a credential looks about
+ * to be typed, nor under /encrypt (D13).
+ */
+export function liveSearchAllowed(text: string, command: CommandId | null = null): boolean {
+  if (command === 'encrypt') return false;
+  if (detectSecret(text).strength !== null) return false;
+  return !PRE_TRIGGER.test(text.replace(URL_RE, ' '));
+}
+
+export function hasLink(text: string): boolean {
+  return HAS_URL.test(text) || HAS_GIT_SCP.test(text);
+}
+
+/**
+ * The mode Enter will use (D06): a command decides; otherwise encrypt, save, ask, save, and search (or memo, when the
+ * user set short_text_enter to memo), the first that applies.
+ */
+export function detectMode(text: string, options: ModeOptions = {}): Mode {
+  const { hasFiles = false, autoEncryptWeak = 'encrypt', shortTextEnter = 'search' } = options;
+  const parsed = parseCommand(text);
+  if (parsed.command) {
+    const command = COMMANDS.find((c) => c.id === parsed.command);
+    if (command) return { mode: command.mode, command: command.id, prompt_encrypt: false };
+  }
+  const secret = detectSecret(text);
+  if (secret.strength === 'strong' || (secret.strength === 'weak' && autoEncryptWeak === 'encrypt')) {
+    return { mode: 'secret', command: null, prompt_encrypt: false };
+  }
+  const prompt = secret.strength === 'weak';
+  const stripped = trim(text);
+  const count = lines(stripped).length;
+  let mode: AutoMode;
+  if (hasFiles || hasLink(stripped)) mode = 'save';
+  else if (count <= 1 && (stripped.endsWith('?') || stripped.endsWith('？'))) mode = 'ask';
+  else if (count > 1 || longerThan(stripped, LIMITS.short_text_max_chars)) mode = 'save';
+  else mode = shortTextEnter === 'memo' ? 'memo' : 'search';
+  return { mode, command: null, prompt_encrypt: prompt };
+}

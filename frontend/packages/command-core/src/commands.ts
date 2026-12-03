@@ -70,7 +70,7 @@ export function exactCommand(word: string): Command | undefined {
 // What separates the command word from the rest, and what is trimmed from the rest: one set, the same as the API's
 // (backend/app/commands.py). The registry's pattern says \s, which JavaScript and Python read differently (U+FEFF is
 // space to JavaScript only, U+0085 to Python only), so both read it as this set: the union.
-const SPACE = String.fromCodePoint(
+export const SPACE = String.fromCodePoint(
   ...[0x09, 0x0a, 0x0b, 0x0c, 0x0d], // tab, line feed, vertical tab, form feed, carriage return
   ...[0x1c, 0x1d, 0x1e, 0x1f], // the four information separators: space to Python
   0x20,
@@ -99,7 +99,7 @@ const PATTERN = new RegExp(spacesAsOneSet(REGISTRY.parse.pattern));
 const SPACES = new Set(SPACE);
 
 /** The text without SPACE at either end: one scan in from each end (a pattern for the end can take quadratic time). */
-function trim(text: string): string {
+export function trim(text: string): string {
   let start = 0;
   let end = text.length;
   while (start < end && SPACES.has(text.charAt(start))) start += 1;
