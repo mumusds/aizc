@@ -720,12 +720,17 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - `createIngestion` 收下 `generated_content`（OpenAPI 已要求它配 `source_kind=ai_generated`）。T001 现在按字段拒收它，T015 接上：
   - 一次存入只有一项，没有链接；请求里的 `input_text`（可以没有）原样存为这次存入来源的原始输入（`resource_sources.raw_input`），不另拆出链接项。
   - Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为 AI 生成内容的原件，M1 不复制到别处。
-  - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`user_note` 为空，`processing_state` 为 `partial`（正文版本还没有）。
+  - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`processing_state` 为 `partial`（正文版本还没有）。`user_note` 是请求的 `hints.note`（结构化提示是调用方的明确意图，docs/07 第 2 节），没有时为空。
   - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
   - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
-- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算）。有一个不是，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
-- 关系：资源建好时，为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
-- AI 策略：生成的文章不比它引用的任何资源宽。它的 `ai_policy` 先取请求的 `options.ai_policy`（默认 `inherit`）；引用的资源里只要有一个的有效策略比这篇文章的有效策略严，就把文章的 `ai_policy` 写成那些资源有效策略里最严的一个，并且是显式的值，不再随偏好变化。有效策略按 `app.ai.policy` 的规则算（ADR-028）。
+- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算）。
+  - 这个检查排在幂等判定之后（docs/07 第 2 节、J07）：同键同载荷在保留期内照样返回原收据，同键不同载荷照样 409；只有首次提交才检查归属，引用的资源后来被永久删除，原样重发仍得到原收据。
+  - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
+- 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
+  - 202 之后、worker 建文之前有引用的资源被永久删除：这一项失败（`failed`，错误码同其他做不成的项），文章与关系都不写，原件与收据留着。
+- AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`，任何模型都不读它，直到使用者在这个资源上明确改它（资源的编辑接口）。
+  - 这样它的模型权限不比任何一个来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
+  - 没有引用资源的生成文章，`ai_policy` 取请求的 `options.ai_policy`（默认 `inherit`），与手动存入相同。
 - 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。
 - 两份目录各加 30 个键，放在 `settings.pref.weak_encrypt.prompt` 之后。前 24 个是访问令牌一块，取原型原句的有 21 个：
   - `settings.section.tokens`：访问令牌 / Access tokens；
@@ -749,10 +754,14 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
   权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
 
-**代价。** M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。引用私人资源的文章被写成显式的私人策略，以后偏好放宽也不会跟着放宽。两份目录各多 30 个键。
+**代价。**
+- M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。那两个任务要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交。
+- 引用了资源的生成文章默认不交给任何模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。
+- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录：永久删除的流程（T031）要一并清掉存入记录里的原件，同时保留幂等保留期内重放要用的收据与哈希。
+- 两份目录各多 30 个键。
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查、`derived_from` 关系、策略与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
