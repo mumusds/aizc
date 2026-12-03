@@ -10,6 +10,8 @@ import json
 import os
 import re
 import secrets
+import signal
+import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -134,12 +136,27 @@ def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str,
 
 
 @contextmanager
+def _signals_wait() -> Iterator[None]:
+    """SIGTERM and SIGINT wait (are taken once this ends), so a stop cannot fall between making something and noting
+    that it was made. On the main thread only, where Python takes signals."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+@contextmanager
 def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
-    """A new database and its two roles, dropped at the end however it ends, from before CREATE DATABASE on (a stop
-    right after it drops it too); a name the server says is taken is another's, and nothing of it is dropped.
-    `drop_within`: the drop ends within that many seconds, or fails (the end-to-end API, which Playwright gives a grace
-    to stop in): its connecting and each statement get a quarter, and a server that stops answering cannot keep it
-    past the end. A drop that fails says what may be left."""
+    """A new database and its two roles, dropped at the end however it ends: only what this call made (a name already
+    taken is another's), each noted as made in the same breath as it is made (a stop signal waits through the two),
+    and what may have been made without an answer is named rather than dropped. `drop_within`: the drop ends within
+    that many seconds, or fails (the end-to-end API, which Playwright gives a grace to stop in): connecting and each
+    statement get a quarter, and a server that stops answering cannot keep it past the end. A drop that fails says
+    what may be left."""
     base = os.environ.get("TECHVAULT_TEST_DATABASE_URL")
     if not base:
         pytest.fail("TECHVAULT_TEST_DATABASE_URL is not set; live tests need PostgreSQL 17 (see database/README.md)")
@@ -157,14 +174,17 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
             "options": f"-c statement_timeout={int(drop_within * 1000 / 4)}",
         }
     )
-    ours = {"database": True, "roles": True}  # until the server says a name was taken
+    made = {"database": False, "roles": False}
+    unsure: list[str] = []  # asked for, with no answer: it may exist, and may be another's
     try:
-        try:
-            with psycopg.connect(base, autocommit=True) as su:
-                su.execute(f"CREATE DATABASE {name}")
-        except psycopg.errors.DuplicateDatabase:
-            ours["database"] = ours["roles"] = False
-            raise
+        with _signals_wait():
+            try:
+                with psycopg.connect(base, autocommit=True, connect_timeout=bounds.get("connect_timeout", 0)) as su:
+                    su.execute(f"CREATE DATABASE {name}")
+                made["database"] = True
+            except psycopg.OperationalError:
+                unsure.append(f"database {name}")
+                raise
         db = LiveDatabase(
             name=name,
             admin_url=_url(base, dbname=name),
@@ -174,11 +194,13 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
             app_url=_url(base, dbname=name, user=app, password=app_password),
         )
         with db.admin() as su:
-            try:
-                su.execute(before)  # roles, database owner, connect and schema usage
-            except psycopg.errors.DuplicateObject:
-                ours["roles"] = False
-                raise
+            with _signals_wait():
+                try:
+                    su.execute(before)  # roles, database owner, connect and schema usage (one statement, all or none)
+                    made["roles"] = True
+                except psycopg.OperationalError:
+                    unsure.append(f"roles {app} and {migrator}")
+                    raise
             su.execute("CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;")
         migrate.upgrade(db.migrator_url)
         with db.admin() as su:
@@ -189,13 +211,15 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
 
         def drop() -> None:
             with psycopg.connect(base, autocommit=True, **bounds) as su:
-                if ours["database"]:
+                if made["database"]:
                     su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-                if ours["roles"]:
+                if made["roles"]:
                     su.execute(f"DROP ROLE IF EXISTS {app}")
                     su.execute(f"DROP ROLE IF EXISTS {migrator}")
 
-        if ours["database"] or ours["roles"]:
+        if unsure:
+            print(f"made without an answer, so not dropped: {' and '.join(unsure)} may be left", file=sys.stderr)
+        if made["database"] or made["roles"]:
             failed: list[BaseException] = []
             if drop_within is None:
                 try:

@@ -1,12 +1,14 @@
 """build_database (tests/conftest.py), which the live tests and the end-to-end API stand on: its database and roles are
 dropped however it ends, a failure before the database is handed over included; a name already taken is another's and
-stays; and a drop held up, or one the server stops answering, ends within its bound, saying what may be left."""
+stays, even when a stop comes before CREATE DATABASE; and a drop held up, or one the server stops answering, ends
+within its bound, saying what may be left."""
 
 import os
 import socket
 import threading
 import time
 import uuid
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
@@ -77,15 +79,50 @@ def test_a_name_already_taken_is_another_s_and_stays(monkeypatch: pytest.MonkeyP
             su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
 
-class Mute:
-    """A TCP relay to the database that passes everything until a client sends a DROP DATABASE, then nothing more on
-    any connection (the server, as the client sees it, stops answering) until `speak` is set."""
+def test_a_stop_before_create_database_with_the_name_taken_drops_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    taken = uuid.uuid4()
+    name = f"tvtest_{taken.hex[:10]}"
+    real = psycopg.connect
+    with real(os.environ["TECHVAULT_TEST_DATABASE_URL"], autocommit=True) as su:
+        su.execute(f"CREATE DATABASE {name}")  # another run's, as far as build_database can tell
+    calls: list[object] = []
 
-    def __init__(self, target: tuple[str, int]) -> None:
-        self.target, self.mute, self.speak = target, threading.Event(), threading.Event()
+    def stopped_first(*args: Any, **kwargs: Any) -> psycopg.Connection[Any]:
+        calls.append(args)
+        if len(calls) == 1:
+            raise SystemExit(0)  # a stop while connecting to make the database: CREATE DATABASE was never sent
+        return real(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(uuid, "uuid4", lambda: taken)
+        monkeypatch.setattr(psycopg, "connect", stopped_first)
+        with pytest.raises(SystemExit), build_database(drop_within=8):
+            pytest.fail("handed over")
+        monkeypatch.undo()
+        assert _left(name, ())[0] == [name]  # not this call's to drop
+    finally:
+        with real(os.environ["TECHVAULT_TEST_DATABASE_URL"], autocommit=True) as su:
+            su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+class Relay:
+    """A TCP relay to the database (TLS or not: it reads nothing) that can stop passing bytes on every connection. It
+    passes them again once `speak` is set, or by itself `limit` seconds after it stopped, whatever the code under test
+    does: a test of a wait's end does not wait without end when that code does."""
+
+    def __init__(self, target: tuple[str, int], limit: float) -> None:
+        self.target, self.limit, self.speak = target, limit, threading.Event()
+        self.quiet_since: float | None = None
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
+
+    def stop_passing(self) -> None:
+        self.quiet_since = time.monotonic()
+
+    def _quiet(self) -> bool:
+        since = self.quiet_since
+        return since is not None and not self.speak.is_set() and time.monotonic() - since < self.limit
 
     def _accept(self) -> None:
         while True:
@@ -94,15 +131,13 @@ class Mute:
             except OSError:
                 return
             upstream = socket.create_connection(self.target)
-            threading.Thread(target=self._pipe, args=(client, upstream, True), daemon=True).start()
-            threading.Thread(target=self._pipe, args=(upstream, client, False), daemon=True).start()
+            for source, sink in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
 
-    def _pipe(self, source: socket.socket, sink: socket.socket, from_client: bool) -> None:
+    def _pipe(self, source: socket.socket, sink: socket.socket) -> None:
         try:
             while data := source.recv(65536):
-                if from_client and b"DROP DATABASE" in data:
-                    self.mute.set()
-                while self.mute.is_set() and not self.speak.is_set():
+                while self._quiet():
                     time.sleep(0.05)
                 sink.sendall(data)
         except OSError:
@@ -113,25 +148,54 @@ class Mute:
 
 
 def test_a_drop_the_server_stops_answering_ends_within_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    parts = urlsplit(os.environ["TECHVAULT_TEST_DATABASE_URL"])
-    relay = Mute((parts.hostname or "127.0.0.1", parts.port or 5432))
+    base = os.environ["TECHVAULT_TEST_DATABASE_URL"]
+    parts = urlsplit(base)
+    relay = Relay((parts.hostname or "127.0.0.1", parts.port or 5432), limit=15)  # well past the bound below
     credentials = parts.netloc.rsplit("@", 1)[0] + "@" if "@" in parts.netloc else ""
     monkeypatch.setenv(
         "TECHVAULT_TEST_DATABASE_URL", urlunsplit(parts._replace(netloc=f"{credentials}127.0.0.1:{relay.port}"))
     )
+    blocker = psycopg.connect(base)  # straight to the server; its transaction stays open
+    watcher = psycopg.connect(base, autocommit=True)
     names: tuple[str, str, str] | None = None
+    muted: list[float] = []
+
+    def mute_once_it_waits(name: str) -> None:
+        """The drop's DROP DATABASE waits for the blocker's lock: it has reached the server. The relay stops passing
+        anything, then the lock goes, so the server answers into the relay and no further."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not muted:
+            waits = watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE %s",
+                (f"DROP DATABASE IF EXISTS {name}%",),
+            ).fetchone()
+            if waits and waits[0]:
+                relay.stop_passing()
+                muted.append(time.monotonic())
+            else:
+                time.sleep(0.02)
+        blocker.rollback()
+
+    helper: threading.Thread | None = None
     try:
-        with pytest.raises(RuntimeError) as failed, build_database(drop_within=4) as db:
+        with pytest.raises(RuntimeError) as failed, build_database(drop_within=8) as db:
             names = (db.name, db.app_role, db.migrator)
+            blocker.execute(f"COMMENT ON DATABASE {db.name} IS 'held'")  # the drop's DROP DATABASE waits for this
+            helper = threading.Thread(target=mute_once_it_waits, args=(db.name,), daemon=True)
+            helper.start()
             started = time.monotonic()
         took = time.monotonic() - started
         assert names is not None
-        assert relay.mute.is_set()  # the DROP was sent, and nothing came back
-        assert 4 <= took < 5, took  # the bound, on this side: no answer is waited for past it
-        assert "did not end within 4" in str(failed.value)
+        assert muted  # the DROP reached the server, and its answer did not come back
+        assert 8 <= took < 9.5, took  # the bound, on this side: no answer is waited for past it
+        assert "did not end within 8" in str(failed.value)
         assert all(part in str(failed.value) for part in names)
     finally:
-        relay.speak.set()  # the DROP goes through now, and the rest of it
+        relay.speak.set()  # the answer goes through now, and the rest of the drop after it
+        if helper:
+            helper.join(10)
+        blocker.close()
+        watcher.close()
         monkeypatch.undo()  # the server itself again, for what is looked at below
         if names:
             deadline = time.monotonic() + 10

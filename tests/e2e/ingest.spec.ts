@@ -271,10 +271,12 @@ for (const [locale, name] of [
       const held = new Promise<void>((resolve) => (release = resolve));
       let written: (status: number) => void = () => {};
       const answered = new Promise<number>((resolve) => (written = resolve));
+      let atRelease: string[] | null = null; // what the page had shown when the answer was let go
       await page.route(`**${SAVES}`, async (route) => {
         const response = await route.fetch();
         written(response.status());
         await held;
+        atRelease = await page.evaluate(() => [...(window as unknown as { seen: string[] }).seen]);
         await route.fulfill({ response });
       });
       await field.fill('https://e.org/slow');
@@ -312,6 +314,7 @@ for (const [locale, name] of [
       });
       release();
       await expect(receipts.locator('.row').first().locator('.row__sub')).toHaveText(text('receipt.saved_processing'));
+      expect(atRelease).toEqual([]); // up to the very moment the answer was let go
       expect(await seen()).toContain(text('receipt.saved_processing')); // and the record does see it, once it is so
       await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
         timeout: WORKER_MS,
