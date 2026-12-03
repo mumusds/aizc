@@ -1172,6 +1172,42 @@ test('a draft put back and then replaced in the emptied bar by another is offere
   assert.equal(page.bar()?.value, first, 'all of the first back in the empty bar, not the second saved anew');
 });
 
+test('a draft put back, then emptied or edited, and something else saved is offered again by its receipt', async (t) => {
+  const page = await home(t, {
+    post: (_, n) => (n === 1 ? json(413, { error: { code: 'payload_too_large' } }) : json(202, RECEIPT)),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'refused, back in the empty bar');
+  await page.type('https://e.org/a 改过了');
+  await page.enter(); // saved: not the draft as it was put back
+  assert.equal(page.posts.length, 2);
+  assert.equal(page.button(zh['receipt.restore'])?.disabled, false, 'the draft offered again by its receipt');
+});
+
+test('a draft put back and emptied, then another taking the bar as its session ends: both come back', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(413, { error: { code: 'payload_too_large' } }),
+  });
+  await page.type('https://e.org/b');
+  await page.enter(); // on its way
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'refused, back in the empty bar');
+  await page.type(''); // emptied by hand
+  await act(async () => late(json(401, { error: { code: 'not_authenticated' } })));
+  await settle(); // the session ends
+  await page.signIn(); // the same user again
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'the one emptied by hand, back in the empty bar');
+  assert.ok(page.button(zh['receipt.restore']), 'the one refused for its session, offered by its receipt');
+});
+
 test('a draft of spaces and line breaks is a draft: a refused input does not overwrite it', async (t) => {
   let answer: (response: Response) => void = () => {};
   const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });

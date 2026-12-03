@@ -113,22 +113,22 @@ export function App() {
     });
     return () => setDropBar(null);
   }, []);
-  // The receipt whose draft was put back into the bar: the bar is not kept across pages, so leaving the page its
-  // receipt offers the draft again (nothing of it is lost, edited or not), unless it was saved anew from the bar. The
-  // same when another draft takes the emptied bar: the one before is offered again by its receipt.
-  const fromReceipt = useRef<number | null>(null);
+  // The receipt whose draft was put back into the bar. Its receipt offers the draft again (nothing of it is lost) once
+  // the draft leaves the bar any way but saved anew as it was: the page goes (the bar is not kept across pages), another
+  // draft takes the emptied bar, or something else is saved from it.
+  const fromReceipt = useRef<{ id: number; text: string } | null>(null);
   const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
     barNow.current = { typed: receipt.draft.text, files: 0 };
-    if (fromReceipt.current !== null) reopen(fromReceipt.current);
-    fromReceipt.current = receipt.id;
+    if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
+    fromReceipt.current = { id: receipt.id, text: receipt.draft.text };
     setTyped(receipt.draft.text);
     setForced(receipt.draft.forced);
     return true;
   });
   useEffect(
     () => () => {
-      if (fromReceipt.current !== null) reopen(fromReceipt.current);
+      if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
     },
     [],
   );
@@ -235,6 +235,7 @@ export function App() {
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
     };
     barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
+    if (fromReceipt.current !== null && fromReceipt.current.text !== value) reopen(fromReceipt.current.id);
     fromReceipt.current = null;
     setTyped('');
     setForced(null);
