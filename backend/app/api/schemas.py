@@ -5,7 +5,7 @@ validate every response body against the contract.
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
@@ -304,17 +304,32 @@ def _saved_only() -> list[LibraryState]:
     return ["saved"]  # deleted is never searched; discovered and archived only when asked for (docs/13 §3)
 
 
-# OpenAPI's date-time is RFC 3339's: a string with a time zone. Pydantic alone would also take a number (Unix time).
-RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})")
+# OpenAPI's date-time is RFC 3339's: a string with a time zone (Pydantic alone would also take a number, Unix time).
+# It stays the string the caller sent, so it is echoed as sent; the search compares with moment_ceiling's instant.
+RFC3339 = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})"
+)
 
 
-def _rfc3339(value: object) -> object:
-    if not isinstance(value, str) or not RFC3339.fullmatch(value):
+def moment_ceiling(value: str) -> datetime:
+    """The instant, rounded up to the microsecond PostgreSQL keeps: a bound of 12:00:00.0000001 is after 12:00:00, so
+    created_after leaves out what was made at 12:00:00 and created_before keeps it, as they would at full precision."""
+    found = RFC3339.fullmatch(value)
+    if not found:
         raise ValueError("an RFC 3339 date-time is required")
+    base, fraction, zone = found.groups()
+    moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + ("+00:00" if zone in "Zz" else zone))
+    digits = (fraction or ".")[1:]
+    micro = int((digits + "000000")[:6]) + (1 if digits[6:].strip("0") else 0)
+    return moment + timedelta(microseconds=micro)
+
+
+def _rfc3339(value: str) -> str:
+    moment_ceiling(value)  # well formed, and a moment that exists
     return value
 
 
-DateTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339)]
+DateTime = Annotated[str, Field(json_schema_extra={"format": "date-time"}), AfterValidator(_rfc3339)]
 # OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
 UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
 

@@ -54,7 +54,13 @@ HOST = (
 
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
-WORDS = "SELECT lower(w.word) AS word, w.i FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, i)"
+# The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order.
+WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i
+           FROM (SELECT lower(w.word) AS word, min(w.n) AS first
+                 FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
+COUNT = "(SELECT count(*) FROM words)"
+# A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
+LINKED = r"~ '^[A-Za-z][A-Za-z0-9+.-]*:\S+$'"
 
 
 def _found_in(column: str) -> str:
@@ -180,10 +186,10 @@ def _filters(given: schemas.SearchFilters) -> tuple[list[str], dict[str, Any]]:
         params["category_ids"] = given.category_ids
     if "created_after" in f:
         conditions.append("r.created_at >= :created_after")
-        params["created_after"] = given.created_after
+        params["created_after"] = schemas.moment_ceiling(given.created_after)
     if "created_before" in f:
         conditions.append("r.created_at < :created_before")
-        params["created_before"] = given.created_before
+        params["created_before"] = schemas.moment_ceiling(given.created_before)
     if "read_later" in f:
         conditions.append(
             "r.read_later_at IS NOT NULL AND r.read_later_done_at IS NULL"
@@ -228,10 +234,20 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
         # The sources of the permitted resources that are no secret, read once and kept: the words each holds, and
         # its snippet's window, are worked out on these rows only (in the select list, after the join), and both
         # the ranking and the page's snippets take them from here.
+        # Each source's text is lower-cased once and each word looked for once; the words it holds and its first
+        # word's place both come from those places.
         sourced = f"""matched AS MATERIALIZED (
-              SELECT s.resource_id, s.captured_at, s.id, {_found_in("s.raw_input")} AS found,
-                     {_excerpt("s.raw_input", "raw_input")}
-              FROM resource_sources s JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
+              SELECT s.resource_id, s.captured_at, s.id, h.found, h.at IS NOT NULL AS raw_input_seen,
+                     substring(s.raw_input from greatest(coalesce(h.at, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})
+                       AS raw_input_excerpt
+              FROM resource_sources s
+              JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
+              CROSS JOIN LATERAL (SELECT lower(s.raw_input) AS lowered OFFSET 0) l
+              CROSS JOIN LATERAL (
+                SELECT coalesce(array_agg(x.i) FILTER (WHERE x.at > 0), '{{}}') AS found,
+                       min(x.at) FILTER (WHERE x.at > 0) AS at
+                FROM (SELECT words.i, strpos(l.lowered, words.word) AS at FROM words) x
+              ) h
               WHERE s.workspace_id = :ws
             ),
             sourced AS (
@@ -259,15 +275,16 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
             ),
             ranked AS (
               SELECT *, cardinality(title_found) AS title_hits, {hits},
-                     ({weight})::float8 / (:count * ({TITLE_WEIGHT} + {len(fields)})) AS rank_score
+                     ({weight})::float8 / ({COUNT} * ({TITLE_WEIGHT} + {len(fields)})) AS rank_score
               FROM placed
-              WHERE (SELECT count(DISTINCT i) FROM unnest({every}) i) = :count
+              WHERE (SELECT count(DISTINCT i) FROM unnest({every}) i) = {COUNT}
             ),
             page AS (SELECT * FROM ranked {later} ORDER BY {order} LIMIT :limit),
             w AS ({WINDOWS[scope]})
             SELECT page.id, page.type, page.subtype, page.title, page.current_version_id, page.created_at,
                    page.project, page.stars, page.rank_score, page.title_hits, {shown},
-                   CASE WHEN page.type = 'secret' THEN NULL ELSE page.original_url END AS original_url
+                   CASE WHEN page.type <> 'secret' AND page.original_url {LINKED} THEN page.original_url END
+                     AS original_url
             FROM page LEFT JOIN w ON w.id = page.id
             ORDER BY {order}"""  # noqa: S608  # only the constants above are put in
     )
@@ -333,7 +350,7 @@ def search(
     after = _after(body.cursor, keys, binding) if body.cursor is not None else {}
     if body.scope == "urls":
         # /网址 looks among saved links (contracts/commands.json); a secret's link is not shown, so it is not one.
-        conditions.append("r.original_url IS NOT NULL AND r.type <> 'secret'")
+        conditions.append(f"r.original_url {LINKED} AND r.type <> 'secret'")
     # PostgreSQL text cannot hold U+0000: a word holding it is in no text, and a filter value holding it matches none.
     hopeless = any("\x00" in word for word in found) or any(
         values == [] for values in (params.get("languages"), params.get("domains")) if values is not None
@@ -349,7 +366,6 @@ def search(
                 **after,
                 "ws": ctx.principal.workspace_id,
                 "words": found,
-                "count": len(found),
                 "limit": body.limit + 1,
             },
         ).all()

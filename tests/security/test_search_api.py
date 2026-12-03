@@ -519,3 +519,33 @@ def test_ids_in_filters_are_hyphenated_uuids(searcher: Searcher, field: str, val
     refused = searcher.search("x", 422, filters={field: [value]})
     assert refused["error"]["code"] == "invalid_request"
     assert searcher.search("x", filters={field: ["01234567-89AB-CDEF-0123-456789ABCDEF"]})["results"] == []
+
+
+def test_words_are_one_however_their_case_so_the_ranking_does_not_change_with_it(searcher: Searcher) -> None:
+    go_title = searcher.seed("go 入门", raw_input="rust 的笔记")
+    rust_title = searcher.seed("rust 指南", raw_input="go 的笔记")
+    plain = searcher.search("go go rust")["results"]
+    mixed = searcher.search("Go go Rust")["results"]
+    assert [(h["resource_id"], h["rank_score"]) for h in plain] == [(h["resource_id"], h["rank_score"]) for h in mixed]
+    assert {uuid.UUID(h["resource_id"]) for h in plain} == {go_title, rust_title}
+    assert plain[0]["rank_score"] == plain[1]["rank_score"]
+
+
+@pytest.mark.parametrize("link", ["", "relative/path", "no scheme here"])
+def test_a_link_that_is_no_uri_is_shown_as_none_and_found_by_no_url_search(searcher: Searcher, link: str) -> None:
+    found = searcher.seed("坏链接 资源", original_url=link)
+    hit = searcher.search("坏链接")["results"][0]
+    assert uuid.UUID(hit["resource_id"]) == found and hit["original_url"] is None
+    assert searcher.ids("坏链接", scope="urls") == []
+
+
+def test_a_time_bound_finer_than_a_microsecond_is_rounded_up_and_echoed_as_sent(searcher: Searcher) -> None:
+    """created_after keeps what was made after the bound and created_before what was made before it, at full
+    precision: a resource made at 12:00:00 is before 12:00:00.0000001."""
+    made = searcher.seed("边界 时间", created_at=datetime(2026, 1, 1, 12, tzinfo=UTC))
+    bound = "2026-01-01T12:00:00.0000001Z"
+    assert searcher.ids("边界", filters={"created_before": bound}) == [made]
+    assert searcher.ids("边界", filters={"created_after": bound}) == []
+    assert searcher.ids("边界", filters={"created_after": "2026-01-01T12:00:00.000000Z"}) == [made]
+    echoed = searcher.search("边界", filters={"created_before": bound})["query_interpretation"]["filters"]
+    assert echoed["created_before"] == bound
