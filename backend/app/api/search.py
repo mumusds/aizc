@@ -60,7 +60,9 @@ WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i
                  FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
 COUNT = "(SELECT count(*) FROM words)"
 # A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
-LINKED = r"~ '^[A-Za-z][A-Za-z0-9+.-]*:\S+$'"
+LINKED = (
+    r"~ '^[A-Za-z][A-Za-z0-9+.-]*:([A-Za-z0-9._~:/?#@!$&''()*+,;=\[\]-]|%[0-9A-Fa-f]{2})+$'"  # RFC 3986's characters
+)
 
 
 def _found_in(column: str) -> str:
@@ -185,11 +187,13 @@ def _filters(given: schemas.SearchFilters) -> tuple[list[str], dict[str, Any]]:
         )
         params["category_ids"] = given.category_ids
     if "created_after" in f:
-        conditions.append("r.created_at >= :created_after")
-        params["created_after"] = schemas.moment_ceiling(given.created_after)
+        moment, past = schemas.moment_bound(given.created_after)  # past the microsecond: after it
+        conditions.append("r.created_at > :created_after" if past else "r.created_at >= :created_after")
+        params["created_after"] = moment
     if "created_before" in f:
-        conditions.append("r.created_at < :created_before")
-        params["created_before"] = schemas.moment_ceiling(given.created_before)
+        moment, past = schemas.moment_bound(given.created_before)  # past the microsecond: that one is before it
+        conditions.append("r.created_at <= :created_before" if past else "r.created_at < :created_before")
+        params["created_before"] = moment
     if "read_later" in f:
         conditions.append(
             "r.read_later_at IS NOT NULL AND r.read_later_done_at IS NULL"
@@ -246,7 +250,7 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
               CROSS JOIN LATERAL (
                 SELECT coalesce(array_agg(x.i) FILTER (WHERE x.at > 0), '{{}}') AS found,
                        min(x.at) FILTER (WHERE x.at > 0) AS at
-                FROM (SELECT words.i, strpos(l.lowered, words.word) AS at FROM words) x
+                FROM (SELECT words.i, strpos(l.lowered, words.word) AS at FROM words OFFSET 0) x  -- once per word
               ) h
               WHERE s.workspace_id = :ws
             ),

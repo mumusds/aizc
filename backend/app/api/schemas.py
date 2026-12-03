@@ -305,27 +305,27 @@ def _saved_only() -> list[LibraryState]:
 
 
 # OpenAPI's date-time is RFC 3339's: a string with a time zone (Pydantic alone would also take a number, Unix time).
-# It stays the string the caller sent, so it is echoed as sent; the search compares with moment_ceiling's instant.
+# It stays the string the caller sent, so it is echoed as sent; the search compares with moment_bound's instant.
 RFC3339 = re.compile(
-    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})"
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 
 
-def moment_ceiling(value: str) -> datetime:
-    """The instant, rounded up to the microsecond PostgreSQL keeps: a bound of 12:00:00.0000001 is after 12:00:00, so
-    created_after leaves out what was made at 12:00:00 and created_before keeps it, as they would at full precision."""
+def moment_bound(value: str) -> tuple[datetime, bool]:
+    """The instant to the microsecond PostgreSQL keeps, and whether the value goes on past it (12:00:00.0000001):
+    then a bound lies just after that microsecond, which the search compares accordingly, as at full precision."""
     found = RFC3339.fullmatch(value)
     if not found:
         raise ValueError("an RFC 3339 date-time is required")
     base, fraction, zone = found.groups()
     moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + ("+00:00" if zone in "Zz" else zone))
     digits = (fraction or ".")[1:]
-    micro = int((digits + "000000")[:6]) + (1 if digits[6:].strip("0") else 0)
-    return moment + timedelta(microseconds=micro)
+    micro = int((digits + "000000")[:6])
+    return moment + timedelta(microseconds=micro), bool(digits[6:].strip("0"))
 
 
 def _rfc3339(value: str) -> str:
-    moment_ceiling(value)  # well formed, and a moment that exists
+    moment_bound(value)  # well formed, and a moment that exists
     return value
 
 

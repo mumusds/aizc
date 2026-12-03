@@ -403,7 +403,7 @@ def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(sea
             with engine.begin() as conn:
                 set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
                 plan = conn.execute(
-                    text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}"),
+                    text(f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {statement.text}"),
                     {**params, "ws": searcher.account.workspace_id, "words": [word], "count": 1, "limit": 11},
                 ).scalar_one()
             root = plan[0]["Plan"]
@@ -411,6 +411,12 @@ def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(sea
             assert [node["Actual Loops"] for node in _nodes(root, "resource_sources")] == [1], outline
             matched = [node for node in _all(root) if node.get("Subplan Name") == "CTE matched"]
             assert [node["Actual Rows"] for node in matched] == [2000], outline  # the saved notes' sources alone
+            # Each word's place in a source is worked out once, in a subquery kept whole, then read by the aggregates.
+            # Each source is lower-cased once and each word's place in it found once: one node computes each as an
+            # output of its own (the others show it in parentheses, as a column they read).
+            computed = [item for node in _all(matched[0]) for item in node.get("Output", [])]
+            assert sum(item.startswith("strpos(") for item in computed) == 1, computed
+            assert sum(item.startswith("lower(s.raw_input)") for item in computed) == 1, computed
     finally:
         engine.dispose()
 
@@ -430,7 +436,7 @@ def _nodes(node: dict[str, Any], relation: str) -> Iterator[dict[str, Any]]:
 
 def _outline(node: dict[str, Any], depth: int = 0) -> str:
     """The plan as one line per node: kind, relation or CTE, and loops."""
-    name = node.get("Relation Name") or node.get("CTE Name") or node.get("Subplan Name") or ""
+    name = node.get("Relation Name") or node.get("CTE Name") or node.get("Subplan Name") or node.get("Alias") or ""
     lines = [f"{'  ' * depth}{node['Node Type']} {name} loops={node.get('Actual Loops')}"]
     lines += [_outline(child, depth + 1) for child in node.get("Plans", [])]
     return "\n".join(lines)
@@ -549,3 +555,29 @@ def test_a_time_bound_finer_than_a_microsecond_is_rounded_up_and_echoed_as_sent(
     assert searcher.ids("边界", filters={"created_after": "2026-01-01T12:00:00.000000Z"}) == [made]
     echoed = searcher.search("边界", filters={"created_before": bound})["query_interpretation"]["filters"]
     assert echoed["created_before"] == bound
+
+
+@pytest.mark.parametrize(
+    ("link", "shown"), [("https://example.org/%GG", None), ("https://example.org/a%20b", "https://example.org/a%20b")]
+)
+def test_a_link_is_shown_only_with_valid_percent_escapes(searcher: Searcher, link: str, shown: str | None) -> None:
+    found = searcher.seed("转义 链接", original_url=link)
+    assert searcher.search("转义")["results"][0]["original_url"] == shown
+    assert searcher.ids("转义", scope="urls") == ([found] if shown else [])
+
+
+@pytest.mark.parametrize(
+    "bound", ["2026-01-01T12:00:00+00:60", "2026-01-01T12:00:00+24:00", "2026-01-01T12:00:00-1:00"]
+)
+def test_a_time_zone_offset_out_of_range_is_refused(searcher: Searcher, bound: str) -> None:
+    refused = searcher.search("x", 422, filters={"created_after": bound})
+    assert refused["error"]["code"] == "invalid_request"
+
+
+def test_a_bound_at_the_last_moment_of_year_9999_is_taken_in_both_directions(searcher: Searcher) -> None:
+    made = searcher.seed("年末 边界")
+    bound = "9999-12-31T23:59:59.9999999Z"
+    assert searcher.ids("年末", filters={"created_before": bound}) == [made]
+    assert searcher.ids("年末", filters={"created_after": bound}) == []
+    echoed = searcher.search("年末", filters={"created_after": bound})["query_interpretation"]["filters"]
+    assert echoed["created_after"] == bound
