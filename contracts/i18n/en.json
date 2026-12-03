@@ -100,7 +100,7 @@
   "receipt.failed": "Processing failed in the background; the original input is kept.",
   "receipt.cancelled": "Cancelled",
   "receipt.error": "Not saved: the server did not take it. Your input is still here.",
-  "receipt.unknown": "Not sure yet whether it was saved. Your input is still here; you can retry.",
+  "receipt.unknown": "Not sure yet whether it was saved. Your input is still here.",
   "error.fetch.login_required": "This page requires sign-in, so the server could not read it. Your input was kept.",
   "error.fetch.use_extension": "Save with the extension",
   "error.fetch.keep_link": "Keep the link only",

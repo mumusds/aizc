@@ -732,19 +732,23 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - `receipt.failed`：后台处理失败，已保留原始输入。/ Processing failed in the background; the original input is kept.，这一项失败（failed）：202 之前原始输入已经写进存入记录，所以不说“没有存入”，也不断言资源没有建成；
   - `receipt.cancelled`：已取消 / Cancelled，这一项被取消（cancelled）；
   - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，服务器拒绝了这份载荷，同样的载荷再发也会被拒（请求错误、超过大小、不合规则），所以确定没有写入；
-  - `receipt.unknown`：还不能确定是否已存入。你的输入还在，可以重试。/ Not sure yet whether it was saved. Your input is still here; you can retry.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，在幂等记录的保留期内，已经写入的就重放原收据，不会存出第二份。
+  - `receipt.unknown`：还不能确定是否已存入。你的输入还在。/ Not sure yet whether it was saved. Your input is still here.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，在幂等记录的保留期内，已经写入的就重放原收据，不会存出第二份。
 
   命令栏的 1 个放在 `command.hint.weak` 之后，也是新写的：`command.hint.files`：附件暂时不能存入。移除附件后可以存文字。/ Attachments cannot be saved yet. Remove them to save the text.，存入模式下带着附件。
 - “你的输入还在”与“可以重试”要成真：没有存入或结果不明的回执保留自己的完整输入，可以从回执重试，不占用、不覆盖命令栏里正在写的下一条。重试有两条边界：
   - 只在提交它的账号与工作区里重试。幂等键的唯一约束是（工作区，键），同一个键在另一个工作区是一次新的存入，会把原文存进那里（T001 的验收：两个工作区同一个键各自得到 202）。登录的身份或工作区变了，这些回执不再发出请求，也不再说“可以重试”。
   - 只在幂等记录保证的保留期内重试（docs/07 第 2 节：至少 30 天，从首次提交算起）。页面里的回执取更短的 24 小时；过了期限，结果不明的回执留着输入，不再重试，由使用者核对之后自己决定要不要再存。
 
+  “重试”是回执这一行的按钮，用已有的 `error.retry`，只在这两条边界之内出现；`receipt.unknown` 本身只说结果还不确定、输入还在，不承诺能重试。
+
   回执怎么排、何时轮询与何时停，归 T001 第 2 片，随那个 PR 审核。
 
-**代价。** `getIngestion` 的回应多两个字段，客户端按 `additionalProperties: false` 严格校验的要跟着更新（现在只有本仓库的界面与测试）。`resource_type` 在资源建成以前就有值，读的一方不能再拿它判断资源建好没有，要看 `resource_id`；worker 的分类规则以后变了（T006、T060），建成前的类型跟着变，建成以后以资源为准。读状态时要连上资源的标题、类型与子类型，资源建好之前还要读存入记录的提示与选项，文字项读一次输入文字（至多 2 MiB）。令牌调用方拿不到标题。M1 里附件存不进去，要先移除。两份目录各多 12 个键。
+- 版本：docs/07 第 7 节规定增加必有字段要发布新版本。规格 2.1 还没有发布（版本号 `2.1.0-spec`），没有已经发出去的客户端与服务端；发布之前，合同按 ADR 在这个版本上原地修订，接口与界面在同一个 PR 里一起升级（T001 第 2 片），ADR-036 给 `AISettings` 加必有字段也是这样。第 7 节加一句写明；第一次发布以后照第 7 节发新版本。
+
+**代价。** `getIngestion` 的回应多两个字段，按 `additionalProperties: false` 严格校验的旧客户端读新回应会失败，新客户端读旧回应也会失败，所以接口与界面要同时升级（现在只有本仓库的界面与测试）。`resource_type` 在资源建成以前就有值，读的一方不能再拿它判断资源建好没有，要看 `resource_id`；worker 的分类规则以后变了（T006、T060），建成前的类型跟着变，建成以后以资源为准。读状态时要连上资源的标题、类型与子类型，资源建好之前还要读存入记录的提示与选项，文字项读一次输入文字（至多 2 MiB）。令牌调用方拿不到标题。M1 里附件存不进去，要先移除。两份目录各多 12 个键。
 
 **迁移方式。** 不涉及数据。
 
 **测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。三个字段的取值（资源建成前后、建成前就失败、`type_hint` 与 `fetch_content`、全是空白的输入、令牌拿到 null 的标题）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例、端到端测试与回执区域的截图比对也在 T001 第 2 片，随那个 PR 审核，不在本合同的验证范围内。
 
-**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段、放宽 `resource_type` 的含义；不新增接口、表、列、命令、类型、枚举值。
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 7 节）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段、放宽 `resource_type` 的含义；不新增接口、表、列、命令、类型、枚举值。
