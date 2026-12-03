@@ -80,7 +80,8 @@ def test_a_name_already_taken_is_another_s_and_stays(monkeypatch: pytest.MonkeyP
 
 
 class AnswerLost:
-    """A connection whose first statement the server carries out, its answer lost to a stop (SystemExit)."""
+    """The connection that makes the database: the server carries out its CREATE DATABASE, whose answer is lost to a
+    stop (SystemExit); what goes before it goes as sent."""
 
     def __init__(self, real: psycopg.Connection[Any], asked: list[str]) -> None:
         self.real, self.asked = real, asked
@@ -91,7 +92,9 @@ class AnswerLost:
     def __exit__(self, *_: object) -> None:
         self.real.close()
 
-    def execute(self, query: str) -> None:
+    def execute(self, query: str, params: Any = None) -> Any:
+        if not query.startswith("CREATE DATABASE"):
+            return self.real.execute(query, params)
         self.asked.append(query)
         self.real.execute(query)
         raise SystemExit(0)
@@ -212,4 +215,105 @@ def test_a_drop_the_server_stops_answering_ends_within_its_bound(monkeypatch: py
             while _left(names[0], names[1:]) != ([], []) and time.monotonic() < deadline:
                 time.sleep(0.1)
             assert _left(names[0], names[1:]) == ([], [])
+        relay.close()
+
+
+def _waiting(watcher: psycopg.Connection[Any], query: str) -> bool:
+    """Whether a statement like `query` waits for a lock at the server now."""
+    found = watcher.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE %s", (query,)
+    ).fetchone()
+    return bool(found and found[0])
+
+
+class SentNotAnswered:
+    """The connection that makes the database: what build_database sends goes as sent, but CREATE DATABASE is only
+    sent, and a stop comes before any answer; its session stays (the server still at it) till the test ends it."""
+
+    def __init__(self, real: psycopg.Connection[Any], asked: list[str]) -> None:
+        self.real, self.asked = real, asked
+
+    def __enter__(self) -> "SentNotAnswered":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, query: str, params: Any = None) -> Any:
+        if query.startswith("CREATE DATABASE"):
+            self.asked.append(query)
+            self.real.pgconn.send_query(query.encode())
+            raise SystemExit(0)
+        return self.real.execute(query, params)
+
+
+def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = os.environ["TECHVAULT_TEST_DATABASE_URL"]
+    real = psycopg.connect
+    blocker = real(base)  # holds template1, which CREATE DATABASE copies: the CREATE waits for it at the server
+    blocker.execute("COMMENT ON DATABASE template1 IS 'default template for new databases'")
+    watcher = real(base, autocommit=True)
+    making: list[SentNotAnswered] = []
+    asked: list[str] = []
+
+    def first_sent_not_answered(*args: Any, **kwargs: Any) -> Any:
+        connection = real(*args, **kwargs)
+        if making:
+            return connection
+        making.append(SentNotAnswered(connection, asked))
+        return making[0]
+
+    def let_it_finish() -> None:
+        """Once the CREATE waits at the server, the drop meanwhile waiting too: let it go, see it done, then end its
+        session, and with it the making."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not _waiting(watcher, "CREATE DATABASE%"):
+            time.sleep(0.02)
+        time.sleep(0.3)
+        blocker.rollback()
+        name = asked[0].removeprefix("CREATE DATABASE ")
+        while (
+            time.monotonic() < deadline
+            and not watcher.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
+        ):
+            time.sleep(0.02)
+        making[0].real.close()
+
+    monkeypatch.setattr(psycopg, "connect", first_sent_not_answered)
+    helper = threading.Thread(target=let_it_finish, daemon=True)
+    helper.start()
+    try:
+        with pytest.raises(SystemExit), build_database(drop_within=8):
+            pytest.fail("handed over")
+    finally:
+        helper.join(15)
+        monkeypatch.undo()
+        blocker.close()
+        watcher.close()
+    name = asked[0].removeprefix("CREATE DATABASE ")
+    suffix = name.removeprefix("tvtest_")
+    left = _left(name, (f"tvapp_{suffix}", f"tvmig_{suffix}"))
+    with real(base, autocommit=True) as su:  # whatever this test's run left, gone
+        su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    assert left == ([], [])  # the drop waited for the making, then dropped what it made
+
+
+def test_a_first_connection_that_never_completes_fails_within_the_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    parts = urlsplit(os.environ["TECHVAULT_TEST_DATABASE_URL"])
+    relay = Relay((parts.hostname or "127.0.0.1", parts.port or 5432), limit=30)
+    relay.stop_passing()  # it takes the connection and passes nothing: the handshake never completes
+    credentials = parts.netloc.rsplit("@", 1)[0] + "@" if "@" in parts.netloc else ""
+    monkeypatch.setenv(
+        "TECHVAULT_TEST_DATABASE_URL", urlunsplit(parts._replace(netloc=f"{credentials}127.0.0.1:{relay.port}"))
+    )
+    try:
+        started = time.monotonic()
+        with pytest.raises((psycopg.OperationalError, RuntimeError)), build_database(drop_within=8):
+            pytest.fail("handed over")
+        took = time.monotonic() - started
+        assert took < 6, took  # a quarter of the bound to connect, then the drop's own try: not the server's pace
+    finally:
+        relay.speak.set()
         relay.close()

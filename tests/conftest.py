@@ -133,6 +133,10 @@ def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str,
     return out[0], out[1]
 
 
+def _only(key: str, given: dict[str, Any]) -> dict[str, Any]:
+    return {key: given[key]} if key in given else {}
+
+
 @contextmanager
 def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
     """A new database and its two roles, dropped at the end however it ends, a stop while one is being made included.
@@ -160,7 +164,10 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
     ours = {"database": True, "roles": True}  # by their names; till the server says one is taken
     try:
         try:
-            with psycopg.connect(base, autocommit=True) as su:
+            with psycopg.connect(base, autocommit=True, **_only("connect_timeout", bounds)) as su:
+                # held by this session till it ends: the drop takes it first, so it cannot run before a CREATE the
+                # server is still at (a stop that cut this client off) and find nothing yet
+                su.execute("SELECT pg_advisory_lock(hashtext(%s))", (name,))
                 su.execute(f"CREATE DATABASE {name}")
         except psycopg.errors.DuplicateDatabase:
             ours["database"] = ours["roles"] = False
@@ -189,6 +196,7 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
 
         def drop() -> None:
             with psycopg.connect(base, autocommit=True, **bounds) as su:
+                su.execute("SELECT pg_advisory_lock(hashtext(%s))", (name,))  # the making is over
                 if ours["database"]:
                     su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
                 if ours["roles"]:
