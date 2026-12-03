@@ -108,6 +108,8 @@ def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str
         # (a link-only save of a website stays a bookmark: R3-04)
         named = hints["type_hint"]
         kind = (named, hints.get("subtype") or (kind[1] if kind[0] == named else None))
+    if kind[0] == "website" and kind[1] is None:
+        kind = ("website", "bookmark")  # a website is a video or else a bookmark (D07; R4-05)
     # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
     extra = hints.get("note") or ""
     note = "\n\n".join(part for part in (note, extra) if part)

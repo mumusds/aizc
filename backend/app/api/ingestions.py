@@ -54,7 +54,7 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
         raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
     if "generated_content" in given:
         raise ApiError("invalid_request", "生成的内容还不能存入。", details={"fields": ["body.generated_content"]})
-    links = links_in(text_in)
+    links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
     if len(links) > LINKS_MAX:
         raise ApiError("invalid_request", f"一次至多存 {LINKS_MAX} 个链接。", details={"fields": ["body.input_text"]})
     return links
@@ -125,13 +125,17 @@ class BodyLimit:
             if message["type"] != "http.request":
                 ended = message
                 break
-            body += message.get("body", b"")
-            if len(body) > REQUEST_BYTES_MAX:
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > REQUEST_BYTES_MAX:  # before copying it in (R4-07)
                 await self._refuse(scope, receive, send)
                 return
-            if not message.get("more_body", False):
+            body += chunk
+            more = message.get("more_body", False)
+            del message, chunk
+            if not more:
                 break
         whole: Message = ended or {"type": "http.request", "body": bytes(body), "more_body": False}
+        del body  # one copy handed on, the buffer let go (R4-07)
         handed = False
 
         async def replayed() -> Message:
@@ -167,14 +171,12 @@ def create_ingestion(
 
 # One statement, so the ingestion and its items come from one snapshot (F07). A first job that failed for good has
 # already marked them failed (app.pipeline), so what is stored is what is shown, after the job is cleaned away too.
-# A first job an administrator cancelled (admin_job_action, in the database) shows the ingestion and its unfinished
-# items cancelled while the job is there (R3-01); the retention cleanup, which no task has written yet, has to write
-# that end onto the ingestion before it removes the job.
+# A first job an administrator cancelled or retried (admin_job_action, in the database) is read too (below); the
+# retention cleanup, which no task has written yet, has to write a cancelled job's end onto the ingestion before it
+# removes the job.
 READ_STATUS = """
-    SELECT CASE WHEN g.state IN ('accepted', 'processing')
-                 AND (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key)
-                     = 'cancelled'
-                THEN 'cancelled' ELSE g.state END AS state,
+    SELECT g.state,
+           (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, r.type, i.error_code)
                                      ORDER BY i.ordinal)
                      FROM ingestion_items i
@@ -196,15 +198,23 @@ def get_ingestion(
     ).one_or_none()
     if row is None:
         raise ApiError("not_found")
-    cancelled = row.state == "cancelled"
-    items = [
-        schemas.IngestionItem(
-            id=item_id,
-            status="cancelled" if cancelled and state in ("queued", "processing") else state,
-            resource_id=resource_id,
-            warnings=list(warnings) + ([error_code] if error_code else []),  # an item's error code is its warning
-            resource_type=resource_type,
+    status, items = row.state, []
+    # What the first job does now, when the ingestion has not yet caught up with it (R3-01, R4-01): an administrator
+    # cancelled it (before it ran, or after a retry was asked), or retried it after it failed for good and it has not
+    # run again yet. Items it would make (not made yet) follow it; their old error code no longer says anything.
+    if status == "cancelled" or (row.job == "cancelled" and status in ("accepted", "processing", "failed")):
+        status, follows = "cancelled", "cancelled"  # the ingestion itself cancelled (cancelIngestion), or its job
+    elif row.job in ("queued", "retry_wait", "running") and status == "failed":
+        status, follows = "processing", "queued"
+    else:
+        follows = None
+    for item_id, state, resource_id, warnings, resource_type, error_code in row.items:
+        notes = list(warnings) + ([error_code] if error_code else [])  # an item's error code is its warning
+        if follows is not None and resource_id is None and state in ("queued", "processing", "failed"):
+            state, notes = follows, list(warnings)
+        items.append(
+            schemas.IngestionItem(
+                id=item_id, status=state, resource_id=resource_id, warnings=notes, resource_type=resource_type
+            )
         )
-        for item_id, state, resource_id, warnings, resource_type, error_code in row.items
-    ]
-    return schemas.IngestionStatus(id=ingestion_id, status=row.state, items=items, total=len(items))
+    return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))

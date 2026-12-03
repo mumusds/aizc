@@ -761,8 +761,84 @@ def test_a_link_in_another_script_is_saved_as_a_uri_the_search_gives_back(
         assert [h["original_url"] for h in found] == [uri], scope
 
 
-@pytest.mark.parametrize("url", ["https://example.org/%GG", "https://example.org:abc/item", "https://[not]/x"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.org/%GG",
+        "https://example.org:abc/item",
+        "https://[not]/x",
+        "https://[fe80::1%printer room]/",  # a zone and a space: no IP-literal (R4-06)
+    ],
+)
 def test_a_source_url_rfc_3986_refuses_is_refused(saver: Saver, url: str) -> None:
     response = saver.post({"input_text": REPO, "source_kind": "manual", "source_url": url})
     assert response.status_code == 422 and saver.counts() == (0, 0, 0)
     assert response.json()["error"]["details"]["fields"] == ["body.source_url"]
+
+
+def test_a_retried_or_cancelled_first_job_shows_before_the_worker_runs(saver: Saver, live_db: LiveDatabase) -> None:
+    """After a final failure: a retry asked for shows the ingestion processing and its items queued, the old code
+    gone; cancelled before it runs, it shows cancelled. Read without the worker in between (R4-01)."""
+
+    def admin(job_id: str, action: str) -> None:
+        with saver.db.admin() as su:
+            su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+            su.execute("SELECT * FROM admin_job_action(%s, %s)", (job_id, action))
+
+    receipt = saver.save(REPO)
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+        assert claimed is not None
+        jobs.fail(engine, claimed, "handler_error", retryable=False)
+    finally:
+        engine.dispose()
+    admin(receipt["job_id"], "retry")
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "processing",
+        [("queued", [])],
+    )
+    admin(receipt["job_id"], "cancel")
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "cancelled",
+        [("cancelled", [])],
+    )
+
+
+@pytest.mark.parametrize(
+    ("link", "stored"),
+    [
+        ("https://faß.example/x", "https://xn--fa-hia.example/x"),  # as a browser reaches it, not fass
+        ("https://e.org/s?tag[]=python", "https://e.org/s?tag%5B%5D=python"),  # brackets belong to hosts only
+        ("https://docs.example/O'Reilly", "https://docs.example/O'Reilly"),  # an apostrophe in a path
+    ],
+)
+def test_a_saved_link_is_the_uri_a_browser_opens_and_the_search_gives_back(
+    saver: Saver, run_jobs: Callable[[], None], link: str, stored: str
+) -> None:
+    receipt = saver.save(f"{link} 记下")
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows("SELECT original_url FROM resources WHERE id = %s", item["resource_id"]) == [(stored,)]
+    query = {"query": "记下", "mode": "keyword", "scope": "all"}
+    found = saver.page.post(SEARCH, json=query, headers=writes(saver.csrf)).json()["results"]
+    assert [h["original_url"] for h in found] == [stored]
+
+
+def test_many_markdown_links_side_by_side_are_counted_fast_and_refused_past_200(saver: Saver) -> None:
+    text = ",".join(f"[{i}](https://e.org/{i})" for i in range(5000))  # 5,000 targets, no space between them
+    started = time.perf_counter()
+    response = saver.post({"input_text": text, "source_kind": "api"})
+    assert response.status_code == 422 and response.json()["error"]["details"] == {"fields": ["body.input_text"]}
+    assert time.perf_counter() - started < 2.0 and saver.counts() == (0, 0, 0)
+
+
+def test_a_website_named_by_the_request_is_a_bookmark(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    receipt = saver.save("https://e.org/blog/post", hints={"type_hint": "website"})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows("SELECT type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [
+        ("website", "bookmark")
+    ]

@@ -91,6 +91,9 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             "[甲](),[乙]()",
         ),
         ("git@gitlab.com:g/sub/repo.git x", ["git@gitlab.com:g/sub/repo.git"], "x"),
+        ("https://docs.example/O'Reilly 书", ["https://docs.example/O'Reilly"], "书"),  # an apostrophe inside
+        ("见 'https://e.org/x' 好", ["https://e.org/x"], "见 '' 好"),  # quoted: the quote that opened it ends it
+        ("https://", [], "https://"),  # a scheme alone is no link
         ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
     ],
 )
@@ -138,6 +141,8 @@ def test_trimming_a_long_run_of_closers_takes_linear_time() -> None:
         ("https://e.org/a b", False),
         ("/relative", False),
         ("1http://e.org", False),
+        ("https://[fe80::1%25eth0]/", False),  # RFC 3986 has no zone in an IP-literal
+        ("https://[fe80::1%printer room]/", False),
     ],
 )
 def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) -> None:
@@ -153,6 +158,11 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ),
         ("https://e.org/%E4%B8%AD/中", "https://e.org/%E4%B8%AD/%E4%B8%AD"),  # escapes already there are kept
         ("git@gitlab.com:g/sub/repo.git", "https://gitlab.com/g/sub/repo"),
+        ("https://faß.example/", "https://xn--fa-hia.example/"),  # non-transitional, as browsers
+        ("https://\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com/", "https://example.com/"),  # full-width, NFKC
+        ("https://e.org/s?tag[]=1", "https://e.org/s?tag%5B%5D=1"),
+        ("https://e.org/100%", "https://e.org/100%25"),  # a lone % escaped
+        ("https://e.org/x y", "https://e.org/x%20y"),
     ],
 )
 def test_a_link_in_another_script_opens_as_a_uri(link: str, opened: str) -> None:

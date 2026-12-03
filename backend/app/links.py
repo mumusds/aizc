@@ -14,6 +14,7 @@ its de-duplication on the same function.
 
 import ipaddress
 import re
+import unicodedata
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
@@ -119,29 +120,34 @@ def classify_url(url: str) -> Kind:
 SENTENCE_MARKS = (
     "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b\u201c\u201d\u2018\u2019"
 )
-LINK = re.compile(
-    rf"(?i:https?)://[^\s<>\"'{SENTENCE_MARKS}]+|\bgit@[A-Za-z0-9.-]+:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
-)
+START = re.compile(r"(?i:https?)://|\bgit@[A-Za-z0-9.-]+:")  # where a link may begin
+STOPS = frozenset(' \t\r\n\f\v<>"' + SENTENCE_MARKS)  # what a link never holds (an apostrophe it may: O'Reilly)
+SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
-TRAILING = ".,;:!?'\""  # marks a sentence puts right after a link
+TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
 CLOSERS = {")": "(", "]": "[", "}": "{"}  # a closer ends a link only when the link does not open it
+QUOTES = {"(": ")", "'": "'"}  # a mark just before a link that the same link closes: a Markdown target, a quote
 
 
-def _end(text: str, start: int, end: int) -> int:
-    """Where a link found at text[start:end] ends. Opened by a parenthesis written just before it (a Markdown link
-    "[a](https://...)"), it ends at the first closing parenthesis it does not open itself (R3-05). Then the marks a
-    sentence puts after a link go, but a closing bracket the link opened stays: /wiki/Function_(mathematics), or an
-    IPv6 host [2001:db8::1]. One pass each, in proportion to the link (R2-03)."""
-    if start and text[start - 1] == "(":
-        depth = 0
-        for at in range(start, end):
-            if text[at] == "(":
-                depth += 1
-            elif text[at] == ")":
-                if depth == 0:
-                    end = at
-                    break
-                depth -= 1
+def _end(text: str, start: int, scan_from: int) -> int:
+    """Where the link that starts at `start` ends. Scanned forward once from `scan_from` (after its scheme), so the
+    whole text takes time in proportion to its length however its links sit (R4-04):
+    - it ends at the first character no link holds (a space, a quotation mark, a sentence mark of another script);
+    - opened by a parenthesis or an apostrophe written just before it (a Markdown target "[a](https://...)", a quoted
+      'https://...'), it ends at the first such mark it does not open itself (R3-05, R4-03);
+    - then the marks a sentence puts after a link go, but a closing bracket the link opened stays (/wiki/F_(x), an
+      IPv6 host [2001:db8::1])."""
+    closing = QUOTES.get(text[start - 1]) if start else None
+    depth, end = 0, scan_from
+    while end < len(text) and text[end] not in STOPS:
+        c = text[end]
+        if closing == ")" and c == "(":
+            depth += 1
+        elif c == closing:
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
     count = {c: text.count(c, start, end) for c in "()[]{}"}
     while end > start:
         last = text[end - 1]
@@ -153,21 +159,28 @@ def _end(text: str, start: int, end: int) -> int:
     return end
 
 
-def link_spans(input_text: str) -> list[tuple[int, int]]:
-    """Where each link is in the text, in the order written. The search goes on from where a link ends, so what a
-    link was cut short of is read again (two Markdown links side by side are two links)."""
-    spans, at = [], 0
-    while (found := LINK.search(input_text, at)) is not None:
-        end = _end(input_text, found.start(), found.end())
-        if end > found.start():
+def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int]]:
+    """Where each link is in the text, in the order written; at most `limit` + 1 of them when a limit is given, so a
+    caller refusing more than `limit` stops looking (R4-04)."""
+    spans: list[tuple[int, int]] = []
+    at = 0
+    while (found := START.search(input_text, at)) is not None:
+        if found.group(0).startswith("git@"):
+            path = SCP_PATH.match(input_text, found.end())
+            end = path.end() if path else found.start()
+        else:
+            end = _end(input_text, found.start(), found.end())
+        if end > found.end():  # something after the scheme (or git@host:)
             spans.append((found.start(), end))
-        at = max(end, found.start() + 1)
+            if limit is not None and len(spans) > limit:
+                break
+        at = max(end, found.end())
     return spans
 
 
-def links_in(input_text: str) -> list[str]:
-    """The links in the text, in the order written, as written."""
-    return [input_text[start:end] for start, end in link_spans(input_text)]
+def links_in(input_text: str, limit: int | None = None) -> list[str]:
+    """The links in the text, in the order written, as written; at most `limit` + 1 when a limit is given."""
+    return [input_text[start:end] for start, end in link_spans(input_text, limit)]
 
 
 def _after_link(text: str) -> str:
@@ -203,39 +216,65 @@ def note_of(input_text: str) -> str:
     return "".join(kept)
 
 
-# What a URI may hold as it is (RFC 3986 unreserved, reserved and %); anything else is percent-encoded as UTF-8.
-URI_SAFE = "-._~:/?#[]@!$&'()*+,;=%"
+# What a path, query or fragment holds as it is (RFC 3986 pchar, "/" and "?", and escapes): the rest is
+# percent-encoded as UTF-8, "[" and "]" included (only a host may hold them).
+URI_SAFE = "!$&'()*+,;=:@/?-._~%"
+BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+def _host(host: str) -> str | None:
+    """A host as a browser reaches it: each label of another script normalised (NFKC) and lower-cased, then, if it
+    is still not ASCII, punycoded on its own, non-transitionally as UTS #46 has it (faß is xn--fa-hia, not fass;
+    R4-02); None when a label cannot be."""
+    labels = []
+    for label in host.split("."):
+        if label.isascii():
+            labels.append(label.lower())
+            continue
+        mapped = unicodedata.normalize("NFKC", label).lower()
+        if mapped.isascii():  # full-width letters, say: ASCII once normalised
+            labels.append(mapped)
+            continue
+        try:
+            labels.append("xn--" + mapped.encode("punycode").decode("ascii"))
+        except UnicodeError:
+            return None
+    return ".".join(labels)
+
+
+def _escaped(part: str) -> str:
+    return quote(BARE_PERCENT.sub("%25", part), safe=URI_SAFE)
 
 
 def openable(link: str) -> str:
-    """A link a browser can open, as a URI the search reads back (R2-06, R3-06): git@host:path/repo(.git) as
-    https://host/path/repo; a host in another script as its IDNA (punycode) form; any other character outside a URI
-    in the path, query or fragment percent-encoded as UTF-8, escapes already there kept. Anything urlsplit cannot
-    read is kept as written."""
+    """A link a browser can open, as a URI the search reads back (R2-06, R3-06, R4-02): git@host:path/repo(.git) as
+    https://host/path/repo; a host in another script as a browser encodes it; any character a URI does not hold as it
+    is in the path, query or fragment percent-encoded as UTF-8 ("[]" in a query too), escapes already there kept, a
+    lone % escaped. A link that is still no absolute URI afterwards is kept as written (the search then shows none)."""
     found = SCP.fullmatch(link)
     if found is not None:
         host, path = found.groups()
         return f"https://{host.lower()}/{path}"
-    if link.isascii():
-        return link
     try:
         parts = urlsplit(link)
         host, port = parts.hostname, parts.port
-        ascii_host = None if host is None else host.encode("idna").decode("ascii")
-    except (ValueError, UnicodeError):
+    except ValueError:
         return link
-    if ascii_host is None:
+    if host is None:
+        return link
+    reached = host if ":" in host else _host(host)  # an IPv6 literal stays as it is
+    if reached is None:
         return link
     userinfo = parts.netloc.rpartition("@")[0]
     netloc = (
-        (f"{quote(userinfo, safe=URI_SAFE)}@" if userinfo else "")
-        + (f"[{ascii_host}]" if ":" in ascii_host else ascii_host)
+        (f"{_escaped(userinfo)}@" if userinfo else "")
+        + (f"[{reached}]" if ":" in reached else reached)
         + ("" if port is None else f":{port}")
     )
-    return urlunsplit(
-        (parts.scheme, netloc, quote(parts.path, safe=URI_SAFE), quote(parts.query, safe=URI_SAFE),
-         quote(parts.fragment, safe=URI_SAFE))
-    )  # fmt: skip
+    uri = urlunsplit(
+        (parts.scheme.lower(), netloc, _escaped(parts.path), _escaped(parts.query), _escaped(parts.fragment))
+    )
+    return uri if absolute_uri(uri) else link
 
 
 # RFC 3986, section 3 and appendix A: an absolute URI, read part by part.
@@ -277,9 +316,10 @@ def absolute_uri(value: str) -> bool:
         if not bracket or (port and not port.startswith(":")):
             return False
         port = port[1:]
-        if _IPVFUTURE.fullmatch(host):
-            pass
-        else:
+        if not _IPVFUTURE.fullmatch(host):
+            # RFC 3986's IP-literal: hex digits, colons and a dotted IPv4 tail only (no zone, R4-06), then the value
+            if not re.fullmatch(r"[0-9A-Fa-f:.]+", host):
+                return False
             try:
                 ipaddress.IPv6Address(host)
             except ValueError:
