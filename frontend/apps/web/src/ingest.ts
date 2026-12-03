@@ -334,8 +334,12 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     (receipt: Receipt) => {
       const { id, sent, key, unsure } = receipt;
       // asked before its receipt changes, not inside the change: filling the bar may change another receipt (the one
-      // whose draft the bar held before is offered again)
-      const putBackNow = () => store.putBack?.(receipt) ?? false;
+      // whose draft the bar held before is offered again). Only while its receipt is still kept: one cleared, or dropped
+      // with another account's, puts nothing back.
+      const putBackNow = () => {
+        const kept = find(id);
+        return kept !== undefined && (store.putBack?.(kept) ?? false);
+      };
       update(id, () => ({ phase: 'sending' }));
       if (!unsure && typeof navigator !== 'undefined' && navigator.onLine === false) {
         const back = putBackNow();

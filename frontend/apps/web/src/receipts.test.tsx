@@ -1208,6 +1208,62 @@ test('a draft put back and emptied, then another taking the bar as its session e
   assert.ok(page.button(zh['receipt.restore']), 'the one refused for its session, offered by its receipt');
 });
 
+test('a refusal that comes after another account signed in puts nothing of the first into its bar', async (t) => {
+  const me = lin();
+  const WANG = { ...lin(), username: 'wang' };
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, WANG],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type('https://e.org/a 甲的私人草稿');
+  await page.enter(); // on its way
+  await page.type('https://e.org/b');
+  await page.enter(); // the session ends
+  await page.signIn(); // wang
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not another account’s draft');
+  assert.ok(!page.container.textContent?.includes('甲的私人草稿'));
+});
+
+test('a refusal that comes after its receipt was cleared puts nothing back', async (t) => {
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, { post: () => new Promise<Response>((resolve) => (late = resolve)) });
+  await page.type('https://e.org/a');
+  await page.enter(); // on its way
+  await act(async () => page.button(zh['receipt.clear'])?.click());
+  await settle();
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'cleared by the user: not back');
+});
+
+test('a refusal that comes after the same user signed in again still goes back into the empty bar', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type('https://e.org/a');
+  await page.enter(); // on its way
+  await page.type('https://e.org/b');
+  await page.enter(); // the session ends
+  await page.signIn(); // the same user, in the same workspace
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the one refused for its session is back');
+  await page.type('');
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/a');
+});
+
 test('a draft of spaces and line breaks is a draft: a refused input does not overwrite it', async (t) => {
   let answer: (response: Response) => void = () => {};
   const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });
