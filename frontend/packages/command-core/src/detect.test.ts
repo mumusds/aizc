@@ -231,6 +231,10 @@ test('the values the rules captured leave the label', () => {
     ['postgres://reader:xy@db/report note xy', 'note'], // a short password, standing as a word
     ['postgres://reader:xy@db/ readerxy', ''], // one left standing once its user name is taken out
     ['https://docs.example/?token=Demo1234&lang=en Demo1234', 'docs.example'], // a key's value in a link's query
+    ['https://example.org/?token=Demo1234&api_key=Sample5678 note Sample5678', 'example.org note'], // each field
+    ['https://example.org/?token=xy&lang=en note xy', 'example.org note'], // a short value in a link's query
+    ['token=build#test123 build notes', 'build notes'], // & and # end a value only in a link's query
+    [`postgres://reader:xy@db/ ${'a'.repeat(196)} xylophone`, `${'a'.repeat(196)} …`], // a cut leaving a short value
     ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words
     ['postgres://demo:\u212aeys@db/ https://keys.example/', 'keys.example'], // a host is compared in ASCII case
     ['postgres://\u{1F33B}\u{1F33B}:pw@db/ note \u{1F33B}\u{1F33B}', 'note \u{1F33B}\u{1F33B}'], // a 2-character user
