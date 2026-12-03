@@ -1,7 +1,7 @@
 """build_database (tests/conftest.py), which the live tests and the end-to-end API stand on: its database and roles are
-dropped however it ends, a failure before the database is handed over included; a name already taken is another's and
-stays, even when a stop comes before CREATE DATABASE; and a drop held up, or one the server stops answering, ends
-within its bound, saying what may be left."""
+dropped however it ends, a failure before the database is handed over or a stop while it is made included; a name the
+server says is taken is another's and stays; and a drop held up, or one the server stops answering, ends within its
+bound, saying what may be left."""
 
 import os
 import socket
@@ -66,9 +66,9 @@ def test_a_drop_held_up_ends_within_its_bound_and_says_what_may_be_left() -> Non
 
 def test_a_name_already_taken_is_another_s_and_stays(monkeypatch: pytest.MonkeyPatch) -> None:
     taken = uuid.uuid4()
-    name = f"tvtest_{taken.hex[:10]}"
+    name = f"tvtest_{taken.hex}"
     with psycopg.connect(os.environ["TECHVAULT_TEST_DATABASE_URL"], autocommit=True) as su:
-        su.execute(f"CREATE DATABASE {name}")  # another run's, as far as build_database can tell
+        su.execute(f"CREATE DATABASE {name}")  # another run's: the server will say the name is taken
     try:
         monkeypatch.setattr(uuid, "uuid4", lambda: taken)
         with pytest.raises(psycopg.errors.DuplicateDatabase), build_database(drop_within=8):
@@ -79,30 +79,40 @@ def test_a_name_already_taken_is_another_s_and_stays(monkeypatch: pytest.MonkeyP
             su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
 
 
-def test_a_stop_before_create_database_with_the_name_taken_drops_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    taken = uuid.uuid4()
-    name = f"tvtest_{taken.hex[:10]}"
+class AnswerLost:
+    """A connection whose first statement the server carries out, its answer lost to a stop (SystemExit)."""
+
+    def __init__(self, real: psycopg.Connection[Any], asked: list[str]) -> None:
+        self.real, self.asked = real, asked
+
+    def __enter__(self) -> "AnswerLost":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.real.close()
+
+    def execute(self, query: str) -> None:
+        self.asked.append(query)
+        self.real.execute(query)
+        raise SystemExit(0)
+
+
+def test_a_stop_while_the_database_is_made_drops_it(monkeypatch: pytest.MonkeyPatch) -> None:
     real = psycopg.connect
-    with real(os.environ["TECHVAULT_TEST_DATABASE_URL"], autocommit=True) as su:
-        su.execute(f"CREATE DATABASE {name}")  # another run's, as far as build_database can tell
-    calls: list[object] = []
+    asked: list[str] = []
 
-    def stopped_first(*args: Any, **kwargs: Any) -> psycopg.Connection[Any]:
-        calls.append(args)
-        if len(calls) == 1:
-            raise SystemExit(0)  # a stop while connecting to make the database: CREATE DATABASE was never sent
-        return real(*args, **kwargs)
+    def first_answer_lost(*args: Any, **kwargs: Any) -> Any:
+        connection = real(*args, **kwargs)
+        return connection if asked else AnswerLost(connection, asked)
 
-    try:
-        monkeypatch.setattr(uuid, "uuid4", lambda: taken)
-        monkeypatch.setattr(psycopg, "connect", stopped_first)
-        with pytest.raises(SystemExit), build_database(drop_within=8):
-            pytest.fail("handed over")
-        monkeypatch.undo()
-        assert _left(name, ())[0] == [name]  # not this call's to drop
-    finally:
-        with real(os.environ["TECHVAULT_TEST_DATABASE_URL"], autocommit=True) as su:
-            su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+    monkeypatch.setattr(psycopg, "connect", first_answer_lost)
+    with pytest.raises(SystemExit), build_database(drop_within=8):
+        pytest.fail("handed over")
+    monkeypatch.undo()
+    name = asked[0].removeprefix("CREATE DATABASE ")
+    suffix = name.removeprefix("tvtest_")
+    assert len(suffix) == 32  # a whole UUID: no other run's name
+    assert _left(name, (f"tvapp_{suffix}", f"tvmig_{suffix}")) == ([], [])  # made, with no answer, and dropped
 
 
 class Relay:

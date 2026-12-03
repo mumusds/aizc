@@ -271,21 +271,23 @@ for (const [locale, name] of [
       const held = new Promise<void>((resolve) => (release = resolve));
       let written: (status: number) => void = () => {};
       const answered = new Promise<number>((resolve) => (written = resolve));
-      let atRelease: string[] | null = null; // what the page had shown when the answer was let go
       await page.route(`**${SAVES}`, async (route) => {
         const response = await route.fetch();
         written(response.status());
         await held;
-        atRelease = await page.evaluate(() => [...(window as unknown as { seen: string[] }).seen]);
         await route.fulfill({ response });
       });
       await field.fill('https://e.org/slow');
       // Whatever of these the page shows at any moment from the Enter on, a toast or a status line included: each
       // change of the page is looked at before it is painted.
+      // And what it had shown when the save's answer reached it: taken as the page's own fetch hands the answer over,
+      // before any code of the page has it.
       await page.evaluate(
-        (said) => {
+        ([said, saves]) => {
+          const page = window as unknown as { seen: string[]; atAnswer: string[] | null };
           const seen: string[] = [];
-          (window as unknown as { seen: string[] }).seen = seen;
+          page.seen = seen;
+          page.atAnswer = null;
           const look = () => {
             const now = document.body.innerText;
             for (const words of said) if (now.includes(words) && !seen.includes(words)) seen.push(words);
@@ -297,8 +299,18 @@ for (const [locale, name] of [
             attributes: true,
           });
           look();
+          const sent = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            const answer = await sent(input, init);
+            const to = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+            if (to === saves && (init?.method ?? 'GET') === 'POST') {
+              look();
+              page.atAnswer = [...seen];
+            }
+            return answer;
+          };
         },
-        [text('receipt.saved'), text('receipt.saved_processing'), text('receipt.saved_snippet')],
+        [[text('receipt.saved'), text('receipt.saved_processing'), text('receipt.saved_snippet')], SAVES] as const,
       );
       const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
       await field.press('Enter');
@@ -314,7 +326,7 @@ for (const [locale, name] of [
       });
       release();
       await expect(receipts.locator('.row').first().locator('.row__sub')).toHaveText(text('receipt.saved_processing'));
-      expect(atRelease).toEqual([]); // up to the very moment the answer was let go
+      expect(await page.evaluate(() => (window as unknown as { atAnswer: string[] | null }).atAnswer)).toEqual([]); // up to the answer
       expect(await seen()).toContain(text('receipt.saved_processing')); // and the record does see it, once it is so
       await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
         timeout: WORKER_MS,
