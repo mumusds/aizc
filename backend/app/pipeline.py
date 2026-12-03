@@ -19,7 +19,9 @@ first time any model could read it, docs/12 section 3), and goes into Later when
 then succeeds; the ingestion completes once every item has.
 """
 
+import hashlib
 import threading
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -191,7 +193,8 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
                       state = CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
                                                 AND i.ingestion_id = :id AND i.state = 'failed')
                                    THEN CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
-                                                          AND i.ingestion_id = :id AND i.state = 'succeeded')
+                                                          AND i.ingestion_id = :id
+                                                          AND i.state IN ('succeeded', 'duplicate'))
                                              THEN 'partial' ELSE 'failed' END
                                    ELSE 'completed' END
                WHERE workspace_id = :ws AND id = :id"""
@@ -203,9 +206,13 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
 def _make_item(
     w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, around: str
 ) -> None:
-    """One item made into its resource, its source recorded, the item marked succeeded."""
+    """One item made into its resource, its source recorded, the item marked succeeded; or, when its link's resource
+    is there already, that one given the source, the note and the tags (T011), the item marked duplicate."""
     options = raw.get("options") or {}
     made = _resource(raw, item.input_url, around)
+    known = None if item.input_url is None else identity(item.input_url)
+    state = "succeeded"
+    w.execute(text("SAVEPOINT made"))
     resource: UUID = w.execute(
         text(
             """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
@@ -222,6 +229,23 @@ def _make_item(
             "later": bool(options.get("read_later", False)),
         },
     ).scalar_one()
+    if known is not None:
+        digest = hashlib.sha256(known.encode()).hexdigest()
+        # the unique alias decides (docs/06 section 3): a save of the same link at the same time waits here for the
+        # other's commit, then finds its alias taken
+        claimed = w.execute(
+            text(
+                """INSERT INTO resource_aliases(workspace_id, resource_id, normalized_url, url_hash, kind)
+                   VALUES (:ws, :resource, :url, :hash, 'canonical')
+                   ON CONFLICT (workspace_id, url_hash) DO NOTHING RETURNING id"""
+            ),
+            {"ws": ws, "resource": resource, "url": known, "hash": digest},
+        ).first()
+        if claimed is None:
+            w.execute(text("ROLLBACK TO SAVEPOINT made"))  # the resource just made goes: the link has its own
+            resource, state = _merge(w, ws, known, digest, made["note"]), "duplicate"
+    w.execute(text("RELEASE SAVEPOINT made"))
+    _tag(w, ws, resource, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
         text(
             """INSERT INTO resource_sources(workspace_id, resource_id, ingestion_id, source_url, capture_method,
@@ -239,9 +263,74 @@ def _make_item(
         },
     )
     w.execute(
-        text("UPDATE ingestion_items SET state = 'succeeded', resource_id = :resource WHERE id = :id"),
-        {"resource": resource, "id": item.id},
+        text("UPDATE ingestion_items SET state = :state, resource_id = :resource WHERE id = :id"),
+        {"state": state, "resource": resource, "id": item.id},
     )
+
+
+def identity(link: str) -> str | None:
+    """The URL a link's resource is known by in its workspace (docs/11 A02, A03): a GitHub repository as
+    https://github.com/<owner>/<name>, lower-cased (its repository_id is T004's), whatever page of it the link opens;
+    any other http(s) link conservatively normalised (links.canonical_url). None for a link without one: it makes a
+    resource of its own each time."""
+    url = links.openable(link)  # git@github.com:owner/name too
+    repository = links.github_candidate(url)
+    if repository is not None:
+        return f"https://github.com/{repository}"
+    try:
+        return links.canonical_url(url)
+    except ValueError:
+        return None
+
+
+def _merge(w: jobs.Writes, ws: UUID, known: str, digest: str, note: str) -> UUID:
+    """The resource a link already has: its new note added after what is there unless it is there already as a whole
+    (nothing is overwritten), and restored if it was deleted (docs/06 section 3). A hash that another link's alias
+    holds is no merge but an error (docs/06 section 8): the item fails."""
+    found = w.execute(
+        text("SELECT resource_id, normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash"),
+        {"ws": ws, "hash": digest},
+    ).one()
+    if found.normalized_url != known:
+        raise ValueError("another link's alias holds this link's hash")
+    w.execute(
+        text(
+            """UPDATE resources SET updated_at = now(), deleted_at = NULL,
+                      library_state = CASE WHEN library_state = 'deleted' THEN 'saved' ELSE library_state END,
+                      user_note = CASE
+                          WHEN :note = '' OR position(:block IN E'\n\n' || user_note || E'\n\n') > 0 THEN user_note
+                          WHEN user_note = '' THEN :note
+                          ELSE user_note || E'\n\n' || :note END
+               WHERE workspace_id = :ws AND id = :id"""
+        ),
+        {"ws": ws, "id": found.resource_id, "note": note, "block": f"\n\n{note}\n\n"},
+    )
+    resource: UUID = found.resource_id
+    return resource
+
+
+def _tag(w: jobs.Writes, ws: UUID, resource: UUID, names: list[str]) -> None:
+    """The request's tags on the resource, the user's: one tag per name however it is written (NFKC, case folded,
+    spaces around it dropped), shown as it was first written."""
+    for name in names:
+        shown = name.strip()
+        normal = unicodedata.normalize("NFKC", shown).casefold()
+        if not normal:
+            continue
+        tag = w.execute(
+            text(
+                """INSERT INTO tags(workspace_id, name, normalized_name) VALUES (:ws, :name, :normal)
+                   ON CONFLICT (workspace_id, normalized_name) DO UPDATE SET name = tags.name RETURNING id"""
+            ),
+            {"ws": ws, "name": shown, "normal": normal},
+        ).scalar_one()
+        w.execute(
+            text(
+                """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+                   VALUES (:ws, :resource, :tag, 'user') ON CONFLICT DO NOTHING"""
+            ),
+            {"ws": ws, "resource": resource, "tag": tag},
+        )
 
 
 def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
