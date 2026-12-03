@@ -320,6 +320,9 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("git@github.com:acme/demo.git.git", None),  # in git's SCP form too
         ("git@github.com.:acme/tool.git", "https://github.com/acme/tool"),  # the host's root dot, as over https
         ("https://github.com./acme/tool", "https://github.com/acme/tool"),
+        ("git@github.com..:acme/tool.git", None),  # one root dot at most
+        ("https://github.com//acme/tool/issues/7", "https://github.com//acme/tool/issues/7"),  # an empty segment
+        ("https://github.com/acme/tool/", "https://github.com/acme/tool"),
         ("https://github.com:80/acme/one/issues/1", "https://github.com:80/acme/one/issues/1"),  # another port
         ("https://github.com:443/acme/one", "https://github.com/acme/one"),
         ("https://github.com/acme/one#readme", "https://github.com/acme/one#readme"),  # a fragment: its own
@@ -497,6 +500,28 @@ def test_a_repository_with_the_host_s_root_dot_is_one_resource_in_both_forms(
         page.save(link)
     run_jobs()
     assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(1,)]
+
+
+def test_an_odd_address_saved_first_does_not_take_the_repository_s_place(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    page.save("https://github.com//acme/tool/issues/7")
+    run_jobs()
+    real = page.save("https://github.com/acme/tool")
+    run_jobs()
+    assert page.status(real)["items"][0]["status"] == "succeeded"
+    assert sorted(url for (url,) in page.rows("SELECT original_url FROM resources WHERE workspace_id = %s")) == [
+        "https://github.com//acme/tool/issues/7",
+        "https://github.com/acme/tool",
+    ]
+
+
+def test_a_tag_is_shown_as_first_written_spaces_and_all(page: Page, run_jobs: Callable[[], None]) -> None:
+    page.save("https://example.org/shown", hints={"tags": ["　Search "]})
+    run_jobs()
+    page.save("https://example.org/shown", hints={"tags": ["search"]})
+    run_jobs()
+    assert page.rows("SELECT name, normalized_name FROM tags WHERE workspace_id = %s") == [("　Search ", "search")]
 
 
 def test_a_long_repository_name_is_one_repository_however_its_suffix_is_written() -> None:

@@ -397,15 +397,16 @@ def _identity(link: str) -> str | None:
     scp = links.SCP.fullmatch(link)
     if scp is not None:  # git's SCP form: the path as written (links.SCP keeps one .git out of its group)
         segments = link.split(":", 1)[1].split("/")
-        repository = _repository(scp.group(1).lower().rstrip("."), None, segments) if len(segments) == 2 else None
+        host = scp.group(1).lower().removesuffix(".")  # the root dot, one at most
+        repository = _repository(host, None, segments) if len(segments) == 2 else None
         return None if repository is None else f"https://github.com/{repository}"
     raw, opened = urlsplit(link), urlsplit(links.openable(link))
-    host = (opened.hostname or "").rstrip(".")
+    host = (opened.hostname or "").removesuffix(".")
     url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
     parts = urlsplit(url)
     if parts.hostname != host.lower():
         return None
-    segments = parts.path.strip("/").split("/")
+    segments = parts.path.removeprefix("/").removesuffix("/").split("/")  # an empty segment stays, and fails
     if (
         not parts.query
         and not parts.fragment
@@ -529,7 +530,7 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
     for name in names:
         key = tag_key(name)
         if key:
-            first.setdefault(key, name.strip())
+            first.setdefault(key, name)  # shown as first written, spaces and all
     for key in sorted(first):
         w.execute(
             text(
