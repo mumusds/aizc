@@ -145,6 +145,10 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             "[https://example.org/Yahoo!]()",
         ),
         ("[https://example.org.](待补", ["https://example.org"], "[.](待补"),  # target left open: plain
+        # a label's target in angle brackets, or with a space before its parenthesis (re-check 2 F1)
+        ("[https://l.example](<https://t.example>)", ["https://t.example"], "[https://l.example](<>)"),
+        ("[https://l.example](https://t.example )", ["https://t.example"], "[https://l.example]( )"),
+        ("[https://a](https://b/[https://c](https://d))", ["https://b/[https://c](https://d)"], "[https://a]()"),
         ("见 [链接 https://a.com] 好", ["https://a.com"], "见 [链接 ] 好"),
         ("[http://[::1]/x] y", ["http://[::1]/x"], "[] y"),  # a bracket it opens itself stays
     ],
@@ -273,6 +277,7 @@ def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) 
         "https://" + "a\u3002" * 200_000 + "a/x",  # one host of 200,000 labels that goes on (R7-02)
         '](https://a "' * 50_000,  # titles left open
         "[https://a](" * 50_000,  # labels whose targets are left open (re-check F1)
+        "[https://a](" * 20_000 + ")" * 20_000,  # labels whose targets close, nested (re-check 2 F2)
         """](https://a "](https://b '""" * 25_000,
     ],
 )
@@ -282,6 +287,14 @@ def test_marked_out_links_and_host_dots_are_found_in_linear_time(text: str) -> N
     assert time.perf_counter() - started < 1.0
 
 
-def test_markdown_links_whose_labels_are_links_count_once() -> None:
-    text = " ".join("[https://example.org/Yahoo!](https://example.org/Yahoo!)" for _ in range(101))
-    assert len(links.links_in(text, 200)) == 101  # a batch within the limit stays within it (closing check F1)
+@pytest.mark.parametrize(
+    "link",
+    [
+        "[https://example.org/Yahoo!](https://example.org/Yahoo!)",  # closing check F1
+        "[https://l.example](<https://t.example>)",  # re-check 2 F1
+        "[https://l.example](https://t.example )",
+    ],
+)
+def test_markdown_links_whose_labels_are_links_count_once(link: str) -> None:
+    text = " ".join(link for _ in range(101))
+    assert len(links.links_in(text, 200)) == 101  # a batch within the limit stays within it
