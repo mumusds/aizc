@@ -149,9 +149,9 @@ export function App() {
     };
   }, []);
 
-  // Tab's choice holds while the text stays switchable. Once the bar is empty (nothing typed, nothing attached, however
-  // it got there: the text cleared, the last file removed), it starts over.
-  const empty = trim(typed) === '' && files.length === 0;
+  // Tab's choice holds while the text stays switchable. Once there is no text (however it went, files or none), it
+  // starts over: an empty bar shows search, files alone show save.
+  const empty = trim(typed) === '';
   useEffect(() => {
     if (empty) setForced(null);
   }, [empty]);
@@ -172,12 +172,12 @@ export function App() {
   // searches it both by what the label said then and by the preferences now; anything else, and it is dropped.
   const { run: searchNow } = search;
   useEffect(() => {
-    if (!preferences || !waiting) return;
+    if (!preferences || !waiting || composing) return; // text being composed: decided on what it becomes
     setWaiting(null);
     const asked = searchOf(typed, found.command);
     const still = waiting.value === typed && waiting.mode === 'search' && mode === 'search';
     if (still && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
-  }, [preferences, waiting, typed, mode, found.command, searchNow]);
+  }, [preferences, waiting, composing, typed, mode, found.command, searchNow]);
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
   // closes this answer (or failure).
   const current = searchOf(typed, found.command);

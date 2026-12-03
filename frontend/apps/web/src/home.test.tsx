@@ -47,9 +47,13 @@ const SAVED = {
   default_ai_policy: {},
 };
 let mounted: (() => Promise<void>) | null = null;
-afterEach(async () => {
+/** Unmounts the page a test mounted (after each test, and in a test that mounts another after it). */
+async function unmount() {
   await mounted?.();
   mounted = null;
+}
+afterEach(async () => {
+  await unmount();
   globalThis.fetch = original;
 });
 
@@ -223,8 +227,7 @@ test('a file added after Tab chose search makes the mode save, and nothing is se
     assert.equal(page.label(), zh['command.mode.save'], short_text_enter);
     await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
     assert.equal(page.searches.length, 0, short_text_enter);
-    await mounted?.();
-    mounted = null;
+    await unmount();
   }
 });
 
@@ -805,8 +808,7 @@ test('preferences answered in another shape than the contract’s leave the defa
       [{ query: '周三前过一遍文案', mode: 'keyword', scope: 'all' }],
       JSON.stringify(body),
     );
-    await mounted?.();
-    mounted = null;
+    await unmount();
   }
 });
 
@@ -940,8 +942,7 @@ test('Enter pressed before the preferences come is dropped if the text changed, 
   await changed.come();
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0, 'the text Enter was pressed on is gone');
-  await mounted?.();
-  mounted = null;
+  await unmount();
 
   const memo = heldBack();
   page = await home(t, { short_text_enter: 'memo' }, { preferences: memo.preferences });
@@ -951,8 +952,7 @@ test('Enter pressed before the preferences come is dropped if the text changed, 
   assert.equal(page.label(), zh['command.mode.memo']);
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0, 'Enter keeps a memo now: nothing is searched');
-  await mounted?.();
-  mounted = null;
+  await unmount();
 
   const prompted = heldBack();
   page = await home(t, { auto_encrypt_weak: 'prompt' }, { preferences: prompted.preferences });
@@ -977,4 +977,38 @@ test('Tab pressed before the preferences come leaves only the modes they allow: 
   assert.equal(page.label(), zh['command.mode.search']);
   await page.press('Tab');
   assert.equal(page.label(), zh['command.mode.memo']);
+});
+
+test('an Enter kept for the preferences waits for a composition too, and then searches once', async (t) => {
+  const held = heldBack();
+  const page = await home(t, {}, { preferences: held.preferences });
+  const compose = (type: 'compositionstart' | 'compositionend') =>
+    act(async () => page.field.dispatchEvent(new dom.window.CompositionEvent(type, { bubbles: true })));
+  await page.type('向量');
+  await page.press('Enter');
+  await compose('compositionstart');
+  await held.come();
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0, 'composing: nothing yet');
+  await page.type('向量'); // the composition given up: the text as it was
+  await compose('compositionend');
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量', mode: 'keyword', scope: 'all' }],
+  );
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 1, 'the Enter overtook the live search the composition’s end started');
+});
+
+test('clearing the text with files still attached drops Tab’s choice: save, with the files kept', async (t) => {
+  const page = await home(t);
+  await act(async () => page.field.dispatchEvent(carrying('paste', [new dom.window.File(['x'], 'a.txt')])));
+  await page.type('说明文字');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.type('');
+  assert.equal(page.label(), zh['command.mode.save']);
+  assert.equal(page.container.querySelectorAll('.cmd__files .tag').length, 1);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
 });
