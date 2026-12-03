@@ -373,8 +373,8 @@ def identity(link: str) -> str | None:
     Any http(s) link is itself, conservatively normalised (links.canonical_url, which refuses what it cannot take as
     written, control characters included), its host as the address it is saved under has it (links.openable: IDNA
     without transitional mapping, so faß.example stays itself), its path, query and fragment as written (a signed
-    query keeps its bytes, docs/11 A10). A host openable cannot write in ASCII, or that normalising changes, gives no
-    identity: the link would otherwise be known by another site's address.
+    query keeps its bytes, docs/11 A10). A host that normalising changes from the saved address's (one openable
+    leaves as written, say) gives no identity: the link would otherwise be known by another site's address.
 
     A GitHub link is its repository, https://github.com/<owner>/<name> lower-cased, without .git (its repository_id is
     T004's), only where nothing else can be meant: no query, no fragment, no dot segment, an owner that is not one of
@@ -397,8 +397,6 @@ def _identity(link: str) -> str | None:
         return f"https://github.com/{repository}" if repository is not None and len(path) == 2 else None
     raw, opened = urlsplit(link), urlsplit(links.openable(link))
     host = (opened.hostname or "").rstrip(".")
-    if not host.isascii():
-        return None
     url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
     parts = urlsplit(url)
     if parts.hostname != host.lower():
