@@ -18,12 +18,13 @@ from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import pipeline, worker
-from app.db import create_db_engine
+from app import jobs, pipeline, worker
+from app.db import create_db_engine, set_context
 
 PATH = "/api/v1/ingestions"
 SEARCH = "/api/v1/search"
 REPO = "ai 编程 https://github.com/xxx/xxx"
+PEM = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
 
 
 @dataclass
@@ -260,8 +261,10 @@ def test_a_short_input_with_a_plaintext_secret_is_refused_and_leaves_nothing(
 
 
 def test_a_long_text_is_not_held_back_by_the_rule_for_short_input(saver: Saver) -> None:
-    text = "部署记录\n" * 6 + "root Abc@123"  # six lines and more: not a short input (docs/32 section 5)
-    assert saver.save(text)["status"] == "accepted"
+    """Six lines and more is no short input (docs/32 section 5): saved, even with a password or a private key in it
+    (a key counts as strong in a long text for the command bar, but the API's rule is for short input)."""
+    for text in ("部署记录\n" * 6 + "root Abc@123", "笔记\n" * 6 + PEM):
+        assert saver.save(text)["status"] == "accepted"
 
 
 @pytest.mark.parametrize(
@@ -301,3 +304,46 @@ def test_an_idempotency_key_is_required(saver: Saver) -> None:
     response = saver.page.post(PATH, json={"input_text": REPO, "source_kind": "manual"}, headers=writes(saver.csrf))
     assert response.status_code == 422
     assert response.json()["error"]["details"] == {"fields": ["header.idempotency-key"]}
+
+
+def test_where_it_came_from_a_type_named_by_the_request_and_a_link_at_the_end_of_a_sentence(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    receipt = saver.save(
+        "收藏 https://github.com/a/b.", client="extension", source_kind="extension",
+        hints={"type_hint": "website", "subtype": "bookmark"},
+    )  # fmt: skip
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == "website"  # named by the request, before classify_url's project
+    assert saver.rows(
+        "SELECT r.subtype, r.original_url, s.capture_method FROM resources r JOIN resource_sources s"
+        " ON s.resource_id = r.id WHERE r.id = %s",
+        item["resource_id"],
+    ) == [("bookmark", "https://github.com/a/b", "extension")]  # the full stop after it is the sentence's
+
+
+def test_a_title_is_at_most_500_characters(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    long_link = "https://example.com/" + "a" * 600
+    receipt = saver.save(long_link)
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    ((title, url),) = saver.rows("SELECT title, original_url FROM resources WHERE id = %s", item["resource_id"])
+    assert (len(title), title[-1], url) == (500, "…", long_link)
+
+
+def test_the_first_job_run_again_makes_nothing_more(
+    saver: Saver, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    """A job that ran but whose success was not recorded runs again (T019): the ingestion is complete, so nothing is
+    made twice."""
+    receipt = saver.save(REPO)
+    run_jobs()
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+            pipeline._make(jobs.Writes(conn), saver.account.workspace_id, uuid.UUID(receipt["ingestion_id"]))
+    finally:
+        engine.dispose()
+    assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(1,)]
