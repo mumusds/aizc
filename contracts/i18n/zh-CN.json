@@ -97,7 +97,7 @@
   "receipt.saved_processing": "已存入，正在后台整理",
   "receipt.saved_snippet": "已存为片段",
   "receipt.sending": "正在存入",
-  "receipt.failed": "处理出错，这一项没有存成；你提交的原文已保留。",
+  "receipt.failed": "后台处理失败，已保留原始输入。",
   "receipt.cancelled": "已取消",
   "receipt.error": "没有存入：服务器没有收下。你的输入还在。",
   "receipt.unknown": "还不能确定是否已存入。你的输入还在，可以重试。",

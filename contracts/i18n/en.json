@@ -97,7 +97,7 @@
   "receipt.saved_processing": "Saved; organizing in the background",
   "receipt.saved_snippet": "Saved as a snippet",
   "receipt.sending": "Saving",
-  "receipt.failed": "Processing failed, so this item was not saved; the text you sent is kept.",
+  "receipt.failed": "Processing failed in the background; the original input is kept.",
   "receipt.cancelled": "Cancelled",
   "receipt.error": "Not saved: the server did not take it. Your input is still here.",
   "receipt.unknown": "Not sure yet whether it was saved. Your input is still here; you can retry.",
