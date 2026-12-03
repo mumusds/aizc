@@ -1,0 +1,277 @@
+"""searchKnowledge's keyword mode (R037, M1's minimal search): permission first, then every word in the title or the
+saved raw input; a secret by its label alone; filters, scopes, order and pages as the contract has them."""
+
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+PATH = "/api/v1/search"
+
+
+@dataclass
+class Searcher:
+    """A signed-in browser page of one account, and that account's workspace to seed resources into."""
+
+    page: TestClient
+    csrf: str
+    account: Account
+    db: LiveDatabase
+    contract: Contract
+
+    def search(self, query: str, status: int = 200, **fields: Any) -> Any:
+        response = self.page.post(PATH, json={"query": query, "mode": "keyword", **fields}, headers=writes(self.csrf))
+        assert response.status_code == status, response.text
+        return self.contract.check("searchKnowledge", response)
+
+    def ids(self, query: str, **fields: Any) -> list[uuid.UUID]:
+        return [uuid.UUID(hit["resource_id"]) for hit in self.search(query, **fields)["results"]]
+
+    def seed(self, title: str, *, raw_input: str | None = None, **columns: Any) -> uuid.UUID:
+        """A resource in this workspace (as T001's save will write it), with one source if raw_input is given."""
+        values = {"type": "note", "source_kind": "manual", **columns, "title": title}
+        if values["type"] == "secret":
+            values["ai_policy"] = "disabled"
+        names = ", ".join(values)
+        marks = ", ".join(["%s"] * len(values))
+        with self.db.admin() as su:
+            row = su.execute(
+                f"INSERT INTO resources(workspace_id, {names}) VALUES (%s, {marks}) RETURNING id",  # noqa: S608
+                (self.account.workspace_id, *values.values()),
+            ).fetchone()
+            assert row
+            if raw_input is not None:
+                su.execute(
+                    "INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)"
+                    " VALUES (%s, %s, 'command_bar', %s)",
+                    (self.account.workspace_id, row[0], raw_input),
+                )
+        resource_id: uuid.UUID = row[0]
+        return resource_id
+
+
+@pytest.fixture
+def searcher(
+    live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., Account], contract: Contract
+) -> Iterator[Searcher]:
+    account = make_account()
+    page = browser(live_app)
+    yield Searcher(page, sign_in(page, account), account, live_db, contract)
+
+
+def test_a_word_in_the_title_alone_or_in_the_raw_input_alone_finds_the_resource(searcher: Searcher) -> None:
+    by_title = searcher.seed("pgvector 入门笔记")
+    by_raw = searcher.seed("收藏的一条备忘", raw_input="记得试试 pgvector 的 HNSW 索引")
+    searcher.seed("无关的资源", raw_input="完全不相干")
+
+    body = searcher.search("pgvector")
+    assert [uuid.UUID(h["resource_id"]) for h in body["results"]] == [by_title, by_raw]  # the title weighs more
+    title_hit, raw_hit = body["results"]
+    assert title_hit["match_reasons"] == ["title"] and raw_hit["match_reasons"] == ["raw_input"]
+    assert title_hit["rank_score"] > raw_hit["rank_score"] > 0
+    assert raw_hit["snippet"] == "记得试试 pgvector 的 HNSW 索引"
+    assert raw_hit["is_encrypted"] is False and raw_hit["block_ids"] == [] and raw_hit["resource_type"] == "note"
+    assert body["query"] == "pgvector" and body["answer"] is None and body["degraded_reasons"] == []
+    assert body["next_cursor"] is None
+    assert searcher.ids("入门") == [by_title]
+    assert searcher.ids("HNSW") == [by_raw]
+
+
+def test_every_word_must_appear_case_aside_and_wildcards_are_plain_characters(searcher: Searcher) -> None:
+    both = searcher.seed("Postgres 向量检索", raw_input="HNSW index")
+    searcher.seed("100% 的覆盖率_统计")
+    assert searcher.ids("postgres hnsw") == [both]  # one word in the title, one in the raw input
+    assert searcher.ids("  POSTGRES　向量  ") == [both]  # any space between words, upper case alike
+    assert searcher.ids("postgres 不存在的词") == []
+    assert searcher.ids("%") != [] and searcher.ids("Postgres %") == []  # % and _ are no LIKE wildcards
+    assert searcher.ids("覆盖率_统计") != [] and searcher.ids("覆盖_率") == []
+    assert searcher.search("   ")["results"] == []  # no word: nothing is found, not everything
+
+
+def test_permission_comes_first_another_workspace_and_deleted_resources_are_never_found(
+    searcher: Searcher, live_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    mine = searcher.seed("知藏的检索设计")
+    deleted = searcher.seed("知藏的检索设计（已删）", library_state="deleted", deleted_at=datetime.now(UTC))
+    archived = searcher.seed("知藏的检索设计（归档）", library_state="archived")
+    discovered = searcher.seed("知藏的检索设计（发现）", library_state="discovered")
+    other_account = make_account()
+    page = browser(live_app)
+    other = Searcher(page, sign_in(page, other_account), other_account, searcher.db, contract)
+    theirs = other.seed("知藏的检索设计（别人的）")
+
+    assert searcher.ids("检索设计") == [mine]  # saved only by default
+    assert set(searcher.ids("检索设计", filters={"library_states": ["saved", "archived", "discovered"]})) == {
+        mine,
+        archived,
+        discovered,
+    }
+    assert deleted not in searcher.ids("检索设计", filters={"library_states": ["archived"]})
+    assert other.ids("检索设计") == [theirs]
+
+
+def test_a_secret_is_found_by_its_label_alone_with_an_empty_snippet(searcher: Searcher) -> None:
+    secret = searcher.seed("公司 VPN 账号", type="secret", raw_input="vpnword 不该被搜到", user_note="vpnnote")
+    hits = searcher.search("VPN")["results"]
+    assert [uuid.UUID(h["resource_id"]) for h in hits] == [secret]
+    assert hits[0]["is_encrypted"] is True and hits[0]["snippet"] == "" and hits[0]["match_reasons"] == ["title"]
+    assert searcher.ids("vpnword") == []
+    assert searcher.ids("vpnnote", scope="urls") == []
+
+
+def test_scope_urls_looks_in_the_title_the_link_and_the_note_not_the_raw_input(searcher: Searcher) -> None:
+    linked = searcher.seed(
+        "一个仓库",
+        type="project",
+        original_url="https://github.com/pgvector/pgvector",
+        user_note="向量扩展",
+        raw_input="rawonlyword",
+    )
+    assert searcher.ids("github.com/pgvector", scope="urls") == [linked]
+    hit = searcher.search("向量扩展", scope="urls")["results"][0]
+    assert hit["match_reasons"] == ["user_note"] and hit["original_url"] == "https://github.com/pgvector/pgvector"
+    assert searcher.ids("rawonlyword", scope="urls") == []
+    assert searcher.ids("rawonlyword") == [linked]
+
+
+def test_each_filter_narrows_the_results(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    memo = searcher.seed("过滤 一", subtype="memo", content_language="zh-CN", created_at=now - timedelta(days=10))
+    page = searcher.seed("过滤 二", type="website", subtype="bookmark", original_url="https://www.github.com/a",
+                         content_language="en", read_later_at=now)  # fmt: skip
+    done = searcher.seed("过滤 三", type="article", original_url="https://example.org/x", read_later_at=now,
+                         read_later_done_at=now)  # fmt: skip
+    ws = searcher.account.workspace_id
+    with searcher.db.admin() as su:
+        tag = su.execute(
+            "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s,'t','t') RETURNING id", (ws,)
+        )
+        tag_id = tag.fetchone()[0]  # type: ignore[index]
+        su.execute("INSERT INTO resource_tags VALUES (%s, %s, %s, 'user')", (ws, memo, tag_id))
+        cat = su.execute("INSERT INTO categories(workspace_id, name, normalized_name) VALUES (%s,'c','c') RETURNING id",
+                         (ws,))  # fmt: skip
+        category_id = cat.fetchone()[0]  # type: ignore[index]
+        su.execute("INSERT INTO resource_categories VALUES (%s, %s, %s, 'user')", (ws, done, category_id))
+
+    def only(**filters: Any) -> set[uuid.UUID]:
+        return set(searcher.ids("过滤", filters=filters))
+
+    assert only() == {memo, page, done}
+    assert only(types=["website", "article"]) == {page, done}
+    assert only(types=[]) == {memo, page, done}  # an empty list restricts nothing
+    assert only(subtypes=["memo"]) == {memo}
+    assert only(tag_ids=[str(tag_id)]) == {memo}
+    assert only(category_ids=[str(category_id)]) == {done}
+    assert only(created_before=(now - timedelta(days=1)).isoformat()) == {memo}
+    assert only(created_after=(now - timedelta(days=1)).isoformat()) == {page, done}
+    assert only(read_later="pending") == {page}
+    assert only(read_later="done") == {done}
+    assert only(languages=["zh"]) == {memo}  # a language takes its regional forms
+    assert only(languages=["EN"]) == {page}
+    assert only(domains=["github.com"]) == {page}  # and a domain the hosts under it
+    assert only(domains=["example.org", "nothing.test"]) == {done}
+    assert only(domains=["hub.com"]) == set()  # not a suffix of a name, only of whole labels
+    body = searcher.search("过滤", filters={"types": ["note"]})
+    assert body["query_interpretation"] == {
+        "explanation": "",
+        "filters": {"types": ["note"], "library_states": ["saved"]},
+    }
+
+
+def test_order_by_date_or_stars_and_pages_by_cursor(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    old = searcher.seed("排序 旧", created_at=now - timedelta(days=2))
+    new = searcher.seed("排序 新", created_at=now - timedelta(days=1))
+    starred = searcher.seed("排序 项目", type="project", created_at=now - timedelta(days=3))
+    with searcher.db.admin() as su:
+        su.execute(
+            "INSERT INTO github_repositories(workspace_id, resource_id, repository_id, full_name, stars)"
+            " VALUES (%s, %s, 1, 'a/b', 50)",
+            (searcher.account.workspace_id, starred),
+        )
+    assert searcher.ids("排序", sort="created_desc") == [new, old, starred]
+    assert searcher.ids("排序", sort="stars_desc") == [starred, new, old]  # stars rank projects; the rest by date
+
+    first = searcher.search("排序", sort="created_desc", limit=2)
+    assert [uuid.UUID(h["resource_id"]) for h in first["results"]] == [new, old] and first["next_cursor"]
+    rest = searcher.search("排序", sort="created_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == [starred] and rest["next_cursor"] is None
+    for cursor in ("abc", "0", "-1", "1" * 7):
+        error = searcher.search("排序", 422, cursor=cursor)
+        assert error["error"]["code"] == "invalid_request" and error["error"]["details"] == {"fields": ["cursor"]}
+
+
+def test_hybrid_runs_as_keyword_and_no_answer_is_given_each_said_in_degraded_reasons(searcher: Searcher) -> None:
+    found = searcher.seed("降级 测试")
+    response = searcher.page.post(PATH, json={"query": "降级", "answer": True}, headers=writes(searcher.csrf))
+    body = searcher.contract.check("searchKnowledge", response)
+    assert response.status_code == 200
+    assert body["degraded_reasons"] == ["hybrid_unavailable", "answer_unavailable"] and body["answer"] is None
+    assert [uuid.UUID(h["resource_id"]) for h in body["results"]] == [found]
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"query": ""},
+        {"query": "x" * 4001},
+        {"query": "x", "limit": 0},
+        {"query": "x", "limit": 101},
+        {"query": "x", "limit": "10"},
+        {"query": "x", "answer": "true"},
+        {"query": "x", "mode": "semantic"},
+        {"query": "x", "filters": {"library_states": []}},
+        {"query": "x", "filters": {"library_states": ["deleted"]}},
+        {"query": "x", "filters": {"created_after": "2026-01-01T00:00:00"}},  # no time zone
+        {"query": "x", "unknown": 1},
+    ],
+)
+def test_a_request_outside_the_contract_is_refused(searcher: Searcher, request_body: dict[str, Any]) -> None:
+    response = searcher.page.post(PATH, json=request_body, headers=writes(searcher.csrf))
+    assert response.status_code == 422, request_body
+    assert searcher.contract.check("searchKnowledge", response)["error"]["code"] == "invalid_request"
+
+
+def test_a_token_needs_search_read_and_no_one_signed_out_searches(searcher: Searcher, live_app: FastAPI) -> None:
+    found = searcher.seed("令牌 搜索")
+    tokens = {}
+    for scopes in (["search:read"], ["jobs:read"]):
+        issued = searcher.page.post(
+            "/api/v1/tokens",
+            json={"name": "cli", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
+            headers=writes(searcher.csrf),
+        )
+        assert issued.status_code == 201, issued.text
+        tokens[scopes[0]] = issued.json()["token"]
+    client = TestClient(live_app)
+    allowed = client.post(PATH, json={"query": "令牌", "mode": "keyword"}, headers=bearer(tokens["search:read"]))
+    assert allowed.status_code == 200
+    assert [uuid.UUID(h["resource_id"]) for h in searcher.contract.check("searchKnowledge", allowed)["results"]] == [
+        found
+    ]
+    refused = client.post(PATH, json={"query": "令牌"}, headers=bearer(tokens["jobs:read"]))
+    assert refused.status_code == 403 and refused.json()["error"]["code"] == "insufficient_scope"
+    signed_out = client.post(PATH, json={"query": "令牌"})
+    assert signed_out.status_code == 401
+    searcher.contract.check("searchKnowledge", signed_out)
+    no_csrf = searcher.page.post(PATH, json={"query": "令牌"}, headers={"Origin": "https://testserver"})
+    assert no_csrf.status_code == 403 and no_csrf.json()["error"]["code"] == "csrf_failed"
+
+
+def test_the_snippet_is_a_window_around_the_first_word_found_or_the_start_of_the_text(searcher: Searcher) -> None:
+    long_text = "开头" + "甲" * 3000 + " 目标词 " + "乙" * 3000
+    deep = searcher.seed("长文", raw_input=long_text)
+    by_title = searcher.seed("标题里有 窗口词", raw_input="正文开头 " + "丙" * 500)
+    hit = searcher.search("目标词")["results"][0]
+    assert uuid.UUID(hit["resource_id"]) == deep
+    assert "目标词" in hit["snippet"] and len(hit["snippet"]) <= 160 and not hit["snippet"].startswith("开头")
+    assert hit["snippet"].startswith("甲" * 39)  # 40 characters lead in, the space before the word among them
+    title_hit = searcher.search("窗口词")["results"][0]
+    assert uuid.UUID(title_hit["resource_id"]) == by_title and title_hit["match_reasons"] == ["title"]
+    assert title_hit["snippet"].startswith("正文开头 丙") and len(title_hit["snippet"]) <= 160

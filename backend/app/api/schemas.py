@@ -5,7 +5,7 @@ validate every response body against the contract.
 """
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
 
@@ -289,3 +289,88 @@ class PreferencesWrite(Body):
         if not self.model_fields_set:
             raise ValueError("at least one preference")
         return self
+
+
+# searchKnowledge (docs/07, docs/13). A filter that is not given restricts nothing; the defaults below only make the
+# fields optional (the contract has no null for them), and the search reads which fields the request set.
+NOT_GIVEN: Any = None  # the default of an optional field the contract does not let be null
+LibraryState = Literal["saved", "discovered", "archived"]
+Subtype = Literal["memo", "snippet", "bookmark", "video"]
+Limit = Annotated[int, Field(ge=1, le=100), BeforeValidator(_whole_number)]
+
+
+def _saved_only() -> list[LibraryState]:
+    return ["saved"]  # deleted is never searched; discovered and archived only when asked for (docs/13 §3)
+
+
+class SearchFilters(Body):
+    library_states: list[LibraryState] = Field(default_factory=_saved_only, min_length=1, max_length=3)
+    types: list[ResourceType] = Field(default=NOT_GIVEN, max_length=7)
+    tag_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=20)
+    category_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=10)
+    created_after: AwareDatetime = Field(default=NOT_GIVEN)
+    created_before: AwareDatetime = Field(default=NOT_GIVEN)
+    subtypes: list[Subtype] = Field(default=NOT_GIVEN, max_length=4)
+    read_later: Literal["pending", "done"] = Field(default=NOT_GIVEN)
+    languages: list[Annotated[str, Field(min_length=2, max_length=35)]] = Field(default=NOT_GIVEN, max_length=5)
+    domains: list[Annotated[str, Field(min_length=1, max_length=253)]] = Field(default=NOT_GIVEN, max_length=20)
+
+
+class SearchRequest(Body):
+    query: str = Field(min_length=1, max_length=4000)
+    filters: SearchFilters = Field(default_factory=SearchFilters)
+    mode: Literal["keyword", "hybrid"] = "hybrid"
+    answer: StrictBool = False
+    answer_sources: Literal["all", "remote_allowed_only"] = "all"
+    limit: Limit = 10
+    cursor: Annotated[str, Field(max_length=4000)] | None = None
+    scope: Literal["all", "urls"] = "all"
+    sort: Literal["relevance", "created_desc", "stars_desc"] = "relevance"
+    locale: Locale = Field(default=NOT_GIVEN)
+
+
+SubtypeOrNone = Annotated[
+    Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
+]
+
+
+class SearchHit(Body):
+    resource_id: UUID
+    resource_type: ResourceType
+    title: str
+    original_url: Annotated[str, Field(json_schema_extra={"format": "uri"})] | None
+    snippet: str
+    content_version_id: UUID | None
+    block_ids: list[str]
+    rank_score: float
+    match_reasons: list[str]
+    resource_subtype: SubtypeOrNone
+    is_encrypted: bool
+
+
+class Citation(Body):
+    resource_id: UUID
+    version_id: UUID
+    block_id: str
+    quote: str = Field(min_length=1, max_length=2000)
+    display_label: str
+
+
+class SearchAnswer(Body):
+    status: Literal["answered", "no_evidence", "vault_only"]
+    text: str
+    citations: list[Citation]
+
+
+class QueryInterpretation(Body):
+    explanation: str
+    filters: SearchFilters
+
+
+class SearchResponse(Body):
+    query: str
+    results: list[SearchHit]
+    query_interpretation: QueryInterpretation
+    answer: SearchAnswer | None
+    degraded_reasons: list[str]
+    next_cursor: str | None

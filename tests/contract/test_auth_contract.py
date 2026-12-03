@@ -16,6 +16,8 @@ from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
 SERVED = ("R025", "R018", "R054", "R038")  # requirements whose operations are implemented so far
+# Operations served before the rest of their requirement: R037's searchKnowledge (T037); its createIngestion is T001's.
+SERVED_AHEAD = {"searchKnowledge": "R037"}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -36,6 +38,12 @@ MODELS: dict[str, type[BaseModel]] = {
         "AIProviderWrite",
         "Preferences",
         "PreferencesWrite",
+        "SearchFilters",
+        "SearchRequest",
+        "SearchHit",
+        "Citation",
+        "SearchAnswer",
+        "SearchResponse",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")
@@ -101,7 +109,18 @@ def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, c
         assert rule.access == expected, operation_id
         assert list(rule.scopes) == op["x-required-scopes"], operation_id
         checked += 1
-    assert checked == sum(len(REQUIREMENTS[r]["operation_ids"]) for r in SERVED)
+    assert checked == sum(len(REQUIREMENTS[r]["operation_ids"]) for r in SERVED) + len(SERVED_AHEAD)
+
+
+@pytest.mark.parametrize(("operation_id", "requirement"), SERVED_AHEAD.items())
+def test_an_operation_served_ahead_belongs_to_a_requirement_not_yet_served(
+    operation_id: str, requirement: str, offline_config: AppConfig
+) -> None:
+    """Once the whole requirement is served it moves to SERVED, and the operation leaves this list."""
+    assert operation_id in REQUIREMENTS[requirement]["operation_ids"]
+    assert requirement not in SERVED
+    assert operation_id in served_operations(offline_config)
+    assert not set(REQUIREMENTS[requirement]["operation_ids"]) <= set(served_operations(offline_config))
 
 
 def test_token_scopes_are_the_contract_scopes_without_instance_admin() -> None:
