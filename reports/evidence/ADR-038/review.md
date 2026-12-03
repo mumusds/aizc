@@ -23,10 +23,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的一遍在 `c4f67c6` 上（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`，每条命令的退出码都是 0。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`。
 
-- 受测提交：`445017e`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`
+- 受测提交：`c480d54`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`
 
 | 命令 | 结果 |
 |---|---|
@@ -40,11 +40,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T135014-manifest` | `result.json` `125076b65207f6a8e035981642293392d97d16440bf563b288fa09bb6c78c110` |
-| docs | `20261203T135014-docs` | `result.json` `584d944a10cae17c58d807d393cdcb7edddc902518fac9a79cb11c21a9583da5`；`pytest-docs.log` `cc39a8f3f2f71137fe1f30643920ab12fb9d933fd84a5f4fe310c02c76657cf6` |
-| reference | `20261203T135044-reference` | `result.json` `4059e26b589778d62f650b5eb799471a37defef04e98d4d2d9477b012d5bc104`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
-| design | `20261203T135053-design` | `result.json` `546e2f882c2ebcf89babca7aa4430bc27b881947161874c25b1a64bee8b625a5`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
-| db | `20261203T135053-db` | `result.json` `e1a15b6b15434f1621864f21078471001f1376f4352aaee408a9dfaa28714344`；`pytest-db.log` `9d5c2c5f39488db776faa3818ff878ef19027bf0afd551a92e5e1bad8f51c247` |
+| manifest | `20261203T135744-manifest` | `result.json` `e694d68eb768938a0bb42e2f7227a72b1215f13564d5ca823a636a76b1aa3d2e` |
+| docs | `20261203T135744-docs` | `result.json` `bd41c69a69bff58ff09b04bd67b04a8f5bde697d51ac39232a92b18c075adc4a`；`pytest-docs.log` `89e18e961ffc5df515b1aad591c15bc32c38b73177cc17a247372f0bb0439f27` |
+| reference | `20261203T135815-reference` | `result.json` `a6cb7a9b3a1d92a586d4b04f9ed410ebe39095d68725ab51eca3c40dfa13b86d`；`pytest-reference.log` `82a63a663aaadae643f9dff0b8de34eccdeeb8e8e4f998179c12ca2dd5b46b9c` |
+| design | `20261203T135823-design` | `result.json` `4b93650aa89b67d0bfa26c92dcb7d8d0615ee166afc21bd7bcc26ebf247b83dd`；`pytest-design.log` `64620d6323e9ad05d54c9d9dfdbd8b63b13f26422bba5803058c5bdca0d76b8c` |
+| db | `20261203T135824-db` | `result.json` `d32cdcd26fa0d13b653750467891d93f093935e9c1b1b5f9ad7f264709dc1a86`；`pytest-db.log` `f7996a5d3ed497602fba82498f9ecd8a09f24c9f36dc3bb4858763c582520b08` |
 
 ## 第 1 轮
 
@@ -60,3 +60,17 @@
 | ADR038-04 | 中 | 三种引擎的回执行比对被写成已有的覆盖 | 属实：那些端到端测试还没有提交 | 决定、代价与测试三段改为 T001 第 3 片要交付的要求，届时在它的记录里写明用例、提交号与结果 |
 
 高、中级条数：4。
+
+## 第 2 轮
+
+- 审核的提交：`f8ea353...f89ef66`
+- 结论：changes_requested；高 0、中 1；后续待办 1 条。
+- 原始结果：`reports/runtime/codex-review-20261203T135123Z-r2.VYIhc7/review.json`，SHA-256 `496d302905346b9137770db6516ffc1c2ca61b348c18e076a8e791702cb14ab5`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`c480d54`） |
+|---|---|---|---|---|
+| ADR038-05 | 中 | 完成以后逐字比标题，会把取到网页标题的产品判错：原型的回执一直显示链接 | 属实：原型把标题抄进回执，之后取到的标题只进资源 | 验收写明比的是还没有取到网页标题时的那一行（M1 不抓取网页，标题一直是链接）；取到标题以后换成标题，归 T006、T007 验证 |
+
+后续待办：ADR-034 分支也修改了 T061 的同一步骤和 T099 的验收。合并两个分支时需同时保留首页、命令菜单、回执整页及普通链接回执区域的比对要求。
+
+高、中级条数：1。
