@@ -6,10 +6,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`；`cf406bb`（第 3 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 的 SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`；`cf406bb`（第 3 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 的 SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`；`8a0321a`（第 4 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T122304Z/`，`run.txt` 的 SHA-256 `225f6b1de1711b6f3abddebc2048d62f6ef215da536b0dad3b53b4af12217aa8`。
 
-- 受测提交：`8a0321a`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr37-verify-20261203T122304Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `225f6b1de1711b6f3abddebc2048d62f6ef215da536b0dad3b53b4af12217aa8`
+- 受测提交：`4f0e707`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr37-verify-20261203T124120Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `aee4912dad7cb3694a0f0a8dac0ce40d3a561dca86e09da0e25dee92fb406911`
 
 | 命令 | 结果 |
 |---|---|
@@ -25,11 +25,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T122304-manifest` | `result.json` `8c4e88d2a4c8c94b475dac9d3ef0cf0ad5d7bbc7eb230130d912a88be76505e6` |
-| docs | `20261203T122304-docs` | `result.json` `6c70e5c29ba83b83fd7729dbb6aef1f97200e3fb79419ad741dc076beb2a0e88`；`pytest-docs.log` `7f43e4e3546978ceecb7c4a65e6f8f7723206d0ba07a5aaa2640e2cf5b0e6ff3` |
-| reference | `20261203T122336-reference` | `result.json` `e5fc956b2086fcdb4cbcb932fc56cd50358661818efcc500c3788246889379e5`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
-| design | `20261203T122344-design` | `result.json` `1f2152368d77f7edffbceb7c9efd7b7dfae247db56bbb5b429e962486dff639c`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
-| db | `20261203T122345-db` | `result.json` `0e8ac48acf9b5cf1e7c926e570d6910fe8dd7d6c132bc96318d5fd937743af5d`；`pytest-db.log` `cadd0df87f814a7d52b26114dfecc809fb9249fcc743a7074b3b67a9532e1e25` |
+| manifest | `20261203T124121-manifest` | `result.json` `cc71d25c77fb2b362ef7eb77803fdbff680fd8b814b19fd2e2044aacc5ef6c32` |
+| docs | `20261203T124121-docs` | `result.json` `ce3d86655c93858d2877ec88342301a082dae9688fc775e6122034c26bade25a`；`pytest-docs.log` `4509fa8888d8f07bd7ee2f49ea13ae622b63127b46cab9d65131609b9e93003d` |
+| reference | `20261203T124151-reference` | `result.json` `2a5cc04f004d45df49dbc98655fe11db9c39cacd0e6e37cd10e2a2afb15a0e91`；`pytest-reference.log` `704a852730c47b221c1c04fbe45b9627abf20b0db0ffc9b24ba993d014f81afe` |
+| design | `20261203T124159-design` | `result.json` `87ef8afc5c190962c173c58bea7c1d34b7ff179f628f0f2b5d0c75d54c803cf4`；`pytest-design.log` `a2cbd71a84ad7eb509e78f87d96ee40d50c9aa7a9e091e71186daf11164767f2` |
+| db | `20261203T124200-db` | `result.json` `5fc97ab388010c63a8e4e1246dcf54546ab2a6cccfd1fae13870725c304d2188`；`pytest-db.log` `7fc77236eae61a2742e27939d5db67cfb5d917a3e256108fcb2fe22ef3947cba` |
 
 ## 第 1 轮
 
@@ -96,3 +96,16 @@
 | R4-02 | 中 | 过了重试期限，`receipt.unknown` 仍说可以重试 | 属实 | 两份 `receipt.unknown` 去掉“可以重试”；重试是这一行用 `error.retry` 的按钮，只在账号、工作区与 24 小时的边界之内出现 |
 
 高、中级条数：2。
+
+## 第 5 轮
+
+- 审核的提交：`ad2a69a...5fac29e`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 1 条（T011 对齐 `receipt.exists`，同前几轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T122415Z-r5.WyG9vB/review.json`，SHA-256 `6a1d3011e5529ac3401b3669bf152eafda346e3daba5addc4a2c00c43077a24f`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`4f0e707`） |
+|---|---|---|---|---|
+| R5-01 | 中 | 有 `resource_id` 的项类型仍可为 null | 属实：`resources.type` 不能为空 | `allOf` 加条件：`resource_id` 不为空时 `resource_type` 是字符串；反例与合法组合用 Draft 2020-12 校验过 |
+| R5-02 | 中 | 服务器明确拒绝的载荷仍被说成可以原样重试 | 属实：413 再发也是 413 | 原样重试只给结果不明的回执；离线没发出与服务器拒绝的，输入放回命令栏，改过或再按回车是新的一次存入，用新的键 |
+
+高、中级条数：2（第 4 轮也是 2，没有减少）。
