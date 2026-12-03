@@ -103,6 +103,7 @@ async function home(
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
   let started = false;
+  let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -114,7 +115,12 @@ async function home(
         const given = new Promise<never>((_, reject) =>
           init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
         );
-        await Promise.race([meWait?.(), given]);
+        checksOut += 1;
+        try {
+          await Promise.race([meWait?.(), given]);
+        } finally {
+          checksOut -= 1;
+        }
       }
       return json(200, { ...(me && started ? me() : users[0]), locale });
     }
@@ -241,6 +247,7 @@ async function home(
     bar,
     posts,
     gets,
+    checksOut: () => checksOut,
   };
 }
 
@@ -1359,26 +1366,60 @@ test('a draft put back and then saved again is not offered again after another p
   assert.equal(page.bar()?.value, '', 'not put back again: Enter would save it a second time');
 });
 
-test('a save of this session answered while earlier receipts are checked is followed all the same', async (t) => {
+test('a new session’s own save is followed at once, while the earlier receipts still wait for the check', async (t) => {
+  const me = lin();
   let hold = false;
   const page = await home(t, {
-    post: (_, n) => (n === 1 ? json(503, { error: { code: 'unavailable' } }) : json(202, RECEIPT)),
+    users: [me, me],
+    post: (_, n) => (n === 1 ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
     meWait: () => (hold ? new Promise<void>(() => {}) : Promise.resolve()),
     statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter(); // the session ends: the sign-in page
+  assert.equal(page.bar(), null);
+  hold = true; // the check of the earlier receipt gets no answer
+  await page.signIn(); // the same user, a new session
+  assert.equal(page.section(), null, 'the earlier receipt waits for the check');
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'this session’s own save is read at once');
+});
+
+test('a draft put back and then edited is offered again after another page: nothing of it is lost', async (t) => {
+  const page = await home(t);
+  offline();
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.field.value, 'https://e.org/a', 'put back');
+  await page.type('https://e.org/a 改了一半');
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'the draft as it was not saved, back in the empty bar');
+  assert.equal(page.posts.length, 0);
+});
+
+test('leaving the page while the check is out gives the check up', async (t) => {
+  let hold = false;
+  const page = await home(t, {
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    meWait: () => (hold ? new Promise<void>(() => {}) : Promise.resolve()),
   });
   await page.type('https://e.org/earlier');
   await page.enter();
   await act(async () => navigate('/settings'));
   await settle();
-  hold = true; // the check on the way back gets no answer
+  hold = true;
   await act(async () => navigate('/'));
   await settle();
-  await page.type('https://github.com/xxx/xxx');
-  await page.enter();
+  assert.equal(page.checksOut(), 1, 'asked');
   await act(async () => navigate('/settings'));
   await settle();
-  await page.wait(0);
-  assert.equal(page.gets.length, 1, 'read, though the earlier receipts are not checked yet');
+  assert.equal(page.checksOut(), 0, 'not left open');
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {

@@ -113,21 +113,20 @@ export function App() {
     });
     return () => setDropBar(null);
   }, []);
-  // The receipt whose draft is in the bar as it was put back: leaving the page with it there, its receipt offers it
-  // again; editing or saving it ends the link (the draft is the user's own now, or saved anew).
-  const fromReceipt = useRef<{ id: number; text: string } | null>(null);
+  // The receipt whose draft was put back into the bar: the bar is not kept across pages, so leaving the page its
+  // receipt offers the draft again (nothing of it is lost, edited or not), unless it was saved anew from the bar.
+  const fromReceipt = useRef<number | null>(null);
   const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
     barNow.current = { typed: receipt.draft.text, files: 0 };
-    fromReceipt.current = { id: receipt.id, text: receipt.draft.text };
+    fromReceipt.current = receipt.id;
     setTyped(receipt.draft.text);
     setForced(receipt.draft.forced);
     return true;
   });
   useEffect(
     () => () => {
-      const held = fromReceipt.current;
-      if (held && barNow.current.typed === held.text) reopen(held.id);
+      if (fromReceipt.current !== null) reopen(fromReceipt.current);
     },
     [],
   );
@@ -219,7 +218,6 @@ export function App() {
     wasEmpty.current = empty;
   }, [empty]);
   const edit = (next: string) => {
-    fromReceipt.current = null;
     if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
