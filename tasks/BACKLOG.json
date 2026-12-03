@@ -42,7 +42,7 @@
     "requirements": [
       "R001"
     ],
-    "status": "planned",
+    "status": "done",
     "acceptance": "在命令栏输入“ai 编程 https://github.com/xxx/xxx”回车：不要求选分类；服务器写入成功后才显示“已存入”；回执里能看到按 contracts/vectors/url_kind.json 识别出的类型（classify_url 在本任务实现，T060 复用）；刷新后仍在，并能用命令栏搜索找到；直接调用 POST /ingestions、短输入里含强信号明文时返回 422 secret_in_plaintext，不落库、不入队、日志里没有正文（检测复用 T037 的 Python 实现）；在原型与产品上做同一次普通链接存入：取到网页标题之前，回执那一行的类型标记、标题（按 docs/31 第 5 节先是链接）与说明和原型相同；处理完成以后，状态和原型相同；回执区域的截图比对并入 T099 的存入回执页整页比对（ADR-038）；同一幂等键加同一载荷再次提交 POST /ingestions 返回同一收据，同键不同载荷返回 409（幂等层在 T020）；在真实 PostgreSQL 上并发验收：同键同载荷的两个并发请求都返回 202，ingestion_id 与 job_id 相同，库里只有一份存入记录和一个初始任务；同键不同载荷并发时一个 202、一个 409，按 202 的收据读回的原文与载荷哈希属于拿到 202 的请求，只有一个初始任务；之后两份载荷各重放一次，拿到 202 的仍得到原收据，另一份仍得到 409；两个工作区用同一个键各自得到 202 与各自的 ingestion_id、job_id，重放时只拿到本工作区的收据。",
     "reads": [
       "docs/02_FUNCTIONAL_SPEC.md",
