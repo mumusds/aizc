@@ -5,7 +5,7 @@ validate every response body against the contract.
 """
 
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
@@ -322,26 +322,61 @@ LEAP_SECOND_DAYS = frozenset(
 )  # fmt: skip
 
 
-def moment_bound(value: str) -> tuple[datetime, bool]:
-    """The instant to the microsecond PostgreSQL keeps, and whether the value goes on past it (12:00:00.0000001):
-    then a bound lies just after that microsecond, which the search compares accordingly, as at full precision."""
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """Days from 1970-01-01 to a date of the proleptic Gregorian calendar, any year (0000 included, as RFC 3339's
+    grammar allows; Python's dates start at 0001)."""
+    year -= month <= 2
+    era, of_era = divmod(year, 400)
+    of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era // 4 - of_era // 100 + of_year - 719468
+
+
+def _civil_from_days(days: int) -> tuple[int, int, int]:
+    """The date that many days from 1970-01-01, any year (the inverse of _days_from_civil)."""
+    era, of_era = divmod(days + 719468, 146097)
+    year_of_era = (of_era - of_era // 1460 + of_era // 36524 - of_era // 146096) // 365
+    of_year = of_era - (365 * year_of_era + year_of_era // 4 - year_of_era // 100)
+    shifted = (5 * of_year + 2) // 153
+    month = shifted + (3 if shifted < 10 else -9)
+    return year_of_era + era * 400 + (month <= 2), month, of_year - (153 * shifted + 2) // 5 + 1
+
+
+def _month_days(year: int, month: int) -> int:
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    return 29 if month == 2 and leap else (30 if month in (4, 6, 9, 11) else 28 if month == 2 else 31)
+
+
+def moment_bound(value: str) -> tuple[str, bool]:
+    """The instant to the microsecond PostgreSQL keeps, in UTC, as PostgreSQL reads it (a year before 1 is written
+    BC, one past 9999 in five digits: every RFC 3339 date-time, year 0000 and offsets past either end included), and
+    whether the value goes on past it (12:00:00.0000001): then a bound lies just after that microsecond, which the
+    search compares accordingly, as at full precision."""
     found = RFC3339.fullmatch(value)
     if not found:
         raise ValueError("an RFC 3339 date-time is required")
     base, fraction, zone = found.groups()
-    zone = "+00:00" if zone in "Zz" else zone
-    if base[17:] == "60":
-        # A leap second lies after the last microsecond of 23:59:59 UTC and before the next day: whatever its fraction,
-        # a bound there sits just past that microsecond, which PostgreSQL can hold. Only the leap seconds there were.
-        last = datetime.fromisoformat(base[:10] + "T" + base[11:17] + "59" + zone)
-        utc = last.astimezone(UTC)
-        if (utc.hour, utc.minute) != (23, 59) or utc.date().isoformat() not in LEAP_SECOND_DAYS:
-            raise ValueError("no leap second then")
-        return last + timedelta(microseconds=999_999), True
-    moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + zone)
+    year, month, day = int(base[0:4]), int(base[5:7]), int(base[8:10])
+    hour, minute, second = int(base[11:13]), int(base[14:16]), int(base[17:19])
+    if not (1 <= month <= 12 and 1 <= day <= _month_days(year, month) and hour <= 23 and minute <= 59 and second <= 60):
+        raise ValueError("no such date-time")
+    offset = 0 if zone in "Zz" else (-1 if zone[0] == "-" else 1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
     digits = (fraction or ".")[1:]
-    micro = int((digits + "000000")[:6])
-    return moment + timedelta(microseconds=micro), bool(digits[6:].strip("0"))
+    micro, past = int((digits + "000000")[:6]), bool(digits[6:].strip("0"))
+    seconds = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+    days, of_day = divmod(seconds, 86400)
+    if second == 60:
+        # A leap second lies after the last microsecond of 23:59:59 UTC and before the next day: whatever its fraction,
+        # a bound there sits just past that microsecond. Only the leap seconds there were.
+        days, of_day = divmod(days * 86400 + of_day - 1, 86400)
+        leap_year, leap_month, leap_day = _civil_from_days(days)
+        if of_day != 86399 or f"{leap_year:04d}-{leap_month:02d}-{leap_day:02d}" not in LEAP_SECOND_DAYS:
+            raise ValueError("no leap second then")
+        micro, past = 999_999, True
+    year, month, day = _civil_from_days(days)
+    hours, rest = divmod(of_day, 3600)
+    era = f"{year:04d}" if year > 0 else f"{1 - year:04d}"  # PostgreSQL has no year 0: the year before 1 is 1 BC
+    moment = f"{era}-{month:02d}-{day:02d} {hours:02d}:{rest // 60:02d}:{rest % 60:02d}.{micro:06d}+00"
+    return moment + ("" if year > 0 else " BC"), past
 
 
 def _rfc3339(value: str) -> str:
