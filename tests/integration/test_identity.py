@@ -185,13 +185,17 @@ def test_a_second_save_merges_its_note_and_tags_and_overwrites_nothing(
     ]
 
 
-def test_a_deleted_resource_saved_again_is_restored(page: Page, run_jobs: Callable[[], None]) -> None:
+@pytest.mark.parametrize("state", ["deleted", "archived", "discovered"])
+def test_a_resource_out_of_the_library_saved_again_is_back_in_it(
+    page: Page, run_jobs: Callable[[], None], state: str
+) -> None:
     page.save("https://example.org/gone")
     run_jobs()
     with page.db.admin() as su:
         su.execute(
-            "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE workspace_id = %s",
-            (page.account.workspace_id,),
+            "UPDATE resources SET library_state = %s,"
+            " deleted_at = CASE WHEN %s = 'deleted' THEN now() END WHERE workspace_id = %s",
+            (state, state, page.account.workspace_id),
         )
     again = page.save("https://example.org/gone")
     run_jobs()
@@ -314,6 +318,8 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/acme/..GIT", "https://github.com/acme/..GIT"),  # a dot segment left
         ("https://github.com/acme/DEMO.GIT.GIT", "https://github.com/acme/DEMO.GIT.GIT"),  # .git once only
         ("git@github.com:acme/demo.git.git", None),  # in git's SCP form too
+        ("git@github.com.:acme/tool.git", "https://github.com/acme/tool"),  # the host's root dot, as over https
+        ("https://github.com./acme/tool", "https://github.com/acme/tool"),
         ("https://github.com:80/acme/one/issues/1", "https://github.com:80/acme/one/issues/1"),  # another port
         ("https://github.com:443/acme/one", "https://github.com/acme/one"),
         ("https://github.com/acme/one#readme", "https://github.com/acme/one#readme"),  # a fragment: its own
@@ -470,6 +476,27 @@ def test_a_repository_and_another_path_in_git_s_scp_form_stay_apart(
         "仓库自己的备注",
         "另一个地址的备注",
     ]
+
+
+def test_a_name_that_lower_case_makes_ascii_is_not_the_ascii_repository(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    kelvin = "https://github.com/acme/\u212ait"  # the Kelvin sign before "it": lower() makes it k
+    assert pipeline.identity(kelvin) != "https://github.com/acme/kit"
+    page.save(f"{kelvin} 一篇文章")
+    run_jobs()
+    page.save("https://github.com/acme/kit 真正的仓库")
+    run_jobs()
+    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(2,)]
+
+
+def test_a_repository_with_the_host_s_root_dot_is_one_resource_in_both_forms(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    for link in ("git@github.com.:acme/tool.git", "git@github.com.:acme/tool.git", "https://github.com./acme/tool"):
+        page.save(link)
+    run_jobs()
+    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(1,)]
 
 
 def test_a_long_repository_name_is_one_repository_however_its_suffix_is_written() -> None:

@@ -397,7 +397,7 @@ def _identity(link: str) -> str | None:
     scp = links.SCP.fullmatch(link)
     if scp is not None:  # git's SCP form: the path as written (links.SCP keeps one .git out of its group)
         segments = link.split(":", 1)[1].split("/")
-        repository = _repository(scp.group(1).lower(), None, segments) if len(segments) == 2 else None
+        repository = _repository(scp.group(1).lower().rstrip("."), None, segments) if len(segments) == 2 else None
         return None if repository is None else f"https://github.com/{repository}"
     raw, opened = urlsplit(link), urlsplit(links.openable(link))
     host = (opened.hostname or "").rstrip(".")
@@ -426,6 +426,8 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
         return None
     if any(DOT_SEGMENT.fullmatch(segment) for segment in segments):
         return None
+    if not (segments[0].isascii() and segments[1].isascii()):  # lower() would make some letters ASCII (K is k)
+        return None
     owner, name = segments[0].lower(), segments[1].lower().removesuffix(".git")
     if owner in GITHUB_SITE or not links.OWNER.fullmatch(owner):
         return None
@@ -437,9 +439,10 @@ def _repository(host: str | None, port: int | None, segments: list[str]) -> str 
 def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
     """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
-    it was read; restored if deleted; an AI policy no looser for this save's content or the resource's (merged_policy);
-    its revisions up, as for any change; its times those of this statement, after the row's lock (now() is the
-    transaction's start, which may come before the resource was made)."""
+    it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
+    prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
+    (merged_policy); its revisions up, as for any change; its times those of this statement, after the row's lock
+    (now() is the transaction's start, which may come before the resource was made)."""
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
@@ -463,7 +466,7 @@ def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], op
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
                       revision = revision + 1, user_revision = user_revision + 1,
-                      library_state = CASE WHEN library_state = 'deleted' THEN 'saved' ELSE library_state END,
+                      library_state = 'saved',
                       ai_policy = :merged,
                       read_later_at = CASE WHEN :later AND (read_later_at IS NULL OR read_later_done_at IS NOT NULL)
                                            THEN statement_timestamp() ELSE read_later_at END,
