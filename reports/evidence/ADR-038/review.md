@@ -23,10 +23,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`；`c480d54`（第 2 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 的 SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`；`9ccb2cf`（第 3 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T140641Z/`，`run.txt` 的 SHA-256 `6e9a4f4e80b0197ba4a1e442b06ddd0d613184ee1af39f021c5347e00a8770f8`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`c4f67c6`（第 1 轮之前），运行目录 `reports/runtime/adr38-verify-20261203T133857Z/`，`run.txt` 的 SHA-256 `e1765ff066a17bc943aa686a4f10e129d57985d09e999e4832bf3077e50470a3`；`445017e`（第 1 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135014Z/`，`run.txt` 的 SHA-256 `45b73fd150e2d0b87dee5340bbcd4e3b54b2379c350b58ccb537d8d9f54a2535`；`c480d54`（第 2 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T135744Z/`，`run.txt` 的 SHA-256 `4374f1caa5e14e6cb32bf0596e6c2ade70644ec882f1f3def30914d1cef5c099`；`9ccb2cf`（第 3 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T140641Z/`，`run.txt` 的 SHA-256 `6e9a4f4e80b0197ba4a1e442b06ddd0d613184ee1af39f021c5347e00a8770f8`；`43ca9ca`（第 4 轮修复），运行目录 `reports/runtime/adr38-verify-20261203T141202Z/`，`run.txt` 的 SHA-256 `ae2bf8ee269ef874897200eed70d9308818b02db6f5b1177f77a239913441f4b`。
 
-- 受测提交：`43ca9ca`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr38-verify-20261203T141202Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `ae2bf8ee269ef874897200eed70d9308818b02db6f5b1177f77a239913441f4b`
+- 受测提交：`86c041d`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr38-verify-20261203T141622Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `749f529aafe779e52d26c6c2e6ef6bf84f8973e0bf61a2ce085e282425357c5a`
 
 | 命令 | 结果 |
 |---|---|
@@ -40,11 +40,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T141202-manifest` | `result.json` `33306c3fd98fc84d9d9e94ea51d01b7200054e99fdf0e54c90142804b89faecc` |
-| docs | `20261203T141202-docs` | `result.json` `951a4a75e27d461b4c95878b98b137a7f77c342f14b54e077d192be8bf98ff24`；`pytest-docs.log` `974049d98f23dded0fda687d096c324fede199aa1d3ddbccd2d273f2d14080cd` |
-| reference | `20261203T141233-reference` | `result.json` `eef890b8450941eb5cf2b7ccbc96c219ef98bf2faebc7c6f890a091059526c22`；`pytest-reference.log` `02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0` |
-| design | `20261203T141241-design` | `result.json` `aeee278ea4a499ce0533426a0d8f8735daeb57aa216e64e4e2a7520079227b5a`；`pytest-design.log` `2247db1478c41d68a41a284f3c03df1ff5cc2f7d33b156623a9823163c61e2bc` |
-| db | `20261203T141241-db` | `result.json` `285930109409bf37fe5d31f583ce35f6cfc3b167c654c00929251a5f36d0edc7`；`pytest-db.log` `79dd689901f904ee0211adc1e750ce2ee9b82c00484fb041a8a8c21a8a8c61a0` |
+| manifest | `20261203T141622-manifest` | `result.json` `c7d7848c8ee85cedfafc24e27eb78f39ca25375c0dfc5a93524ee814cae3c20b` |
+| docs | `20261203T141622-docs` | `result.json` `61a75977d25c08fe1c350f006077a8c1bf03629b336504a35787a2cad23a9d35`；`pytest-docs.log` `339f1b23a412ae453e3b5c3493615087aa02b51da133ab6ee24fdb08785db414` |
+| reference | `20261203T141653-reference` | `result.json` `8900c7592974e2e56e9e73a7913ed6c86446afe3de71a016d27af5d08846fca5`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
+| design | `20261203T141701-design` | `result.json` `8d3730f8f1b29711fda079482cbb899aa5d781918a3804a6e3d79f94bc200d1a`；`pytest-design.log` `2247db1478c41d68a41a284f3c03df1ff5cc2f7d33b156623a9823163c61e2bc` |
+| db | `20261203T141702-db` | `result.json` `36b3d84bc12888c291c82fd0d2e6fbdecbc3d9172bed1c557962fd6b2c8e19c2`；`pytest-db.log` `f3ebf4ba8872b024416fabde91b6cb3223ba826d471d55c79c7a58192a7bd634` |
 
 ## 第 1 轮
 
@@ -100,3 +100,21 @@
 | ADR038-09 | 中 | T099 的回执区域截图只固定了标题，模型生成的标签（R009）会让产品多出原型没有的内容 | 属实 | 截图条件加上：干净的工作区，没有显式标签与自动加标签的规则，文章的有效 `ai_policy` 是 disabled，不生成标签与简介；标签的展示仍由 R009 验收 |
 
 高、中级条数：2。第 3、4 轮都是 2（第 2 轮 1），连续两轮没有减少，按规则停审，做收口复核。
+
+## 收口复核
+
+只审第 4 轮之后的修复（`a60629a...6995d86`）。
+
+- 结论：pass；高 0、中 0、低 1；后续待办 2 条。
+- 原始结果：`reports/runtime/codex-review-20261203T141309Z-rclosing.WPYsHW/review.json`，SHA-256 `5db9c53247406c848b64820192680bcde3745a225895f9a1713a4e845143b636`
+- 审核意见：可合并。R001 与 T001 的验收逐字一致，T007 已明确回执断言的两个时点。T099 固定了标签条件，整页和回执区域仍各自执行 2% 阈值。生成文档与清单均一致，未发现新增高、中级缺陷。
+
+| 编号 | 级别 | 问题 | 处理（`86c041d`） |
+|---|---|---|---|
+| ADR038-C01 | 低 | “M1 不抓取网页，两个时点的回执相同”把状态也算进去了 | 改为：M1 不抓取网页，处理完成时标题仍是链接，所以 M1 的端到端测试可以在完成以后一次核对四项 |
+
+后续待办：
+- 合并 ADR-034 时，T061 的步骤与 T099 的验收要同时保留首页、命令菜单、存入回执整页与普通链接回执区域四项比对。
+- T006 先于 T007 接入真实抓取：那时要先把 T001 与原型比回执行的端到端测试改用本地受控地址（现在用 `https://example.com/post/1`，M1 不抓取，没有请求出去）。
+
+审核结束。高、中级条数依次是 4、1、2、2，收口复核 0。
