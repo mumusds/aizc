@@ -218,3 +218,28 @@ test('only a whole repository address is no email', () => {
   assert.deepEqual(detectSecret('git@example.org:owner/repo').kinds, []);
   assert.equal(detectMode('git@example.org:owner/repo').mode, 'save');
 });
+
+test('the values the rules captured leave the label', () => {
+  for (const [text, label] of [
+    ['pwd=Example42 confirm Example42', 'confirm'],
+    ['token=Example4242 https://Example4242.org/x', ''],
+    ['https://example.org/sk-abcdefghijklmnop1234/private-report.pdf', 'example.org'],
+    ['https://node-192.0.2.1:443/x', ''],
+  ]) {
+    assert.equal(detectSecret(text ?? '').label, label, text);
+  }
+});
+
+test('a private key’s lines are no values even when a credential spans the block', () => {
+  const lines = Array.from({ length: 5 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n');
+  const found = detectSecret(
+    `password -----BEGIN PRIVATE KEY-----\n${lines}\n-----END PRIVATE KEY----- Abc@1234 line0001 note`,
+  );
+  assert.deepEqual(found.kinds, ['private_key', 'credential']);
+  assert.equal(found.label, 'line0001 note');
+});
+
+test('every key name the key rule knows stops live search', () => {
+  for (const text of ['access_key: abc', 'secret-key=x', 'ACCESS-KEY：a'])
+    assert.equal(liveSearchAllowed(text), false, text);
+});

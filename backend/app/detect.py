@@ -92,7 +92,7 @@ _KEY_RES = [
     re.compile(rf"{_B}xox[baprs]-[A-Za-z0-9\-]{{10,}}"),
     re.compile(
         rf"(?:{_API_KEY}|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')}"
-        rf"|{_ci('token')}|{_zh('key')}){_SET}[!-~]{{8,}}"
+        rf"|{_ci('token')}|{_zh('key')}){_SET}([!-~]{{8,}})"
     ),
 ]
 _PW_KW = rf"(?:{_zh('password')}|{_B}{_ci('password', 'passwd', 'pwd', 'pass')}{_E})"
@@ -118,13 +118,19 @@ _LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRONG = {"api_key", "private_key", "connection", "credential"}
 _PRE_TRIGGER = re.compile(
     rf"{_B}"  # the edge the credential rules use: （password: is as near a password as password:
-    rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|{_API_KEY})"
+    rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|{_API_KEY}"
+    rf"|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')})"  # every key name the key rule knows
     rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
     rf"|(?:{_zh('username', 'password', 'key')}){_MARK}[!-~]"
 )
 _QUESTION = ("?", "\uff1f")  # ? and the full-width question mark
 _HOST_NAME = re.compile("[A-Za-z0-9.-]+")
-_VALUE = re.compile("[!-~]{4,}")  # a value inside a sensitive part: printable ASCII, four or more
+VALUE_MIN = 4  # a value shorter than this is not looked for elsewhere: it would take parts of ordinary words
+
+
+def _addresses(found: str) -> tuple[str, str]:
+    """An IP address as found (with its port, if any) and without its port: a host name may hold either."""
+    return found, found.partition(":")[0]
 
 
 def trim(text: str) -> str:
@@ -188,9 +194,11 @@ def detect_secret(text: str) -> Secret:
     """Whether the text holds something sensitive, how strongly, of which kinds, and the label made from the rest."""
     spans: list[tuple[int, int]] = []
     kinds: list[str] = []
+    values: set[str] = set()  # what each rule found sensitive in itself (a password, a key, an address)
 
-    def hit(kind: str, start: int, end: int) -> None:
+    def hit(kind: str, start: int, end: int, *found: str) -> None:
         spans.append((start, end))
+        values.update(value for value in found if len(value) >= VALUE_MIN)
         if kind not in kinds:
             kinds.append(kind)
 
@@ -206,60 +214,65 @@ def detect_secret(text: str) -> Secret:
             return {"short": False, "kinds": kinds, "strength": "strong", "label": "", "fallback_kind": "private_key"}
         return {"short": False, "kinds": [], "strength": None, "label": "", "fallback_kind": None}
 
-    keys_at = len(spans)  # the spans before this are private-key blocks
-    outside = work = _blanked(text, spans)
+    outside = work = _blanked(text, spans)  # the private keys blanked whole; their lines are no values
     for found in _CONN_RE.finditer(work):
-        hit("connection", *found.span())
+        hit("connection", *found.span(), found.group())
+    connections = list(spans)
     work = _blanked(work, spans)
     for pattern in _KEY_RES:
-        keys = [found.span() for found in pattern.finditer(work)]
-        for start, end in keys:
-            hit("api_key", start, end)
-        work = _blanked(work, keys)  # what one pattern found, the next does not see
+        keys = list(pattern.finditer(work))
+        for found in keys:
+            hit("api_key", *found.span(), found.group(found.lastindex or 0))
+        work = _blanked(work, [found.span() for found in keys])  # what one pattern found, the next does not see
 
-    # Links: their host goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
-    urls = [(m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT)) for m in URL_RE.finditer(work)]
+    # Links, as typed (a key inside one does not cut it short), except those that are connection strings: their host
+    # goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
+    urls = [
+        (m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT))
+        for m in URL_RE.finditer(outside)
+        if not any(start < m.end() and m.start() < end for start, end in connections)
+    ]
     for start, end, _url in urls:
         for found in _IP_RE.finditer(work[start:end]):
-            hit("ip", start + found.start(), start + found.end())
+            hit("ip", start + found.start(), start + found.end(), *_addresses(found.group()))
     work = _blanked(work, [(start, end) for start, end, _url in urls])
 
     for found in _CREDENTIAL_RE.finditer(work):
         token = found.group(2)
         if (found.group(1) and len(token) >= 4) or _password_like(token):
-            hit("credential", *found.span())
+            hit("credential", *found.span(), token)
     usernames = list(_USERNAME_RE.finditer(work))
     for found in usernames:
         after = _NEXT_TOKEN_RE.match(work, found.end())
         if after and _password_like(after.group(1)):
-            hit("credential", found.start(), after.end())
+            hit("credential", found.start(), after.end(), found.group(found.lastindex or 0), after.group(1))
     for found in _KNOWN_USER_TOKEN_RE.finditer(work):
         if _password_like(found.group(1)):
-            hit("credential", *found.span())
+            hit("credential", *found.span(), found.group(1))
     if urls and usernames:
         for found in usernames:
-            hit("credential", *found.span())
+            hit("credential", *found.span(), found.group(found.lastindex or 0))
     if "credential" in kinds:
         # A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
         spans.extend(found.span() for found in usernames)
+        values.update(n for f in usernames if len(n := f.group(f.lastindex or 0)) >= VALUE_MIN)
         spans.extend(found.span() for found in _KNOWN_USER_RE.finditer(work))
     work = _blanked(work, spans)
 
     for found in _IP_RE.finditer(work):
-        hit("ip", *found.span())
+        hit("ip", *found.span(), *_addresses(found.group()))
     for found in _EMAIL_RE.finditer(work):
         if GIT_SCP_RE.match(work, found.start()):
             continue  # git@host:owner/repo is a repository's address, not an email (a whole one: git@host: is not)
-        hit("email", *found.span())
+        hit("email", *found.span(), found.group())
 
     strength: Strength | None = "strong" if _STRONG & set(kinds) else ("weak" if kinds else None)
     if strength is None:
         return {"short": True, "kinds": [], "strength": None, "label": "", "fallback_kind": None}
 
     # The label: sensitive parts blanked, each link replaced by its host, the rest kept. No sensitive part may stay
-    # (docs/32 §4.4): a value inside one goes wherever else it appears (a password typed twice), outside the private
-    # keys, which are blanked whole, and a host holding one is left out.
-    values = {run for start, end in spans[keys_at:] for run in _VALUE.findall(text, start, end)}
+    # (docs/32 §4.4): a value found goes wherever else it appears (a password typed twice), and a host holding one is
+    # left out. The values are what the rules captured, read from the text with the private keys blanked.
     for value in values:
         at = outside.find(value)
         while at >= 0:

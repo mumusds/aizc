@@ -232,3 +232,28 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
     assert detect.detect_mode("git@example.org: contact")["mode"] == "secret"
     assert detect.detect_secret("git@example.org:owner/repo")["kinds"] == []
     assert detect.detect_mode("git@example.org:owner/repo")["mode"] == "save"
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("pwd=Example42 confirm Example42", "confirm"),  # the password as the rule captured it, with no space before
+        ("token=Example4242 https://Example4242.org/x", ""),  # a key's value inside a host name
+        ("https://example.org/sk-abcdefghijklmnop1234/private-report.pdf", "example.org"),  # a key does not cut a link
+        ("https://node-192.0.2.1:443/x", ""),  # an address with its port found, the host holds it without
+    ],
+)
+def test_the_values_the_rules_captured_leave_the_label(text: str, label: str) -> None:
+    assert detect.detect_secret(text)["label"] == label
+
+
+def test_a_private_key_s_lines_are_no_values_even_when_a_credential_spans_the_block() -> None:
+    """The password rule may reach over a blanked private key; the key's lines stay out of the values."""
+    pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(f"line{i:04d}" for i in range(5)) + "\n-----END PRIVATE KEY-----"
+    found = detect.detect_secret(f"password {pem} Abc@1234 line0001 note")
+    assert found["kinds"] == ["private_key", "credential"] and found["label"] == "line0001 note"
+
+
+@pytest.mark.parametrize("text", ["access_key: abc", "secret-key=x", "ACCESS-KEY：a"])
+def test_every_key_name_the_key_rule_knows_stops_live_search(text: str) -> None:
+    assert detect.live_search_allowed(text) is False
