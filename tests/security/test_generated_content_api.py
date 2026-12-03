@@ -276,20 +276,20 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
     saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its title is its own and its note hints.note: the status read takes no input text (it may be 2 MiB, read on
-    every poll) and the worker reads no link of it (a source list may have more than any batch)."""
+    every poll), and no part of the payload once the article is made; the worker reads no link of it (a source list
+    may have more than any batch)."""
     text = "\n".join(f"来源 https://e.org/{i}" for i in range(250))
     receipt = accepted(saver, saver.post(article(input_text=text, hints={"note": "备注"})))
     engine = create_db_engine(live_db.app_url, pool_size=1)
-    try:
+
+    def status_row() -> Any:
         with engine.begin() as conn:
             set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
-            row = conn.execute(
+            return conn.execute(
                 sql(READ_STATUS),
                 {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": True},
             ).one()
-    finally:
-        engine.dispose()
-    assert row.input_text is None and row.asked["generated_content"] == {"title": TITLE}
+
     read: list[str] = []
     real = links.note_of
 
@@ -298,10 +298,19 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
             read.append(value)
         return real(value)
 
-    monkeypatch.setattr(links, "note_of", note_of)
-    run_jobs()
+    try:
+        before = status_row()
+        assert before.input_text is None and before.asked["generated_content"] == {"title": TITLE}
+        monkeypatch.setattr(links, "note_of", note_of)
+        run_jobs()
+        after = status_row()
+        assert (after.input_text, after.asked) == (None, None)
+    finally:
+        engine.dispose()
     out = made(saver, receipt["ingestion_id"])
     assert read == [] and out["note"] == "备注" and out["sources"][0][0] == text
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert (item["resource_type"], item["title"]) == ("article", TITLE)  # the resource's own, read without it
 
 
 def test_generated_content_is_never_merged_with_another_save(saver: Saver, run_jobs: Callable[[], None]) -> None:
@@ -544,23 +553,43 @@ def test_a_deletion_while_the_worker_holds_the_sources_waits_for_it(saver: Saver
     assert saver.rows("SELECT count(*) FROM resources WHERE id = %s", deleted) == [(0,)]
 
 
-def test_the_worker_takes_the_sources_in_their_ids_order(saver: Saver, run_jobs: Callable[[], None]) -> None:
+def test_the_worker_takes_the_sources_in_their_ids_order(saver: Saver, live_db: LiveDatabase) -> None:
     """A deletion of both sources in their ids' order (the order every reader of several resources takes them in)
     that has the first when the worker comes: the worker waits for it holding nothing, so the deletion takes the
-    second too, and no one waits on the other in turn. The article is made, citing both and relating to neither."""
-    low, high = sorted([add_resource(saver), add_resource(saver)], key=uuid.UUID)
-    receipt = accepted(saver, saver.post(article(high, low)))
-    with saver.db.admin() as deleter:
-        deleter.autocommit = False
-        deleter.execute("DELETE FROM resources WHERE id = %s", (low,))
-        ((pid,),) = deleter.execute("SELECT pg_backend_pid()").fetchall()
-        work = Background(run_jobs)
-        worker_pid = waiting(saver, "FROM resources", "FOR KEY SHARE")
-        assert worker_pid is not None and blockers(saver, worker_pid) == [pid]
-        deleter.execute("SET LOCAL lock_timeout = '5s'")
-        deleter.execute("DELETE FROM resources WHERE id = %s", (high,))  # not held by the worker
-        deleter.commit()
-    work.finish()
+    second too, and no one waits on the other in turn. The article is made, citing both and relating to neither.
+
+    Whatever order the database reads them in: here a sequential scan, which meets the higher id first (written
+    first), so only the worker's own ordering puts the lower first."""
+    low, high = sorted((uuid.uuid4(), uuid.uuid4()))
+    for resource in (high, low):
+        saver.rows(
+            """INSERT INTO resources(id, workspace_id, type, title, source_kind)
+               VALUES (%s, %s, 'article', '来源', 'manual') RETURNING id""",
+            resource,
+            saver.account.workspace_id,
+        )
+    receipt = accepted(saver, saver.post(article(str(high), str(low))))
+    scans = "-c enable_indexscan=off -c enable_bitmapscan=off -c enable_indexonlyscan=off"
+    engine = create_db_engine(live_db.app_url, pool_size=2, connect_args={"options": scans})
+
+    def run() -> None:
+        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+            pass
+
+    try:
+        with saver.db.admin() as deleter:
+            deleter.autocommit = False
+            deleter.execute("DELETE FROM resources WHERE id = %s", (low,))
+            ((pid,),) = deleter.execute("SELECT pg_backend_pid()").fetchall()
+            work = Background(run)
+            worker_pid = waiting(saver, "FROM resources", "FOR KEY SHARE")
+            assert worker_pid is not None and blockers(saver, worker_pid) == [pid]
+            deleter.execute("SET LOCAL lock_timeout = '5s'")
+            deleter.execute("DELETE FROM resources WHERE id = %s", (high,))  # not held by the worker
+            deleter.commit()
+        work.finish()
+    finally:
+        engine.dispose()
     out = made(saver, receipt["ingestion_id"])
     assert out["item"] == ("succeeded", None) and (out["ai_policy"], out["relations"]) == ("disabled", [])
 
