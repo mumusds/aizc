@@ -111,7 +111,8 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     return () => observer.disconnect();
   }, [value]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composing(event)) return;
+    // Composing: the key says so, or it comes between compositionstart and compositionend without saying so.
+    if (composing(event) || composingNow.current) return;
     // A key held down repeats: Escape's and Enter's repeats do nothing, so one press is one step (Escape closes the
     // menu and keeps the text; Enter chooses a command, or submits, once).
     if ((event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) && event.repeat) {
@@ -178,7 +179,15 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           </p>
         )}
       </div>
-      <button type="button" className="cmd__go" onClick={() => onSubmit(value)}>
+      <button
+        type="button"
+        className="cmd__go"
+        onClick={() => onSubmit(value)}
+        // Enter held on the button repeats its activation: the repeats do nothing, so one press submits once.
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && event.repeat) event.preventDefault();
+        }}
+      >
         {text(`command.action.${mode}`)}
         <kbd className="kbd">{text('key.enter')}</kbd>
       </button>

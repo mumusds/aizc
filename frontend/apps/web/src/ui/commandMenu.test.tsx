@@ -331,3 +331,35 @@ test('a press on the menu while an input method composes chooses nothing; after 
   assert.equal(page.typed(), '/网页 ');
   await act(async () => page.root.unmount());
 });
+
+test('between compositionstart and compositionend, an Enter or Tab that does not say it composes still does nothing', async () => {
+  const page = await bar();
+  await page.type('/w');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true }));
+  });
+  assert.equal(await page.press('Enter'), true);
+  assert.equal(await page.press('Tab'), true);
+  assert.equal(page.typed(), '/w');
+  assert.deepEqual(page.submitted, []);
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await page.press('Tab');
+  assert.equal(page.typed(), '/问 ');
+  await act(async () => page.root.unmount());
+});
+
+test("Enter held on the main button: its repeats are stopped, the first press is the browser's", async () => {
+  const page = await bar();
+  await page.type('/ka');
+  const go = page.container.querySelector<HTMLButtonElement>('.cmd__go');
+  assert.ok(go);
+  const keydown = (repeat: boolean) =>
+    go.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true }),
+    );
+  assert.equal(keydown(false), true, 'the first press activates the button as the browser does');
+  assert.equal(keydown(true), false, 'a repeat is stopped');
+  await act(async () => page.root.unmount());
+});
