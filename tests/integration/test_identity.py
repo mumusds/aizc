@@ -155,7 +155,9 @@ def test_a_second_save_merges_its_note_and_tags_and_overwrites_nothing(
     first = page.save("https://example.org/a 第一次的备注", hints={"tags": ["向量", "Search"]})
     run_jobs()
     (resource, title, kind) = page.rows("SELECT id, title, type FROM resources WHERE workspace_id = %s")[0]
-    second = page.save("https://example.org/a 第二次的备注", hints={"tags": ["检索", "search ", "向量"]})
+    second = page.save(
+        "https://example.org/a 第二次的备注", hints={"tags": ["检索", "search ", "ＳＥＡＲＣＨ", "向量"]}
+    )
     third = page.save("https://example.org/a 第二次的备注")  # the same note once more adds nothing
     run_jobs()
     assert page.rows("SELECT id, title, type, user_note FROM resources WHERE workspace_id = %s") == [
