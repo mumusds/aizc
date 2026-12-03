@@ -47,7 +47,10 @@ CURSOR_TTL = 15 * 60  # seconds a cursor serves (docs/07: a short time)
 PAGE_ORDER_MAY_SHIFT = "page_order_may_shift"
 SHIFTING = frozenset({"relevance", "stars_desc"})
 TITLE_WEIGHT = 2  # a word in the title counts twice what it does elsewhere (docs/13 §2)
-HOST = r"lower(substring(r.original_url from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]]*\]|[^/?#:]*)'))"
+# A link's host, lower-cased and without the root's dot (docs.example.com. is docs.example.com), as filters are.
+HOST = (
+    r"rtrim(lower(substring(r.original_url from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]]*\]|[^/?#:]*)')), '.')"
+)
 
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
@@ -81,14 +84,14 @@ def _excerpt(column: str, name: str) -> str:
 
 # The page's snippets, cut in the same statement (one snapshot). For scope all: each resource's first source holding a
 # word (in the order saved), around its first word, or else its first source's start, in one pass over the sources.
-WINDOWS = {  # noqa: S608  # only the constants above are put in
-    "all": f"""SELECT DISTINCT ON (s.resource_id) s.resource_id AS id, {_excerpt("s.raw_input", "raw_input")}
-               FROM resource_sources s JOIN page ON page.id = s.resource_id AND page.type <> 'secret'
-               WHERE s.workspace_id = :ws
-               ORDER BY s.resource_id, raw_input_seen DESC, s.captured_at, s.id""",
+WINDOWS = {  # only the constants above are put in
+    # The first source holding a word (in the order saved), or else the first source: from the one read of them.
+    "all": """SELECT DISTINCT ON (m.resource_id) m.resource_id AS id, m.raw_input_seen, m.raw_input_excerpt
+              FROM matched m JOIN page ON page.id = m.resource_id
+              ORDER BY m.resource_id, m.raw_input_seen DESC, m.captured_at, m.id""",
     "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url")},
                        {_excerpt("page.user_note", "user_note")}
-                FROM page WHERE page.type <> 'secret'""",
+                FROM page WHERE page.type <> 'secret'""",  # noqa: S608
 }
 
 
@@ -222,18 +225,19 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
     sourced = ""
     joined = ""
     if scope == "all":
-        # Each permitted resource whose saved raw input holds a word, with the words it holds: one pass.
-        # The sources are joined to their resources (by the resources' key) under the same conditions, so the sources
-        # of resources outside the search are not read, and the sources are still scanned once.
-        sourced = f"""sourced AS (
-              SELECT s.resource_id, array_agg(DISTINCT words.i) AS found
-              FROM resource_sources s
-              JOIN resources r ON r.workspace_id = s.workspace_id AND r.id = s.resource_id
-              JOIN words ON strpos(lower(s.raw_input), words.word) > 0
-              WHERE s.workspace_id = :ws AND r.type <> 'secret' AND r.deleted_at IS NULL
-                AND r.library_state <> 'deleted' AND {" AND ".join(conditions)}
-              GROUP BY s.resource_id
-            ),"""
+        # The sources of the permitted resources that are no secret, read once and kept: the words each holds, and
+        # its snippet's window, are worked out on these rows only (in the select list, after the join), and both
+        # the ranking and the page's snippets take them from here.
+        sourced = f"""matched AS MATERIALIZED (
+              SELECT s.resource_id, s.captured_at, s.id, {_found_in("s.raw_input")} AS found,
+                     {_excerpt("s.raw_input", "raw_input")}
+              FROM resource_sources s JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
+              WHERE s.workspace_id = :ws
+            ),
+            sourced AS (
+              SELECT m.resource_id, array_agg(DISTINCT i) AS found FROM matched m, unnest(m.found) i
+              GROUP BY m.resource_id
+            ),"""  # noqa: S608
         joined = "LEFT JOIN sourced src ON src.resource_id = p.id"
     shown = ", ".join(f"w.{name}_seen, w.{name}_excerpt, page.{name}_hits" for name in fields)
     return text(
@@ -309,7 +313,7 @@ def _after(cursor: str, keys: tuple[Key, ...], binding: str) -> dict[str, Any]:
             raise ValueError("not this search's cursor")
         row = {f"after{i}": key.read(value) for i, (key, value) in enumerate(zip(keys, values, strict=True))}
         expired = _whole(expires) < time.time()
-    except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+    except (ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
         raise ApiError("invalid_request", details={"fields": ["cursor"]}) from None
     if expired:
         raise ApiError("cursor_expired")

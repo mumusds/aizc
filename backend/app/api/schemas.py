@@ -315,13 +315,24 @@ def _rfc3339(value: object) -> object:
 
 
 DateTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339)]
+# OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
+UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def _hyphenated(value: object) -> object:
+    if not isinstance(value, str) or not UUID_FORM.fullmatch(value):
+        raise ValueError("a hyphenated UUID is required")
+    return value
+
+
+Uuid = Annotated[UUID, BeforeValidator(_hyphenated)]
 
 
 class SearchFilters(Body):
     library_states: list[LibraryState] = Field(default_factory=_saved_only, min_length=1, max_length=3)
     types: list[ResourceType] = Field(default=NOT_GIVEN, max_length=7)
-    tag_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=20)
-    category_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=10)
+    tag_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
+    category_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=10)
     created_after: DateTime = Field(default=NOT_GIVEN)
     created_before: DateTime = Field(default=NOT_GIVEN)
     subtypes: list[Subtype] = Field(default=NOT_GIVEN, max_length=4)

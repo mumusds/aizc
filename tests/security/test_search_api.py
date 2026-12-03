@@ -370,39 +370,55 @@ def test_u_0000_cannot_be_in_a_text_so_it_finds_nothing_and_breaks_nothing(searc
     assert len(searcher.ids("空字符", filters={"domains": ["\x00x", "github.com"]})) == 1
 
 
-def test_the_sources_are_read_in_one_pass_whatever_the_number_of_resources(searcher: Searcher) -> None:
-    """The raw inputs are matched in one scan of the workspace's sources, not one scan per candidate resource (there
-    is no index from a resource to its sources), as the app's own role runs the statement on a workspace of 2,000
-    resources with fresh statistics."""
+def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(searcher: Searcher) -> None:
+    """The raw inputs are read in one scan of the sources (there is no index from a resource to its sources), for the
+    match and for the snippets alike, and only the sources of resources the search may find are matched: not a
+    secret's, a deleted resource's or one in a library state not asked for. The app's own role runs the statement on
+    a workspace of 2,000 such resources and 300 others, with fresh statistics."""
     with searcher.db.admin() as su:
-        su.execute(
-            """WITH made AS (
-                 INSERT INTO resources(workspace_id, type, title, source_kind)
-                 SELECT %(ws)s, 'note', '计划 ' || n, 'manual' FROM generate_series(1, 2000) n RETURNING id)
-               INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)
-               SELECT %(ws)s, id, 'command_bar', '正文 ' || id FROM made""",
-            {"ws": searcher.account.workspace_id},
-        )
+        for kind, state, deleted, count in (
+            ("note", "saved", False, 2000),
+            ("secret", "saved", False, 100),
+            ("note", "archived", False, 100),
+            ("note", "deleted", True, 100),
+        ):
+            su.execute(
+                """WITH made AS (
+                     INSERT INTO resources(workspace_id, type, title, source_kind, ai_policy, library_state, deleted_at)
+                     SELECT %(ws)s, %(kind)s, '计划 ' || n, 'manual',
+                            CASE WHEN %(kind)s = 'secret' THEN 'disabled' ELSE 'inherit' END, %(state)s,
+                            CASE WHEN %(deleted)s THEN now() END
+                     FROM generate_series(1, %(count)s) n RETURNING id)
+                   INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)
+                   SELECT %(ws)s, id, 'command_bar', '正文 ' || id FROM made""",
+                {"ws": searcher.account.workspace_id, "kind": kind, "state": state, "deleted": deleted, "count": count},
+            )
         su.execute("ANALYZE resources, resource_sources")
     filters = schemas.SearchFilters()
     conditions, params = search_api._filters(filters)
     statement = search_api._statement("all", "relevance", conditions, after=False)
     engine = create_db_engine(searcher.db.app_url, check_runtime_role=False, pool_size=1)
     try:
-        for word, page in (("不在任何地方", False), ("正文", True)):  # nothing found; a full page with its snippets
+        for word in ("不在任何地方", "正文"):  # nothing found; a full page with its snippets
             with engine.begin() as conn:
                 set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
                 plan = conn.execute(
                     text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}"),
                     {**params, "ws": searcher.account.workspace_id, "words": [word], "count": 1, "limit": 11},
                 ).scalar_one()
-            scans = list(_nodes(plan[0]["Plan"], "resource_sources"))
-            outline = _outline(plan[0]["Plan"])
-            # Each scan of the sources runs once at most: the match, and the snippets' only for a page with results.
-            assert all(node["Actual Loops"] <= 1 for node in scans), outline
-            assert sum(node["Actual Loops"] for node in scans) == (2 if page else 1), outline
+            root = plan[0]["Plan"]
+            outline = _outline(root)
+            assert [node["Actual Loops"] for node in _nodes(root, "resource_sources")] == [1], outline
+            matched = [node for node in _all(root) if node.get("Subplan Name") == "CTE matched"]
+            assert [node["Actual Rows"] for node in matched] == [2000], outline  # the saved notes' sources alone
     finally:
         engine.dispose()
+
+
+def _all(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", []):
+        yield from _all(child)
 
 
 def _nodes(node: dict[str, Any], relation: str) -> Iterator[dict[str, Any]]:
@@ -475,3 +491,31 @@ def test_github_data_on_a_resource_that_is_no_project_does_not_rank_it(searcher:
             (searcher.account.workspace_id, old_memo),
         )
     assert searcher.ids("元数据", sort="stars_desc") == [project, new_memo, old_memo]
+
+
+def test_a_link_s_host_is_matched_without_the_root_s_dot(searcher: Searcher) -> None:
+    found = searcher.seed("根点 文档", original_url="https://docs.example.com./guide")
+    for domains in (["docs.example.com"], ["example.com"], ["docs.example.com."]):
+        assert searcher.ids("根点", filters={"domains": domains}) == [found], domains
+
+
+def test_a_cursor_nested_too_deep_is_refused_not_a_failure(searcher: Searcher) -> None:
+    deep = base64.urlsafe_b64encode(("[" * 1500 + "]" * 1500).encode()).decode()
+    assert len(deep) <= 4000
+    refused = searcher.search("x", 422, cursor=deep)
+    assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+
+
+@pytest.mark.parametrize("field", ["tag_ids", "category_ids"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "{01234567-89ab-cdef-0123-456789abcdef}",
+        "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+    ],
+)
+def test_ids_in_filters_are_hyphenated_uuids(searcher: Searcher, field: str, value: str) -> None:
+    refused = searcher.search("x", 422, filters={field: [value]})
+    assert refused["error"]["code"] == "invalid_request"
+    assert searcher.search("x", filters={field: ["01234567-89AB-CDEF-0123-456789ABCDEF"]})["results"] == []
