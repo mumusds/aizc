@@ -926,6 +926,9 @@ test('Enter pressed before the preferences come searches once they have, if the 
   );
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 1, 'once');
+  await page.type('/网址 gitlab');
+  await page.type('/网址 github');
+  assert.equal(page.searches.length, 1, 'once only: the same text again is not that Enter again');
 });
 
 test('Enter pressed before the preferences come is dropped if the text changed, or the preferences make it a memo', async (t) => {
@@ -948,6 +951,18 @@ test('Enter pressed before the preferences come is dropped if the text changed, 
   assert.equal(page.label(), zh['command.mode.memo']);
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0, 'Enter keeps a memo now: nothing is searched');
+  await mounted?.();
+  mounted = null;
+
+  const prompted = heldBack();
+  page = await home(t, { auto_encrypt_weak: 'prompt' }, { preferences: prompted.preferences });
+  await page.type('name@example.com');
+  assert.equal(page.label(), zh['command.mode.secret'], 'by the defaults, an email is encrypted');
+  await page.press('Enter');
+  await prompted.come();
+  assert.equal(page.label(), zh['command.mode.search'], 'only prompted now');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0, 'Enter was pressed to encrypt it: it is not searched');
 });
 
 test('Tab pressed before the preferences come leaves only the modes they allow: memo and search', async (t) => {
