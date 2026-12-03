@@ -379,7 +379,7 @@
     "requirements": [
       "R011"
     ],
-    "status": "planned",
+    "status": "done",
     "acceptance": "同一规范化链接并发存入只产生一个资源；重复存入时把新的备注与标签合并到已有资源，不覆盖。",
     "reads": [
       "docs/06_DATABASE.md",
