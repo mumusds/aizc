@@ -14,9 +14,10 @@ its de-duplication on the same function.
 
 import ipaddress
 import re
-import unicodedata
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import idna
 
 from app.commands import SPACE
 
@@ -100,9 +101,10 @@ def classify_url(url: str) -> Kind:
         return "project"
     try:
         parts = urlsplit(url)
-        host, path = (parts.hostname or "").lower(), parts.path or "/"
+        hostname, path = parts.hostname or "", parts.path or "/"
     except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
         return "article"
+    host = _host(hostname) or hostname.lower()  # the host the link is saved with (openable), as a browser reads it
     if github_candidate(url):
         return "project"
     if host in ("gitee.com", "gitlab.com"):
@@ -124,7 +126,14 @@ SENTENCE_MARKS = (
     "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b\u201c\u201d\u2018\u2019"
 )
 START = re.compile(r"(?i:https?)://|\bgit@[A-Za-z0-9.-]+:")  # where a link may begin
-STOPS = frozenset(SPACE + '<>"' + SENTENCE_MARKS)  # what a link never holds (an apostrophe it may: O'Reilly)
+HARD_STOPS = SPACE + '<>"'  # what no link holds, however it is marked out
+HARD_STOP = re.compile(f"[{re.escape(HARD_STOPS)}]")
+TARGET_MARKS = re.compile(f"[(){re.escape(HARD_STOPS)}]")  # what a Markdown target's end is looked for among
+STOPS = frozenset(HARD_STOPS + SENTENCE_MARKS)  # what a link written in a sentence never holds (an apostrophe it may)
+IDEOGRAPHIC_FULL_STOP = "\u3002"
+# After an ideographic full stop in a host: a label, then what goes on with an address (its path, query, fragment or
+# port). The full stop is then the dot between two labels, as UTS #46 reads it (R6-01); else it ends a sentence.
+HOST_GOES_ON = re.compile(f"[^/?#:@{re.escape(HARD_STOPS + SENTENCE_MARKS)}]+(?=[/?#]|:[0-9])")
 GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
 SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
@@ -133,18 +142,52 @@ CLOSERS = {")": "(", "]": "[", "}": "{"}  # a closer ends a link only when the l
 QUOTES = {"(": ")", "'": "'"}  # a mark just before a link that the same link closes: a Markdown target, a quote
 
 
-def _end(text: str, start: int, scan_from: int) -> int:
-    """Where the link that starts at `start` ends. Scanned forward once from `scan_from` (after its scheme), so the
-    whole text takes time in proportion to its length however its links sit (R4-04):
-    - it ends at the first character no link holds (a space, a quotation mark, a sentence mark of another script);
-    - opened by a parenthesis or an apostrophe written just before it (a Markdown target "[a](https://...)", a quoted
-      'https://...'), it ends at the first such mark it does not open itself (R3-05, R4-03);
+def _target_end(text: str, scan_from: int) -> tuple[int | None, int]:
+    """Where a Markdown target ends: at its closing parenthesis (one it opened itself does not close it), or None when
+    a space or a quotation mark comes first; with where the search stopped."""
+    depth = 0
+    for mark in TARGET_MARKS.finditer(text, scan_from):
+        if mark.group() == "(":
+            depth += 1
+        elif mark.group() != ")":
+            return None, mark.start()
+        elif depth == 0:
+            return mark.start(), mark.start()
+        else:
+            depth -= 1
+    return None, len(text)
+
+
+def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int]:
+    """Where the link that starts at `start` ends, and from where a Markdown target may be read again. Scanned forward
+    once from `scan_from` (after its scheme), so the whole text takes time in proportion to its length however its
+    links sit (R4-04):
+    - marked out, it ends where its marks say, whatever it holds in between, sentence marks of another script too
+      (R6-01): a Markdown target "[a](https://...)" at its closing parenthesis, "<https://...>" at the angle bracket.
+      A target left open before a space reads the links up to that space as plain ones;
+    - else it ends at the first character no link holds (a space, a quotation mark, a sentence mark of another script;
+      an ideographic full stop in its host only when the host goes on after it: R6-01);
+    - opened by a parenthesis or an apostrophe written just before it (a quoted 'https://...'), it ends at the first
+      such mark it does not open itself (R3-05, R4-03);
     - then the marks a sentence puts after a link go, but a closing bracket the link opened stays (/wiki/F_(x), an
       IPv6 host [2001:db8::1])."""
+    if start >= max(2, plain_from) and text[start - 2 : start] == "](":
+        close, stopped = _target_end(text, scan_from)
+        if close is not None:
+            return close, plain_from
+        plain_from = stopped  # each stretch is looked through for a target's end once
+    elif start and text[start - 1] == "<":
+        stop = HARD_STOP.search(text, scan_from)
+        if stop is not None and stop.group() == ">":
+            return stop.start(), plain_from
     closing = QUOTES.get(text[start - 1]) if start else None
-    depth, end = 0, scan_from
-    while end < len(text) and text[end] not in STOPS:
+    depth, end, in_host = 0, scan_from, True
+    while end < len(text):
         c = text[end]
+        if c in STOPS and not (c == IDEOGRAPHIC_FULL_STOP and in_host and HOST_GOES_ON.match(text, end + 1)):
+            break
+        if c in "/?#:@":  # past the host (a port, a path...), or at it (after the user information)
+            in_host = c == "@"
         if closing == ")" and c == "(":
             depth += 1
         elif c == closing:
@@ -160,20 +203,20 @@ def _end(text: str, start: int, scan_from: int) -> int:
         elif last not in TRAILING:
             break
         end -= 1
-    return end
+    return end, plain_from
 
 
 def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int]]:
     """Where each link is in the text, in the order written; at most `limit` + 1 of them when a limit is given, so a
     caller refusing more than `limit` stops looking (R4-04)."""
     spans: list[tuple[int, int]] = []
-    at = 0
+    at = plain_from = 0
     while (found := START.search(input_text, at)) is not None:
         if found.group(0).startswith("git@"):
             path = SCP_PATH.match(input_text, found.end())
             end = path.end() if path else found.start()
         else:
-            end = _end(input_text, found.start(), found.end())
+            end, plain_from = _end(input_text, found.start(), found.end(), plain_from)
         if end > found.end():  # something after the scheme (or git@host:)
             spans.append((found.start(), end))
             if limit is not None and len(spans) > limit:
@@ -226,18 +269,18 @@ URI_SAFE = "!$&'()*+,;=:@/?-._~%"
 BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
-# What UTS #46 reads as the dot between two labels, besides the full stop: the ideographic full stop. NFKC has made
-# the full-width full stop the full stop already, and the half-width ideographic one the ideographic one.
-IDEOGRAPHIC_FULL_STOP = "\u3002"
-
-
 def _host(host: str) -> str | None:
-    """A host as a browser reaches it: normalised (NFKC) and lower-cased, split into labels at any dot UTS #46 reads
-    as one (R5-02), and each label still not ASCII punycoded on its own, non-transitionally as UTS #46 has it (faß is
-    xn--fa-hia, not fass; R4-02); None when a label cannot be."""
+    """A host as a browser reaches it (the URL standard's domain to ASCII): mapped by UTS #46, non-transitionally and
+    without STD3's rules (case folded, compatibility forms made plain, every dot UTS #46 reads as one a full stop, what
+    it ignores dropped: a soft hyphen; R4-02, R5-02, R6-03), then each label still not ASCII punycoded (faß is
+    xn--fa-hia, not fass); None when the host cannot be (a character UTS #46 refuses)."""
+    try:
+        mapped = idna.uts46_remap(host, std3_rules=False, transitional=False)
+    except idna.IDNAError:
+        return None
     labels = []
-    for label in unicodedata.normalize("NFKC", host).lower().replace(IDEOGRAPHIC_FULL_STOP, ".").split("."):
-        if label.isascii():  # full-width letters, say: ASCII once normalised
+    for label in mapped.split("."):
+        if label.isascii():
             labels.append(label)
             continue
         try:

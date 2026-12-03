@@ -814,6 +814,12 @@ def test_a_retried_or_cancelled_first_job_shows_before_the_worker_runs(saver: Sa
         ("https://e.org/s?tag[]=python", "https://e.org/s?tag%5B%5D=python"),  # brackets belong to hosts only
         ("https://docs.example/O'Reilly", "https://docs.example/O'Reilly"),  # an apostrophe in a path
         ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
+        ("<https://例子\u3002测试/x>", "https://xn--fsqu00a.xn--0zwm56d/x"),  # marked out, the ideographic one (R6-01)
+        (
+            "[影片](https://zh.wikipedia.org/wiki/阿凡达（电影）)",
+            "https://zh.wikipedia.org/wiki/%E9%98%BF%E5%87%A1%E8%BE%BE%EF%BC%88%E7%94%B5%E5%BD%B1%EF%BC%89",
+        ),
+        ("https://co\u00adoperate.example/x", "https://cooperate.example/x"),  # a soft hyphen goes (R6-03)
     ],
 )
 def test_a_saved_link_is_the_uri_a_browser_opens_and_the_search_gives_back(
@@ -903,3 +909,23 @@ def test_a_note_named_by_the_request_without_a_subtype_is_a_snippet(
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     assert item["resource_type"] == "note"
     assert saver.rows("SELECT type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [("note", "snippet")]
+
+
+@pytest.mark.parametrize(
+    ("link", "stored", "kind"),
+    [
+        ("https://www.youtube\uff0ecom/watch?v=abc", "https://www.youtube.com/watch?v=abc", ("website", "video")),
+        ("https://gitee\uff0ecom/group/project", "https://gitee.com/group/project", ("project", None)),
+    ],
+)
+def test_a_link_s_type_is_read_from_the_host_it_is_saved_with(
+    saver: Saver, run_jobs: Callable[[], None], link: str, stored: str, kind: tuple[str, str | None]
+) -> None:
+    """A full-width dot in a video site's or a forge's host: saved with the plain host, and typed by it (R6-02)."""
+    receipt = saver.save(link)
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == kind[0]
+    assert saver.rows("SELECT original_url, type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [
+        (stored, *kind)
+    ]

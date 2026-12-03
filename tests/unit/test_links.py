@@ -101,6 +101,24 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("https://a.com/x\u00a0备注", ["https://a.com/x"], "备注"),  # what set the link apart goes with it
         ("备注\u202fhttps://a.com/x", ["https://a.com/x"], "备注"),
         ("甲\u2003https://a.com/x\ufeff乙", ["https://a.com/x"], "甲\u2003\ufeff乙"),  # inside the text: kept
+        # marked out, a link ends where its marks say, sentence marks of another script inside it (R6-01)
+        ("<https://例子\u3002测试/x>", ["https://例子\u3002测试/x"], "<>"),
+        ("<https://e.org/a.>", ["https://e.org/a."], "<>"),
+        (
+            "[影片](https://zh.wikipedia.org/wiki/阿凡达（电影）)",
+            ["https://zh.wikipedia.org/wiki/阿凡达（电影）"],
+            "[影片]()",
+        ),
+        ("[a](https://e.org/x\u3002后面 没有括号", ["https://e.org/x"], "[a](\u3002后面 没有括号"),  # left open: plain
+        ("<https://e.org/a b>", ["https://e.org/a"], "< b>"),  # no angle bracket before the space: plain
+        # an ideographic full stop in a host divides labels when the address goes on after the next one (R6-01)
+        ("https://例子\u3002测试/x 看", ["https://例子\u3002测试/x"], "看"),
+        ("https://例子\u3002测试:8080/x", ["https://例子\u3002测试:8080/x"], ""),
+        ("https://u@例子\u3002测试/x", ["https://u@例子\u3002测试/x"], ""),
+        ("看 https://e.org\u3002下一句", ["https://e.org"], "看 \u3002下一句"),  # else it ends the sentence
+        ("https://例子\u3002测试", ["https://例子"], "\u3002测试"),
+        ("https://a.com:8080\u3002b/c", ["https://a.com:8080"], "\u3002b/c"),  # past the host
+        ("https://a\u3002https://b.com", ["https://a", "https://b.com"], "\u3002"),
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
@@ -168,6 +186,9 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
         ("https://例子\uff61测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a half-width ideographic one too
         ("https://\uff45\uff58\uff0e\uff4f\uff52\uff47/", "https://ex.org/"),  # full-width letters and dot
+        ("https://例子\u3002测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # the ideographic full stop too
+        ("https://co\u00adoperate.example/", "https://cooperate.example/"),  # what UTS #46 ignores goes (R6-03)
+        ("https://a\u200bb.example/", "https://ab.example/"),
         ("https://\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com/", "https://example.com/"),  # full-width, NFKC
         ("https://e.org/s?tag[]=1", "https://e.org/s?tag%5B%5D=1"),
         ("https://e.org/100%", "https://e.org/100%25"),  # a lone % escaped
@@ -189,3 +210,31 @@ def test_counting_links_stops_one_past_the_limit() -> None:
     text = " ".join(f"https://e.org/{i}" for i in range(5000))
     assert len(links.links_in(text, 200)) == 201
     assert len(links.links_in(text)) == 5000
+
+
+@pytest.mark.parametrize(
+    ("url", "kind"),
+    [
+        ("https://www.youtube\uff0ecom/watch?v=abc", "video"),
+        ("https://gitee\uff0ecom/group/project", "project"),
+        ("https://git\u00adhub.com/o/r", "project"),
+        ("https://WWW.YOUTUBE.COM/watch?v=abc", "video"),
+    ],
+)
+def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) -> None:
+    """The host the rules read is the one openable saves, as a browser reads it (R6-02)."""
+    assert links.classify_url(url) == kind
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "](https://a\u3002" * 50_000,  # Markdown targets left open, no space anywhere
+        "<https://a\u3002" * 50_000,
+        ("https://a\u3002" + "b" * 1000 + "\u3002") * 500,  # long labels after ideographic full stops
+    ],
+)
+def test_marked_out_links_and_host_dots_are_found_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    links.links_in(text)
+    assert time.perf_counter() - started < 1.0
