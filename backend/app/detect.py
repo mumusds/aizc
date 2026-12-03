@@ -72,6 +72,9 @@ def _zh(*roles: str) -> str:
 
 
 _API_KEY = f"{_ci('api')}[_-]?{_ci('key')}"
+_KEY_NAME = (
+    f"(?:{_API_KEY}|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')}|{_ci('token')}|{_zh('key')})"
+)
 _DIGIT = "[0-9]"  # an IP address's digits are ASCII (Python's \d would take any script's digits)
 _OCTET = f"(?:25[0-5]|2[0-4]{_DIGIT}|1?{_DIGIT}?{_DIGIT})"
 
@@ -83,20 +86,18 @@ TRAILING_PUNCT = "。，；、,;)）】》>"
 _IP_RE = re.compile(rf"(?<![0-9.])(?:{_OCTET}\.){{3}}{_OCTET}(?::{_DIGIT}{{1,5}})?(?![0-9.])")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
-_CONN_RE = re.compile(rf"{_B}[a-zA-Z][a-zA-Z0-9+.\-]*://[^{SPACE}/:@]+:[^{SPACE}/@]+@[^{SPACE}/]+{_NS}*")
+_CONN_RE = re.compile(rf"{_B}[a-zA-Z][a-zA-Z0-9+.\-]*://([^{SPACE}/:@]+):([^{SPACE}/@]+)@[^{SPACE}/]+{_NS}*")
 _KEY_RES = [
     re.compile(rf"{_B}sk-[A-Za-z0-9_\-]{{16,}}"),
     re.compile(rf"{_B}gh[pousr]_[A-Za-z0-9]{{20,}}"),
     re.compile(rf"{_B}github_pat_[A-Za-z0-9_]{{20,}}"),
     re.compile(rf"{_B}AKIA[0-9A-Z]{{16}}{_E}"),
     re.compile(rf"{_B}xox[baprs]-[A-Za-z0-9\-]{{10,}}"),
-    re.compile(
-        rf"(?:{_API_KEY}|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')}"
-        rf"|{_ci('token')}|{_zh('key')}){_SET}([!-~]{{8,}})"
-    ),
+    re.compile(rf"{_KEY_NAME}{_SET}([!-~]{{8,}})"),
 ]
 _PW_KW = rf"(?:{_zh('password')}|{_B}{_ci('password', 'passwd', 'pwd', 'pass')}{_E})"
-_KNOWN_USERS = rf"{_B}{_ci('root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql')}{_E}"
+_ADMIN_NAMES = ("root", "admin", "administrator", "sa", "ubuntu", "postgres", "mysql")  # the usual admin user names
+_KNOWN_USERS = rf"{_B}{_ci(*_ADMIN_NAMES)}{_E}"
 # A user name: after a strong keyword it may follow directly; "user" and "login" are common words, so they need a mark.
 _USERNAME_RE = re.compile(
     rf"(?:(?:{_zh('username')}|{_B}{_ci('username')}{_E}){_MARK}"
@@ -118,13 +119,20 @@ _LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRONG = {"api_key", "private_key", "connection", "credential"}
 _PRE_TRIGGER = re.compile(
     rf"{_B}"  # the edge the credential rules use: （password: is as near a password as password:
-    rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|{_API_KEY}"
-    rf"|{_ci('access')}[_-]?{_ci('key')}|{_ci('secret')}[_-]?{_ci('key')})"  # every key name the key rule knows
+    rf"(?:{_ci(*_ADMIN_NAMES, 'password', 'passwd', 'pwd', 'pass', 'secret')}|{_KEY_NAME})"
     rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
     rf"|(?:{_zh('username', 'password', 'key')}){_MARK}[!-~]"
 )
+# A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
+# Looked for in links too, where the key rule finds keys (?service_token=…).
+_KEY_FIELD = re.compile(rf"{_KEY_NAME}{_SET}[!-~]")
+_MARKS = ".,;:!?)]}>'\"*_~`。，；：\uff01\uff1f、）】》」』"  # marks that may follow a link in text or markup
+_KEY_NAMED = re.compile(rf"{_KEY_NAME}$")  # a field's name that ends in a key's name, as the key rule reads one
 _QUESTION = ("?", "\uff1f")  # ? and the full-width question mark
 _HOST_NAME = re.compile("[A-Za-z0-9.-]+")
+_WORD_CHARACTERS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)  # as _B and _E read them
 VALUE_MIN = 4  # a value shorter than this is not looked for elsewhere: it would take parts of ordinary words
 
 
@@ -156,7 +164,22 @@ def host_of(url: str) -> str:
     _, bracket, inside = info.partition("[")
     host = inside.partition("]")[0] if bracket else info.partition(":")[0]
     name, percent, zone = host.partition("%")
-    return "".join(c.lower() if "A" <= c <= "Z" else c for c in name) + percent + zone
+    return _ascii_lower(name) + percent + zone
+
+
+def _ascii_lower(text: str) -> str:
+    return "".join(c.lower() if "A" <= c <= "Z" else c for c in text)
+
+
+def _query_keys(url: str) -> list[str]:
+    """Every key field's value in a link's query (after ? and before #, fields split at &), however short: values to
+    take out of the label (?token=xy&api_key=…). Whether the text is sensitive is the key rule's alone."""
+    query = url.partition("#")[0].partition("?")[2]
+    fields = (field.partition("=") for field in query.split("&"))
+    found = [value for name, mark, value in fields if mark and value and _KEY_NAMED.search(name)]
+    # Each value as it stands, and cut before each mark a sentence or markup may put after a link (?token=Demo1234).,
+    # **[link](…?token=Demo1234)**): which marks belong to the value cannot be told, so every cut counts.
+    return [cut for value in found for cut in (value, *(value[:i] for i, c in enumerate(value) if i and c in _MARKS))]
 
 
 def _label_host(url: str, values: set[str]) -> str:
@@ -165,7 +188,25 @@ def _label_host(url: str, values: set[str]) -> str:
     host = host_of(url)
     if "[" in _host_info(url) or not _HOST_NAME.fullmatch(host) or _IP_RE.fullmatch(host):
         return ""
-    return "" if any(value.lower() in host for value in values) else host
+    return "" if any(_occurrences(host, _ascii_lower(value)) for value in values) else host
+
+
+def _occurrences(text: str, value: str) -> list[tuple[int, int]]:
+    """Where a value appears in the text. One shorter than VALUE_MIN (a connection string's short password) counts
+    only standing as a word of its own (ASCII edges), so that it does not take letters out of every other word."""
+    found: list[tuple[int, int]] = []
+    whole = len(value) < VALUE_MIN
+    at = text.find(value)
+    while at >= 0:
+        end = at + len(value)
+        if not whole or (not _word_character(text, at - 1) and not _word_character(text, end)):
+            found.append((at, end))
+        at = text.find(value, at + 1)
+    return found
+
+
+def _word_character(text: str, at: int) -> bool:
+    return 0 <= at < len(text) and text[at] in _WORD_CHARACTERS
 
 
 def _blanked(text: str, spans: list[tuple[int, int]]) -> str:
@@ -216,23 +257,27 @@ def detect_secret(text: str) -> Secret:
 
     outside = work = _blanked(text, spans)  # the private keys blanked whole; their lines are no values
     for found in _CONN_RE.finditer(work):
-        hit("connection", *found.span(), found.group())
+        hit("connection", *found.span(), *found.group(0, 1))  # the string and its user
+        values.add(found.group(2))  # and its password, however short
     connections = list(spans)
     work = _blanked(work, spans)
+    # Links, as typed (a key inside one does not cut it short), except those that are connection strings: their host
+    # goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
+    urls = [
+        (m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT))
+        for m in URL_RE.finditer(outside)
+        if not any(start <= m.start() < end for start, end in connections)  # a link inside one stays a link
+    ]
     for pattern in _KEY_RES:
         keys = list(pattern.finditer(work))
         for found in keys:
             hit("api_key", *found.span(), found.group(found.lastindex or 0))
         work = _blanked(work, [found.span() for found in keys])  # what one pattern found, the next does not see
 
-    # Links, as typed (a key inside one does not cut it short), except those that are connection strings: their host
-    # goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
-    urls = [
-        (m.start(), m.end(), m.group().rstrip(TRAILING_PUNCT))
-        for m in URL_RE.finditer(outside)
-        if not any(start < m.end() and m.start() < end for start, end in connections)
-    ]
-    for start, end, _url in urls:
+    for start, end, url in urls:
+        # The link as typed and without its trailing marks: they may belong to a value (token=(v1)) or close what holds
+        # the link ([link](…?token=…)).
+        values.update(_query_keys(outside[start:end]), _query_keys(url))
         for found in _IP_RE.finditer(work[start:end]):
             hit("ip", start + found.start(), start + found.end(), *_addresses(found.group()))
     work = _blanked(work, [(start, end) for start, end, _url in urls])
@@ -256,7 +301,8 @@ def detect_secret(text: str) -> Secret:
         # A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
         spans.extend(found.span() for found in usernames)
         values.update(n for f in usernames if len(n := f.group(f.lastindex or 0)) >= VALUE_MIN)
-        spans.extend(found.span() for found in _KNOWN_USER_RE.finditer(work))
+        for found in _KNOWN_USER_RE.finditer(work):
+            hit("credential", *found.span(), found.group())
     work = _blanked(work, spans)
 
     for found in _IP_RE.finditer(work):
@@ -274,10 +320,7 @@ def detect_secret(text: str) -> Secret:
     # (docs/32 §4.4): a value found goes wherever else it appears (a password typed twice), and a host holding one is
     # left out. The values are what the rules captured, read from the text with the private keys blanked.
     for value in values:
-        at = outside.find(value)
-        while at >= 0:
-            spans.append((at, at + len(value)))
-            at = outside.find(value, at + 1)
+        spans.extend(_occurrences(outside, value))
     base = _blanked(text, spans)
     pieces: list[str] = []
     at = 0
@@ -288,6 +331,13 @@ def detect_secret(text: str) -> Secret:
     label = _SPACES_RE.sub(" ", _LABEL_NOISE.sub(" ", "".join(pieces))).strip(_LABEL_EDGES)
     if len(label) > LABEL_MAX_CHARS:
         label = label[: LABEL_MAX_CHARS - 1] + "…"
+    # Taking parts out, or cutting the label, may leave a short value standing as a word of its own (a password glued
+    # to its user name, in readerxy; or cut off before the rest of a word): looked for again in the label returned.
+    # Every value is looked for again in the label returned (the cut's … may complete one, abc + … = abc…): a short
+    # one standing as a word, a longer one anywhere. Each pass takes a character out at least, so the label's length
+    # bounds the passes (ha!ha! leaves ha! standing).
+    while standing := [span for value in values for span in _occurrences(label, value)]:
+        label = _SPACES_RE.sub(" ", _blanked(label, standing)).strip(_LABEL_EDGES)
     fallback = next(kind for kind in _FALLBACK_ORDER if kind in kinds)
     return {"short": True, "kinds": kinds, "strength": strength, "label": label, "fallback_kind": fallback}
 
@@ -299,7 +349,7 @@ def live_search_allowed(text: str, command: str | None = None) -> bool:
         return False
     if detect_secret(text)["strength"] is not None:
         return False
-    return not _PRE_TRIGGER.search(URL_RE.sub(" ", text))
+    return not _KEY_FIELD.search(text) and not _PRE_TRIGGER.search(URL_RE.sub(" ", text))
 
 
 def has_link(text: str) -> bool:

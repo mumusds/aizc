@@ -240,7 +240,39 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("pwd=Example42 confirm Example42", "confirm"),  # the password as the rule captured it, with no space before
         ("token=Example4242 https://Example4242.org/x", ""),  # a key's value inside a host name
         ("https://example.org/sk-abcdefghijklmnop1234/private-report.pdf", "example.org"),  # a key does not cut a link
-        ("https://node-192.0.2.1:443/x", ""),  # an address with its port found, the host holds it without
+        ("postgres://app:S3cret@db.internal/prod 备份 S3cret", "备份"),  # a connection string's password
+        ("admin Example42 adminbox https://admin.example/p", "box"),  # an admin name found with a password
+        ("https://docs.example.org/guide/setup?next=postgres://u:p@db/x", "docs.example.org"),  # one inside a link
+        ("postgres://reader:xy@db/report note xy", "note"),  # a short password, standing as a word
+        ("postgres://reader:xy@db/ readerxy", ""),  # one left standing once its user name is taken out
+        ("https://docs.example/?token=Demo1234&lang=en Demo1234", "docs.example"),  # a key's value in a link's query
+        ("https://example.org/?token=Demo1234&api_key=Sample5678 note Sample5678", "example.org note"),  # each field
+        ("https://example.org/?token=xy&lang=en note xy", "example.org note"),  # a short value in a link's query
+        ("token=build#test123 build notes", "build notes"),  # & and # end a value only in a link's query
+        ("https://example.org/?token=xy note xy 192.0.2.1", "example.org note"),  # a short value ending the query
+        ("https://example.org/token=xy/p note xy 192.0.2.1", "example.org note xy"),  # a path is no query
+        ("https://example.org/p#token=xy note xy 192.0.2.1", "example.org note xy"),  # nor is a fragment
+        ("postgres://demo:ha!@db note ha!ha!ha!", "note"),  # each short value taken out uncovers the next
+        ("https://example.org/?x=1#&token=xy note xy 1.2.3.4", "example.org note xy"),  # a fragment ends the query
+        (
+            "https://example.org/?api_key=Demo1234&token=(v1) note copy(v1)done",
+            "example.org note copy done",
+        ),  # as typed
+        ("[link](https://example.org/?token=Demo1234) copy Demo1234", "[link]( example.org copy"),  # and without its )
+        ("[link](https://example.org/?token=Demo1234). copy Demo1234", "[link]( example.org copy"),  # or ).
+        ("see https://example.org/?token=Demo1234, copy Demo1234 1.2.3.4", "see example.org copy"),  # or a comma
+        ("https://example.org/?token=(Demo1234) note (Demo1234) 1.2.3.4", "example.org note"),  # brackets of its own
+        ("**[link](https://example.org/?token=Demo1234)**. copy Demo1234", "**[link]( example.org copy"),  # bold markup
+        ("[link](https://example.org/?token=!!!!!!!!). copy !!!!!!!!", "[link]( example.org copy"),  # marks only
+        ("https://example.org/?token=\U0001f33bDemo1)x note \U0001f33bDemo1 1.2.3.4", "example.org note"),  # wide chars
+        ("postgres://demo:abc…@db " + "x" * 195 + " abcd along", "x" * 195),  # the cut's … completing a password
+        ("postgres://reader:xy@db/ " + "a" * 196 + " xylophone", "a" * 196 + " …"),  # a cut that leaves a short value
+        ("postgres://reader:xy@db/report xylophone https://xy.example/", "xylophone"),  # in a host's name, not words
+        ("postgres://demo:\u212aeys@db/ https://keys.example/", "keys.example"),  # a host is compared in ASCII case
+        (
+            "postgres://\U0001f33b\U0001f33b:pw@db/ note \U0001f33b\U0001f33b",
+            "note \U0001f33b\U0001f33b",
+        ),  # a 2-character user
         ("账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan", "公司 VPN"),  # a user name
         ("https://u:pw@db.example/x", ""),  # a link that is a connection string leaves no host
         ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
@@ -263,3 +295,43 @@ def test_a_private_key_s_lines_are_no_values_even_when_a_credential_spans_the_bl
 @pytest.mark.parametrize("text", ["access_key: abc", "secret-key=x", "ACCESS-KEY：a"])
 def test_every_key_name_the_key_rule_knows_stops_live_search(text: str) -> None:
     assert detect.live_search_allowed(text) is False
+
+
+def test_an_address_inside_a_link_s_host_is_found_and_the_host_left_out() -> None:
+    for text in ("https://node-192.0.2.1:443/x", "https://node-192.0.2.1-lab.example/a"):
+        found = detect.detect_secret(text)
+        assert (found["kinds"], found["strength"], found["label"]) == (["ip"], "weak", ""), text
+        assert detect.detect_mode(text)["mode"] == "secret"
+
+
+def test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character() -> None:
+    """service_token= is a key's name to the key rule; live search stops as soon as a value begins."""
+    value = "service_token=Demo1234"
+    assert detect.detect_secret(value)["kinds"] == ["api_key"]
+    assert detect.live_search_allowed("service_token=") is True  # no value yet
+    for end in range(len("service_token=") + 1, len(value) + 1):
+        assert detect.live_search_allowed(value[:end]) is False, value[:end]
+
+
+@pytest.mark.parametrize(
+    ("text", "allowed"),
+    [
+        ("https://example.org/?service_token=abc", False),  # a key field inside a link, as the key rule reads links
+        ("https://example.org/?service_token", True),
+        ("tiktoken usage", True),  # a key's name inside a word needs the mark the key rule needs
+        ("token abc", False),  # a key's name standing alone needs none
+        ("https://github.com/login/oauth", True),
+    ],
+)
+def test_key_fields_stop_live_search_where_the_key_rule_would_find_them(text: str, allowed: bool) -> None:
+    assert detect.live_search_allowed(text) is allowed
+
+
+@pytest.mark.parametrize("name", ["root", "admin", "administrator", "sa", "ubuntu", "postgres", "mysql"])
+def test_every_usual_admin_name_stops_live_search_once_a_password_begins(name: str) -> None:
+    """The pre-trigger knows the admin names the credential rule knows: from a password's first character on."""
+    password = "Ab12cd34"
+    assert detect.detect_secret(f"{name} {password}")["strength"] == "strong"
+    for end in range(1, len(password) + 1):
+        assert detect.live_search_allowed(f"{name} {password[:end]}") is False, password[:end]
+    assert detect.live_search_allowed(f"{name} 怎么备份") is True
