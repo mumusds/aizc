@@ -147,7 +147,7 @@ def test_enums_match_between_contracts():
         assert (budget['minimum'], budget['maximum'], 'multipleOf' in budget) == (0, 1000000, False)
     # ADR-036：模型密钥至多 4096 个字符、只写；价格是 0 到 10,000 的数或 null；当日已花只读；探测要幂等键
     key = S['AIProviderWrite']['properties']['api_key']
-    assert (key['type'], key['maxLength'], key['writeOnly']) == (['string', 'null'], 4096, True)
+    assert (key['type'], key['maxLength'], key['pattern'], key['writeOnly']) == (['string', 'null'], 4096, '^[!-~]*$', True)
     assert 'api_key' not in S['AIProvider']['properties'] and S['AIProvider']['properties']['api_key_configured']['type'] == 'boolean'
     for name in ('AIProvider', 'AIProviderWrite'):
         for price in ('input_price', 'output_price'):

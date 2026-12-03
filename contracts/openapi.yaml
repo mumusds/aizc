@@ -9277,8 +9277,9 @@ components:
           - string
           - 'null'
           maxLength: 4096
+          pattern: ^[!-~]*$
           writeOnly: true
-          description: 不写或 null 保留已存的密钥（位置、适配器或地址变了而没有新密钥时作废）；非空字符串替换；空字符串删除。只有 location=remote 的条目能有密钥，不能含控制字符（ADR-036）。
+          description: 不写或 null 保留已存的密钥（位置、适配器或地址变了而没有新密钥时作废）；非空字符串替换；空字符串删除。只有 location=remote 的条目能有密钥，只能由可见的 ASCII 字符组成，不含空格，这样能放进 Authorization 请求头（ADR-036）。
         input_price: *input_price
         output_price: *output_price
       required:

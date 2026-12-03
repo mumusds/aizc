@@ -202,7 +202,8 @@ class AIProviderWrite(Body):
     model_name: str = Field(min_length=1, max_length=200)
     connector_id: UUID | None = None
     enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
-    api_key: str | None = Field(default=None, max_length=4096)
+    # ADR-036: visible ASCII only, so it fits an Authorization header as it is sent
+    api_key: str | None = Field(default=None, max_length=4096, pattern=r"^[!-~]*$")
     input_price: Price = None  # ADR-036: remote entries only; null is not known
     output_price: Price = None
 
