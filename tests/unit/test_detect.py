@@ -66,7 +66,6 @@ HOSTS = {
     "https://[2001:db8::1]:443/x": "2001:db8::1",
     "https://[fe80::1%eTH0]/x": "fe80::1%eTH0",
     "https://例子.测试/路径": "例子.测试",
-    "https://ÉXAMPLE.de": "éxample.de",
     "https://a:b:c/d": "a",
     "https://a@b@c.org:1": "c.org",
     "http://": "",
@@ -85,15 +84,16 @@ def test_a_link_s_host_is_read_by_hand_as_urlsplit_reads_it(url: str, host: str)
 @pytest.mark.parametrize("text", ["password", "账号", "pwd :", "admin", "token="])
 def test_a_long_run_of_space_is_crossed_once(text: str) -> None:
     """A credential's keyword followed by a long run of space, a long private key or many small ones: linear time."""
-    for tail in (" " * 200_000, "\n" * 200_000, " " + _pem(200_000), _pem(0) * 40_000):
+    lines_of_a_key = "\n".join(f"{i:08d}" for i in range(200_000))  # each line its own value: none is looked for
+    for tail in (" " * 200_000, "\n" * 200_000, " " + _pem(200_000), _pem(0) * 40_000, " " + _pem(lines_of_a_key)):
         started = time.perf_counter()
         detect.live_search_allowed(text + tail)
         detect.detect_mode(text + tail)
         assert time.perf_counter() - started < 5.0  # quadratic would take minutes
 
 
-def _pem(size: int) -> str:
-    return "-----BEGIN PRIVATE KEY-----" + "A" * size + "-----END PRIVATE KEY-----"
+def _pem(body: int | str) -> str:
+    return "-----BEGIN PRIVATE KEY-----" + ("A" * body if isinstance(body, int) else body) + "-----END PRIVATE KEY-----"
 
 
 @pytest.mark.parametrize(
@@ -129,8 +129,25 @@ def test_lengths_count_characters() -> None:
     assert label.endswith("…")
 
 
-def test_a_link_s_host_stays_as_written_in_the_label() -> None:
-    assert detect.detect_secret("https://例子.测试/x 1.2.3.4")["label"] == "例子.测试"
+def test_a_host_is_lower_cased_in_ascii_only() -> None:
+    """urlsplit lower-cases every letter by the runtime's Unicode; both sides lower-case ASCII alone, alike."""
+    assert detect.host_of("https://ÉXAMPLE.de/x") == "Éxample.de"
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("https://Example.COM/x 1.2.3.4", "example.com"),
+        ("https://例子.测试/x 1.2.3.4", ""),  # not a plain ASCII host name
+        ("https://[notes]/p 1.2.3.4", ""),  # brackets, which urlsplit refuses unless they hold an IPv6 address
+        ("https://account\uff20example.org/p 1.2.3.4", ""),  # a full-width @, which urlsplit refuses too
+        ("https://node-192.0.2.1-lab.example/a", ""),  # an address found sensitive inside the host name
+    ],
+)
+def test_a_link_leaves_its_host_in_the_label_only_as_a_plain_host_name_without_sensitive_values(
+    text: str, label: str
+) -> None:
+    assert detect.detect_secret(text)["label"] == label
 
 
 def test_the_package_links_the_limits_to_the_contract_file() -> None:
@@ -166,11 +183,13 @@ def test_what_one_key_pattern_found_the_next_does_not_see() -> None:
     assert detect.detect_secret("token: sk-abcdefghijklmnop1234")["label"] == "token"
 
 
-def test_a_word_s_edge_is_unicode_as_the_reference_s_backslash_b() -> None:
-    """A key glued to a Chinese character is inside a word, as Python's \\b reads it; a space makes it a word."""
-    assert detect.detect_secret("中sk-abcdefghijklmnop1234")["kinds"] == []
+def test_a_word_s_edge_is_an_ascii_one() -> None:
+    """A key glued to Chinese text is found (the reference's Unicode \\b misses it); one glued to ASCII is not a key."""
+    assert detect.detect_secret("我的密钥是sk-abcdefghijklmnop1234")["kinds"] == ["api_key"]
     assert detect.detect_secret("中 sk-abcdefghijklmnop1234")["kinds"] == ["api_key"]
-    assert detect.detect_secret("AKIA" + "A" * 16 + "中")["kinds"] == []
+    assert detect.detect_secret("AKIA" + "A" * 16 + "中")["kinds"] == ["api_key"]
+    assert detect.detect_secret("mysk-abcdefghijklmnop1234")["kinds"] == []
+    assert detect.detect_secret("AKIA" + "A" * 16 + "x")["kinds"] == []
 
 
 @pytest.mark.parametrize(
@@ -179,3 +198,68 @@ def test_a_word_s_edge_is_unicode_as_the_reference_s_backslash_b() -> None:
 def test_a_chinese_keyword_with_something_after_it_stops_live_search(text: str, word: str) -> None:
     assert detect.live_search_allowed(text) is False
     assert detect.live_search_allowed(word) is True
+
+
+def test_a_value_found_sensitive_leaves_the_label_wherever_it_appears() -> None:
+    """docs/32 §4.4's hard rule: a password typed twice does not stay in clear the second time."""
+    found = detect.detect_secret("password: Example42 confirm: Example42")
+    assert found["kinds"] == ["credential"] and found["label"] == "confirm"
+
+
+def test_a_private_key_in_a_long_text_still_counts_with_no_label() -> None:
+    """docs/32 §4.3: a long text is not looked at, except for a private-key block; what else it holds is unknown."""
+    pem = "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----"
+    for text in ("x" * 301 + "\n" + pem, "a\nb\nc\nd\ne\nf\n" + pem):
+        assert detect.detect_secret(text) == {
+            "short": False,
+            "kinds": ["private_key"],
+            "strength": "strong",
+            "label": "",
+            "fallback_kind": "private_key",
+        }
+        assert detect.detect_mode(text)["mode"] == "secret"
+        assert detect.live_search_allowed(text) is False
+
+
+def test_a_credential_keyword_after_a_bracket_stops_live_search() -> None:
+    """The pre-trigger takes the credential rules' edge, so typing （password: x is stopped before the value is out."""
+    assert detect.live_search_allowed("笔记（password: x") is False
+    assert detect.live_search_allowed("笔记（password") is True
+
+
+def test_only_a_whole_repository_address_is_no_email() -> None:
+    assert detect.detect_secret("git@example.org: contact")["kinds"] == ["email"]
+    assert detect.detect_mode("git@example.org: contact")["mode"] == "secret"
+    assert detect.detect_secret("git@example.org:owner/repo")["kinds"] == []
+    assert detect.detect_mode("git@example.org:owner/repo")["mode"] == "save"
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("pwd=Example42 confirm Example42", "confirm"),  # the password as the rule captured it, with no space before
+        ("token=Example4242 https://Example4242.org/x", ""),  # a key's value inside a host name
+        ("https://example.org/sk-abcdefghijklmnop1234/private-report.pdf", "example.org"),  # a key does not cut a link
+        ("https://node-192.0.2.1:443/x", ""),  # an address with its port found, the host holds it without
+        ("账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan", "公司 VPN"),  # a user name
+        ("https://u:pw@db.example/x", ""),  # a link that is a connection string leaves no host
+        ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
+        ("username zhangsan Abc@1234 again Abc@1234", "again"),  # the password after a user name
+        ("https://example.com/u user: zhangsan zhangsan.example", "example.com"),  # a user name beside a link
+        ("账号 ab 密码 Qw7#pLz2 table", "table"),  # a name of two letters is not taken out of words
+    ],
+)
+def test_the_values_the_rules_captured_leave_the_label(text: str, label: str) -> None:
+    assert detect.detect_secret(text)["label"] == label
+
+
+def test_a_private_key_s_lines_are_no_values_even_when_a_credential_spans_the_block() -> None:
+    """The password rule may reach over a blanked private key; the key's lines stay out of the values."""
+    pem = "-----BEGIN PRIVATE KEY-----\n" + "\n".join(f"line{i:04d}" for i in range(5)) + "\n-----END PRIVATE KEY-----"
+    found = detect.detect_secret(f"password {pem} Abc@1234 line0001 note")
+    assert found["kinds"] == ["private_key", "credential"] and found["label"] == "line0001 note"
+
+
+@pytest.mark.parametrize("text", ["access_key: abc", "secret-key=x", "ACCESS-KEY：a"])
+def test_every_key_name_the_key_rule_knows_stops_live_search(text: str) -> None:
+    assert detect.live_search_allowed(text) is False

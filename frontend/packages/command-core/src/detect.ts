@@ -6,10 +6,14 @@
 // pattern differently, both spell it out the same way:
 // - space is the one set SPACE, in patterns, in trimming and in splitting lines;
 // - letters match in either case for ASCII only, and an IP address's digits are ASCII;
-// - a word character (at a word's edge) is a letter, a number or `_`, as Python's \w;
+// - a word's edge is an ASCII one (the reference's \b is Unicode, which also lets a key glued to Chinese text, as in
+//   我的密钥是sk-…, go unseen, and which each runtime reads with its own Unicode version);
 // - lengths count characters (code points), not UTF-16 units;
-// - a link's host is read by hand, as Python's urlsplit reads it.
-// A run of space is crossed once by every pattern, so a long paste is looked at in linear time.
+// - a link's host is read by hand, as Python's urlsplit reads it, and kept in the label only as a plain ASCII host name.
+// Nothing here depends on a runtime's Unicode data. Beyond the reference, for the label's hard rule (docs/32 §4.4: no
+// sensitive part in it): a value found sensitive is taken out wherever else it appears too, and a host is left out
+// when it holds one. A private-key block in a long text still counts (docs/32 §4.3), with no label. A run of space is
+// crossed once by every pattern, so a long paste is looked at in linear time.
 import words from '../../../../backend/app/detect_words.json' with { type: 'json' };
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { COMMANDS, type CommandMode, type CommandId, parseCommand, SPACE, trim } from './commands.ts';
@@ -49,10 +53,7 @@ const NS = `[^${SPACE}]`; // one character that is not space
 const MARK = `${S}*(?:([:：=])${S}*)?`;
 const SET = `${S}*[:：=]${S}*`; // a mark that must be there
 const B = '(?<![A-Za-z0-9_])';
-const E = '(?![A-Za-z0-9_])'; // ASCII word edges
-const W = '[\\p{L}\\p{N}_]';
-const WB = `(?<!${W})`;
-const WE = `(?!${W})`; // word edges, a word character being a letter, a number or _
+const E = '(?![A-Za-z0-9_])'; // word edges (ASCII)
 const ASCII = '[!-~]+';
 
 /**
@@ -75,7 +76,7 @@ const DIGIT = '[0-9]';
 const OCTET = `(?:25[0-5]|2[0-4]${DIGIT}|1?${DIGIT}?${DIGIT})`;
 const IP = `(?<![0-9.])(?:${OCTET}\\.){3}${OCTET}(?::${DIGIT}{1,5})?(?![0-9.])`;
 const URL_SOURCE = `https?://[^${SPACE}<>"']+`;
-const GIT_SCP_SOURCE = `${WB}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?(?=$|[${SPACE},，;；])`;
+const GIT_SCP_SOURCE = `${B}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?(?=$|[${SPACE},，;；])`;
 const TRAILING_PUNCT = '。，；、,;)）】》>';
 const KNOWN_USERS = `${B}${ci('root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql')}${E}`;
 const PW_KW = `(?:${zh('password')}|${B}${ci('password', 'passwd', 'pwd', 'pass')}${E})`;
@@ -86,15 +87,15 @@ const IP_RE = new RegExp(IP, 'gu');
 const IP_WHOLE = new RegExp(`^(?:${IP})$`, 'u');
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gu;
 const PEM_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu;
-const CONN_RE = new RegExp(`${WB}[a-zA-Z][a-zA-Z0-9+.\\-]*://[^${SPACE}/:@]+:[^${SPACE}/@]+@[^${SPACE}/]+${NS}*`, 'gu');
+const CONN_RE = new RegExp(`${B}[a-zA-Z][a-zA-Z0-9+.\\-]*://[^${SPACE}/:@]+:[^${SPACE}/@]+@[^${SPACE}/]+${NS}*`, 'gu');
 const KEY_RES = [
-  `${WB}sk-[A-Za-z0-9_\\-]{16,}`,
-  `${WB}gh[pousr]_[A-Za-z0-9]{20,}`,
-  `${WB}github_pat_[A-Za-z0-9_]{20,}`,
-  `${WB}AKIA[0-9A-Z]{16}${WE}`,
-  `${WB}xox[baprs]-[A-Za-z0-9\\-]{10,}`,
+  `${B}sk-[A-Za-z0-9_\\-]{16,}`,
+  `${B}gh[pousr]_[A-Za-z0-9]{20,}`,
+  `${B}github_pat_[A-Za-z0-9_]{20,}`,
+  `${B}AKIA[0-9A-Z]{16}${E}`,
+  `${B}xox[baprs]-[A-Za-z0-9\\-]{10,}`,
   `(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')}|${zh('key')})` +
-    `${SET}[!-~]{8,}`,
+    `${SET}([!-~]{8,})`,
 ].map((source) => new RegExp(source, 'gu'));
 // A user name: after a strong keyword it may follow directly; "user" and "login" are common words, so they need a mark.
 const USERNAME_RE = new RegExp(
@@ -121,14 +122,22 @@ const LINE_BREAK = new RegExp(
 );
 const STRONG: ReadonlySet<SecretKind> = new Set(['api_key', 'private_key', 'connection', 'credential']);
 const PRE_TRIGGER = new RegExp(
-  `(?:^|[${SPACE}:：=,，])` +
-    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|${API_KEY})` +
+  `${B}` + // the edge the credential rules use: （password: is as near a password as password:
+    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'token', 'secret')}|${API_KEY}` +
+    `|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')})` + // every key name the key rule knows
     `(?![A-Za-z0-9_])${MARK}[!-~]` +
     `|(?:${zh('username', 'password', 'key')})${MARK}[!-~]`,
   'u',
 );
 const HAS_URL = new RegExp(URL_SOURCE, 'u');
 const HAS_GIT_SCP = new RegExp(GIT_SCP_SOURCE, 'u');
+const GIT_SCP_AT = new RegExp(GIT_SCP_SOURCE, 'uy'); // a repository's address starting where lastIndex says
+const HOST_NAME = /^[A-Za-z0-9.-]+$/u;
+const VALUE_MIN = 4; // a value shorter than this is not looked for elsewhere: it would take parts of ordinary words
+/** A match's last group (the value a rule captured), or the whole match when it has none. */
+const last = (found: RegExpExecArray): string => (found.length > 1 ? found[found.length - 1] : found[0]) ?? '';
+/** An IP address as found (with its port, if any) and without its port: a host name may hold either. */
+const addresses = (found: string): string[] => [found, found.split(':', 1)[0] ?? ''];
 
 /** The lines that hold something other than space. */
 export function lines(text: string): string[] {
@@ -150,15 +159,21 @@ function stripEdges(text: string): string {
   return text.slice(start, end);
 }
 
+/** What follows `//` up to the path, query or fragment, after its last `@`. */
+function hostInfo(url: string): string {
+  const scheme = url.indexOf('://');
+  const netloc = (scheme < 0 ? url : url.slice(scheme + 3)).split(/[/?#]/u, 1)[0] ?? '';
+  return netloc.slice(netloc.lastIndexOf('@') + 1);
+}
+
 /**
  * A link's host as Python's urlsplit(url).hostname reads it, so the API reads it alike (a browser's URL would turn a
  * host into punycode, and refuse some links): after `//` and before the path, query or fragment; after the last `@`;
- * inside brackets after the first `[`, or else before the first `:`; lower-cased, but not a zone after `%`.
+ * inside brackets after the first `[`, or else before the first `:`; ASCII letters lower-cased (urlsplit lower-cases
+ * every letter, by the runtime's Unicode), but not a zone after `%`.
  */
 export function hostOf(url: string): string {
-  const scheme = url.indexOf('://');
-  const netloc = (scheme < 0 ? url : url.slice(scheme + 3)).split(/[/?#]/u, 1)[0] ?? '';
-  const info = netloc.slice(netloc.lastIndexOf('@') + 1);
+  const info = hostInfo(url);
   const bracket = info.indexOf('[');
   let host: string;
   if (bracket >= 0) {
@@ -170,7 +185,18 @@ export function hostOf(url: string): string {
     host = colon < 0 ? info : info.slice(0, colon);
   }
   const percent = host.indexOf('%');
-  return percent < 0 ? host.toLowerCase() : host.slice(0, percent).toLowerCase() + host.slice(percent);
+  const name = percent < 0 ? host : host.slice(0, percent);
+  return name.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase()) + host.slice(name.length);
+}
+
+/**
+ * The host a link leaves in the label: a plain ASCII host name, not an IP address, holding no value found sensitive;
+ * anything else (brackets, other characters, an address inside the name) leaves nothing.
+ */
+function labelHost(url: string, values: ReadonlySet<string>): string {
+  const host = hostOf(url);
+  if (hostInfo(url).includes('[') || !HOST_NAME.test(host) || IP_WHOLE.test(host)) return '';
+  return [...values].some((value) => host.includes(value.toLowerCase())) ? '' : host;
 }
 
 /**
@@ -207,8 +233,10 @@ export function detectSecret(text: string): Secret {
   const none = (short: boolean): Secret => ({ short, kinds: [], strength: null, label: '', fallback_kind: null });
   const spans: [number, number][] = [];
   const kinds: SecretKind[] = [];
-  const hit = (kind: SecretKind, start: number, end: number) => {
+  const values = new Set<string>(); // what each rule found sensitive in itself (a password, a key, an address)
+  const hit = (kind: SecretKind, start: number, end: number, ...found: string[]) => {
     spans.push([start, end]);
+    for (const value of found) if (value.length >= VALUE_MIN) values.add(value);
     if (!kinds.includes(kind)) kinds.push(kind);
   };
 
@@ -217,28 +245,37 @@ export function detectSecret(text: string): Secret {
   const short =
     lines(residual).length <= LIMITS.secret_short_max_lines &&
     !longerThan(trim(residual), LIMITS.secret_short_max_chars);
-  if (!short) return none(false);
-
-  let work = blanked(text, spans);
-  for (const found of all(CONN_RE, work)) hit('connection', ...span(found));
-  work = blanked(work, spans);
-  for (const pattern of KEY_RES) {
-    const keys = all(pattern, work).map((found) => span(found));
-    for (const [start, end] of keys) hit('api_key', start, end);
-    work = blanked(work, keys); // what one pattern found, the next does not see
+  if (!short) {
+    // A private-key block counts in a long text too (docs/32 §4.3); the rest is not looked at: no label.
+    if (spans.length) return { short: false, kinds, strength: 'strong', label: '', fallback_kind: 'private_key' };
+    return none(false);
   }
 
-  // Links: their host kept for the label, then taken out of the text, so a path's user or login is no keyword.
-  const urls = all(URL_RE, work).map((found) => {
-    let url = found[0];
-    while (url !== '' && TRAILING_PUNCT.includes(url.charAt(url.length - 1))) url = url.slice(0, -1);
-    return { start: found.index, end: found.index + found[0].length, url };
-  });
-  const hosts: string[] = [];
-  for (const { start, end, url } of urls) {
-    const host = hostOf(url);
-    hosts.push(IP_WHOLE.test(host) ? '' : host);
-    for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start));
+  const outside = blanked(text, spans); // the private keys blanked whole; their lines are no values
+  let work = outside;
+  for (const found of all(CONN_RE, work)) hit('connection', ...span(found), found[0]);
+  const connections = spans.slice();
+  work = blanked(work, spans);
+  for (const pattern of KEY_RES) {
+    const keys = all(pattern, work);
+    for (const found of keys) hit('api_key', ...span(found), last(found));
+    work = blanked(
+      work,
+      keys.map((found) => span(found)),
+    ); // what one pattern found, the next does not see
+  }
+
+  // Links, as typed (a key inside one does not cut it short), except those that are connection strings: their host
+  // goes to the label, then they are taken out of the text, so a path's user or login is no keyword.
+  const urls = all(URL_RE, outside)
+    .map((found) => {
+      let url = found[0];
+      while (url !== '' && TRAILING_PUNCT.includes(url.charAt(url.length - 1))) url = url.slice(0, -1);
+      return { start: found.index, end: found.index + found[0].length, url };
+    })
+    .filter(({ start, end }) => !connections.some(([from, to]) => from < end && start < to));
+  for (const { start, end } of urls) {
+    for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start), ...addresses(found[0]));
   }
   work = blanked(
     work,
@@ -247,43 +284,58 @@ export function detectSecret(text: string): Secret {
 
   for (const found of all(CREDENTIAL_RE, work)) {
     const token = found[2] ?? '';
-    if ((found[1] && token.length >= 4) || passwordLike(token)) hit('credential', ...span(found));
+    if ((found[1] && token.length >= 4) || passwordLike(token)) hit('credential', ...span(found), token);
   }
   const usernames = all(USERNAME_RE, work);
   for (const found of usernames) {
     NEXT_TOKEN_RE.lastIndex = found.index + found[0].length;
     const after = NEXT_TOKEN_RE.exec(work);
-    if (after && passwordLike(after[1] ?? '')) hit('credential', found.index, NEXT_TOKEN_RE.lastIndex);
+    if (after && passwordLike(after[1] ?? '')) {
+      hit('credential', found.index, NEXT_TOKEN_RE.lastIndex, after[1] ?? ''); // the name: below
+    }
   }
   for (const found of all(KNOWN_USER_TOKEN_RE, work)) {
-    if (passwordLike(found[1] ?? '')) hit('credential', ...span(found));
+    if (passwordLike(found[1] ?? '')) hit('credential', ...span(found), found[1] ?? '');
   }
-  if (urls.length && usernames.length) for (const found of usernames) hit('credential', ...span(found));
+  if (urls.length && usernames.length) {
+    for (const found of usernames) hit('credential', ...span(found)); // the name: below
+  }
   if (kinds.includes('credential')) {
     // A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
-    for (const found of usernames) spans.push(span(found));
+    for (const found of usernames) {
+      spans.push(span(found));
+      if (last(found).length >= VALUE_MIN) values.add(last(found));
+    }
     for (const found of all(KNOWN_USER_RE, work)) spans.push(span(found));
   }
   work = blanked(work, spans);
 
-  for (const found of all(IP_RE, work)) hit('ip', ...span(found));
+  for (const found of all(IP_RE, work)) hit('ip', ...span(found), ...addresses(found[0]));
   for (const found of all(EMAIL_RE, work)) {
-    const end = found.index + found[0].length;
-    if (found[0].split('@', 1)[0] === 'git' && work.charAt(end) === ':') continue; // git@host:owner/repo: a repository
-    hit('email', found.index, end);
+    // git@host:owner/repo is a repository's address, not an email (a whole one: git@host: is not).
+    GIT_SCP_AT.lastIndex = found.index;
+    if (GIT_SCP_AT.test(work)) continue;
+    hit('email', ...span(found), found[0]);
   }
 
   const strength: Strength | null = kinds.some((kind) => STRONG.has(kind)) ? 'strong' : kinds.length ? 'weak' : null;
   if (strength === null) return none(true);
 
-  // The label: sensitive parts blanked, each link replaced by its host, the rest kept.
+  // The label: sensitive parts blanked, each link replaced by its host, the rest kept. No sensitive part may stay
+  // (docs/32 §4.4): a value found goes wherever else it appears (a password typed twice), and a host holding one is
+  // left out. The values are what the rules captured, read from the text with the private keys blanked.
+  for (const value of values) {
+    for (let at = outside.indexOf(value); at >= 0; at = outside.indexOf(value, at + 1)) {
+      spans.push([at, at + value.length]);
+    }
+  }
   const base = blanked(text, spans);
   let kept = '';
   let at = 0;
-  urls.forEach(({ start, end }, i) => {
-    kept += `${base.slice(at, start)} ${hosts[i] ?? ''} `;
+  for (const { start, end, url } of urls) {
+    kept += `${base.slice(at, start)} ${labelHost(url, values)} `;
     at = end;
-  });
+  }
   kept += base.slice(at);
   let label = stripEdges(kept.replace(LABEL_NOISE, ' ').replace(SPACES_RE, ' '));
   if (longerThan(label, LABEL_MAX_CHARS)) {
