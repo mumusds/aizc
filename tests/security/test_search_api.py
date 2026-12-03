@@ -424,6 +424,7 @@ def test_a_domain_filter_never_finds_a_secret_by_its_hidden_link(searcher: Searc
     secret = searcher.seed("内网 后台", type="secret", original_url="https://intranet.example/admin")
     assert searcher.ids("后台") == [secret]
     assert searcher.ids("后台", filters={"domains": ["intranet.example"]}) == []
+    assert searcher.ids("后台", scope="urls") == []  # a secret's link is no saved link either
 
 
 def test_pages_in_an_order_that_can_change_say_so(searcher: Searcher) -> None:
