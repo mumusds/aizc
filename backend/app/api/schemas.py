@@ -5,7 +5,7 @@ validate every response body against the contract.
 """
 
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
@@ -311,6 +311,17 @@ RFC3339 = re.compile(
 )
 
 
+# The UTC days that ended with a leap second (IERS); there has been none since.
+LEAP_SECOND_DAYS = frozenset(
+    {
+        "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31", "1977-12-31",
+        "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30", "1985-06-30", "1987-12-31",
+        "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30", "1994-06-30", "1995-12-31", "1997-06-30",
+        "1998-12-31", "2005-12-31", "2008-12-31", "2012-06-30", "2015-06-30", "2016-12-31",
+    }
+)  # fmt: skip
+
+
 def moment_bound(value: str) -> tuple[datetime, bool]:
     """The instant to the microsecond PostgreSQL keeps, and whether the value goes on past it (12:00:00.0000001):
     then a bound lies just after that microsecond, which the search compares accordingly, as at full precision."""
@@ -320,9 +331,12 @@ def moment_bound(value: str) -> tuple[datetime, bool]:
     base, fraction, zone = found.groups()
     zone = "+00:00" if zone in "Zz" else zone
     if base[17:] == "60":
-        # A leap second (23:59:60) lies after the second's last microsecond and before the next second: whatever its
-        # fraction, a bound there sits just past 23:59:59.999999, which PostgreSQL can hold.
+        # A leap second lies after the last microsecond of 23:59:59 UTC and before the next day: whatever its fraction,
+        # a bound there sits just past that microsecond, which PostgreSQL can hold. Only the leap seconds there were.
         last = datetime.fromisoformat(base[:10] + "T" + base[11:17] + "59" + zone)
+        utc = last.astimezone(UTC)
+        if (utc.hour, utc.minute) != (23, 59) or utc.date().isoformat() not in LEAP_SECOND_DAYS:
+            raise ValueError("no leap second then")
         return last + timedelta(microseconds=999_999), True
     moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + zone)
     digits = (fraction or ".")[1:]
