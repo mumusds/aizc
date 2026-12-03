@@ -609,18 +609,23 @@ test('a save with no answer in time is unknown, and its retry sends the same key
   assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
 });
 
-test('a retry asks who is signed in first: as someone else (another tab), nothing is sent and the drafts go', async (t) => {
+test('a retry asks who is signed in first: as someone else (another tab), nothing is sent and the drafts go at once', async (t) => {
+  let asked = 0;
+  let caughtUp: () => void = () => {};
   const page = await home(t, {
     post: () => json(500, { error: { code: 'internal_error' } }),
     me: () => ({ ...lin(), username: 'wang' }),
+    meWait: () => (asked++ === 0 ? Promise.resolve() : new Promise<void>((resolve) => (caughtUp = resolve))),
   });
   await page.type('https://e.org/a 旧账号的文字');
   await page.enter();
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 1, 'not sent as another user');
-  assert.equal(page.section(), null, 'the other account’s receipts are gone');
+  assert.equal(page.section(), null, 'gone before the page has caught up with who is signed in');
   assert.ok(!page.container.textContent?.includes('旧账号的文字'));
+  await act(async () => caughtUp());
+  await settle();
   assert.equal(page.bar()?.value ?? '', '');
 });
 

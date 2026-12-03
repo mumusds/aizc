@@ -222,9 +222,9 @@ export function App() {
   };
   const submit = (value: string) => {
     if (!preferences) {
-      // done once the preferences come, if it is still what Enter does then; never a save with attachments, which
-      // says now why it is not sent (and a change of attachments drops what waits)
-      if (!(mode === 'save' && files.length > 0)) setWaiting({ value, mode });
+      // done once the preferences come, if it is still what Enter does then (a save with attachments never is, and a
+      // change of attachments drops what waits)
+      setWaiting({ value, mode });
       return;
     }
     const run = modeOf(value, preferences, forced, files.length > 0);
