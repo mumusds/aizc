@@ -1173,3 +1173,19 @@ def test_a_token_reads_the_progress_and_types_but_no_title(
         assert "私人" not in response.text, when
         (mine,) = saver.status(receipt["ingestion_id"])["items"]
         assert mine["title"] == "私人的一段文字", when
+
+
+def test_a_made_item_shows_its_resource_s_type_and_title_as_they_are_now(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    """Once made, an item is its resource: a later stage that changes its type or title shows (ADR-037)."""
+    receipt = saver.save("https://e.org/a")
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    with saver.db.admin() as su:
+        su.execute(
+            "UPDATE resources SET type = 'website', subtype = 'video', title = '真正的标题' WHERE id = %s",
+            (item["resource_id"],),
+        )
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert (item["resource_type"], item["resource_subtype"], item["title"]) == ("website", "video", "真正的标题")

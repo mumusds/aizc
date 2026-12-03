@@ -373,6 +373,57 @@ test('after an unknown outcome, a retry that cannot be sent stays unknown, and n
   );
 });
 
+test('a request that failed as the browser went offline was not sent: not saved, its input back', async (t) => {
+  const page = await home(t, {
+    post: () => {
+      offline(); // the connection went while it was being sent
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  await page.type('https://e.org/a 刚断网');
+  await page.enter();
+  assert.deepEqual(
+    page.rows().map((r) => [r.sub, r.meta]),
+    [[zh['receipt.offline'], zh['receipt.not_saved']]],
+  );
+  assert.equal(page.field.value, 'https://e.org/a 刚断网');
+});
+
+test('a first try refused for its rate is not saved; a retry after an unknown outcome refused so stays unknown', async (t) => {
+  const page = await home(t, {
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/limited'
+        ? json(429, { error: { code: 'rate_limited' } })
+        : sent.key === page.posts[0]?.key && page.posts.length > 1
+          ? json(429, { error: { code: 'rate_limited' } })
+          : json(503, { error: { code: 'unavailable' } }),
+  });
+  await page.type('https://e.org/unknown');
+  await page.enter();
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+  );
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.posts.length, 2);
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+    'a 429 now says nothing of the first try',
+  );
+  await page.type('https://e.org/limited');
+  await page.enter();
+  assert.deepEqual(
+    page.rows().map((r) => [r.sub, r.meta]),
+    [
+      [zh['receipt.error'], zh['receipt.not_saved']],
+      [zh['receipt.unknown'], zh['error.retry']],
+    ],
+  );
+  assert.equal(page.field.value, 'https://e.org/limited', 'refused before anything was written: back in the bar');
+});
+
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {
   const page = await home(t);
   await page.type('附件说明');
