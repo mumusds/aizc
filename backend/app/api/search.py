@@ -209,11 +209,13 @@ def _filters(given: schemas.SearchFilters) -> tuple[list[str], dict[str, Any]]:
         params["category_ids"] = given.category_ids
     if "created_after" in f:
         moment, past = schemas.moment_bound(given.created_after)  # past the microsecond: after it
-        conditions.append("r.created_at > :created_after" if past else "r.created_at >= :created_after")
+        bound = "CAST(:created_after AS timestamptz)"  # the UTC text PostgreSQL reads exactly, in any year
+        conditions.append(f"r.created_at > {bound}" if past else f"r.created_at >= {bound}")
         params["created_after"] = moment
     if "created_before" in f:
         moment, past = schemas.moment_bound(given.created_before)  # past the microsecond: that one is before it
-        conditions.append("r.created_at <= :created_before" if past else "r.created_at < :created_before")
+        bound = "CAST(:created_before AS timestamptz)"
+        conditions.append(f"r.created_at <= {bound}" if past else f"r.created_at < {bound}")
         params["created_before"] = moment
     if "read_later" in f:
         conditions.append(
@@ -294,6 +296,7 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
                 ON g.workspace_id = r.workspace_id AND g.resource_id = r.id AND r.type = 'project'
               WHERE r.workspace_id = :ws AND r.deleted_at IS NULL AND r.library_state <> 'deleted'
                 AND {" AND ".join(conditions)}
+              OFFSET 0  -- kept whole: the filters choose these rows before any text is looked through for the words
             ),
             {sourced}
             placed AS (
