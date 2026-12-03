@@ -4,7 +4,8 @@ tests/contract compares each model with its contract schema (fields, required, l
 validate every response body against the contract.
 """
 
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
@@ -303,13 +304,58 @@ def _saved_only() -> list[LibraryState]:
     return ["saved"]  # deleted is never searched; discovered and archived only when asked for (docs/13 §3)
 
 
+# OpenAPI's date-time is RFC 3339's: a string with a time zone (Pydantic alone would also take a number, Unix time).
+# It stays the string the caller sent, so it is echoed as sent; the search compares with moment_bound's instant.
+RFC3339 = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def moment_bound(value: str) -> tuple[datetime, bool]:
+    """The instant to the microsecond PostgreSQL keeps, and whether the value goes on past it (12:00:00.0000001):
+    then a bound lies just after that microsecond, which the search compares accordingly, as at full precision."""
+    found = RFC3339.fullmatch(value)
+    if not found:
+        raise ValueError("an RFC 3339 date-time is required")
+    base, fraction, zone = found.groups()
+    zone = "+00:00" if zone in "Zz" else zone
+    if base[17:] == "60":
+        # A leap second (23:59:60) lies after the second's last microsecond and before the next second: whatever its
+        # fraction, a bound there sits just past 23:59:59.999999, which PostgreSQL can hold.
+        last = datetime.fromisoformat(base[:10] + "T" + base[11:17] + "59" + zone)
+        return last + timedelta(microseconds=999_999), True
+    moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + zone)
+    digits = (fraction or ".")[1:]
+    micro = int((digits + "000000")[:6])
+    return moment + timedelta(microseconds=micro), bool(digits[6:].strip("0"))
+
+
+def _rfc3339(value: str) -> str:
+    moment_bound(value)  # well formed, and a moment that exists
+    return value
+
+
+DateTime = Annotated[str, Field(json_schema_extra={"format": "date-time"}), AfterValidator(_rfc3339)]
+# OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
+UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def _hyphenated(value: object) -> object:
+    if not isinstance(value, str) or not UUID_FORM.fullmatch(value):
+        raise ValueError("a hyphenated UUID is required")
+    return value
+
+
+Uuid = Annotated[UUID, BeforeValidator(_hyphenated)]
+
+
 class SearchFilters(Body):
     library_states: list[LibraryState] = Field(default_factory=_saved_only, min_length=1, max_length=3)
     types: list[ResourceType] = Field(default=NOT_GIVEN, max_length=7)
-    tag_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=20)
-    category_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=10)
-    created_after: AwareDatetime = Field(default=NOT_GIVEN)
-    created_before: AwareDatetime = Field(default=NOT_GIVEN)
+    tag_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
+    category_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=10)
+    created_after: DateTime = Field(default=NOT_GIVEN)
+    created_before: DateTime = Field(default=NOT_GIVEN)
     subtypes: list[Subtype] = Field(default=NOT_GIVEN, max_length=4)
     read_later: Literal["pending", "done"] = Field(default=NOT_GIVEN)
     languages: list[Annotated[str, Field(min_length=2, max_length=35)]] = Field(default=NOT_GIVEN, max_length=5)
@@ -357,9 +403,17 @@ class Citation(Body):
 
 
 class SearchAnswer(Body):
+    """answered has a citation at least; no_evidence and vault_only have none (the contract's if/then/else)."""
+
     status: Literal["answered", "no_evidence", "vault_only"]
     text: str
     citations: list[Citation]
+
+    @model_validator(mode="after")
+    def _citations_follow_status(self) -> "SearchAnswer":
+        if (self.status == "answered") != bool(self.citations):
+            raise ValueError("answered needs a citation; no_evidence and vault_only take none")
+        return self
 
 
 class QueryInterpretation(Body):

@@ -1,6 +1,9 @@
 """searchKnowledge's keyword mode (R037, M1's minimal search): permission first, then every word in the title or the
 saved raw input; a secret by its label alone; filters, scopes, order and pages as the contract has them."""
 
+import base64
+import json
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -11,6 +14,11 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+
+from app.api import schemas
+from app.api import search as search_api
+from app.db import create_db_engine, set_context
 
 PATH = "/api/v1/search"
 
@@ -278,3 +286,326 @@ def test_the_snippet_is_a_window_around_the_first_word_found_or_the_start_of_the
     title_hit = searcher.search("窗口词")["results"][0]
     assert uuid.UUID(title_hit["resource_id"]) == by_title and title_hit["match_reasons"] == ["title"]
     assert title_hit["snippet"].startswith("正文开头 丙") and len(title_hit["snippet"]) <= 160
+
+
+def test_a_resource_saved_between_pages_does_not_make_the_next_page_repeat_one(searcher: Searcher) -> None:
+    """docs/07: the next page goes on after the last result shown, not after a count of results."""
+    now = datetime.now(UTC)
+    made = [searcher.seed(f"翻页 {i}", created_at=now - timedelta(minutes=i)) for i in range(4)]
+    first = searcher.search("翻页", sort="created_desc", limit=2)
+    assert [uuid.UUID(h["resource_id"]) for h in first["results"]] == made[:2]
+    searcher.seed("翻页 新", created_at=now + timedelta(minutes=1))  # sits first now
+    rest = searcher.search("翻页", sort="created_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]  # an offset would repeat made[1]
+
+
+def test_a_resource_deleted_between_pages_does_not_make_the_next_page_skip_one(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    made = [searcher.seed(f"删页 {i}", created_at=now - timedelta(minutes=i)) for i in range(4)]
+    first = searcher.search("删页", sort="created_desc", limit=2)
+    with searcher.db.admin() as su:
+        su.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (made[0],))
+    rest = searcher.search("删页", sort="created_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]  # an offset would skip made[2]
+
+
+def test_a_cursor_serves_only_its_own_search_and_expires(searcher: Searcher) -> None:
+    for i in range(3):
+        searcher.seed(f"游标 {i}")
+    cursor = searcher.search("游标", limit=1)["next_cursor"]
+    for other in ({"query": "游标 0"}, {"sort": "created_desc"}, {"scope": "urls"}, {"filters": {"types": ["note"]}}):
+        refused = searcher.search(**({"query": "游标", "limit": 1, "cursor": cursor} | other), status=422)
+        assert refused["error"]["code"] == "invalid_request", other
+    content = json.loads(base64.urlsafe_b64decode(cursor))
+    stale = base64.urlsafe_b64encode(json.dumps(content | {"e": int(time.time()) - 1}).encode()).decode()
+    expired = searcher.search("游标", 422, limit=1, cursor=stale)
+    assert expired["error"]["code"] == "cursor_expired"
+
+
+def test_scope_urls_finds_only_resources_with_a_link_and_a_secret_shows_no_link(searcher: Searcher) -> None:
+    linked = searcher.seed("链接 范围", type="project", original_url="https://github.com/a/b")
+    searcher.seed("链接 范围", user_note="没有链接的备忘")  # same title, no link
+    assert searcher.ids("链接", scope="urls") == [linked]
+    secret = searcher.seed("内网 后台", type="secret", original_url="https://intranet.example/admin?key=abc123")
+    body = searcher.search("后台")
+    assert [uuid.UUID(h["resource_id"]) for h in body["results"]] == [secret]
+    assert body["results"][0]["original_url"] is None and "intranet" not in json.dumps(body)
+
+
+def test_stars_rank_every_project_first_then_the_rest(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    few = searcher.seed("星标 少", type="project", created_at=now - timedelta(days=3))
+    many = searcher.seed("星标 多", type="project", created_at=now - timedelta(days=4))
+    unsampled = searcher.seed("星标 未采样", type="project", created_at=now - timedelta(days=5))
+    memo = searcher.seed("星标 备忘", created_at=now)  # newer than every project
+    with searcher.db.admin() as su:
+        for repository, (resource, stars) in enumerate(((few, 10), (many, 50)), start=1):
+            su.execute(
+                "INSERT INTO github_repositories(workspace_id, resource_id, repository_id, full_name, stars)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (searcher.account.workspace_id, resource, repository, f"a/b{repository}", stars),
+            )
+    assert searcher.ids("星标", sort="stars_desc") == [many, few, unsampled, memo]
+    first = searcher.search("星标", sort="stars_desc", limit=2)
+    rest = searcher.search("星标", sort="stars_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == [unsampled, memo]
+
+
+@pytest.mark.parametrize("created_after", [0, 1_700_000_000, "1700000000", "2026-01-01"])
+def test_a_time_filter_is_an_rfc_3339_date_time(searcher: Searcher, created_after: object) -> None:
+    refused = searcher.search("x", 422, filters={"created_after": created_after})
+    assert refused["error"]["code"] == "invalid_request"
+
+
+def test_a_time_filter_with_a_time_zone_is_taken(searcher: Searcher) -> None:
+    searcher.seed("时区 过滤")
+    for value in ("2000-01-01T00:00:00Z", "2000-01-01T08:00:00.5+08:00"):
+        assert len(searcher.ids("时区", filters={"created_after": value})) == 1
+
+
+def test_u_0000_cannot_be_in_a_text_so_it_finds_nothing_and_breaks_nothing(searcher: Searcher) -> None:
+    searcher.seed("空字符 测试", original_url="https://github.com/a/b", content_language="zh")
+    assert searcher.search("空字符\x00")["results"] == []
+    assert searcher.ids("空字符", filters={"languages": ["zh\x00"]}) == []
+    assert len(searcher.ids("空字符", filters={"domains": ["\x00x", "github.com"]})) == 1
+
+
+def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(searcher: Searcher) -> None:
+    """The raw inputs are read in one scan of the sources (there is no index from a resource to its sources), for the
+    match and for the snippets alike, and only the sources of resources the search may find are matched: not a
+    secret's, a deleted resource's or one in a library state not asked for. The app's own role runs the statement on
+    a workspace of 2,000 such resources and 300 others, with fresh statistics."""
+    with searcher.db.admin() as su:
+        for kind, state, deleted, count in (
+            ("note", "saved", False, 2000),
+            ("secret", "saved", False, 100),
+            ("note", "archived", False, 100),
+            ("note", "deleted", True, 100),
+        ):
+            su.execute(
+                """WITH made AS (
+                     INSERT INTO resources(workspace_id, type, title, source_kind, ai_policy, library_state, deleted_at)
+                     SELECT %(ws)s, %(kind)s, '计划 ' || n, 'manual',
+                            CASE WHEN %(kind)s = 'secret' THEN 'disabled' ELSE 'inherit' END, %(state)s,
+                            CASE WHEN %(deleted)s THEN now() END
+                     FROM generate_series(1, %(count)s) n RETURNING id)
+                   INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)
+                   SELECT %(ws)s, id, 'command_bar', '正文 ' || id FROM made""",
+                {"ws": searcher.account.workspace_id, "kind": kind, "state": state, "deleted": deleted, "count": count},
+            )
+        su.execute("ANALYZE resources, resource_sources")
+    filters = schemas.SearchFilters()
+    conditions, params = search_api._filters(filters)
+    statement = search_api._statement("all", "relevance", conditions, after=False)
+    engine = create_db_engine(searcher.db.app_url, check_runtime_role=False, pool_size=1)
+    try:
+        for words in (["不在任何地方", "也不在"], ["正文", "计划"]):  # nothing found; a full page with its snippets
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
+                plan = conn.execute(
+                    text(f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {statement.text}"),
+                    {**params, "ws": searcher.account.workspace_id, "words": words, "limit": 11},
+                ).scalar_one()
+            root = plan[0]["Plan"]
+            outline = _outline(root)
+            assert [node["Actual Loops"] for node in _nodes(root, "resource_sources")] == [1], outline
+            matched = [node for node in _all(root) if node.get("Subplan Name") == "CTE matched"]
+            assert [node["Actual Rows"] for node in matched] == [2000], outline  # the saved notes' sources alone
+
+            # Each word's place in a source is worked out once, in a subquery kept whole, then read by the aggregates.
+            # Each source is lower-cased once and each word's place in it found once: one node computes each as an
+            # output of its own (the others show it in parentheses, as a column they read).
+            # Each word's place is found by one node, once per permitted source (the source lowered for it once,
+            # in the same pass) and once per word: 2,000 sources, 4,000 places; none outside the search.
+            placing = [n for n in _all(matched[0]) if any(o.startswith("strpos(") for o in n.get("Output", []))]
+            assert [(n["Actual Loops"], n["Actual Rows"]) for n in placing] == [(2000, 2)], outline
+    finally:
+        engine.dispose()
+
+
+def _all(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", []):
+        yield from _all(child)
+
+
+def _nodes(node: dict[str, Any], relation: str) -> Iterator[dict[str, Any]]:
+    if node.get("Relation Name") == relation:
+        yield node
+    for child in node.get("Plans", []):
+        yield from _nodes(child, relation)
+
+
+def _outline(node: dict[str, Any], depth: int = 0) -> str:
+    """The plan as one line per node: kind, relation or CTE, and loops."""
+    name = node.get("Relation Name") or node.get("CTE Name") or node.get("Subplan Name") or node.get("Alias") or ""
+    lines = [f"{'  ' * depth}{node['Node Type']} {name} loops={node.get('Actual Loops')}"]
+    lines += [_outline(child, depth + 1) for child in node.get("Plans", [])]
+    return "\n".join(lines)
+
+
+def test_a_domain_filter_never_finds_a_secret_by_its_hidden_link(searcher: Searcher) -> None:
+    secret = searcher.seed("内网 后台", type="secret", original_url="https://intranet.example/admin")
+    assert searcher.ids("后台") == [secret]
+    assert searcher.ids("后台", filters={"domains": ["intranet.example"]}) == []
+    assert searcher.ids("后台", scope="urls") == []  # a secret's link is no saved link either
+
+
+def test_pages_in_an_order_that_can_change_say_so(searcher: Searcher) -> None:
+    """docs/07: stars sampled anew or a text edited between pages may repeat or skip a result; the answer says so."""
+    for i in range(3):
+        searcher.seed(f"说明 {i}", type="project")
+    for sort in ("relevance", "stars_desc"):
+        first = searcher.search("说明", sort=sort, limit=2)
+        assert "page_order_may_shift" in first["degraded_reasons"], sort
+        rest = searcher.search("说明", sort=sort, limit=2, cursor=first["next_cursor"])
+        assert "page_order_may_shift" in rest["degraded_reasons"], sort
+    first = searcher.search("说明", sort="created_desc", limit=2)
+    assert first["degraded_reasons"] == []
+    assert searcher.search("说明", sort="relevance")["degraded_reasons"] == []  # one page only
+
+
+@pytest.mark.parametrize(
+    ("sort", "keys"),
+    [
+        ("relevance", [10**400, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("relevance", [1.0, "2026-01-01T00:00:00", "00000000-0000-4000-8000-000000000000"]),  # no time zone
+        ("stars_desc", [1, 2**63, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("stars_desc", [2, 5, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("stars_desc", [1, -2, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+    ],
+)
+def test_a_cursor_with_values_out_of_range_is_refused_not_a_failure(
+    searcher: Searcher, sort: str, keys: list[object]
+) -> None:
+    for i in range(2):
+        searcher.seed(f"越界 {i}")
+    cursor = searcher.search("越界", sort=sort, limit=1)["next_cursor"]
+    content = json.loads(base64.urlsafe_b64decode(cursor))
+    forged = base64.urlsafe_b64encode(json.dumps(content | {"k": keys}).encode()).decode()
+    refused = searcher.search("越界", 422, sort=sort, limit=1, cursor=forged)
+    assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+
+
+def test_github_data_on_a_resource_that_is_no_project_does_not_rank_it(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    project = searcher.seed("元数据 项目", type="project", created_at=now - timedelta(days=2))
+    old_memo = searcher.seed("元数据 旧备忘", created_at=now - timedelta(days=1))
+    new_memo = searcher.seed("元数据 新备忘", created_at=now)
+    with searcher.db.admin() as su:
+        su.execute(
+            "INSERT INTO github_repositories(workspace_id, resource_id, repository_id, full_name, stars)"
+            " VALUES (%s, %s, 7, 'a/old', 999)",
+            (searcher.account.workspace_id, old_memo),
+        )
+    assert searcher.ids("元数据", sort="stars_desc") == [project, new_memo, old_memo]
+
+
+def test_a_link_s_host_is_matched_without_the_root_s_dot(searcher: Searcher) -> None:
+    found = searcher.seed("根点 文档", original_url="https://docs.example.com./guide")
+    for domains in (["docs.example.com"], ["example.com"], ["docs.example.com."]):
+        assert searcher.ids("根点", filters={"domains": domains}) == [found], domains
+
+
+def test_a_cursor_nested_too_deep_is_refused_not_a_failure(searcher: Searcher) -> None:
+    deep = base64.urlsafe_b64encode(("[" * 1500 + "]" * 1500).encode()).decode()
+    assert len(deep) <= 4000
+    refused = searcher.search("x", 422, cursor=deep)
+    assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+
+
+@pytest.mark.parametrize("field", ["tag_ids", "category_ids"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "{01234567-89ab-cdef-0123-456789abcdef}",
+        "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+    ],
+)
+def test_ids_in_filters_are_hyphenated_uuids(searcher: Searcher, field: str, value: str) -> None:
+    refused = searcher.search("x", 422, filters={field: [value]})
+    assert refused["error"]["code"] == "invalid_request"
+    assert searcher.search("x", filters={field: ["01234567-89AB-CDEF-0123-456789ABCDEF"]})["results"] == []
+
+
+def test_words_are_one_however_their_case_so_the_ranking_does_not_change_with_it(searcher: Searcher) -> None:
+    go_title = searcher.seed("go 入门", raw_input="rust 的笔记")
+    rust_title = searcher.seed("rust 指南", raw_input="go 的笔记")
+    plain = searcher.search("go go rust")["results"]
+    mixed = searcher.search("Go go Rust")["results"]
+    assert [(h["resource_id"], h["rank_score"]) for h in plain] == [(h["resource_id"], h["rank_score"]) for h in mixed]
+    assert {uuid.UUID(h["resource_id"]) for h in plain} == {go_title, rust_title}
+    assert plain[0]["rank_score"] == plain[1]["rank_score"]
+
+
+@pytest.mark.parametrize("link", ["", "relative/path", "no scheme here"])
+def test_a_link_that_is_no_uri_is_shown_as_none_and_found_by_no_url_search(searcher: Searcher, link: str) -> None:
+    found = searcher.seed("坏链接 资源", original_url=link)
+    hit = searcher.search("坏链接")["results"][0]
+    assert uuid.UUID(hit["resource_id"]) == found and hit["original_url"] is None
+    assert searcher.ids("坏链接", scope="urls") == []
+
+
+def test_a_time_bound_finer_than_a_microsecond_is_rounded_up_and_echoed_as_sent(searcher: Searcher) -> None:
+    """created_after keeps what was made after the bound and created_before what was made before it, at full
+    precision: a resource made at 12:00:00 is before 12:00:00.0000001."""
+    made = searcher.seed("边界 时间", created_at=datetime(2026, 1, 1, 12, tzinfo=UTC))
+    bound = "2026-01-01T12:00:00.0000001Z"
+    assert searcher.ids("边界", filters={"created_before": bound}) == [made]
+    assert searcher.ids("边界", filters={"created_after": bound}) == []
+    assert searcher.ids("边界", filters={"created_after": "2026-01-01T12:00:00.000000Z"}) == [made]
+    echoed = searcher.search("边界", filters={"created_before": bound})["query_interpretation"]["filters"]
+    assert echoed["created_before"] == bound
+
+
+@pytest.mark.parametrize(
+    ("link", "shown"), [("https://example.org/%GG", None), ("https://example.org/a%20b", "https://example.org/a%20b")]
+)
+def test_a_link_is_shown_only_with_valid_percent_escapes(searcher: Searcher, link: str, shown: str | None) -> None:
+    found = searcher.seed("转义 链接", original_url=link)
+    assert searcher.search("转义")["results"][0]["original_url"] == shown
+    assert searcher.ids("转义", scope="urls") == ([found] if shown else [])
+
+
+@pytest.mark.parametrize(
+    "bound", ["2026-01-01T12:00:00+00:60", "2026-01-01T12:00:00+24:00", "2026-01-01T12:00:00-1:00"]
+)
+def test_a_time_zone_offset_out_of_range_is_refused(searcher: Searcher, bound: str) -> None:
+    refused = searcher.search("x", 422, filters={"created_after": bound})
+    assert refused["error"]["code"] == "invalid_request"
+
+
+def test_a_bound_at_the_last_moment_of_year_9999_is_taken_in_both_directions(searcher: Searcher) -> None:
+    made = searcher.seed("年末 边界")
+    bound = "9999-12-31T23:59:59.9999999Z"
+    assert searcher.ids("年末", filters={"created_before": bound}) == [made]
+    assert searcher.ids("年末", filters={"created_after": bound}) == []
+    echoed = searcher.search("年末", filters={"created_after": bound})["query_interpretation"]["filters"]
+    assert echoed["created_after"] == bound
+
+
+@pytest.mark.parametrize(
+    ("link", "shown"),
+    [
+        ("https://example.org:abc/item", None),  # a port of letters
+        ("https://example.org/page#one#two", None),  # a second fragment mark
+        ("https://example.org:8443/x?a=b#frag", "https://example.org:8443/x?a=b#frag"),
+        ("https://[2001:db8::1]:443/x", "https://[2001:db8::1]:443/x"),
+        ("mailto:a@b.org", "mailto:a@b.org"),
+    ],
+)
+def test_a_link_is_shown_only_as_an_rfc_3986_uri(searcher: Searcher, link: str, shown: str | None) -> None:
+    found = searcher.seed("语法 链接", original_url=link)
+    assert searcher.search("语法")["results"][0]["original_url"] == shown
+    assert searcher.ids("语法", scope="urls") == ([found] if shown else [])
+
+
+def test_a_leap_second_is_a_bound_between_its_neighbours(searcher: Searcher) -> None:
+    before = searcher.seed("闰秒 前", created_at=datetime(2016, 12, 31, 23, 59, 59, 999_999, tzinfo=UTC))
+    after = searcher.seed("闰秒 后", created_at=datetime(2017, 1, 1, tzinfo=UTC))
+    for bound in ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60.5Z"):
+        assert searcher.ids("闰秒", filters={"created_before": bound}) == [before], bound
+        assert searcher.ids("闰秒", filters={"created_after": bound}) == [after], bound
+    echoed = searcher.search("闰秒", filters={"created_after": "2016-12-31T23:59:60Z"})["query_interpretation"]
+    assert echoed["filters"]["created_after"] == "2016-12-31T23:59:60Z"

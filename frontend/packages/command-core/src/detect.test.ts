@@ -225,6 +225,33 @@ test('the values the rules captured leave the label', () => {
     ['token=Example4242 https://Example4242.org/x', ''],
     ['https://example.org/sk-abcdefghijklmnop1234/private-report.pdf', 'example.org'],
     ['https://node-192.0.2.1:443/x', ''],
+    ['postgres://app:S3cret@db.internal/prod 备份 S3cret', '备份'], // a connection string's password
+    ['admin Example42 adminbox https://admin.example/p', 'box'], // an admin name found with a password
+    ['https://docs.example.org/guide/setup?next=postgres://u:p@db/x', 'docs.example.org'], // one inside a link
+    ['postgres://reader:xy@db/report note xy', 'note'], // a short password, standing as a word
+    ['postgres://reader:xy@db/ readerxy', ''], // one left standing once its user name is taken out
+    ['https://docs.example/?token=Demo1234&lang=en Demo1234', 'docs.example'], // a key's value in a link's query
+    ['https://example.org/?token=Demo1234&api_key=Sample5678 note Sample5678', 'example.org note'], // each field
+    ['https://example.org/?token=xy&lang=en note xy', 'example.org note'], // a short value in a link's query
+    ['token=build#test123 build notes', 'build notes'], // & and # end a value only in a link's query
+    ['https://example.org/?token=xy note xy 192.0.2.1', 'example.org note'], // a short value ending the query
+    ['https://example.org/token=xy/p note xy 192.0.2.1', 'example.org note xy'], // a path is no query
+    ['https://example.org/p#token=xy note xy 192.0.2.1', 'example.org note xy'], // nor is a fragment
+    ['postgres://demo:ha!@db note ha!ha!ha!', 'note'], // each short value taken out uncovers the next
+    ['https://example.org/?x=1#&token=xy note xy 1.2.3.4', 'example.org note xy'], // a fragment ends the query
+    ['https://example.org/?api_key=Demo1234&token=(v1) note copy(v1)done', 'example.org note copy done'], // as typed
+    ['[link](https://example.org/?token=Demo1234) copy Demo1234', '[link]( example.org copy'], // and without its )
+    ['[link](https://example.org/?token=Demo1234). copy Demo1234', '[link]( example.org copy'], // or ).
+    ['see https://example.org/?token=Demo1234, copy Demo1234 1.2.3.4', 'see example.org copy'], // or a comma
+    ['https://example.org/?token=(Demo1234) note (Demo1234) 1.2.3.4', 'example.org note'], // brackets of its own
+    ['**[link](https://example.org/?token=Demo1234)**. copy Demo1234', '**[link]( example.org copy'], // bold markup
+    ['[link](https://example.org/?token=!!!!!!!!). copy !!!!!!!!', '[link]( example.org copy'], // marks only
+    ['https://example.org/?token=\u{1F33B}Demo1)x note \u{1F33B}Demo1 1.2.3.4', 'example.org note'], // wide chars
+    [`postgres://demo:abc…@db ${'x'.repeat(195)} abcd along`, 'x'.repeat(195)], // the cut's … completing a password
+    [`postgres://reader:xy@db/ ${'a'.repeat(196)} xylophone`, `${'a'.repeat(196)} …`], // a cut leaving a short value
+    ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words
+    ['postgres://demo:\u212aeys@db/ https://keys.example/', 'keys.example'], // a host is compared in ASCII case
+    ['postgres://\u{1F33B}\u{1F33B}:pw@db/ note \u{1F33B}\u{1F33B}', 'note \u{1F33B}\u{1F33B}'], // a 2-character user
     ['账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan', '公司 VPN'], // a user name
     ['https://u:pw@db.example/x', ''], // a link that is a connection string leaves no host
     ['root Abc@12345 note Abc@12345', 'note'], // the password after an admin name
@@ -248,4 +275,44 @@ test('a private key’s lines are no values even when a credential spans the blo
 test('every key name the key rule knows stops live search', () => {
   for (const text of ['access_key: abc', 'secret-key=x', 'ACCESS-KEY：a'])
     assert.equal(liveSearchAllowed(text), false, text);
+});
+
+test('an address inside a link’s host is found, and the host left out', () => {
+  for (const text of ['https://node-192.0.2.1:443/x', 'https://node-192.0.2.1-lab.example/a']) {
+    const { kinds, strength, label } = detectSecret(text);
+    assert.deepEqual({ kinds, strength, label }, { kinds: ['ip'], strength: 'weak', label: '' }, text);
+    assert.equal(detectMode(text).mode, 'secret');
+  }
+});
+
+test('a key field with a prefix stops live search from its first character', () => {
+  const value = 'service_token=Demo1234';
+  assert.deepEqual(detectSecret(value).kinds, ['api_key']);
+  assert.equal(liveSearchAllowed('service_token='), true); // no value yet
+  for (let end = 'service_token='.length + 1; end <= value.length; end += 1) {
+    assert.equal(liveSearchAllowed(value.slice(0, end)), false, value.slice(0, end));
+  }
+});
+
+test('key fields stop live search where the key rule would find them', () => {
+  for (const [text, allowed] of [
+    ['https://example.org/?service_token=abc', false],
+    ['https://example.org/?service_token', true],
+    ['tiktoken usage', true],
+    ['token abc', false],
+    ['https://github.com/login/oauth', true],
+  ] as const) {
+    assert.equal(liveSearchAllowed(text), allowed, text);
+  }
+});
+
+test('every usual admin name stops live search once a password begins', () => {
+  const password = 'Ab12cd34';
+  for (const name of ['root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql']) {
+    assert.equal(detectSecret(`${name} ${password}`).strength, 'strong', name);
+    for (let end = 1; end <= password.length; end += 1) {
+      assert.equal(liveSearchAllowed(`${name} ${password.slice(0, end)}`), false, `${name} ${password.slice(0, end)}`);
+    }
+    assert.equal(liveSearchAllowed(`${name} 怎么备份`), true, name);
+  }
 });
