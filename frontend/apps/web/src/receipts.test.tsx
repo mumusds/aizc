@@ -1021,36 +1021,34 @@ test('an unknown draft put back gives its place to an older one that waits', asy
 
 test('a status read of an earlier session that answers late does not stop the following', async (t) => {
   const me = lin();
-  let held: (response: Response) => void = () => {};
+  const held: ((response: Response) => void)[] = [];
   const page = await home(t, {
     users: [me, me],
     post: (sent) =>
       sent.body.input_text === 'https://e.org/ends'
         ? json(401, { error: { code: 'not_authenticated' } })
         : json(202, RECEIPT),
-    statuses: [
-      status('processing', [item({ status: 'processing' })]),
-      status('completed', [item({ status: 'succeeded' })]),
-    ],
+    statuses: [status('processing', [item({ status: 'processing' })])],
   });
   await page.type('https://github.com/xxx/xxx');
   await page.enter();
   await page.wait(0);
   const original = globalThis.fetch;
-  let holding = true;
   globalThis.fetch = (async (url: string, init?: RequestInit) =>
-    url.includes(`/ingestions/${ID}`) && holding
-      ? ((holding = false), new Promise<Response>((resolve) => (held = resolve)))
+    url.includes(`/ingestions/${ID}`)
+      ? new Promise<Response>((resolve) => held.push(resolve))
       : original(url, init)) as typeof fetch;
-  await page.wait(1000); // a read on its way
+  await page.wait(1000); // a read on its way, held
   await page.type('https://e.org/ends');
   await page.enter(); // the session ends meanwhile
-  await page.signIn(); // the same user again: following starts again
+  await page.signIn(); // the same user again: following starts again, its read held too
   await page.wait(0);
-  await act(async () => held(json(401, { error: { code: 'not_authenticated' } }))); // the old read answers now
+  assert.equal(held.length, 2);
+  await act(async () => held[0]?.(json(401, { error: { code: 'not_authenticated' } }))); // the old one answers now
+  await settle();
+  await act(async () => held[1]?.(json(200, status('completed', [item({ status: 'succeeded' })]))));
   await settle();
   globalThis.fetch = original;
-  await page.wait(1000);
   assert.equal(page.rows().find((r) => r.title === 'https://github.com/xxx/xxx')?.meta, zh['receipt.done']);
 });
 
