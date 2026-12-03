@@ -3,7 +3,14 @@
 // line of what was typed. The latest save first.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
-import { firstLine, type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi } from './ingest.ts';
+import {
+  firstLine,
+  type IngestionItem,
+  RECEIPTS_KEPT,
+  type Receipt,
+  type Receipts as ReceiptsApi,
+  unsettled,
+} from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -102,9 +109,13 @@ export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boo
           {text('receipt.clear')}
         </button>
       </div>
-      {/* the latest rows, as many as the prototype keeps, however many items one save had */}
+      {/* the latest rows, as many as the prototype keeps however many items one save had, and every receipt not
+          settled however far back: its draft or its outcome waits for the user */}
       <RowList>
-        {api.receipts.flatMap((receipt) => rowsOf(receipt, api, text, barEmpty)).slice(0, RECEIPTS_KEPT)}
+        {api.receipts
+          .flatMap((receipt) => rowsOf(receipt, api, text, barEmpty).map((row) => ({ row, keep: unsettled(receipt) })))
+          .filter(({ keep }, index) => index < RECEIPTS_KEPT || keep)
+          .map(({ row }) => row)}
       </RowList>
     </section>
   );

@@ -15,9 +15,12 @@
 // The receipts live in this page's memory, for the user and workspace they were made in, not in the home page: they
 // are there again after going to another page and back, and after the same user signs in to the same workspace
 // again (their drafts to be put back, never retried: another session); another user or workspace drops them, unsent.
+// Their items are followed by the page too, whichever page shows, until each ingestion ends or ten minutes pass.
+// A receipt not settled (sending, unknown, or not saved with its draft not back in the bar) is never pushed out by
+// newer ones: only the settled ones beyond twelve are.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiFailure } from './api.ts';
-import { useApi, useSession } from './session.tsx';
+import { type Call, useApi, useSession } from './session.tsx';
 
 /** The contract's IngestionItem (getIngestion), every field. */
 export interface IngestionItem {
@@ -67,7 +70,6 @@ export interface Receipt {
   back: boolean; // its draft is back in the bar
   session: number; // the session it was made in: retried only in that one
   deadline: number; // when its items stop being followed (Date.now())
-  foreign: boolean; // the browser is signed in as someone else now: never retried
   ingestion: string | null; // its ingestion, once saved
   status: IngestionStatus | null; // getIngestion's latest answer, once saved
 }
@@ -75,6 +77,7 @@ export interface Receipt {
 export const RECEIPTS_KEPT = 12; // the saves kept, the latest first; the rows shown are cut to as many (Receipts.tsx)
 export const RETRY_FOR_MS = 24 * 60 * 60 * 1000;
 export const SAVE_WAIT_MS = 30_000; // a save with no answer by then, its body included, is unknown
+export const READ_WAIT_MS = 10_000; // a status read with no answer by then is given up, and asked again
 const REFUSED = new Set([400, 413, 422]); // the same payload is refused again: it was not, and will not be, written
 const ENDED = new Set(['completed', 'partial', 'failed', 'cancelled']);
 // getIngestion: at once, then each second for ten seconds, then every three, for ten minutes at most.
@@ -84,11 +87,74 @@ export const POLL_FOR_MS = 10 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
+
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
-const store = { owner: '', receipts: [] as Receipt[], changed: new Set<() => void>() };
+const store = {
+  owner: '',
+  receipts: [] as Receipt[],
+  changed: new Set<() => void>(),
+  call: null as Call | null, // the latest, to follow items with whichever page shows
+  putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
+  timers: new Map<number, ReturnType<typeof setTimeout>>(),
+  reads: new Map<number, AbortController>(),
+};
+
 function change(next: Receipt[]) {
   store.receipts = next;
   for (const listener of store.changed) listener();
+}
+const find = (id: number) => store.receipts.find((r) => r.id === id);
+function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
+  change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
+}
+function stop(id: number) {
+  clearTimeout(store.timers.get(id));
+  store.timers.delete(id);
+  store.reads.get(id)?.abort();
+  store.reads.delete(id);
+}
+function forget() {
+  for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
+  change([]);
+}
+/** Not settled: its outcome or its draft still waits for the user. */
+export const unsettled = (r: Receipt) =>
+  r.phase === 'sending' || r.phase === 'unknown' || ((r.phase === 'offline' || r.phase === 'refused') && !r.back);
+
+/** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
+function follow(id: number, ingestion: string, wait: number) {
+  const timer = setTimeout(() => {
+    store.timers.delete(id);
+    const receipt = find(id);
+    if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    const read = new AbortController();
+    store.reads.set(id, read);
+    const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, receipt.deadline - Date.now()));
+    const again = () => {
+      const now = find(id);
+      if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its ten minutes
+      follow(
+        id,
+        ingestion,
+        Date.now() < now.deadline - POLL_FOR_MS + 10 * POLL_FIRST_MS ? POLL_FIRST_MS : POLL_LATER_MS,
+      );
+    };
+    store
+      .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
+      .then(
+        (status) => {
+          if (!find(id)) return; // a late answer for a receipt cleared meanwhile
+          update(id, () => ({ status }));
+          if (!ENDED.has(status.status)) again();
+        },
+        again, // no answer this time, or none in time: the receipt shows what it last knew
+      )
+      .finally(() => {
+        clearTimeout(limit);
+        if (store.reads.get(id) === read) store.reads.delete(id);
+      });
+  }, wait);
+  store.timers.set(id, timer);
 }
 
 export const firstLine = (text: string) =>
@@ -133,101 +199,47 @@ export interface Receipts {
  */
 export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): Receipts {
   const call = useApi();
-  const { current } = useSession();
+  const { current, recheck } = useSession();
+  store.call = call;
   if (store.owner !== owner) {
-    store.owner = owner; // another user or workspace (or none): what was kept is dropped, unsent
-    store.receipts = [];
+    forget(); // another user or workspace (or none): what was kept is dropped, unsent
+    store.owner = owner;
   }
   const [, redraw] = useState(0);
   const receipts = store.receipts;
-  const live = useRef(true); // the page is still here: polling is stopped when it goes, and resumed when it is back
-  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
-  const reads = useRef(new Map<number, AbortController>());
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
 
-  const update = useCallback((id: number, change_: (r: Receipt) => Partial<Receipt>) => {
-    change(store.receipts.map((r) => (r.id === id ? { ...r, ...change_(r) } : r)));
-  }, []);
-  const shown = (id: number) => store.receipts.some((r) => r.id === id);
-
-  const stop = useCallback((id: number) => {
-    clearTimeout(timers.current.get(id));
-    timers.current.delete(id);
-    reads.current.get(id)?.abort();
-    reads.current.delete(id);
-  }, []);
-
-  const follow = useCallback(
-    (id: number, ingestion: string, wait: number) => {
-      const going = () => {
-        const receipt = store.receipts.find((r) => r.id === id);
-        return live.current && receipt !== undefined && Date.now() < receipt.deadline;
-      };
-      const again = () => {
-        const receipt = store.receipts.find((r) => r.id === id);
-        if (!receipt || !going()) return;
-        const early = Date.now() < receipt.deadline - POLL_FOR_MS + 10 * POLL_FIRST_MS;
-        follow(id, ingestion, early ? POLL_FIRST_MS : POLL_LATER_MS);
-      };
-      const timer = setTimeout(() => {
-        timers.current.delete(id);
-        if (!going()) return;
-        const read = new AbortController();
-        reads.current.set(id, read);
-        call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal }).then(
-          (status) => {
-            reads.current.delete(id); // a late answer for a receipt cleared meanwhile changes nothing: it is gone
-            update(id, () => ({ status }));
-            if (!ENDED.has(status.status)) again();
-          },
-          () => {
-            reads.current.delete(id);
-            if (!read.signal.aborted) again(); // no answer this time: the receipt shows what it last knew
-          },
-        );
-      }, wait);
-      timers.current.set(id, timer);
-    },
-    [call, update],
-  );
-
   useEffect(() => {
-    live.current = true;
     const listener = () => redraw((n) => n + 1);
     store.changed.add(listener);
-    // Back on the page: the saves still being processed are followed again; the latest draft that was not saved and
-    // is not back goes into the bar if it is empty (an unknown one stays in its receipt: Enter would save it again).
-    for (const receipt of store.receipts) {
-      const ingestion = receipt.status?.id ?? receipt.ingestion;
-      if (receipt.phase === 'saved' && ingestion && !ENDED.has(receipt.status?.status ?? 'accepted'))
-        follow(receipt.id, ingestion, 0);
-    }
+    store.putBack = (draft) => putBackRef.current(draft);
+    // Back on the page: the latest draft that was not saved and is not back goes into the bar if it is empty (an
+    // unknown one stays in its receipt: Enter would save it again).
     const waiting = store.receipts.find((r) => !r.back && (r.phase === 'offline' || r.phase === 'refused'));
     if (waiting && putBackRef.current(waiting.draft)) update(waiting.id, () => ({ back: true }));
-    const pending = timers.current;
-    const inFlight = reads.current;
     return () => {
-      live.current = false;
       store.changed.delete(listener);
-      for (const timer of pending.values()) clearTimeout(timer);
-      for (const read of inFlight.values()) read.abort();
-      pending.clear();
-      inFlight.clear();
+      store.putBack = null;
     };
-  }, [follow, update]);
+  }, []);
 
   const send = useCallback(
     (receipt: Receipt) => {
       const { id, draft, sent, key, unsure } = receipt;
+      const putBackNow = () => store.putBack?.(draft) ?? false;
       update(id, () => ({ phase: 'sending' }));
       if (!unsure && typeof navigator !== 'undefined' && navigator.onLine === false) {
-        update(id, () => ({ phase: 'offline', back: putBackRef.current(draft) })); // not sent: nothing was written
+        update(id, () => ({ phase: 'offline', back: putBackNow() })); // not sent: nothing was written
         return;
       }
       const wait = new AbortController();
       const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
-      call<unknown>('POST', '/ingestions', sent, { headers: { 'Idempotency-Key': key }, signal: wait.signal })
+      call<unknown>('POST', '/ingestions', sent, {
+        headers: { 'Idempotency-Key': key },
+        signal: wait.signal,
+        status: 202, // createIngestion's one yes: any other is no receipt of a save
+      })
         .then(
           (answer) => {
             const ingestion = receiptOf(answer);
@@ -236,7 +248,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
               return;
             }
             update(id, () => ({ phase: 'saved', unsure: false, ingestion, deadline: Date.now() + POLL_FOR_MS }));
-            if (shown(id)) follow(id, ingestion, 0); // not once it is cleared or evicted
+            if (find(id)) follow(id, ingestion, 0); // not once it is cleared
           },
           (failure: unknown) => {
             const status = failure instanceof ApiFailure ? failure.status : -1;
@@ -244,7 +256,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
               // the session ended (a first try was not written); the page goes, the receipt stays in the store
               update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure }));
             } else if (unsure ? REFUSED.has(status) : status >= 400 && status < 500) {
-              update(id, () => ({ phase: 'refused', unsure: false, back: live.current && putBackRef.current(draft) }));
+              update(id, () => ({ phase: 'refused', unsure: false, back: putBackNow() }));
             } else {
               update(id, () => ({ phase: 'unknown', unsure: true }));
             }
@@ -252,7 +264,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         )
         .finally(() => clearTimeout(timer));
     },
-    [call, update, follow],
+    [call],
   );
 
   const save = useCallback(
@@ -270,23 +282,21 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         session: current(),
         deadline: 0,
         ingestion: null,
-        foreign: false,
         status: null,
       };
+      // the latest twelve, and every one not settled however far back (its draft or its outcome waits)
       const next = [receipt, ...store.receipts];
-      for (const gone of next.slice(RECEIPTS_KEPT)) stop(gone.id);
-      change(next.slice(0, RECEIPTS_KEPT));
+      const kept = next.filter((r, i) => i < RECEIPTS_KEPT || unsettled(r));
+      for (const gone of next) if (!kept.includes(gone)) stop(gone.id);
+      change(kept);
       send(receipt);
     },
-    [send, stop, current],
+    [send, current],
   );
 
   const retryable = useCallback(
     (receipt: Receipt) =>
-      receipt.phase === 'unknown' &&
-      receipt.session === current() &&
-      !receipt.foreign &&
-      Date.now() - receipt.first < RETRY_FOR_MS,
+      receipt.phase === 'unknown' && receipt.session === current() && Date.now() - receipt.first < RETRY_FOR_MS,
     [current],
   );
   const restorable = useCallback(
@@ -307,30 +317,33 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
 
   const retry = useCallback(
     (id: number) => {
-      const receipt = store.receipts.find((r) => r.id === id);
+      const receipt = find(id);
       if (!receipt || !retryable(receipt)) return;
+      const from = current();
       // Only as the same user in the same workspace: another tab may have signed in as someone else meanwhile.
       call<{ id?: unknown; workspace_id?: unknown }>('GET', '/auth/me').then(
         (me) => {
-          if (`${String(me.id)}:${String(me.workspace_id)}` === owner) send(receipt);
-          else update(id, () => ({ foreign: true }));
+          if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+            forget(); // someone else's browser now: the receipts and drafts of this one go, and the page catches up
+            void recheck(from);
+            return;
+          }
+          const now = find(id); // as it is now, in this same session and still in its day
+          if (now && retryable(now) && current() === from && store.owner === owner) send(now);
         },
         () => {}, // not asked: nothing sent (a 401 ends the session, and the receipt stays in the store)
       );
     },
-    [retryable, call, owner, send, update],
+    [retryable, current, call, owner, recheck, send],
   );
   const restore = useCallback(
     (id: number) => {
-      const receipt = store.receipts.find((r) => r.id === id);
+      const receipt = find(id);
       if (receipt && restorable(receipt) && putBackRef.current(receipt.draft)) update(id, () => ({ back: true }));
     },
-    [restorable, update],
+    [restorable],
   );
-  const clear = useCallback(() => {
-    for (const receipt of store.receipts) stop(receipt.id);
-    change([]);
-  }, [stop]);
+  const clear = useCallback(() => forget(), []);
 
   return { receipts, save, retry, retryable, restorable, restore, clear };
 }

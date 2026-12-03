@@ -89,6 +89,7 @@ async function home(
     users = [lin()],
     preferences,
     me,
+    meWait,
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
@@ -96,16 +97,21 @@ async function home(
     users?: (typeof LIN)[]; // who is signed in first, then who signs in on each sign-in page after
     preferences?: Promise<void>; // the preferences are answered once this settles
     me?: () => typeof LIN; // who GET /auth/me says is signed in, once the page is up (another tab may change it)
+    meWait?: () => Promise<void>; // GET /auth/me answers once this settles, once the page is up
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
   let started = false;
+  let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
-    if (path === '/auth/me') return json(200, { ...(me && started ? me() : users[0]), locale });
+    if (path === '/auth/me') {
+      if (started) await meWait?.();
+      return json(200, { ...(me && started ? me() : users[0]), locale });
+    }
     if (path === '/auth/login') {
       users.shift();
       return json(200, { ...users[0], locale });
@@ -131,6 +137,11 @@ async function home(
     }
     if (path === `/ingestions/${ID}` && method === 'GET') {
       gets.push(path);
+      if (hangReads) {
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+        );
+      }
       const next = statuses[Math.min(gets.length, statuses.length) - 1];
       if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
       return json(200, next);
@@ -184,6 +195,9 @@ async function home(
     }));
   const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
   const label = () => container.querySelector('.mode-label')?.textContent;
+  const hang = (on: boolean) => {
+    hangReads = on;
+  };
   /** Signs in on the sign-in page the page is on (as the next of `users`). */
   const signIn = async () => {
     const [user, secret] = [...container.querySelectorAll('input')];
@@ -202,7 +216,24 @@ async function home(
   const bar = () => container.querySelector('textarea');
   const button = (name: string) =>
     [...(section()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === name) ?? null;
-  return { container, field, type, enter, wait, later, section, rows, hint, label, button, signIn, bar, posts, gets };
+  return {
+    container,
+    field,
+    type,
+    enter,
+    wait,
+    later,
+    section,
+    rows,
+    hint,
+    label,
+    hang,
+    button,
+    signIn,
+    bar,
+    posts,
+    gets,
+  };
 }
 
 const settle = () =>
@@ -578,20 +609,19 @@ test('a save with no answer in time is unknown, and its retry sends the same key
   assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
 });
 
-test('a retry asks who is signed in first: as someone else (another tab), nothing is sent and the draft can come back', async (t) => {
+test('a retry asks who is signed in first: as someone else (another tab), nothing is sent and the drafts go', async (t) => {
   const page = await home(t, {
     post: () => json(500, { error: { code: 'internal_error' } }),
     me: () => ({ ...lin(), username: 'wang' }),
   });
-  await page.type('https://e.org/a');
+  await page.type('https://e.org/a 旧账号的文字');
   await page.enter();
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
   assert.equal(page.posts.length, 1, 'not sent as another user');
-  assert.equal(page.button(zh['error.retry']), null);
-  await act(async () => page.button(zh['receipt.restore'])?.click());
-  await settle();
-  assert.equal(page.field.value, 'https://e.org/a');
+  assert.equal(page.section(), null, 'the other account’s receipts are gone');
+  assert.ok(!page.container.textContent?.includes('旧账号的文字'));
+  assert.equal(page.bar()?.value ?? '', '');
 });
 
 test('Enter in save mode before the preferences came saves once they have', async (t) => {
@@ -701,10 +731,138 @@ test('the receipts are still there after another page and back, and their items 
   await act(async () => navigate('/settings'));
   await settle();
   assert.equal(page.section(), null, 'not on the settings page');
+  await page.wait(1000); // followed by the page, whichever page shows
+  assert.equal(page.gets.length, 2);
   await act(async () => navigate('/'));
   await settle();
-  await page.wait(0);
   assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
+});
+
+test('a retry checks again, as the answer of who is signed in comes, that its day is not over', async (t) => {
+  let answer: () => void = () => {};
+  const page = await home(t, {
+    post: () => json(500, { error: { code: 'internal_error' } }),
+    meWait: () => new Promise<void>((resolve) => (answer = resolve)),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await page.later(24 * 60 * 60 * 1000); // the day runs out while the server is asked
+  await act(async () => answer());
+  await settle();
+  assert.equal(page.posts.length, 1, 'not sent past its day');
+});
+
+test('a 200 with a receipt in it is no 202: unknown, not saved, nothing followed', async (t) => {
+  const page = await home(t, { post: () => json(200, RECEIPT) });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+  );
+  assert.equal(page.gets.length, 0);
+});
+
+test('a receipt not settled is never pushed out: thirteen saves, or one of twelve links, after an unknown one', async (t) => {
+  const items = Array.from({ length: 12 }, (_, i) =>
+    item({ id: `i${i}`, title: `https://e.org/${i}`, status: 'succeeded' }),
+  );
+  const page = await home(t, {
+    post: (_, n) => (n === 1 ? json(503, { error: { code: 'unavailable' } }) : json(202, RECEIPT)),
+    statuses: [status('completed', items)],
+  });
+  await page.type('https://e.org/unknown');
+  await page.enter();
+  await page.type(items.map((i) => i.title).join(' '));
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, 13, 'twelve rows of the latest, and the unknown one');
+  assert.equal(page.rows()[12]?.title, 'https://e.org/unknown');
+  for (let n = 0; n < 12; n += 1) {
+    await page.type(`https://e.org/more/${n}`);
+    await page.enter();
+  }
+  await page.wait(0);
+  assert.equal(page.rows().at(-1)?.title, 'https://e.org/unknown');
+  assert.ok(page.button(zh['error.retry']), 'still retried from its receipt');
+});
+
+test('a save answered while another page shows is followed all the same', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    post: () => new Promise<Response>((resolve) => (answer = resolve)),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answer(json(202, RECEIPT)));
+  await settle();
+  await page.wait(0);
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
+});
+
+test('a status read that never answers is given up, and the next one asked', async (t) => {
+  const page = await home(t, { statuses: [status('completed', [item({ status: 'succeeded' })])] });
+  page.hang(true);
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1);
+  page.hang(false);
+  await page.wait(10_000); // given up, ten seconds in: the next read three seconds on
+  await page.wait(3000);
+  assert.equal(page.gets.length, 2);
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
+});
+
+test('a draft put back stays in the bar through another page and back, every line of it', async (t) => {
+  const page = await home(t, { post: () => json(413, { error: { code: 'payload_too_large' } }) });
+  await page.type('第一行\n第二行\nhttps://e.org/a');
+  await page.enter();
+  assert.equal(page.field.value, '第一行\n第二行\nhttps://e.org/a');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, '第一行\n第二行\nhttps://e.org/a');
+});
+
+test('an Enter with attachments before the preferences came is not done once they are removed', async (t) => {
+  let answer: () => void = () => {};
+  const page = await home(t, { preferences: new Promise<void>((resolve) => (answer = resolve)) });
+  await page.type('https://e.org/with-file');
+  const file = new dom.window.File(['x'], 'a.png', { type: 'image/png' });
+  await act(async () => {
+    const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.assign(event, { clipboardData: { files: [file], items: [], types: ['Files'], getData: () => '' } });
+    page.field.dispatchEvent(event);
+  });
+  await page.enter();
+  const remove = page.container.querySelector<HTMLButtonElement>('.cmd__files button');
+  assert.ok(remove);
+  await act(async () => remove.click());
+  await act(async () => answer());
+  await settle();
+  assert.equal(page.posts.length, 0, 'the one Enter was while the bar said attachments cannot be saved');
+});
+
+test('after a 401, a short text put back keeps the save mode Tab chose for it', async (t) => {
+  const me = lin();
+  const page = await home(t, { post: () => json(401, { error: { code: 'not_authenticated' } }), users: [me, me] });
+  await page.type('向量');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  });
+  await page.enter();
+  await page.signIn();
+  assert.equal(page.bar()?.value, '向量');
+  assert.equal(page.label(), zh['command.mode.save']);
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {
