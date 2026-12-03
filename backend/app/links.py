@@ -275,7 +275,7 @@ def _host(host: str) -> str | None:
     it ignores dropped: a soft hyphen; R4-02, R5-02, R6-03), then each label still not ASCII punycoded (faß is
     xn--fa-hia, not fass); None when the host cannot be (a character UTS #46 refuses)."""
     try:
-        mapped = idna.uts46_remap(host, std3_rules=False, transitional=False)
+        mapped = idna.uts46_remap(host, std3_rules=False)  # non-transitional: the only processing idna has
     except idna.IDNAError:
         return None
     labels = []

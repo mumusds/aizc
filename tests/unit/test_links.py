@@ -111,6 +111,8 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ),
         ("[a](https://e.org/x\u3002后面 没有括号", ["https://e.org/x"], "[a](\u3002后面 没有括号"),  # left open: plain
         ("<https://e.org/a b>", ["https://e.org/a"], "< b>"),  # no angle bracket before the space: plain
+        ("[f](https://e.org/wiki/F_(x)) 看", ["https://e.org/wiki/F_(x)"], "[f]() 看"),  # a parenthesis it opened
+        ('[a](https://e.org/x "标题")', ["https://e.org/x"], '[a]( "标题")'),  # a title after the target
         # an ideographic full stop in a host divides labels when the address goes on after the next one (R6-01)
         ("https://例子\u3002测试/x 看", ["https://例子\u3002测试/x"], "看"),
         ("https://例子\u3002测试:8080/x", ["https://例子\u3002测试:8080/x"], ""),
