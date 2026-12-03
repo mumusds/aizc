@@ -82,3 +82,20 @@ E2E（命令菜单，三种引擎）：12 个用例通过。
 变异检验（受测提交 `1f243ed`；网页端单元测试，再命令菜单的 E2E，基线两者都通过）：3 处（Enter 的重复照常处理、组词中按下菜单照常选中、组词结束后不清除组词状态），全部抓到。日志 `reports/runtime/mutants-20261203T002856Z-t038b-r4/mutants.log`，SHA-256 `841a65ee78c1ebc29c56a48972de24c3fa325c2077b655f0eddecc22330f102b`。
 
 高、中级条数：6、4、3、2。
+
+## 第 5 轮
+
+- 审核的提交：`agent/t038-prereq...6e225d8`，重点是 `1f243ed`
+- 结论：changes_requested；高 0、中 2、低 0；没有后续待办
+- 原始结果：`reports/runtime/codex-review-20261203T002857Z-r5.3CuHXK/review.json`（主工作区也存了一份），SHA-256 `ad8ed7959793f9e6ee183ecb32feaaa2920502687855f68466a77fe2d56df684`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`6b3d5bc`） |
+|---|---|---|---|---|
+| T038-R5-01 | 中 | 按键处理没有用命令栏已记下的组词状态：组词区间里没带 `isComposing` 的 Enter、Tab 仍会执行或选中 | 成立（哪些真实输入法会这样发事件没有核实） | 按键处理同时看事件自己的组词标记与 compositionstart 到 compositionend 之间的状态。用例：组词区间里不带标记的 Enter、Tab 都交给浏览器、文字不变、没有提交；组词结束后 Tab 选中 |
+| T038-R5-02 | 中 | 焦点在主操作按钮上按住 Enter，按钮的重复激活一次次提交 | 成立 | 主操作按钮上 Enter 的重复阻止默认处理（第一次按下照常激活，鼠标点击不受影响）。用例：按钮上的第一次 Enter 交给浏览器、重复被阻止。浏览器核对（见下） |
+
+按住 Enter 的浏览器核对：`reports/runtime/held-enter-20261203T003405Z-t038b/`（`entry.tsx` 用 esbuild 打包真实的 `CommandBar`，提交记在页面上；Playwright 1.63.0 的 Chromium、Firefox、WebKit）。`/ka` 回车选中以后焦点移到主操作按钮，按住 Enter（两次按下，第二次是重复）再松开：三种引擎都只提交 1 次；再按一次，变成 2 次。输出 `check.out` SHA-256 `7300ed03e9123ddb3296845fc4e8d1edf6481982803506f8acad741faa72b06f`。
+
+变异检验（受测提交 `6b3d5bc`；网页端单元测试，再命令菜单的 E2E，基线两者都通过）：2 处（只看事件的组词标记、按钮上不阻止 Enter 的重复），都抓到。日志 `reports/runtime/mutants-20261203T003405Z-t038b-r5/mutants.log`，SHA-256 `eeb5fe76057c67fc7cb95038fe25fe790f832362481908426a3d6c53bb92d22c`。
+
+高、中级条数：6、4、3、2、2。第 5 轮没有比第 4 轮少；第 4 轮比第 3 轮少，停审规则还没到，进第 6 轮。
