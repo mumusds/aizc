@@ -98,6 +98,19 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
   }
 }
 
+/**
+ * At most as many rows as the prototype keeps (twelve), the latest first: the rows of receipts not settled (their
+ * draft or their outcome waits for the user) before the others, so none of them is hidden behind settled ones; one
+ * handled makes room for the next.
+ */
+function shownRows(all: { rows: ReactNode[]; receipt: Receipt }[]): ReactNode[] {
+  const rows = all.flatMap(({ rows, receipt }) => rows.map((row) => ({ row, waits: unsettled(receipt) })));
+  const waiting = rows.filter((r) => r.waits).slice(0, RECEIPTS_KEPT);
+  const room = RECEIPTS_KEPT - waiting.length;
+  const settled = rows.filter((r) => !r.waits).slice(0, room);
+  return rows.filter((r) => waiting.includes(r) || settled.includes(r)).map(({ row }) => row);
+}
+
 export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boolean }) {
   const text = useText();
   if (api.receipts.length === 0) return null;
@@ -109,13 +122,8 @@ export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boo
           {text('receipt.clear')}
         </button>
       </div>
-      {/* the latest rows, as many as the prototype keeps however many items one save had, and every receipt not
-          settled however far back: its draft or its outcome waits for the user */}
       <RowList>
-        {api.receipts
-          .flatMap((receipt) => rowsOf(receipt, api, text, barEmpty).map((row) => ({ row, keep: unsettled(receipt) })))
-          .filter(({ keep }, index) => index < RECEIPTS_KEPT || keep)
-          .map(({ row }) => row)}
+        {shownRows(api.receipts.map((receipt) => ({ rows: rowsOf(receipt, api, text, barEmpty), receipt })))}
       </RowList>
     </section>
   );

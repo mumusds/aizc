@@ -95,6 +95,7 @@ const store = {
   changed: new Set<() => void>(),
   call: null as Call | null, // the latest, to follow items with whichever page shows
   putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
+  dropBar: null as (() => void) | null, // empties the bar and what the page keeps of it (another account's)
   timers: new Map<number, ReturnType<typeof setTimeout>>(),
   reads: new Map<number, AbortController>(),
 };
@@ -116,6 +117,17 @@ function stop(id: number) {
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
   change([]);
+}
+/** Following stops while no one is signed in (a 401): the same user and workspace signing in again resumes it. */
+function resume() {
+  for (const receipt of store.receipts) {
+    const ingestion = receipt.ingestion;
+    const going = store.timers.has(receipt.id) || store.reads.has(receipt.id);
+    const ended = receipt.status !== null && ENDED.has(receipt.status.status);
+    if (receipt.phase === 'saved' && ingestion && !going && !ended && Date.now() < receipt.deadline) {
+      follow(receipt.id, ingestion, 0);
+    }
+  }
 }
 /** Not settled: its outcome or its draft still waits for the user. */
 export const unsettled = (r: Receipt) =>
@@ -147,7 +159,10 @@ function follow(id: number, ingestion: string, wait: number) {
           update(id, () => ({ status }));
           if (!ENDED.has(status.status)) again();
         },
-        again, // no answer this time, or none in time: the receipt shows what it last knew
+        (failure: unknown) => {
+          // the session ended: following stops until the same user signs in again (resume); else, ask again
+          if (!(failure instanceof ApiFailure && failure.status === 401)) again();
+        },
       )
       .finally(() => {
         clearTimeout(limit);
@@ -155,6 +170,11 @@ function follow(id: number, ingestion: string, wait: number) {
       });
   }, wait);
   store.timers.set(id, timer);
+}
+
+/** The home page says how to empty its bar (and what the page keeps of it) when another account's browser is found. */
+export function setDropBar(drop: (() => void) | null) {
+  store.dropBar = drop;
 }
 
 export const firstLine = (text: string) =>
@@ -199,13 +219,14 @@ export interface Receipts {
  */
 export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): Receipts {
   const call = useApi();
-  const { current, recheck } = useSession();
+  const { session, current, recheck } = useSession();
+  const token = session.state === 'in' ? session.user.csrf_token : ''; // this page's session, as the server knows it
   store.call = call;
   if (store.owner !== owner) {
     forget(); // another user or workspace (or none): what was kept is dropped, unsent
     store.owner = owner;
   }
-  const [, redraw] = useState(0);
+  const [drawn, redraw] = useState(0);
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
@@ -218,6 +239,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
     // unknown one stays in its receipt: Enter would save it again).
     const waiting = store.receipts.find((r) => !r.back && (r.phase === 'offline' || r.phase === 'refused'));
     if (waiting && putBackRef.current(waiting.draft)) update(waiting.id, () => ({ back: true }));
+    resume();
     return () => {
       store.changed.delete(listener);
       store.putBack = null;
@@ -307,34 +329,42 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         (receipt.phase === 'unknown' && !retryable(receipt))),
     [retryable],
   );
-  // A retry that runs out redraws its receipt then, whatever else happens on the page.
+  // A retry that runs out redraws its receipt then, whatever else happens on the page; the next one is timed after.
   useEffect(() => {
     const ends = receipts.filter(retryable).map((r) => r.first + RETRY_FOR_MS - Date.now());
     if (ends.length === 0) return;
     const timer = setTimeout(() => redraw((n) => n + 1), Math.max(0, Math.min(...ends)) + 1);
     return () => clearTimeout(timer);
-  }, [receipts, retryable]);
+  }, [receipts, retryable, drawn]);
 
   const retry = useCallback(
     (id: number) => {
       const receipt = find(id);
       if (!receipt || !retryable(receipt)) return;
       const from = current();
-      // Only as the same user in the same workspace: another tab may have signed in as someone else meanwhile.
-      call<{ id?: unknown; workspace_id?: unknown }>('GET', '/auth/me').then(
+      // Only in this same session, as the server knows it: another tab may have signed in as someone else meanwhile,
+      // or as the same user again (a new session, its own token).
+      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me').then(
         (me) => {
+          if (current() !== from || store.owner !== owner) return; // the page has moved on since it asked
           if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
-            forget(); // someone else's browser now: the receipts and drafts of this one go, and the page catches up
+            // someone else's browser now: this account's receipts, drafts and bar go at once, and the page catches up
+            forget();
+            store.dropBar?.();
             void recheck(from);
             return;
           }
-          const now = find(id); // as it is now, in this same session and still in its day
-          if (now && retryable(now) && current() === from && store.owner === owner) send(now);
+          if (me.csrf_token !== token) {
+            void recheck(from); // the same user, another session: this receipt is no longer retried (its draft stays)
+            return;
+          }
+          const now = find(id); // as it is now, still in its day
+          if (now && retryable(now)) send(now);
         },
         () => {}, // not asked: nothing sent (a 401 ends the session, and the receipt stays in the store)
       );
     },
-    [retryable, current, call, owner, recheck, send],
+    [retryable, current, call, owner, token, recheck, send],
   );
   const restore = useCallback(
     (id: number) => {

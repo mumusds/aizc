@@ -8,7 +8,7 @@ import {
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Draft, type Sent, useReceipts } from './ingest.ts';
+import { type Draft, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -89,12 +89,13 @@ export function App() {
     typeof user?.id === 'string' && typeof user.workspace_id === 'string' ? `${user.id}:${user.workspace_id}` : '';
   const kept = owner !== '' && keptBar.owner === owner;
   const [typed, setTyped] = useState(kept ? keptBar.typed : '');
-  const [files, setFiles] = useState<File[]>([]); // pasted or dropped, waiting for the save (T001 sends them)
+  // pasted or dropped: they wait for uploads (T048), and are kept with the text across pages
+  const [files, setFiles] = useState<File[]>(kept ? keptBar.files : []);
   // Tab's choice, while the text stays switchable
   const [forced, setForced] = useState<AutoMode | null>(kept ? keptBar.forced : null);
   useEffect(() => {
-    if (owner !== '') Object.assign(keptBar, { owner, typed, forced });
-  }, [owner, typed, forced]);
+    if (owner !== '') Object.assign(keptBar, { owner, typed, forced, files });
+  }, [owner, typed, forced, files]);
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
   const [waiting, setWaiting] = useState<{ value: string; mode: string } | null>(null); // Enter before preferences
@@ -106,6 +107,17 @@ export function App() {
   // with Tab's choice.
   const barNow = useRef({ typed, files: files.length });
   barNow.current = { typed, files: files.length };
+  // Another account's browser now (found by a retry): the bar and what the page keeps of it go with its receipts.
+  useEffect(() => {
+    setDropBar(() => {
+      Object.assign(keptBar, { owner: '', typed: '', forced: null, files: [] });
+      barNow.current = { typed: '', files: 0 };
+      setTyped('');
+      setForced(null);
+      setFiles([]);
+    });
+    return () => setDropBar(null);
+  }, []);
   const receipts = useReceipts(owner, (draft) => {
     if (trim(barNow.current.typed) !== '' || barNow.current.files > 0) return false;
     barNow.current = { typed: draft.text, files: 0 };
@@ -222,8 +234,16 @@ export function App() {
   };
   const submit = (value: string) => {
     if (!preferences) {
-      // done once the preferences come, if it is still what Enter does then (a save with attachments never is, and a
-      // change of attachments drops what waits)
+      // A save whatever the preferences say (a link, a save command, long text) is saved now: the bar is free at once
+      // and nothing is lost to what is typed next. Anything else is done once the preferences come, if it is still
+      // what Enter does then (a save with attachments never is, and a change of attachments drops what waits).
+      const always = PREFERENCE_CHOICES.every(
+        (choice) => modeOf(value, choice, forced, files.length > 0).mode === 'save',
+      );
+      if (always) {
+        saveNow(value, modeOf(value, DEFAULTS, forced, files.length > 0).found.command, forced);
+        return;
+      }
       setWaiting({ value, mode });
       return;
     }
@@ -382,7 +402,17 @@ export function App() {
 
 /** The bar's text and Tab's choice, kept in this page for the signed-in user while other pages show (ADR-037: a draft
  * put back in the bar stays there). */
-const keptBar: { owner: string; typed: string; forced: AutoMode | null } = { owner: '', typed: '', forced: null };
+const keptBar: { owner: string; typed: string; forced: AutoMode | null; files: File[] } = {
+  owner: '',
+  typed: '',
+  forced: null,
+  files: [],
+};
+
+// Every combination of the two preferences the mode depends on.
+const PREFERENCE_CHOICES: Preferences[] = (['encrypt', 'prompt'] as const).flatMap((weak) =>
+  (['search', 'memo'] as const).map((short) => ({ auto_encrypt_weak: weak, short_text_enter: short })),
+);
 
 const DEFAULTS: Preferences = { auto_encrypt_weak: 'encrypt', short_text_enter: 'search' }; // user_settings' defaults
 // Preferences' fields, all required and no others allowed (contracts/openapi.yaml; home.test.tsx holds this list to
