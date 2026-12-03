@@ -237,20 +237,25 @@ export function useSession(): SessionApi {
  * write refused for its CSRF token means the cookie is another session's, so the page asks who is signed in.
  */
 /** A signed-in page's request: method, path and body (no signal: these requests are not given up). */
+/** `options`: headers of the operation's own (createIngestion's Idempotency-Key), and a signal that gives it up. */
+export interface CallOptions {
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
 export type Call = <T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
   body?: unknown,
-  headers?: Record<string, string>,
+  options?: CallOptions,
 ) => Promise<T>;
 
 export function useApi(): Call {
   const { ended, current, recheck } = useSession();
   return useCallback(
-    async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, headers?: Record<string, string>) => {
+    async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, options: CallOptions = {}) => {
       const from = current(); // the session the request goes in: a 401 ends that one only
       try {
-        return await api<T>(method, path, body, undefined, headers);
+        return await api<T>(method, path, body, options.signal, options.headers);
       } catch (failure) {
         if (failure instanceof ApiFailure && failure.status === 401 && ended(from)) {
           throw new SessionEnded(failure.status, failure.code);

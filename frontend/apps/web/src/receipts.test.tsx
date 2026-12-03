@@ -11,6 +11,9 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import type { IngestionItem, IngestionStatus } from './ingest.ts';
+import { readFileSync } from 'node:fs';
+import { rulesOf } from './css.testing.ts';
+import { navigate } from './router.ts';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
@@ -29,7 +32,12 @@ const SAVED = {
   default_ai_policy: {},
 };
 const ID = '11111111-1111-4111-8111-111111111111';
-const RECEIPT = { ingestion_id: ID, job_id: '22222222-2222-4222-8222-222222222222', status: 'accepted' };
+const RECEIPT = {
+  ingestion_id: ID,
+  job_id: '22222222-2222-4222-8222-222222222222',
+  status: 'accepted',
+  status_url: `/api/v1/ingestions/${ID}`,
+};
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 let mounted: (() => Promise<void>) | null = null;
@@ -66,7 +74,11 @@ interface Sent {
  * The home page signed in. Each POST /ingestions is answered by `post` (202 with RECEIPT by default); each GET of the
  * ingestion by the next of `statuses` (the last one again when they run out).
  */
-const LIN = { id: 'u-1', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
+// The page keeps receipts per user and workspace for as long as it is open (ingest.ts): each test signs in as a user of
+// its own, so no test meets another's receipts.
+let users_ = 0;
+const LIN = { id: 'u-0', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
+const lin = () => ({ ...LIN, id: `u-${(users_ += 1)}` });
 
 async function home(
   t: TestContext,
@@ -74,26 +86,34 @@ async function home(
     locale = 'zh-CN',
     post,
     statuses = [],
-    users = [LIN],
+    users = [lin()],
+    preferences,
+    me,
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
     statuses?: (IngestionStatus | 'fail')[];
     users?: (typeof LIN)[]; // who is signed in first, then who signs in on each sign-in page after
+    preferences?: Promise<void>; // the preferences are answered once this settles
+    me?: () => typeof LIN; // who GET /auth/me says is signed in, once the page is up (another tab may change it)
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
+  let started = false;
   const posts: Sent[] = [];
   const gets: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
-    if (path === '/auth/me') return json(200, { ...users[0], locale });
+    if (path === '/auth/me') return json(200, { ...(me && started ? me() : users[0]), locale });
     if (path === '/auth/login') {
       users.shift();
       return json(200, { ...users[0], locale });
     }
-    if (path === '/settings/preferences') return json(200, { ...SAVED, locale });
+    if (path === '/settings/preferences') {
+      await preferences;
+      return json(200, { ...SAVED, locale });
+    }
     if (path === '/ingestions' && method === 'POST') {
       const headers = new Headers(init?.headers);
       const sent = {
@@ -101,7 +121,13 @@ async function home(
         body: JSON.parse(String(init?.body)) as Record<string, unknown>,
       };
       posts.push(sent);
-      return post ? post(sent, posts.length) : json(202, { ...RECEIPT, status_url: `/api/v1/ingestions/${ID}` });
+      const answer = post
+        ? post(sent, posts.length)
+        : json(202, { ...RECEIPT, status_url: `/api/v1/ingestions/${ID}` });
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
+        Promise.resolve(answer).then(resolve, reject);
+      });
     }
     if (path === `/ingestions/${ID}` && method === 'GET') {
       gets.push(path);
@@ -129,6 +155,7 @@ async function home(
   };
   const field = container.querySelector('textarea');
   assert.ok(field, 'the command bar is on the home page');
+  started = true;
   const type = (value: string) =>
     act(async () => {
       Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(field, value);
@@ -156,6 +183,7 @@ async function home(
       meta: row.querySelector('.row__meta')?.textContent ?? null,
     }));
   const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
+  const label = () => container.querySelector('.mode-label')?.textContent;
   /** Signs in on the sign-in page the page is on (as the next of `users`). */
   const signIn = async () => {
     const [user, secret] = [...container.querySelectorAll('input')];
@@ -174,7 +202,7 @@ async function home(
   const bar = () => container.querySelector('textarea');
   const button = (name: string) =>
     [...(section()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === name) ?? null;
-  return { container, field, type, enter, wait, later, section, rows, hint, button, signIn, bar, posts, gets };
+  return { container, field, type, enter, wait, later, section, rows, hint, label, button, signIn, bar, posts, gets };
 }
 
 const settle = () =>
@@ -297,11 +325,12 @@ test('a refused save goes back only into an empty bar; with a draft there, its r
 });
 
 test('a first try refused for its session waits in the page for the same user and workspace', async (t) => {
-  const WANG = { ...LIN, id: 'u-2', username: 'wang' };
+  const me = lin();
+  const WANG = { ...lin(), username: 'wang' };
   let refuse = true;
   const page = await home(t, {
     post: () => (refuse ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
-    users: [LIN, LIN, WANG],
+    users: [me, me, WANG],
   });
   await page.type('https://e.org/a 会话过期');
   await page.enter();
@@ -326,6 +355,40 @@ test('a first try refused for its session waits in the page for the same user an
   assert.equal(page.bar()?.value, '', 'not another user’s input');
   assert.equal(page.section(), null, 'nor its receipts');
   assert.equal(page.posts.length, 2);
+});
+
+test('two first tries refused for their session both wait; a retry refused so waits as unknown, never retried', async (t) => {
+  const answers: ((response: Response) => void)[] = [];
+  const page = await home(t, {
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/c'
+        ? json(503, { error: { code: 'unavailable' } })
+        : new Promise<Response>((resolve) => answers.push(resolve)),
+    users: [lin()].flatMap((u) => [u, u, u]),
+  });
+  await page.type('https://e.org/c'); // unknown first, then its retry meets the ended session
+  await page.enter();
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.type('https://e.org/b');
+  await page.enter();
+  assert.equal(answers.length, 2);
+  await act(async () => {
+    for (const answer of answers) answer(json(401, { error: { code: 'not_authenticated' } }));
+  });
+  await settle();
+  await page.signIn();
+  assert.deepEqual(
+    page.rows().map((r) => [r.title, r.sub]),
+    [
+      ['https://e.org/b', zh['receipt.error']],
+      ['https://e.org/a', zh['receipt.error']],
+      ['https://e.org/c', zh['receipt.unknown']],
+    ],
+  );
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the latest in the empty bar');
+  assert.equal(page.button(zh['error.retry']), null, 'from an earlier session: not retried');
+  assert.equal(page.container.querySelectorAll('.receipts button.linkish:not([disabled])').length, 1, 'only Clear');
 });
 
 test('an unknown outcome keeps the input in the receipt and retries it with the same key and body', async (t) => {
@@ -373,20 +436,29 @@ test('after an unknown outcome, a retry that cannot be sent stays unknown, and n
   );
 });
 
-test('a request that failed as the browser went offline was not sent: not saved, its input back', async (t) => {
+test('a request that failed once sent is unknown, even with the browser offline now: retried with its key', async (t) => {
   const page = await home(t, {
-    post: () => {
-      offline(); // the connection went while it was being sent
+    post: (_, n) => {
+      if (n > 1) return json(202, RECEIPT);
+      offline(); // the connection went while it was being sent: it may have been written
       throw new TypeError('Failed to fetch');
     },
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
   });
   await page.type('https://e.org/a 刚断网');
   await page.enter();
   assert.deepEqual(
     page.rows().map((r) => [r.sub, r.meta]),
-    [[zh['receipt.offline'], zh['receipt.not_saved']]],
+    [[zh['receipt.unknown'], zh['error.retry']]],
   );
-  assert.equal(page.field.value, 'https://e.org/a 刚断网');
+  assert.equal(page.field.value, '', 'not put back: Enter would save it again under another key');
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.posts.length, 2);
+  assert.equal(page.posts[1]?.key, page.posts[0]?.key);
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
 });
 
 test('a first try refused for its rate is not saved; a retry after an unknown outcome refused so stays unknown', async (t) => {
@@ -422,6 +494,194 @@ test('a first try refused for its rate is not saved; a retry after an unknown ou
     ],
   );
   assert.equal(page.field.value, 'https://e.org/limited', 'refused before anything was written: back in the bar');
+});
+
+test('a strong secret is never sent, whatever save command asks for it', async (t) => {
+  const page = await home(t);
+  const key = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----';
+  const text = `/笔记 部署笔记\n${'第二行\n'.repeat(6)}${key}`;
+  await page.type(text);
+  assert.equal(page.hint(), zh['command.hint.secret']);
+  await page.enter();
+  assert.equal(page.posts.length, 0);
+  assert.equal(page.field.value, text);
+});
+
+test('a draft comes back as it was typed: its command and the mode Tab chose', async (t) => {
+  const page = await home(t, { post: () => json(422, { error: { code: 'invalid_request' } }) });
+  await page.type('/待看 https://example.org/a');
+  await page.enter();
+  assert.equal(page.field.value, '/待看 https://example.org/a', 'the command too: Enter would save it to Later again');
+  await page.type('');
+  await page.type('向量');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  });
+  assert.equal(page.label(), zh['command.mode.save'], 'Tab chose save for short text');
+  await page.enter();
+  assert.equal(page.posts.length, 2);
+  assert.equal(page.field.value, '向量');
+  assert.equal(page.label(), zh['command.mode.save'], 'and the choice is back with it');
+});
+
+test('an answer that is no receipt is unknown, not saved', async (t) => {
+  const page = await home(t, { post: () => json(200, {}) });
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+  );
+  assert.equal(page.gets.length, 0, 'nothing to follow');
+});
+
+test('a save with no answer in time is unknown, and its retry sends the same key', async (t) => {
+  const page = await home(t, {
+    post: (_, n) => (n === 1 ? new Promise<Response>(() => {}) : json(202, RECEIPT)),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://e.org/slow');
+  await page.enter();
+  assert.equal(page.rows()[0]?.meta, zh['receipt.sending']);
+  await page.wait(30_000);
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+  );
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.posts[1]?.key, page.posts[0]?.key);
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
+});
+
+test('a retry asks who is signed in first: as someone else (another tab), nothing is sent and the draft can come back', async (t) => {
+  const page = await home(t, {
+    post: () => json(500, { error: { code: 'internal_error' } }),
+    me: () => ({ ...lin(), username: 'wang' }),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.posts.length, 1, 'not sent as another user');
+  assert.equal(page.button(zh['error.retry']), null);
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.field.value, 'https://e.org/a');
+});
+
+test('Enter in save mode before the preferences came saves once they have', async (t) => {
+  let answer: () => void = () => {};
+  const page = await home(t, { preferences: new Promise<void>((resolve) => (answer = resolve)) });
+  await page.type('https://e.org/early');
+  await page.enter();
+  assert.equal(page.posts.length, 0);
+  await act(async () => answer());
+  await settle();
+  assert.equal(page.posts.length, 1);
+  assert.equal(page.posts[0]?.body.input_text, 'https://e.org/early');
+});
+
+test('polling stops when the receipts are cleared, even with a read on its way, and after ten minutes', async (t) => {
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.includes('/ingestions/')
+      ? new Promise<Response>((resolve) => (late = resolve))
+      : original(url, init)) as typeof fetch;
+  await page.wait(1000); // a read on its way
+  await act(async () => page.button(zh['receipt.clear'])?.click());
+  await settle();
+  await act(async () => late(json(200, status('processing', [item({ status: 'processing' })]))));
+  await settle();
+  globalThis.fetch = original;
+  const asked = page.gets.length;
+  await page.wait(60_000);
+  assert.equal(page.gets.length, asked, 'a late answer starts nothing again');
+
+  await page.type('https://e.org/b');
+  await page.enter();
+  await page.wait(0);
+  for (let i = 0; i < 230; i += 1) await page.wait(3000);
+  const at = page.gets.length;
+  await page.wait(60_000);
+  assert.equal(page.gets.length, at, 'ten minutes on, no more reads');
+});
+
+test('the rows are the latest twelve, however many items one save had', async (t) => {
+  const items = Array.from({ length: 13 }, (_, i) =>
+    item({ id: `i${i}`, title: `https://e.org/${i}`, status: 'succeeded' }),
+  );
+  const page = await home(t, { statuses: [status('completed', items)] });
+  await page.type(items.map((i) => i.title).join(' '));
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows().length, 12);
+});
+
+test('an unknown save that can no longer be retried offers its draft back, once its day is over', async (t) => {
+  const page = await home(t, { post: () => json(503, { error: { code: 'unavailable' } }) });
+  await page.type('第一行\n第二行 https://e.org/a');
+  await page.enter();
+  assert.ok(page.button(zh['error.retry']));
+  await page.wait(24 * 60 * 60 * 1000 + 1);
+  assert.equal(page.button(zh['error.retry']), null, 'no retry after a day, nothing else having happened');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.field.value, '第一行\n第二行 https://e.org/a', 'the whole draft, every line');
+});
+
+test('a bar holding only attachments is no empty bar: a refused draft waits in its receipt', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });
+  await page.type('https://e.org/a');
+  await page.enter();
+  const file = new dom.window.File(['x'], 'a.png', { type: 'image/png' });
+  await act(async () => {
+    const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+    Object.assign(event, { clipboardData: { files: [file], items: [], types: ['Files'], getData: () => '' } });
+    page.field.dispatchEvent(event);
+  });
+  await act(async () => answer(json(422, { error: { code: 'invalid_request' } })));
+  await settle();
+  assert.equal(page.field.value, '');
+  assert.ok(page.button(zh['receipt.restore'])?.disabled, 'not beside the attachments');
+});
+
+test('below 760px a receipt keeps its state and actions, under its text', () => {
+  const css = readFileSync(new URL('./pages.css', import.meta.url), 'utf8');
+  const rule = rulesOf(css, 'pages.css').find(
+    ({ selector, context }) => selector === '.receipts .row__meta' && context === '@media (max-width: 760px)',
+  );
+  assert.ok(rule);
+  const value = (property: string) => rule.declarations.find((d) => d.property === property)?.value;
+  assert.equal(value('display'), 'flex');
+  assert.equal(value('grid-column'), '2');
+});
+
+test('the receipts are still there after another page and back, and their items followed again', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('processing', [item({ status: 'processing' })]),
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.rows()[0]?.meta, zh['state.processing.processing']);
+  await act(async () => navigate('/settings'));
+  await settle();
+  assert.equal(page.section(), null, 'not on the settings page');
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.rows()[0]?.meta, zh['receipt.done']);
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {

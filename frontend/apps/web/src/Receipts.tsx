@@ -3,7 +3,7 @@
 // line of what was typed. The latest save first.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
-import { firstLine, type IngestionItem, type Receipt, type Receipts as ReceiptsApi } from './ingest.ts';
+import { firstLine, type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi } from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -33,21 +33,22 @@ function stateOf(item: IngestionItem, text: Text): { sub: string | null; pill: s
 }
 
 function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolean): ReactNode[] {
-  const title = firstLine(receipt.sent.input_text) || '…';
+  const title = firstLine(receipt.draft.text) || '…';
   const one = (sub: string | null, meta: ReactNode) => (
     <Row key={receipt.id} title={title} sub={sub ?? false} meta={meta} />
   );
-  // Not saved, its input not back in the bar: put back once the bar is empty (ADR-037).
+  // A draft not back in the bar: put back once the bar is empty (ADR-037).
+  const restore = api.restorable(receipt) && (
+    <button type="button" className="linkish" disabled={!barEmpty} onClick={() => api.restore(receipt.id)}>
+      {text('receipt.restore')}
+    </button>
+  );
   const notSaved = (sub: string) =>
     one(
       sub,
       <>
         <Pill tone="danger">{text('receipt.not_saved')}</Pill>
-        {!receipt.back && (
-          <button type="button" className="linkish" disabled={!barEmpty} onClick={() => api.restore(receipt.id)}>
-            {text('receipt.restore')}
-          </button>
-        )}
+        {restore}
       </>,
     );
   switch (receipt.phase) {
@@ -61,10 +62,12 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
       return [
         one(
           text('receipt.unknown'),
-          api.retryable(receipt) && (
+          api.retryable(receipt) ? (
             <button type="button" className="linkish" onClick={() => api.retry(receipt.id)}>
               {text('error.retry')}
             </button>
+          ) : (
+            restore
           ),
         ),
       ];
@@ -99,7 +102,10 @@ export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boo
           {text('receipt.clear')}
         </button>
       </div>
-      <RowList>{api.receipts.flatMap((receipt) => rowsOf(receipt, api, text, barEmpty))}</RowList>
+      {/* the latest rows, as many as the prototype keeps, however many items one save had */}
+      <RowList>
+        {api.receipts.flatMap((receipt) => rowsOf(receipt, api, text, barEmpty)).slice(0, RECEIPTS_KEPT)}
+      </RowList>
     </section>
   );
 }

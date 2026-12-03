@@ -1,9 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { COMMANDS, commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
-import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/command-core/src/detect.ts';
+import {
+  type AutoMode,
+  detectMode,
+  detectSecret,
+  liveSearchAllowed,
+} from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Sent, useReceipts } from './ingest.ts';
+import { type Draft, type Sent, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -86,16 +91,18 @@ export function App() {
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
-  // An input that was not saved comes back into the bar only when the bar is empty (ADR-037): before or after a draft
-  // it would change what Enter does with the draft. The receipts are the signed-in user's, in their workspace.
+  // A draft that was not saved comes back into the bar only when the bar is empty, no text and no attachments
+  // (ADR-037): before or after another draft it would change what Enter does with it. It comes back as it was typed,
+  // with Tab's choice. The receipts are the signed-in user's, in their workspace.
   const { session } = useSession();
   const owner = session.state === 'in' ? `${session.user.id}:${session.user.workspace_id}` : '';
-  const typedNow = useRef(typed);
-  typedNow.current = typed;
-  const receipts = useReceipts(owner, (input) => {
-    if (trim(typedNow.current) !== '') return false;
-    typedNow.current = input;
-    setTyped(input);
+  const barNow = useRef({ typed, files: files.length });
+  barNow.current = { typed, files: files.length };
+  const receipts = useReceipts(owner, (draft) => {
+    if (trim(barNow.current.typed) !== '' || barNow.current.files > 0) return false;
+    barNow.current = { typed: draft.text, files: 0 };
+    setTyped(draft.text);
+    setForced(draft.forced);
     return true;
   });
   const field = useRef<HTMLTextAreaElement>(null);
@@ -186,6 +193,22 @@ export function App() {
     if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
+  /**
+   * Saves what the bar holds (T001), unless it has attachments (uploads are T048's) or holds a strong secret, which is
+   * never sent in plain text whatever command asks (docs/32 §4.3): both keep the bar as it is, its hint saying why.
+   */
+  const saveNow = (value: string, command: string | null, chosen: AutoMode | null) => {
+    const sent = files.length > 0 ? null : saveOf(value, command);
+    if (!sent || detectSecret(sent.input_text).strength === 'strong') return;
+    const draft: Draft = {
+      text: value,
+      forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
+    };
+    barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
+    setTyped('');
+    setForced(null);
+    receipts.save(draft, sent);
+  };
   const submit = (value: string) => {
     if (!preferences) {
       setWaiting({ value, mode }); // done once the preferences come, if it is still what Enter does then
@@ -193,28 +216,28 @@ export function App() {
     }
     const run = modeOf(value, preferences, forced, files.length > 0);
     if (run.mode === 'save') {
-      const sent = files.length > 0 ? null : saveOf(value, run.found.command); // attachments wait for T048
-      if (sent) {
-        typedNow.current = ''; // first: an input that is not saved comes back after this (ADR-037)
-        setTyped('');
-        setForced(null);
-        receipts.save(sent);
-      }
+      saveNow(value, run.found.command, forced);
       return;
     }
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
-  // Enter pressed before the preferences came searches once they have, when the text is still the same and Enter
-  // searches it both by what the label said then and by the preferences now; anything else, and it is dropped.
+  // Enter pressed before the preferences came searches, or saves, once they have, when the text is still the same and
+  // Enter does it both by what the label said then and by the preferences now; anything else, and it is dropped.
   const { run: searchNow } = search;
+  const saveLater = useRef(saveNow);
+  saveLater.current = saveNow;
   useEffect(() => {
     if (!preferences || !waiting || composing) return; // text being composed: decided on what it becomes
     setWaiting(null);
+    if (waiting.value !== typed || waiting.mode !== mode) return;
+    if (mode === 'save') {
+      saveLater.current(typed, found.command, forced);
+      return;
+    }
     const asked = searchOf(typed, found.command);
-    const still = waiting.value === typed && waiting.mode === 'search' && mode === 'search';
-    if (still && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
-  }, [preferences, waiting, composing, typed, mode, found.command, searchNow]);
+    if (mode === 'search' && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
+  }, [preferences, waiting, composing, typed, mode, found.command, forced, searchNow]);
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
   // closes this answer (or failure).
   const current = searchOf(typed, found.command);
@@ -258,7 +281,8 @@ export function App() {
   const hint =
     mode === 'save' && files.length > 0
       ? text('command.hint.files')
-      : mode === 'secret' && found.command === null
+      : (mode === 'secret' && found.command === null) ||
+          (mode === 'save' && detectSecret(saveOf(typed, found.command)?.input_text ?? '').strength === 'strong')
         ? text('command.hint.secret')
         : found.prompt_encrypt && trim(typed) !== ''
           ? text('command.hint.weak')
@@ -321,7 +345,7 @@ export function App() {
             })}
           </RowList>
         ))}
-      <ReceiptList api={receipts} barEmpty={trim(typed) === ''} />
+      <ReceiptList api={receipts} barEmpty={trim(typed) === '' && files.length === 0} />
       <LanguageSwitcher />
       <p>
         <a
