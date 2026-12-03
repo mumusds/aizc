@@ -77,9 +77,10 @@ async function home(page: Page, name: Name, locale: Locale) {
   };
   /**
    * Saves `input` with the worker held: the page reads the ingestion again and again, each item queued each time, and
-   * the first rows are `items` queued; let go, the page's own last read has each item succeeded, and the rows say done.
+   * the rows are `items` queued, then the rows `before` as they were; let go, the page's own last read has each item
+   * succeeded, and the rows say so. Gives the rows as they are then.
    */
-  const held = async (input: string, items: Omit<Row, 'state'>[]) => {
+  const held = async (input: string, items: Omit<Row, 'state'>[], before: Row[]): Promise<Row[]> => {
     let id = '';
     const readsOf = () => reads.get(`${SAVES}/${id}`) ?? [];
     const queued = items.map(() => 'queued');
@@ -96,9 +97,9 @@ async function home(page: Page, name: Name, locale: Locale) {
       expect(readsOf().map((read) => [read.status, read.items.map((item) => item.status)])).toEqual(
         readsOf().map(() => ['accepted', queued]),
       );
-      await expect // shown as read (the page draws what it read)
-        .poll(async () => (await rows()).slice(0, items.length))
-        .toEqual(items.map((item) => ({ ...item, state: text('state.processing.queued') })));
+      await expect // shown as read (the page draws what it read), the rows before it as they were
+        .poll(rows)
+        .toEqual([...items.map((item) => ({ ...item, state: text('state.processing.queued') })), ...before]);
     } finally {
       go();
     }
@@ -108,9 +109,9 @@ async function home(page: Page, name: Name, locale: Locale) {
         .at(-1)
         ?.items.map((item) => item.status),
     ).toEqual(items.map(() => 'succeeded'));
-    await expect
-      .poll(async () => (await rows()).slice(0, items.length), { timeout: WORKER_MS })
-      .toEqual(items.map((item) => ({ ...item, state: text('receipt.done') })));
+    const done = [...items.map((item) => ({ ...item, state: text('receipt.done') })), ...before];
+    await expect.poll(rows, { timeout: WORKER_MS }).toEqual(done);
+    return done;
   };
   return { text, field, posts, answers, receipts, rows, held };
 }
@@ -145,13 +146,13 @@ async function current(page: Page, locale: Locale) {
 }
 
 /**
- * Holds the worker back (tests/e2e/backend.py takes no job while a hold is there), once it answers this hold between
- * two cycles; the function returned lets go of this hold only (another test's stays).
+ * Holds the worker back (tests/e2e/backend.py takes no job while a hold of a live process is there), once it answers
+ * this hold between two cycles; the function returned lets go of this hold only (another test's stays).
  */
 async function holdWorker(): Promise<() => void> {
   const holds = process.env.TV_E2E_WORKER_PAUSE;
   if (!holds) throw new Error('TV_E2E_WORKER_PAUSE is not set (tests/e2e/playwright.config.ts)');
-  const hold = path.join(holds, `${randomUUID()}.hold`);
+  const hold = path.join(holds, `${process.pid}-${randomUUID()}.hold`); // the worker drops it if this process dies
   const go = () => rmSync(hold, { force: true });
   writeFileSync(hold, '');
   try {
@@ -184,9 +185,11 @@ for (const [locale, name] of [
       const saved = text('receipt.saved_processing');
       // Each save with the worker held: the rows show the items queued, as getIngestion has them before the worker
       // takes the job; let go, the page follows them to done (held()).
-      await held(`${words} https://github.com/xxx/xxx`, [
-        { type: text('type.project'), glyph: text('mark.project'), title: 'https://github.com/xxx/xxx', sub: saved },
-      ]);
+      let shown = await held(
+        `${words} https://github.com/xxx/xxx`,
+        [{ type: text('type.project'), glyph: text('mark.project'), title: 'https://github.com/xxx/xxx', sub: saved }],
+        [],
+      );
       expect(posts[0]?.body).toEqual({
         input_text: `${words} https://github.com/xxx/xxx`,
         source_kind: 'manual',
@@ -194,33 +197,42 @@ for (const [locale, name] of [
       });
       expect(posts[0]?.key).toMatch(/^[0-9a-f]{32}$/);
 
-      await held('https://www.youtube.com/watch?v=abc https://e.org/', [
-        {
-          type: text('type.website.video'),
-          glyph: text('mark.website.video'),
-          title: 'https://www.youtube.com/watch?v=abc',
-          sub: saved,
-        },
-        {
-          type: text('type.website.bookmark'),
-          glyph: text('mark.website.bookmark'),
-          title: 'https://e.org/',
-          sub: saved,
-        },
-      ]);
+      shown = await held(
+        'https://www.youtube.com/watch?v=abc https://e.org/',
+        [
+          {
+            type: text('type.website.video'),
+            glyph: text('mark.website.video'),
+            title: 'https://www.youtube.com/watch?v=abc',
+            sub: saved,
+          },
+          {
+            type: text('type.website.bookmark'),
+            glyph: text('mark.website.bookmark'),
+            title: 'https://e.org/',
+            sub: saved,
+          },
+        ],
+        shown,
+      );
 
       const first = locale === 'en' ? 'Notes on vector indexes' : '向量索引的笔记';
       const run = randomUUID().replaceAll('-', '').slice(0, 12);
       const last = `ivf${run}`; // this run's own, at the very end: the whole text is what is saved
       const long = `${first}\n${'HNSW 与 IVF 的取舍，'.repeat(20)}\n${last}`;
-      await held(long, [
-        {
-          type: text('type.note.snippet'),
-          glyph: text('mark.note.snippet'),
-          title: first,
-          sub: text('receipt.saved_snippet'),
-        },
-      ]);
+      shown = await held(
+        long,
+        [
+          {
+            type: text('type.note.snippet'),
+            glyph: text('mark.note.snippet'),
+            title: first,
+            sub: text('receipt.saved_snippet'),
+          },
+        ],
+        shown,
+      );
+      expect(shown).toHaveLength(4); // one row, then two more, then one more: none lost, none twice
       expect(posts).toHaveLength(3);
       expect(posts[2]?.body).toEqual({ input_text: long, source_kind: 'manual', client: 'web' });
       expect(new Set(posts.map((p) => p.key)).size).toBe(3); // a key of its own for each save
@@ -266,13 +278,31 @@ for (const [locale, name] of [
         await route.fulfill({ response });
       });
       await field.fill('https://e.org/slow');
+      // Whatever of these the page shows at any moment from the Enter on, a toast or a status line included: each
+      // change of the page is looked at before it is painted.
+      await page.evaluate(
+        (said) => {
+          const seen: string[] = [];
+          (window as unknown as { seen: string[] }).seen = seen;
+          const look = () => {
+            const now = document.body.innerText;
+            for (const words of said) if (now.includes(words) && !seen.includes(words)) seen.push(words);
+          };
+          new MutationObserver(look).observe(document.body, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            attributes: true,
+          });
+          look();
+        },
+        [text('receipt.saved'), text('receipt.saved_processing'), text('receipt.saved_snippet')],
+      );
+      const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
       await field.press('Enter');
       await expect(field).toHaveValue('');
       expect(await answered).toBe(202); // written: only the page does not know yet
-      const shown = await page.locator('body').innerText(); // all the page shows, a toast or a status line included
-      for (const key of ['receipt.saved', 'receipt.saved_processing', 'receipt.saved_snippet'] as const) {
-        expect(shown).not.toContain(text(key));
-      }
+      expect(await seen()).toEqual([]); // nothing said saved, not even for a moment
       expect((await rows())[0]).toEqual({
         type: null,
         glyph: null,
@@ -282,6 +312,7 @@ for (const [locale, name] of [
       });
       release();
       await expect(receipts.locator('.row').first().locator('.row__sub')).toHaveText(text('receipt.saved_processing'));
+      expect(await seen()).toContain(text('receipt.saved_processing')); // and the record does see it, once it is so
       await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
         timeout: WORKER_MS,
       });

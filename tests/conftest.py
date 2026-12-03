@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -134,9 +135,11 @@ def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str,
 
 @contextmanager
 def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
-    """A new database and its two roles, dropped at the end however it ends (from before it is created: a stop right
-    after CREATE DATABASE drops it too). `drop_within`: the drop connects and runs each statement within a quarter of
-    it (the end-to-end API, which Playwright gives a grace to stop in). A drop that fails says what may be left."""
+    """A new database and its two roles, dropped at the end however it ends, from before CREATE DATABASE on (a stop
+    right after it drops it too); a name the server says is taken is another's, and nothing of it is dropped.
+    `drop_within`: the drop ends within that many seconds, or fails (the end-to-end API, which Playwright gives a grace
+    to stop in): its connecting and each statement get a quarter, and a server that stops answering cannot keep it
+    past the end. A drop that fails says what may be left."""
     base = os.environ.get("TECHVAULT_TEST_DATABASE_URL")
     if not base:
         pytest.fail("TECHVAULT_TEST_DATABASE_URL is not set; live tests need PostgreSQL 17 (see database/README.md)")
@@ -154,9 +157,14 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
             "options": f"-c statement_timeout={int(drop_within * 1000 / 4)}",
         }
     )
+    ours = {"database": True, "roles": True}  # until the server says a name was taken
     try:
-        with psycopg.connect(base, autocommit=True) as su:
-            su.execute(f"CREATE DATABASE {name}")
+        try:
+            with psycopg.connect(base, autocommit=True) as su:
+                su.execute(f"CREATE DATABASE {name}")
+        except psycopg.errors.DuplicateDatabase:
+            ours["database"] = ours["roles"] = False
+            raise
         db = LiveDatabase(
             name=name,
             admin_url=_url(base, dbname=name),
@@ -166,20 +174,49 @@ def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
             app_url=_url(base, dbname=name, user=app, password=app_password),
         )
         with db.admin() as su:
-            su.execute(before)  # roles, database owner, connect and schema usage
+            try:
+                su.execute(before)  # roles, database owner, connect and schema usage
+            except psycopg.errors.DuplicateObject:
+                ours["roles"] = False
+                raise
             su.execute("CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;")
         migrate.upgrade(db.migrator_url)
         with db.admin() as su:
             su.execute(after)  # the runtime role's table grants and revokes
         yield db
     finally:
-        try:
+        left = f"database {name}, roles {app} and {migrator}"
+
+        def drop() -> None:
             with psycopg.connect(base, autocommit=True, **bounds) as su:
-                su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-                su.execute(f"DROP ROLE IF EXISTS {app}")
-                su.execute(f"DROP ROLE IF EXISTS {migrator}")
-        except psycopg.Error as error:
-            raise RuntimeError(f"the drop failed: database {name}, roles {app} and {migrator} may be left") from error
+                if ours["database"]:
+                    su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+                if ours["roles"]:
+                    su.execute(f"DROP ROLE IF EXISTS {app}")
+                    su.execute(f"DROP ROLE IF EXISTS {migrator}")
+
+        if ours["database"] or ours["roles"]:
+            failed: list[BaseException] = []
+            if drop_within is None:
+                try:
+                    drop()
+                except psycopg.Error as error:
+                    failed.append(error)
+            else:
+                # on a thread of its own, so the wait has an end on this side too
+                def dropping() -> None:
+                    try:
+                        drop()
+                    except BaseException as error:  # handed to the thread that waits, which raises it
+                        failed.append(error)
+
+                thread = threading.Thread(target=dropping, daemon=True, name=f"drop {name}")
+                thread.start()
+                thread.join(drop_within)
+                if thread.is_alive():
+                    raise RuntimeError(f"the drop did not end within {drop_within} s: {left} may be left")
+            if failed:
+                raise RuntimeError(f"the drop failed: {left} may be left") from failed[0]
 
 
 @pytest.fixture(scope="session")

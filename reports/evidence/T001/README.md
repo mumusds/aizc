@@ -32,7 +32,7 @@
 | 在真实 PostgreSQL 上的并发：同键同载荷两个都 202、同一收据、一份记录一个首个任务；同键不同载荷一个 202 一个 409，存下的原文与载荷哈希属于 202，首个任务只有一个，之后各重放一次结果不变；两个工作区同一个键各自得到收据 | `test_ingestions_api.py::test_concurrent_requests_with_one_key_make_one_ingestion_and_one_first_job`、`test_the_stored_payload_hash_is_the_winner_s_whole_body`、`test_two_workspaces_with_one_key_each_get_their_own_receipt` |
 | 回执条目显示每一项的状态，并随任务推进更新（轮询） | `receipts.test.tsx` 的轮询用例（排队、处理中、完成；失败、取消；读不到、挂起、清空、十分钟上限、换页以后）；E2E 第 1 条（先扣住 worker，回执行显示排队；放开后跟到完成，再按 202 给的编号读回存入记录，状态 completed、各项 succeeded） |
 | 断网时保留输入并提示未存入，不显示成功 | `receipts.test.tsx::offline, nothing is sent: …`；E2E `… offline nothing is sent and the input stays` |
-| 合同测试：用 OpenAPI 校验 `createIngestion` 的真实请求与 202、409 回应 | `test_ingestions_api.py`：拿到 202 或 409 的请求由 `Saver.request_ok` 按合同的参数与请求体校验；`Saver.save` 用 `contract.check` 校验每个 202 回应，`test_the_same_key_with_the_same_body_replays_and_with_another_conflicts` 校验 409 回应；`tests/contract/test_auth_contract.py` 的模型与访问规则 |
+| 合同测试：用 OpenAPI 校验 `createIngestion` 的真实请求与 202、409 回应 | `test_ingestions_api.py`：拿到 202 或 409 的请求由 `Saver.request_ok` 按合同的参数与请求体校验；经 `Saver.save` 返回的 202 回应都由 `contract.check` 校验，`test_the_same_key_with_the_same_body_replays_and_with_another_conflicts` 校验 409 回应；`tests/contract/test_auth_contract.py` 的模型与访问规则 |
 
 ## 验证
 

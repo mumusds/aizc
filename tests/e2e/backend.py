@@ -5,9 +5,10 @@ jobs). The database is dropped when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
 Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. A test can hold the worker back to see a save's job queued
-first: while the directory TV_E2E_WORKER_PAUSE names holds a file <id>.hold, the worker takes no job, and it answers
-each with <id>.held, made between cycles, so the test knows no cycle is under way. Each test lets go of its own hold
-only; the worker goes on once none is left.
+first: while the directory TV_E2E_WORKER_PAUSE names holds a file <pid>-<id>.hold of a live process, the worker takes
+no job, and it answers each with <pid>-<id>.held, made between cycles, so the test knows no cycle is under way. Each
+test lets go of its own hold only; a hold whose process is gone (killed before it let go) is dropped; the worker goes
+on once none is left.
 
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
@@ -97,6 +98,34 @@ def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
     return {"username": username, "password": password}
 
 
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # there, another user's
+    return True
+
+
+def holding(holds: Path) -> bool:
+    """Whether a test holds the worker back now: each hold of a live process is answered (.held); one whose process is
+    gone is dropped with its answer, so it cannot hold the worker for the rest of the run."""
+    held = False
+    for hold in sorted(holds.glob("*.hold")):
+        pid = hold.name.split("-", 1)[0]
+        if pid.isdigit() and int(pid) > 0 and alive(int(pid)):
+            hold.with_suffix(".held").touch()
+            held = True
+        else:
+            hold.unlink(missing_ok=True)
+            hold.with_suffix(".held").unlink(missing_ok=True)
+    if not held:
+        for answered in holds.glob("*.held"):
+            answered.unlink(missing_ok=True)
+    return held
+
+
 def work(database_url: str, stop: threading.Event, ready: threading.Event, failed: list[BaseException]) -> None:
     """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
     the API stops (before its database is dropped). `ready` once a first cycle is done; a failure goes into `failed`
@@ -106,14 +135,9 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
         engine = worker.worker_engine(database_url, jobs.LEASE)
         try:
             while not stop.is_set():
-                asked = sorted(holds.glob("*.hold")) if holds else []
-                if ready.is_set() and asked:
-                    for hold in asked:
-                        hold.with_suffix(".held").touch()
+                if ready.is_set() and holds and holding(holds):
                     stop.wait(0.1)
                     continue
-                for answered in holds.glob("*.held") if holds else ():
-                    answered.unlink(missing_ok=True)
                 ran = worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE)
                 ready.set()
                 if not ran:
