@@ -60,9 +60,16 @@ WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i
                  FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
 COUNT = "(SELECT count(*) FROM words)"
 # A link the response may show: absolute, a scheme and something after it (OpenAPI's uri); anything else is no link.
-LINKED = (
-    r"~ '^[A-Za-z][A-Za-z0-9+.-]*:([A-Za-z0-9._~:/?#@!$&''()*+,;=\[\]-]|%[0-9A-Fa-f]{2})+$'"  # RFC 3986's characters
+# A link the response may show, and scope=urls may find: a URI by RFC 3986's grammar (scheme, then an authority with a
+# numeric port and a path, or a path; a query; one fragment), in its own characters with valid percent escapes.
+_CHAR = r"[A-Za-z0-9._~!$&''()*+,;=-]|%[0-9A-Fa-f]{2}"  # unreserved, sub-delims, percent escapes ('' is one ')
+_PCHAR = rf"(?:{_CHAR}|[:@])"
+_AUTHORITY = rf"(?:(?:{_CHAR}|:)*@)?(?:\[[0-9A-Za-z:._~!$&''()*+,;=-]+\]|(?:{_CHAR})*)(?::[0-9]*)?"
+_URI = (
+    rf"^[A-Za-z][A-Za-z0-9+.-]*:(?://{_AUTHORITY}(?:/{_PCHAR}*)*|/?(?:{_PCHAR}+(?:/{_PCHAR}*)*)?)"
+    rf"(?:\?(?:{_PCHAR}|[/?])*)?(?:#(?:{_PCHAR}|[/?])*)?$"
 )
+LINKED = f"~ '{_URI}'"
 
 
 def _found_in(column: str) -> str:
@@ -241,18 +248,21 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
         # Each source's text is lower-cased once and each word looked for once; the words it holds and its first
         # word's place both come from those places.
         sourced = f"""matched AS MATERIALIZED (
-              SELECT s.resource_id, s.captured_at, s.id, h.found, h.at IS NOT NULL AS raw_input_seen,
-                     substring(s.raw_input from greatest(coalesce(h.at, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})
+              SELECT a.resource_id, a.captured_at, a.id, h.found, h.at IS NOT NULL AS raw_input_seen,
+                     substring(a.raw_input from greatest(coalesce(h.at, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})
                        AS raw_input_excerpt
-              FROM resource_sources s
-              JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
-              CROSS JOIN LATERAL (SELECT lower(s.raw_input) AS lowered OFFSET 0) l
+              FROM (
+                SELECT s.resource_id, s.captured_at, s.id, s.raw_input
+                FROM resource_sources s JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
+                WHERE s.workspace_id = :ws
+                OFFSET 0  -- joined first: only these sources are lowered and looked through
+              ) a
+              CROSS JOIN LATERAL (SELECT lower(a.raw_input) AS lowered OFFSET 0) l
               CROSS JOIN LATERAL (
                 SELECT coalesce(array_agg(x.i) FILTER (WHERE x.at > 0), '{{}}') AS found,
                        min(x.at) FILTER (WHERE x.at > 0) AS at
                 FROM (SELECT words.i, strpos(l.lowered, words.word) AS at FROM words OFFSET 0) x  -- once per word
               ) h
-              WHERE s.workspace_id = :ws
             ),
             sourced AS (
               SELECT m.resource_id, array_agg(DISTINCT i) AS found FROM matched m, unnest(m.found) i

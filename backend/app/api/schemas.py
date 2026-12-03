@@ -318,7 +318,13 @@ def moment_bound(value: str) -> tuple[datetime, bool]:
     if not found:
         raise ValueError("an RFC 3339 date-time is required")
     base, fraction, zone = found.groups()
-    moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + ("+00:00" if zone in "Zz" else zone))
+    zone = "+00:00" if zone in "Zz" else zone
+    if base[17:] == "60":
+        # A leap second (23:59:60) lies after the second's last microsecond and before the next second: whatever its
+        # fraction, a bound there sits just past 23:59:59.999999, which PostgreSQL can hold.
+        last = datetime.fromisoformat(base[:10] + "T" + base[11:17] + "59" + zone)
+        return last + timedelta(microseconds=999_999), True
+    moment = datetime.fromisoformat(base[:10] + "T" + base[11:] + zone)
     digits = (fraction or ".")[1:]
     micro = int((digits + "000000")[:6])
     return moment + timedelta(microseconds=micro), bool(digits[6:].strip("0"))

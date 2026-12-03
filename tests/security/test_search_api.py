@@ -399,24 +399,26 @@ def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(sea
     statement = search_api._statement("all", "relevance", conditions, after=False)
     engine = create_db_engine(searcher.db.app_url, check_runtime_role=False, pool_size=1)
     try:
-        for word in ("不在任何地方", "正文"):  # nothing found; a full page with its snippets
+        for words in (["不在任何地方", "也不在"], ["正文", "计划"]):  # nothing found; a full page with its snippets
             with engine.begin() as conn:
                 set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
                 plan = conn.execute(
                     text(f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {statement.text}"),
-                    {**params, "ws": searcher.account.workspace_id, "words": [word], "count": 1, "limit": 11},
+                    {**params, "ws": searcher.account.workspace_id, "words": words, "limit": 11},
                 ).scalar_one()
             root = plan[0]["Plan"]
             outline = _outline(root)
             assert [node["Actual Loops"] for node in _nodes(root, "resource_sources")] == [1], outline
             matched = [node for node in _all(root) if node.get("Subplan Name") == "CTE matched"]
             assert [node["Actual Rows"] for node in matched] == [2000], outline  # the saved notes' sources alone
+
             # Each word's place in a source is worked out once, in a subquery kept whole, then read by the aggregates.
             # Each source is lower-cased once and each word's place in it found once: one node computes each as an
             # output of its own (the others show it in parentheses, as a column they read).
-            computed = [item for node in _all(matched[0]) for item in node.get("Output", [])]
-            assert sum(item.startswith("strpos(") for item in computed) == 1, computed
-            assert sum(item.startswith("lower(s.raw_input)") for item in computed) == 1, computed
+            # Each word's place is found by one node, once per permitted source (the source lowered for it once,
+            # in the same pass) and once per word: 2,000 sources, 4,000 places; none outside the search.
+            placing = [n for n in _all(matched[0]) if any(o.startswith("strpos(") for o in n.get("Output", []))]
+            assert [(n["Actual Loops"], n["Actual Rows"]) for n in placing] == [(2000, 2)], outline
     finally:
         engine.dispose()
 
@@ -581,3 +583,29 @@ def test_a_bound_at_the_last_moment_of_year_9999_is_taken_in_both_directions(sea
     assert searcher.ids("年末", filters={"created_after": bound}) == []
     echoed = searcher.search("年末", filters={"created_after": bound})["query_interpretation"]["filters"]
     assert echoed["created_after"] == bound
+
+
+@pytest.mark.parametrize(
+    ("link", "shown"),
+    [
+        ("https://example.org:abc/item", None),  # a port of letters
+        ("https://example.org/page#one#two", None),  # a second fragment mark
+        ("https://example.org:8443/x?a=b#frag", "https://example.org:8443/x?a=b#frag"),
+        ("https://[2001:db8::1]:443/x", "https://[2001:db8::1]:443/x"),
+        ("mailto:a@b.org", "mailto:a@b.org"),
+    ],
+)
+def test_a_link_is_shown_only_as_an_rfc_3986_uri(searcher: Searcher, link: str, shown: str | None) -> None:
+    found = searcher.seed("语法 链接", original_url=link)
+    assert searcher.search("语法")["results"][0]["original_url"] == shown
+    assert searcher.ids("语法", scope="urls") == ([found] if shown else [])
+
+
+def test_a_leap_second_is_a_bound_between_its_neighbours(searcher: Searcher) -> None:
+    before = searcher.seed("闰秒 前", created_at=datetime(2016, 12, 31, 23, 59, 59, 999_999, tzinfo=UTC))
+    after = searcher.seed("闰秒 后", created_at=datetime(2017, 1, 1, tzinfo=UTC))
+    for bound in ("2016-12-31T23:59:60Z", "2016-12-31T23:59:60.5Z"):
+        assert searcher.ids("闰秒", filters={"created_before": bound}) == [before], bound
+        assert searcher.ids("闰秒", filters={"created_after": bound}) == [after], bound
+    echoed = searcher.search("闰秒", filters={"created_after": "2016-12-31T23:59:60Z"})["query_interpretation"]
+    assert echoed["filters"]["created_after"] == "2016-12-31T23:59:60Z"
