@@ -825,6 +825,6 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。三个字段的取值（资源建成前后、建成前就失败、`type_hint` 与 `fetch_content`、全是空白的输入、令牌拿到 null 的标题）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例、端到端测试与回执区域的截图比对也在 T001 第 2 片，随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。三个字段的取值（资源建成前后、建成前就失败、`type_hint` 与 `fetch_content`、全是空白的输入、令牌拿到 null 的标题）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例在 T001 第 2 片，端到端测试在第 3 片，各自随那个 PR 审核，不在本合同的验证范围内；回执区域的截图比对按 ADR-038 并入 T099。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 7 节）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段、放宽 `resource_type` 的含义；不新增接口、表、列、命令、类型、枚举值。
