@@ -289,10 +289,12 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
         engine.dispose()
     assert row.input_text is None and row.asked["generated_content"] == {"title": TITLE}
     read: list[str] = []
+    real = links.note_of
 
-    def note_of(value: str) -> str:
-        read.append(value)
-        return ""
+    def note_of(value: str) -> str:  # the worker drains every workspace's jobs: only this text is looked for
+        if value == text:
+            read.append(value)
+        return real(value)
 
     monkeypatch.setattr(links, "note_of", note_of)
     run_jobs()
