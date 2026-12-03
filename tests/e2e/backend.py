@@ -62,6 +62,7 @@ READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120
 API_STOP_S = 5  # requests still open when the API stops
 WORKER_STOP_S = 10  # the worker's cycle
 DROP_S = 12  # the drop; with the two above, within Playwright's grace (30 s)
+BOUND = f"-c statement_timeout={DROP_S * 1000 // 4}"
 
 
 def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
@@ -129,12 +130,14 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
         os.kill(os.getpid(), signal.SIGTERM)
 
 
-def bound_drop(db: LiveDatabase) -> None:
-    """Bounds the drop that follows (build_database's, on a new connection): connecting and each statement get a share
-    of DROP_S, through libpq's environment, and past DROP_S the process says what may be left and exits, not 0, before
-    Playwright kills it."""
+def bound_drop(db: LiveDatabase | None) -> None:
+    """Bounds the drop that follows (build_database's, on a new connection), however the process stops: connecting and
+    each statement get a share of DROP_S, through libpq's environment, and past DROP_S the process says what may be left
+    and exits, not 0, before Playwright kills it. Once only."""
+    if os.environ.get("PGOPTIONS", "").endswith(BOUND):
+        return
     os.environ["PGCONNECT_TIMEOUT"] = str(DROP_S // 4)
-    os.environ["PGOPTIONS"] = f"-c statement_timeout={DROP_S * 1000 // 4}"
+    os.environ["PGOPTIONS"] = f"{os.environ.get('PGOPTIONS', '')} {BOUND}".strip()
 
     def give_up() -> None:
         print(f"the drop took over {DROP_S} s: {left(db)} may be left", file=sys.stderr, flush=True)
@@ -145,7 +148,9 @@ def bound_drop(db: LiveDatabase) -> None:
     timer.start()
 
 
-def left(db: LiveDatabase) -> str:
+def left(db: LiveDatabase | None) -> str:
+    if db is None:
+        return "the database being made (tvtest_…) and its roles (tvapp_…, tvmig_…)"
     return f"database {db.name}, roles {db.app_role} and {db.migrator}"
 
 
@@ -156,48 +161,60 @@ def main() -> None:
     # signal again with the handler it found: this one turns it into SystemExit, so the database below is dropped
     # instead of the process just dying; not 0 when the worker failed.
     failed: list[BaseException] = []
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if failed else 0))
     made: list[LiveDatabase] = []
+
+    def stopping(*_: object) -> None:
+        if not made:  # still being made: its drop comes at once; once made, run() bounds it on its way out
+            bound_drop(None)
+        sys.exit(1 if failed else 0)
+
+    signal.signal(signal.SIGTERM, stopping)
     try:
         run(port, origin, accounts_file, failed, made)
     except psycopg.Error:
-        print(f"the drop failed: {left(made[0])} may be left" if made else "no database made", file=sys.stderr)
+        print(f"the drop failed: {left(made[0] if made else None)} may be left", file=sys.stderr)
         raise
 
 
 def run(port: int, origin: str, accounts_file: Path, failed: list[BaseException], made: list[LiveDatabase]) -> None:
     with build_database() as db:
         made.append(db)
-        accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
-        # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
-        handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            with os.fdopen(handle, "w", encoding="utf-8") as out:
-                json.dump(accounts, out)
-            app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
-            stop, ready = threading.Event(), threading.Event()
-            thread = threading.Thread(target=work, args=(db.app_url, stop, ready, failed), daemon=True, name="worker")
-            thread.start()
-            try:
-                if not ready.wait(READY_S):
-                    raise RuntimeError(f"the worker did no first cycle in {READY_S} s")
-                uvicorn.run(
-                    app,
-                    host="127.0.0.1",
-                    port=port,
-                    server_header=False,
-                    log_level="warning",
-                    timeout_graceful_shutdown=API_STOP_S,
-                )
-            finally:
-                stop.set()
-                thread.join(WORKER_STOP_S)
-                # still in a cycle: its connection goes with the database (WITH (FORCE)), the thread with the process
-                if thread.is_alive():
-                    print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
-                bound_drop(db)
+            serve(db, port, origin, accounts_file, failed)
         finally:
-            accounts_file.unlink(missing_ok=True)
+            bound_drop(db)  # however it ends: stopped, failed while starting, or a failing worker
+
+
+def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
+    accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
+    # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
+    handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(accounts, out)
+        app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
+        stop, ready = threading.Event(), threading.Event()
+        thread = threading.Thread(target=work, args=(db.app_url, stop, ready, failed), daemon=True, name="worker")
+        thread.start()
+        try:
+            if not ready.wait(READY_S):
+                raise RuntimeError(f"the worker did no first cycle in {READY_S} s")
+            uvicorn.run(
+                app,
+                host="127.0.0.1",
+                port=port,
+                server_header=False,
+                log_level="warning",
+                timeout_graceful_shutdown=API_STOP_S,
+            )
+        finally:
+            stop.set()
+            thread.join(WORKER_STOP_S)
+            # still in a cycle: its connection goes with the database (WITH (FORCE)), the thread with the process
+            if thread.is_alive():
+                print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
+    finally:
+        accounts_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

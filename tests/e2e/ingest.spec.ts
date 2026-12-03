@@ -109,11 +109,17 @@ async function holdWorker(): Promise<() => void> {
   return go;
 }
 
+/** An ingestion as getIngestion gives it: its status and its items' (contracts/openapi.yaml). */
+interface Ingestion {
+  status: string;
+  items: { status: string }[];
+}
+
 /** The ingestion as the server has it now, read with the page's session. */
 async function ingestion(page: Page, id: string) {
   const response = await page.request.get(`${SAVES}/${id}`);
   expect(response.status()).toBe(200);
-  return (await response.json()) as { status: string; items: { status: string }[] };
+  return (await response.json()) as Ingestion;
 }
 
 for (const [locale, name] of [
@@ -130,15 +136,30 @@ for (const [locale, name] of [
       const words = locale === 'en' ? 'ai coding' : 'ai 编程';
       // The worker held: the row shows the item queued, as getIngestion has it before the worker takes the job; let go,
       // the page follows it to done.
+      // What the page itself reads of each ingestion (getIngestion), in order.
+      const reads = new Map<string, Ingestion[]>();
+      page.on('response', async (response) => {
+        const at = new URL(response.url()).pathname;
+        if (response.request().method() !== 'GET' || !at.startsWith(`${SAVES}/`)) return;
+        const body = (await response.json().catch(() => null)) as Ingestion | null;
+        if (body) reads.set(at, [...(reads.get(at) ?? []), body]);
+      });
+      let id = '';
+      const readsOf = () => reads.get(`${SAVES}/${id}`) ?? [];
       const go = await holdWorker();
       try {
         await field.fill(`${words} https://github.com/xxx/xxx`);
+        const accepted = page.waitForResponse(
+          (response) => new URL(response.url()).pathname === SAVES && response.request().method() === 'POST',
+        );
         await field.press('Enter');
+        id = ((await (await accepted).json()) as { ingestion_id: string }).ingestion_id;
         await expect(field).toHaveValue('');
-        await expect(receipts.locator('.row').first().locator('.mark')).toHaveAttribute(
-          'aria-label',
-          text('type.project'),
-        ); // read: the item is there
+        // held: the page reads it again and again, queued each time, and the row says so
+        await expect.poll(() => readsOf().length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        expect(readsOf().map((read) => [read.status, read.items.map((item) => item.status)])).toEqual(
+          readsOf().map(() => ['accepted', ['queued']]),
+        );
         expect((await rows())[0]).toEqual({
           type: text('type.project'),
           glyph: text('mark.project'),
@@ -149,9 +170,14 @@ for (const [locale, name] of [
       } finally {
         go();
       }
-      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
-        timeout: WORKER_MS,
-      });
+      // let go: the page's own next reads follow the job to its end, and the row says done
+      await expect.poll(() => readsOf().at(-1)?.status, { timeout: WORKER_MS }).toBe('completed');
+      expect(
+        readsOf()
+          .at(-1)
+          ?.items.map((item) => item.status),
+      ).toEqual(['succeeded']);
+      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'));
       expect(posts[0]?.body).toEqual({
         input_text: `${words} https://github.com/xxx/xxx`,
         source_kind: 'manual',
@@ -280,9 +306,9 @@ for (const [locale, name] of [
         sub: text('receipt.offline'),
         state: text('receipt.not_saved'),
       };
+      context.on('request', record); // from before the draft is typed: typing it sends nothing either
       await context.setOffline(true);
       await field.fill(draft);
-      context.on('request', record);
       await field.press('Enter');
       expect((await rows())[0]).toEqual(notSaved);
       await expect(field).toHaveValue(draft);
