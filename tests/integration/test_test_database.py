@@ -127,6 +127,9 @@ class Relay:
     def __init__(self, target: tuple[str, int], limit: float) -> None:
         self.target, self.limit, self.speak = target, limit, threading.Event()
         self.quiet_since: float | None = None
+        self.opened: list[
+            socket.socket
+        ] = []  # every socket it opens, closed with it (the gates turn warnings into errors)
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -145,6 +148,7 @@ class Relay:
             except OSError:
                 return
             upstream = socket.create_connection(self.target)
+            self.opened += [client, upstream]
             for source, sink in ((client, upstream), (upstream, client)):
                 threading.Thread(target=self._pipe, args=(source, sink), daemon=True).start()
 
@@ -159,6 +163,8 @@ class Relay:
 
     def close(self) -> None:
         self.listener.close()
+        for each in self.opened:
+            each.close()
 
 
 def test_a_drop_the_server_stops_answering_ends_within_its_bound(monkeypatch: pytest.MonkeyPatch) -> None:
