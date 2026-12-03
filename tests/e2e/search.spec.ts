@@ -13,8 +13,8 @@ const DEBOUNCE_MS = 250;
 const QUIET_MS = 1_000; // well past the debounce: a request that was going to be sent has been by then
 
 /**
- * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every API request
- * the page makes (method and path), and `searches` the search requests' bodies, in order.
+ * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every request the
+ * page makes, to any address (method and URL), and `searches` the search requests' bodies, in order.
  */
 async function home(page: Page, name: Name) {
   const searches: unknown[] = [];
@@ -30,10 +30,8 @@ async function home(page: Page, name: Name) {
   await expect(page).toHaveURL(/\/$/);
   expect((await preferences).status()).toBe(200);
   page.on('request', (request) => {
-    const url = new URL(request.url());
-    if (!url.pathname.startsWith('/api/')) return;
-    sent.push(`${request.method()} ${url.pathname}`);
-    if (url.pathname === '/api/v1/search') searches.push(request.postDataJSON());
+    sent.push(`${request.method()} ${request.url()}`);
+    if (new URL(request.url()).pathname === '/api/v1/search') searches.push(request.postDataJSON());
   });
   const field = page.getByRole('textbox', { name: zh('command.label') });
   await expect(field).toBeVisible();
@@ -125,6 +123,9 @@ test('/ and Ctrl+K reach the bar; text not yet submitted stays through a languag
   await expect(field).toBeFocused();
   await expect(field).toHaveValue('/');
   await expect(page.getByRole('option')).toHaveCount(15);
+  await page.waitForTimeout(QUIET_MS); // reading the menu: / alone is no search
+  await expect(page.getByRole('option')).toHaveCount(15);
+  expect(searches).toEqual([]);
   await page.locator('h1').click();
   await page.keyboard.press('Control+k');
   await expect(field).toBeFocused();
@@ -137,4 +138,34 @@ test('/ and Ctrl+K reach the bar; text not yet submitted stays through a languag
   expect(searches).toEqual([{ query: 'vector database', mode: 'keyword', scope: 'all' }]);
   await page.getByRole('button', { name: '中文' }).click(); // the account's language back as it was
   await expect(label).toHaveText(zh('command.mode.search'));
+});
+
+test.describe('on a touch screen', () => {
+  test.use({ hasTouch: true });
+
+  test('each dropped file has a remove button a finger can hit, and it removes that file', async ({ page }) => {
+    const { label } = await home(page, 'search');
+    const dropped = await page.evaluateHandle(() => {
+      const data = new DataTransfer();
+      for (const name of ['a.txt', 'b.txt']) data.items.add(new File(['x'], name, { type: 'text/plain' }));
+      return data;
+    });
+    await page.locator('.cmd').dispatchEvent('drop', { dataTransfer: dropped });
+    await expect(label).toHaveText(zh('command.mode.save'));
+    const remove = page.getByRole('button', { name: zh('command.attachment.remove') });
+    await expect(remove).toHaveCount(2);
+    const boxes = await Promise.all([0, 1].map(async (i) => remove.nth(i).boundingBox()));
+    for (const box of boxes) {
+      // --s-7, docs/14 §6; rounded, as an engine lays out in fractions of a pixel (Firefox: 47.99998)
+      expect(Math.round(box?.width ?? 0)).toBeGreaterThanOrEqual(48);
+      expect(Math.round(box?.height ?? 0)).toBeGreaterThanOrEqual(48);
+    }
+    const [first, second] = boxes;
+    expect(first && second && (first.x + first.width <= second.x || first.y + first.height <= second.y)).toBe(true);
+    await remove.nth(1).tap();
+    await expect(page.locator('.cmd__files .tag')).toHaveText(['a.txt']);
+    await remove.nth(0).tap();
+    await expect(page.locator('.cmd__files .tag')).toHaveCount(0);
+    await expect(label).toHaveText(zh('command.mode.search'));
+  });
 });

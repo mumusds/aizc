@@ -47,6 +47,10 @@ interface Props {
   files?: readonly File[]; // attachments waiting to be submitted, shown under the field
   onFiles?: (added: File[]) => void; // files pasted or dropped onto the bar
   onRemoveFile?: (index: number) => void;
+  // The page's own list under the bar (search results): with the menu closed, Up and Down move in it and the first
+  // Escape closes it (docs/31 §7); true when the page took the key.
+  onListKey?: (key: 'ArrowUp' | 'ArrowDown' | 'Escape') => boolean;
+  list?: { id: string; active: string | undefined } | undefined; // that list's id, and its active row's
 }
 
 /**
@@ -72,6 +76,8 @@ export function CommandBar({
   files = [],
   onFiles,
   onRemoveFile,
+  onListKey,
+  list,
 }: Props) {
   const text = useText();
   const { locale } = useLocale();
@@ -169,6 +175,12 @@ export function CommandBar({
         setClosedFor(value);
         return;
       }
+    } else if (
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'Escape') &&
+      onListKey?.(event.key)
+    ) {
+      event.preventDefault();
+      return;
     } else if (event.key === 'Escape' && value !== '') {
       event.preventDefault();
       edit('');
@@ -226,8 +238,8 @@ export function CommandBar({
             composingNow.current = false;
           }}
           aria-autocomplete="list"
-          aria-controls={open ? menuId : undefined}
-          aria-activedescendant={open && commands.length > 0 ? optionId(menuId, active) : undefined}
+          aria-controls={open ? menuId : list?.id}
+          aria-activedescendant={open ? (commands.length > 0 ? optionId(menuId, active) : undefined) : list?.active}
         />
         {files.length > 0 && (
           <div className="cmd__files">

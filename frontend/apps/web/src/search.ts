@@ -27,6 +27,7 @@ export interface Found {
 
 export interface KeywordSearch {
   found: Found | null; // the answer of the current search; null before one comes, or after clearing
+  failed: { query: string; scope: Scope } | null; // the current search, when it got no answer
   run: (query: string, scope: Scope) => void; // now (Enter)
   later: (query: string) => void; // once the text has rested (live search)
   clear: () => void; // nothing pending, nothing shown
@@ -35,6 +36,7 @@ export interface KeywordSearch {
 export function useKeywordSearch(): KeywordSearch {
   const call = useApi();
   const [found, setFound] = useState<Found | null>(null);
+  const [failed, setFailed] = useState<{ query: string; scope: Scope } | null>(null);
   const turn = useRef(0); // the current search; an answer from an older turn is dropped
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const drop = useCallback(() => {
@@ -47,10 +49,15 @@ export function useKeywordSearch(): KeywordSearch {
       const mine = turn.current;
       call<{ results: Hit[] }>('POST', '/search', { query, mode: 'keyword', scope }).then(
         (body) => {
-          if (turn.current === mine) setFound({ query, scope, results: body.results });
+          if (turn.current !== mine) return;
+          setFound({ query, scope, results: body.results });
+          setFailed(null);
         },
         () => {
-          if (turn.current === mine) setFound(null); // a failure shows no stale results; the session handles a 401
+          // A failure shows no stale results, and says so; the session handles a 401.
+          if (turn.current !== mine) return;
+          setFound(null);
+          setFailed({ query, scope });
         },
       );
     },
@@ -66,7 +73,8 @@ export function useKeywordSearch(): KeywordSearch {
   const clear = useCallback(() => {
     drop();
     setFound(null);
+    setFailed(null);
   }, [drop]);
   useEffect(() => drop, [drop]); // leaving the page: no request after it, no answer taken
-  return { found, run, later, clear };
+  return { found, failed, run, later, clear };
 }

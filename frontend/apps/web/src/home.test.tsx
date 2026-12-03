@@ -10,7 +10,7 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import { LIVE_SEARCH_DEBOUNCE_MS } from './search.ts';
-import { SEARCH_QUERY_MAX } from './App.tsx';
+import { PREFERENCES_WAIT_MS, SEARCH_QUERY_MAX } from './App.tsx';
 import { readFileSync } from 'node:fs';
 
 const { document } = dom.window;
@@ -72,10 +72,16 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       searches.push(request);
       const query = (body as { query: string }).query;
       await hold.search?.({ query });
-      if (query === '服务出错') return json(500, { error: { code: 'internal_error' } });
+      const tries = searches.filter((s) => (s.body as { query: string }).query === query).length;
+      if (query === '服务出错' || (query === '一次出错' && tries === 1)) {
+        return json(500, { error: { code: 'internal_error' } });
+      }
       const secret = query === 'VPN'; // a secret is found by its label alone, and shows no snippet
       const hit = { ...HIT, title: `${HIT.title}：${query}`, ...(secret && { is_encrypted: true, snippet: '' }) };
-      return json(200, { query, results: [hit], answer: null, degraded_reasons: [], next_cursor: null });
+      const results = query.startsWith('三条') // three hits, to move through
+        ? [1, 2, 3].map((n) => ({ ...hit, resource_id: `${HIT.resource_id.slice(0, -1)}${n}`, title: `${n}` }))
+        : [hit];
+      return json(200, { query, results, answer: null, degraded_reasons: [], next_cursor: null });
     }
     throw new Error(`unexpected ${url}`);
   }) as typeof fetch;
@@ -118,7 +124,8 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
   const label = () => container.querySelector('.mode-label')?.textContent;
   const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
   const titles = () => [...container.querySelectorAll('.row__title')].map((title) => title.textContent);
-  return { container, field, type, press, wait, label, hint, titles, searches, asked };
+  const alert = () => container.querySelector('[role="alert"]');
+  return { container, field, type, press, wait, label, hint, titles, alert, searches, asked };
 }
 
 const settle = () =>
@@ -172,6 +179,31 @@ test('Tab moves between the detected mode and search, only between save, memo an
   await page.type('向量'); // leaving a switchable text dropped the choice of save
   assert.equal(page.label(), zh['command.mode.search']);
   assert.equal(await page.press('Tab', { shiftKey: true }), true);
+});
+
+test('Tab back to the detected mode leaves no choice standing for the next text', async (t) => {
+  const page = await home(t);
+  await page.type('向量');
+  await page.press('Tab');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.type('ai 编程 https://github.com/xxx/xxx');
+  assert.equal(page.label(), zh['command.mode.save'], 'the link is saved, as detected');
+});
+
+test('a file added after Tab chose search makes the mode save, and nothing is searched', async (t) => {
+  for (const short_text_enter of ['search', 'memo']) {
+    const page = await home(t, { short_text_enter });
+    await page.type('ai 编程 https://github.com/xxx/xxx');
+    await page.press('Tab');
+    assert.equal(page.label(), zh['command.mode.search']);
+    await act(async () => page.field.dispatchEvent(carrying('paste', [new dom.window.File(['x'], 'a.txt')])));
+    assert.equal(page.label(), zh['command.mode.save'], short_text_enter);
+    await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+    assert.equal(page.searches.length, 0, short_text_enter);
+    await mounted?.();
+    mounted = null;
+  }
 });
 
 test('Tab with short text kept as memos moves between memo and search', async (t) => {
@@ -350,6 +382,50 @@ test('a failed search leaves no results from before, and a secret shows the secr
   await page.type('服务出错');
   await page.press('Enter');
   assert.deepEqual(page.titles(), []);
+  assert.equal(page.alert()?.firstChild?.textContent, zh['auth.unavailable'], 'the failure is said, not silent');
+  assert.equal(page.alert()?.querySelector('button')?.textContent, zh['error.retry']);
+});
+
+test('Retry sends the failed search again, and its answer takes the failure’s place', async (t) => {
+  const page = await home(t);
+  await page.type('一次出错');
+  await page.press('Enter');
+  assert.ok(page.alert());
+  await act(async () => page.alert()?.querySelector('button')?.click());
+  await settle();
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [1, 2].map(() => ({ query: '一次出错', mode: 'keyword', scope: 'all' })),
+  );
+  assert.equal(page.alert(), null);
+  assert.deepEqual(page.titles(), [`${HIT.title}：一次出错`]);
+  await page.type('服务出错');
+  await page.press('Enter');
+  assert.ok(page.alert());
+  await page.type('向量');
+  assert.equal(page.alert(), null, 'a failure shows only under the text it answers');
+  await page.type('/网址 服务出错');
+  assert.equal(page.alert(), null, 'and only for the scope it was in');
+});
+
+test('an older search’s failure that comes late changes nothing: the results are the latest search’s', async (t) => {
+  const answers = new Map<string, () => void>();
+  const search = ({ query }: { query: string }) =>
+    new Promise<void>((resolve) => {
+      answers.set(query, resolve);
+    });
+  const page = await home(t, {}, { search });
+  await page.type('服务出错');
+  await page.press('Enter');
+  await page.type('向量');
+  await page.press('Enter');
+  await act(async () => answers.get('向量')?.());
+  await settle();
+  await act(async () => answers.get('服务出错')?.());
+  await settle();
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量`]);
+  await page.type('服务出错');
+  assert.equal(page.alert(), null, 'the late failure was dropped, not kept for its text');
 });
 
 test('preferences that cannot be read leave the most careful defaults, and Enter does what the label says', async (t) => {
@@ -365,6 +441,29 @@ test('preferences that cannot be read leave the most careful defaults, and Enter
   );
 });
 
+test('preferences that do not come in time leave the defaults, and a later answer is not taken', async (t) => {
+  let answer: (() => void) | undefined;
+  const preferences = new Promise<void>((resolve) => {
+    answer = () => resolve();
+  });
+  const page = await home(t, { short_text_enter: 'memo', auto_encrypt_weak: 'prompt' }, { preferences });
+  await page.type('向量数据库');
+  await page.wait(PREFERENCES_WAIT_MS - 1);
+  assert.equal(page.searches.length, 0, 'still waiting for them');
+  await page.wait(1);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
+    'the defaults: short text is searched',
+  );
+  await act(async () => answer?.());
+  await settle();
+  assert.equal(page.label(), zh['command.mode.search'], 'the late memo preference is not taken');
+  await page.type('name@example.com');
+  assert.equal(page.label(), zh['command.mode.secret'], 'nor the late prompt for weak signals');
+});
+
 test('/ opens the command menu again after it was closed by leaving the field', async (t) => {
   const page = await home(t);
   page.field.blur();
@@ -374,6 +473,24 @@ test('/ opens the command menu again after it was closed by leaving the field', 
   assert.equal(page.container.querySelectorAll('[role="option"]').length, 0, 'closed by leaving the field');
   await page.press('/', {}, document.body);
   assert.equal(page.container.querySelectorAll('[role="option"]').length, 15, 'open again');
+});
+
+test('a command word being typed is not searched as it rests: the menu shows, and Enter decides', async (t) => {
+  const page = await home(t);
+  page.field.blur();
+  await page.press('/', {}, document.body);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+  assert.equal(page.container.querySelectorAll('[role="option"]').length, 15, 'the menu is still all there');
+  await page.type('/搜');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+  await page.type('/搜 向量');
+  await page.press('Enter');
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量', mode: 'keyword', scope: 'all' }],
+  );
 });
 
 test('while an input method composes, Ctrl+K and / are the input method’s', async (t) => {
@@ -480,3 +597,59 @@ function openapiQueryMax(): number {
   };
   return openapi.components.schemas.SearchRequest.properties.query.maxLength;
 }
+
+test('Up and Down move through the results, and the field says which one it is on', async (t) => {
+  const page = await home(t);
+  await page.type('三条');
+  await page.press('Enter');
+  const list = page.container.querySelector('[role="listbox"]');
+  assert.equal(list?.getAttribute('aria-label'), zh['command.mode.search']);
+  assert.equal(page.field.getAttribute('aria-controls'), list?.id);
+  const on = () => {
+    const chosen = [...page.container.querySelectorAll('[role="option"]')].filter(
+      (row) => row.getAttribute('aria-selected') === 'true',
+    );
+    assert.ok(chosen.length <= 1);
+    assert.equal(page.field.getAttribute('aria-activedescendant') ?? null, chosen[0]?.id ?? null);
+    return chosen[0]?.querySelector('.row__title')?.textContent ?? null;
+  };
+  assert.equal(on(), null);
+  assert.equal(await page.press('ArrowUp'), false, 'the page took the key');
+  assert.equal(on(), '3', 'Up from none: the last');
+  assert.equal(await page.press('ArrowDown'), false);
+  assert.equal(on(), '1', 'Down from the last: the first');
+  await page.press('ArrowDown');
+  assert.equal(on(), '2');
+  await page.press('ArrowUp');
+  assert.equal(on(), '1');
+  await page.press('ArrowUp');
+  assert.equal(on(), '3');
+  await page.type('三条结果');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), ['1', '2', '3']);
+  assert.equal(on(), null, 'other text starts again from none');
+});
+
+test('the first Escape closes the results and keeps the text; the second clears it', async (t) => {
+  const page = await home(t);
+  await page.type('向量');
+  await page.press('Enter');
+  assert.equal(page.titles().length, 1);
+  assert.equal(await page.press('Escape'), false);
+  assert.deepEqual(page.titles(), []);
+  assert.equal(page.field.value, '向量');
+  assert.equal(page.field.getAttribute('aria-controls'), null);
+  assert.equal(await page.press('ArrowDown'), true, 'no list: the key is the field’s');
+  assert.equal(await page.press('Escape'), false);
+  assert.equal(page.field.value, '');
+  await page.type('服务出错');
+  await page.press('Enter');
+  assert.ok(page.alert());
+  assert.equal(await page.press('ArrowDown'), true, 'a failure has nothing to move through');
+  await page.press('Escape');
+  assert.equal(page.alert(), null, 'Escape closes the failure too');
+  assert.equal(page.field.value, '服务出错');
+  await page.type('数据库');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), [`${HIT.title}：数据库`], 'new text shows its results again');
+});

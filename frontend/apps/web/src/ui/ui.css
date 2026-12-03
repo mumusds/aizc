@@ -175,6 +175,22 @@ textarea {
 .tag__x:hover {
   color: var(--danger);
 }
+/* docs/14 §6: on a touch screen the remove button is a full touch target, and its tag grows to hold it. */
+@media (any-pointer: coarse) {
+  .cmd__files .tag {
+    height: auto;
+  }
+  .tag__x {
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+    align-items: center;
+    justify-content: center;
+  }
+}
+/* The search result the arrow keys stand on. */
+.row--active {
+  background: var(--bg-hover);
+}
 .tag--ai {
   border-style: dashed;
   border-color: var(--line-strong);

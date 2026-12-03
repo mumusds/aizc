@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
+import { useEffect, useId, useRef, useState } from 'react';
+import { commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
@@ -19,6 +19,8 @@ interface Preferences {
 const SWITCHES: readonly string[] = ['save', 'search', 'memo']; // the modes Tab moves between (docs/31 §1)
 export const SEARCH_QUERY_MAX = 4000; // SearchRequest.query's maxLength (contracts/openapi.yaml), in characters
 const FILES_PER_BATCH = enums.limits.files_per_batch;
+// How long the bar waits for the preferences before it takes the defaults (a request that never ends sends nothing).
+export const PREFERENCES_WAIT_MS = 5000;
 /** More characters (code points, as the API counts) than a search may send: the bar says so and sends nothing. */
 const tooLong = (query: string) => query.length > SEARCH_QUERY_MAX && Array.from(query).length > SEARCH_QUERY_MAX;
 
@@ -65,26 +67,34 @@ export function App() {
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const search = useKeywordSearch();
   const field = useRef<HTMLTextAreaElement>(null);
+  const listId = useId();
+  const [active, setActive] = useState<{ key: string; index: number } | null>(null); // the result Up and Down are on
+  const [dismissed, setDismissed] = useState<string | null>(null); // the results Escape closed (until the text changes)
   const { found, switchable, mode } = modeOf(typed, preferences ?? DEFAULTS, forced, files.length > 0);
 
   useEffect(() => {
-    let current = true;
-    call<Preferences>('GET', '/settings/preferences').then(
-      (saved) => current && setPreferences(saved),
-      // Unread (the server failed, or the network): the defaults, the most careful settings there are (weak signals
-      // encrypted, short text searched). The label says what Enter then does, and Enter does it. A 401 ends the
-      // session (useApi).
-      () => current && setPreferences(DEFAULTS),
-    );
+    let current = true; // until the page goes, or the preferences are settled one way or the other
+    const settle = (chosen: Preferences) => {
+      if (!current) return;
+      current = false;
+      setPreferences(chosen);
+    };
+    // Unread (the server failed, the network, or no answer in time): the defaults, the most careful settings there
+    // are (weak signals encrypted, short text searched); an answer that comes later is not taken. The label says what
+    // Enter then does, and Enter does it. A 401 ends the session (useApi).
+    const timer = setTimeout(() => settle(DEFAULTS), PREFERENCES_WAIT_MS);
+    call<Preferences>('GET', '/settings/preferences').then(settle, () => settle(DEFAULTS));
     return () => {
       current = false;
+      clearTimeout(timer);
     };
   }, [call]);
 
   const { later, clear } = search;
   useEffect(() => {
     const query = trim(typed);
-    const sendable = query !== '' && !tooLong(query) && liveSearchAllowed(typed);
+    // A command word being typed (the menu open, / alone included) is no search yet: Enter decides what it is.
+    const sendable = query !== '' && commandWord(typed) === null && !tooLong(query) && liveSearchAllowed(typed);
     if (preferences && mode === 'search' && found.command === null && sendable) {
       later(query);
     } else {
@@ -135,12 +145,34 @@ export function App() {
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
-  // Results show under the text they answer: while other text waits for its own, the earlier ones do not.
+  // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
+  // closes them until the text changes.
   const current = searchOf(typed, found.command);
-  const shown = search.found && search.found.query === current.query && search.found.scope === current.scope;
+  const key = `${current.scope}:${current.query}`;
+  const answers = (asked: { query: string; scope: Scope } | null) =>
+    asked !== null && asked.query === current.query && asked.scope === current.scope;
+  const results = answers(search.found) && dismissed !== key ? (search.found?.results ?? null) : null;
+  const failed = answers(search.failed) && dismissed !== key;
+  const activeIndex = results && active?.key === key ? active.index : -1;
+  const optionOf = (index: number) => `${listId}-${index}`;
+  const onListKey = (pressed: 'ArrowUp' | 'ArrowDown' | 'Escape') => {
+    if (!results && !failed) return false;
+    if (pressed === 'Escape') {
+      setDismissed(key);
+      return true;
+    }
+    if (!results || results.length === 0) return false;
+    const step = pressed === 'ArrowDown' ? 1 : results.length - 1;
+    setActive({
+      key,
+      index: activeIndex < 0 && step !== 1 ? results.length - 1 : (activeIndex + step) % results.length,
+    });
+    return true;
+  };
   const onTab = () => {
     if (!switchable || trim(typed) === '') return false;
-    setForced(mode === 'search' ? (found.mode === 'memo' ? 'memo' : 'save') : 'search');
+    const next = mode === 'search' ? (found.mode === 'memo' ? 'memo' : 'save') : 'search';
+    setForced(next === found.mode ? null : next); // back to what was detected: no choice left standing
     return true;
   };
   const hint =
@@ -167,20 +199,38 @@ export function App() {
         fieldRef={field}
         menuAsked={menuAsked}
         files={files}
-        onFiles={(added) => setFiles((held) => [...held, ...added].slice(0, FILES_PER_BATCH))}
+        onFiles={(added) => {
+          setForced(null); // attachments change what the text is for: the mode is detected anew
+          setFiles((held) => [...held, ...added].slice(0, FILES_PER_BATCH));
+        }}
         onRemoveFile={(index) => setFiles((held) => held.filter((_, i) => i !== index))}
+        onListKey={onListKey}
+        list={
+          results && results.length > 0
+            ? { id: listId, active: activeIndex < 0 ? undefined : optionOf(activeIndex) }
+            : undefined
+        }
       />
-      {shown &&
-        search.found &&
-        (search.found.results.length === 0 ? (
+      {failed && (
+        <p role="alert">
+          {text('auth.unavailable')}{' '}
+          <button type="button" className="linkish" onClick={() => search.run(current.query, current.scope)}>
+            {text('error.retry')}
+          </button>
+        </p>
+      )}
+      {results &&
+        (results.length === 0 ? (
           <p>{text('search.empty')}</p>
         ) : (
-          <RowList>
-            {search.found.results.map((hit) => {
+          <RowList id={listId} label={text('command.mode.search')}>
+            {results.map((hit, index) => {
               const mark = markOf(hit);
               return (
                 <Row
                   key={hit.resource_id}
+                  id={optionOf(index)}
+                  selected={index === activeIndex}
                   mark={mark && <TypeMark type={mark} />}
                   title={hit.title}
                   sub={hit.is_encrypted ? text('search.secret_note') : hit.snippet}
