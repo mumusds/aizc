@@ -1397,3 +1397,19 @@ def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cos
         remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
     ]  # fmt: skip
     assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]
+
+
+def test_an_address_the_settings_would_not_take_gets_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """An enabled entry written around the settings API with a space in its path: getAISettings cannot show its
+    address, so neither a run nor a version can name it, and it is not sent to (ADR-036, R4-03)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    spaced = entry(live_db, account, "remote", f"http://127.0.0.1:{remote.port}/v 1")
+    assert refused(engine, config, call(account, spaced)) == "bad_url"
+    assert remote.requests == []
+    assert send(engine, config, call(account, entry(live_db, account, "remote", url(remote))), timeout=5).status == 200
