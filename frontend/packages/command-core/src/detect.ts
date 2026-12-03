@@ -72,6 +72,7 @@ type Role = 'password' | 'username' | 'username_marked' | 'key';
 const zh = (...roles: Role[]): string => roles.flatMap((role) => words[role]).join('|');
 
 const API_KEY = `${ci('api')}[_-]?${ci('key')}`;
+const KEY_NAME = `(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')}|${zh('key')})`;
 const DIGIT = '[0-9]';
 const OCTET = `(?:25[0-5]|2[0-4]${DIGIT}|1?${DIGIT}?${DIGIT})`;
 const IP = `(?<![0-9.])(?:${OCTET}\\.){3}${OCTET}(?::${DIGIT}{1,5})?(?![0-9.])`;
@@ -97,8 +98,7 @@ const KEY_RES = [
   `${B}github_pat_[A-Za-z0-9_]{20,}`,
   `${B}AKIA[0-9A-Z]{16}${E}`,
   `${B}xox[baprs]-[A-Za-z0-9\\-]{10,}`,
-  `(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')}|${zh('key')})` +
-    `${SET}([!-~]{8,})`,
+  `${KEY_NAME}${SET}([!-~]{8,})`,
 ].map((source) => new RegExp(source, 'gu'));
 // A user name: after a strong keyword it may follow directly; "user" and "login" are common words, so they need a mark.
 const USERNAME_RE = new RegExp(
@@ -126,14 +126,14 @@ const LINE_BREAK = new RegExp(
 const STRONG: ReadonlySet<SecretKind> = new Set(['api_key', 'private_key', 'connection', 'credential']);
 const PRE_TRIGGER = new RegExp(
   `${B}` + // the edge the credential rules use: （password: is as near a password as password:
-    `${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}` +
-    `(?![A-Za-z0-9_])${MARK}[!-~]` +
-    // Every key name the key rule knows, with its edges: none on the left (service_token= is a key's name too).
-    `|(?:${API_KEY}|${ci('access')}[_-]?${ci('key')}|${ci('secret')}[_-]?${ci('key')}|${ci('token')})` +
+    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}|${KEY_NAME})` +
     `(?![A-Za-z0-9_])${MARK}[!-~]` +
     `|(?:${zh('username', 'password', 'key')})${MARK}[!-~]`,
   'u',
 );
+// A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
+// Looked for in links too, where the key rule finds keys (?service_token=…).
+const KEY_FIELD = new RegExp(`${KEY_NAME}${SET}[!-~]`, 'u');
 const HAS_URL = new RegExp(URL_SOURCE, 'u');
 const HAS_GIT_SCP = new RegExp(GIT_SCP_SOURCE, 'u');
 const GIT_SCP_AT = new RegExp(GIT_SCP_SOURCE, 'uy'); // a repository's address starting where lastIndex says
@@ -191,7 +191,7 @@ export function hostOf(url: string): string {
   }
   const percent = host.indexOf('%');
   const name = percent < 0 ? host : host.slice(0, percent);
-  return name.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase()) + host.slice(name.length);
+  return asciiLower(name) + host.slice(name.length);
 }
 
 /**
@@ -201,7 +201,26 @@ export function hostOf(url: string): string {
 function labelHost(url: string, values: ReadonlySet<string>): string {
   const host = hostOf(url);
   if (hostInfo(url).includes('[') || !HOST_NAME.test(host) || IP_WHOLE.test(host)) return '';
-  return [...values].some((value) => host.includes(value.toLowerCase())) ? '' : host;
+  return [...values].some((value) => occurrences(host, asciiLower(value)).length > 0) ? '' : host;
+}
+
+const asciiLower = (text: string) => text.replace(/[A-Z]+/gu, (letters) => letters.toLowerCase());
+const WORD_CHARACTER = /^[A-Za-z0-9_]$/u; // as B and E read them
+
+/**
+ * Where a value appears in the text. One shorter than VALUE_MIN (a connection string's short password) counts only
+ * standing as a word of its own (ASCII edges), so that it does not take letters out of every other word.
+ */
+function occurrences(text: string, value: string): [number, number][] {
+  const found: [number, number][] = [];
+  const whole = Array.from(value).length < VALUE_MIN;
+  for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1)) {
+    const end = at + value.length;
+    if (!whole || (!WORD_CHARACTER.test(text.charAt(at - 1)) && !WORD_CHARACTER.test(text.charAt(end)))) {
+      found.push([at, end]);
+    }
+  }
+  return found;
 }
 
 /**
@@ -241,7 +260,7 @@ export function detectSecret(text: string): Secret {
   const values = new Set<string>(); // what each rule found sensitive in itself (a password, a key, an address)
   const hit = (kind: SecretKind, start: number, end: number, ...found: string[]) => {
     spans.push([start, end]);
-    for (const value of found) if (value.length >= VALUE_MIN) values.add(value);
+    for (const value of found) if (Array.from(value).length >= VALUE_MIN) values.add(value); // characters, as Python
     if (!kinds.includes(kind)) kinds.push(kind);
   };
 
@@ -259,7 +278,8 @@ export function detectSecret(text: string): Secret {
   const outside = blanked(text, spans); // the private keys blanked whole; their lines are no values
   let work = outside;
   for (const found of all(CONN_RE, work)) {
-    hit('connection', ...span(found), found[0], found[1] ?? '', found[2] ?? ''); // the string, its user, its password
+    hit('connection', ...span(found), found[0], found[1] ?? ''); // the string and its user
+    values.add(found[2] ?? ''); // and its password, however short
   }
   const connections = spans.slice();
   work = blanked(work, spans);
@@ -311,7 +331,7 @@ export function detectSecret(text: string): Secret {
     // A credential found: user-name keywords with their names, and the usual admin names, are sensitive too.
     for (const found of usernames) {
       spans.push(span(found));
-      if (last(found).length >= VALUE_MIN) values.add(last(found));
+      if (Array.from(last(found)).length >= VALUE_MIN) values.add(last(found));
     }
     for (const found of all(KNOWN_USER_RE, work)) hit('credential', ...span(found), found[0]);
   }
@@ -331,11 +351,7 @@ export function detectSecret(text: string): Secret {
   // The label: sensitive parts blanked, each link replaced by its host, the rest kept. No sensitive part may stay
   // (docs/32 §4.4): a value found goes wherever else it appears (a password typed twice), and a host holding one is
   // left out. The values are what the rules captured, read from the text with the private keys blanked.
-  for (const value of values) {
-    for (let at = outside.indexOf(value); at >= 0; at = outside.indexOf(value, at + 1)) {
-      spans.push([at, at + value.length]);
-    }
-  }
+  for (const value of values) spans.push(...occurrences(outside, value));
   const base = blanked(text, spans);
   let kept = '';
   let at = 0;
@@ -360,7 +376,7 @@ export function detectSecret(text: string): Secret {
 export function liveSearchAllowed(text: string, command: CommandId | null = null): boolean {
   if (command === 'encrypt') return false;
   if (detectSecret(text).strength !== null) return false;
-  return !PRE_TRIGGER.test(text.replace(URL_RE, ' '));
+  return !KEY_FIELD.test(text) && !PRE_TRIGGER.test(text.replace(URL_RE, ' '));
 }
 
 export function hasLink(text: string): boolean {

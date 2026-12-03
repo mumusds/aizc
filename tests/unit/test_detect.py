@@ -243,6 +243,13 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("postgres://app:S3cret@db.internal/prod 备份 S3cret", "备份"),  # a connection string's password
         ("admin Example42 adminbox https://admin.example/p", "box"),  # an admin name found with a password
         ("https://docs.example.org/guide/setup?next=postgres://u:p@db/x", "docs.example.org"),  # one inside a link
+        ("postgres://reader:xy@db/report note xy", "note"),  # a short password, standing as a word
+        ("postgres://reader:xy@db/report xylophone https://xy.example/", "xylophone"),  # in a host's name, not words
+        ("postgres://demo:\u212aeys@db/ https://keys.example/", "keys.example"),  # a host is compared in ASCII case
+        (
+            "postgres://\U0001f33b\U0001f33b:pw@db/ note \U0001f33b\U0001f33b",
+            "note \U0001f33b\U0001f33b",
+        ),  # a 2-character user
         ("账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan", "公司 VPN"),  # a user name
         ("https://u:pw@db.example/x", ""),  # a link that is a connection string leaves no host
         ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
@@ -278,5 +285,20 @@ def test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character() 
     """service_token= is a key's name to the key rule; live search stops as soon as a value begins."""
     value = "service_token=Demo1234"
     assert detect.detect_secret(value)["kinds"] == ["api_key"]
-    for end in range(len("service_token="), len(value) + 1):
+    assert detect.live_search_allowed("service_token=") is True  # no value yet
+    for end in range(len("service_token=") + 1, len(value) + 1):
         assert detect.live_search_allowed(value[:end]) is False, value[:end]
+
+
+@pytest.mark.parametrize(
+    ("text", "allowed"),
+    [
+        ("https://example.org/?service_token=abc", False),  # a key field inside a link, as the key rule reads links
+        ("https://example.org/?service_token", True),
+        ("tiktoken usage", True),  # a key's name inside a word needs the mark the key rule needs
+        ("token abc", False),  # a key's name standing alone needs none
+        ("https://github.com/login/oauth", True),
+    ],
+)
+def test_key_fields_stop_live_search_where_the_key_rule_would_find_them(text: str, allowed: bool) -> None:
+    assert detect.live_search_allowed(text) is allowed

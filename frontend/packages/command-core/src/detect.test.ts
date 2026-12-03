@@ -228,6 +228,10 @@ test('the values the rules captured leave the label', () => {
     ['postgres://app:S3cret@db.internal/prod 备份 S3cret', '备份'], // a connection string's password
     ['admin Example42 adminbox https://admin.example/p', 'box'], // an admin name found with a password
     ['https://docs.example.org/guide/setup?next=postgres://u:p@db/x', 'docs.example.org'], // one inside a link
+    ['postgres://reader:xy@db/report note xy', 'note'], // a short password, standing as a word
+    ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words
+    ['postgres://demo:\u212aeys@db/ https://keys.example/', 'keys.example'], // a host is compared in ASCII case
+    ['postgres://\u{1F33B}\u{1F33B}:pw@db/ note \u{1F33B}\u{1F33B}', 'note \u{1F33B}\u{1F33B}'], // a 2-character user
     ['账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan', '公司 VPN'], // a user name
     ['https://u:pw@db.example/x', ''], // a link that is a connection string leaves no host
     ['root Abc@12345 note Abc@12345', 'note'], // the password after an admin name
@@ -264,7 +268,20 @@ test('an address inside a link’s host is found, and the host left out', () => 
 test('a key field with a prefix stops live search from its first character', () => {
   const value = 'service_token=Demo1234';
   assert.deepEqual(detectSecret(value).kinds, ['api_key']);
-  for (let end = 'service_token='.length; end <= value.length; end += 1) {
+  assert.equal(liveSearchAllowed('service_token='), true); // no value yet
+  for (let end = 'service_token='.length + 1; end <= value.length; end += 1) {
     assert.equal(liveSearchAllowed(value.slice(0, end)), false, value.slice(0, end));
+  }
+});
+
+test('key fields stop live search where the key rule would find them', () => {
+  for (const [text, allowed] of [
+    ['https://example.org/?service_token=abc', false],
+    ['https://example.org/?service_token', true],
+    ['tiktoken usage', true],
+    ['token abc', false],
+    ['https://github.com/login/oauth', true],
+  ] as const) {
+    assert.equal(liveSearchAllowed(text), allowed, text);
   }
 });
