@@ -78,7 +78,6 @@ const HOSTS: Record<string, string> = {
   'https://[2001:db8::1]:443/x': '2001:db8::1',
   'https://[fe80::1%eTH0]/x': 'fe80::1%eTH0',
   'https://例子.测试/路径': '例子.测试',
-  'https://ÉXAMPLE.de': 'éxample.de',
   'https://a:b:c/d': 'a',
   'https://a@b@c.org:1': 'c.org',
   'http://': '',
@@ -88,13 +87,16 @@ const HOSTS: Record<string, string> = {
 
 test('a link’s host is read by hand, as Python’s urlsplit reads it (no punycode)', () => {
   for (const [url, host] of Object.entries(HOSTS)) assert.equal(hostOf(url), host, url);
-  assert.equal(detectSecret('https://例子.测试/x 1.2.3.4').label, '例子.测试');
+  assert.equal(hostOf('https://ÉXAMPLE.de/x'), 'Éxample.de'); // ASCII letters alone, as the API
 });
 
 test('a long run of space after a keyword, a long private key or many small ones take linear time', () => {
-  const pem = (size: number) => `-----BEGIN PRIVATE KEY-----${'A'.repeat(size)}-----END PRIVATE KEY-----`;
+  const pem = (body: string) => `-----BEGIN PRIVATE KEY-----${body}-----END PRIVATE KEY-----`;
+  // Each line of this key is its own value: none is looked for.
+  const linesOfAKey = Array.from({ length: 200_000 }, (_, i) => String(i).padStart(8, '0')).join('\n');
+  const tails = [' '.repeat(200_000), '\n'.repeat(200_000), ` ${pem('A'.repeat(200_000))}`, pem('').repeat(40_000)];
   for (const text of ['password', '账号', 'pwd :', 'admin', 'token=']) {
-    for (const tail of [' '.repeat(200_000), '\n'.repeat(200_000), ` ${pem(200_000)}`, pem(0).repeat(40_000)]) {
+    for (const tail of [...tails, ` ${pem(linesOfAKey)}`]) {
       const started = performance.now();
       liveSearchAllowed(text + tail);
       detectMode(text + tail);
@@ -152,10 +154,12 @@ test('what one key pattern found, the next does not see', () => {
   assert.equal(detectSecret('token: sk-abcdefghijklmnop1234').label, 'token');
 });
 
-test('a word’s edge is Unicode, as the reference’s \\b reads it', () => {
-  assert.deepEqual(detectSecret('中sk-abcdefghijklmnop1234').kinds, []);
+test('a word’s edge is an ASCII one: a key glued to Chinese text is found, one glued to ASCII is not a key', () => {
+  assert.deepEqual(detectSecret('我的密钥是sk-abcdefghijklmnop1234').kinds, ['api_key']);
   assert.deepEqual(detectSecret('中 sk-abcdefghijklmnop1234').kinds, ['api_key']);
-  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}中`).kinds, []);
+  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}中`).kinds, ['api_key']);
+  assert.deepEqual(detectSecret('mysk-abcdefghijklmnop1234').kinds, []);
+  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}x`).kinds, []);
 });
 
 test('a Chinese keyword with something after it stops live search', () => {
@@ -168,4 +172,80 @@ test('a Chinese keyword with something after it stops live search', () => {
     assert.equal(liveSearchAllowed(text ?? ''), false, text);
     assert.equal(liveSearchAllowed(word ?? ''), true, word);
   }
+});
+
+test('a link leaves its host in the label only as a plain host name without sensitive values', () => {
+  for (const [text, label] of [
+    ['https://Example.COM/x 1.2.3.4', 'example.com'],
+    ['https://例子.测试/x 1.2.3.4', ''],
+    ['https://[notes]/p 1.2.3.4', ''],
+    ['https://account\uff20example.org/p 1.2.3.4', ''],
+    ['https://node-192.0.2.1-lab.example/a', ''],
+  ]) {
+    assert.equal(detectSecret(text ?? '').label, label, text);
+  }
+});
+
+test('a value found sensitive leaves the label wherever it appears', () => {
+  const found = detectSecret('password: Example42 confirm: Example42');
+  assert.deepEqual(found.kinds, ['credential']);
+  assert.equal(found.label, 'confirm');
+});
+
+test('a private key in a long text still counts, with no label', () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----';
+  for (const text of [`${'x'.repeat(301)}\n${pem}`, `a\nb\nc\nd\ne\nf\n${pem}`]) {
+    assert.deepEqual(detectSecret(text), {
+      short: false,
+      kinds: ['private_key'],
+      strength: 'strong',
+      label: '',
+      fallback_kind: 'private_key',
+    });
+    assert.equal(detectMode(text).mode, 'secret');
+    assert.equal(liveSearchAllowed(text), false);
+  }
+});
+
+test('a credential keyword after a bracket stops live search', () => {
+  assert.equal(liveSearchAllowed('笔记（password: x'), false);
+  assert.equal(liveSearchAllowed('笔记（password'), true);
+});
+
+test('only a whole repository address is no email', () => {
+  assert.deepEqual(detectSecret('git@example.org: contact').kinds, ['email']);
+  assert.equal(detectMode('git@example.org: contact').mode, 'secret');
+  assert.deepEqual(detectSecret('git@example.org:owner/repo').kinds, []);
+  assert.equal(detectMode('git@example.org:owner/repo').mode, 'save');
+});
+
+test('the values the rules captured leave the label', () => {
+  for (const [text, label] of [
+    ['pwd=Example42 confirm Example42', 'confirm'],
+    ['token=Example4242 https://Example4242.org/x', ''],
+    ['https://example.org/sk-abcdefghijklmnop1234/private-report.pdf', 'example.org'],
+    ['https://node-192.0.2.1:443/x', ''],
+    ['账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan', '公司 VPN'], // a user name
+    ['https://u:pw@db.example/x', ''], // a link that is a connection string leaves no host
+    ['root Abc@12345 note Abc@12345', 'note'], // the password after an admin name
+    ['username zhangsan Abc@1234 again Abc@1234', 'again'], // the password after a user name
+    ['https://example.com/u user: zhangsan zhangsan.example', 'example.com'], // a user name beside a link
+    ['账号 ab 密码 Qw7#pLz2 table', 'table'], // a name of two letters is not taken out of words
+  ]) {
+    assert.equal(detectSecret(text ?? '').label, label, text);
+  }
+});
+
+test('a private key’s lines are no values even when a credential spans the block', () => {
+  const lines = Array.from({ length: 5 }, (_, i) => `line${String(i).padStart(4, '0')}`).join('\n');
+  const found = detectSecret(
+    `password -----BEGIN PRIVATE KEY-----\n${lines}\n-----END PRIVATE KEY----- Abc@1234 line0001 note`,
+  );
+  assert.deepEqual(found.kinds, ['private_key', 'credential']);
+  assert.equal(found.label, 'line0001 note');
+});
+
+test('every key name the key rule knows stops live search', () => {
+  for (const text of ['access_key: abc', 'secret-key=x', 'ACCESS-KEY：a'])
+    assert.equal(liveSearchAllowed(text), false, text);
 });
