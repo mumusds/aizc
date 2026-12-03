@@ -78,9 +78,12 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       }
       const secret = query === 'VPN'; // a secret is found by its label alone, and shows no snippet
       const hit = { ...HIT, title: `${HIT.title}：${query}`, ...(secret && { is_encrypted: true, snippet: '' }) };
-      const results = query.startsWith('三条') // three hits, to move through
-        ? [1, 2, 3].map((n) => ({ ...hit, resource_id: `${HIT.resource_id.slice(0, -1)}${n}`, title: `${n}` }))
-        : [hit];
+      const three = [1, 2, 3].map((n) => ({
+        ...hit,
+        resource_id: `${HIT.resource_id.slice(0, -1)}${n}`,
+        title: `${n}`,
+      }));
+      const results = query === '无结果' ? [] : query.startsWith('三条') ? three : [hit]; // 三条: three to move through
       return json(200, { query, results, answer: null, degraded_reasons: [], next_cursor: null });
     }
     throw new Error(`unexpected ${url}`);
@@ -402,10 +405,28 @@ test('Retry sends the failed search again, and its answer takes the failure’s 
   await page.type('服务出错');
   await page.press('Enter');
   assert.ok(page.alert());
+  await page.type('');
+  await page.type('服务出错');
+  assert.equal(page.alert(), null, 'cleared, the text is searched afresh: the old failure is gone');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  assert.ok(page.alert(), 'and the new one says so');
   await page.type('向量');
   assert.equal(page.alert(), null, 'a failure shows only under the text it answers');
   await page.type('/网址 服务出错');
   assert.equal(page.alert(), null, 'and only for the scope it was in');
+});
+
+test('Retry searches again in the scope that failed', async (t) => {
+  const page = await home(t);
+  await page.type('/网址 一次出错');
+  await page.press('Enter');
+  await act(async () => page.alert()?.querySelector('button')?.click());
+  await settle();
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [1, 2].map(() => ({ query: '一次出错', mode: 'keyword', scope: 'urls' })),
+  );
+  assert.equal(page.alert(), null);
 });
 
 test('an older search’s failure that comes late changes nothing: the results are the latest search’s', async (t) => {
@@ -652,4 +673,18 @@ test('the first Escape closes the results and keeps the text; the second clears 
   await page.type('数据库');
   await page.press('Enter');
   assert.deepEqual(page.titles(), [`${HIT.title}：数据库`], 'new text shows its results again');
+});
+
+test('with no results there is nothing to move through: Up and Down are the field’s, and Escape still closes', async (t) => {
+  const page = await home(t);
+  await page.type('无结果');
+  await page.press('Enter');
+  const empty = () => [...page.container.querySelectorAll('p')].some((p) => p.textContent === zh['search.empty']);
+  assert.equal(empty(), true);
+  assert.equal(await page.press('ArrowDown'), true);
+  assert.equal(await page.press('ArrowUp'), true);
+  assert.equal(page.field.getAttribute('aria-activedescendant'), null);
+  assert.equal(await page.press('Escape'), false);
+  assert.equal(empty(), false);
+  assert.equal(page.field.value, '无结果');
 });
