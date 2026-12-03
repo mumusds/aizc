@@ -7515,15 +7515,18 @@ components:
           type: string
           minLength: 1
           maxLength: 500
+          pattern: ^[^\u0000]*$
         markdown:
           type: string
           minLength: 1
           maxLength: 1500000
+          pattern: ^[^\u0000]*$
         producer:
           type:
           - string
           - 'null'
           maxLength: 200
+          pattern: ^[^\u0000]*$
         source_resource_ids:
           type: array
           items:
@@ -7614,9 +7617,21 @@ components:
           required:
           - generated_content
         then:
+          description: 生成的内容总是一篇文章（ADR-039）：不拆链接项，类型只能是 article，不带子类型。
           properties:
             source_kind:
               const: ai_generated
+            options:
+              properties:
+                link_extract:
+                  const: none
+            hints:
+              properties:
+                type_hint:
+                  const: article
+              not:
+                required:
+                - subtype
     IngestionReceipt:
       type: object
       properties:

@@ -65,6 +65,49 @@
     }
   },
   {
+    "name": "generated_with_link_extract",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "options": {
+        "link_extract": "any"
+      }
+    }
+  },
+  {
+    "name": "generated_as_a_memo",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "hints": {
+        "type_hint": "note",
+        "subtype": "memo"
+      }
+    }
+  },
+  {
+    "name": "generated_with_nul",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "x",
+        "markdown": "a\u0000b"
+      }
+    }
+  },
+  {
     "name": "search",
     "schema": "SearchRequest",
     "valid": true,
