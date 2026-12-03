@@ -45,3 +45,25 @@ ADR 背景里的尺寸来自 T037 第 3 片的分支 `agent/t037-bar`（`7505187
 | `.venv-docs/bin/python scripts/check_contract_adr.py --base origin/main` | 退出码 0，合同改动都有 ADR | `check_contract_adr.log`，`6cf895d7f125d15103445a016996b4a6fb0b2fc4bb1ab01ca2e47978f413135b` |
 
 各档日志的内容只有结论行，与 ADR-033 那次的日志逐字相同，所以哈希相同；受测提交以 `run.txt` 为准。
+
+`verify.py` 每档还写了自己的运行目录（`run_id`），里面是 `result.json`（档、开始时间、Python、通过数、失败数、跳过数、实际命令）与 pytest 的原始输出。`result.json` 不记提交；这五个运行都在 `run.txt` 那次运行之内（02:50:02 到 02:50:41，`run.txt` 记着受测提交 `4dca861` 与工作区干净），按 `run_id` 对应：
+
+| 档 | `run_id`（`reports/runtime/` 下，主工作区也存了一份） | 文件与 SHA-256 |
+|---|---|---|
+| manifest | `20261203T025002-manifest` | `result.json` `3c5879a6346f40cae4b2416d5eb8f18ee327d979189d6dead280abfdda973499` |
+| docs | `20261203T025002-docs` | `result.json` `d66f9c0ce7c5170920f5d9013bcb2b005a2bad56ff21401a399d44a7cc6c8d8a`；`pytest-docs.log` `974049d98f23dded0fda687d096c324fede199aa1d3ddbccd2d273f2d14080cd`；`junit-docs.xml` `c528e00bdac943f33167e9b83c89e5839df4175fc518a21ddaab33a818ca4752` |
+| reference | `20261203T025032-reference` | `result.json` `12f06dc63f44b5ec4b04c2e75d3434eb45d086aab923945583251656c760daf4`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982`；`junit-reference.xml` `3d318360d5e4127108ffb053ef432809c2de49b20244f17903cee0d79548636a` |
+| design | `20261203T025041-design` | `result.json` `36f7e9c90dad31baf319c5347d44abd2f0a8122863ad93d8721c6db884eb33c5`；`pytest-design.log` `2247db1478c41d68a41a284f3c03df1ff5cc2f7d33b156623a9823163c61e2bc`；`junit-design.xml` `e224e5549168e057b86cc4140a0031f9d50eec52f61b6e76568e93311ce45571` |
+| db | `20261203T025041-db` | `result.json` `afbb7cb42913d5c3ddf2e2e2372e5a2a0f6663527a307a0898d0789c42de0b3d`；`pytest-db.log` `ea8060d9e50cf6f93a20881ab972646a5c7ff287ac239adfc7ef51cac320e460`；`junit-db.xml` `8a2fca87c7dd46fe3f05e2ec2d939c45ea4f4aa0de20255dc4e8378ee50d2027` |
+
+## 第 2 轮
+
+- 审核的提交：`9c4674c...2198f52`
+- 结论：changes_requested；高 0、中 1、低 0；没有后续待办。审核意见：两页整页比对已移至 T099，2% 阈值保留，生成文档与清单一致
+- 原始结果：`reports/runtime/codex-review-20261203T025123Z-r2.lrbJzO/review.json`（主工作区也存了一份），SHA-256 `68adf40e1a0d96c9906f04b147cf731f3c8004d6ac1f9625a9597de4ca6d4dae`
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| ADR034-R2-01 | 中 | 四档的哈希只覆盖终端结论行，与 ADR-033 那次逐字相同，定位不到这次运行的原始结果 | 成立 | 补登每档的 `run_id`、`result.json`、pytest 日志与 junit 文件的哈希，并写明它们与 `run.txt` 的对应 |
+
+高、中级条数：4、1。
