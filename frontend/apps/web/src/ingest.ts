@@ -96,8 +96,9 @@ const store = {
   call: null as Call | null, // the latest, to follow items with whichever page shows
   putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
   dropBar: null as (() => void) | null, // empties the bar and what the page keeps of it (another account's)
+  current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, ReturnType<typeof setTimeout>>(),
-  reads: new Map<number, AbortController>(),
+  reads: new Map<number, { read: AbortController; session: number }>(),
 };
 
 function change(next: Receipt[]) {
@@ -111,7 +112,7 @@ function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
 function stop(id: number) {
   clearTimeout(store.timers.get(id));
   store.timers.delete(id);
-  store.reads.get(id)?.abort();
+  store.reads.get(id)?.read.abort();
   store.reads.delete(id);
 }
 function forget() {
@@ -120,8 +121,11 @@ function forget() {
 }
 /** Following stops while no one is signed in (a 401): the same user and workspace signing in again resumes it. */
 function resume() {
+  const session = store.current?.();
   for (const receipt of store.receipts) {
     const ingestion = receipt.ingestion;
+    const reading = store.reads.get(receipt.id);
+    if (reading && reading.session !== session) stop(receipt.id); // a read of an earlier session: its answer is not this one's
     const going = store.timers.has(receipt.id) || store.reads.has(receipt.id);
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     if (receipt.phase === 'saved' && ingestion && !going && !ended && Date.now() < receipt.deadline) {
@@ -131,16 +135,18 @@ function resume() {
 }
 /** Not settled: its outcome or its draft still waits for the user. */
 export const unsettled = (r: Receipt) =>
-  r.phase === 'sending' || r.phase === 'unknown' || ((r.phase === 'offline' || r.phase === 'refused') && !r.back);
+  r.phase === 'sending' || ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back);
 
 /** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
 function follow(id: number, ingestion: string, wait: number) {
+  clearTimeout(store.timers.get(id)); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
     const receipt = find(id);
     if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
     const read = new AbortController();
-    store.reads.set(id, read);
+    const mine = () => store.reads.get(id)?.read === read; // not cleared, nor stopped for an earlier session
+    store.reads.set(id, { read, session: store.current?.() ?? -1 });
     const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, receipt.deadline - Date.now()));
     const again = () => {
       const now = find(id);
@@ -155,19 +161,19 @@ function follow(id: number, ingestion: string, wait: number) {
       .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
       .then(
         (status) => {
-          if (!find(id)) return; // a late answer for a receipt cleared meanwhile
+          if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
+          store.reads.delete(id);
           update(id, () => ({ status }));
           if (!ENDED.has(status.status)) again();
         },
         (failure: unknown) => {
+          if (!mine()) return;
+          store.reads.delete(id);
           // the session ended: following stops until the same user signs in again (resume); else, ask again
           if (!(failure instanceof ApiFailure && failure.status === 401)) again();
         },
       )
-      .finally(() => {
-        clearTimeout(limit);
-        if (store.reads.get(id) === read) store.reads.delete(id);
-      });
+      .finally(() => clearTimeout(limit));
   }, wait);
   store.timers.set(id, timer);
 }
@@ -222,6 +228,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
   const { session, current, recheck } = useSession();
   const token = session.state === 'in' ? session.user.csrf_token : ''; // this page's session, as the server knows it
   store.call = call;
+  store.current = current;
   if (store.owner !== owner) {
     forget(); // another user or workspace (or none): what was kept is dropped, unsent
     store.owner = owner;
@@ -355,7 +362,10 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
             return;
           }
           if (me.csrf_token !== token) {
-            void recheck(from); // the same user, another session: this receipt is no longer retried (its draft stays)
+            // the same user, another session: this session's unknown receipts are retried no more, at once (their
+            // drafts can be put back), whether or not the page manages to catch up now
+            change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
+            void recheck(from);
             return;
           }
           const now = find(id); // as it is now, still in its day
