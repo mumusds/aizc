@@ -6,6 +6,7 @@ overwriting; a resource deleted is restored; a hash that matches another link fa
 import hashlib
 import json
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import text as sql
 
 from app import jobs, pipeline, worker
 from app.ai import policy
@@ -296,6 +298,11 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/acme/one/../../team/two", "https://github.com/acme/one/../../team/two"),
         ("https://github.com/acme/one/%2E%2e/x", "https://github.com/acme/one/%2E%2e/x"),
         ("git@forge.example:team/repo.git", None),  # git's SCP form: only a GitHub repository has an identity
+        ("git@github.com:acme/one/../../team/two.git", None),  # and only as owner/name
+        ("git@github.com:acme/one/extra.git", None),
+        ("https://faß.example/x", "https://xn--fa-hia.example/x"),  # the host as the saved address has it
+        ("https://xn--fa-hia.example/x", "https://xn--fa-hia.example/x"),
+        ("https://fass.example/x", "https://fass.example/x"),
         ("https://a.example/x\x01y", None),  # what canonical_url refuses as written has none
     ],
 )
@@ -355,3 +362,156 @@ def test_saves_whose_tags_come_in_opposite_orders_do_not_wait_on_each_other(page
     assert failures == []  # no deadlock: every save made at its first try
     assert page.rows("SELECT count(*) FROM resource_tags WHERE workspace_id = %s") == [(200,)]
     assert page.rows("SELECT count(*) FROM tags WHERE workspace_id = %s") == [(100,)]
+
+
+def _effective(live_db: LiveDatabase, page: Page) -> policy.Effective:
+    (resource,) = page.rows("SELECT id FROM resources WHERE workspace_id = %s")[0]
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=page.account.workspace_id, user_id=page.account.user_id)
+            return policy.effective_policies(conn, page.account.workspace_id, [resource])[resource]
+    finally:
+        engine.dispose()
+
+
+def _prefer(page: Page, choice: dict[str, str]) -> None:
+    with page.db.admin() as su:
+        su.execute(
+            "INSERT INTO user_settings(workspace_id, user_id, default_ai_policy) VALUES (%s, %s, %s)"
+            " ON CONFLICT (workspace_id, user_id) DO UPDATE SET default_ai_policy = EXCLUDED.default_ai_policy",
+            (page.account.workspace_id, page.account.user_id, json.dumps(choice)),
+        )
+
+
+def test_an_explicit_private_choice_stays_when_preferences_loosen(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    _prefer(page, {"project": "local_only"})
+    page.save("https://github.com/acme/private")  # inherit: local now, by the preference
+    run_jobs()
+    page.save("https://github.com/acme/private 只在本机的备注", options={"ai_policy": "local_only"})
+    run_jobs()
+    _prefer(page, {"project": "remote_allowed"})  # loosened afterwards
+    assert _effective(live_db, page) == policy.Effective("local_only", explicit=True, secret=False)
+
+
+def test_content_saved_without_a_choice_gets_no_explicit_grant_from_another_save(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    page.save("https://github.com/acme/open", options={"ai_policy": "remote_allowed"})
+    run_jobs()
+    page.save("https://github.com/acme/open 没有明确授权的备注")  # inherit: remote by default, but not explicitly
+    run_jobs()
+    effective = _effective(live_db, page)
+    assert (effective.policy, effective.explicit) == ("remote_allowed", False)  # explicit_per_resource refuses it
+    refused = policy.refusal(
+        [effective],
+        location="remote",
+        role="generation",
+        remote_content_policy="explicit_per_resource",
+        remote_providers_allowed=True,
+        workspace_enabled=True,
+        entry_enabled=True,
+    )
+    assert refused == "policy_forbids_remote"
+
+
+def test_a_save_whose_type_is_kept_stricter_makes_the_resource_so(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    page.save("https://example.org/typed")  # an article: remote by default
+    run_jobs()
+    page.save("https://example.org/typed 当作笔记", hints={"type_hint": "note"})  # a note: local by default
+    run_jobs()
+    assert _effective(live_db, page).policy == "local_only"
+
+
+def test_one_site_written_in_unicode_or_punycode_is_one_resource_and_another_site_is_not(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    for link in ("https://faß.example/x", "https://xn--fa-hia.example/x", "https://fass.example/x"):
+        page.save(link)
+    run_jobs()
+    assert sorted(page.rows("SELECT original_url FROM resources WHERE workspace_id = %s")) == [
+        ("https://fass.example/x",),
+        ("https://xn--fa-hia.example/x",),
+    ]
+
+
+def test_a_repository_and_a_longer_path_in_git_s_scp_form_stay_apart(page: Page, run_jobs: Callable[[], None]) -> None:
+    page.save("git@github.com:acme/one/../../team/two.git")
+    page.save("https://github.com/acme/one")
+    run_jobs()
+    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(2,)]
+
+
+@pytest.mark.parametrize("there_already", [False, True])
+def test_saves_of_the_same_links_in_opposite_orders_do_not_wait_on_each_other(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase, there_already: bool
+) -> None:
+    ws = page.account.workspace_id
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    failures: list[BaseException] = []
+
+    def make(ingestion: uuid.UUID, start: threading.Barrier) -> None:
+        try:
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=ws, user_id=page.account.user_id)
+                start.wait(10)
+                pipeline._make(jobs.Writes(conn), ws, ingestion)
+        except BaseException as error:  # handed to the test's own thread, which fails with it
+            failures.append(error)
+
+    try:
+        for round_ in range(5):
+            links = [f"https://example.org/batch{round_}-{n}" for n in range(6)]
+            if there_already:  # their resources made first: the saves then take the resources' rows
+                page.save(" ".join(links))
+                run_jobs()
+            pair = [page.save(" ".join(links)), page.save(" ".join(links[::-1]))]
+            start = threading.Barrier(2)
+            threads = [threading.Thread(target=make, args=(ingestion, start)) for ingestion in pair]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            for ingestion in pair:  # the receipt in the order written
+                assert [item["status"] for item in page.status(ingestion)["items"]] != []
+    finally:
+        engine.dispose()
+    assert failures == []  # no deadlock: every save made at its first try
+    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(30,)]
+    assert page.rows("SELECT count(*) FROM resource_sources WHERE workspace_id = %s") == [
+        (90 if there_already else 60,)
+    ]
+
+
+def test_a_merge_waiting_for_the_resource_is_never_dated_before_it(page: Page, live_db: LiveDatabase) -> None:
+    ws = page.account.workspace_id
+    earlier, later = page.save("https://example.org/when 早开始的"), page.save("https://example.org/when")
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    try:
+        with engine.begin() as first:
+            set_context(first, workspace_id=ws, user_id=page.account.user_id)
+            first.execute(sql("SELECT now()"))  # this transaction's time is fixed from here
+            with engine.begin() as second:  # the resource is made, later, by another save
+                set_context(second, workspace_id=ws, user_id=page.account.user_id)
+                pipeline._make(jobs.Writes(second), ws, later)
+            pipeline._make(jobs.Writes(first), ws, earlier)  # then merged into, by the transaction begun before
+    finally:
+        engine.dispose()
+    ((made, changed),) = page.rows("SELECT created_at, updated_at FROM resources WHERE workspace_id = %s")
+    assert changed >= made
+
+
+def test_a_tag_that_reads_like_a_long_tag_s_key_is_still_a_tag_of_its_own(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    long = "\ufb03" * 34  # ffi as one letter: 102 letters once NFKC writes it out
+    folded = unicodedata.normalize("NFKC", long).casefold()
+    lookalike = "\ufb03" * 11 + "\ufb00" + "~" + hashlib.sha256(folded.encode()).hexdigest()  # 100 letters folded
+    saved = page.save("https://example.org/keys", hints={"tags": [long, lookalike]})
+    run_jobs()
+    assert page.status(saved)["items"][0]["status"] == "succeeded"
+    assert page.rows("SELECT count(*) FROM resource_tags WHERE workspace_id = %s") == [(2,)]

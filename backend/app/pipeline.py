@@ -1,6 +1,7 @@
 """What the worker does with a saved input (docs/09, docs/02 section 2): in M1, the first job of an ingestion turns each
-of its items into a resource. The later stages (fetching, cleaning, metadata, tags, de-duplication) belong to the
-tasks that add them, each a stage of its own after this one (T002, T004, T006, T007, T009, T011, T060).
+of its items into a resource, one per link in a workspace (T011: a link already saved gets the save, which makes no
+resource of its own). The later stages (fetching, cleaning, metadata, tags from the text) belong to the tasks that add
+them, each a stage of its own after this one (T002, T004, T006, T007, T009, T060).
 
 An item with a link becomes a resource of the link's kind (classify_url; a type the request names first):
 - a code repository: project;
@@ -170,19 +171,24 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     capture = CAPTURE.get(str(raw.get("client")), "api" if raw.get("source_kind") == "api" else "command_bar")
     items = w.execute(
         text(
-            """SELECT id, input_url FROM ingestion_items
+            """SELECT id, ordinal, input_url FROM ingestion_items
                WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'queued' ORDER BY ordinal FOR UPDATE"""
         ),
         {"ws": ws, "id": ingestion},
     ).all()
     around = links.note_of(str(raw.get("input_text") or ""))  # once for every item (R2-03)
-    for item in items:
+    known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
+    digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
+    made: list[UUID] = []
+    # Made in one order for every save, their aliases' (T011): two saves of the same links written in other orders
+    # never wait on each other in turn. The receipt keeps the order written (ordinal); tags come after every item.
+    for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
         # Each item in a savepoint of its own: one whose data cannot be made into a resource (a value a column refuses,
         # an address no reading can take) fails on its own, with its error code, and the others are made (F01).
         # Anything else (a timeout, a lost connection) still ends the job, to be retried.
         w.execute(text("SAVEPOINT item"))
         try:
-            _make_item(w, ws, ingestion, raw, capture, item, around)
+            made.append(_make_item(w, ws, ingestion, raw, capture, item, around, known[item.id], digests[item.id]))
         except (IntegrityError, DataError, ValueError):
             w.execute(text("ROLLBACK TO SAVEPOINT item"))
             w.execute(
@@ -190,6 +196,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
                 {"code": ITEM_FAILED, "id": item.id},
             )
         w.execute(text("RELEASE SAVEPOINT item"))
+    _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
@@ -207,13 +214,20 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
 
 
 def _make_item(
-    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, around: str
-) -> None:
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    around: str,
+    known: str | None,
+    digest: str | None,
+) -> UUID:
     """One item made into its resource, its source recorded, the item marked succeeded; or, when its link's resource
-    is there already, that one given the source, the note and the tags (T011), the item marked duplicate."""
+    is there already, that one given the source and the note (T011), the item marked duplicate. Gives the resource."""
     options = raw.get("options") or {}
     made = _resource(raw, item.input_url, around)
-    known = None if item.input_url is None else identity(item.input_url)
     state = "succeeded"
     w.execute(text("SAVEPOINT made"))
     resource: UUID = w.execute(
@@ -232,8 +246,7 @@ def _make_item(
             "later": bool(options.get("read_later", False)),
         },
     ).scalar_one()
-    if known is not None:
-        digest = hashlib.sha256(known.encode()).hexdigest()
+    if known is not None and digest is not None:
         # the unique alias decides (docs/06 section 3): a save of the same link at the same time waits here for the
         # other's commit, then finds its alias taken
         claimed = w.execute(
@@ -248,7 +261,6 @@ def _make_item(
             w.execute(text("ROLLBACK TO SAVEPOINT made"))  # the resource just made goes: the link has its own
             resource, state = _merge(w, ws, known, digest, made, options), "duplicate"
     w.execute(text("RELEASE SAVEPOINT made"))
-    _tag(w, ws, resource, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
         text(
             """INSERT INTO resource_sources(workspace_id, resource_id, ingestion_id, source_url, capture_method,
@@ -269,24 +281,33 @@ def _make_item(
         text("UPDATE ingestion_items SET state = :state, resource_id = :resource WHERE id = :id"),
         {"state": state, "resource": resource, "id": item.id},
     )
+    return resource
 
 
 DOT_SEGMENT = re.compile(r"(?:\.|%2e){1,2}", re.IGNORECASE)  # "." or "..", written plainly or escaped
 NAME_ROOM = 100  # tags.normalized_name's length (database/001_initial.sql)
+DIGESTED = re.compile(rf".{{{NAME_ROOM - 65}}}~[0-9a-f]{{64}}", re.DOTALL)  # tag_key's form for a name too long
 
 
 def identity(link: str) -> str | None:
     """The URL a link's resource is known by in its workspace (docs/11 A02, A03), or None for a link without one,
     which makes a resource of its own each time. A GitHub repository is https://github.com/<owner>/<name>, lower-cased
     (its repository_id is T004's), whatever page of it the link opens; in git's SCP form only a GitHub repository has
-    one. Any other http(s) link is itself, conservatively normalised (links.canonical_url, which refuses what it cannot
-    take as written, control characters included); a path with a dot segment is not read as a repository's, since a
-    browser resolves it elsewhere."""
+    one, and only as owner/name. Any other http(s) link is itself, conservatively normalised (links.canonical_url, which
+    refuses what it cannot take as written, control characters included) after it is written as the browser opens it
+    (links.openable); a path with a dot segment is not read as a repository's, since a browser resolves it elsewhere."""
+    if any(ord(c) < 32 or ord(c) == 127 for c in link):
+        return None  # canonical_url refuses these as written (openable would escape them)
     if links.SCP.fullmatch(link):
-        repository = links.github_candidate(links.openable(link))
-        return None if repository is None else f"https://github.com/{repository}"
+        url = links.openable(link)
+        path = urlsplit(url).path.strip("/").removesuffix(".git").split("/")
+        repository = links.github_candidate(url)
+        exact = len(path) == 2 and not any(DOT_SEGMENT.fullmatch(segment) for segment in path)
+        return f"https://github.com/{repository}" if repository is not None and exact else None
     try:
-        url = links.canonical_url(link)
+        # its host as the address it is saved under has it (openable: IDNA without transitional mapping, so faß.example
+        # stays itself and is not fass.example), the rest conservatively normalised
+        url = links.canonical_url(links.openable(link))
     except ValueError:
         return None
     if not any(DOT_SEGMENT.fullmatch(segment) for segment in urlsplit(url).path.split("/")):
@@ -299,11 +320,12 @@ def identity(link: str) -> str | None:
 def _merge(
     w: jobs.Writes, ws: UUID, known: str, digest: str, made: Mapping[str, Any], options: Mapping[str, Any]
 ) -> UUID:
-    """The resource a link already has, given what this save brings (docs/02 section 3, docs/06 section 3): its note
+    """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
-    it was read; restored if deleted; the stricter of its own AI policy and this save's, so that what this save adds
-    goes no further than this save allows; its revisions up, as for any change. A hash that another link's alias holds
-    is no merge but an error (docs/06 section 8): the item fails."""
+    it was read; restored if deleted; an AI policy no looser for this save's content or the resource's (merged_policy);
+    its revisions up, as for any change; its times those of this statement, after the row's lock (now() is the
+    transaction's start, which may come before the resource was made). A hash that another link's alias holds is no
+    merge but an error (docs/06 section 8): the item fails."""
     found = w.execute(
         text("SELECT resource_id, normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash"),
         {"ws": ws, "hash": digest},
@@ -323,16 +345,15 @@ def _merge(
         ],
         {row.id, this_save},
     )
-    ours, theirs = effective[this_save].policy, effective[row.id].policy
-    stricter = ours if policy.STRICTNESS[ours] > policy.STRICTNESS[theirs] else None
+    merged = merged_policy(row.ai_policy, options.get("ai_policy", "inherit"), effective[row.id], effective[this_save])
     w.execute(
         text(
-            """UPDATE resources SET updated_at = now(), deleted_at = NULL,
+            """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
                       revision = revision + 1, user_revision = user_revision + 1,
                       library_state = CASE WHEN library_state = 'deleted' THEN 'saved' ELSE library_state END,
-                      ai_policy = COALESCE(:stricter, ai_policy),
+                      ai_policy = :merged,
                       read_later_at = CASE WHEN :later AND (read_later_at IS NULL OR read_later_done_at IS NOT NULL)
-                                           THEN now() ELSE read_later_at END,
+                                           THEN statement_timestamp() ELSE read_later_at END,
                       read_later_done_at = CASE WHEN :later THEN NULL ELSE read_later_done_at END,
                       user_note = CASE
                           WHEN :note = '' OR position(:block IN E'\\n\\n' || user_note || E'\\n\\n') > 0
@@ -344,7 +365,7 @@ def _merge(
         {
             "ws": ws,
             "id": resource,
-            "stricter": stricter,
+            "merged": merged,
             "later": bool(options.get("read_later", False)),
             "note": made["note"],
             "block": f"\n\n{made['note']}\n\n",
@@ -353,19 +374,38 @@ def _merge(
     return resource
 
 
+def merged_policy(stored: str, asked: str, old: policy.Effective, new: policy.Effective) -> str:
+    """The resource's ai_policy once a save's content joins it: no looser for either side's content, now or after a
+    preference changes. Content saved without an explicit choice gets no explicit grant from the other's (ADR-028:
+    explicit_per_resource sends remote only what a resource itself allows); an explicit private choice stays explicit;
+    both on inherit stay so unless this save's type is kept stricter now, which is then made explicit."""
+
+    def stricter(a: str, b: str) -> str:
+        return a if policy.STRICTNESS[a] >= policy.STRICTNESS[b] else b
+
+    if asked == "inherit" and stored == "inherit":
+        return new.policy if policy.STRICTNESS[new.policy] > policy.STRICTNESS[old.policy] else "inherit"
+    if asked == "inherit":
+        return "inherit" if stored == "remote_allowed" else stricter(stored, new.policy)
+    if stored == "inherit":
+        return "inherit" if asked == "remote_allowed" else stricter(asked, old.policy)
+    return stricter(stored, asked)
+
+
 def tag_key(name: str) -> str:
     """A tag's normalized name: NFKC, case folded, the spaces around it dropped. One too long for the column (NFKC and
     folding can lengthen a name the API allows) keeps its first characters and the SHA-256 of all of it: never cut so
-    that two tags become one."""
+    that two tags become one. A name that reads like such a key is written as one too, so the two kinds never meet."""
     normal = unicodedata.normalize("NFKC", name.strip()).casefold()
-    if len(normal) <= NAME_ROOM:
+    if len(normal) <= NAME_ROOM and not DIGESTED.fullmatch(normal):
         return normal
     return f"{normal[: NAME_ROOM - 65]}~{hashlib.sha256(normal.encode()).hexdigest()}"
 
 
-def _tag(w: jobs.Writes, ws: UUID, resource: UUID, names: list[str]) -> None:
-    """The request's tags on the resource, the user's: one tag per normalized name, shown as it was first written,
-    taken in the order of their normalized names so that two saves never wait on each other's tags in turn."""
+def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> None:
+    """The request's tags on its resources, the user's: one tag per normalized name, shown as it was first written,
+    taken in the order of their normalized names, after every item is made, so that two saves never wait on each
+    other's tags or aliases in turn."""
     first: dict[str, str] = {}
     for name in names:
         key = tag_key(name)
@@ -379,14 +419,15 @@ def _tag(w: jobs.Writes, ws: UUID, resource: UUID, names: list[str]) -> None:
             ),
             {"ws": ws, "name": first[key], "key": key},
         )
-        w.execute(
-            text(
-                """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
-                   SELECT :ws, :resource, id, 'user' FROM tags WHERE workspace_id = :ws AND normalized_name = :key
-                   ON CONFLICT DO NOTHING"""
-            ),
-            {"ws": ws, "resource": resource, "key": key},
-        )
+        for resource in sorted(set(resources)):
+            w.execute(
+                text(
+                    """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+                       SELECT :ws, :resource, id, 'user' FROM tags WHERE workspace_id = :ws AND normalized_name = :key
+                       ON CONFLICT DO NOTHING"""
+                ),
+                {"ws": ws, "resource": resource, "key": key},
+            )
 
 
 def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
