@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -257,6 +258,7 @@ def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made
     watcher = real(base, autocommit=True)
     making: list[SentNotAnswered] = []
     asked: list[str] = []
+    seen: list[str] = []  # what the helper saw, in order; anything else is what went wrong
 
     def first_sent_not_answered(*args: Any, **kwargs: Any) -> Any:
         connection = real(*args, **kwargs)
@@ -265,38 +267,66 @@ def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made
         making.append(SentNotAnswered(connection, asked))
         return making[0]
 
+    def until(what: str, check: Callable[[], bool]) -> bool:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if check():
+                seen.append(what)
+                return True
+            time.sleep(0.02)
+        seen.append(f"no {what}")
+        return False
+
+    def one(query: str, *params: Any) -> Any:
+        row = watcher.execute(query, params).fetchone()
+        return row[0] if row else None
+
     def let_it_finish() -> None:
-        """Once the CREATE waits at the server, the drop meanwhile waiting too: let it go, see it done, then end its
-        session, and with it the making."""
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not _waiting(watcher, "CREATE DATABASE%"):
-            time.sleep(0.02)
-        time.sleep(0.3)
-        blocker.rollback()
-        name = asked[0].removeprefix("CREATE DATABASE ")
-        while (
-            time.monotonic() < deadline
-            and not watcher.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
-        ):
-            time.sleep(0.02)
-        making[0].real.close()
+        """This CREATE waits for template1 at the server and the drop waits for this CREATE's session: then, and only
+        then, template1 goes, the database is made, and its session ends, and with it the making."""
+        try:
+            maker = making[0].real.info.backend_pid if until("a maker", lambda: bool(making and asked)) else None
+            if maker is not None:
+                until(
+                    "the CREATE waiting",
+                    lambda: one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", maker) == "Lock",
+                )
+                until(
+                    "the drop waiting for it",
+                    lambda: bool(
+                        one("SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", maker)
+                    ),
+                )
+            blocker.rollback()
+            if asked:
+                name = asked[0].removeprefix("CREATE DATABASE ")
+                until(
+                    "the database made", lambda: bool(one("SELECT count(*) FROM pg_database WHERE datname = %s", name))
+                )
+        finally:
+            if making:
+                making[0].real.close()
 
     monkeypatch.setattr(psycopg, "connect", first_sent_not_answered)
     helper = threading.Thread(target=let_it_finish, daemon=True)
     helper.start()
+    left: tuple[list[str], list[str]] | None = None
     try:
-        with pytest.raises(SystemExit), build_database(drop_within=8):
+        with pytest.raises(SystemExit), build_database(drop_within=12):
             pytest.fail("handed over")
+        helper.join(15)
+        name = asked[0].removeprefix("CREATE DATABASE ")
+        suffix = name.removeprefix("tvtest_")
+        left = _left(name, (f"tvapp_{suffix}", f"tvmig_{suffix}"))
     finally:
         helper.join(15)
         monkeypatch.undo()
         blocker.close()
         watcher.close()
-    name = asked[0].removeprefix("CREATE DATABASE ")
-    suffix = name.removeprefix("tvtest_")
-    left = _left(name, (f"tvapp_{suffix}", f"tvmig_{suffix}"))
-    with real(base, autocommit=True) as su:  # whatever this test's run left, gone
-        su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        for query in asked:  # whatever this test's run left, gone, the fixture's result taken first
+            with real(base, autocommit=True) as su:
+                su.execute(f"DROP DATABASE IF EXISTS {query.removeprefix('CREATE DATABASE ')} WITH (FORCE)")
+    assert seen == ["a maker", "the CREATE waiting", "the drop waiting for it", "the database made"], seen
     assert left == ([], [])  # the drop waited for the making, then dropped what it made
 
 
