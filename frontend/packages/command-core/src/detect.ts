@@ -321,9 +321,10 @@ export function detectSecret(text: string): Secret {
       keys.map((found) => span(found)),
     ); // what one pattern found, the next does not see
   }
-  for (const { start, end } of urls) {
-    // The link as typed: its trailing marks may belong to a value.
-    for (const value of queryKeys(outside.slice(start, end))) values.add(value);
+  for (const { start, end, url } of urls) {
+    // The link as typed and without its trailing marks: they may belong to a value (token=(v1)) or close what holds
+    // the link ([link](…?token=…)).
+    for (const value of [...queryKeys(outside.slice(start, end)), ...queryKeys(url)]) values.add(value);
     for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start), ...addresses(found[0]));
   }
   work = blanked(

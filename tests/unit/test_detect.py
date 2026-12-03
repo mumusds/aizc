@@ -258,6 +258,7 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
             "https://example.org/?api_key=Demo1234&token=(v1) note copy(v1)done",
             "example.org note copy done",
         ),  # as typed
+        ("[link](https://example.org/?token=Demo1234) copy Demo1234", "[link]( example.org copy"),  # and without its )
         ("postgres://demo:abc…@db " + "x" * 195 + " abcd along", "x" * 195),  # the cut's … completing a password
         ("postgres://reader:xy@db/ " + "a" * 196 + " xylophone", "a" * 196 + " …"),  # a cut that leaves a short value
         ("postgres://reader:xy@db/report xylophone https://xy.example/", "xylophone"),  # in a host's name, not words

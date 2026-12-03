@@ -270,8 +270,10 @@ def detect_secret(text: str) -> Secret:
             hit("api_key", *found.span(), found.group(found.lastindex or 0))
         work = _blanked(work, [found.span() for found in keys])  # what one pattern found, the next does not see
 
-    for start, end, _url in urls:
-        values.update(_query_keys(outside[start:end]))  # the link as typed: its trailing marks may belong to a value
+    for start, end, url in urls:
+        # The link as typed and without its trailing marks: they may belong to a value (token=(v1)) or close what holds
+        # the link ([link](…?token=…)).
+        values.update(_query_keys(outside[start:end]), _query_keys(url))
         for found in _IP_RE.finditer(work[start:end]):
             hit("ip", start + found.start(), start + found.end(), *_addresses(found.group()))
     work = _blanked(work, [(start, end) for start, end, _url in urls])
