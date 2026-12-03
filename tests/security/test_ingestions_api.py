@@ -347,3 +347,15 @@ def test_the_first_job_run_again_makes_nothing_more(
     finally:
         engine.dispose()
     assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(1,)]
+
+
+def test_a_cancelled_ingestion_makes_nothing_when_its_job_runs(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    """Cancelled before its first job ran (cancelIngestion is another task's; here the row says so): the job leaves
+    it as it is."""
+    receipt = saver.save(REPO)
+    with saver.db.admin() as su:
+        su.execute("UPDATE ingestions SET state = 'cancelled' WHERE id = %s", (receipt["ingestion_id"],))
+    run_jobs()
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["queued"])
+    assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
