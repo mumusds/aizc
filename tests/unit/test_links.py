@@ -84,6 +84,7 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("HTTPS://GitHub.com/Owner/Repo 看", ["HTTPS://GitHub.com/Owner/Repo"], "看"),  # the scheme in capitals
         ("请存\u201chttps://github.com/o/r\u201d吧", ["https://github.com/o/r"], "请存\u201c\u201d吧"),  # curly quotes
         ("    缩进\nhttps://e.org", ["https://e.org"], "    缩进"),  # the line break before a closing link goes
+        ("段落\n\nhttps://e.org", ["https://e.org"], "段落\n"),  # only that one: the blank line above stays
         ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
     ],
 )
