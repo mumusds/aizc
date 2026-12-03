@@ -765,7 +765,12 @@ test('Enter on a slash word no command matches searches the text and closes the 
 });
 
 test('preferences answered in another shape than the contract’s leave the defaults: an email is not searched', async (t) => {
-  for (const body of [{ auto_encrypt_weak: null, short_text_enter: 'search' }, null, { short_text_enter: 'memo' }]) {
+  for (const body of [
+    { auto_encrypt_weak: null, short_text_enter: 'search' },
+    null,
+    { short_text_enter: 'memo' },
+    { auto_encrypt_weak: 'prompt', short_text_enter: 'later' }, // one field right is not enough
+  ]) {
     const page = await home(t, {}, { preferencesBody: body });
     await page.type('name@example.com');
     assert.equal(page.label(), zh['command.mode.secret'], JSON.stringify(body));
