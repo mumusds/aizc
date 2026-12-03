@@ -239,16 +239,16 @@ def create_ingestion(
 # Each item's type, subtype and title are its resource's once made; before, the worker's own (ADR-037), worked out from
 # the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
 # the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
-# read without its Markdown or its input text.
+# read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it).
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
            jsonb_build_object(
                'hints', g.raw_payload->'hints', 'options', g.raw_payload->'options',
-               'generated_content', CASE WHEN g.raw_payload->'generated_content' IS NOT NULL THEN
-                   jsonb_build_object('title', g.raw_payload->'generated_content'->'title')
+               'generated_content', CASE WHEN g.raw_payload ? 'generated_content' THEN
+                   jsonb_build_object('title', g.raw_payload #> '{generated_content,title}')
                END) AS asked,
-           CASE WHEN :titles AND g.raw_payload->'generated_content' IS NULL
+           CASE WHEN :titles AND NOT g.raw_payload ? 'generated_content'
                      AND EXISTS (SELECT 1 FROM ingestion_items t
                                  WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
                                    AND t.resource_id IS NULL AND t.input_url IS NULL)

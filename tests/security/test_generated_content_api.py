@@ -24,8 +24,10 @@ from sqlalchemy import text as sql
 from test_ingestions_api import PATH, SEARCH, Saver
 
 from app import idempotency, links, pipeline, worker
+from app.api import ingestions
 from app.api.ingestions import READ_STATUS
 from app.db import create_db_engine, set_context
+from app.errors import ApiError
 
 TITLE = "内存设计笔记"
 MARKDOWN = "# 内存设计\n\n整理自两篇收藏：分层缓存与写回。"
@@ -450,14 +452,46 @@ def test_the_request_that_waited_for_the_key_replays_the_winner_s_receipt_after_
     assert saver.rows("SELECT id::text FROM jobs WHERE ingestion_id = %s", won["ingestion_id"]) == [(won["job_id"],)]
 
 
-def test_when_the_winner_rolls_back_the_request_that_waited_checks_for_itself(saver: Saver, live_app: FastAPI) -> None:
+def test_when_the_winner_rolls_back_the_request_that_waited_checks_for_itself(
+    saver: Saver, live_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-039: the request holding the key finds a cited resource that is not the workspace's and rolls back whole;
+    the one that waited on its key then creates for itself and checks the resources as they are by then. Here the
+    resource is saved into the workspace between the two checks: the first is refused, the second accepted."""
+    cited = str(uuid.uuid4())
     second = Saver(browser(live_app), "", saver.account, saver.db, saver.contract)
     second.csrf = sign_in(second.page, saver.account)
-    requests = _race(saver, second, article(str(uuid.uuid4())), "rolled-back")
-    for request in requests:
-        error = refused(saver, request.finish())
-        assert (error["code"], error["details"]) == ("invalid_request", {"fields": CITED})
-    assert saver.counts() == (0, 0, 0)
+    checks: list[bool] = []
+    real = ingestions._cited
+
+    def checked(conn: Any, ws: uuid.UUID, sources: list[uuid.UUID]) -> None:
+        try:
+            real(conn, ws, sources)
+        except ApiError:
+            checks.append(False)
+            if len(checks) == 1:  # refused, not yet rolled back: the other is still waiting on this one's key
+                saver.rows(
+                    """INSERT INTO resources(id, workspace_id, type, title, source_kind)
+                       VALUES (%s, %s, 'article', '来源', 'manual') RETURNING id""",
+                    cited,
+                    ws,
+                )
+            raise
+        checks.append(True)
+
+    monkeypatch.setattr(ingestions, "_cited", checked)
+    responses = [request.finish() for request in _race(saver, second, article(cited), "rolled-back")]
+    assert sorted(response.status_code for response in responses) == [202, 422]
+    assert checks == [False, True]  # each checked for itself, the second after the first rolled back
+    (lost,) = [response for response in responses if response.status_code == 422]
+    error = refused(saver, lost)
+    assert (error["code"], error["details"]) == ("invalid_request", {"fields": CITED})
+    (won,) = [response for response in responses if response.status_code == 202]
+    receipt = accepted(saver, won)
+    assert saver.counts() == (1, 1, 1)
+    assert saver.rows("SELECT id::text FROM ingestions WHERE workspace_id = %s", saver.account.workspace_id) == [
+        (receipt["ingestion_id"],)
+    ]
 
 
 # ---------------------------------------------------------------- the worker and a permanent deletion
