@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -254,8 +254,17 @@ def test_concurrent_requests_with_one_key_make_one_ingestion_and_one_first_job(s
     assert sorted(r.status_code for r in split) == [202, 409]
     (won,) = [r for r in split if r.status_code == 202]
     (lost,) = [r for r in split if r.status_code == 409]
-    stored = saver.rows("SELECT raw_payload->>'input_text' FROM ingestions WHERE id = %s", won.json()["ingestion_id"])
-    assert stored == [(json.loads(won.request.content)["input_text"],)]
+    sent = json.loads(won.request.content)
+    normalised = schemas.IngestionRequest.model_validate(sent).model_dump(mode="json")
+    expected = hashlib.sha256(
+        json.dumps(normalised, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    stored = saver.rows(
+        "SELECT raw_payload->>'input_text', payload_hash FROM ingestions WHERE id = %s", won.json()["ingestion_id"]
+    )
+    assert stored == [(sent["input_text"], expected)]  # the winner's text and its whole body's hash (R8-05)
+    first_jobs = saver.rows("SELECT id::text FROM jobs WHERE ingestion_id = %s", won.json()["ingestion_id"])
+    assert first_jobs == [(won.json()["job_id"],)]  # the receipt's job is that ingestion's one first job
     assert saver.counts() == (2, 2, 2)
     assert saver.post(json.loads(won.request.content), "split-key").json() == won.json()
     assert saver.post(json.loads(lost.request.content), "split-key").status_code == 409
@@ -821,6 +830,7 @@ def test_a_retried_or_cancelled_first_job_shows_before_the_worker_runs(saver: Sa
         ),
         ("https://co\u00adoperate.example/x", "https://cooperate.example/x"),  # a soft hyphen goes (R6-03)
         ("https://bü%63her.example/x", "https://xn--bcher-kva.example/x"),  # the host's escapes read first (R7-01)
+        ("https://docs.example%2Farchive/item", "https://docs.example%2Farchive/item"),  # no other address (R8-02)
         ("https://example.com/@alice\u3002另见", "https://example.com/@alice"),  # "@" in a path (R7-03)
         (
             '[影片](https://zh.wikipedia.org/wiki/阿凡达（电影） "标题")',  # a target before a title (R7-04)
@@ -924,6 +934,12 @@ def test_a_note_named_by_the_request_without_a_subtype_is_a_snippet(
         ("https://gitee\uff0ecom/group/project", "https://gitee.com/group/project", ("project", None)),
         ("https://www\u3002youtube\u3002com/watch?v=abc", "https://www.youtube.com/watch?v=abc", ("website", "video")),
         ("https://\u1d4dithub.com/o/r", "https://github.com/o/r", ("project", None)),  # R7-05
+        (
+            "[https://github.com/owner/repo](https://github.com/owner/repo)",  # one item, the target (R8-01)
+            "https://github.com/owner/repo",
+            ("project", None),
+        ),
+        ("https://www.youtube.com./watch?v=abc", "https://www.youtube.com./watch?v=abc", ("website", "video")),  # R8-03
     ],
 )
 def test_a_link_s_type_is_read_from_the_host_it_is_saved_with(
@@ -937,3 +953,93 @@ def test_a_link_s_type_is_read_from_the_host_it_is_saved_with(
     assert saver.rows("SELECT original_url, type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [
         (stored, *kind)
     ]
+
+
+def test_a_last_lease_reaped_while_the_worker_writes_back_ends_one_way_without_a_deadlock(
+    saver: Saver, live_db: LiveDatabase
+) -> None:
+    """The worker holds the ingestion's rows, writing back, when its last lease runs out and the reaper comes: the
+    reaper waits for those rows before it takes the job's, the order the worker takes them in, so the worker loses its
+    lease and the reaper fails the job, with no deadlock for the database to break (R8-04)."""
+    receipt = saver.save(REPO)
+    ws, ingestion = saver.account.workspace_id, uuid.UUID(receipt["ingestion_id"])
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (receipt["job_id"],))
+    engine = create_db_engine(live_db.app_url, pool_size=3)
+    try:
+        claimed = jobs.claim(engine, ws, [pipeline.INGEST], lease=timedelta(seconds=1))
+        assert claimed is not None
+        writing, reaping = threading.Event(), threading.Event()
+        outcomes: list[object] = []
+
+        def write(w: jobs.Writes) -> None:
+            pipeline._make(w, ws, ingestion)  # the ingestion's and its items' rows, held until the end
+            writing.set()
+            assert reaping.wait(10)
+            time.sleep(0.5)  # the reaper is waiting now, on these rows
+
+        def work() -> None:
+            try:
+                jobs.complete(engine, claimed, write)
+                outcomes.append("completed")
+            except jobs.LeaseLost:
+                outcomes.append("lease lost")
+            except Exception as failure:  # a deadlock, say: recorded, and the assertion below fails on it
+                outcomes.append(failure)
+
+        def reap() -> None:
+            try:
+                outcomes.append(jobs.reap(engine, ws))
+            except Exception as failure:  # as above
+                outcomes.append(failure)
+
+        worker_thread = threading.Thread(target=work)
+        worker_thread.start()
+        assert writing.wait(10)
+        time.sleep(max(0.0, (claimed.lease_expires_at - datetime.now(UTC)).total_seconds()) + 0.2)
+        reaper_thread = threading.Thread(target=reap)
+        reaper_thread.start()
+        reaping.set()
+        worker_thread.join(20)
+        reaper_thread.join(20)
+    finally:
+        engine.dispose()
+    assert sorted(map(str, outcomes)) == sorted(["lease lost", str([claimed.id])])
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "failed",
+        [("failed", ["lease_expired"])],
+    )
+    assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", ws) == [(0,)]
+
+
+def test_a_last_lease_cancelled_while_it_is_reaped_leaves_no_failure_behind(
+    saver: Saver, live_db: LiveDatabase
+) -> None:
+    """The job changed while the reaper wrote its record (an administrator cancelled it): the job is not failed, and
+    the record goes with it (R8-04)."""
+    receipt = saver.save(REPO)
+    ws = saver.account.workspace_id
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (receipt["job_id"],))
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    try:
+        claimed = jobs.claim(engine, ws, [pipeline.INGEST], lease=timedelta(milliseconds=1))
+        assert claimed is not None
+        time.sleep(0.05)
+        taken: list[list[uuid.UUID]] = []
+        with saver.db.admin() as holder:
+            holder.autocommit = False
+            holder.execute("UPDATE jobs SET state = 'cancelled' WHERE id = %s", (receipt["job_id"],))
+            reaper = threading.Thread(target=lambda: taken.append(jobs.reap(engine, ws)))
+            reaper.start()
+            time.sleep(0.5)  # the reaper has written its record and waits for the job's row
+            holder.commit()
+        reaper.join(20)
+    finally:
+        engine.dispose()
+    assert taken == [[]]
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("accepted",)]
+    assert saver.rows(
+        "SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", receipt["ingestion_id"]
+    ) == [("queued", None)]

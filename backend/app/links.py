@@ -104,7 +104,8 @@ def classify_url(url: str) -> Kind:
         hostname, path = parts.hostname or "", parts.path or "/"
     except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
         return "article"
-    host = _host(hostname) or hostname.lower()  # the host the link is saved with (openable), as a browser reads it
+    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03)
+    host = (_host(hostname) or hostname.lower()).rstrip(".")
     if github_candidate(openable(url)):  # its host as saved, its other checks as they are (R7-05)
         return "project"
     if host in ("gitee.com", "gitlab.com"):
@@ -143,7 +144,8 @@ SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
 TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
 CLOSERS = {")": "(", "]": "[", "}": "{"}  # a closer ends a link only when the link does not open it
-QUOTES = {"(": ")", "'": "'"}  # a mark just before a link that the same link closes: a Markdown target, a quote
+# A mark just before a link that the same link closes: a parenthesis, a quote, a Markdown link's label "[https://..."
+QUOTES = {"(": ")", "'": "'", "[": "]"}
 
 
 def _target_end(text: str, scan_from: int) -> tuple[int | None, int]:
@@ -187,7 +189,8 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
         stop = HARD_STOP.search(text, scan_from)
         if stop is not None and stop.group() == ">":
             return stop.start(), plain_from
-    closing = QUOTES.get(text[start - 1]) if start else None
+    opener = text[start - 1] if start else ""
+    closing = QUOTES.get(opener)
     depth, end = 0, scan_from
     authority = in_host = True  # in the authority, and in its host (not past a colon: a port or a password)
     host_goes_on = -1  # the host is read up to here, full stops and all, once for all of them (linear: R7-02)
@@ -207,7 +210,7 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
             in_host = False
         elif c == "@":
             in_host = authority  # the host after the user information
-        if closing == ")" and c == "(":
+        if c == opener and closing != opener:  # one it opens itself: a parenthesis, a bracket (an IPv6 host)
             depth += 1
         elif c == closing:
             if depth == 0:
@@ -236,6 +239,9 @@ def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int
             end = path.end() if path else found.start()
         else:
             end, plain_from = _end(input_text, found.start(), found.end(), plain_from)
+            if found.start() and input_text[found.start() - 1] == "[" and input_text.startswith("](", end):
+                at = max(end, found.end())  # a Markdown link's label that is a link: its target is the link (R8-01)
+                continue
         if end > found.end():  # something after the scheme (or git@host:)
             spans.append((found.start(), end))
             if limit is not None and len(spans) > limit:
@@ -288,6 +294,10 @@ URI_SAFE = "!$&'()*+,;=:@/?-._~%"
 BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
+# What no host holds once decoded (the URL standard's forbidden domain code points, besides the controls)
+FORBIDDEN_HOST = frozenset(" #%/:<>?@[\\]^|\x7f")
+
+
 def _host(host: str) -> str | None:
     """A host as a browser reaches it (the URL standard's domain to ASCII): mapped by UTS #46, non-transitionally and
     without STD3's rules (case folded, compatibility forms made plain, every dot UTS #46 reads as one a full stop, what
@@ -298,6 +308,8 @@ def _host(host: str) -> str | None:
         # U+FFFD, which UTS #46 refuses, so they are no host
         mapped = idna.uts46_remap(unquote(host), std3_rules=False)  # non-transitional, as idna has it
     except idna.IDNAError:
+        return None
+    if any(c in FORBIDDEN_HOST or c < " " for c in mapped):  # "/" or "@" decoded: no host, and no other (R8-02)
         return None
     labels = []
     for label in mapped.split("."):

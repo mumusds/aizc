@@ -133,6 +133,14 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ),
         ("[a](https://e.org/x\u3002y 'z')", ["https://e.org/x\u3002y"], "[a]( 'z')"),
         ('[a](https://e.org/x(y\u3002z "t")', ["https://e.org/x(y"], '[a](\u3002z "t")'),  # left open: plain
+        # a Markdown link's label that is a link: the target is the one link (R8-01); in brackets, a link ends at "]"
+        (
+            "[https://github.com/owner/repo](https://github.com/owner/repo)",
+            ["https://github.com/owner/repo"],
+            "[https://github.com/owner/repo]()",
+        ),
+        ("见 [链接 https://a.com] 好", ["https://a.com"], "见 [链接 ] 好"),
+        ("[http://[::1]/x] y", ["http://[::1]/x"], "[] y"),  # a bracket it opens itself stays
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
@@ -206,6 +214,8 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ("https://bü%63her.example/", "https://xn--bcher-kva.example/"),  # a host's escapes read first (R7-01)
         ("https://e%78ample.com/", "https://example.com/"),
         ("https://b%ff.example/", "https://b%ff.example/"),  # bytes that are no UTF-8: no host, kept as written
+        ("https://docs.example%2Farchive/item", "https://docs.example%2Farchive/item"),  # "/" decoded: no host (R8-02)
+        ("https://a%40b.example/x", "https://a%40b.example/x"),
         ("https://\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com/", "https://example.com/"),  # full-width, NFKC
         ("https://e.org/s?tag[]=1", "https://e.org/s?tag%5B%5D=1"),
         ("https://e.org/100%", "https://e.org/100%25"),  # a lone % escaped
@@ -239,6 +249,8 @@ def test_counting_links_stops_one_past_the_limit() -> None:
         ("https://\u1d4dithub.com/o/r", "project"),  # a modifier letter g: github.com once mapped (R7-05)
         ("https://www\u3002youtube\u3002com/watch?v=abc", "video"),
         ("https://bü%63her.example/", "website"),
+        ("https://www.youtube.com./watch?v=abc", "video"),  # the DNS root's dot (R8-03)
+        ("https://gitlab.com./group/project", "project"),
     ],
 )
 def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) -> None:

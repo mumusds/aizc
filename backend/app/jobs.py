@@ -296,18 +296,33 @@ FROM candidate c WHERE j.id = c.id
 RETURNING j.id, j.workspace_id, j.type, j.payload, j.attempt, j.max_attempts, j.lease_token, j.lease_expires_at
 """)
 
+# A lease that ran out with attempts left: the job waits to be retried. One that was the last: see reap.
 REAP = text("""
 WITH expired AS (
   SELECT id FROM jobs
   WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
+    AND attempt < max_attempts
   FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs j
-SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed' END,
-    next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+SET state = 'retry_wait', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
     error_code = :code, updated_at = clock_timestamp()
 FROM expired e WHERE j.id = e.id
-RETURNING j.id, j.state, j.type, j.payload
+RETURNING j.id
+""")
+
+EXPIRED_FOR_GOOD = text("""
+SELECT id, type, payload, lease_token FROM jobs
+WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
+  AND attempt >= max_attempts
+""")
+
+FAIL_EXPIRED = text("""
+UPDATE jobs SET state = 'failed', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+    error_code = :code, updated_at = clock_timestamp()
+WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
+  AND lease_expires_at <= clock_timestamp()
+RETURNING id
 """)
 
 # The id of the current transaction (assigned now if it has none): a write-back that commits or rolls back by statement
@@ -383,14 +398,28 @@ def claim(engine: Engine, workspace_id: UUID, types: Collection[str], *, lease: 
 
 
 def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
-    """End the leases that have passed in one workspace; returns the jobs taken back."""
+    """End the leases that have passed in one workspace; returns the jobs taken back.
+
+    A job with attempts left waits to be retried. A job whose last lease ran out fails for good, each in a transaction
+    of its own: its type's record first, then the job's row, locked and checked again (still running on that lease),
+    which is the order a worker's write-back takes (the type's rows, then the job's). A write-back still running when
+    the lease ran out and the reaping wait on each other one way only, never in a circle (R8-04); the one that loses
+    the check leaves nothing behind.
+    """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
-        taken = conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).all()
-        for row in taken:
-            if row.state == "failed":
-                _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
-        return [row.id for row in taken]
+        taken: list[UUID] = list(conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).scalars())
+        last = conn.execute(EXPIRED_FOR_GOOD, {"ws": workspace_id}).all()
+    for row in last:
+        with engine.connect() as conn, conn.begin() as transaction:
+            _scope(conn, workspace_id)
+            _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
+            params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
+            if conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is None:
+                transaction.rollback()  # finished, renewed or reaped meanwhile: its record goes too
+                continue
+        taken.append(row.id)
+    return taken
 
 
 def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: Mapping[str, Any], code: str) -> None:
