@@ -2,10 +2,10 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T038",
+  "current_task": "T037",
   "status": "in_progress",
-  "last_verified_commit": "93b78b9eff1fb2d832fb6042485e7a7ca76dbe6d",
-  "iteration": 3,
+  "last_verified_commit": "6f3621c99409b520b31d60f8bb5ee54e15fdb963",
+  "iteration": 4,
   "completed_tasks": [
     "T000",
     "T018",
@@ -13,16 +13,17 @@
     "T020",
     "T025",
     "T032",
+    "T038",
     "T054",
     "T061",
     "T062"
   ],
   "blockers": [
     {
-      "task": "T061",
-      "reason": "PR #35（ADR-032 的文案键，合同）与 #37（G4 与 CI 的 e2e 作业，护栏）由人合并；#36（第 1 片）、#38（第 2 片）与第 3 片的 PR 是产品 PR，等它们进 main 以后由代理按 merge-pr 依次合并（#36 → #38 → 第 3 片）。",
-      "needs": "人合并 #35 与 #37"
+      "task": "T061、T038",
+      "reason": "合同与护栏 PR 由人合并：#35（ADR-032，T061 的文案键）、#37（G4 与 CI 的 e2e 作业）、#40（ADR-033，命令菜单的按键名）。产品 PR #36、#38、#39（T061）与 #41（T038 第 1 片）及 T038 第 2 片，等它们进 main 以后由代理按 merge-pr 依次合并（每次先把 main 合进来、重跑门禁）。",
+      "needs": "人合并 #35、#37、#40"
     }
   ],
-  "next_action": "T061 四片审核结束（第 3 片在复核第 5 次后停审，已知限制见 reports/evidence/T061/review-signin.md），证据在 reports/evidence/T061/README.md。等人合并 #35、#37 以后，代理依次合并 #36、#38 与第 3 片（每次先把 main 合进来、重跑门禁）。同时做 T038（斜杠命令注册表与别名），分支叠在第 3 片上。之后按依赖做 T037、T029、T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
+  "next_action": "T061、T038 审核结束，证据在 reports/evidence/T061/、reports/evidence/T038/。等人合并 #35、#37、#40 以后，代理依次合并 #36 → #38 → #39 → #41 → T038 第 2 片。同时做 T037（命令栏与模式自动识别），分支叠在 T038 第 2 片上。之后按依赖做 T029、T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
 }
