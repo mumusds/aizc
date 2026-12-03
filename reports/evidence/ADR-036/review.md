@@ -122,7 +122,7 @@ ADR-036 第 3 条把这一点写明，并请人在合并时确认：T029 的验�
 ## 变异检查与测试
 
 - **最小实现的变异检查。** 请求模型的密钥字符规则、密钥长度、价格的四位小数三处，各改坏一次，都被用例抓到。
-  - 日志：`reports/runtime/adr036-mutants/mutants.log`；规格与执行脚本在同目录。
+  - 日志：`reports/runtime/adr036-mutants/mutants.log`，SHA-256 `db54d59d163ecce45fc4979abfb3bda9ee015832ab512b6eda6b95cd11f82d55`，受测提交 `2b47a39`；规格与执行脚本在同目录。
 - **整个 Python 测试套件。** 第 3 轮修改以后跑过一次，741 个用例通过。之后各轮又跑了相关的设置、出口、合同与最后一跳用例，全部通过。最终提交上的门禁结果见 PR 描述。
 - **规格校验。** 每轮修改以后都跑了 docs、reference、design 三档，以及 `gen_docs.py --check`；表结构改动以后跑了 db 档。全部 PASS。
 
