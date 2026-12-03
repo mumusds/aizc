@@ -1170,3 +1170,12 @@ def test_an_entry_s_version_changes_with_its_model_or_prices_and_not_with_its_na
         version_after(role="embedding"),  # another path and other replies (R3-01)
     }
     assert entry["version"] not in changed and len(changed) == 5
+
+
+@pytest.mark.parametrize("key", ["demo\n", "demo key", "demo-雪", "k" * 4097])
+def test_an_api_key_that_cannot_go_into_an_authorization_header_is_refused(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract, key: str
+) -> None:
+    """ADR-036: visible ASCII only, a final line feed included; the field is named whatever T029 does with keys."""
+    page, csrf = signed_in(ai_app, make_account())
+    assert refused(put(page, csrf, settings([REMOTE | {"api_key": key}])), contract) == ["body.providers.0.api_key"]

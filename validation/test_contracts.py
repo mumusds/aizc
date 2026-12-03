@@ -148,6 +148,12 @@ def test_enums_match_between_contracts():
     # ADR-036：模型密钥至多 4096 个字符、只写；价格是 0 到 10,000 的数或 null；当日已花只读；探测要幂等键
     key = S['AIProviderWrite']['properties']['api_key']
     assert (key['type'], key['maxLength'], key['pattern'], key['writeOnly']) == (['string', 'null'], 4096, '^[!-~]*$', True)
+    entry = {'name': 'n', 'location': 'remote', 'role': 'generation', 'provider_type': 'openai_compatible', 'model_name': 'm', 'enabled': True}
+    v = api_validator('AIProviderWrite')
+    for ok in (None, '', 'sk-proj_ABC.123~!'):
+        assert not list(v.iter_errors(entry | {'api_key': ok})), ok
+    for bad in ('demo\n', '\n', 'demo key', 'demo-雪', 'k' * 4097):  # a regex $ alone lets a final line feed through
+        assert list(v.iter_errors(entry | {'api_key': bad})), bad
     assert 'api_key' not in S['AIProvider']['properties'] and S['AIProvider']['properties']['api_key_configured']['type'] == 'boolean'
     for name in ('AIProvider', 'AIProviderWrite'):
         for price in ('input_price', 'output_price'):
