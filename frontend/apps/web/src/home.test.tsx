@@ -68,7 +68,9 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       searches.push(request);
       const query = (body as { query: string }).query;
       await hold.search?.({ query });
-      const hit = { ...HIT, title: `${HIT.title}：${query}` };
+      if (query === '服务出错') return json(500, { error: { code: 'internal_error' } });
+      const secret = query === 'VPN'; // a secret is found by its label alone, and shows no snippet
+      const hit = { ...HIT, title: `${HIT.title}：${query}`, ...(secret && { is_encrypted: true, snippet: '' }) };
       return json(200, { query, results: [hit], answer: null, degraded_reasons: [], next_cursor: null });
     }
     throw new Error(`unexpected ${url}`);
@@ -158,16 +160,19 @@ test('Tab moves between the detected mode and search, only between save, memo an
   assert.equal(page.label(), zh['command.mode.save']);
   assert.equal(await page.press('Tab'), false);
   assert.equal(page.label(), zh['command.mode.search']);
+  assert.equal(await page.press('Tab'), false);
+  assert.equal(page.label(), zh['command.mode.save']);
   await page.type('root Abc@123');
   assert.equal(await page.press('Tab'), true, 'secret mode leaves Tab to the browser');
   assert.equal(page.label(), zh['command.mode.secret']);
-  await page.type('向量'); // leaving a switchable text drops the choice
+  await page.type('向量'); // leaving a switchable text dropped the choice of save
   assert.equal(page.label(), zh['command.mode.search']);
   assert.equal(await page.press('Tab', { shiftKey: true }), true);
 });
 
 test('Tab with short text kept as memos moves between memo and search', async (t) => {
   const page = await home(t, { short_text_enter: 'memo' });
+  assert.equal(page.label(), zh['command.mode.search'], 'an empty bar shows search, whatever short text does');
   await page.type('周三前过一遍文案');
   assert.equal(page.label(), zh['command.mode.memo']);
   await page.press('Tab');
@@ -329,4 +334,15 @@ test('while a dialog is open, / and Ctrl+K are the dialog’s', async (t) => {
   assert.notEqual(document.activeElement, page.field);
   assert.equal(page.field.value, '');
   page.container.removeAttribute('inert');
+});
+
+test('a failed search leaves no results from before, and a secret shows the secret note, not a snippet', async (t) => {
+  const page = await home(t);
+  await page.type('VPN');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), [`${HIT.title}：VPN`]);
+  assert.equal(page.container.querySelector('.row__sub')?.textContent, zh['search.secret_note']);
+  await page.type('服务出错');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), []);
 });
