@@ -195,6 +195,7 @@ export function CommandBar({
     }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
+      if (open) setClosedFor(value); // no command matched: the text is submitted as it is, and the menu closes
       onSubmit(value);
     }
   };
@@ -246,7 +247,9 @@ export function CommandBar({
             {files.map((file, index) => (
               // Two files may share a name: the place is part of the key.
               <span className="tag" key={`${index}:${file.name}`}>
-                <span id={`${filesId}-${index}`}>{file.name}</span>
+                <span id={`${filesId}-${index}`} className="tag__name" title={file.name}>
+                  {file.name}
+                </span>
                 <button
                   type="button"
                   className="tag__x"

@@ -68,8 +68,10 @@ export function App() {
   const search = useKeywordSearch();
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
-  const [active, setActive] = useState<{ key: string; index: number } | null>(null); // the result Up and Down are on
-  const [dismissed, setDismissed] = useState<string | null>(null); // the results Escape closed (until the text changes)
+  // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
+  // or failure Escape closed (the next answer shows again, even to the same text).
+  const [active, setActive] = useState<{ answer: object; index: number } | null>(null);
+  const [dismissed, setDismissed] = useState<object | null>(null);
   const { found, switchable, mode } = modeOf(typed, preferences ?? DEFAULTS, forced, files.length > 0);
 
   useEffect(() => {
@@ -146,27 +148,31 @@ export function App() {
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
-  // closes them until the text changes.
+  // closes this answer (or failure).
   const current = searchOf(typed, found.command);
-  const key = `${current.scope}:${current.query}`;
-  const answers = (asked: { query: string; scope: Scope } | null) =>
-    asked !== null && asked.query === current.query && asked.scope === current.scope;
-  const results = answers(search.found) && dismissed !== key ? (search.found?.results ?? null) : null;
-  const failed = answers(search.failed) && dismissed !== key;
-  const activeIndex = results && active?.key === key ? active.index : -1;
+  const answers = (asked: { query: string; scope: Scope } | null): asked is { query: string; scope: Scope } =>
+    asked !== null && asked.query === current.query && asked.scope === current.scope && asked !== dismissed;
+  const shown = answers(search.found) ? search.found : null;
+  const failed = answers(search.failed) ? search.failed : null;
+  const results = shown?.results ?? null;
+  const activeIndex = shown && active?.answer === shown ? active.index : -1;
   const optionOf = (index: number) => `${listId}-${index}`;
   const onListKey = (pressed: 'ArrowUp' | 'ArrowDown' | 'Escape') => {
-    if (!results && !failed) return false;
+    const open = shown ?? failed;
+    if (!open) return false;
     if (pressed === 'Escape') {
-      setDismissed(key);
+      setDismissed(open);
       return true;
     }
-    if (!results || results.length === 0) return false;
-    const step = pressed === 'ArrowDown' ? 1 : results.length - 1;
-    setActive({
-      key,
-      index: activeIndex < 0 && step !== 1 ? results.length - 1 : (activeIndex + step) % results.length,
-    });
+    if (!shown || shown.results.length === 0) return false;
+    const count = shown.results.length;
+    const index =
+      activeIndex < 0
+        ? pressed === 'ArrowDown'
+          ? 0
+          : count - 1
+        : (activeIndex + (pressed === 'ArrowDown' ? 1 : count - 1)) % count;
+    setActive({ answer: shown, index });
     return true;
   };
   const onTab = () => {

@@ -78,12 +78,15 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       }
       const secret = query === 'VPN'; // a secret is found by its label alone, and shows no snippet
       const hit = { ...HIT, title: `${HIT.title}：${query}`, ...(secret && { is_encrypted: true, snippet: '' }) };
-      const three = [1, 2, 3].map((n) => ({
-        ...hit,
-        resource_id: `${HIT.resource_id.slice(0, -1)}${n}`,
-        title: `${n}`,
-      }));
-      const results = query === '无结果' ? [] : query.startsWith('三条') ? three : [hit]; // 三条: three to move through
+      const rows = (n: number) =>
+        Array.from({ length: n }, (_, i) => ({
+          ...hit,
+          resource_id: `${HIT.resource_id.slice(0, -1)}${i + 1}`,
+          title: `${i + 1}`,
+        }));
+      // 三条: three to move through; 两条: two; 变少: three, then one when asked again; 无结果: none.
+      const count = query.startsWith('三条') ? 3 : query === '两条' ? 2 : query === '变少' ? (tries === 1 ? 3 : 1) : -1;
+      const results = query === '无结果' ? [] : count > 0 ? rows(count) : [hit];
       return json(200, { query, results, answer: null, degraded_reasons: [], next_cursor: null });
     }
     throw new Error(`unexpected ${url}`);
@@ -687,4 +690,74 @@ test('with no results there is nothing to move through: Up and Down are the fiel
   assert.equal(await page.press('Escape'), false);
   assert.equal(empty(), false);
   assert.equal(page.field.value, '无结果');
+});
+
+test('Escape closes this answer only: the same text searched again shows its new answer, or its failure', async (t) => {
+  const page = await home(t);
+  await page.type('向量');
+  await page.press('Enter');
+  await page.press('Escape');
+  assert.deepEqual(page.titles(), []);
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量`], 'searched again: shown');
+  await page.press('Escape');
+  await page.type('');
+  await page.type('向量');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量`], 'cleared and typed again: shown');
+  await page.type('服务出错');
+  await page.press('Enter');
+  await page.press('Escape');
+  assert.equal(page.alert(), null);
+  await page.press('Enter');
+  assert.ok(page.alert()?.querySelector('button'), 'failed again: said again, with Retry');
+});
+
+test('Up from none stands on the last of two results, and Down on the first', async (t) => {
+  const page = await home(t);
+  await page.type('两条');
+  await page.press('Enter');
+  const on = () => page.container.querySelector('[role="option"][aria-selected="true"] .row__title')?.textContent;
+  await page.press('ArrowUp');
+  assert.equal(on(), '2');
+  await page.press('ArrowDown');
+  assert.equal(on(), '1');
+  await page.press('Escape');
+  await page.press('Enter');
+  await page.press('ArrowDown');
+  assert.equal(on(), '1', 'Down from none: the first');
+});
+
+test('a new answer to the same text starts from none: the field never points at a row that is gone', async (t) => {
+  const page = await home(t);
+  await page.type('变少');
+  await page.press('Enter');
+  await page.press('ArrowUp');
+  assert.equal(page.container.querySelector('[aria-selected="true"] .row__title')?.textContent, '3');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), ['1']);
+  assert.equal(page.field.getAttribute('aria-activedescendant'), null);
+  assert.equal(page.container.querySelector('[aria-selected="true"]'), null);
+});
+
+test('Enter on a slash word no command matches searches the text and closes the menu: the keys are the results’', async (t) => {
+  const page = await home(t);
+  await page.type('/zzz');
+  assert.ok(page.container.querySelector('.menu__list'), 'the menu is open, with nothing in it');
+  await page.press('Enter');
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '/zzz', mode: 'keyword', scope: 'all' }],
+  );
+  assert.equal(page.container.querySelector('.menu__list'), null, 'the menu closed');
+  const list = page.container.querySelector('ul.list[role="listbox"]');
+  assert.ok(list);
+  assert.equal(page.field.getAttribute('aria-controls'), list.id);
+  assert.equal(await page.press('ArrowDown'), false);
+  assert.equal(page.field.getAttribute('aria-activedescendant'), list.querySelector('[role="option"]')?.id);
+  await page.press('Escape');
+  assert.deepEqual(page.titles(), []);
+  assert.equal(page.field.value, '/zzz');
+  await page.press('Escape');
+  assert.equal(page.field.value, '');
 });

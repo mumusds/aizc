@@ -62,6 +62,20 @@ test('search as you type asks once with the final text and finds by title alone 
   await page.waitForTimeout(QUIET_MS);
   const hnsw = { query: 'HNSW', mode: 'keyword', scope: 'all' };
   expect(searches.slice(1)).toEqual([hnsw, hnsw]); // as typed, then once for Enter
+
+  // Up and Down move through the results, the field pointing at the one they are on; Escape closes, then clears.
+  const chosen = page.locator('[role="option"][aria-selected="true"] .row__title');
+  await field.press('ArrowUp');
+  await expect(chosen).toHaveText((await titles.allTextContents())[1] ?? '');
+  await field.press('ArrowDown');
+  await expect(chosen).toHaveText((await titles.allTextContents())[0] ?? '');
+  const on = await page.locator('[role="option"][aria-selected="true"]').getAttribute('id');
+  await expect(field).toHaveAttribute('aria-activedescendant', on ?? '');
+  await field.press('Escape');
+  await expect(titles).toHaveCount(0);
+  await expect(field).toHaveValue('HNSW');
+  await field.press('Escape');
+  await expect(field).toHaveValue('');
 });
 
 test('what live search may not send is never sent, and Enter in secret mode sends nothing and keeps the text', async ({
@@ -141,7 +155,7 @@ test('/ and Ctrl+K reach the bar; text not yet submitted stays through a languag
 });
 
 test.describe('on a touch screen', () => {
-  test.use({ hasTouch: true });
+  test.use({ hasTouch: true, viewport: { width: 360, height: 740 } });
 
   test('each dropped file has a remove button a finger can hit, and it removes that file', async ({ page }) => {
     const { label } = await home(page, 'search');
@@ -167,5 +181,26 @@ test.describe('on a touch screen', () => {
     await remove.nth(0).tap();
     await expect(page.locator('.cmd__files .tag')).toHaveCount(0);
     await expect(label).toHaveText(zh('command.mode.search'));
+  });
+
+  test('a long file name is cut short: its remove button stays on the screen, and removes it', async ({ page }) => {
+    await home(page, 'search');
+    const name = `${'a-very-long-file-name-without-any-space-'.repeat(4)}.pdf`;
+    const dropped = await page.evaluateHandle((named) => {
+      const data = new DataTransfer();
+      data.items.add(new File(['x'], named, { type: 'application/pdf' }));
+      return data;
+    }, name);
+    await page.locator('.cmd').dispatchEvent('drop', { dataTransfer: dropped });
+    const remove = page.getByRole('button', { name: zh('command.attachment.remove') });
+    const box = await remove.boundingBox();
+    const bar = await page.locator('.cmd').boundingBox();
+    if (!box || !bar) throw new Error('the bar or its remove button is not laid out');
+    expect(box.x).toBeGreaterThanOrEqual(bar.x);
+    expect(Math.round(box.x + box.width)).toBeLessThanOrEqual(Math.round(Math.min(bar.x + bar.width, 360)));
+    expect(Math.round(box.width)).toBeGreaterThanOrEqual(48);
+    await expect(page.locator('.tag__name')).toHaveAttribute('title', name); // the whole name, on hover or long press
+    await remove.tap();
+    await expect(page.locator('.cmd__files .tag')).toHaveCount(0);
   });
 });
