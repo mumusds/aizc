@@ -32,18 +32,31 @@ function stateOf(item: IngestionItem, text: Text): { sub: string | null; pill: s
   }
 }
 
-function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text): ReactNode[] {
+function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolean): ReactNode[] {
   const title = firstLine(receipt.sent.input_text) || '…';
   const one = (sub: string | null, meta: ReactNode) => (
     <Row key={receipt.id} title={title} sub={sub ?? false} meta={meta} />
   );
+  // Not saved, its input not back in the bar: put back once the bar is empty (ADR-037).
+  const notSaved = (sub: string) =>
+    one(
+      sub,
+      <>
+        <Pill tone="danger">{text('receipt.not_saved')}</Pill>
+        {!receipt.back && (
+          <button type="button" className="linkish" disabled={!barEmpty} onClick={() => api.restore(receipt.id)}>
+            {text('receipt.restore')}
+          </button>
+        )}
+      </>,
+    );
   switch (receipt.phase) {
     case 'sending':
       return [one(null, <Pill busy>{text('receipt.sending')}</Pill>)];
     case 'offline':
-      return [one(text('receipt.offline'), <Pill tone="danger">{text('receipt.not_saved')}</Pill>)];
+      return [notSaved(text('receipt.offline'))];
     case 'refused':
-      return [one(text('receipt.error'), <Pill tone="danger">{text('receipt.not_saved')}</Pill>)];
+      return [notSaved(text('receipt.error'))];
     case 'unknown':
       return [
         one(
@@ -75,7 +88,7 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text): ReactNode[] {
   }
 }
 
-export function ReceiptList({ api }: { api: ReceiptsApi }) {
+export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boolean }) {
   const text = useText();
   if (api.receipts.length === 0) return null;
   return (
@@ -86,7 +99,7 @@ export function ReceiptList({ api }: { api: ReceiptsApi }) {
           {text('receipt.clear')}
         </button>
       </div>
-      <RowList>{api.receipts.flatMap((receipt) => rowsOf(receipt, api, text))}</RowList>
+      <RowList>{api.receipts.flatMap((receipt) => rowsOf(receipt, api, text, barEmpty))}</RowList>
     </section>
   );
 }

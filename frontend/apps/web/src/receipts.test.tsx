@@ -66,16 +66,20 @@ interface Sent {
  * The home page signed in. Each POST /ingestions is answered by `post` (202 with RECEIPT by default); each GET of the
  * ingestion by the next of `statuses` (the last one again when they run out).
  */
+const LIN = { id: 'u-1', workspace_id: 'w-1', username: 'lin', csrf_token: 't' };
+
 async function home(
   t: TestContext,
   {
     locale = 'zh-CN',
     post,
     statuses = [],
+    users = [LIN],
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
     statuses?: (IngestionStatus | 'fail')[];
+    users?: (typeof LIN)[]; // who is signed in first, then who signs in on each sign-in page after
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
@@ -84,7 +88,11 @@ async function home(
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
-    if (path === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale });
+    if (path === '/auth/me') return json(200, { ...users[0], locale });
+    if (path === '/auth/login') {
+      users.shift();
+      return json(200, { ...users[0], locale });
+    }
     if (path === '/settings/preferences') return json(200, { ...SAVED, locale });
     if (path === '/ingestions' && method === 'POST') {
       const headers = new Headers(init?.headers);
@@ -148,9 +156,25 @@ async function home(
       meta: row.querySelector('.row__meta')?.textContent ?? null,
     }));
   const hint = () => container.querySelector('.cmd__hint')?.textContent ?? null;
+  /** Signs in on the sign-in page the page is on (as the next of `users`). */
+  const signIn = async () => {
+    const [user, secret] = [...container.querySelectorAll('input')];
+    assert.ok(user && secret, 'the sign-in page');
+    const set = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      set(user, 'someone');
+      set(secret, 'password');
+    });
+    await act(async () => container.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+    await settle();
+  };
+  const bar = () => container.querySelector('textarea');
   const button = (name: string) =>
     [...(section()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === name) ?? null;
-  return { container, field, type, enter, wait, later, section, rows, hint, button, posts, gets };
+  return { container, field, type, enter, wait, later, section, rows, hint, button, signIn, bar, posts, gets };
 }
 
 const settle = () =>
@@ -249,19 +273,59 @@ test('offline, nothing is sent: the receipt says not saved and the input is back
   assert.equal(page.field.value, 'https://e.org/a 断网时');
 });
 
-test('a refused save puts its input back before what was typed since, and offers no retry', async (t) => {
+test('a refused save goes back only into an empty bar; with a draft there, its receipt puts it back later', async (t) => {
   let answer: (response: Response) => void = () => {};
   const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });
   await page.type('第一条\nhttps://e.org/a');
   await page.enter();
-  await page.type('接着写的');
+  await page.type('/加密 接着写的'); // a draft whose command must stay at the start of the bar
   await act(async () => answer(json(413, { error: { code: 'payload_too_large' } })));
   await settle();
-  assert.equal(page.field.value, '第一条\nhttps://e.org/a\n接着写的');
+  assert.equal(page.field.value, '/加密 接着写的', 'the draft is left as it is');
   assert.deepEqual(page.rows(), [
-    { mark: null, title: '第一条', sub: zh['receipt.error'], meta: zh['receipt.not_saved'] },
+    { mark: null, title: '第一条', sub: zh['receipt.error'], meta: zh['receipt.not_saved'] + zh['receipt.restore'] },
   ]);
-  assert.equal(page.button(zh['error.retry']), null);
+  assert.equal(page.button(zh['error.retry']), null, 'a refused payload is not sent again as it was');
+  const restore = page.button(zh['receipt.restore']);
+  assert.ok(restore?.disabled, 'not while the bar holds a draft');
+  await page.type('');
+  assert.equal(restore.disabled, false);
+  await act(async () => restore.click());
+  await settle();
+  assert.equal(page.field.value, '第一条\nhttps://e.org/a');
+  assert.equal(page.button(zh['receipt.restore']), null, 'once back in the bar');
+});
+
+test('a first try refused for its session waits in the page for the same user and workspace', async (t) => {
+  const WANG = { ...LIN, id: 'u-2', username: 'wang' };
+  let refuse = true;
+  const page = await home(t, {
+    post: () => (refuse ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
+    users: [LIN, LIN, WANG],
+  });
+  await page.type('https://e.org/a 会话过期');
+  await page.enter();
+  assert.equal(page.bar(), null, 'the sign-in page');
+  await page.signIn(); // the same user, in the same workspace
+  assert.equal(page.bar()?.value, 'https://e.org/a 会话过期', 'back in the empty bar');
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.error']],
+  );
+  assert.equal(page.posts.length, 1, 'nothing sent again by itself');
+
+  const field = page.bar();
+  assert.ok(field);
+  await act(async () => {
+    field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  await settle(); // refused again: signed out once more, and someone else signs in
+  assert.equal(page.bar(), null);
+  refuse = false;
+  await page.signIn(); // wang
+  assert.equal(page.bar()?.value, '', 'not another user’s input');
+  assert.equal(page.section(), null, 'nor its receipts');
+  assert.equal(page.posts.length, 2);
 });
 
 test('an unknown outcome keeps the input in the receipt and retries it with the same key and body', async (t) => {

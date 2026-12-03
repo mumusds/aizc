@@ -1,8 +1,11 @@
 // The command bar's saves (T001, docs/31 §5, ADR-037). Enter in save mode sends createIngestion with an Idempotency-Key
 // of its own and the bar is free at once: each save is a receipt under it, its items followed by getIngestion until
 // the ingestion ends. A save that got no 202 keeps its whole input:
-// - not sent (the browser is offline) or refused (the server will not take this payload: 400, 413, 422): it was not
-//   saved, and the input goes back into the bar, before anything typed since;
+// - not sent (the browser is offline) or refused (a first try's 4xx; a retry's 400, 413 or 422, which the same payload
+//   always gets): it was not saved. The input goes back into the bar when the bar is empty; else the receipt keeps it,
+//   to be put back once the bar is (receipt.restore): put before or after a draft, it would change what Enter does
+//   with that draft. A 401 ends the session: the receipt waits in this page's memory, and comes back when the same
+//   user signs in to the same workspace (another drops it, unsent);
 // - anything else (a server error, a connection lost after sending, no answer in time, then a retry that got none
 //   either): unknown. The receipt keeps the input and retries it with the same key and payload, which replays the first
 //   receipt if that try was written. Only in the session that sent it (another is another page) and within a day of
@@ -49,12 +52,16 @@ export interface Receipt {
   first: number; // when it was first tried (Date.now())
   phase: Phase;
   unsure: boolean; // a try of it has had an unknown outcome: only a 202 or a refusal settles it now
+  back: boolean; // a save not made whose input is back in the bar
   status: IngestionStatus | null; // getIngestion's latest answer, once saved
 }
 
 export const RECEIPTS_KEPT = 12; // the receipts the page shows, the latest first (as the prototype's)
 export const RETRY_FOR_MS = 24 * 60 * 60 * 1000;
 const REFUSED = new Set([400, 413, 422]); // the same payload is refused again: it was not, and will not be, written
+
+/** A first try refused with 401 (the session ended), waiting for the same user and workspace to sign in again. */
+let waiting: { owner: string; receipts: Receipt[] } | null = null;
 const ENDED = new Set(['completed', 'partial', 'failed', 'cancelled']);
 // getIngestion: at once, then each second for ten seconds, then every three, for ten minutes at most.
 export const POLL_FIRST_MS = 1000;
@@ -79,21 +86,36 @@ export interface Receipts {
   save: (sent: Sent) => void;
   retry: (id: number) => void;
   retryable: (receipt: Receipt) => boolean;
+  restore: (id: number) => void;
   clear: () => void;
 }
 
 /**
- * The receipts of this page. `putBack` gets an input that was not saved, to put back into the bar (before what is
- * there now, if anything).
+ * The receipts of this page, for `owner` (the user's id and workspace). `putBack` puts an input that was not saved
+ * into the bar when the bar is empty, and says whether it did.
  */
-export function useReceipts(putBack: (text: string) => void): Receipts {
+export function useReceipts(owner: string, putBack: (text: string) => boolean): Receipts {
   const call = useApi();
-  const [receipts, setReceipts] = useState<Receipt[]>([]);
-  const next = useRef(0);
+  const [receipts, setReceipts] = useState<Receipt[]>(() => {
+    const held = waiting?.owner === owner ? waiting.receipts : [];
+    waiting = null; // another user or workspace: dropped, unsent
+    return held;
+  });
+  const next = useRef(Math.max(0, ...receipts.map((r) => r.id)));
   const live = useRef(true); // the page is still here: answers after it went change nothing
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
+  const mine = useRef<Receipt[]>(receipts); // the latest, for a 401 that takes the page away
+  mine.current = receipts;
+
+  useEffect(() => {
+    // Back from a 401: the latest waiting input goes into the bar if it is empty (the others keep receipt.restore).
+    const first = mine.current.find((r) => !r.back);
+    if (first && putBackRef.current(first.sent.input_text)) {
+      setReceipts((all) => all.map((r) => (r.id === first.id ? { ...r, back: true } : r)));
+    }
+  }, []);
 
   useEffect(() => {
     live.current = true;
@@ -139,8 +161,7 @@ export function useReceipts(putBack: (text: string) => void): Receipts {
       const { id, sent, key, unsure } = receipt;
       update(id, () => ({ phase: 'sending' }));
       if (!unsure && typeof navigator !== 'undefined' && navigator.onLine === false) {
-        update(id, () => ({ phase: 'offline' }));
-        putBackRef.current(sent.input_text);
+        update(id, () => ({ phase: 'offline', back: putBackRef.current(sent.input_text) }));
         return;
       }
       call<{ ingestion_id: string }>('POST', '/ingestions', sent, { 'Idempotency-Key': key }).then(
@@ -149,19 +170,31 @@ export function useReceipts(putBack: (text: string) => void): Receipts {
           follow(id, answer.ingestion_id, Date.now(), 0);
         },
         (failure: unknown) => {
-          if (!live.current) return;
           const status = failure instanceof ApiFailure ? failure.status : -1;
+          if (status === 401 && !unsure) {
+            // the session ended before anything was written: kept for the same user and workspace (ADR-037)
+            const refused = { ...receipt, phase: 'refused' as const, back: false };
+            const others = mine.current.filter((r) => r.id !== id && r.phase === 'refused' && !r.back);
+            waiting = { owner, receipts: [refused, ...others] };
+            update(id, () => ({ phase: 'refused', back: false }));
+            return;
+          }
+          if (!live.current) return;
           const offline = status === 0 && !unsure && navigator.onLine === false; // not sent: nothing was written
-          if (offline || REFUSED.has(status)) {
-            update(id, () => ({ phase: offline ? 'offline' : 'refused', unsure: false }));
-            putBackRef.current(sent.input_text);
+          const refused = unsure ? REFUSED.has(status) : status >= 400 && status < 500;
+          if (offline || refused) {
+            update(id, () => ({
+              phase: offline ? 'offline' : 'refused',
+              unsure: false,
+              back: putBackRef.current(sent.input_text),
+            }));
           } else {
             update(id, () => ({ phase: 'unknown', unsure: true }));
           }
         },
       );
     },
-    [call, update, follow],
+    [call, update, follow, owner],
   );
 
   const save = useCallback(
@@ -174,6 +207,7 @@ export function useReceipts(putBack: (text: string) => void): Receipts {
         first: Date.now(),
         phase: 'sending',
         unsure: false,
+        back: false,
         status: null,
       };
       setReceipts((all) => [receipt, ...all].slice(0, RECEIPTS_KEPT));
@@ -193,11 +227,18 @@ export function useReceipts(putBack: (text: string) => void): Receipts {
     },
     [receipts, retryable, send],
   );
+  const restore = useCallback(
+    (id: number) => {
+      const receipt = receipts.find((r) => r.id === id);
+      if (receipt && !receipt.back && putBackRef.current(receipt.sent.input_text)) update(id, () => ({ back: true }));
+    },
+    [receipts, update],
+  );
   const clear = useCallback(() => {
     for (const timer of timers.current.values()) clearTimeout(timer);
     timers.current.clear();
     setReceipts([]);
   }, []);
 
-  return { receipts, save, retry, retryable, clear };
+  return { receipts, save, retry, retryable, restore, clear };
 }

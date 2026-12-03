@@ -8,7 +8,7 @@ import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
 import { type Scope, useKeywordSearch } from './search.ts';
-import { useApi } from './session.tsx';
+import { useApi, useSession } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -86,8 +86,18 @@ export function App() {
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
-  // An input that was not saved comes back into the bar, before anything typed since (ADR-037).
-  const receipts = useReceipts((input) => setTyped((now) => (now === '' ? input : `${input}\n${now}`)));
+  // An input that was not saved comes back into the bar only when the bar is empty (ADR-037): before or after a draft
+  // it would change what Enter does with the draft. The receipts are the signed-in user's, in their workspace.
+  const { session } = useSession();
+  const owner = session.state === 'in' ? `${session.user.id}:${session.user.workspace_id}` : '';
+  const typedNow = useRef(typed);
+  typedNow.current = typed;
+  const receipts = useReceipts(owner, (input) => {
+    if (trim(typedNow.current) !== '') return false;
+    typedNow.current = input;
+    setTyped(input);
+    return true;
+  });
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -185,7 +195,8 @@ export function App() {
     if (run.mode === 'save') {
       const sent = files.length > 0 ? null : saveOf(value, run.found.command); // attachments wait for T048
       if (sent) {
-        setTyped(''); // first: an input that is not saved comes back after this (ADR-037)
+        typedNow.current = ''; // first: an input that is not saved comes back after this (ADR-037)
+        setTyped('');
         setForced(null);
         receipts.save(sent);
       }
@@ -310,7 +321,7 @@ export function App() {
             })}
           </RowList>
         ))}
-      <ReceiptList api={receipts} />
+      <ReceiptList api={receipts} barEmpty={trim(typed) === ''} />
       <LanguageSwitcher />
       <p>
         <a

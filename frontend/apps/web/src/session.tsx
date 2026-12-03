@@ -5,6 +5,8 @@ import type { Locale } from './i18n.ts';
 
 /** The signed-in user, as currentUser and login return it (contracts/openapi.yaml, User); the fields used here. */
 export interface User {
+  id: string;
+  workspace_id: string;
   username: string;
   csrf_token: string;
   locale: Locale;
