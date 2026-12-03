@@ -491,10 +491,12 @@ def test_links_and_notes_are_looked_through_only_for_resources_the_filters_keep(
     notes are looked through for the words; the rest of the workspace is not. 2,000 linked resources with notes, 100
     of them tagged, with fresh statistics, run by the app's own role."""
     with searcher.db.admin() as su:
-        tag = su.execute(
+        made_tag = su.execute(
             "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%(ws)s, '计划', '计划') RETURNING id",
             {"ws": searcher.account.workspace_id},
-        ).fetchone()[0]
+        ).fetchone()
+        assert made_tag
+        tag = made_tag[0]
         su.execute(
             """WITH made AS (
                  INSERT INTO resources(workspace_id, type, title, source_kind, original_url, user_note)
@@ -506,7 +508,7 @@ def test_links_and_notes_are_looked_through_only_for_resources_the_filters_keep(
             {"ws": searcher.account.workspace_id, "tag": tag},
         )
         su.execute("ANALYZE resources, resource_tags, tags")
-    filters = schemas.SearchFilters(tag_ids=[str(tag)])
+    filters = schemas.SearchFilters.model_validate({"tag_ids": [str(tag)]})
     conditions, params = search_api._filters(filters)
     conditions.append(f"{search_api.linked('r.original_url')} AND r.type <> 'secret'")  # as the endpoint adds
     statement = search_api._statement("urls", "relevance", conditions, after=False)
