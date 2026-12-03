@@ -3,7 +3,14 @@
 // line of what was typed. The latest save first.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
-import { firstLine, type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi } from './ingest.ts';
+import {
+  firstLine,
+  type IngestionItem,
+  RECEIPTS_KEPT,
+  type Receipt,
+  type Receipts as ReceiptsApi,
+  unsettled,
+} from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -91,6 +98,19 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
   }
 }
 
+/**
+ * At most as many rows as the prototype keeps (twelve), the latest first: the rows of receipts not settled (their
+ * draft or their outcome waits for the user) before the others, so none of them is hidden behind settled ones; one
+ * handled makes room for the next.
+ */
+function shownRows(all: { rows: ReactNode[]; receipt: Receipt }[]): ReactNode[] {
+  const rows = all.flatMap(({ rows, receipt }) => rows.map((row) => ({ row, waits: unsettled(receipt) })));
+  const waiting = rows.filter((r) => r.waits).slice(0, RECEIPTS_KEPT);
+  const room = RECEIPTS_KEPT - waiting.length;
+  const settled = rows.filter((r) => !r.waits).slice(0, room);
+  return rows.filter((r) => waiting.includes(r) || settled.includes(r)).map(({ row }) => row);
+}
+
 export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boolean }) {
   const text = useText();
   if (api.receipts.length === 0) return null;
@@ -102,9 +122,8 @@ export function ReceiptList({ api, barEmpty }: { api: ReceiptsApi; barEmpty: boo
           {text('receipt.clear')}
         </button>
       </div>
-      {/* the latest rows, as many as the prototype keeps, however many items one save had */}
       <RowList>
-        {api.receipts.flatMap((receipt) => rowsOf(receipt, api, text, barEmpty)).slice(0, RECEIPTS_KEPT)}
+        {shownRows(api.receipts.map((receipt) => ({ rows: rowsOf(receipt, api, text, barEmpty), receipt })))}
       </RowList>
     </section>
   );

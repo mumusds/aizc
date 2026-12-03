@@ -241,6 +241,7 @@ export function useSession(): SessionApi {
 export interface CallOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  status?: number; // the one success status the operation answers (api's `expect`)
 }
 export type Call = <T>(
   method: 'GET' | 'POST' | 'PUT',
@@ -255,7 +256,7 @@ export function useApi(): Call {
     async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, options: CallOptions = {}) => {
       const from = current(); // the session the request goes in: a 401 ends that one only
       try {
-        return await api<T>(method, path, body, options.signal, options.headers);
+        return await api<T>(method, path, body, options.signal, options.headers, options.status);
       } catch (failure) {
         if (failure instanceof ApiFailure && failure.status === 401 && ended(from)) {
           throw new SessionEnded(failure.status, failure.code);
