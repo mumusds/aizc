@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T13:58:52Z",
+  "created_at": "2026-12-03T14:06:41Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14406225,
+  "total_bytes": 14407126,
   "files": [
     {
       "path": ".gitignore",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 132141,
-      "sha256": "230e22267c5ec9ae22927ca516d2bdf98a0ec27dc47fd5f4eafd6c3f753d5fa7"
+      "bytes": 132477,
+      "sha256": "574aeaa82c5577e83174191c7043c8f9d8f0a30c8bb0a511744555c0d5f83d2b"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 18803,
-      "sha256": "940e6678ad150de7ca9b875b691d5279b5543cb8b1c3fe7a2674013535d6c25f"
+      "bytes": 18881,
+      "sha256": "b391248d74dc37019cd08aa896944bb0f8ed2c1fccec479d1e5a6457b0a4da6a"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1329,8 +1329,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 77926,
-      "sha256": "7c19f03deb9b835f51f6fb0cd00615c68e9e083d1284cf4c70ffd0f7cee3cee4"
+      "bytes": 78278,
+      "sha256": "f4e22269393c69407430120b562b63c3badda83fa8167727fa0c240a2fa4234e"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 29733,
-      "sha256": "058f1f02c6733217f2f839b7a5bb22c104589241a104c82ed5aec00259ce3c68"
+      "bytes": 29868,
+      "sha256": "81387ec4ba26a2b5ba92253b750487b71dce70c3775a2fefa99ebec50825d381"
     },
     {
       "path": "validation/README.md",
