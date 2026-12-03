@@ -24,12 +24,26 @@ from app.main import create_app
 from app.security.passwords import hash_password
 
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
-ACCOUNTS = ("signin", "shell", "account", "language", "throttled", "commands")
+ACCOUNTS = ("signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo")
+# What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
+# input it was saved from alone, in each language, and the preferences each search account has (weak signals, short
+# text).
+SEARCH_SEEDS = (
+    ("向量数据库入门", None),
+    ("周会备忘", "下次试试 pgvector 的 HNSW 索引"),
+    ("Vector database primer", None),
+    ("Weekly notes", "try the HNSW index of pgvector next time"),
+)
+SEARCH_PREFERENCES = {
+    "search": ("encrypt", "search"),
+    "search_prompt": ("prompt", "search"),
+    "search_memo": ("prompt", "memo"),
+}
 ENGINES = ("chromium", "firefox", "webkit")
 
 
-def add_account(db: LiveDatabase, name: str) -> dict[str, str]:
-    username, password = f"e2e-{name}-{uuid.uuid4().hex[:6]}", secrets.token_urlsafe(18)
+def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
+    username, password = f"e2e-{engine}-{name}-{uuid.uuid4().hex[:6]}", secrets.token_urlsafe(18)
     with db.admin() as su:
         workspace = su.execute("INSERT INTO workspaces(name) VALUES (%s) RETURNING id", (username,)).fetchone()
         user = su.execute(
@@ -38,6 +52,25 @@ def add_account(db: LiveDatabase, name: str) -> dict[str, str]:
         ).fetchone()
         assert workspace and user
         su.execute("INSERT INTO memberships VALUES (%s, %s, 'owner')", (workspace[0], user[0]))
+        if name in SEARCH_PREFERENCES:
+            su.execute(
+                "INSERT INTO user_settings(workspace_id, user_id, auto_encrypt_weak, short_text_enter)"
+                " VALUES (%s, %s, %s, %s)",
+                (workspace[0], user[0], *SEARCH_PREFERENCES[name]),
+            )
+            for title, raw_input in SEARCH_SEEDS:
+                resource = su.execute(
+                    "INSERT INTO resources(workspace_id, type, subtype, title, source_kind)"
+                    " VALUES (%s, 'note', 'memo', %s, 'manual') RETURNING id",
+                    (workspace[0], title),
+                ).fetchone()
+                assert resource
+                if raw_input:
+                    su.execute(
+                        "INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)"
+                        " VALUES (%s, %s, 'command_bar', %s)",
+                        (workspace[0], resource[0], raw_input),
+                    )
     return {"username": username, "password": password}
 
 
@@ -48,7 +81,7 @@ def main() -> None:
     # found: this one turns it into SystemExit, so the database below is dropped instead of the process just dying.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with build_database() as db:
-        accounts = {f"{engine}:{name}": add_account(db, f"{engine}-{name}") for engine in ENGINES for name in ACCOUNTS}
+        accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
         # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
         handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
