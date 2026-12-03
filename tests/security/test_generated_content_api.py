@@ -318,7 +318,8 @@ def test_a_status_read_once_the_article_is_made_reads_no_part_of_its_payload(
     saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None]
 ) -> None:
     """The payload (here 1.3 million characters of Markdown, stored out of line) is read for the receipt only while
-    the article is not made: the buffers a status read touches, browser session or token, show it."""
+    the article is not made: the buffers a status read touches, browser session or token, show it, its result sent
+    as a client gets it included (SERIALIZE: a payload returned whole is read only then)."""
     body = article()
     body["generated_content"]["markdown"] = base64.b64encode(os.urandom(1_000_000)).decode()
     receipt = accepted(saver, saver.post(body))
@@ -328,11 +329,11 @@ def test_a_status_read_once_the_article_is_made_reads_no_part_of_its_payload(
         with engine.begin() as conn:
             set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
             plan = conn.execute(
-                sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + READ_STATUS),
+                sql("EXPLAIN (ANALYZE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + READ_STATUS),
                 {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": titles},
             ).scalar_one()
-        top = plan[0]["Plan"]
-        return int(top["Shared Hit Blocks"]) + int(top["Shared Read Blocks"])
+        run, sent = plan[0]["Plan"], plan[0]["Serialization"]  # planning's own catalog reads are left out
+        return sum(int(part[f"Shared {kind} Blocks"]) for part in (run, sent) for kind in ("Hit", "Read"))
 
     try:
         assert min(buffers(True), buffers(False)) > 300  # unmade: the payload is read (hints, options, the title)
