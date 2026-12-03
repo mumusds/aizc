@@ -6,10 +6,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`。
 
-- 受测提交：`0052112`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`
+- 受测提交：`cf406bb`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`
 
 | 命令 | 结果 |
 |---|---|
@@ -25,11 +25,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T114544-manifest` | `result.json` `e8eaec47a6521c1639321cc83e0e1599cfdf4e0c0d82bede898c503fc98650f4` |
-| docs | `20261203T114544-docs` | `result.json` `64fb9b107607766ea50f4eaba55475a6c6a2abd1bd59c12d4a1f619f72412c07`；`pytest-docs.log` `73c7ec214a4c9fb3245be7c129cb2480f11bcddf588a2ca62e842aa0e8b24ce7` |
-| reference | `20261203T114615-reference` | `result.json` `fb1b5acd65197c854cf6dab89d94d44b1e778751a9a29223b48fe7c43fc8d6b5`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
-| design | `20261203T114623-design` | `result.json` `4293fc4fb8c09f59053ed9ade8cdefd4ca2253d8d2e87a57cc6a2f6bb00e3603`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
-| db | `20261203T114624-db` | `result.json` `9dff5fb663a3daad4cd0fd2a53f8457347de5ba11c41c79b850bc86e5d359336`；`pytest-db.log` `27c1f6511c59b107bf1c48f45a00bd8d52b3d0c5ff1fb0da06868bb32d7f91a7` |
+| manifest | `20261203T120603-manifest` | `result.json` `258b954a5790f30e4b31cbfbfb1a449116fe854c277c535fe7bcdd6f572dcf36` |
+| docs | `20261203T120603-docs` | `result.json` `77ef9034135ce60240f8e5864e04933d913488769a5e7f72c1723215acbecfb8`；`pytest-docs.log` `74c6daad54da0a088b568261d6fd92bb31f0a03435c99f91e5bcc75d3be4f3b9` |
+| reference | `20261203T120634-reference` | `result.json` `bba2db9185bfd11a602d1e98be5c14a40d534b1417813a98b6dd860d88847a6b`；`pytest-reference.log` `02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0` |
+| design | `20261203T120642-design` | `result.json` `944b8dd277caa23be8beed95bda49512a8bcfa4fded474f3c8b15cdffd09a781`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
+| db | `20261203T120643-db` | `result.json` `ad02f36323530972786317783816ed2676aab2f02c7c0cec81aa1df41345642f`；`pytest-db.log` `2a429ccf52634828d07492b4527cc798c9487606aa5868f3a90e3f2afa63c756` |
 
 ## 第 1 轮
 
@@ -69,3 +69,17 @@
 后续待办（不在本合同的范围）：T011 对齐 `receipt.exists` 与原型的措辞（同第 1 轮）；T015、T048 接入生成内容与附件时，定这些项在资源建成前的标题与类型（现在接口拒收它们）。
 
 高、中级条数：7。
+
+## 第 3 轮
+
+- 审核的提交：`045f136...4ef84b9`
+- 结论：changes_requested；高 1、中 2、低 0；后续待办 1 条（T011 对齐 `receipt.exists`，同前两轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T114703Z-r3.rTRHqq/review.json`，SHA-256 `3ac648e654ea4751f7409fcdd1550181ccd92d4451df5ea27ff1a8892ef78ba3`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`cf406bb`） |
+|---|---|---|---|---|
+| R3-01 | 高 | 结果不明的回执换了工作区以后重试，会把原文存进另一个工作区 | 属实：唯一约束是（工作区，键），T001 的验收也要求两个工作区同一个键各自得到 202 | 重试只在提交它的账号与工作区里；身份或工作区变了，回执不再发出请求，也不再说可以重试 |
+| R3-02 | 中 | 幂等记录过期以后，原键不能保证重放原收据 | 属实：docs/07 第 2 节只保证保留期内（至少 30 天） | 重试的保证限在保留期内、从首次提交算起；页面里的回执取 24 小时，过了不再重试，由使用者核对后决定 |
+| R3-03 | 中 | OpenAPI 接受 `website/memo`、`note/video`、`null/bookmark` | 属实 | `IngestionItem` 加 `allOf` 的两个条件：memo、snippet 配 note，bookmark、video 配 website，与建表脚本一致；这三个反例与五个合法组合用 Draft 2020-12 校验过 |
+
+高、中级条数：3。
