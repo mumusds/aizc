@@ -492,12 +492,11 @@ test('preferences that do not come in time leave the defaults, and a later answe
   await page.wait(PREFERENCES_WAIT_MS - 1);
   await page.press('Enter');
   assert.equal(page.searches.length, 0, 'still waiting for them: Enter sends nothing yet');
-  await page.wait(1);
-  await page.press('Enter');
+  await page.wait(1); // the defaults now: the Enter pressed while waiting searches
   assert.deepEqual(
     page.searches.map((s) => s.body),
     [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
-    'the defaults: short text is searched, at once on Enter',
+    'the defaults: short text is searched, the Enter pressed while waiting at once',
   );
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 1, 'Enter overtook the live search');
@@ -898,4 +897,69 @@ test('removing the last file from an empty bar drops Tab’s choice too: the nex
   assert.equal(page.label(), zh['command.mode.memo']);
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 0);
+});
+
+/** Preferences held back until the test lets them come. */
+function heldBack() {
+  let answer: () => void = () => undefined;
+  const preferences = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const come = async () => {
+    await act(async () => answer());
+    await settle();
+  };
+  return { preferences, come };
+}
+
+test('Enter pressed before the preferences come searches once they have, if the text and the action are the same', async (t) => {
+  const held = heldBack();
+  const page = await home(t, {}, { preferences: held.preferences });
+  await page.type('/网址 github');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.press('Enter');
+  assert.equal(page.searches.length, 0, 'not yet');
+  await held.come();
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: 'github', mode: 'keyword', scope: 'urls' }],
+  );
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 1, 'once');
+});
+
+test('Enter pressed before the preferences come is dropped if the text changed, or the preferences make it a memo', async (t) => {
+  const changed = heldBack();
+  let page = await home(t, {}, { preferences: changed.preferences });
+  await page.type('/网址 github');
+  await page.press('Enter');
+  await page.type('/网址 gitlab');
+  await changed.come();
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0, 'the text Enter was pressed on is gone');
+  await mounted?.();
+  mounted = null;
+
+  const memo = heldBack();
+  page = await home(t, { short_text_enter: 'memo' }, { preferences: memo.preferences });
+  await page.type('周三前过一遍文案');
+  await page.press('Enter');
+  await memo.come();
+  assert.equal(page.label(), zh['command.mode.memo']);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0, 'Enter keeps a memo now: nothing is searched');
+});
+
+test('Tab pressed before the preferences come leaves only the modes they allow: memo and search', async (t) => {
+  const held = heldBack();
+  const page = await home(t, { short_text_enter: 'memo' }, { preferences: held.preferences });
+  await page.type('周三前过一遍文案');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.save'], 'by the defaults, short text is searched: Tab goes to save');
+  await held.come();
+  assert.equal(page.label(), zh['command.mode.memo'], 'save is no choice for a memo: the memo it is detected as');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.memo']);
 });

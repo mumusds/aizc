@@ -32,7 +32,10 @@ function modeOf(value: string, preferences: Preferences, forced: AutoMode | null
     shortTextEnter: preferences.short_text_enter,
   });
   const switchable = found.command === null && SWITCHES.includes(found.mode);
-  const mode = trim(value) === '' && !hasFiles ? 'search' : switchable && forced ? forced : found.mode;
+  // Tab moves between search and the detected mode (save, or memo): a choice it could not make for this text (made
+  // before the preferences came, say, which then detect it otherwise) is not taken.
+  const chosen = forced === 'search' || forced === (found.mode === 'memo' ? 'memo' : 'save') ? forced : null;
+  const mode = trim(value) === '' && !hasFiles ? 'search' : switchable && chosen ? chosen : found.mode;
   return { found, switchable, mode };
 }
 
@@ -64,6 +67,7 @@ export function App() {
   const [forced, setForced] = useState<AutoMode | null>(null); // Tab's choice, while the text stays switchable
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
+  const [waiting, setWaiting] = useState<{ value: string; mode: string } | null>(null); // Enter before preferences
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
@@ -156,11 +160,24 @@ export function App() {
     setTyped(next);
   };
   const submit = (value: string) => {
-    if (!preferences) return;
+    if (!preferences) {
+      setWaiting({ value, mode }); // done once the preferences come, if it is still what Enter does then
+      return;
+    }
     const run = modeOf(value, preferences, forced, files.length > 0);
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
+  // Enter pressed before the preferences came searches once they have, when the text is still the same and Enter
+  // searches it both by what the label said then and by the preferences now; anything else, and it is dropped.
+  const { run: searchNow } = search;
+  useEffect(() => {
+    if (!preferences || !waiting) return;
+    setWaiting(null);
+    const asked = searchOf(typed, found.command);
+    const still = waiting.value === typed && waiting.mode === 'search' && mode === 'search';
+    if (still && asked.query !== '' && !tooLong(asked.query)) searchNow(asked.query, asked.scope);
+  }, [preferences, waiting, typed, mode, found.command, searchNow]);
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not; Escape
   // closes this answer (or failure).
   const current = searchOf(typed, found.command);
