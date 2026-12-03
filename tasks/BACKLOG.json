@@ -2022,7 +2022,7 @@
     "steps": [
       "把 design/tokens.css 复制为前端的令牌源，并写一个测试比对它与 contracts/design-tokens.json。",
       "实现基础组件：命令栏、模式标签、类型标记、行式列表、标签、按钮、输入、对话框、提示条、状态栏。",
-      "建立截图比对设施（Playwright），基准图取自 design/screenshots；首页与命令菜单的比对在 T037，存入回执在 T001。",
+      "建立截图比对设施（Playwright），基准图取自 design/screenshots；存入回执区域的比对在 T001，首页、命令菜单与存入回执页三页的整页比对在 T099（ADR-034）。",
       "键盘焦点可见；尊重 prefers-reduced-motion。",
       "建立 G4 的 E2E 入口（tests/e2e 与 npm run test:e2e，ADR-020）后，第一个用例：中文与英文各走一遍应用外壳，切换语言不刷新页面（从 T054 移来）。",
       "登录页与“偏好 → 账号”（修改登录密码、退出登录），文案走 contracts/i18n；凭邀请码注册在 T055。"
