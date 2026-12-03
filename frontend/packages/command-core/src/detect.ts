@@ -286,11 +286,10 @@ export function detectSecret(text: string): Secret {
   });
   kept += base.slice(at);
   let label = stripEdges(kept.replace(LABEL_NOISE, ' ').replace(SPACES_RE, ' '));
-  if (longerThan(label, LABEL_MAX_CHARS))
-    label =
-      Array.from(label)
-        .slice(0, LABEL_MAX_CHARS - 1)
-        .join('') + '…';
+  if (longerThan(label, LABEL_MAX_CHARS)) {
+    const head = Array.from(label).slice(0, LABEL_MAX_CHARS - 1); // characters, as Python cuts
+    label = `${head.join('')}…`;
+  }
   const fallback = FALLBACK_ORDER.find((kind) => kinds.includes(kind)) ?? null;
   return { short: true, kinds, strength, label, fallback_kind: fallback };
 }
