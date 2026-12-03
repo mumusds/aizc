@@ -7723,6 +7723,16 @@ components:
           properties:
             resource_type:
               const: website
+      - if:
+          properties:
+            resource_id:
+              type: string
+          required:
+          - resource_id
+        then:
+          properties:
+            resource_type:
+              type: string
     IngestionStatus:
       type: object
       properties:
