@@ -241,6 +241,11 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("token=Example4242 https://Example4242.org/x", ""),  # a key's value inside a host name
         ("https://example.org/sk-abcdefghijklmnop1234/private-report.pdf", "example.org"),  # a key does not cut a link
         ("https://node-192.0.2.1:443/x", ""),  # an address with its port found, the host holds it without
+        ("账号 zhangsan 密码 Qw7#pLz2 公司 VPN zhangsan", "公司 VPN"),  # a user name
+        ("https://u:pw@db.example/x", ""),  # a link that is a connection string leaves no host
+        ("root Abc@12345 note Abc@12345", "note"),  # the password after an admin name
+        ("username zhangsan Abc@1234 again Abc@1234", "again"),  # the password after a user name
+        ("https://example.com/u user: zhangsan zhangsan.example", "example.com"),  # a user name beside a link
     ],
 )
 def test_the_values_the_rules_captured_leave_the_label(text: str, label: str) -> None:
