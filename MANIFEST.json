@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T21:40:21Z",
+  "created_at": "2026-12-03T21:52:00Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14427904,
+  "total_bytes": 14429592,
   "files": [
     {
       "path": ".gitignore",
@@ -74,8 +74,8 @@
     },
     {
       "path": "contracts/examples.json",
-      "bytes": 27273,
-      "sha256": "856e571ddfbd558becfccbf1bb7ec3178f2d5eb0929812f1e95bcf07699f97fe"
+      "bytes": 27440,
+      "sha256": "7115259fa4fca213608aa46fbd3f3f3f9ab4888e31b0005e07ad891efc2e381d"
     },
     {
       "path": "contracts/i18n/en.json",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 53165,
-      "sha256": "da537e8d1f15c80ca43d3358ce7b5640e7e02ffc2f0e488d99596a94d79f4a89"
+      "bytes": 53493,
+      "sha256": "3ceff9375f2f872084415a21bfa776d14d881811cfa8f41aca0d2a340114cbbf"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 142268,
-      "sha256": "b10632c90d1a80f5f5b3a07687891fd5533ef5dd2713c000932938c128753847"
+      "bytes": 142718,
+      "sha256": "7f22c341ebddf21eeae94b09d5b6a9a02a6259948e04236eee15cc9462dfc55d"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 19300,
-      "sha256": "baf879956e7329b17cb67daf48e73e728dbab9a54dc4956eacc343cc2a5eb3b9"
+      "bytes": 19387,
+      "sha256": "42448c6810882074fda37bdda95029592a96875b5fe4ed3b09b1cfc078560e50"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1329,8 +1329,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 78264,
-      "sha256": "b5a24d6344494346b85a86fc2a67cb6cc5654c54935f79978087ea60c8a081b0"
+      "bytes": 78592,
+      "sha256": "f3b93bf293beeb7da1972e28c68a136024d4d6ee02dcdfbce77482cb71df9c30"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 30019,
-      "sha256": "9225229752912167719d7ecbfe11d7271b84fdd4af335131058a5612edbda016"
+      "bytes": 30347,
+      "sha256": "85fbb5888ebd0cea5d75714a9a17e921e6fd642e24236defc4b7c8602277e621"
     },
     {
       "path": "validation/README.md",

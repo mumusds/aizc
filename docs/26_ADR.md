@@ -744,7 +744,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - 不放开时，它的生成权限不比任何来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
   - 要让生成模型处理它，由使用者在这个资源上明确改它的策略（资源的编辑接口，`updateResource`、`batchUpdateResources`，要 `resource:write`）。这是使用者对这篇文章本身的授权，与来源各自的策略独立：放开以后来源再收紧，不回头约束这篇文章；要收回，同样在文章上改。
   - 没有引用资源的生成文章，`ai_policy` 取请求的 `options.ai_policy`（默认 `inherit`），与手动存入相同。
-- 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。
+- 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。补建 M1 里已经存下的生成文章的首个正文版本归 T007，写进 R007 与 T007 的验收。
 - 两份目录各加 31 个键。30 个放在 `settings.pref.weak_encrypt.prompt` 之后，前 24 个是访问令牌一块，取原型原句的有 21 个：
   - `settings.section.tokens`：访问令牌 / Access tokens；
   - `settings.tokens.note`：给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。/ For the browser extension, the command-line tool and MCP. A token is shown once, when created.；
@@ -770,13 +770,13 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
 
 **代价。**
-- M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。那两个任务要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交。
+- M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。T007 要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交，重跑不多建版本（R007、T007 的验收）。
 - 引用了资源的生成文章默认不交给任何生成模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。放开以后，它与来源的策略各管各的，来源再收紧也不会自动收紧它。
-- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录。永久删除生成的文章（T031）时，在同一个事务里清掉那次存入记录原始载荷里的全部内容（`generated_content`、`input_text`、`hints` 的备注与标签），只留重放与读状态要用的非内容字段，同键同载荷仍得到原收据；R031 与 T031 的验收加上这一句。
+- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录。永久删除出自带 `generated_content` 的那次存入的文章（T031；那次存入只有这一项）时，在同一个事务里清掉那次存入记录原始载荷里的全部内容（`generated_content`、`input_text`、`hints` 的备注与标签），只留重放与读状态要用的非内容字段，同键同载荷仍得到原收据；没有 `generated_content` 的 `ai_generated` 存入可能有多项，照常处理，不清整批。R031 与 T031 的验收加上这一句。
 - 两份目录各多 31 个键。
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出、并引用一个来源的正例（没有被多拒）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中有一例：两个来源，worker 建文时另一个事务永久删除其中一个，结果只有一篇显式 `disabled` 的文章、原件完整、仍在的来源恰有一条关系；并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出、并引用一个来源的正例（没有被多拒：显式写出的合法字段，任何一个被禁止，这个正例都会失败）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中有一例：两个来源，worker 建文时另一个事务永久删除其中一个，结果只有一篇显式 `disabled` 的文章、原件完整、仍在的来源恰有一条关系；并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
 
-**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句，R031、T031 的验收加上生成文章的永久删除一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句，R031、T031 的验收加上生成文章的永久删除一句，R007、T007 的验收加上补建正文版本一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。

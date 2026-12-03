@@ -33,7 +33,7 @@
     }
   },
   {
-    "name": "generated_article_with_every_allowed_option",
+    "name": "generated_article_with_every_allowed_field",
     "schema": "IngestionRequest",
     "valid": true,
     "value": {
@@ -45,14 +45,16 @@
         "note": "给自己的备注",
         "tags": [
           "记忆"
-        ]
+        ],
+        "category_ids": []
       },
       "options": {
         "link_extract": "none",
         "fetch_content": true,
         "archive_policy": "clean_and_raw",
         "ai_policy": "inherit",
-        "read_later": false
+        "read_later": false,
+        "discovery_policy": "suggest"
       },
       "generated_content": {
         "title": "内存设计笔记",
@@ -61,7 +63,10 @@
         "source_resource_ids": [
           "6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f"
         ]
-      }
+      },
+      "client": "mcp",
+      "command": "document",
+      "source_url": "https://example.org/notes"
     }
   },
   {
