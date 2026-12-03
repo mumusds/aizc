@@ -105,7 +105,7 @@ def classify_url(url: str) -> Kind:
     except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
         return "article"
     host = _host(hostname) or hostname.lower()  # the host the link is saved with (openable), as a browser reads it
-    if github_candidate(url):
+    if github_candidate(openable(url)):  # its host as saved, its other checks as they are (R7-05)
         return "project"
     if host in ("gitee.com", "gitlab.com"):
         segments = [s for s in path.split("/") if s]
@@ -131,9 +131,13 @@ HARD_STOP = re.compile(f"[{re.escape(HARD_STOPS)}]")
 TARGET_MARKS = re.compile(f"[(){re.escape(HARD_STOPS)}]")  # what a Markdown target's end is looked for among
 STOPS = frozenset(HARD_STOPS + SENTENCE_MARKS)  # what a link written in a sentence never holds (an apostrophe it may)
 IDEOGRAPHIC_FULL_STOP = "\u3002"
-# After an ideographic full stop in a host: a label, then what goes on with an address (its path, query, fragment or
-# port). The full stop is then the dot between two labels, as UTS #46 reads it (R6-01); else it ends a sentence.
-HOST_GOES_ON = re.compile(f"[^/?#:@{re.escape(HARD_STOPS + SENTENCE_MARKS)}]+(?=[/?#]|:[0-9])")
+# After an ideographic full stop in a host: labels (divided by more of them), then what goes on with an address (its
+# path, query, fragment or port). Each full stop is then the dot between two labels, as UTS #46 reads it (R6-01,
+# R7-02); else the first ends a sentence.
+_LABEL = f"[^/?#:@{re.escape(HARD_STOPS + SENTENCE_MARKS)}]+"
+HOST_GOES_ON = re.compile(f"{_LABEL}(?:{IDEOGRAPHIC_FULL_STOP}{_LABEL})*(?=[/?#]|:[0-9])")
+# A Markdown link's title after its target: spaces, then a title in quotation marks, then the closing parenthesis
+TITLE = re.compile(r"""[ \t]+(?:"[^"]*"|'[^']*')[ \t]*\)""")
 GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
 SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
@@ -143,13 +147,16 @@ QUOTES = {"(": ")", "'": "'"}  # a mark just before a link that the same link cl
 
 
 def _target_end(text: str, scan_from: int) -> tuple[int | None, int]:
-    """Where a Markdown target ends: at its closing parenthesis (one it opened itself does not close it), or None when
-    a space or a quotation mark comes first; with where the search stopped."""
+    """Where a Markdown target ends: at its closing parenthesis (one it opened itself does not close it), or at the
+    space before a title the link closes after (R7-04); None when a space or a quotation mark comes first otherwise;
+    with where the search stopped."""
     depth = 0
     for mark in TARGET_MARKS.finditer(text, scan_from):
         if mark.group() == "(":
             depth += 1
         elif mark.group() != ")":
+            if depth == 0 and TITLE.match(text, mark.start()):
+                return mark.start(), mark.start()
             return None, mark.start()
         elif depth == 0:
             return mark.start(), mark.start()
@@ -181,13 +188,25 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
         if stop is not None and stop.group() == ">":
             return stop.start(), plain_from
     closing = QUOTES.get(text[start - 1]) if start else None
-    depth, end, in_host = 0, scan_from, True
+    depth, end = 0, scan_from
+    authority = in_host = True  # in the authority, and in its host (not past a colon: a port or a password)
+    host_goes_on = -1  # the host is read up to here, full stops and all, once for all of them (linear: R7-02)
     while end < len(text):
         c = text[end]
-        if c in STOPS and not (c == IDEOGRAPHIC_FULL_STOP and in_host and HOST_GOES_ON.match(text, end + 1)):
-            break
-        if c in "/?#:@":  # past the host (a port, a path...), or at it (after the user information)
-            in_host = c == "@"
+        if c in STOPS:
+            if not (c == IDEOGRAPHIC_FULL_STOP and in_host):
+                break
+            if end >= host_goes_on:
+                labels = HOST_GOES_ON.match(text, end + 1)
+                if labels is None:
+                    break
+                host_goes_on = labels.end()
+        if c in "/?#":
+            authority = in_host = False  # a path, a query or a fragment: no host after it, "@" or not (R7-03)
+        elif c == ":":
+            in_host = False
+        elif c == "@":
+            in_host = authority  # the host after the user information
         if closing == ")" and c == "(":
             depth += 1
         elif c == closing:
@@ -275,8 +294,9 @@ def _host(host: str) -> str | None:
     it ignores dropped: a soft hyphen; R4-02, R5-02, R6-03), then each label still not ASCII punycoded (faß is
     xn--fa-hia, not fass); None when the host cannot be (a character UTS #46 refuses)."""
     try:
-        mapped = idna.uts46_remap(host, std3_rules=False)  # non-transitional: the only processing idna has
-    except idna.IDNAError:
+        # escapes first, as a browser reads a host: bü%63her is bücher (R7-01); bytes that are no UTF-8 are no host
+        mapped = idna.uts46_remap(unquote(host, errors="strict"), std3_rules=False)  # non-transitional, as idna has it
+    except (UnicodeDecodeError, idna.IDNAError):
         return None
     labels = []
     for label in mapped.split("."):

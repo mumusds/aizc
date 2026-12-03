@@ -121,6 +121,17 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("https://例子\u3002测试", ["https://例子"], "\u3002测试"),
         ("https://a.com:8080\u3002b/c", ["https://a.com:8080"], "\u3002b/c"),  # past the host
         ("https://a\u3002https://b.com", ["https://a", "https://b.com"], "\u3002"),
+        # every full stop of a host that goes on, however many (R7-02); "@" in a path opens no host again (R7-03)
+        ("https://www\u3002youtube\u3002com/watch?v=abc", ["https://www\u3002youtube\u3002com/watch?v=abc"], ""),
+        ("https://a\u3002b\u3002c", ["https://a"], "\u3002b\u3002c"),
+        ("https://example.com/@alice\u3002另见/docs", ["https://example.com/@alice"], "\u3002另见/docs"),
+        # a Markdown target before a title ends at the space, whatever marks it holds (R7-04)
+        (
+            '[影片](https://zh.wikipedia.org/wiki/阿凡达（电影） "标题")',
+            ["https://zh.wikipedia.org/wiki/阿凡达（电影）"],
+            '[影片]( "标题")',
+        ),
+        ("[a](https://e.org/x\u3002y 'z')", ["https://e.org/x\u3002y"], "[a]( 'z')"),
     ],
 )
 def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
@@ -191,6 +202,9 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ("https://例子\u3002测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # the ideographic full stop too
         ("https://co\u00adoperate.example/", "https://cooperate.example/"),  # what UTS #46 ignores goes (R6-03)
         ("https://a\u200bb.example/", "https://ab.example/"),
+        ("https://bü%63her.example/", "https://xn--bcher-kva.example/"),  # a host's escapes read first (R7-01)
+        ("https://e%78ample.com/", "https://example.com/"),
+        ("https://b%ff.example/", "https://b%ff.example/"),  # bytes that are no UTF-8: no host, kept as written
         ("https://\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com/", "https://example.com/"),  # full-width, NFKC
         ("https://e.org/s?tag[]=1", "https://e.org/s?tag%5B%5D=1"),
         ("https://e.org/100%", "https://e.org/100%25"),  # a lone % escaped
@@ -221,6 +235,9 @@ def test_counting_links_stops_one_past_the_limit() -> None:
         ("https://gitee\uff0ecom/group/project", "project"),
         ("https://git\u00adhub.com/o/r", "project"),
         ("https://WWW.YOUTUBE.COM/watch?v=abc", "video"),
+        ("https://\u1d4dithub.com/o/r", "project"),  # a modifier letter g: github.com once mapped (R7-05)
+        ("https://www\u3002youtube\u3002com/watch?v=abc", "video"),
+        ("https://bü%63her.example/", "website"),
     ],
 )
 def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) -> None:
@@ -234,6 +251,9 @@ def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) 
         "](https://a\u3002" * 50_000,  # Markdown targets left open, no space anywhere
         "<https://a\u3002" * 50_000,
         ("https://a\u3002" + "b" * 1000 + "\u3002") * 500,  # long labels after ideographic full stops
+        "https://" + "a\u3002" * 200_000 + "a/x",  # one host of 200,000 labels that goes on (R7-02)
+        '](https://a "' * 50_000,  # titles left open
+        """](https://a "](https://b '""" * 25_000,
     ],
 )
 def test_marked_out_links_and_host_dots_are_found_in_linear_time(text: str) -> None:
