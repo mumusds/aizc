@@ -792,6 +792,7 @@ test('preferences answered in another shape than the contract’s leave the defa
     { ...SAVED, auto_encrypt_weak: 'prompt', short_text_enter: 'later' }, // one field right is not enough
     { ...withoutLocale, auto_encrypt_weak: 'prompt' }, // both right, but not the whole of Preferences
     { ...SAVED, auto_encrypt_weak: 'prompt', theme: 'dark' }, // both right, and a field Preferences does not have
+    { ...withoutLocale, auto_encrypt_weak: 'prompt', theme: 'dark' }, // as many fields, one of them not its own
   ]) {
     const page = await home(t, {}, { preferencesBody: body });
     await page.type('name@example.com');
