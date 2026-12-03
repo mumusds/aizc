@@ -419,6 +419,9 @@ def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(sea
             # in the same pass) and once per word: 2,000 sources, 4,000 places; none outside the search.
             placing = [n for n in _all(matched[0]) if any(o.startswith("strpos(") for o in n.get("Output", []))]
             assert [(n["Actual Loops"], n["Actual Rows"]) for n in placing] == [(2000, 2)], outline
+            # And each source is lowered once, by the node that joins it in, not once per word.
+            lowering = [n for n in _all(matched[0]) if any(o.startswith("lower(") for o in n.get("Output", []))]
+            assert [n["Actual Rows"] * n["Actual Loops"] for n in lowering] == [2000], outline
     finally:
         engine.dispose()
 
@@ -592,6 +595,10 @@ def test_a_bound_at_the_last_moment_of_year_9999_is_taken_in_both_directions(sea
         ("https://example.org/page#one#two", None),  # a second fragment mark
         ("https://example.org:8443/x?a=b#frag", "https://example.org:8443/x?a=b#frag"),
         ("https://[2001:db8::1]:443/x", "https://[2001:db8::1]:443/x"),
+        ("https://[not-an-ip]/item", None),  # brackets hold an IP literal only
+        ("https://[v1.fe80::a+en1]/x", "https://[v1.fe80::a+en1]/x"),  # an IPvFuture
+        ("https://[192.0.2.1]/x", None),  # an IPv4 address is no IP literal in brackets
+        ("https://[2001:db8::/32]/x", None),  # nor is a prefix
         ("mailto:a@b.org", "mailto:a@b.org"),
     ],
 )
@@ -609,3 +616,23 @@ def test_a_leap_second_is_a_bound_between_its_neighbours(searcher: Searcher) -> 
         assert searcher.ids("闰秒", filters={"created_after": bound}) == [after], bound
     echoed = searcher.search("闰秒", filters={"created_after": "2016-12-31T23:59:60Z"})["query_interpretation"]
     assert echoed["filters"]["created_after"] == "2016-12-31T23:59:60Z"
+
+
+@pytest.mark.parametrize(
+    "bound",
+    ["2016-12-31T12:34:60Z", "2016-12-30T23:59:60Z", "2016-12-31T23:59:60+01:00", "2030-12-31T23:59:60Z"],
+)
+def test_a_sixtieth_second_is_taken_only_where_a_leap_second_was(searcher: Searcher, bound: str) -> None:
+    refused = searcher.search("x", 422, filters={"created_after": bound})
+    assert refused["error"]["code"] == "invalid_request"
+
+
+def test_the_real_leap_second_is_taken_with_its_offset_too(searcher: Searcher) -> None:
+    before = searcher.seed("偏移 闰秒", created_at=datetime(2016, 12, 31, 23, 59, 59, 999_999, tzinfo=UTC))
+    assert searcher.ids("偏移", filters={"created_before": "2017-01-01T07:59:60+08:00"}) == [before]
+
+
+def test_a_domain_filter_reads_only_links_that_are_uris(searcher: Searcher) -> None:
+    searcher.seed("域名 坏端口", original_url="https://example.org:abc/item")
+    assert len(searcher.ids("域名")) == 1  # found by its title
+    assert searcher.ids("域名", filters={"domains": ["example.org"]}) == []

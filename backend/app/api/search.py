@@ -69,7 +69,21 @@ _URI = (
     rf"^[A-Za-z][A-Za-z0-9+.-]*:(?://{_AUTHORITY}(?:/{_PCHAR}*)*|/?(?:{_PCHAR}+(?:/{_PCHAR}*)*)?)"
     rf"(?:\?(?:{_PCHAR}|[/?])*)?(?:#(?:{_PCHAR}|[/?])*)?$"
 )
-LINKED = f"~ '{_URI}'"
+# A host in brackets is an IPv6 address (PostgreSQL's inet says, family 6, no prefix) or an IPvFuture.
+_BRACKETED = r"substring({link} from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?\[([^]]*)\]')"
+_IP_LITERAL = (
+    "CASE WHEN {inner} IS NULL THEN true"
+    " WHEN {inner} ~* '^v[0-9a-f]+\\.[A-Za-z0-9._~!$&''()*+,;=:-]+$' THEN true"
+    " WHEN strpos({inner}, '/') = 0 AND pg_input_is_valid({inner}, 'inet') THEN family(CAST({inner} AS inet)) = 6"
+    " ELSE false END"
+)
+
+
+def linked(link: str) -> str:
+    """SQL that holds when a link column is a URI the response may show: RFC 3986's grammar, a bracketed host an IP
+    literal. The same test chooses what scope=urls finds, what a domain filter reads, and what a hit shows."""
+    inner = _BRACKETED.format(link=link)
+    return f"({link} ~ '{_URI}' AND {_IP_LITERAL.format(inner=inner)})"
 
 
 def _found_in(column: str) -> str:
@@ -218,7 +232,8 @@ def _filters(given: schemas.SearchFilters) -> tuple[list[str], dict[str, Any]]:
         # A domain matches its host and the hosts under it: github.com matches www.github.com.
         # A secret's link is not shown, so no domain finds it.
         conditions.append(
-            f"r.type <> 'secret' AND EXISTS (SELECT 1 FROM unnest(CAST(:domains AS text[])) d(name)"  # noqa: S608
+            f"r.type <> 'secret' AND {linked('r.original_url')}"  # noqa: S608  # a link the hit may show
+            f" AND EXISTS (SELECT 1 FROM unnest(CAST(:domains AS text[])) d(name)"
             f" WHERE {HOST} = d.name OR right({HOST}, length(d.name) + 1) = '.' || d.name)"  # HOST is a constant
         )
         params["domains"] = [domain.lower().strip(".") for domain in given.domains if "\x00" not in domain]
@@ -252,16 +267,15 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
                      substring(a.raw_input from greatest(coalesce(h.at, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})
                        AS raw_input_excerpt
               FROM (
-                SELECT s.resource_id, s.captured_at, s.id, s.raw_input
+                SELECT s.resource_id, s.captured_at, s.id, s.raw_input, lower(s.raw_input) AS lowered  -- once each
                 FROM resource_sources s JOIN permitted p ON p.id = s.resource_id AND p.type <> 'secret'
                 WHERE s.workspace_id = :ws
                 OFFSET 0  -- joined first: only these sources are lowered and looked through
               ) a
-              CROSS JOIN LATERAL (SELECT lower(a.raw_input) AS lowered OFFSET 0) l
               CROSS JOIN LATERAL (
                 SELECT coalesce(array_agg(x.i) FILTER (WHERE x.at > 0), '{{}}') AS found,
                        min(x.at) FILTER (WHERE x.at > 0) AS at
-                FROM (SELECT words.i, strpos(l.lowered, words.word) AS at FROM words OFFSET 0) x  -- once per word
+                FROM (SELECT words.i, strpos(a.lowered, words.word) AS at FROM words OFFSET 0) x  -- once per word
               ) h
             ),
             sourced AS (
@@ -297,7 +311,7 @@ def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any
             w AS ({WINDOWS[scope]})
             SELECT page.id, page.type, page.subtype, page.title, page.current_version_id, page.created_at,
                    page.project, page.stars, page.rank_score, page.title_hits, {shown},
-                   CASE WHEN page.type <> 'secret' AND page.original_url {LINKED} THEN page.original_url END
+                   CASE WHEN page.type <> 'secret' AND {linked("page.original_url")} THEN page.original_url END
                      AS original_url
             FROM page LEFT JOIN w ON w.id = page.id
             ORDER BY {order}"""  # noqa: S608  # only the constants above are put in
@@ -364,7 +378,7 @@ def search(
     after = _after(body.cursor, keys, binding) if body.cursor is not None else {}
     if body.scope == "urls":
         # /网址 looks among saved links (contracts/commands.json); a secret's link is not shown, so it is not one.
-        conditions.append(f"r.original_url {LINKED} AND r.type <> 'secret'")
+        conditions.append(f"{linked('r.original_url')} AND r.type <> 'secret'")
     # PostgreSQL text cannot hold U+0000: a word holding it is in no text, and a filter value holding it matches none.
     hopeless = any("\x00" in word for word in found) or any(
         values == [] for values in (params.get("languages"), params.get("domains")) if values is not None
