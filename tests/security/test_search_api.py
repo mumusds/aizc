@@ -113,6 +113,8 @@ def test_permission_comes_first_another_workspace_and_deleted_resources_are_neve
         discovered,
     }
     assert deleted not in searcher.ids("检索设计", filters={"library_states": ["archived"]})
+    being_deleted = searcher.seed("知藏的检索设计（删除中）", deleted_at=datetime.now(UTC))  # state not yet moved
+    assert being_deleted not in searcher.ids("检索设计")
     assert other.ids("检索设计") == [theirs]
 
 
@@ -200,6 +202,7 @@ def test_order_by_date_or_stars_and_pages_by_cursor(searcher: Searcher) -> None:
 
     first = searcher.search("排序", sort="created_desc", limit=2)
     assert [uuid.UUID(h["resource_id"]) for h in first["results"]] == [new, old] and first["next_cursor"]
+    assert searcher.search("排序", limit=3)["next_cursor"] is None  # exactly a page: no further page
     rest = searcher.search("排序", sort="created_desc", limit=2, cursor=first["next_cursor"])
     assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == [starred] and rest["next_cursor"] is None
     for cursor in ("abc", "0", "-1", "1" * 7):
