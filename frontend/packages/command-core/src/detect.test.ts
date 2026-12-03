@@ -238,6 +238,9 @@ test('the values the rules captured leave the label', () => {
     ['https://example.org/token=xy/p note xy 192.0.2.1', 'example.org note xy'], // a path is no query
     ['https://example.org/p#token=xy note xy 192.0.2.1', 'example.org note xy'], // nor is a fragment
     ['postgres://demo:ha!@db note ha!ha!ha!', 'note'], // each short value taken out uncovers the next
+    ['https://example.org/?x=1#&token=xy note xy 1.2.3.4', 'example.org note xy'], // a fragment ends the query
+    ['https://example.org/?api_key=Demo1234&token=(v1) note copy(v1)done', 'example.org note copy done'], // as typed
+    [`postgres://demo:abc…@db ${'x'.repeat(195)} abcd along`, 'x'.repeat(195)], // the cut's … completing a password
     [`postgres://reader:xy@db/ ${'a'.repeat(196)} xylophone`, `${'a'.repeat(196)} …`], // a cut leaving a short value
     ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words
     ['postgres://demo:\u212aeys@db/ https://keys.example/', 'keys.example'], // a host is compared in ASCII case

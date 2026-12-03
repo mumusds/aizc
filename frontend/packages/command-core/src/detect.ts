@@ -321,8 +321,9 @@ export function detectSecret(text: string): Secret {
       keys.map((found) => span(found)),
     ); // what one pattern found, the next does not see
   }
-  for (const { start, end, url } of urls) {
-    for (const value of queryKeys(url)) values.add(value);
+  for (const { start, end } of urls) {
+    // The link as typed: its trailing marks may belong to a value.
+    for (const value of queryKeys(outside.slice(start, end))) values.add(value);
     for (const found of all(IP_RE, work.slice(start, end))) hit('ip', ...span(found, start), ...addresses(found[0]));
   }
   work = blanked(
@@ -388,10 +389,11 @@ export function detectSecret(text: string): Secret {
   }
   // Taking parts out, or cutting the label, may leave a short value standing as a word of its own (a password glued
   // to its user name, in readerxy; or cut off before the rest of a word): looked for again in the label returned.
-  // Each pass takes a character out at least, so the label's length bounds the passes (ha!ha! leaves ha! standing).
-  const brief = [...values].filter((value) => Array.from(value).length < VALUE_MIN);
+  // Every value is looked for again in the label returned (the cut's … may complete one, abc + … = abc…): a short one
+  // standing as a word, a longer one anywhere. Each pass takes a character out at least, so the label's length bounds
+  // the passes (ha!ha! leaves ha! standing).
   for (;;) {
-    const standing = brief.flatMap((value) => occurrences(label, value));
+    const standing = [...values].flatMap((value) => occurrences(label, value));
     if (standing.length === 0) break;
     label = stripEdges(blanked(label, standing).replace(SPACES_RE, ' '));
   }
