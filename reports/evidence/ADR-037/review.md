@@ -2,14 +2,14 @@
 
 审核者 Codex（只读）。改合同（`contracts/openapi.yaml`、`contracts/i18n`），审核强度 xhigh，由人合并；规则见 `.claude/skills/codex-review/SKILL.md`。
 
-分支 `agent/t001-receipt-adr`，从 `origin/main`（`5537c79`）拉出，审核范围是它之后的改动：`IngestionItem` 的 `title` 与 `resource_subtype`（以及 `resource_type` 放宽的含义与 `allOf` 的条件），两份目录各 12 个回执的键与 1 个命令栏提示的键，ADR 正文、变更记录与 docs/07 第 7 节的一句。编号跳过了还在 PR 里的 ADR-032 到 ADR-036（PR #35、#40、#43、#45、#48）。
+分支 `agent/t001-receipt-adr`，从 `origin/main`（`5537c79`）拉出，审核范围是它之后的改动：`IngestionItem` 的 `title` 与 `resource_subtype`（以及 `resource_type` 放宽的含义与 `allOf` 的条件），两份目录各 12 个回执的键（第 6 轮修复以后）与 1 个命令栏提示的键，ADR 正文、变更记录与 docs/07 第 7 节的一句。编号跳过了还在 PR 里的 ADR-032 到 ADR-036（PR #35、#40、#43、#45、#48）。
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`；`cf406bb`（第 3 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 的 SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`；`8a0321a`（第 4 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T122304Z/`，`run.txt` 的 SHA-256 `225f6b1de1711b6f3abddebc2048d62f6ef215da536b0dad3b53b4af12217aa8`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`；`cf406bb`（第 3 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 的 SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`；`8a0321a`（第 4 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T122304Z/`，`run.txt` 的 SHA-256 `225f6b1de1711b6f3abddebc2048d62f6ef215da536b0dad3b53b4af12217aa8`；`4f0e707`（第 5 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T124120Z/`，`run.txt` 的 SHA-256 `aee4912dad7cb3694a0f0a8dac0ce40d3a561dca86e09da0e25dee92fb406911`。
 
-- 受测提交：`4f0e707`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr37-verify-20261203T124120Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `aee4912dad7cb3694a0f0a8dac0ce40d3a561dca86e09da0e25dee92fb406911`
+- 受测提交：`6fa8d42`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr37-verify-20261203T125453Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `c2687a507774139ee7c8c28f2866eb36705ffb81e431c111309fbc76979ad559`
 
 | 命令 | 结果 |
 |---|---|
@@ -25,11 +25,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T124121-manifest` | `result.json` `cc71d25c77fb2b362ef7eb77803fdbff680fd8b814b19fd2e2044aacc5ef6c32` |
-| docs | `20261203T124121-docs` | `result.json` `ce3d86655c93858d2877ec88342301a082dae9688fc775e6122034c26bade25a`；`pytest-docs.log` `4509fa8888d8f07bd7ee2f49ea13ae622b63127b46cab9d65131609b9e93003d` |
-| reference | `20261203T124151-reference` | `result.json` `2a5cc04f004d45df49dbc98655fe11db9c39cacd0e6e37cd10e2a2afb15a0e91`；`pytest-reference.log` `704a852730c47b221c1c04fbe45b9627abf20b0db0ffc9b24ba993d014f81afe` |
-| design | `20261203T124159-design` | `result.json` `87ef8afc5c190962c173c58bea7c1d34b7ff179f628f0f2b5d0c75d54c803cf4`；`pytest-design.log` `a2cbd71a84ad7eb509e78f87d96ee40d50c9aa7a9e091e71186daf11164767f2` |
-| db | `20261203T124200-db` | `result.json` `5fc97ab388010c63a8e4e1246dcf54546ab2a6cccfd1fae13870725c304d2188`；`pytest-db.log` `7fc77236eae61a2742e27939d5db67cfb5d917a3e256108fcb2fe22ef3947cba` |
+| manifest | `20261203T125453-manifest` | `result.json` `f5738dc40b9bfc9dec5eef24d25de2c4dc182c1989fc70db9d815639aa22a4ac` |
+| docs | `20261203T125453-docs` | `result.json` `96465c197cc4f6156a711cbc8638539e4cf077395abc353874413eb774d21ad3`；`pytest-docs.log` `63237384d3bdecce8ef4fd06600b27c46306f2b32a810f2e229089fb0493f63c` |
+| reference | `20261203T125524-reference` | `result.json` `3b3e6522a534965c5bf0224cd2bd2dadf1e09c6af19504c722704a44683bf0fb`；`pytest-reference.log` `4a62c1b927eca6a9b2dfca4999b6aa5de1b66fe337a38091b375aeae10e7ebca` |
+| design | `20261203T125532-design` | `result.json` `45112012061aa782a93a1a383b90335165e99aa5ec0f79244d3a7180cd5eb66a`；`pytest-design.log` `2247db1478c41d68a41a284f3c03df1ff5cc2f7d33b156623a9823163c61e2bc` |
+| db | `20261203T125533-db` | `result.json` `63d8868b405508a704182e29e2a87f37cd9d8bad5706b7c42e3d27ded3dfa5a1`；`pytest-db.log` `e96f3d895f68534449548ccc58129260a39a62a585b34ef9087ce628b39f9c46` |
 
 ## 第 1 轮
 
@@ -109,3 +109,17 @@
 | R5-02 | 中 | 服务器明确拒绝的载荷仍被说成可以原样重试 | 属实：413 再发也是 413 | 原样重试只给结果不明的回执；离线没发出与服务器拒绝的，输入放回命令栏，改过或再按回车是新的一次存入，用新的键 |
 
 高、中级条数：2（第 4 轮也是 2，没有减少）。
+
+## 第 6 轮
+
+- 审核的提交：`5fac29e...b36330f`
+- 结论：changes_requested；高 1、中 1、低 1；后续待办 1 条（T011 对齐 `receipt.exists`，同前几轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T124229Z-r6.h6DWsa/review.json`，SHA-256 `7b4bc30658ab5d1e6d5237b92dd33ba11a3c77ac4a62f659cd340fbf7afde77c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`6fa8d42`） |
+|---|---|---|---|---|
+| R6-01 | 高 | 没有存入的输入放到命令栏已有的字前面，会改变下一次回车的动作（行首的 `/加密` 不再在行首） | 属实 | 只放回空着的命令栏；命令栏有字时回执保留完整输入，空出来以后用这一行的“放回命令栏”取回（新加 `receipt.restore`，每份目录共 13 个键） |
+| R6-02 | 中 | 第一次提交得到 401 或 429 时用哪个键没有写明 | 属实 | 第一次提交得到登录失效以外的 4xx（含 CSRF、限流）是 `receipt.error`：确定没有写入；401 时会话结束、页面回到登录页，回执随之结束；结果不明之后的重试得到这些回应仍是 `receipt.unknown` |
+| R6-03 | 低 | 记录开头仍写每份目录 10 个回执键 | 属实 | 开头的范围改为 12 个回执键与 1 个命令栏提示键（之后又因 R6-01 加了 1 个），各轮记录不动 |
+
+高、中级条数：2。第 4、5、6 轮都是 2，连续两轮没有减少，按规则停审，做收口复核。
