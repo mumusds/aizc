@@ -723,16 +723,22 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`processing_state` 为 `partial`（正文版本还没有）。`user_note` 是请求的 `hints.note`（结构化提示是调用方的明确意图，docs/07 第 2 节），没有时为空。
   - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
   - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
-- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算）。
+  - 请求的边界：生成的内容总是一篇文章，不拆链接项。带 `generated_content` 的请求，以下情形在写入之前得到 422 `invalid_request`，字段是冲突或出错的那一个：
+    - 带 `options.link_extract`（字段 `body.options.link_extract`）；
+    - `hints.type_hint` 不是 `article`，或带 `hints.subtype`（字段 `body.hints.type_hint`、`body.hints.subtype`）；
+    - `title`、`markdown`、`producer` 含 U+0000（字段 `body.generated_content.title` 等）：存入记录的原始载荷是 jsonb，存不下这个字符。
+- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算），而且不是密文（`type` 为 `secret`）：服务器只有密文的密文，生成的内容不可能出自它的明文，引用它与引用别处的资源一样拒绝。
   - 这个检查排在幂等判定之后（docs/07 第 2 节、J07）：同键同载荷在保留期内照样返回原收据，同键不同载荷照样 409；只有首次提交才检查归属，引用的资源后来被永久删除，原样重发仍得到原收据。
   - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
 - 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
-  - 202 之后、worker 建文之前有引用的资源被永久删除：这一项失败（`failed`，错误码同其他做不成的项），文章与关系都不写，原件与收据留着。
-- AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`，任何模型都不读它，直到使用者在这个资源上明确改它（资源的编辑接口）。
-  - 这样它的模型权限不比任何一个来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
+  - 202 之后、worker 建文之前有引用的资源被永久删除：这一项失败（`failed`，错误码同其他做不成的项），文章与关系都不写。worker 在同一个事务里从存入记录的原始载荷删去 `generated_content`（再试也做不成，不留私人的正文）；收据与载荷哈希不变，同键同载荷仍得到原收据。
+- AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`。
+  - 按 ADR-028 与 docs/12，`disabled` 的内容不交给任何生成模型（本机、第三方、连接器）；与其他非密文资源一样，它仍在本机做嵌入与重排（D15，内容不出实例）。
+  - 不放开时，它的生成权限不比任何来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
+  - 要让生成模型处理它，由使用者在这个资源上明确改它的策略（资源的编辑接口，`updateResource`、`batchUpdateResources`，要 `resource:write`）。这是使用者对这篇文章本身的授权，与来源各自的策略独立：放开以后来源再收紧，不回头约束这篇文章；要收回，同样在文章上改。
   - 没有引用资源的生成文章，`ai_policy` 取请求的 `options.ai_policy`（默认 `inherit`），与手动存入相同。
 - 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。
-- 两份目录各加 30 个键，放在 `settings.pref.weak_encrypt.prompt` 之后。前 24 个是访问令牌一块，取原型原句的有 21 个：
+- 两份目录各加 31 个键。30 个放在 `settings.pref.weak_encrypt.prompt` 之后，前 24 个是访问令牌一块，取原型原句的有 21 个：
   - `settings.section.tokens`：访问令牌 / Access tokens；
   - `settings.tokens.note`：给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。/ For the browser extension, the command-line tool and MCP. A token is shown once, when created.；
   - 列表的表头：`settings.tokens.name`：名称 / Name；`settings.tokens.scopes`：权限 / Scopes；`settings.tokens.expires`：到期 / Expires；
@@ -752,13 +758,15 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - `settings.devices.current`：当前 / This one；
   - `settings.devices.sign_out`：让它下线 / Sign out；`settings.devices.signed_out`：已让它下线 / Signed out。
 
+  还有 1 个共用的放在 `common.theme` 之后，取原型原句（`design/core.js` 的 `copy()`）：`common.clipboard_blocked`：这个环境不允许写剪贴板，请手动选中复制 / The clipboard is blocked here; select the text and copy it yourself，一次性令牌复制失败时提示，令牌留在对话框里可以手动复制。
+
   权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
 
 **代价。**
 - M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。那两个任务要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交。
-- 引用了资源的生成文章默认不交给任何模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。
+- 引用了资源的生成文章默认不交给任何生成模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。放开以后，它与来源的策略各管各的，来源再收紧也不会自动收紧它。
 - Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录：永久删除的流程（T031）要一并清掉存入记录里的原件，同时保留幂等保留期内重放要用的收据与哈希。
-- 两份目录各多 30 个键。
+- 两份目录各多 31 个键。
 
 **迁移方式。** 不涉及数据。
 

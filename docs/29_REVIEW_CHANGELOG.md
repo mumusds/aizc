@@ -4,7 +4,7 @@
 
 ## 2.1 第二十二批：T015 的生成文章与访问令牌的文案（2026-12-03）
 
-按 [ADR-039](26_ADR.md)：`createIngestion` 收下 `generated_content`，在 M1 做成 `source_kind` 为 `ai_generated` 的 `article`，Markdown 原样留在存入记录里作为原件，正文版本（作者 ai）由 T007、T033 建立；首次提交时 `source_resource_ids` 有一个不属于本工作区，整次请求 422（排在幂等判定之后）；生成的文章到引用的资源写 `derived_from` 关系，引用了资源的文章 AI 策略是显式的 `disabled`。两份目录各加 30 个键：设置页的访问令牌与已登录设备。T015 的步骤相应改写。
+按 [ADR-039](26_ADR.md)：`createIngestion` 收下 `generated_content`，在 M1 做成 `source_kind` 为 `ai_generated` 的 `article`，Markdown 原样留在存入记录里作为原件，正文版本（作者 ai）由 T007、T033 建立；首次提交时 `source_resource_ids` 有一个不属于本工作区，整次请求 422（排在幂等判定之后）；生成的文章到引用的资源写 `derived_from` 关系，引用了资源的文章 AI 策略是显式的 `disabled`。引用不能是密文，与链接拆项或别的类型冲突的选项 422。两份目录各加 31 个键：设置页的访问令牌与已登录设备，与剪贴板被禁时的提示。T015 的步骤相应改写。
 
 ## 2.1 第十四批：出口在并发与时限上的边界（2026-12-01）
 

@@ -315,5 +315,6 @@
   "common.just_now": "刚刚",
   "common.all": "全部",
   "common.unknown": "未知",
-  "common.theme": "切换明暗主题"
+  "common.theme": "切换明暗主题",
+  "common.clipboard_blocked": "这个环境不允许写剪贴板，请手动选中复制"
 }

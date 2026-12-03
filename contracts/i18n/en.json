@@ -315,5 +315,6 @@
   "common.just_now": "Just now",
   "common.all": "All",
   "common.unknown": "Unknown",
-  "common.theme": "Switch theme"
+  "common.theme": "Switch theme",
+  "common.clipboard_blocked": "The clipboard is blocked here; select the text and copy it yourself"
 }

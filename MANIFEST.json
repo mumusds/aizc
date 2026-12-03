@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T20:30:34Z",
+  "created_at": "2026-12-03T20:38:57Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14413693,
+  "total_bytes": 14416063,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 14705,
-      "sha256": "1df50d08d38eae98059bd93413d27f03a22543e78e3836461cc6a25dcbae10de"
+      "bytes": 14806,
+      "sha256": "e6a13ebbbe6fb39c4db207d1c24689e2b2351d9679517511cc01858a7082bead"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 14521,
-      "sha256": "1b129451063e38ab7eeb7541b5aa2bf684d767352fb997ec23bb4df5b9faec0f"
+      "bytes": 14612,
+      "sha256": "baef87ced989c92cd3d73b8c467bbd9173369c4099b2e85cb2a0461fe20a1776"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 25885,
-      "sha256": "2aad4015b4e0db440f35f698a7305a85887b66b8b37d3f3a7efac70c5e42b874"
+      "bytes": 26094,
+      "sha256": "e7898ce3168d1b8370acdc9b71d54941799177ce4614f83f51f72cb885a23e72"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 136854,
-      "sha256": "34ff07f50d0622da3fae5db429f9e9718abe938f21cccee3656036c645f003a3"
+      "bytes": 138714,
+      "sha256": "f63397413f6349a510c4d9de19de951aeaebb26e62fdd129da1e1218e452efce"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 18800,
-      "sha256": "7aef9e1615e1de6c8a1eb0daa72cc22491fefcbc344e663597bc8247dd98a7c9"
+      "bytes": 18909,
+      "sha256": "2836b9a9f87fc073f26e7b217c420fef78ada98cf1a511e1ac3e3b7708086900"
     },
     {
       "path": "docs/30_SOURCES.md",
