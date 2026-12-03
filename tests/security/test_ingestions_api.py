@@ -310,10 +310,6 @@ def test_a_long_text_is_not_held_back_by_the_rule_for_short_input(saver: Saver) 
     ("body", "field"),
     [
         ({"asset_ids": [str(uuid.uuid4())], "source_kind": "manual"}, "body.asset_ids"),
-        (
-            {"generated_content": {"title": "t", "markdown": "m"}, "source_kind": "ai_generated"},
-            "body.generated_content",
-        ),
         ({"input_text": " ".join(f"https://e.org/{i}" for i in range(201)), "source_kind": "api"}, "body.input_text"),
     ],
 )
@@ -472,6 +468,7 @@ def receipt_key(code: str) -> str:
 def test_a_subtype_that_does_not_go_with_its_type_is_refused(saver: Saver, hints: dict[str, Any]) -> None:
     response = saver.post({"input_text": REPO, "source_kind": "manual", "hints": hints})
     assert response.status_code == 422 and saver.counts() == (0, 0, 0)
+    assert response.json()["error"]["details"] == {"fields": ["body.hints.subtype"]}  # the field at fault (ADR-039)
 
 
 def test_a_request_body_over_2_mib_is_refused_by_its_bytes(saver: Saver) -> None:

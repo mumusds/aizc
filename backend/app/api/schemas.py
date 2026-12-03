@@ -19,6 +19,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictFloat,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -506,13 +507,15 @@ class Hints(Body):
     type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
     subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
 
-    @model_validator(mode="after")
-    def _subtype_of_its_type(self) -> "Hints":
+    @field_validator("subtype")
+    @classmethod
+    def _subtype_of_its_type(cls, value: str, info: ValidationInfo) -> str:
         """A subtype goes with its type (resources' CHECK): memo and snippet with note, bookmark and video with
-        website; a subtype needs the type it belongs to (F03)."""
-        if "subtype" in self.model_fields_set and SUBTYPE_OF[self.subtype] != self.type_hint:
+        website; a subtype needs the type it belongs to (F03). The refusal names the subtype (ADR-039); a type_hint
+        that is itself wrong is named on its own, and this check waits for a right one."""
+        if "type_hint" in info.data and SUBTYPE_OF[value] != info.data["type_hint"]:
             raise ValueError("a subtype goes with its type (memo, snippet: note; bookmark, video: website)")
-        return self
+        return value
 
 
 class IngestionOptions(Body):
@@ -530,10 +533,14 @@ class GeneratedContent(Body):
     producer: str | None = Field(default=None, max_length=200)
     source_resource_ids: list[Uuid] = Field(default_factory=list, max_length=100)
 
+    _text = field_validator("title", "markdown", "producer")(_no_nul)  # the contract's pattern (ADR-039)
+
 
 class IngestionRequest(Body):
     """The contract's anyOf and allOf as a check after the fields: something to save (text that is not empty, at least
-    one asset, or generated content), and generated content only as ai_generated."""
+    one asset, or generated content), and generated content only as ai_generated. The rest of the condition on
+    generated content (one article: nothing that splits it, keeps only its address or names another type, no assets)
+    is the route's, which names each field at fault (app.api.ingestions; ADR-039)."""
 
     input_text: str = Field(default=NOT_GIVEN, max_length=INPUT_TEXT_MAX)
     asset_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)

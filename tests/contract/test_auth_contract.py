@@ -15,7 +15,15 @@ from app.main import create_app
 from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
-SERVED = ("R025", "R018", "R054", "R038", "R001", "R037")  # requirements whose operations are implemented so far
+SERVED = (
+    "R025",
+    "R018",
+    "R054",
+    "R038",
+    "R001",
+    "R037",
+    "R015",
+)  # requirements whose operations are implemented so far
 # Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
 # readiness comes with its own task. (R037's searchKnowledge came with T037, its createIngestion with T001.)
 SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
