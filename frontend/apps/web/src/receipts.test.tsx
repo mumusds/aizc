@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
-import { firstLine, type IngestionItem, type IngestionStatus } from './ingest.ts';
+import { firstLine, forgetReceipts, type IngestionItem, type IngestionStatus } from './ingest.ts';
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
@@ -42,6 +42,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 let mounted: (() => Promise<void>) | null = null;
 afterEach(async () => {
+  forgetReceipts(); // the page's memory is the module's: each case starts without the last one's, its timers too
   await mounted?.();
   mounted = null;
   globalThis.fetch = original;
@@ -102,6 +103,7 @@ async function home(
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
   let started = false;
+  let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -109,7 +111,17 @@ async function home(
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
     if (path === '/auth/me') {
-      if (started) await meWait?.();
+      if (started) {
+        const given = new Promise<never>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+        );
+        checksOut += 1;
+        try {
+          await Promise.race([meWait?.(), given]);
+        } finally {
+          checksOut -= 1;
+        }
+      }
       return json(200, { ...(me && started ? me() : users[0]), locale });
     }
     if (path === '/auth/login') {
@@ -235,6 +247,7 @@ async function home(
     bar,
     posts,
     gets,
+    checksOut: () => checksOut,
   };
 }
 
@@ -1068,7 +1081,7 @@ test('the same user in a new session: the draft can come back at once, even if t
   assert.equal(page.field.value, 'https://e.org/a');
 });
 
-test('another account found while another page shows: the bar kept for the home page goes too', async (t) => {
+test('another account found while another page shows: nothing of the first comes back on the way back', async (t) => {
   let asked = 0;
   let answer: () => void = () => {};
   const page = await home(t, {
@@ -1130,6 +1143,125 @@ test('a first try answered 401 after the same user signed in again goes back int
   await act(async () => late(json(401, { error: { code: 'not_authenticated' } })));
   await settle();
   assert.equal(page.bar()?.value, 'https://e.org/late');
+});
+
+test('a draft put back and then replaced in the emptied bar by another is offered again: only one saved anew is not', async (t) => {
+  const answers: ((response: Response) => void)[] = [];
+  const page = await home(t, {
+    post: (_, n) => (n <= 2 ? new Promise<Response>((resolve) => answers.push(resolve)) : json(202, RECEIPT)),
+  });
+  const first = 'https://e.org/a\n第二行：回执行只显示第一行';
+  await page.type(first);
+  await page.enter();
+  await page.type('https://e.org/b');
+  await page.enter();
+  await act(async () => answers[0]?.(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, first, 'the first back in the empty bar');
+  await page.type(''); // emptied by hand
+  await act(async () => answers[1]?.(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the second takes the emptied bar');
+  await page.enter(); // the second saved anew
+  assert.equal(page.posts.length, 3);
+  assert.equal(page.button(zh['receipt.restore'])?.disabled, false, 'the first offered again by its receipt');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, first, 'all of the first back in the empty bar, not the second saved anew');
+});
+
+test('a draft put back, then emptied or edited, and something else saved is offered again by its receipt', async (t) => {
+  const page = await home(t, {
+    post: (_, n) => (n === 1 ? json(413, { error: { code: 'payload_too_large' } }) : json(202, RECEIPT)),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'refused, back in the empty bar');
+  await page.type('https://e.org/a 改过了');
+  await page.enter(); // saved: not the draft as it was put back
+  assert.equal(page.posts.length, 2);
+  assert.equal(page.button(zh['receipt.restore'])?.disabled, false, 'the draft offered again by its receipt');
+});
+
+test('a draft put back and emptied, then another taking the bar as its session ends: both come back', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(413, { error: { code: 'payload_too_large' } }),
+  });
+  await page.type('https://e.org/b');
+  await page.enter(); // on its way
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'refused, back in the empty bar');
+  await page.type(''); // emptied by hand
+  await act(async () => late(json(401, { error: { code: 'not_authenticated' } })));
+  await settle(); // the session ends
+  await page.signIn(); // the same user again
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'the one emptied by hand, back in the empty bar');
+  assert.ok(page.button(zh['receipt.restore']), 'the one refused for its session, offered by its receipt');
+});
+
+test('a refusal that comes after another account signed in puts nothing of the first into its bar', async (t) => {
+  const me = lin();
+  const WANG = { ...lin(), username: 'wang' };
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, WANG],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type('https://e.org/a 甲的私人草稿');
+  await page.enter(); // on its way
+  await page.type('https://e.org/b');
+  await page.enter(); // the session ends
+  await page.signIn(); // wang
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not another account’s draft');
+  assert.ok(!page.container.textContent?.includes('甲的私人草稿'));
+});
+
+test('a refusal that comes after its receipt was cleared puts nothing back', async (t) => {
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, { post: () => new Promise<Response>((resolve) => (late = resolve)) });
+  await page.type('https://e.org/a');
+  await page.enter(); // on its way
+  await act(async () => page.button(zh['receipt.clear'])?.click());
+  await settle();
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'cleared by the user: not back');
+});
+
+test('a refusal that comes after the same user signed in again still goes back into the empty bar', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) =>
+      n === 1
+        ? new Promise<Response>((resolve) => (late = resolve))
+        : json(401, { error: { code: 'not_authenticated' } }),
+  });
+  await page.type('https://e.org/a');
+  await page.enter(); // on its way
+  await page.type('https://e.org/b');
+  await page.enter(); // the session ends
+  await page.signIn(); // the same user, in the same workspace
+  assert.equal(page.bar()?.value, 'https://e.org/b', 'the one refused for its session is back');
+  await page.type('');
+  await act(async () => late(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/a');
 });
 
 test('a draft of spaces and line breaks is a draft: a refused input does not overwrite it', async (t) => {
@@ -1289,6 +1421,124 @@ test('a long blank first line is passed over once, not over and over', () => {
   const started = performance.now();
   assert.equal(firstLine(text), 'https://e.org/a');
   assert.ok(performance.now() - started < 16);
+});
+
+test('an earlier save refused while the page is checked does not fill the bar: it may be another account’s', async (t) => {
+  let other = false;
+  let hold = false;
+  let checked: () => void = () => {};
+  let refuse: (response: Response) => void = () => {};
+  const me = lin();
+  const page = await home(t, {
+    users: [me],
+    post: () => new Promise<Response>((resolve) => (refuse = resolve)),
+    me: () => (other ? { ...lin(), username: 'wang' } : me),
+    meWait: () => (hold ? ((hold = false), new Promise<void>((resolve) => (checked = resolve))) : Promise.resolve()),
+  });
+  await page.type('甲的私人文字 https://e.org/a');
+  await page.enter(); // on its way
+  await act(async () => navigate('/settings'));
+  await settle();
+  other = true;
+  hold = true;
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => refuse(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not before the server says whose session it is');
+  await act(async () => checked());
+  await settle();
+  assert.ok(!page.container.textContent?.includes('甲的'));
+});
+
+test('a check of whose session it is that never answers is given up after five seconds and asked again', async (t) => {
+  let asked = 0;
+  const page = await home(t, {
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    meWait: () => (asked++ === 0 ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.section(), null, 'waiting for the answer');
+  await page.wait(5000); // given up
+  await page.wait(0); // and asked again at once
+  assert.ok(page.container.textContent?.includes('https://e.org/earlier'), 'asked again, and answered');
+});
+
+test('a draft put back and then saved again is not offered again after another page', async (t) => {
+  const page = await home(t, { statuses: [status('completed', [item({ status: 'succeeded' })])] });
+  offline();
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.field.value, 'https://e.org/a');
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await page.enter(); // saved now, with a key of its own
+  assert.equal(page.posts.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not put back again: Enter would save it a second time');
+});
+
+test('a new session’s own save is followed at once, while the earlier receipts still wait for the check', async (t) => {
+  const me = lin();
+  let hold = false;
+  const page = await home(t, {
+    users: [me, me],
+    post: (_, n) => (n === 1 ? json(401, { error: { code: 'not_authenticated' } }) : json(202, RECEIPT)),
+    meWait: () => (hold ? new Promise<void>(() => {}) : Promise.resolve()),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter(); // the session ends: the sign-in page
+  assert.equal(page.bar(), null);
+  hold = true; // the check of the earlier receipt gets no answer
+  await page.signIn(); // the same user, a new session
+  assert.equal(page.section(), null, 'the earlier receipt waits for the check');
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'this session’s own save is read at once');
+});
+
+test('a draft put back and then edited is offered again after another page: nothing of it is lost', async (t) => {
+  const page = await home(t);
+  offline();
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.field.value, 'https://e.org/a', 'put back');
+  await page.type('https://e.org/a 改了一半');
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'the draft as it was not saved, back in the empty bar');
+  assert.equal(page.posts.length, 0);
+});
+
+test('leaving the page while the check is out gives the check up', async (t) => {
+  let hold = false;
+  const page = await home(t, {
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    meWait: () => (hold ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  hold = true;
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.checksOut(), 1, 'asked');
+  await act(async () => navigate('/settings'));
+  await settle();
+  assert.equal(page.checksOut(), 0, 'not left open');
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {

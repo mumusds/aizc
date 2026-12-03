@@ -8,7 +8,7 @@ import {
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Draft, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -82,7 +82,7 @@ function searchOf(value: string, command: string | null): { query: string; scope
 export function App() {
   const text = useText();
   const call = useApi();
-  // The signed-in user in their workspace: the receipts are theirs, and so is the bar's text kept across pages.
+  // The signed-in user in their workspace: the receipts are kept for them (the bar's text is not kept across pages).
   const { session } = useSession();
   const user = session.state === 'in' ? session.user : null;
   const owner =
@@ -113,13 +113,25 @@ export function App() {
     });
     return () => setDropBar(null);
   }, []);
-  const receipts = useReceipts(owner, (draft) => {
+  // The receipt whose draft was put back into the bar. Its receipt offers the draft again (nothing of it is lost) once
+  // the draft leaves the bar any way but saved anew as it was: the page goes (the bar is not kept across pages), another
+  // draft takes the emptied bar, or something else is saved from it.
+  const fromReceipt = useRef<{ id: number; text: string } | null>(null);
+  const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
-    barNow.current = { typed: draft.text, files: 0 };
-    setTyped(draft.text);
-    setForced(draft.forced);
+    barNow.current = { typed: receipt.draft.text, files: 0 };
+    if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
+    fromReceipt.current = { id: receipt.id, text: receipt.draft.text };
+    setTyped(receipt.draft.text);
+    setForced(receipt.draft.forced);
     return true;
   });
+  useEffect(
+    () => () => {
+      if (fromReceipt.current !== null) reopen(fromReceipt.current.id);
+    },
+    [],
+  );
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -223,6 +235,8 @@ export function App() {
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
     };
     barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
+    if (fromReceipt.current !== null && fromReceipt.current.text !== value) reopen(fromReceipt.current.id);
+    fromReceipt.current = null;
     setTyped('');
     setForced(null);
     receipts.save(draft, sent);
