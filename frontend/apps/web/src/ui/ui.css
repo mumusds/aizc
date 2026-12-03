@@ -639,6 +639,61 @@ body:has(.statusbar) {
   }
 }
 
+/* State pill: a short state in its tone's colour, a stadium as high as a small mark. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  height: 22px;
+  padding: 0 var(--s-2);
+  border-radius: var(--r-panel);
+  background: var(--hue-slate-soft);
+  color: var(--hue-slate);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pill--ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.pill--warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.pill--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.pill--info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.spin {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin calc(var(--dur) * 4.5) linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* A section's title over its list, an action at its end. */
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: var(--s-6) 0 var(--s-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+}
+
 /* Rows: content is a list separated by hairlines, not a grid of identical cards. */
 .list {
   margin: 0;

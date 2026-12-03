@@ -19,15 +19,17 @@ export const rememberCsrfToken = (token: string) => {
 
 /**
  * `signal` gives the request up (the answer's body included): it then fails as unreachable, or, when the answer's
- * status had come and was a yes, as `incomplete` with that status (its cookies have taken effect).
+ * status had come and was a yes, as `incomplete` with that status (its cookies have taken effect). `extra` adds headers
+ * of the operation's own (createIngestion's Idempotency-Key).
  */
 export async function api<T>(
   method: 'GET' | 'POST' | 'PUT',
   path: string,
   body?: unknown,
   signal?: AbortSignal,
+  extra: Record<string, string> = {},
 ): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...extra };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
   let response: Response;

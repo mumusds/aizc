@@ -1,15 +1,17 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
+import { COMMANDS, commandWord, parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
+import { type Sent, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
+import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
-import { type Hit, type Scope, useKeywordSearch } from './search.ts';
+import { type Scope, useKeywordSearch } from './search.ts';
 import { useApi } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
-import { MARKED_TYPES, type MarkedType, TypeMark } from './ui/TypeMark.tsx';
+import { markFor, TypeMark } from './ui/TypeMark.tsx';
 
 interface Preferences {
   auto_encrypt_weak: 'encrypt' | 'prompt';
@@ -39,25 +41,38 @@ function modeOf(value: string, preferences: Preferences, forced: AutoMode | null
   return { found, switchable, mode };
 }
 
+/**
+ * What Enter in save mode sends (T001): the text as written, or what follows a save command (/开源 …) with the
+ * command's own hints and options from the registry (contracts/commands.json); null when there is nothing to save.
+ */
+function saveOf(value: string, command: string | null): Sent | null {
+  const entry = command === null ? undefined : COMMANDS.find((c) => c.id === command);
+  const input = entry ? parseCommand(value).rest : value;
+  if (trim(input) === '') return null;
+  return {
+    input_text: input,
+    source_kind: 'manual',
+    client: 'web',
+    ...(entry && { command: entry.id }),
+    ...(entry && 'hints' in entry && { hints: { ...entry.hints } }),
+    ...(entry && 'options' in entry && { options: { ...entry.options } }),
+  };
+}
+
 /** What the text asks to search: the text itself, or what follows /搜 or /网址 (urls in the links' own scope). */
 function searchOf(value: string, command: string | null): { query: string; scope: Scope } {
   const query = command === null ? trim(value) : parseCommand(value).rest;
   return { query, scope: command === 'urls' ? 'urls' : 'all' };
 }
 
-/** A hit's type mark: its subtype's when it has one with a mark, else its type's (a type with none shows none). */
-function markOf(hit: Hit): MarkedType | null {
-  const marked = (name: string): name is MarkedType => (MARKED_TYPES as readonly string[]).includes(name);
-  const subtype = hit.resource_subtype ? `${hit.resource_type}.${hit.resource_subtype}` : '';
-  return marked(subtype) ? subtype : marked(hit.resource_type) ? hit.resource_type : null;
-}
-
 /**
  * The home page: the command bar (D04), whose mode label says what Enter will do before it is pressed (D06), with
  * the user's preferences for weak signals and short text. Tab moves between save (or memo) and search. In search
  * mode the text is searched as it is typed, once it rests, unless it holds something sensitive or looks like a
- * credential being typed (D13); Enter searches now. Enter in secret mode sends nothing and keeps the text (the vault
- * is T045's); saving and asking are T001's, T043's and T014's. `/` or Ctrl/⌘+K anywhere on the page goes to the bar.
+ * credential being typed (D13); Enter searches now. Enter in save mode saves (T001): the bar is free at once and the
+ * save is a receipt under it; with attachments it sends nothing until uploads come (T048) and says so. Enter in
+ * secret mode sends nothing and keeps the text (the vault is T045's); memos and asking are T043's and T014's. `/` or
+ * Ctrl/⌘+K anywhere on the page goes to the bar.
  */
 export function App() {
   const text = useText();
@@ -71,6 +86,8 @@ export function App() {
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const [composing, setComposing] = useState(false); // the same, for live search: text being composed is not sent
   const search = useKeywordSearch();
+  // An input that was not saved comes back into the bar, before anything typed since (ADR-037).
+  const receipts = useReceipts((input) => setTyped((now) => (now === '' ? input : `${input}\n${now}`)));
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -165,6 +182,15 @@ export function App() {
       return;
     }
     const run = modeOf(value, preferences, forced, files.length > 0);
+    if (run.mode === 'save') {
+      const sent = files.length > 0 ? null : saveOf(value, run.found.command); // attachments wait for T048
+      if (sent) {
+        setTyped(''); // first: an input that is not saved comes back after this (ADR-037)
+        setForced(null);
+        receipts.save(sent);
+      }
+      return;
+    }
     const asked = searchOf(value, run.found.command);
     if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
@@ -219,13 +245,15 @@ export function App() {
     return true;
   };
   const hint =
-    mode === 'secret' && found.command === null
-      ? text('command.hint.secret')
-      : found.prompt_encrypt && trim(typed) !== ''
-        ? text('command.hint.weak')
-        : mode === 'search' && tooLong(current.query)
-          ? text('search.too_long', { limit: SEARCH_QUERY_MAX })
-          : null;
+    mode === 'save' && files.length > 0
+      ? text('command.hint.files')
+      : mode === 'secret' && found.command === null
+        ? text('command.hint.secret')
+        : found.prompt_encrypt && trim(typed) !== ''
+          ? text('command.hint.weak')
+          : mode === 'search' && tooLong(current.query)
+            ? text('search.too_long', { limit: SEARCH_QUERY_MAX })
+            : null;
 
   return (
     <main className="shell">
@@ -268,7 +296,7 @@ export function App() {
         ) : (
           <RowList id={listId} label={text('command.mode.search')}>
             {results.map((hit, index) => {
-              const mark = markOf(hit);
+              const mark = markFor(hit.resource_type, hit.resource_subtype);
               return (
                 <Row
                   key={hit.resource_id}
@@ -282,6 +310,7 @@ export function App() {
             })}
           </RowList>
         ))}
+      <ReceiptList api={receipts} />
       <LanguageSwitcher />
       <p>
         <a

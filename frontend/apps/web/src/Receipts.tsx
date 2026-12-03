@@ -1,0 +1,92 @@
+// The receipts under the command bar (docs/31 §5, w03-receipts, ADR-037): one row for each item of a save, its type
+// mark, its title and its state; one row for a save that has no items yet (sending, or not saved), titled by the first
+// line of what was typed. The latest save first.
+import type { ReactNode } from 'react';
+import { useText } from './I18nProvider.tsx';
+import { firstLine, type IngestionItem, type Receipt, type Receipts as ReceiptsApi } from './ingest.ts';
+import { Pill, type PillTone } from './ui/Pill.tsx';
+import { Row, RowList } from './ui/RowList.tsx';
+import { markFor, TypeMark } from './ui/TypeMark.tsx';
+
+type Text = ReturnType<typeof useText>;
+
+/** An item's detail and state (ADR-037): saved, then queued, being processed or done; or what else became of it. */
+function stateOf(item: IngestionItem, text: Text): { sub: string | null; pill: string; tone: PillTone } {
+  const snippet = item.resource_type === 'note' && item.resource_subtype === 'snippet';
+  const saved = text(snippet ? 'receipt.saved_snippet' : 'receipt.saved_processing');
+  switch (item.status) {
+    case 'queued':
+      return { sub: saved, pill: text('state.processing.queued'), tone: 'plain' };
+    case 'processing':
+      return { sub: saved, pill: text('state.processing.processing'), tone: 'info' };
+    case 'succeeded':
+      return { sub: saved, pill: text('receipt.done'), tone: 'ok' };
+    case 'duplicate':
+      return { sub: text('receipt.exists'), pill: text('receipt.merged'), tone: 'plain' };
+    case 'needs_action':
+      return { sub: saved, pill: text('state.processing.needs_action'), tone: 'warn' };
+    case 'failed':
+      return { sub: text('receipt.failed'), pill: text('state.processing.failed'), tone: 'danger' };
+    case 'cancelled':
+      return { sub: null, pill: text('receipt.cancelled'), tone: 'plain' };
+  }
+}
+
+function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text): ReactNode[] {
+  const title = firstLine(receipt.sent.input_text) || '…';
+  const one = (sub: string | null, meta: ReactNode) => (
+    <Row key={receipt.id} title={title} sub={sub ?? false} meta={meta} />
+  );
+  switch (receipt.phase) {
+    case 'sending':
+      return [one(null, <Pill busy>{text('receipt.sending')}</Pill>)];
+    case 'offline':
+      return [one(text('receipt.offline'), <Pill tone="danger">{text('receipt.not_saved')}</Pill>)];
+    case 'refused':
+      return [one(text('receipt.error'), <Pill tone="danger">{text('receipt.not_saved')}</Pill>)];
+    case 'unknown':
+      return [
+        one(
+          text('receipt.unknown'),
+          api.retryable(receipt) && (
+            <button type="button" className="linkish" onClick={() => api.retry(receipt.id)}>
+              {text('error.retry')}
+            </button>
+          ),
+        ),
+      ];
+    case 'saved':
+      if (!receipt.status || receipt.status.items.length === 0) {
+        return [one(text('receipt.saved_processing'), <Pill>{text('state.processing.queued')}</Pill>)];
+      }
+      return receipt.status.items.map((item) => {
+        const mark = markFor(item.resource_type, item.resource_subtype);
+        const { sub, pill, tone } = stateOf(item, text);
+        return (
+          <Row
+            key={`${receipt.id}-${item.id}`}
+            mark={mark && <TypeMark type={mark} />}
+            title={item.title ?? title}
+            sub={sub ?? false}
+            meta={<Pill tone={tone}>{pill}</Pill>}
+          />
+        );
+      });
+  }
+}
+
+export function ReceiptList({ api }: { api: ReceiptsApi }) {
+  const text = useText();
+  if (api.receipts.length === 0) return null;
+  return (
+    <section className="receipts" aria-label={text('receipt.title')}>
+      <div className="section-title">
+        <span>{text('receipt.title')}</span>
+        <button type="button" className="linkish" onClick={api.clear}>
+          {text('receipt.clear')}
+        </button>
+      </div>
+      <RowList>{api.receipts.flatMap((receipt) => rowsOf(receipt, api, text))}</RowList>
+    </section>
+  );
+}
