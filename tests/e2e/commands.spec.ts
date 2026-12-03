@@ -102,3 +102,12 @@ test('at 360px the line that says no command answers uses the whole width of the
   });
   expect(words).toBeGreaterThan(64 * 2);
 });
+
+test('a mouse click on an option chooses it once, and the field keeps the focus', async ({ page }) => {
+  const field = await home(page);
+  await field.fill('/w');
+  await page.getByRole('option').nth(1).click();
+  await expect(field).toHaveValue('/网页 ');
+  await expect(field).toBeFocused();
+  await expect(page.getByRole('option')).toHaveCount(0);
+});

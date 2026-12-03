@@ -363,3 +363,19 @@ test("Enter held on the main button: its repeats are stopped, the first press is
   assert.equal(keydown(true), false, 'a repeat is stopped');
   await act(async () => page.root.unmount());
 });
+
+test('an option activated by a click alone (as assistive technology does) is chosen, but not while composing', async () => {
+  const page = await bar();
+  await page.type('/w');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true }));
+  });
+  await act(async () => (page.options()[1] as HTMLElement | undefined)?.click());
+  assert.equal(page.typed(), '/w', 'not while composing');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await act(async () => (page.options()[1] as HTMLElement | undefined)?.click());
+  assert.equal(page.typed(), '/网页 ');
+  await act(async () => page.root.unmount());
+});

@@ -47,6 +47,9 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
                 event.preventDefault();
                 onPick(command);
               }}
+              // Activated without a press (assistive technology sends a click alone): the same choice. After a press the
+              // menu has closed, so no click follows it.
+              onClick={() => onPick(command)}
             >
               <span className="menu__name">{nameOf(command, locale)}</span>
               <span className="menu__alias">
