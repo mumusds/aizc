@@ -20,7 +20,7 @@ const SWITCHES: readonly string[] = ['save', 'search', 'memo']; // the modes Tab
 export const SEARCH_QUERY_MAX = 4000; // SearchRequest.query's maxLength (contracts/openapi.yaml), in characters
 const FILES_PER_BATCH = enums.limits.files_per_batch;
 // How long the bar waits for the preferences before it takes the defaults (a request that never ends sends nothing).
-export const PREFERENCES_WAIT_MS = 5000;
+const PREFERENCES_WAIT_MS = 5000;
 /** More characters (code points, as the API counts) than a search may send: the bar says so and sends nothing. */
 const tooLong = (query: string) => query.length > SEARCH_QUERY_MAX && Array.from(query).length > SEARCH_QUERY_MAX;
 
@@ -146,7 +146,9 @@ export function App() {
   }, []);
 
   const edit = (next: string) => {
-    if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
+    // Tab's choice holds while the text stays switchable; cleared (nothing typed, nothing attached), the bar starts over.
+    const cleared = trim(next) === '' && files.length === 0;
+    if (cleared || !modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
   const submit = (value: string) => {
@@ -277,11 +279,25 @@ export function App() {
 }
 
 const DEFAULTS: Preferences = { auto_encrypt_weak: 'encrypt', short_text_enter: 'search' }; // user_settings' defaults
+// Preferences' required fields (contracts/openapi.yaml; home.test.tsx holds this list to the contract).
+export const PREFERENCES_REQUIRED = [
+  'locale',
+  'timezone',
+  'auto_encrypt_weak',
+  'short_text_enter',
+  'live_search_guard',
+  'ai_output_locale',
+  'appearance',
+  'default_ai_policy',
+] as const;
 
-/** The two preferences the bar reads, from the answer as it came: anything else than their values (a field missing or
- * null, a body that is no object) leaves the defaults, as preferences that cannot be read do. */
+/** The two preferences the bar reads, from the answer as it came. The answer must be the contract's Preferences, every
+ * field it requires there, and the two the bar reads one of their values; anything else (a body that is no object, a
+ * field missing, null or out of its values) leaves the defaults, as preferences that cannot be read do. */
 function preferencesOf(body: unknown): Preferences {
-  const given = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
+  const given =
+    typeof body === 'object' && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  if (!PREFERENCES_REQUIRED.every((field) => Object.hasOwn(given, field))) return DEFAULTS;
   const weak = given.auto_encrypt_weak;
   const short = given.short_text_enter;
   return (weak === 'encrypt' || weak === 'prompt') && (short === 'search' || short === 'memo')

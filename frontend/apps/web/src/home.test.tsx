@@ -9,11 +9,14 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
-import { LIVE_SEARCH_DEBOUNCE_MS } from './search.ts';
-import { PREFERENCES_WAIT_MS, SEARCH_QUERY_MAX } from './App.tsx';
+import { PREFERENCES_REQUIRED, SEARCH_QUERY_MAX } from './App.tsx';
+import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { readFileSync } from 'node:fs';
 
 const { document } = dom.window;
+// The waits the tests hold the page to, from the contract and the task, not from the page's own constants.
+const LIVE_SEARCH_DEBOUNCE_MS = enums.limits.live_search_debounce_ms; // R037: 250 ms
+const PREFERENCES_WAIT_MS = 5000; // the bar waits 5 s for the preferences, then takes the defaults
 const original = globalThis.fetch;
 const zh = catalogs['zh-CN'];
 const en = catalogs.en;
@@ -31,6 +34,17 @@ const HIT = {
   rank_score: 1,
   match_reasons: ['title'],
   is_encrypted: false,
+};
+// A user's preferences as GET /settings/preferences answers them: every field the contract requires.
+const SAVED = {
+  locale: 'zh-CN',
+  timezone: 'Asia/Shanghai',
+  auto_encrypt_weak: 'encrypt',
+  short_text_enter: 'search',
+  live_search_guard: true,
+  ai_output_locale: null,
+  appearance: {},
+  default_ai_policy: {},
 };
 let mounted: (() => Promise<void>) | null = null;
 afterEach(async () => {
@@ -67,7 +81,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       await hold.preferences;
       if (hold.preferencesFail) return json(503, { error: { code: 'unavailable' } });
       if ('preferencesBody' in hold) return json(200, hold.preferencesBody);
-      return json(200, { auto_encrypt_weak: 'encrypt', short_text_enter: 'search', ...preferences });
+      return json(200, { ...SAVED, ...preferences }); // the whole of Preferences, as the API answers
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
     if (path === '/search') {
@@ -226,6 +240,7 @@ test('Tab with short text kept as memos moves between memo and search', async (t
 });
 
 test('live search asks once, with the final text, after it has rested 250 ms', async (t) => {
+  assert.equal(LIVE_SEARCH_DEBOUNCE_MS, 250);
   const page = await home(t);
   await page.type('向');
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
@@ -475,14 +490,17 @@ test('preferences that do not come in time leave the defaults, and a later answe
   const page = await home(t, { short_text_enter: 'memo', auto_encrypt_weak: 'prompt' }, { preferences });
   await page.type('向量数据库');
   await page.wait(PREFERENCES_WAIT_MS - 1);
-  assert.equal(page.searches.length, 0, 'still waiting for them');
+  await page.press('Enter');
+  assert.equal(page.searches.length, 0, 'still waiting for them: Enter sends nothing yet');
   await page.wait(1);
-  await page.wait(LIVE_SEARCH_DEBOUNCE_MS);
+  await page.press('Enter');
   assert.deepEqual(
     page.searches.map((s) => s.body),
     [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
-    'the defaults: short text is searched',
+    'the defaults: short text is searched, at once on Enter',
   );
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 1, 'Enter overtook the live search');
   await act(async () => answer?.());
   await settle();
   assert.equal(page.label(), zh['command.mode.search'], 'the late memo preference is not taken');
@@ -765,11 +783,14 @@ test('Enter on a slash word no command matches searches the text and closes the 
 });
 
 test('preferences answered in another shape than the contract’s leave the defaults: an email is not searched', async (t) => {
+  const withoutLocale = Object.fromEntries(Object.entries(SAVED).filter(([field]) => field !== 'locale'));
   for (const body of [
-    { auto_encrypt_weak: null, short_text_enter: 'search' },
+    { ...SAVED, auto_encrypt_weak: null },
     null,
+    [],
     { short_text_enter: 'memo' },
-    { auto_encrypt_weak: 'prompt', short_text_enter: 'later' }, // one field right is not enough
+    { ...SAVED, auto_encrypt_weak: 'prompt', short_text_enter: 'later' }, // one field right is not enough
+    { ...withoutLocale, auto_encrypt_weak: 'prompt' }, // both right, but not the whole of Preferences
   ]) {
     const page = await home(t, {}, { preferencesBody: body });
     await page.type('name@example.com');
@@ -830,4 +851,28 @@ test('the result Up and Down stand on is scrolled into sight', async (t) => {
   } finally {
     prototype.scrollIntoView = original;
   }
+});
+
+test('the fields the bar requires of the preferences are those the contract requires', () => {
+  const openapi = JSON.parse(readFileSync(new URL('../../../../contracts/openapi.json', import.meta.url), 'utf8')) as {
+    components: { schemas: { Preferences: { required: string[] } } };
+  };
+  assert.deepEqual([...PREFERENCES_REQUIRED].sort(), [...openapi.components.schemas.Preferences.required].sort());
+  assert.deepEqual(Object.keys(SAVED).sort(), [...PREFERENCES_REQUIRED].sort());
+});
+
+test('a cleared bar drops Tab’s choice: the next short text is a memo again, and is not searched', async (t) => {
+  const page = await home(t, { short_text_enter: 'memo' });
+  await page.type('周三前过一遍文案');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.press('Enter');
+  assert.equal(page.searches.length, 1);
+  await page.press('Escape'); // the results close
+  await page.press('Escape'); // the text clears
+  assert.equal(page.field.value, '');
+  await page.type('周四开会');
+  assert.equal(page.label(), zh['command.mode.memo']);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 1);
 });
