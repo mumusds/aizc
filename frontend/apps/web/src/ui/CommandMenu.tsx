@@ -40,8 +40,10 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
               className="menu__item"
               role="option"
               aria-selected={index === active}
-              // A press, not a click: the field keeps the focus.
+              // A press of the main button, not a click: the field keeps the focus. Another button (a context menu, a
+              // middle press) chooses nothing.
               onMouseDown={(event) => {
+                if (event.button !== 0) return;
                 event.preventDefault();
                 onPick(command);
               }}

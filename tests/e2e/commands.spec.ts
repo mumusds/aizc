@@ -43,23 +43,29 @@ test('each kind of key calls up its command; Up, Down and Enter choose from the 
 
 test('while an input method composes, Enter, Tab, Space and the arrows choose nothing', async ({ page }) => {
   const field = await home(page);
-  await field.fill('/k');
+  await field.fill('/w'); // three commands, so a move would show
   const options = page.getByRole('option');
-  await expect(options.first()).toContainText('开源');
-  // Between compositionstart and compositionend the browser marks each key as composing (isComposing).
-  await field.evaluate((element) => {
-    element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-    for (const key of ['ArrowDown', 'Enter', 'Tab', ' ', 'Escape']) {
-      element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
-    }
-  });
-  await expect(field).toHaveValue('/k');
+  await expect(options).toHaveCount(3);
   await expect(options.first()).toHaveAttribute('aria-selected', 'true');
+  // Between compositionstart and compositionend the browser marks each key as composing (isComposing).
+  await field.evaluate((element) => element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+  for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', ' ', 'Escape']) {
+    await field.evaluate((element, pressed) => {
+      element.dispatchEvent(
+        new KeyboardEvent('keydown', { key: pressed, bubbles: true, cancelable: true, isComposing: true }),
+      );
+    }, key);
+    await expect(options.first(), key).toHaveAttribute('aria-selected', 'true');
+    await expect(options, key).toHaveCount(3);
+    await expect(field, key).toHaveValue('/w');
+  }
   await field.evaluate((element) => {
     element.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
   });
-  await field.press('Enter'); // composition over: Enter chooses again
-  await expect(field).toHaveValue('/开源 ');
+  await field.press('ArrowDown'); // composition over: the keys work again
+  await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await field.press('Enter');
+  await expect(field).toHaveValue('/网页 ');
 });
 
 test('the highlight stays in sight: Up from the first command shows the last, inside the list', async ({ page }) => {
@@ -76,4 +82,16 @@ test('the highlight stays in sight: Up from the first command shows the last, in
     expect(shown.y).toBeGreaterThanOrEqual(list.y - 1);
     expect(shown.y + shown.height).toBeLessThanOrEqual(list.y + list.height + 1);
   }
+});
+
+test('at 360px the line that says no command answers uses the whole width of the list', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 760 });
+  const field = await home(page);
+  await field.fill('/zzz');
+  const none = page.locator('.menu__item--none');
+  await expect(none).toHaveText(zh('command.menu.none'));
+  const list = await page.getByRole('listbox').boundingBox();
+  const line = await none.boundingBox();
+  expect(list && line).toBeTruthy();
+  if (list && line) expect(line.width).toBeGreaterThan(list.width * 0.8);
 });

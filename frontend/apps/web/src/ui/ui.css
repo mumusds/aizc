@@ -566,11 +566,19 @@ body:has(.statusbar) {
   font-size: var(--fs-xs);
 }
 @media (max-width: 760px) {
-  .menu__item {
+  .menu__item:not(.menu__item--none) {
     grid-template-columns: 64px minmax(0, 1fr) auto;
   }
   .menu__desc {
     display: none;
+  }
+}
+/* Forced colours drop the background and the inset line that mark the active row (focus stays in the field): the
+   row draws the common focus ring instead. */
+@media (forced-colors: active) {
+  .menu__item[aria-selected='true'] {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
 }
 @media (any-pointer: coarse) {

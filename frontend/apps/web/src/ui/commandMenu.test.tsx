@@ -11,6 +11,7 @@ import { I18nProvider } from '../I18nProvider.tsx';
 import { catalogs, type Locale } from '../i18n.ts';
 import { CommandBar } from './CommandBar.tsx';
 import { CommandMenu } from './CommandMenu.tsx';
+import { plain, rules } from '../css.testing.ts';
 
 const { document } = dom.window;
 
@@ -246,4 +247,41 @@ test('with no option to mark, a word too long for any key is not folded through'
   assert.ok(container.querySelector('.menu__item--none'));
   assert.ok(took < 60, `${took.toFixed(1)} ms`); // folding it would take over 100
   await act(async () => root.unmount());
+});
+
+test('only the main button chooses: a right or middle press leaves the word as typed', async () => {
+  const page = await bar();
+  await page.type('/w');
+  const web = page.options()[1];
+  for (const button of [1, 2]) {
+    await act(async () => {
+      web?.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button }));
+    });
+    assert.equal(page.typed(), '/w', `button ${button}`);
+  }
+  await act(async () => {
+    web?.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+  });
+  assert.equal(page.typed(), '/网页 ');
+  await act(async () => page.root.unmount());
+});
+
+test('narrow, the line that says no command answers takes the whole row; forced colours ring the active row', () => {
+  const narrow = rules.filter(({ context }) => context === '@media (max-width: 760px)');
+  const menuColumns = narrow.filter(
+    ({ selector, declarations }) =>
+      selector.includes('menu__item') && declarations.some(({ property }) => property === 'grid-template-columns'),
+  );
+  assert.deepEqual(
+    menuColumns.map(({ selector }) => selector),
+    ['.menu__item:not(.menu__item--none)'],
+  );
+  const forced = rules.find(
+    ({ context, selector }) =>
+      context === '@media (forced-colors: active)' && selector === ".menu__item[aria-selected='true']",
+  );
+  assert.deepEqual(plain(forced?.declarations), [
+    { property: 'outline', value: '2px solid var(--focus)' },
+    { property: 'outline-offset', value: '-2px' },
+  ]);
 });
