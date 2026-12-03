@@ -107,3 +107,21 @@ def classify_url(url: str) -> Kind:
     if path in ("", "/") and not parts.query:
         return "website"
     return "article"
+
+
+# A link as typed: http(s) up to the first space or a mark that ends a sentence around it (the full-width comma,
+# full stop, semicolon, enumeration comma, exclamation and question marks, parentheses and quotation brackets), or
+# git@host:owner/repo
+SENTENCE_MARKS = "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b"
+LINK = re.compile(rf"https?://[^\s<>\"'{SENTENCE_MARKS}]+|\bgit@[A-Za-z0-9.-]+:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+TRAILING = ".,;:!?)]}'\""  # marks a sentence puts right after a link
+
+
+def links_in(input_text: str) -> list[str]:
+    """The links in the text, in the order written, with the marks a sentence puts after them left out."""
+    return [found.group(0).rstrip(TRAILING) for found in LINK.finditer(input_text)]
+
+
+def note_of(input_text: str) -> str:
+    """The text without its links, spaces collapsed: what a link item keeps as its note."""
+    return " ".join(LINK.sub(" ", input_text).split())

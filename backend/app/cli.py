@@ -38,9 +38,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         migrate.upgrade(url)
         log.info("database schema at revision %s", migrate.current(url))
         return 0
+    from app.pipeline import HANDLERS
     from app.worker import run
 
-    return run()
+    return run(HANDLERS)
 
 
 if __name__ == "__main__":

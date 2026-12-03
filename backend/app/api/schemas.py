@@ -477,3 +477,89 @@ class SearchResponse(Body):
     answer: SearchAnswer | None
     degraded_reasons: list[str]
     next_cursor: str | None
+
+
+# ---------------------------------------------------------------- saving (createIngestion, getIngestion; R001)
+
+INPUT_TEXT_MAX = 2 * 1024 * 1024  # IngestionRequest.input_text's maxLength, in characters: 2 MiB (docs/09 section 5)
+
+
+class Hints(Body):
+    tags: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=20)
+    note: str | None = Field(default=None, max_length=20000)
+    category_ids: list[Uuid] = Field(default_factory=list, max_length=10)
+    type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
+    subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
+
+
+class IngestionOptions(Body):
+    discovery_policy: Literal["suggest", "save", "none"] = "suggest"
+    archive_policy: Literal["clean_and_raw", "link_only"] = "clean_and_raw"
+    ai_policy: Literal["inherit", "disabled", "local_only", "remote_allowed"] = "inherit"
+    read_later: StrictBool = False
+    link_extract: Literal["none", "any", "github"] = "none"
+    fetch_content: StrictBool = True
+
+
+class GeneratedContent(Body):
+    title: str = Field(min_length=1, max_length=500)
+    markdown: str = Field(min_length=1, max_length=1_500_000)
+    producer: str | None = Field(default=None, max_length=200)
+    source_resource_ids: list[Uuid] = Field(default_factory=list, max_length=100)
+
+
+class IngestionRequest(Body):
+    """The contract's anyOf and allOf as a check after the fields: something to save (text that is not empty, at least
+    one asset, or generated content), and generated content only as ai_generated."""
+
+    input_text: str = Field(default=NOT_GIVEN, max_length=INPUT_TEXT_MAX)
+    asset_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
+    source_kind: Literal["manual", "extension", "api", "import", "ai_generated"]
+    source_url: str | None = Field(default=None, json_schema_extra={"format": "uri"})
+    hints: Hints = Field(default_factory=Hints)
+    options: IngestionOptions = Field(default_factory=IngestionOptions)
+    generated_content: GeneratedContent = Field(default=NOT_GIVEN)
+    command: Literal[
+        "open_source", "web", "document", "memo", "remind", "later", "encrypt", "import", "search", "ask", "urls",
+        "top", "recent", "discover", "review",
+    ] = Field(default=NOT_GIVEN)  # fmt: skip
+    client: Literal["web", "extension", "cli", "api", "mcp"] = Field(default=NOT_GIVEN)
+
+    _text = field_validator("input_text", "source_url")(_no_nul)
+
+    @model_validator(mode="after")
+    def _something_to_save(self) -> "IngestionRequest":
+        given = self.model_fields_set
+        if not (("input_text" in given and self.input_text) or ("asset_ids" in given and self.asset_ids)) and (
+            "generated_content" not in given
+        ):
+            raise ValueError("input_text, asset_ids or generated_content is required")
+        if "generated_content" in given and self.source_kind != "ai_generated":
+            raise ValueError("generated_content comes as source_kind ai_generated")
+        return self
+
+
+class IngestionReceipt(Body):
+    ingestion_id: UUID
+    job_id: UUID
+    status: Literal["accepted"]
+    status_url: str
+
+
+class IngestionItem(Body):
+    id: UUID
+    status: Literal["queued", "processing", "succeeded", "duplicate", "needs_action", "failed", "cancelled"]
+    resource_id: UUID | None
+    warnings: list[str]
+    # The contract writes this as type [string, null] with null among the enum values (as OutputLocale).
+    resource_type: Annotated[
+        Literal["project", "article", "website", "document", "note", "image", "secret", None],
+        Field(json_schema_extra={"type": ["string", "null"]}),
+    ]
+
+
+class IngestionStatus(Body):
+    id: UUID
+    status: Literal["accepted", "processing", "completed", "partial", "failed", "cancelled"]
+    items: list[IngestionItem]
+    total: int = Field(ge=0)
