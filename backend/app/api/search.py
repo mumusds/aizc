@@ -342,7 +342,7 @@ def search(
     body: schemas.SearchRequest,
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(SEARCH), scope="function")],
 ) -> schemas.SearchResponse:
-    found = [w.lower() for w in words(body.query)]
+    found = words(body.query)  # the database lower-cases them, as it does the texts
     conditions, params = _filters(body.filters)
     applied = body.filters.model_dump(mode="json", exclude_unset=True) | {"library_states": body.filters.library_states}
     keys = SORTS[body.sort]
