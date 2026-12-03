@@ -1411,5 +1411,9 @@ def test_an_address_the_settings_would_not_take_gets_nothing(
     config = cfg(live_config, allowed=allow(remote))
     spaced = entry(live_db, account, "remote", f"http://127.0.0.1:{remote.port}/v 1")
     assert refused(engine, config, call(account, spaced)) == "bad_url"
+    base = f"http://127.0.0.1:{remote.port}/"
+    too_long = entry(live_db, account, "remote", base + "v" * (2001 - len(base)))  # the contract holds 2,000 (R5-05)
+    assert refused(engine, config, call(account, too_long)) == "bad_url"
     assert remote.requests == []
-    assert send(engine, config, call(account, entry(live_db, account, "remote", url(remote))), timeout=5).status == 200
+    longest = entry(live_db, account, "remote", base + "v" * (2000 - len(base)))
+    assert send(engine, config, call(account, longest), timeout=5).status == 200 and len(remote.requests) == 1

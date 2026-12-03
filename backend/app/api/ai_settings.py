@@ -104,7 +104,8 @@ READ_SETTINGS = """
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
-                                  base_url AS stored_base_url, encode(sha256(secret_ciphertext), 'hex') AS key_digest
+                                  base_url AS stored_base_url,
+                                  capabilities->>'key_mac' AS key_digest  -- ADR-036: never decrypted here
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -128,11 +129,11 @@ def _decimal(amount: float | None) -> Decimal | None:
 
 
 def version(entry: Mapping[str, Any]) -> str:
-    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and a digest of
-    its key's ciphertext, never the key. Any change to them is a new version. The address counts as getAISettings shows
-    it, with whether the stored one is plain: a stored address that is not plain may hide a secret in what is not
-    shown, and the last hop never sends to it, so the fingerprint must not hash it (R3-06). A connector's address is
-    the connector's own, so it does not count."""
+    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
+    digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
+    version. The address counts as getAISettings shows it, with whether the stored one is plain: a stored address that
+    is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must
+    not hash it (R3-06). A connector's address is the connector's own, so it does not count."""
     stored = entry["stored_base_url"]
     address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
     canonical = [
