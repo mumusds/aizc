@@ -14356,6 +14356,15 @@
               "$ref": "#/components/schemas/AIProvider"
             },
             "maxItems": 20
+          },
+          "daily_spent": {
+            "type": "number",
+            "minimum": 0,
+            "description": "当日（UTC）发往云端模型的已花费用，美元；在途的与费用未知的按预留计（ADR-036）。只读。"
+          },
+          "daily_spent_unknown": {
+            "type": "boolean",
+            "description": "当日已花里有没有按预留计入的未知费用（ADR-036）。只读。"
           }
         },
         "required": [
@@ -14365,7 +14374,9 @@
           "embedding_dimension",
           "output_locale",
           "routing",
-          "providers"
+          "providers",
+          "daily_spent",
+          "daily_spent_unknown"
         ],
         "additionalProperties": false
       },
@@ -14904,7 +14915,8 @@
           "max_cost": {
             "type": "number",
             "minimum": 0,
-            "maximum": 1
+            "maximum": 1,
+            "description": "这一次探测连同重试可以花的总上限，美元，至多两位小数（ADR-036、ADR-030）。"
           },
           "provider_id": {
             "type": "string",
@@ -15104,7 +15116,9 @@
               "string",
               "null"
             ],
-            "writeOnly": true
+            "maxLength": 4096,
+            "writeOnly": true,
+            "description": "不写或 null 保留已存的密钥（位置、适配器或地址变了而没有新密钥时作废）；非空字符串替换；空字符串删除。只有 location=remote 的条目能有密钥，不能含控制字符（ADR-036）。"
           }
         },
         "required": [

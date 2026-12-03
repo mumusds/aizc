@@ -145,6 +145,16 @@ def test_enums_match_between_contracts():
     for name in ('AISettings', 'AISettingsWrite'):
         budget = S[name]['properties']['daily_budget']
         assert (budget['minimum'], budget['maximum'], 'multipleOf' in budget) == (0, 1000000, False)
+    # ADR-036：模型密钥至多 4096 个字符、只写；当日已花是只读的响应字段；探测的上限是 0 到 1 美元，不用 multipleOf
+    key = S['AIProviderWrite']['properties']['api_key']
+    assert (key['type'], key['maxLength'], key['writeOnly']) == (['string', 'null'], 4096, True)
+    assert 'api_key' not in S['AIProvider']['properties'] and S['AIProvider']['properties']['api_key_configured']['type'] == 'boolean'
+    spent = S['AISettings']['properties']
+    assert (spent['daily_spent']['type'], spent['daily_spent']['minimum'], spent['daily_spent_unknown']['type']) == ('number', 0, 'boolean')
+    assert {'daily_spent', 'daily_spent_unknown'} <= set(S['AISettings']['required'])
+    assert not {'daily_spent', 'daily_spent_unknown'} & set(S['AISettingsWrite']['properties'])
+    cost = S['TestProviderRequest']['properties']['max_cost']
+    assert (cost['minimum'], cost['maximum'], 'multipleOf' in cost) == (0, 1, False)
     assert S['VaultItemWrite']['properties']['detected_kinds']['items']['enum'] == E['secret_kinds']
     # ADR-011：回答状态、令牌权限、正文来源三处枚举与唯一来源一致
     assert S['SearchAnswer']['properties']['status']['enum'] == E['answer_statuses']
