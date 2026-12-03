@@ -297,3 +297,37 @@ test('Escape held down closes the menu once and keeps the text; a second press c
   assert.equal(page.typed(), '');
   await act(async () => page.root.unmount());
 });
+
+test('Enter held down chooses once: its repeats neither submit nor choose again', async () => {
+  const page = await bar();
+  await page.type('/ka');
+  await page.press('Enter');
+  assert.equal(await page.press('Enter', { repeat: true }), false);
+  assert.equal(page.typed(), '/开源 ');
+  assert.deepEqual(page.submitted, [], 'ka is not a whole key: Enter only chose');
+  await page.press('Enter');
+  assert.deepEqual(page.submitted, ['/开源 '], 'a second press submits');
+  await act(async () => page.root.unmount());
+});
+
+test('a press on the menu while an input method composes chooses nothing; after it, the press chooses', async () => {
+  const page = await bar();
+  await page.type('/w');
+  const web = () => page.options()[1];
+  const pressWeb = () =>
+    act(async () => {
+      web()?.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    });
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true }));
+  });
+  await pressWeb();
+  assert.equal(page.typed(), '/w');
+  assert.equal(page.selected(), page.options()[0]);
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await pressWeb();
+  assert.equal(page.typed(), '/网页 ');
+  await act(async () => page.root.unmount());
+});

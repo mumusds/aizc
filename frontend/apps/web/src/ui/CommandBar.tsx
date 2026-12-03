@@ -63,6 +63,9 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   // The active option, moved on this text: any change of the text starts again at the first command.
   const [cursor, setCursor] = useState<{ text: string; index: number }>({ text: '', index: 0 });
   const active = cursor.text === value ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
+  // Between compositionstart and compositionend an input method is composing: a press on the menu chooses nothing
+  // then, as no key does (docs/14 §4).
+  const composingNow = useRef(false);
   /** The bar changes the text: the menu opens again (if the text is a command word) at its first command. */
   const edit = (next: string) => {
     setClosedFor(null);
@@ -109,8 +112,9 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   }, [value]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composing(event)) return;
-    // Escape held down repeats: the repeats do nothing, so one press closes the menu and keeps the text.
-    if (event.key === 'Escape' && event.repeat) {
+    // A key held down repeats: Escape's and Enter's repeats do nothing, so one press is one step (Escape closes the
+    // menu and keeps the text; Enter chooses a command, or submits, once).
+    if ((event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) && event.repeat) {
       event.preventDefault();
       return;
     }
@@ -158,6 +162,12 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           onChange={(event) => edit(event.target.value)}
           onKeyDown={onKeyDown}
           onBlur={() => setClosedFor(value)}
+          onCompositionStart={() => {
+            composingNow.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingNow.current = false;
+          }}
           aria-autocomplete="list"
           aria-controls={open ? menuId : undefined}
           aria-activedescendant={open && commands.length > 0 ? optionId(menuId, active) : undefined}
@@ -178,7 +188,9 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           word={word}
           commands={commands}
           active={active}
-          onPick={(command) => choose(command, false)}
+          onPick={(command) => {
+            if (!composingNow.current) choose(command, false);
+          }}
         />
       )}
     </div>
