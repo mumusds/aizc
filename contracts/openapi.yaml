@@ -7674,12 +7674,29 @@ components:
           - image
           - secret
           - null
+        resource_subtype:
+          type:
+          - string
+          - 'null'
+          enum:
+          - memo
+          - snippet
+          - bookmark
+          - video
+          - null
+          description: 资源的子类型，取值同 Resource.subtype；资源还没有建好，或它的类型没有子类型时为 null（ADR-037）。
+        title:
+          type: string
+          maxLength: 500
+          description: 回执这一行的标题（ADR-037）。资源建好以后是资源的标题；之前，链接项是它的链接，文字项是输入文字的第一个非空行，超过 500 个字符的截断并以省略号结尾。
       required:
       - id
       - status
       - resource_id
       - warnings
       - resource_type
+      - resource_subtype
+      - title
       additionalProperties: false
     IngestionStatus:
       type: object

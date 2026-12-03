@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-02T17:39:46Z",
+  "created_at": "2026-12-03T11:21:12Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14400163,
+  "total_bytes": 14407961,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 13251,
-      "sha256": "1490844e0660024ffd18f76229abea9dc673fc1ae8b34cfd18bb675b889a2c5b"
+      "bytes": 13719,
+      "sha256": "b6fc3b8f416ede3adc14223a17569d60a2bcd1fcfda6163a1557f3d2748cc408"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 13055,
-      "sha256": "7c14339b322d3c32b5f656e2edee22f2d1e84ca276240a780653cc34f7e94526"
+      "bytes": 13510,
+      "sha256": "91030458116b3a53c7149f674afa2933d18fff36564fb0ad18ec286d2c06f394"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -104,13 +104,13 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 483549,
-      "sha256": "0cedeb995da884661ef7ff66d018e4aa810d261b88f80b485733b80e578cd0dc"
+      "bytes": 484378,
+      "sha256": "8aedcc3670a1986d4ed4d2e4db135e8eb7d8783222374a34b52ab44671858cec"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 302308,
-      "sha256": "5b3f28b9ae38b66cd5cf98acc172ed328f3c090480802fa6d9d6863f01f4b8fc"
+      "bytes": 302994,
+      "sha256": "1cad13257c32ac840badfad0581b0d23f7a400123ebc552b0a47398b6e97aef7"
     },
     {
       "path": "contracts/requirements.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 127503,
-      "sha256": "668adac70050bf186bb5833ed99695b8a61a3a361085ebbd960c676effddf2fb"
+      "bytes": 132142,
+      "sha256": "966f4e69fa271662b1ecab1effb97768b550c6ea6c6f8b35753313d295b437c8"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 18125,
-      "sha256": "bab6b878bebe8d0a43e4db82bf61baead7721377078b436cbc660e99918e5581"
+      "bytes": 18846,
+      "sha256": "3c6d420a856624ee0072feda8c0b7ce6519f7470258525000b540503e2264131"
     },
     {
       "path": "docs/30_SOURCES.md",

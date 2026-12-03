@@ -704,3 +704,39 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 第 4 条：复制请求体的同时，调用方清空资源列表，或者加进私有正文与它的资源 id（复制之后没有复原），都拒绝（`call_changed`），没有记录，端点零次；写完运行记录、提交之前中断，没有记录，端点零次；只有状态行就断开的 200、`Content-Length: 0` 之后在空行之前断开的 200、在空行之前断开的 204 记 `unknown`（`incomplete_reply`），没有长度信息的 200 记 `unknown`（`unframed_reply`），完整的 `Content-Length: 0` 的 200 与完整的 204（即使它声明了分块）记 `succeeded`；完整的分块 200 记 `succeeded`，在最后一块之后、在结尾字段中途、或在响应头的空行之前断开的记 `unknown`（`incomplete_reply`）；写完运行记录、交给最后一跳之前耽误到截止时间以后，什么都不写出，记 `failed`（`timed_out`）；含孤立代理项、NaN 或集合的请求体被拒绝（`bad_payload`），没有记录，端点零次；恰好 8 MiB 的 200 回复记 `succeeded`，多 1 字节记 `unknown`（`reply_too_large`）；连不上记 `failed`；写完运行记录以后、最后一次判定取不到连接时记 `failed`（`timed_out`），端点零次；302 的状态行到了而响应没读完，记 `failed`（`http_status`）；只收到 100 或 103 就断开记 `unknown`，103 之后的 200 记 `succeeded`；local_only 资源的行被占时发往远端，按时拒绝，记录是 `failed`/`policy_forbids_remote`，不带资源；判定之后、写记录之前资源被删掉，记录同样保留拒绝原因、不带资源。
 
 **影响的文件。** `docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；实现在 T018 第 5 片：`backend/app/ai/egress.py`、`backend/app/ai/outbound.py`（1xx、回复是否完整、沿用调用的截止时间）、`tests/security/test_egress.py`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-037｜T001：存入回执每一项的标题与子类型，回执的文案键｜接受
+
+**背景。** T001 的步骤要求回执条目显示每一项的状态、随任务推进更新；验收要求回执里能看到按 `contracts/vectors/url_kind.json` 识别出的类型，并在原型与产品上做同一次普通链接存入、比对回执区域的截图（`w03-receipts`）。docs/31 第 5 节：存入的回执每一项一行，显示类型标记、标题（先是链接，取到后换成标题）与状态。合同在这里有两处缺口：
+
+1. `getIngestion` 回应里的 `IngestionItem` 只有 `id`、`status`、`resource_id`、`warnings`、`resource_type`，没有这一行的标题，也没有子类型。`resource_type` 是 `website` 时分不出网址与视频，是 `note` 时分不出备忘与片段，而类型标记按子类型区分（`type.website.bookmark`、`type.website.video`、`type.note.memo`、`type.note.snippet`）。让界面自己从输入里找链接、自己分类，就要在 TypeScript 里再写一遍服务器的链接识别（`backend/app/links.py`），同一段文字两边可能分出不同的项数与类型。
+2. 原型回执用到的几句话不在 `contracts/i18n` 里：区块标题旁的“清空”，存入那一行的“完成”与“已存入，正在后台整理”，文字存成片段的“已存为片段”，没有存成的“没有存入”，重复时的“已合并”。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。**
+
+- `IngestionItem` 加两个必有的字段：
+  - `title`（字符串，至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行。超过 500 个字符的截断，以省略号结尾，与 worker 给资源起标题的规则相同。
+  - `resource_subtype`（字符串或 null）：资源的子类型，取值与 `Resource.subtype` 相同（memo、snippet、bookmark、video）；资源还没有建好，或它的类型没有子类型时为 null。
+
+  两个字段只读出已经存下的东西（`resources.title`、`resources.subtype`、`ingestion_items.input_url`、`ingestions.raw_payload` 的输入文字），不加表与列。
+- 两份目录各加 10 个键，放在 `receipt.offline` 之后。前 6 个取原型的原句：
+  - `receipt.clear`：清空 / Clear；
+  - `receipt.done`：完成 / Done，存入那一行的状态；
+  - `receipt.not_saved`：没有存入 / Not saved，没有存成那一行的状态；
+  - `receipt.merged`：已合并 / Merged，重复那一行的状态（T011 用）；
+  - `receipt.saved_processing`：已存入，正在后台整理 / Saved; organizing in the background；
+  - `receipt.saved_snippet`：已存为片段 / Saved as a snippet。
+
+  后 4 个是接上真实接口才有的情形，原型没有后端，没有这几句，是新写的：
+  - `receipt.sending`：正在存入 / Saving，回车以后、服务器回 202 之前；
+  - `receipt.failed`：没有存入：后台处理出错。/ Not saved: something went wrong while processing it.，这一项处理失败；
+  - `receipt.cancelled`：已取消 / Cancelled，这一项被取消；
+  - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，请求被拒绝或服务器出错（断网仍用 `receipt.offline`）。
+
+**代价。** `getIngestion` 的回应多两个字段，客户端按 `additionalProperties: false` 严格校验的要跟着更新（现在只有本仓库的界面与测试）。读状态时要连上资源的标题与子类型；文字项在资源建好之前要读一次存入记录的输入文字（至多 2 MiB）。两份目录各多 10 个键。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。两个字段的取值由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例、端到端测试与回执区域的截图比对也在 T001 第 2 片，随那个 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段；不新增接口、表、列、命令、类型、枚举值。
