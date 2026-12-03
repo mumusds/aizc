@@ -48,6 +48,7 @@ API keys are not stored yet: that needs the server-side encryption key of docs/2
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
 """
 
+import hashlib
 import json
 from collections.abc import Mapping
 from decimal import Decimal
@@ -88,6 +89,7 @@ DEFAULTS: Mapping[str, Any] = {
 }
 IDENTITY = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")  # which model it is
 WRITTEN = ("name", *IDENTITY, "enabled")
+PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
@@ -101,7 +103,9 @@ READ_SETTINGS = """
                                   model_name, connector_id, enabled,
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
-                                  capabilities->'prices'->'output' AS output_price
+                                  capabilities->'prices'->'output' AS output_price,
+                                  CASE WHEN location = 'connector' THEN '' ELSE base_url END AS stored_base_url,
+                                  encode(sha256(secret_ciphertext), 'hex') AS key_digest
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -123,6 +127,17 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
+def version(entry: Mapping[str, Any]) -> str:
+    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity (the stored address), its
+    prices and a digest of its key's ciphertext, never the key. Any change to them is a new version."""
+    canonical = [
+        entry["location"], entry["provider_type"], entry["stored_base_url"], entry["model_name"],
+        None if entry["connector_id"] is None else str(entry["connector_id"]),
+        entry["input_price"], entry["output_price"], entry["key_digest"],
+    ]  # fmt: skip
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
     s = row._mapping if row.stored else DEFAULTS
@@ -136,8 +151,9 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         providers=[
             # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
             schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in ("created_at", "base_url")},
+                **{k: v for k, v in e.items() if k not in ("created_at", "base_url", "stored_base_url", "key_digest")},
                 base_url=shown_url(e["base_url"]),
+                version=version(e),
                 healthy=None,
                 last_checked_at=None,
             )
@@ -155,7 +171,9 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
             # too: an old row that still holds one is kept as GET shows it, not taken for another model (R4-01).
             """SELECT id, name, location, role, provider_type,
                       CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
-                      model_name, connector_id, enabled
+                      model_name, connector_id, enabled,
+                      CAST(capabilities->'prices'->>'input' AS float8) AS input_price,
+                      CAST(capabilities->'prices'->>'output' AS float8) AS output_price
                FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
         ),
         {"ws": ws},
@@ -178,7 +196,7 @@ def _as_stored(
     out = []
     for item in items:
         if item.id is None and item.api_key is None:
-            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in WRITTEN)), None)
+            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))), None)
             if match is not None:
                 free.remove(match)
                 item = item.model_copy(update={"id": match.id})
@@ -278,8 +296,7 @@ def _check_entries(
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
         if item.location != "remote":  # ADR-036: host and connector entries are not billed
-            prices = ("input_price", "output_price")
-            problems += [f"{at}.{price}" for price in prices if getattr(item, price) is not None]
+            problems += [f"{at}.{price}" for price in PRICES if getattr(item, price) is not None]
         fixed, live = _entry_problems(item, hosts, connectors)
         problems += [f"{at}.{field}" for field in fixed]
         if live is not None and item.id is not None and _kept(item, stored):

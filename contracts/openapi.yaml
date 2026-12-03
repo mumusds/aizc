@@ -9149,10 +9149,15 @@ components:
           maximum: 1
           description: 这一次探测连同重试可以花的总上限，美元，至多两位小数（ADR-036、ADR-030）。
         provider_id: *id005
+        provider_version:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: 确认框展示时条目的 version；与条目当前的不同就返回 409，要求重新确认（ADR-036）。
       required:
       - allow_billable
       - max_cost
       - provider_id
+      - provider_version
       additionalProperties: false
     Health:
       type: object
@@ -9234,6 +9239,10 @@ components:
           minimum: 0
           maximum: 10000
           description: 输出的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。
+        version:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: 条目的版本：模型身份、价格与密钥的指纹，不含密钥本身。探测请求回传它，条目变了就要重新确认（ADR-036）。只读。
       required:
       - id
       - name
@@ -9249,6 +9258,7 @@ components:
       - last_checked_at
       - input_price
       - output_price
+      - version
       additionalProperties: false
     AIProviderWrite:
       type: object

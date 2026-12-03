@@ -269,7 +269,9 @@ def test_a_remote_entry_with_a_stored_remote_policy_can_become_a_host_entry(
     page, csrf = signed_in(ai_app, account)
     (entry,) = contract.check("getAISettings", page.get(AI))["providers"]
     changed = put(page, csrf, settings([as_written(entry) | host(EMBED)]))
-    assert contract.check("setAISettings", changed)["providers"] == [entry | host(EMBED) | {"id": entry["id"]}]
+    (now,) = contract.check("setAISettings", changed)["providers"]
+    assert now == entry | host(EMBED) | {"id": entry["id"], "version": now["version"]}
+    assert now["version"] != entry["version"]  # another model (ADR-036)
 
 
 def test_a_connector_entry_needs_an_active_connector_of_the_workspace_when_bound_or_switched_on(
@@ -1133,3 +1135,37 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
     assert (body["daily_spent"], body["daily_spent_unknown"]) == (0.0325, True)
     stranger, _ = signed_in(ai_app, other)
     assert (stranger.get(AI).json()["daily_spent"], stranger.get(AI).json()["daily_spent_unknown"]) == (0, False)
+
+
+def test_an_entry_written_without_an_id_is_matched_with_its_prices_too(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """Two entries alike but for their input price: the one sent back without an id keeps its own id (R2-05)."""
+    page, csrf = signed_in(ai_app, make_account())
+    five, eight = REMOTE | {"input_price": 5.0}, REMOTE | {"input_price": 8.0}
+    saved = contract.check("setAISettings", put(page, csrf, settings([five, eight])))["providers"]
+    ids = {e["input_price"]: e["id"] for e in saved}
+    kept = contract.check("setAISettings", put(page, csrf, settings([eight])))["providers"]
+    assert [(e["id"], e["input_price"]) for e in kept] == [(ids[8.0], 8.0)]
+
+
+def test_an_entry_s_version_changes_with_its_model_or_prices_and_not_with_its_name_or_switch(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-036: what a probe is confirmed for. A fingerprint of the model identity, prices and key, never the key."""
+    page, csrf = signed_in(ai_app, make_account())
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    assert contract.check("getAISettings", page.get(AI))["providers"][0]["version"] == entry["version"]
+
+    def version_after(**changes: Any) -> str:
+        saved = contract.check("setAISettings", put(page, csrf, settings([as_written(entry, **changes)])))
+        return str(saved["providers"][0]["version"])
+
+    assert version_after(name="renamed", enabled=False) == entry["version"]
+    changed = {
+        version_after(input_price=1.0),
+        version_after(output_price=1.0),
+        version_after(model_name="other-model"),
+        version_after(base_url="https://llm.example.org/v1"),
+    }
+    assert entry["version"] not in changed and len(changed) == 4

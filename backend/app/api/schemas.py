@@ -182,6 +182,7 @@ class AIProvider(Body):
     last_checked_at: datetime | None
     input_price: Price
     output_price: Price
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")  # ADR-036: the entry's fingerprint, no key in it
 
 
 def _no_nul(value: str | None) -> str | None:

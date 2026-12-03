@@ -158,6 +158,9 @@ def test_enums_match_between_contracts():
     assert (spent['daily_spent']['type'], spent['daily_spent']['minimum'], spent['daily_spent_unknown']['type']) == ('number', 0, 'boolean')
     assert {'daily_spent', 'daily_spent_unknown'} <= set(S['AISettings']['required'])
     assert not {'daily_spent', 'daily_spent_unknown'} & set(S['AISettingsWrite']['properties'])
+    version = S['AIProvider']['properties']['version']
+    assert (version['type'], version['pattern'], 'version' in S['AIProvider']['required']) == ('string', '^[0-9a-f]{64}$', True)
+    assert 'version' not in S['AIProviderWrite']['properties']
     probe = O['paths']['/api/v1/settings/ai/test']['post']
     assert [(x['name'], x['in'], x['required']) for x in probe['parameters']] == [('Idempotency-Key', 'header', True)]
     assert S['VaultItemWrite']['properties']['detected_kinds']['items']['enum'] == E['secret_kinds']
@@ -548,7 +551,8 @@ def test_source_anchor_targets_exist():
 def test_a_probe_request_carries_a_billing_approval_and_a_cap_of_at_most_one_dollar():
     # ADR-036：探测要显式批准计费，上限是 0 到 1 美元的数；两位小数由接口层按 ADR-030 的办法判断
     v = api_validator('TestProviderRequest')
-    ok = {'allow_billable': True, 'max_cost': 0.29, 'provider_id': '00000000-0000-4000-8000-000000000001'}
+    ok = {'allow_billable': True, 'max_cost': 0.29, 'provider_id': '00000000-0000-4000-8000-000000000001',
+          'provider_version': 'a' * 64}
     assert not list(v.iter_errors(ok))
     assert not list(v.iter_errors(ok | {'max_cost': 0})) and not list(v.iter_errors(ok | {'max_cost': 1}))
     refused = [
@@ -558,6 +562,9 @@ def test_a_probe_request_carries_a_billing_approval_and_a_cap_of_at_most_one_dol
         ok | {'max_cost': -0.01},
         {k: x for k, x in ok.items() if k != 'allow_billable'},
         ok | {'allow_billable': False},
+        {k: x for k, x in ok.items() if k != 'provider_version'},
+        ok | {'provider_version': 'A' * 64},
+        ok | {'provider_version': 'a' * 63},
         ok | {'extra': 1},
     ]
     for body in refused:

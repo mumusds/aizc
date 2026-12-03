@@ -75,8 +75,9 @@ PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank"
 LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.workspace_id
                 WHERE p.workspace_id = :ws AND p.id = :id FOR KEY SHARE"""
 RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash, prompt_version,
-                                   model_version, state, result)
-                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
+                                   model_version, state, result, actual_cost)
+                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb),
+                        :actual)
                 RETURNING id"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
 SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
@@ -220,6 +221,9 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             "model": entry.model_name,
             "state": "failed" if reason else "running",
             "result": json.dumps({"error": reason} if reason else {}),
+            # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
+            # refusal, which writes nothing; a remote call's cost stays unknown (null) until T029 reads replies.
+            "actual": 0 if reason or entry.location != "remote" else None,
         }
         try:
             with conn.begin_nested():
@@ -294,15 +298,19 @@ def _decided_again(
     return deciding
 
 
-def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any]) -> None:
+def _finish(
+    engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any], *, unsent: bool = False
+) -> None:
+    """Records how the run ended; `unsent`: nothing was written, so it cost nothing (ADR-036 point 4)."""
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         conn.execute(
             text(
-                """UPDATE ai_runs SET state = :state, result = CAST(:result AS jsonb)
+                """UPDATE ai_runs SET state = :state, result = CAST(:result AS jsonb),
+                          actual_cost = CASE WHEN :unsent THEN 0 ELSE actual_cost END
                    WHERE id = :id AND workspace_id = :ws"""
             ),
-            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id},
+            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id, "unsent": unsent},
         )
 
 
@@ -328,14 +336,14 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
             config, target, PATHS[target.role], body, end=end,
             sending=_decided_again(engine, call, target),
         )  # fmt: skip
-    except outbound.Refused as exc:
-        _finish(engine, call, run_id, "failed", {"error": exc.reason})
+    except outbound.Refused as exc:  # the last hop refused: nothing was written
+        _finish(engine, call, run_id, "failed", {"error": exc.reason}, unsent=True)
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
             _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
             raise Blocked("http_status") from None
-        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason})
+        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason}, unsent=not exc.sent)
         raise Blocked(exc.reason) from None
     except BaseException:
         _finish(engine, call, run_id, "unknown", {"error": "interrupted"})

@@ -1352,3 +1352,30 @@ def test_a_held_workspace_row_ends_the_call_in_time(
         finally:
             let_go.cancel()
     assert took < 2.5 and remote.requests == [] and runs(live_db, account) == []
+
+
+def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 4: a host entry's run and a refusal (nothing written) cost 0, so a day of local calls shows no
+    unknown cost; a remote reply's cost is unknown (null) until T029 reads it from the reply."""
+    account = make_account()
+    settings(live_db, account)
+    local, remote = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    to_host = entry(live_db, account, "host", url(local))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+    switch_off(live_db, to_remote)
+    assert refused(engine, config, call(account, to_remote)) == "entry_disabled"
+    with live_db.admin() as su:
+        costs = su.execute(
+            "SELECT provider_config_id, state, actual_cost FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at, id",
+            (account.workspace_id,),
+        ).fetchall()
+    assert [(uuid.UUID(str(e)), state, cost) for e, state, cost in costs] == [
+        (to_host, "succeeded", 0), (to_remote, "succeeded", None), (to_remote, "failed", 0),
+    ]  # fmt: skip

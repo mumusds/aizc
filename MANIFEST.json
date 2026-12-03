@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T06:23:23Z",
+  "created_at": "2026-12-03T06:36:16Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14434995,
+  "total_bytes": 14440270,
   "files": [
     {
       "path": ".gitignore",
@@ -104,13 +104,13 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 486425,
-      "sha256": "f69d2d14812452c809388e87bb066f83a1004500d1932395c6ed599f9eed96f6"
+      "bytes": 487031,
+      "sha256": "1db50ab2fff27edaeda498959dc72dad62e8bb0f6dd601f5ddd3ccbd31b341a2"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 304225,
-      "sha256": "29f8d39a15dbe7f9d74e7acc5cb4198b5c5ccafbbdfcf857590ae9f40aa55e9c"
+      "bytes": 304743,
+      "sha256": "70a341b1e59b257749d343fb25ad537239cb6a31dcbb0089c7d6ff2a70bff9bb"
     },
     {
       "path": "contracts/requirements.json",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 11717,
-      "sha256": "40785922d15ff92070396cb472d1bcb7bb7c8f4ef1daaabfa87aeeb7acb83ded"
+      "bytes": 11926,
+      "sha256": "eace314b304c3239a422353bc35f5285df4dac3de36f8df176de80d19c87f991"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 150357,
-      "sha256": "1116827a69885a6861a33d1c2d5a2933097b0972ebcd75033c5e35e924abf0d1"
+      "bytes": 153632,
+      "sha256": "6c0d52e178a65c1919df75c62d2f939e1f1642aeff05342b0690fda6cd38019a"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 19558,
-      "sha256": "3f2a4d8ab13aad1308e7c1d70c11b780d771637f3868454813b931ce7e9a6a9b"
+      "bytes": 19782,
+      "sha256": "f85a94e18c022d6aa42fa7a8922edb02c51cbb30d0705a4305388bca54eb9777"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1384,8 +1384,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 33167,
-      "sha256": "d9a42961fe0fff4bed0ae4278ff9728c7d5497378ae39fba7ab7514e28f17043"
+      "bytes": 33610,
+      "sha256": "1974cfb07c47680a0248d2a099792d0b67ee4d4b4deabb0dd441bc76e9111d20"
     },
     {
       "path": "validation/test_database_live.py",
