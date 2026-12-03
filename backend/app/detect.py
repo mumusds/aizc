@@ -96,7 +96,8 @@ _KEY_RES = [
     re.compile(rf"{_KEY_NAME}{_SET}([!-~]{{8,}})"),
 ]
 _PW_KW = rf"(?:{_zh('password')}|{_B}{_ci('password', 'passwd', 'pwd', 'pass')}{_E})"
-_KNOWN_USERS = rf"{_B}{_ci('root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql')}{_E}"
+_ADMIN_NAMES = ("root", "admin", "administrator", "sa", "ubuntu", "postgres", "mysql")  # the usual admin user names
+_KNOWN_USERS = rf"{_B}{_ci(*_ADMIN_NAMES)}{_E}"
 # A user name: after a strong keyword it may follow directly; "user" and "login" are common words, so they need a mark.
 _USERNAME_RE = re.compile(
     rf"(?:(?:{_zh('username')}|{_B}{_ci('username')}{_E}){_MARK}"
@@ -118,7 +119,7 @@ _LINE_BREAK = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _STRONG = {"api_key", "private_key", "connection", "credential"}
 _PRE_TRIGGER = re.compile(
     rf"{_B}"  # the edge the credential rules use: （password: is as near a password as password:
-    rf"(?:{_ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}|{_KEY_NAME})"
+    rf"(?:{_ci(*_ADMIN_NAMES, 'password', 'passwd', 'pwd', 'pass', 'secret')}|{_KEY_NAME})"
     rf"(?![A-Za-z0-9_]){_MARK}[!-~]"
     rf"|(?:{_zh('username', 'password', 'key')}){_MARK}[!-~]"
 )
@@ -250,7 +251,9 @@ def detect_secret(text: str) -> Secret:
     for pattern in _KEY_RES:
         keys = list(pattern.finditer(work))
         for found in keys:
-            hit("api_key", *found.span(), found.group(found.lastindex or 0))
+            value = found.group(found.lastindex or 0)
+            # A key field's value ends where a link's query parameter does (?token=…&lang=en): that part too.
+            hit("api_key", *found.span(), value, re.split("[&#]", value, maxsplit=1)[0])
         work = _blanked(work, [found.span() for found in keys])  # what one pattern found, the next does not see
 
     # Links, as typed (a key inside one does not cut it short), except those that are connection strings: their host
@@ -312,6 +315,10 @@ def detect_secret(text: str) -> Secret:
         at = end
     pieces.append(base[at:])
     label = _SPACES_RE.sub(" ", _LABEL_NOISE.sub(" ", "".join(pieces))).strip(_LABEL_EDGES)
+    # Taking parts out may leave a short value standing as a word of its own (a password glued to its user name, in
+    # readerxy): looked for again in the label as it now is.
+    standing = [span for value in values if len(value) < VALUE_MIN for span in _occurrences(label, value)]
+    label = _SPACES_RE.sub(" ", _blanked(label, standing)).strip(_LABEL_EDGES)
     if len(label) > LABEL_MAX_CHARS:
         label = label[: LABEL_MAX_CHARS - 1] + "…"
     fallback = next(kind for kind in _FALLBACK_ORDER if kind in kinds)

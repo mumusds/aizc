@@ -79,7 +79,8 @@ const IP = `(?<![0-9.])(?:${OCTET}\\.){3}${OCTET}(?::${DIGIT}{1,5})?(?![0-9.])`;
 const URL_SOURCE = `https?://[^${SPACE}<>"']+`;
 const GIT_SCP_SOURCE = `${B}git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?(?=$|[${SPACE},，;；])`;
 const TRAILING_PUNCT = '。，；、,;)）】》>';
-const KNOWN_USERS = `${B}${ci('root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql')}${E}`;
+const ADMIN_NAMES = ['root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql']; // the usual admin user names
+const KNOWN_USERS = `${B}${ci(...ADMIN_NAMES)}${E}`;
 const PW_KW = `(?:${zh('password')}|${B}${ci('password', 'passwd', 'pwd', 'pass')}${E})`;
 
 const all = (pattern: RegExp, text: string): RegExpExecArray[] => Array.from(text.matchAll(pattern));
@@ -126,7 +127,7 @@ const LINE_BREAK = new RegExp(
 const STRONG: ReadonlySet<SecretKind> = new Set(['api_key', 'private_key', 'connection', 'credential']);
 const PRE_TRIGGER = new RegExp(
   `${B}` + // the edge the credential rules use: （password: is as near a password as password:
-    `(?:${ci('root', 'admin', 'administrator', 'password', 'passwd', 'pwd', 'pass', 'secret')}|${KEY_NAME})` +
+    `(?:${ci(...ADMIN_NAMES, 'password', 'passwd', 'pwd', 'pass', 'secret')}|${KEY_NAME})` +
     `(?![A-Za-z0-9_])${MARK}[!-~]` +
     `|(?:${zh('username', 'password', 'key')})${MARK}[!-~]`,
   'u',
@@ -285,7 +286,8 @@ export function detectSecret(text: string): Secret {
   work = blanked(work, spans);
   for (const pattern of KEY_RES) {
     const keys = all(pattern, work);
-    for (const found of keys) hit('api_key', ...span(found), last(found));
+    // A key field's value ends where a link's query parameter does (?token=…&lang=en): that part too.
+    for (const found of keys) hit('api_key', ...span(found), last(found), last(found).split(/[&#]/u, 1)[0] ?? '');
     work = blanked(
       work,
       keys.map((found) => span(found)),
@@ -361,6 +363,15 @@ export function detectSecret(text: string): Secret {
   }
   kept += base.slice(at);
   let label = stripEdges(kept.replace(LABEL_NOISE, ' ').replace(SPACES_RE, ' '));
+  // Taking parts out may leave a short value standing as a word of its own (a password glued to its user name, in
+  // readerxy): looked for again in the label as it now is.
+  const standing = [...values].filter((value) => Array.from(value).length < VALUE_MIN);
+  label = stripEdges(
+    blanked(
+      label,
+      standing.flatMap((value) => occurrences(label, value)),
+    ).replace(SPACES_RE, ' '),
+  );
   if (longerThan(label, LABEL_MAX_CHARS)) {
     const head = Array.from(label).slice(0, LABEL_MAX_CHARS - 1); // characters, as Python cuts
     label = `${head.join('')}…`;

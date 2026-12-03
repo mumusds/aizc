@@ -229,6 +229,8 @@ test('the values the rules captured leave the label', () => {
     ['admin Example42 adminbox https://admin.example/p', 'box'], // an admin name found with a password
     ['https://docs.example.org/guide/setup?next=postgres://u:p@db/x', 'docs.example.org'], // one inside a link
     ['postgres://reader:xy@db/report note xy', 'note'], // a short password, standing as a word
+    ['postgres://reader:xy@db/ readerxy', ''], // one left standing once its user name is taken out
+    ['https://docs.example/?token=Demo1234&lang=en Demo1234', 'docs.example'], // a key's value in a link's query
     ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words
     ['postgres://demo:\u212aeys@db/ https://keys.example/', 'keys.example'], // a host is compared in ASCII case
     ['postgres://\u{1F33B}\u{1F33B}:pw@db/ note \u{1F33B}\u{1F33B}', 'note \u{1F33B}\u{1F33B}'], // a 2-character user
@@ -283,5 +285,16 @@ test('key fields stop live search where the key rule would find them', () => {
     ['https://github.com/login/oauth', true],
   ] as const) {
     assert.equal(liveSearchAllowed(text), allowed, text);
+  }
+});
+
+test('every usual admin name stops live search once a password begins', () => {
+  const password = 'Ab12cd34';
+  for (const name of ['root', 'admin', 'administrator', 'sa', 'ubuntu', 'postgres', 'mysql']) {
+    assert.equal(detectSecret(`${name} ${password}`).strength, 'strong', name);
+    for (let end = 1; end <= password.length; end += 1) {
+      assert.equal(liveSearchAllowed(`${name} ${password.slice(0, end)}`), false, `${name} ${password.slice(0, end)}`);
+    }
+    assert.equal(liveSearchAllowed(`${name} 怎么备份`), true, name);
   }
 });

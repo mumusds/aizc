@@ -244,6 +244,8 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("admin Example42 adminbox https://admin.example/p", "box"),  # an admin name found with a password
         ("https://docs.example.org/guide/setup?next=postgres://u:p@db/x", "docs.example.org"),  # one inside a link
         ("postgres://reader:xy@db/report note xy", "note"),  # a short password, standing as a word
+        ("postgres://reader:xy@db/ readerxy", ""),  # one left standing once its user name is taken out
+        ("https://docs.example/?token=Demo1234&lang=en Demo1234", "docs.example"),  # a key's value in a link's query
         ("postgres://reader:xy@db/report xylophone https://xy.example/", "xylophone"),  # in a host's name, not words
         ("postgres://demo:\u212aeys@db/ https://keys.example/", "keys.example"),  # a host is compared in ASCII case
         (
@@ -302,3 +304,13 @@ def test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character() 
 )
 def test_key_fields_stop_live_search_where_the_key_rule_would_find_them(text: str, allowed: bool) -> None:
     assert detect.live_search_allowed(text) is allowed
+
+
+@pytest.mark.parametrize("name", ["root", "admin", "administrator", "sa", "ubuntu", "postgres", "mysql"])
+def test_every_usual_admin_name_stops_live_search_once_a_password_begins(name: str) -> None:
+    """The pre-trigger knows the admin names the credential rule knows: from a password's first character on."""
+    password = "Ab12cd34"
+    assert detect.detect_secret(f"{name} {password}")["strength"] == "strong"
+    for end in range(1, len(password) + 1):
+        assert detect.live_search_allowed(f"{name} {password[:end]}") is False, password[:end]
+    assert detect.live_search_allowed(f"{name} 怎么备份") is True
