@@ -4,6 +4,7 @@ tests/contract compares each model with its contract schema (fields, required, l
 validate every response body against the contract.
 """
 
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -303,13 +304,26 @@ def _saved_only() -> list[LibraryState]:
     return ["saved"]  # deleted is never searched; discovered and archived only when asked for (docs/13 §3)
 
 
+# OpenAPI's date-time is RFC 3339's: a string with a time zone. Pydantic alone would also take a number (Unix time).
+RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})")
+
+
+def _rfc3339(value: object) -> object:
+    if not isinstance(value, str) or not RFC3339.fullmatch(value):
+        raise ValueError("an RFC 3339 date-time is required")
+    return value
+
+
+DateTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339)]
+
+
 class SearchFilters(Body):
     library_states: list[LibraryState] = Field(default_factory=_saved_only, min_length=1, max_length=3)
     types: list[ResourceType] = Field(default=NOT_GIVEN, max_length=7)
     tag_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=20)
     category_ids: list[UUID] = Field(default=NOT_GIVEN, max_length=10)
-    created_after: AwareDatetime = Field(default=NOT_GIVEN)
-    created_before: AwareDatetime = Field(default=NOT_GIVEN)
+    created_after: DateTime = Field(default=NOT_GIVEN)
+    created_before: DateTime = Field(default=NOT_GIVEN)
     subtypes: list[Subtype] = Field(default=NOT_GIVEN, max_length=4)
     read_later: Literal["pending", "done"] = Field(default=NOT_GIVEN)
     languages: list[Annotated[str, Field(min_length=2, max_length=35)]] = Field(default=NOT_GIVEN, max_length=5)
@@ -357,9 +371,17 @@ class Citation(Body):
 
 
 class SearchAnswer(Body):
+    """answered has a citation at least; no_evidence and vault_only have none (the contract's if/then/else)."""
+
     status: Literal["answered", "no_evidence", "vault_only"]
     text: str
     citations: list[Citation]
+
+    @model_validator(mode="after")
+    def _citations_follow_status(self) -> "SearchAnswer":
+        if (self.status == "answered") != bool(self.citations):
+            raise ValueError("answered needs a citation; no_evidence and vault_only take none")
+        return self
 
 
 class QueryInterpretation(Body):

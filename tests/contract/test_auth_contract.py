@@ -6,7 +6,7 @@ from typing import Any, get_args
 import pytest
 from conftest import OPENAPI, ROOT, Contract
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.api import schemas
 from app.auth import POLICIES, TOKEN_SCOPES
@@ -135,3 +135,18 @@ def test_first_migration_is_the_reviewed_script_unchanged() -> None:
     body = v0001_initial.script_body()
     assert "\nBEGIN;" not in body and "\nCOMMIT;" not in body
     assert script.index(body.strip()) > 0
+
+
+EXAMPLES = json.loads((ROOT / "contracts/examples.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("example", [e for e in EXAMPLES if e["schema"] in MODELS], ids=lambda example: example["name"])
+def test_each_contract_example_is_taken_or_refused_as_it_says(example: dict[str, Any]) -> None:
+    """contracts/examples.json's examples of the served bodies, conditions included (SearchAnswer's if/then/else)."""
+    model = MODELS[example["schema"]]
+    try:
+        model.model_validate(example["value"])
+    except ValidationError:
+        assert not example["valid"], example["name"]
+    else:
+        assert example["valid"], example["name"]
