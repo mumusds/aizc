@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
@@ -120,7 +120,10 @@ def test_a_link_with_words_is_accepted_at_once_and_becomes_a_project_the_search_
     assert saver.counts() == (1, 1, 1)
     before = saver.status(receipt["ingestion_id"])
     assert before["status"] == "accepted" and before["total"] == 1
-    assert [(i["status"], i["resource_id"], i["resource_type"]) for i in before["items"]] == [("queued", None, None)]
+    # before the worker: the type, subtype and title it will give the resource (ADR-037)
+    assert [
+        (i["status"], i["resource_id"], i["resource_type"], i["resource_subtype"], i["title"]) for i in before["items"]
+    ] == [("queued", None, "project", None, "https://github.com/xxx/xxx")]
     (job,) = saver.rows("SELECT id, type, ingestion_id FROM jobs WHERE workspace_id = %s", saver.account.workspace_id)
     assert (str(job[0]), job[1], str(job[2])) == (receipt["job_id"], "ingest", receipt["ingestion_id"])
 
@@ -129,6 +132,7 @@ def test_a_link_with_words_is_accepted_at_once_and_becomes_a_project_the_search_
     assert after["status"] == "completed"
     (item,) = after["items"]
     assert (item["status"], item["resource_type"], item["warnings"]) == ("succeeded", "project", [])
+    assert (item["resource_subtype"], item["title"]) == (None, "https://github.com/xxx/xxx")
     (resource,) = saver.rows(
         "SELECT type, subtype, title, original_url, user_note, processing_state, source_kind FROM resources"
         " WHERE id = %s",
@@ -1090,3 +1094,82 @@ def test_a_first_job_s_failure_takes_the_ingestion_s_row_before_its_items(saver:
         engine.dispose()
     assert outcome == ["failed"]
     assert saver.status(receipt["ingestion_id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"input_text": "看看 https://www.youtube.com/watch?v=abc"}, [("website", "video", "https://www.youtube.com/watch?v=abc")]),
+        ({"input_text": "https://e.org/"}, [("website", "bookmark", "https://e.org/")]),
+        ({"input_text": "https://e.org/a https://github.com/o/r"}, [("article", None, "https://e.org/a"),
+                                                                   ("project", None, "https://github.com/o/r")]),
+        ({"input_text": "  \n第一行\n第二行"}, [("note", "snippet", "第一行")]),
+        ({"input_text": " \n\t "}, [("note", "snippet", "…")]),  # no line that is not blank
+        ({"input_text": "x" * 600}, [("note", "snippet", "x" * 499 + "…")]),
+        ({"input_text": "https://e.org/a", "options": {"fetch_content": False}}, [("website", "bookmark", "https://e.org/a")]),
+        ({"input_text": "一段 https://e.org/n", "hints": {"type_hint": "note"}}, [("note", "snippet", "https://e.org/n")]),
+        ({"input_text": "https://e.org/v", "hints": {"type_hint": "website", "subtype": "video"}},
+         [("website", "video", "https://e.org/v")]),
+    ],
+)  # fmt: skip
+def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
+    saver: Saver, run_jobs: Callable[[], None], body: dict[str, Any], expected: list[tuple[str, str | None, str]]
+) -> None:
+    """getIngestion before the first job ran, and after: the same type, subtype and title (ADR-037)."""
+    receipt = saver.save(body.pop("input_text"), **body)
+
+    def shown() -> list[tuple[str, str | None, str]]:
+        items = saver.status(receipt["ingestion_id"])["items"]
+        return [(i["resource_type"], i["resource_subtype"], i["title"]) for i in items]
+
+    assert shown() == expected
+    run_jobs()
+    assert shown() == expected
+    status = saver.status(receipt["ingestion_id"])
+    made = [
+        saver.rows("SELECT type, subtype, title FROM resources WHERE id = %s", i["resource_id"])[0]
+        for i in status["items"]
+    ]
+    assert made == expected
+
+
+def test_an_item_that_failed_before_its_resource_was_made_keeps_its_type(saver: Saver, live_db: LiveDatabase) -> None:
+    receipt = saver.save("https://www.youtube.com/watch?v=abc")
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+        assert claimed is not None
+        assert jobs.fail(engine, claimed, "handler_error", retryable=False) == "failed"
+    finally:
+        engine.dispose()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert (item["status"], item["resource_id"], item["resource_type"], item["resource_subtype"]) == (
+        "failed",
+        None,
+        "website",
+        "video",
+    )
+
+
+def test_a_token_reads_the_progress_and_types_but_no_title(
+    saver: Saver, live_app: FastAPI, run_jobs: Callable[[], None]
+) -> None:
+    """Titles are content: a browser session gets them, a token does not, whatever its scopes (ADR-037)."""
+    receipt = saver.save("私人的一段文字\n第二行")
+    issued = saver.page.post(
+        "/api/v1/tokens",
+        json={"name": "mcp", "scopes": ["jobs:read", "resource:read"], "expires_at": "2099-01-01T00:00:00Z"},
+        headers=writes(saver.csrf),
+    )
+    assert issued.status_code == 201, issued.text
+    client = TestClient(live_app)
+    for when in ("before", "after"):
+        if when == "after":
+            run_jobs()
+        response = client.get(f"{PATH}/{receipt['ingestion_id']}", headers=bearer(issued.json()["token"]))
+        assert response.status_code == 200
+        (item,) = saver.contract.check("getIngestion", response)["items"]
+        assert (item["resource_type"], item["resource_subtype"], item["title"]) == ("note", "snippet", None), when
+        assert "私人" not in response.text, when
+        (mine,) = saver.status(receipt["ingestion_id"])["items"]
+        assert mine["title"] == "私人的一段文字", when

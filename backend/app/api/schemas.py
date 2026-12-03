@@ -577,10 +577,15 @@ class IngestionItem(Body):
     resource_id: UUID | None
     warnings: list[str]
     # The contract writes this as type [string, null] with null among the enum values (as OutputLocale).
+    # The type and subtype of the item's resource: the resource's once made, before that the worker's own (ADR-037).
     resource_type: Annotated[
         Literal["project", "article", "website", "document", "note", "image", "secret", None],
         Field(json_schema_extra={"type": ["string", "null"]}),
     ]
+    resource_subtype: Annotated[
+        Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
+    ]
+    title: Annotated[str | None, Field(min_length=1, max_length=500)]  # browser sessions only (ADR-037)
 
 
 class IngestionStatus(Body):

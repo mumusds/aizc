@@ -31,7 +31,7 @@ from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.errors import ApiError, error_response
 from app.links import links_in
-from app.pipeline import INGEST, first_job_id, first_job_key
+from app.pipeline import INGEST, first_job_id, first_job_key, kind_of, title_of
 
 router = APIRouter()
 
@@ -174,10 +174,20 @@ def create_ingestion(
 # A first job an administrator cancelled or retried (admin_job_action, in the database) is read too (below); the
 # retention cleanup, which no task has written yet, has to write a cancelled job's end onto the ingestion before it
 # removes the job.
+#
+# Each item's type, subtype and title are its resource's once made; before, the worker's own (ADR-037), worked out from
+# the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
+# the input text, read only then (it may be 2 MiB).
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
-           COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, r.type, i.error_code)
+           jsonb_build_object('hints', g.raw_payload->'hints', 'options', g.raw_payload->'options') AS asked,
+           CASE WHEN :titles AND EXISTS (SELECT 1 FROM ingestion_items t
+                                         WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
+                                           AND t.resource_id IS NULL AND t.input_url IS NULL)
+                THEN g.raw_payload->>'input_text' END AS input_text,
+           COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
+                                                      i.input_url, r.type, r.subtype, r.title)
                                      ORDER BY i.ordinal)
                      FROM ingestion_items i
                      LEFT JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
@@ -191,10 +201,18 @@ def get_ingestion(
     ingestion_id: Annotated[schemas.Uuid, Path(alias="id")],
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
 ) -> schemas.IngestionStatus:
-    """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too)."""
+    """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too). The
+    titles come from what was saved, so a browser session gets them and a token (the extension, the CLI, MCP, whatever
+    its scopes) does not: it has what it sent, and a model behind MCP may not read private content (ADR-037)."""
+    titles = ctx.principal.session_id is not None
     row = ctx.conn.execute(
         text(READ_STATUS),
-        {"ws": ctx.principal.workspace_id, "id": ingestion_id, "job_key": first_job_key(ingestion_id)},
+        {
+            "ws": ctx.principal.workspace_id,
+            "id": ingestion_id,
+            "job_key": first_job_key(ingestion_id),
+            "titles": titles,
+        },
     ).one_or_none()
     if row is None:
         raise ApiError("not_found")
@@ -208,13 +226,16 @@ def get_ingestion(
         status, follows = "processing", "queued"
     else:
         follows = None
-    for item_id, state, resource_id, warnings, resource_type, error_code in row.items:
+    for item_id, state, resource_id, warnings, error_code, link, made_type, made_subtype, made_title in row.items:
         notes = list(warnings) + ([error_code] if error_code else [])  # an item's error code is its warning
         if follows is not None and resource_id is None and state in ("queued", "processing", "failed"):
             state, notes = follows, list(warnings)
+        kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
+        title = (made_title if resource_id is not None else title_of(row.input_text or "", link)) if titles else None
+        fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title}  # checked by the model
         items.append(
-            schemas.IngestionItem(
-                id=item_id, status=state, resource_id=resource_id, warnings=notes, resource_type=resource_type
+            schemas.IngestionItem.model_validate(
+                {"id": item_id, "status": state, "resource_id": resource_id, "warnings": notes, **fields}
             )
         )
     return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))

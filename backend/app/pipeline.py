@@ -97,20 +97,17 @@ def _first_line(value: str) -> str:
     return next((line.strip() for line in value.splitlines() if line.strip()), value.strip())
 
 
-def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
-    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
-    worked out once for the ingestion."""
-    text_in = str(raw.get("input_text") or "")
+def kind_of(raw: Mapping[str, Any], link: str | None) -> tuple[str, str | None]:
+    """The type and subtype an item's resource is given: the request's type_hint first, then the link's kind (or a
+    snippet for text). getIngestion shows it before the resource is made (ADR-037)."""
     hints = raw.get("hints") or {}
     options = raw.get("options") or {}
     if link is None:
         kind: tuple[str, str | None] = ("note", "snippet")
-        title, note, state = _first_line(text_in), "", "ready"
     else:
         kind = KINDS[links.classify_url(link)]
         if options.get("fetch_content") is False:  # only the link is kept, whatever it is (R039; R2-04)
             kind = ("website", "bookmark")
-        title, note, state = link, around, "partial"
     if hints.get("type_hint"):
         # the type the request names; its subtype when it names one, else the one already found for that same type
         # (a link-only save of a website stays a bookmark: R3-04)
@@ -119,12 +116,24 @@ def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str
     if kind[1] is None and kind[0] in DEFAULT_SUBTYPE:
         # a website is a video or else a bookmark (R4-05); a note, a memo or else a snippet (R5-04)
         kind = (kind[0], DEFAULT_SUBTYPE[kind[0]])
+    return kind
+
+
+def title_of(input_text: str, link: str | None) -> str:
+    """The title an item's resource is given: its link, or the text's first line; "…" when there is neither."""
+    return _title((link if link is not None else _first_line(input_text)) or "…")
+
+
+def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
+    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
+    worked out once for the ingestion."""
+    hints = raw.get("hints") or {}
+    kind = kind_of(raw, link)
     # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
-    extra = hints.get("note") or ""
-    note = "\n\n".join(part for part in (note, extra) if part)
+    note = "\n\n".join(part for part in (around if link is not None else "", hints.get("note") or "") if part)
     url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
-    return {"type": kind[0], "subtype": kind[1], "title": _title(title or link or "…"), "url": url, "note": note,
-            "state": state}  # fmt: skip
+    return {"type": kind[0], "subtype": kind[1], "title": title_of(str(raw.get("input_text") or ""), link), "url": url,
+            "note": note, "state": "ready" if link is None else "partial"}  # fmt: skip
 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
