@@ -169,12 +169,14 @@ async function home(
   started = true;
   const type = (value: string) =>
     act(async () => {
-      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(field, value);
-      field.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      const now = container.querySelector('textarea') ?? field; // the bar on the page now (it is new after a sign-in)
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set?.call(now, value);
+      now.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
     });
   const enter = async () => {
     await act(async () => {
-      field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const now = container.querySelector('textarea') ?? field;
+      now.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     await settle();
   };
@@ -417,7 +419,7 @@ test('two first tries refused for their session both wait; a retry refused so wa
       ['https://e.org/c', zh['receipt.unknown']],
     ],
   );
-  assert.equal(page.bar()?.value, 'https://e.org/b', 'the latest in the empty bar');
+  assert.equal(page.bar()?.value, 'https://e.org/a', 'the first one answered, into the empty bar');
   assert.equal(page.button(zh['error.retry']), null, 'from an earlier session: not retried');
   assert.equal(page.container.querySelectorAll('.receipts button.linkish:not([disabled])').length, 1, 'only Clear');
 });
@@ -1070,6 +1072,82 @@ test('the same user in a new session: the draft can come back at once, even if t
   await act(async () => page.button(zh['receipt.restore'])?.click());
   await settle();
   assert.equal(page.field.value, 'https://e.org/a');
+});
+
+test('another account found while another page shows: the bar kept for the home page goes too', async (t) => {
+  let asked = 0;
+  let answer: () => void = () => {};
+  const page = await home(t, {
+    post: () => json(500, { error: { code: 'internal_error' } }),
+    me: () => ({ ...lin(), username: 'wang' }),
+    meWait: () =>
+      asked++ === 0 ? new Promise<void>((resolve) => (answer = resolve)) : Promise.reject(new TypeError('offline')),
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.type('写给自己的私人文字');
+  await act(async () => page.button(zh['error.retry'])?.click()); // who is signed in: the answer is held
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => answer()); // someone else; the page cannot catch up (offline)
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not shown again on the way back');
+  assert.equal(page.section(), null);
+});
+
+test('once the session ends, no status read is sent, whichever request ended it', async (t) => {
+  const page = await home(t, {
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : json(202, RECEIPT),
+    statuses: [status('processing', [item({ status: 'processing' })])],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  await page.type('https://e.org/ends');
+  await page.enter(); // this ends the session, not a status read
+  assert.equal(page.bar(), null, 'signed out');
+  const asked = page.gets.length;
+  await page.wait(10_000);
+  assert.equal(page.gets.length, asked);
+});
+
+test('a first try answered 401 after the same user signed in again goes back into the empty bar', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : new Promise<Response>((resolve) => (late = resolve)),
+  });
+  await page.type('https://e.org/late');
+  await page.enter(); // still on its way
+  await page.type('https://e.org/ends');
+  await page.enter(); // the session ends
+  await page.signIn();
+  assert.equal(page.bar()?.value, 'https://e.org/ends', 'the one refused first is back');
+  await page.type('');
+  await act(async () => late(json(401, { error: { code: 'not_authenticated' } })));
+  await settle();
+  assert.equal(page.bar()?.value, 'https://e.org/late');
+});
+
+test('a draft of spaces and line breaks is a draft: a refused input does not overwrite it', async (t) => {
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, { post: () => new Promise<Response>((resolve) => (answer = resolve)) });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await page.type('    \n');
+  await act(async () => answer(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.field.value, '    \n');
+  assert.ok(page.button(zh['receipt.restore'])?.disabled);
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {

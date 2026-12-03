@@ -95,7 +95,8 @@ const store = {
   changed: new Set<() => void>(),
   call: null as Call | null, // the latest, to follow items with whichever page shows
   putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
-  dropBar: null as (() => void) | null, // empties the bar and what the page keeps of it (another account's)
+  dropBar: null as (() => void) | null, // empties the home page's bar, while it shows
+  bar: { owner: '', typed: '', forced: null as KeptBar['forced'], files: [] as File[] }, // the bar, across pages
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, ReturnType<typeof setTimeout>>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
@@ -138,15 +139,18 @@ export const unsettled = (r: Receipt) =>
   r.phase === 'sending' || ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back);
 
 /** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
-function follow(id: number, ingestion: string, wait: number) {
+function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
   clearTimeout(store.timers.get(id)); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
     const receipt = find(id);
     if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
+    // back in the same workspace, when the home page resumes it
+    if (store.current?.() !== session) return;
     const read = new AbortController();
     const mine = () => store.reads.get(id)?.read === read; // not cleared, nor stopped for an earlier session
-    store.reads.set(id, { read, session: store.current?.() ?? -1 });
+    store.reads.set(id, { read, session });
     const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, receipt.deadline - Date.now()));
     const again = () => {
       const now = find(id);
@@ -155,6 +159,7 @@ function follow(id: number, ingestion: string, wait: number) {
         id,
         ingestion,
         Date.now() < now.deadline - POLL_FOR_MS + 10 * POLL_FIRST_MS ? POLL_FIRST_MS : POLL_LATER_MS,
+        session,
       );
     };
     store
@@ -178,9 +183,26 @@ function follow(id: number, ingestion: string, wait: number) {
   store.timers.set(id, timer);
 }
 
-/** The home page says how to empty its bar (and what the page keeps of it) when another account's browser is found. */
+/** The home page says how to empty its bar when another account's browser is found. */
 export function setDropBar(drop: (() => void) | null) {
   store.dropBar = drop;
+}
+
+/** What the bar held, kept in this page for the signed-in user while other pages show (a draft put back stays). */
+export interface KeptBar {
+  typed: string;
+  forced: 'save' | 'search' | 'memo' | 'ask' | 'secret' | null;
+  files: File[];
+}
+export function keptBarOf(owner: string): KeptBar | null {
+  return owner !== '' && store.bar.owner === owner ? store.bar : null;
+}
+export function keepBar(owner: string, bar: KeptBar) {
+  if (owner !== '') store.bar = { owner, ...bar };
+}
+function dropBars() {
+  store.bar = { owner: '', typed: '', forced: null, files: [] };
+  store.dropBar?.();
 }
 
 export const firstLine = (text: string) =>
@@ -283,7 +305,8 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
             const status = failure instanceof ApiFailure ? failure.status : -1;
             if (status === 401) {
               // the session ended (a first try was not written); the page goes, the receipt stays in the store
-              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure }));
+              // (a late one, after the same user signed in again, goes back into the bar if it is empty)
+              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure, back: !unsure && putBackNow() }));
             } else if (unsure ? REFUSED.has(status) : status >= 400 && status < 500) {
               update(id, () => ({ phase: 'refused', unsure: false, back: putBackNow() }));
             } else {
@@ -355,9 +378,10 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         (me) => {
           if (current() !== from || store.owner !== owner) return; // the page has moved on since it asked
           if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
-            // someone else's browser now: this account's receipts, drafts and bar go at once, and the page catches up
+            // someone else's browser now: this account's receipts, drafts and bar go at once (shown or kept for another
+            // page), and the page catches up
             forget();
-            store.dropBar?.();
+            dropBars();
             void recheck(from);
             return;
           }

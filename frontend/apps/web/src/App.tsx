@@ -8,7 +8,7 @@ import {
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Draft, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { type Draft, keepBar, keptBarOf, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -87,14 +87,14 @@ export function App() {
   const user = session.state === 'in' ? session.user : null;
   const owner =
     typeof user?.id === 'string' && typeof user.workspace_id === 'string' ? `${user.id}:${user.workspace_id}` : '';
-  const kept = owner !== '' && keptBar.owner === owner;
-  const [typed, setTyped] = useState(kept ? keptBar.typed : '');
+  const kept = keptBarOf(owner);
+  const [typed, setTyped] = useState(kept?.typed ?? '');
   // pasted or dropped: they wait for uploads (T048), and are kept with the text across pages
-  const [files, setFiles] = useState<File[]>(kept ? keptBar.files : []);
+  const [files, setFiles] = useState<File[]>(kept?.files ?? []);
   // Tab's choice, while the text stays switchable
-  const [forced, setForced] = useState<AutoMode | null>(kept ? keptBar.forced : null);
+  const [forced, setForced] = useState<AutoMode | null>(kept?.forced ?? null);
   useEffect(() => {
-    if (owner !== '') Object.assign(keptBar, { owner, typed, forced, files });
+    keepBar(owner, { typed, forced, files });
   }, [owner, typed, forced, files]);
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
@@ -110,7 +110,6 @@ export function App() {
   // Another account's browser now (found by a retry): the bar and what the page keeps of it go with its receipts.
   useEffect(() => {
     setDropBar(() => {
-      Object.assign(keptBar, { owner: '', typed: '', forced: null, files: [] });
       barNow.current = { typed: '', files: 0 };
       setTyped('');
       setForced(null);
@@ -119,8 +118,9 @@ export function App() {
     return () => setDropBar(null);
   }, []);
   const receipts = useReceipts(owner, (draft) => {
-    if (trim(barNow.current.typed) !== '' || barNow.current.files > 0) return false;
+    if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
     barNow.current = { typed: draft.text, files: 0 };
+    keepBar(owner, { typed: draft.text, forced: draft.forced, files: [] }); // now: the page may be going (a 401)
     setTyped(draft.text);
     setForced(draft.forced);
     return true;
@@ -228,6 +228,7 @@ export function App() {
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
     };
     barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
+    keepBar(owner, { typed: '', forced: null, files: [] });
     setTyped('');
     setForced(null);
     receipts.save(draft, sent);
@@ -382,7 +383,7 @@ export function App() {
             })}
           </RowList>
         ))}
-      <ReceiptList api={receipts} barEmpty={trim(typed) === '' && files.length === 0} />
+      <ReceiptList api={receipts} barEmpty={typed === '' && files.length === 0} />
       <LanguageSwitcher />
       <p>
         <a
@@ -399,15 +400,6 @@ export function App() {
     </main>
   );
 }
-
-/** The bar's text and Tab's choice, kept in this page for the signed-in user while other pages show (ADR-037: a draft
- * put back in the bar stays there). */
-const keptBar: { owner: string; typed: string; forced: AutoMode | null; files: File[] } = {
-  owner: '',
-  typed: '',
-  forced: null,
-  files: [],
-};
 
 // Every combination of the two preferences the mode depends on.
 const PREFERENCE_CHOICES: Preferences[] = (['encrypt', 'prompt'] as const).flatMap((weak) =>
