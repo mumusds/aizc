@@ -3,14 +3,7 @@
 // line of what was typed. The latest save first.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
-import {
-  firstLine,
-  type IngestionItem,
-  RECEIPTS_KEPT,
-  type Receipt,
-  type Receipts as ReceiptsApi,
-  unsettled,
-} from './ingest.ts';
+import { type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi, unsettled } from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -40,7 +33,7 @@ function stateOf(item: IngestionItem, text: Text): { sub: string | null; pill: s
 }
 
 function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolean): ReactNode[] {
-  const title = firstLine(receipt.draft.text) || '…';
+  const title = receipt.label; // worked out once, when it was saved
   const one = (sub: string | null, meta: ReactNode) => (
     <Row key={receipt.id} title={title} sub={sub ?? false} meta={meta} />
   );

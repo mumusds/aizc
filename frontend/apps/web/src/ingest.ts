@@ -62,6 +62,7 @@ export type Phase = 'sending' | 'saved' | 'offline' | 'refused' | 'unknown';
 export interface Receipt {
   id: number; // the page's own number for it
   draft: Draft;
+  label: string; // the row's title until the server gives one: the draft's first line that is not blank
   sent: Sent; // sent as it is on every try
   key: string; // the Idempotency-Key, the same on every try
   first: number; // when it was first tried (Date.now())
@@ -95,9 +96,11 @@ const store = {
   changed: new Set<() => void>(),
   call: null as Call | null, // the latest, to follow items with whichever page shows
   putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
-  dropBar: null as (() => void) | null, // empties the bar and what the page keeps of it (another account's)
-  timers: new Map<number, ReturnType<typeof setTimeout>>(),
-  reads: new Map<number, AbortController>(),
+  dropBar: null as (() => void) | null, // empties the home page's bar, while it shows
+  bar: { owner: '', typed: '', forced: null as KeptBar['forced'], files: [] as File[] }, // the bar, across pages
+  current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
+  timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
+  reads: new Map<number, { read: AbortController; session: number }>(),
 };
 
 function change(next: Receipt[]) {
@@ -109,9 +112,9 @@ function update(id: number, edit: (r: Receipt) => Partial<Receipt>) {
   change(store.receipts.map((r) => (r.id === id ? { ...r, ...edit(r) } : r)));
 }
 function stop(id: number) {
-  clearTimeout(store.timers.get(id));
+  clearTimeout(store.timers.get(id)?.timer);
   store.timers.delete(id);
-  store.reads.get(id)?.abort();
+  store.reads.get(id)?.read.abort();
   store.reads.delete(id);
 }
 function forget() {
@@ -120,8 +123,12 @@ function forget() {
 }
 /** Following stops while no one is signed in (a 401): the same user and workspace signing in again resumes it. */
 function resume() {
+  const session = store.current?.();
   for (const receipt of store.receipts) {
     const ingestion = receipt.ingestion;
+    // a read or a timer of an earlier session: its answer, or its turn, is not this one's
+    const reading = store.reads.get(receipt.id) ?? store.timers.get(receipt.id);
+    if (reading && reading.session !== session) stop(receipt.id);
     const going = store.timers.has(receipt.id) || store.reads.has(receipt.id);
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     if (receipt.phase === 'saved' && ingestion && !going && !ended && Date.now() < receipt.deadline) {
@@ -131,16 +138,21 @@ function resume() {
 }
 /** Not settled: its outcome or its draft still waits for the user. */
 export const unsettled = (r: Receipt) =>
-  r.phase === 'sending' || r.phase === 'unknown' || ((r.phase === 'offline' || r.phase === 'refused') && !r.back);
+  r.phase === 'sending' || ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back);
 
 /** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
-function follow(id: number, ingestion: string, wait: number) {
+function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
+  clearTimeout(store.timers.get(id)?.timer); // one timer for a receipt at a time
   const timer = setTimeout(() => {
     store.timers.delete(id);
     const receipt = find(id);
     if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
+    // back in the same workspace, when the home page resumes it
+    if (store.current?.() !== session) return;
     const read = new AbortController();
-    store.reads.set(id, read);
+    const mine = () => store.reads.get(id)?.read === read; // not cleared, nor stopped for an earlier session
+    store.reads.set(id, { read, session });
     const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, receipt.deadline - Date.now()));
     const again = () => {
       const now = find(id);
@@ -149,39 +161,54 @@ function follow(id: number, ingestion: string, wait: number) {
         id,
         ingestion,
         Date.now() < now.deadline - POLL_FOR_MS + 10 * POLL_FIRST_MS ? POLL_FIRST_MS : POLL_LATER_MS,
+        session,
       );
     };
     store
       .call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal })
       .then(
         (status) => {
-          if (!find(id)) return; // a late answer for a receipt cleared meanwhile
+          if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
+          store.reads.delete(id);
           update(id, () => ({ status }));
           if (!ENDED.has(status.status)) again();
         },
         (failure: unknown) => {
+          if (!mine()) return;
+          store.reads.delete(id);
           // the session ended: following stops until the same user signs in again (resume); else, ask again
           if (!(failure instanceof ApiFailure && failure.status === 401)) again();
         },
       )
-      .finally(() => {
-        clearTimeout(limit);
-        if (store.reads.get(id) === read) store.reads.delete(id);
-      });
+      .finally(() => clearTimeout(limit));
   }, wait);
-  store.timers.set(id, timer);
+  store.timers.set(id, { timer, session });
 }
 
-/** The home page says how to empty its bar (and what the page keeps of it) when another account's browser is found. */
+/** The home page says how to empty its bar when another account's browser is found. */
 export function setDropBar(drop: (() => void) | null) {
   store.dropBar = drop;
 }
 
-export const firstLine = (text: string) =>
-  text
-    .split(/\r\n|[\n\r]/)
-    .find((line) => line.trim() !== '')
-    ?.trim() ?? '';
+/** What the bar held, kept in this page for the signed-in user while other pages show (a draft put back stays). */
+export interface KeptBar {
+  typed: string;
+  forced: 'save' | 'search' | 'memo' | 'ask' | 'secret' | null;
+  files: File[];
+}
+export function keptBarOf(owner: string): KeptBar | null {
+  return owner !== '' && store.bar.owner === owner ? store.bar : null;
+}
+export function keepBar(owner: string, bar: KeptBar) {
+  if (owner !== '') store.bar = { owner, ...bar };
+}
+function dropBars() {
+  store.bar = { owner: '', typed: '', forced: null, files: [] };
+  store.dropBar?.();
+}
+
+/** The first line that is not blank, read only as far as it (a draft may be 2 MiB). */
+export const firstLine = (text: string) => /[^\r\n]*\S[^\r\n]*/.exec(text)?.[0].trim() ?? '';
 
 /** A new Idempotency-Key: 32 hex digits, random, within the contract's length. */
 function newKey(): string {
@@ -205,6 +232,7 @@ function receiptOf(answer: unknown): string | null {
 
 export interface Receipts {
   receipts: Receipt[];
+  checked: boolean; // what the page kept is this session's (or there was nothing): shown, and the bar kept again
   save: (draft: Draft, sent: Sent) => void;
   retry: (id: number) => void;
   retryable: (receipt: Receipt) => boolean;
@@ -217,30 +245,68 @@ export interface Receipts {
  * The receipts of this page, for `owner` (the user's id and workspace). `putBack` puts a draft into the bar when the
  * bar is empty (no text, no attachments), and says whether it did.
  */
-export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): Receipts {
+export function useReceipts(
+  owner: string,
+  putBack: (draft: Draft) => boolean,
+  restoreBar: (bar: KeptBar) => void,
+): Receipts {
   const call = useApi();
   const { session, current, recheck } = useSession();
   const token = session.state === 'in' ? session.user.csrf_token : ''; // this page's session, as the server knows it
   store.call = call;
+  store.current = current;
   if (store.owner !== owner) {
     forget(); // another user or workspace (or none): what was kept is dropped, unsent
     store.owner = owner;
   }
   const [drawn, redraw] = useState(0);
+  // What this page kept (receipts, the bar) is shown only once the server says it is still this user's session: another
+  // tab may have signed in as someone else, or as the same user again, without this page knowing.
+  const kept = () => store.receipts.length > 0 || store.bar.typed !== '' || store.bar.files.length > 0;
+  const [checked, setChecked] = useState(() => !kept());
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
+  const restoreRef = useRef(restoreBar);
+  restoreRef.current = restoreBar;
 
   useEffect(() => {
     const listener = () => redraw((n) => n + 1);
     store.changed.add(listener);
-    store.putBack = (draft) => putBackRef.current(draft);
-    // Back on the page: the latest draft that was not saved and is not back goes into the bar if it is empty (an
-    // unknown one stays in its receipt: Enter would save it again).
-    const waiting = store.receipts.find((r) => !r.back && (r.phase === 'offline' || r.phase === 'refused'));
-    if (waiting && putBackRef.current(waiting.draft)) update(waiting.id, () => ({ back: true }));
-    resume();
+    let live = true;
+    const show = () => {
+      setChecked(true);
+      store.putBack = (draft) => putBackRef.current(draft);
+      const bar = keptBarOf(owner);
+      if (bar) restoreRef.current(bar);
+      // the latest draft that was not saved and is not back goes into the bar if it is empty (an unknown one stays in
+      // its receipt: Enter would save it again)
+      const waiting = store.receipts.find((r) => !r.back && (r.phase === 'offline' || r.phase === 'refused'));
+      if (waiting && putBackRef.current(waiting.draft)) update(waiting.id, () => ({ back: true }));
+      resume();
+    };
+    if (!kept()) show();
+    else {
+      const from = current();
+      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me').then(
+        (me) => {
+          if (!live || current() !== from) return;
+          if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+            forget(); // someone else's browser now: this account's receipts and bar go, unseen
+            dropBars();
+            void recheck(from);
+          } else if (me.csrf_token !== token) {
+            // the same user, another session: its receipts are retried no more (their drafts can come back) once the
+            // page has caught up
+            change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
+            void recheck(from);
+          } else show();
+        },
+        () => {}, // not answered: nothing kept is shown on this visit (a 401 ends the session)
+      );
+    }
     return () => {
+      live = false;
       store.changed.delete(listener);
       store.putBack = null;
     };
@@ -270,13 +336,16 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
               return;
             }
             update(id, () => ({ phase: 'saved', unsure: false, ingestion, deadline: Date.now() + POLL_FOR_MS }));
-            if (find(id)) follow(id, ingestion, 0); // not once it is cleared
+            // followed now if it is still this session (not once it is cleared); a 202 that comes after the session
+            // ended waits for the same user to sign in again (resume)
+            if (find(id) && receipt.session === store.current?.()) follow(id, ingestion, 0, receipt.session);
           },
           (failure: unknown) => {
             const status = failure instanceof ApiFailure ? failure.status : -1;
             if (status === 401) {
               // the session ended (a first try was not written); the page goes, the receipt stays in the store
-              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure }));
+              // (a late one, after the same user signed in again, goes back into the bar if it is empty)
+              update(id, () => ({ phase: unsure ? 'unknown' : 'refused', unsure, back: !unsure && putBackNow() }));
             } else if (unsure ? REFUSED.has(status) : status >= 400 && status < 500) {
               update(id, () => ({ phase: 'refused', unsure: false, back: putBackNow() }));
             } else {
@@ -295,6 +364,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
       const receipt: Receipt = {
         id: numbered,
         draft,
+        label: firstLine(draft.text) || '…',
         sent,
         key: newKey(),
         first: Date.now(),
@@ -348,14 +418,18 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         (me) => {
           if (current() !== from || store.owner !== owner) return; // the page has moved on since it asked
           if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
-            // someone else's browser now: this account's receipts, drafts and bar go at once, and the page catches up
+            // someone else's browser now: this account's receipts, drafts and bar go at once (shown or kept for another
+            // page), and the page catches up
             forget();
-            store.dropBar?.();
+            dropBars();
             void recheck(from);
             return;
           }
           if (me.csrf_token !== token) {
-            void recheck(from); // the same user, another session: this receipt is no longer retried (its draft stays)
+            // the same user, another session: this session's unknown receipts are retried no more, at once (their
+            // drafts can be put back), whether or not the page manages to catch up now
+            change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
+            void recheck(from);
             return;
           }
           const now = find(id); // as it is now, still in its day
@@ -375,5 +449,5 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
   );
   const clear = useCallback(() => forget(), []);
 
-  return { receipts, save, retry, retryable, restorable, restore, clear };
+  return { receipts: checked ? receipts : [], checked, save, retry, retryable, restorable, restore, clear };
 }
