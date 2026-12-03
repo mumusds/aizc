@@ -437,3 +437,50 @@ test('the main button submits nothing while an input method composes; after it, 
   assert.deepEqual(page.submitted, ['/ka']);
   await act(async () => page.root.unmount());
 });
+
+const tick = () => act(() => new Promise((done) => setTimeout(done, 0)));
+
+test('a press on the main button begun while composing submits nothing on release; a later click submits once', async () => {
+  const page = await bar();
+  await page.type('/ka');
+  const go = page.container.querySelector<HTMLButtonElement>('.cmd__go');
+  const mouse = (type: string) =>
+    act(async () => {
+      go?.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    });
+  const composition = (type: string) =>
+    act(async () => {
+      page.field.dispatchEvent(new dom.window.CompositionEvent(type, { bubbles: true, data: '' }));
+    });
+  await composition('compositionstart');
+  await mouse('mousedown');
+  await composition('compositionend');
+  await mouse('mouseup');
+  await mouse('click');
+  assert.deepEqual(page.submitted, []);
+  await tick();
+  await mouse('mousedown');
+  await mouse('mouseup');
+  await mouse('click');
+  assert.deepEqual(page.submitted, ['/ka']);
+  await act(async () => page.root.unmount());
+});
+
+test('a press on an option released outside it leaves no note: the next click alone chooses at once', async () => {
+  const page = await bar();
+  await page.type('/w');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true }));
+    page
+      .options()[1]
+      ?.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    document.body.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+  });
+  await tick();
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await act(async () => (page.options()[1] as HTMLElement | undefined)?.click());
+  assert.equal(page.typed(), '/网页 ');
+  await act(async () => page.root.unmount());
+});

@@ -66,6 +66,8 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   // Between compositionstart and compositionend an input method is composing: a press on the menu chooses nothing
   // then, as no key does (docs/14 §4).
   const composingNow = useRef(false);
+  // A press on the main button begun while composing submits nothing, even if composing ends before the release.
+  const pressBegunComposing = useRef(false);
   /** The bar changes the text: the menu opens again (if the text is a command word) at its first command. */
   const edit = (next: string) => {
     setClosedFor(null);
@@ -182,8 +184,22 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       <button
         type="button"
         className="cmd__go"
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          pressBegunComposing.current = composingNow.current;
+          // The press ends with the next release anywhere; its click comes in the same task, before this clears.
+          window.addEventListener(
+            'mouseup',
+            () =>
+              setTimeout(() => {
+                pressBegunComposing.current = false;
+              }, 0),
+            { once: true },
+          );
+        }}
         onClick={() => {
-          if (!composingNow.current) onSubmit(value); // nothing is submitted while an input method composes
+          // Nothing is submitted while an input method composes, nor by a press that began while it did.
+          if (!composingNow.current && !pressBegunComposing.current) onSubmit(value);
         }}
         // Enter held on the button repeats its activation: the repeats do nothing, so one press submits once.
         onKeyDown={(event) => {

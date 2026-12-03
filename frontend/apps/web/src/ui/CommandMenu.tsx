@@ -28,9 +28,21 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
   // As the word is compared with the keys, to mark the part each key shares; with no options, nothing to mark (and a
   // word too long for any key is not folded through).
   const typed = commands.length > 0 ? normalise(word) : '';
-  // The option a main-button press last went to: its click is that press's, already handled (or declined, while an
-  // input method composed), so only a click with no press before it chooses.
+  // The option the main-button press now going on went to: its click is that press's, already handled (or declined,
+  // while an input method composed), so only a click with no press before it chooses. The press ends with the next
+  // release anywhere; the click a release makes comes in the same task, so the note is cleared just after it.
   const pressed = useRef<string | null>(null);
+  const notePress = (id: string) => {
+    pressed.current = id;
+    window.addEventListener(
+      'mouseup',
+      () =>
+        setTimeout(() => {
+          pressed.current = null;
+        }, 0),
+      { once: true },
+    );
+  };
   return (
     <div className="menu">
       <ul className="menu__list" id={id} role="listbox" aria-label={text('command.label')}>
@@ -49,16 +61,13 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
               onMouseDown={(event) => {
                 if (event.button !== 0) return;
                 event.preventDefault();
-                pressed.current = command.id;
+                notePress(command.id);
                 onPick(command);
               }}
               // Activated without a press (assistive technology sends a click alone): the same choice. A click that
               // ends a press is that press's, and chooses nothing more.
               onClick={() => {
-                if (pressed.current === command.id) {
-                  pressed.current = null;
-                  return;
-                }
+                if (pressed.current === command.id) return;
                 onPick(command);
               }}
             >
