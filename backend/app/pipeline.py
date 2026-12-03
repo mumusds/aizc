@@ -123,15 +123,14 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     ).one_or_none()
     if head is not None and head.state == "failed":
         # An administrator retried the first job after it failed for good (admin_job_action): the items its failure
-        # marked (its error code, not ITEM_FAILED, and no resource yet) are queued again, and the ingestion with them
-        # (R3-02). Items whose own data failed stay failed.
+        # marked are queued again, and the ingestion with them (R3-02). A failed first job wrote nothing else, as its
+        # writes and its end are one transaction, so every failed item of this ingestion is one its failure marked.
         w.execute(
             text(
                 """UPDATE ingestion_items SET state = 'queued', error_code = NULL
-                   WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'failed' AND resource_id IS NULL
-                     AND error_code IS DISTINCT FROM :item_failed"""
+                   WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'failed' AND resource_id IS NULL"""
             ),
-            {"ws": ws, "id": ingestion, "item_failed": ITEM_FAILED},
+            {"ws": ws, "id": ingestion},
         )
         head = w.execute(
             text(
