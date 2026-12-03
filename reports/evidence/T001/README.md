@@ -22,7 +22,7 @@
 
 | 要求 | 用例 |
 |---|---|
-| 输入 “ai 编程 https://github.com/xxx/xxx” 回车，不要求选分类 | E2E `tests/e2e/ingest.spec.ts::a link, text with a link and a long text become rows with their types, done by the worker`（中文与英文，三种引擎）；`frontend/apps/web/src/receipts.test.tsx::Enter in save mode sends the text with a key of its own, …` |
+| 输入 “ai 编程 https://github.com/xxx/xxx” 回车，不要求选分类 | E2E `tests/e2e/ingest.spec.ts::a link, text with a link and a long text become rows with their types, followed until the worker is done`（中文与英文，三种引擎）；`frontend/apps/web/src/receipts.test.tsx::Enter in save mode sends the text with a key of its own, …` |
 | 服务器写入成功后才显示“已存入” | `receipts.test.tsx::Enter in save mode … says 已存入 only after the 202`、`a 200 with a receipt in it is no 202`、`a 202 whose body is no whole receipt is unknown, not saved`；E2E `已存入 only after the server answered, …`（拦住 202，正在存入时没有“已存入”） |
 | 回执里能看到按 `url_kind.json` 识别出的类型 | `tests/unit/test_links.py::test_the_kind_is_the_vector_s`（14 条向量，逐条参数化）；`tests/security/test_ingestions_api.py::test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it`；E2E 第 1 条（项目、视频、网址、片段的类型标记） |
 | 刷新后仍在，并能用命令栏搜索找到 | E2E `what was saved is still there after a refresh, and the command bar's search finds it`；`test_ingestions_api.py::test_a_link_with_words_is_accepted_at_once_and_becomes_a_project_the_search_finds` |
@@ -30,9 +30,9 @@
 | 同一次普通链接存入，还没有取到网页标题时，回执行的类型标记、标题、说明与状态和原型相同（ADR-038） | E2E `the row says what the prototype's says for the same save (ADR-038)`（中文与英文，三种引擎） |
 | 同键同载荷返回同一收据，同键不同载荷 409 | `test_ingestions_api.py::test_the_same_key_with_the_same_body_replays_and_with_another_conflicts` |
 | 在真实 PostgreSQL 上的并发：同键同载荷两个都 202、同一收据、一份记录一个首个任务；同键不同载荷一个 202 一个 409，存下的原文与载荷哈希属于 202，首个任务只有一个，之后各重放一次结果不变；两个工作区同一个键各自得到收据 | `test_ingestions_api.py::test_concurrent_requests_with_one_key_make_one_ingestion_and_one_first_job`、`test_the_stored_payload_hash_is_the_winner_s_whole_body`、`test_two_workspaces_with_one_key_each_get_their_own_receipt` |
-| 回执条目显示每一项的状态，并随任务推进更新（轮询） | `receipts.test.tsx` 的轮询用例（排队、处理中、完成；失败、取消；读不到、挂起、清空、十分钟上限、换页以后）；E2E 第 1 条（worker 处理到完成） |
+| 回执条目显示每一项的状态，并随任务推进更新（轮询） | `receipts.test.tsx` 的轮询用例（排队、处理中、完成；失败、取消；读不到、挂起、清空、十分钟上限、换页以后）；E2E 第 1 条（先扣住 worker，回执行显示排队；放开后跟到完成，再按 202 给的编号读回存入记录，状态 completed、各项 succeeded） |
 | 断网时保留输入并提示未存入，不显示成功 | `receipts.test.tsx::offline, nothing is sent: …`；E2E `… offline nothing is sent and the input stays` |
-| 合同测试：用 OpenAPI 校验 `createIngestion` 的真实请求与 202、409 回应 | `test_ingestions_api.py` 的 `Saver.request_ok` 与 `contract.check`（每个发出的请求与回应），`tests/contract/test_auth_contract.py` 的模型与访问规则 |
+| 合同测试：用 OpenAPI 校验 `createIngestion` 的真实请求与 202、409 回应 | `test_ingestions_api.py`：拿到 202 或 409 的请求由 `Saver.request_ok` 按合同的参数与请求体校验；`Saver.save` 用 `contract.check` 校验每个 202 回应，`test_the_same_key_with_the_same_body_replays_and_with_another_conflicts` 校验 409 回应；`tests/contract/test_auth_contract.py` 的模型与访问规则 |
 
 ## 验证
 

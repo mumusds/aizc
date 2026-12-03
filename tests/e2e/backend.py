@@ -4,7 +4,14 @@ behind the web app's preview server, and the worker running the pipeline's jobs 
 jobs). The database is dropped when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
-Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do.
+Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. While the file TV_E2E_WORKER_PAUSE names exists, the worker
+takes no job (a test holds a save's job back to see it queued first); it says so with that name plus ".held", made
+between cycles, so a test knows no cycle is under way.
+
+The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
+202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
+the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
+keep it.
 """
 
 import json
@@ -13,6 +20,7 @@ import secrets
 import signal
 import sys
 import threading
+import traceback
 import uuid
 from pathlib import Path
 
@@ -47,6 +55,9 @@ SEARCH_PREFERENCES = {
     "search_memo": ("prompt", "memo"),
 }
 ENGINES = ("chromium", "firefox", "webkit")
+READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
+API_STOP_S = 5  # requests still open when the API stops
+WORKER_STOP_S = 10  # the worker's cycle; with the two above and the drop, within Playwright's grace (30 s)
 
 
 def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
@@ -83,24 +94,44 @@ def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
     return {"username": username, "password": password}
 
 
-def work(database_url: str, stop: threading.Event) -> None:
+def work(database_url: str, stop: threading.Event, ready: threading.Event, failed: list[BaseException]) -> None:
     """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
-    the API stops (before its database is dropped)."""
-    engine = worker.worker_engine(database_url, jobs.LEASE)
+    the API stops (before its database is dropped). `ready` once a first cycle is done; a failure goes into `failed`
+    and stops the process (SIGTERM: the API shuts down, the database is dropped, the exit is not 0)."""
+    pause = os.environ.get("TV_E2E_WORKER_PAUSE")
+    held = Path(f"{pause}.held") if pause else None
     try:
-        while not stop.is_set():
-            if not worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE):
-                stop.wait(0.2)
-    finally:
-        engine.dispose()
+        engine = worker.worker_engine(database_url, jobs.LEASE)
+        try:
+            while not stop.is_set():
+                if ready.is_set() and pause and held and Path(pause).exists():
+                    held.touch()
+                    stop.wait(0.1)
+                    continue
+                if held:
+                    held.unlink(missing_ok=True)
+                ran = worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE)
+                ready.set()
+                if not ran:
+                    stop.wait(0.2)
+        finally:
+            engine.dispose()
+    except BaseException as error:
+        if stop.is_set():
+            return  # stopping: its database may be going under it
+        failed.append(error)
+        traceback.print_exc()
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 def main() -> None:
     # The accounts file comes in the environment, not the command line: its path goes through no shell.
     port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(os.environ["TV_E2E_ACCOUNTS"])
-    # Playwright stops this process with SIGTERM. uvicorn shuts down, then raises the signal again with the handler it
-    # found: this one turns it into SystemExit, so the database below is dropped instead of the process just dying.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Playwright stops this process with SIGTERM, and so does a failing worker. uvicorn shuts down, then raises the
+    # signal again with the handler it found: this one turns it into SystemExit, so the database below is dropped
+    # instead of the process just dying; not 0 when the worker failed.
+    failed: list[BaseException] = []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if failed else 0))
     with build_database() as db:
         accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
         # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
@@ -109,14 +140,26 @@ def main() -> None:
             with os.fdopen(handle, "w", encoding="utf-8") as out:
                 json.dump(accounts, out)
             app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
-            stop = threading.Event()
-            thread = threading.Thread(target=work, args=(db.app_url, stop), daemon=True, name="worker")
+            stop, ready = threading.Event(), threading.Event()
+            thread = threading.Thread(target=work, args=(db.app_url, stop, ready, failed), daemon=True, name="worker")
             thread.start()
             try:
-                uvicorn.run(app, host="127.0.0.1", port=port, server_header=False, log_level="warning")
+                if not ready.wait(READY_S):
+                    raise RuntimeError(f"the worker did no first cycle in {READY_S} s")
+                uvicorn.run(
+                    app,
+                    host="127.0.0.1",
+                    port=port,
+                    server_header=False,
+                    log_level="warning",
+                    timeout_graceful_shutdown=API_STOP_S,
+                )
             finally:
                 stop.set()
-                thread.join(30)
+                thread.join(WORKER_STOP_S)
+                # still in a cycle: its connection goes with the database (WITH (FORCE)), the thread with the process
+                if thread.is_alive():
+                    print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
         finally:
             accounts_file.unlink(missing_ok=True)
 

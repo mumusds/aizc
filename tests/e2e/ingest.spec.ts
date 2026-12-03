@@ -3,6 +3,8 @@
 // contracts/vectors/url_kind.json), title and state, and follows the job to the end; a link, text with a link and a
 // long text, in Chinese and in English; offline nothing is sent and the input stays; after a refresh the command bar's
 // search finds what was saved; and the row says what the prototype's says for the same save (ADR-038).
+import { randomUUID } from 'node:crypto';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { expect, type Page, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
@@ -10,11 +12,21 @@ import { DESIGN } from './playwright.config.ts';
 
 type Locale = 'zh-CN' | 'en';
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
+const QUIET_MS = 6_500; // longer than any of the page's own timers (a status read's 3 s, the session check's 5 s)
+const SAVES = '/api/v1/ingestions';
 
-/** Signs the account in on the home page; `posts` lists the createIngestion requests the page sends, in order. */
+/** What createIngestion answered: its status and the ingestion it names. */
+interface Answer {
+  status: number;
+  ingestion: string;
+}
+
+/** Signs the account in on the home page; `posts` lists the createIngestion requests the page sends, in order, and
+ * `answers` what each was answered. */
 async function home(page: Page, name: Name, locale: Locale) {
   const text = copy(locale);
   const posts: { key: string | undefined; body: unknown }[] = [];
+  const answers: Answer[] = [];
   const { username, password } = account(name);
   await page.goto('/login');
   await page.getByLabel(text('auth.username')).fill(username);
@@ -22,8 +34,13 @@ async function home(page: Page, name: Name, locale: Locale) {
   await page.getByRole('button', { name: text('auth.login') }).click();
   await expect(page).toHaveURL(/\/$/);
   page.on('request', (request) => {
-    if (new URL(request.url()).pathname !== '/api/v1/ingestions' || request.method() !== 'POST') return;
+    if (new URL(request.url()).pathname !== SAVES || request.method() !== 'POST') return;
     posts.push({ key: request.headers()['idempotency-key'], body: request.postDataJSON() });
+  });
+  page.on('response', async (response) => {
+    if (new URL(response.url()).pathname !== SAVES || response.request().method() !== 'POST') return;
+    const body = (await response.json().catch(() => ({}))) as { ingestion_id?: string };
+    answers.push({ status: response.status(), ingestion: body.ingestion_id ?? '' });
   });
   const field = page.getByRole('textbox', { name: text('command.label') });
   await expect(field).toBeVisible();
@@ -39,7 +56,7 @@ async function home(page: Page, name: Name, locale: Locale) {
         state: row.querySelector('.pill')?.textContent ?? null,
       })),
     );
-  return { text, field, posts, receipts, rows };
+  return { text, field, posts, answers, receipts, rows };
 }
 
 /** Saves `input` and waits until the first row of the receipts (the latest save's) says done. */
@@ -62,6 +79,31 @@ async function current(page: Page, locale: Locale) {
   };
 }
 
+/**
+ * Holds the worker back (tests/e2e/backend.py takes no job while the file is there), once it says no cycle is under
+ * way; the function returned lets it go.
+ */
+async function holdWorker(): Promise<() => void> {
+  const pause = process.env.TV_E2E_WORKER_PAUSE;
+  if (!pause) throw new Error('TV_E2E_WORKER_PAUSE is not set (tests/e2e/playwright.config.ts)');
+  const go = () => rmSync(pause, { force: true });
+  writeFileSync(pause, '');
+  try {
+    await expect.poll(() => existsSync(`${pause}.held`), { timeout: 5_000 }).toBe(true);
+  } catch (error) {
+    go();
+    throw error;
+  }
+  return go;
+}
+
+/** The ingestion as the server has it now, read with the page's session. */
+async function ingestion(page: Page, id: string) {
+  const response = await page.request.get(`${SAVES}/${id}`);
+  expect(response.status()).toBe(200);
+  return (await response.json()) as { status: string; items: { status: string }[] };
+}
+
 for (const [locale, name] of [
   ['zh-CN', 'ingest'],
   ['en', 'ingest_en'],
@@ -69,12 +111,35 @@ for (const [locale, name] of [
   test.describe(`saving in ${locale}`, () => {
     test.use({ locale });
 
-    test(`a link, text with a link and a long text become rows with their types, done by the worker (${locale})`, async ({
+    test(`a link, text with a link and a long text become rows with their types, followed until the worker is done (${locale})`, async ({
       page,
     }) => {
-      const { text, posts, rows } = await home(page, name, locale);
+      const { text, field, posts, answers, receipts, rows } = await home(page, name, locale);
       const words = locale === 'en' ? 'ai coding' : 'ai 编程';
-      await save(page, `${words} https://github.com/xxx/xxx`, locale);
+      // The worker held: the row shows the item queued, as getIngestion has it before the worker takes the job; let go,
+      // the page follows it to done.
+      const go = await holdWorker();
+      try {
+        await field.fill(`${words} https://github.com/xxx/xxx`);
+        await field.press('Enter');
+        await expect(field).toHaveValue('');
+        await expect(receipts.locator('.row').first().locator('.mark')).toHaveAttribute(
+          'aria-label',
+          text('type.project'),
+        ); // read: the item is there
+        expect((await rows())[0]).toEqual({
+          type: text('type.project'),
+          glyph: text('mark.project'),
+          title: 'https://github.com/xxx/xxx',
+          sub: text('receipt.saved_processing'),
+          state: text('state.processing.queued'),
+        });
+      } finally {
+        go();
+      }
+      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
+        timeout: WORKER_MS,
+      });
       expect(posts[0]?.body).toEqual({
         input_text: `${words} https://github.com/xxx/xxx`,
         source_kind: 'manual',
@@ -93,9 +158,21 @@ for (const [locale, name] of [
       await expect(page.locator('section.receipts .row .pill')).toHaveText(Array(3).fill(text('receipt.done')), {
         timeout: WORKER_MS,
       });
-      expect((await rows()).slice(0, 2).map((r) => [r.type, r.title])).toEqual([
-        [text('type.website.video'), 'https://www.youtube.com/watch?v=abc'],
-        [text('type.website.bookmark'), 'https://e.org/'],
+      expect((await rows()).slice(0, 2)).toEqual([
+        {
+          type: text('type.website.video'),
+          glyph: text('mark.website.video'),
+          title: 'https://www.youtube.com/watch?v=abc',
+          sub: text('receipt.saved_processing'),
+          state: text('receipt.done'),
+        },
+        {
+          type: text('type.website.bookmark'),
+          glyph: text('mark.website.bookmark'),
+          title: 'https://e.org/',
+          sub: text('receipt.saved_processing'),
+          state: text('receipt.done'),
+        },
       ]);
 
       const first = locale === 'en' ? 'Notes on vector indexes' : '向量索引的笔记';
@@ -110,20 +187,30 @@ for (const [locale, name] of [
       });
       expect(posts).toHaveLength(3);
       expect(new Set(posts.map((p) => p.key)).size).toBe(3); // a key of its own for each save
+      // what the rows say is what the server has: each save written (202) and its job done by the worker
+      expect(answers.map((a) => a.status)).toEqual([202, 202, 202]);
+      for (const answer of answers) {
+        const now = await ingestion(page, answer.ingestion);
+        expect(now.status).toBe('completed');
+        expect(now.items.every((item) => item.status === 'succeeded')).toBe(true);
+      }
     });
 
     test(`what was saved is still there after a refresh, and the command bar's search finds it (${locale})`, async ({
       page,
     }) => {
       const { text } = await home(page, name, locale);
-      const word = locale === 'en' ? 'kraken' : '海怪';
-      await save(page, `${word} https://example.org/sea/monster`, locale);
+      // this run's own: an earlier run's save (same account, same database) cannot answer for it
+      const run = randomUUID().replaceAll('-', '').slice(0, 12);
+      const word = `${locale === 'en' ? 'kraken' : '海怪'}${run}`; // only in the words beside the link
+      const link = `https://example.org/sea/${run}`;
+      await save(page, `${word} ${link}`, locale);
       await page.reload();
       const { field } = await current(page, locale);
       await field.fill(word); // short text: searched, as the account's preferences have it
       await expect(page.locator('.mode-label')).toHaveText(text('command.mode.search'));
       await field.press('Enter');
-      await expect(page.locator('[role="listbox"] .row__title')).toContainText(['https://example.org/sea/monster']);
+      await expect(page.locator('[role="listbox"] .row__title')).toHaveText([link]); // found by what was typed, alone
     });
 
     test(`已存入 only after the server answered, and offline nothing is sent and the input stays (${locale})`, async ({
@@ -131,37 +218,61 @@ for (const [locale, name] of [
       context,
     }) => {
       const { text, field, posts, receipts, rows } = await home(page, name, locale);
+      // The server writes the save at once; its answer is held back from the page until the test lets it go.
       let release: () => void = () => {};
       const held = new Promise<void>((resolve) => (release = resolve));
-      await page.route('**/api/v1/ingestions', async (route) => {
-        await held; // the server's answer waits here
-        await route.continue();
+      let written: (status: number) => void = () => {};
+      const answered = new Promise<number>((resolve) => (written = resolve));
+      await page.route(`**${SAVES}`, async (route) => {
+        const response = await route.fetch();
+        written(response.status());
+        await held;
+        await route.fulfill({ response });
       });
       await field.fill('https://e.org/slow');
       await field.press('Enter');
       await expect(field).toHaveValue('');
-      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.sending'));
-      await expect(receipts).not.toContainText(text('receipt.saved_processing'));
-      release();
-      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
-        timeout: WORKER_MS,
-      });
-      await page.unroute('**/api/v1/ingestions');
-
-      await context.setOffline(true);
-      const before = posts.length;
-      await field.fill('https://e.org/offline 断网');
-      await field.press('Enter');
+      expect(await answered).toBe(202); // written: only the page does not know yet
       expect((await rows())[0]).toEqual({
         type: null,
         glyph: null,
-        title: 'https://e.org/offline 断网',
+        title: 'https://e.org/slow',
+        sub: null,
+        state: text('receipt.sending'),
+      });
+      release();
+      await expect(receipts.locator('.row').first().locator('.row__sub')).toHaveText(text('receipt.saved_processing'));
+      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'), {
+        timeout: WORKER_MS,
+      });
+      await page.unroute(`**${SAVES}`);
+
+      // Offline: nothing is sent, now or once the browser is back online, to any address.
+      const run = randomUUID().replaceAll('-', '').slice(0, 12);
+      const draft = `https://e.org/offline-${run} 断网`;
+      const leaked: string[] = [];
+      page.on('request', (request) => {
+        if (request.url().includes(run) || (request.postData() ?? '').includes(run)) leaked.push(request.url());
+      });
+      const before = posts.length;
+      const notSaved = {
+        type: null,
+        glyph: null,
+        title: draft,
         sub: text('receipt.offline'),
         state: text('receipt.not_saved'),
-      });
-      await expect(field).toHaveValue('https://e.org/offline 断网');
-      expect(posts).toHaveLength(before);
+      };
+      await context.setOffline(true);
+      await field.fill(draft);
+      await field.press('Enter');
+      expect((await rows())[0]).toEqual(notSaved);
+      await expect(field).toHaveValue(draft);
       await context.setOffline(false);
+      await new Promise((resolve) => setTimeout(resolve, QUIET_MS)); // the page's own timers have run
+      expect(leaked).toEqual([]);
+      expect(posts).toHaveLength(before);
+      await expect(field).toHaveValue(draft);
+      expect((await rows())[0]).toEqual(notSaved);
     });
 
     test(`on a phone-wide screen a receipt still shows its state (${locale})`, async ({ page }) => {
@@ -170,9 +281,8 @@ for (const [locale, name] of [
       await save(page, 'https://example.net/narrow', locale);
       const state = receipts.locator('.row').first().locator('.pill');
       await expect(state).toHaveText(text('receipt.done'));
-      await expect(state).toBeInViewport();
-      const box = await state.boundingBox();
-      expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(390); // no wider than the screen
+      await expect(state).toBeVisible();
+      await expect(state).toBeInViewport({ ratio: 1 }); // all of it on the screen
     });
 
     test(`the row says what the prototype's says for the same save (ADR-038, ${locale})`, async ({ page }) => {

@@ -86,6 +86,7 @@ if (runner && !process.argv.includes('--list')) {
     { stdio: 'ignore' },
   );
   process.env.TV_E2E_ACCOUNTS = path.join(made, 'accounts.json');
+  process.env.TV_E2E_WORKER_PAUSE = path.join(made, 'worker-paused'); // while it exists, the worker takes no job
   process.env.TV_TLS_CERT = path.join(made, 'cert.pem');
   process.env.TV_TLS_KEY = path.join(made, 'key.pem');
 }
@@ -125,7 +126,7 @@ export default defineConfig({
       url: `${API}/health/live`,
       reuseExistingServer: false,
       timeout: 120_000,
-      gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
+      gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 }, // the API, the worker and the drop (backend.py)
     },
     {
       // The built app, served as it ships.
