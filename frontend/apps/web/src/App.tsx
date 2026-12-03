@@ -8,7 +8,7 @@ import {
 } from '../../../packages/command-core/src/detect.ts';
 import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
-import { type Draft, type Sent, setDropBar, useReceipts } from './ingest.ts';
+import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
 import { navigate } from './router.ts';
@@ -113,13 +113,24 @@ export function App() {
     });
     return () => setDropBar(null);
   }, []);
-  const receipts = useReceipts(owner, (draft) => {
+  // The receipt whose draft is in the bar as it was put back: leaving the page with it there, its receipt offers it
+  // again; editing or saving it ends the link (the draft is the user's own now, or saved anew).
+  const fromReceipt = useRef<{ id: number; text: string } | null>(null);
+  const receipts = useReceipts(owner, (receipt) => {
     if (barNow.current.typed !== '' || barNow.current.files > 0) return false; // a space or a line break is a draft
-    barNow.current = { typed: draft.text, files: 0 };
-    setTyped(draft.text);
-    setForced(draft.forced);
+    barNow.current = { typed: receipt.draft.text, files: 0 };
+    fromReceipt.current = { id: receipt.id, text: receipt.draft.text };
+    setTyped(receipt.draft.text);
+    setForced(receipt.draft.forced);
     return true;
   });
+  useEffect(
+    () => () => {
+      const held = fromReceipt.current;
+      if (held && barNow.current.typed === held.text) reopen(held.id);
+    },
+    [],
+  );
   const field = useRef<HTMLTextAreaElement>(null);
   const listId = useId();
   // The result Up and Down are on, in the answer it belongs to (a new answer starts again from none), and the answer
@@ -208,6 +219,7 @@ export function App() {
     wasEmpty.current = empty;
   }, [empty]);
   const edit = (next: string) => {
+    fromReceipt.current = null;
     if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
@@ -223,6 +235,7 @@ export function App() {
       forced: chosen === 'save' || chosen === 'search' || chosen === 'memo' ? chosen : null,
     };
     barNow.current = { typed: '', files: 0 }; // first: a draft that is not saved comes back after this (ADR-037)
+    fromReceipt.current = null;
     setTyped('');
     setForced(null);
     receipts.save(draft, sent);

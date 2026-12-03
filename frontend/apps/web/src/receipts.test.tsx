@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
-import { firstLine, type IngestionItem, type IngestionStatus } from './ingest.ts';
+import { firstLine, forgetReceipts, type IngestionItem, type IngestionStatus } from './ingest.ts';
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
@@ -42,6 +42,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 let mounted: (() => Promise<void>) | null = null;
 afterEach(async () => {
+  forgetReceipts(); // the page's memory is the module's: each case starts without the last one's, its timers too
   await mounted?.();
   mounted = null;
   globalThis.fetch = original;
@@ -109,7 +110,12 @@ async function home(
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
     if (path === '/auth/me') {
-      if (started) await meWait?.();
+      if (started) {
+        const given = new Promise<never>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+        );
+        await Promise.race([meWait?.(), given]);
+      }
       return json(200, { ...(me && started ? me() : users[0]), locale });
     }
     if (path === '/auth/login') {
@@ -1289,6 +1295,90 @@ test('a long blank first line is passed over once, not over and over', () => {
   const started = performance.now();
   assert.equal(firstLine(text), 'https://e.org/a');
   assert.ok(performance.now() - started < 16);
+});
+
+test('an earlier save refused while the page is checked does not fill the bar: it may be another account’s', async (t) => {
+  let other = false;
+  let hold = false;
+  let checked: () => void = () => {};
+  let refuse: (response: Response) => void = () => {};
+  const me = lin();
+  const page = await home(t, {
+    users: [me],
+    post: () => new Promise<Response>((resolve) => (refuse = resolve)),
+    me: () => (other ? { ...lin(), username: 'wang' } : me),
+    meWait: () => (hold ? ((hold = false), new Promise<void>((resolve) => (checked = resolve))) : Promise.resolve()),
+  });
+  await page.type('甲的私人文字 https://e.org/a');
+  await page.enter(); // on its way
+  await act(async () => navigate('/settings'));
+  await settle();
+  other = true;
+  hold = true;
+  await act(async () => navigate('/'));
+  await settle();
+  await act(async () => refuse(json(413, { error: { code: 'payload_too_large' } })));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not before the server says whose session it is');
+  await act(async () => checked());
+  await settle();
+  assert.ok(!page.container.textContent?.includes('甲的'));
+});
+
+test('a check of whose session it is that never answers is given up after five seconds and asked again', async (t) => {
+  let asked = 0;
+  const page = await home(t, {
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    meWait: () => (asked++ === 0 ? new Promise<void>(() => {}) : Promise.resolve()),
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.section(), null, 'waiting for the answer');
+  await page.wait(5000); // given up
+  await page.wait(0); // and asked again at once
+  assert.ok(page.container.textContent?.includes('https://e.org/earlier'), 'asked again, and answered');
+});
+
+test('a draft put back and then saved again is not offered again after another page', async (t) => {
+  const page = await home(t, { statuses: [status('completed', [item({ status: 'succeeded' })])] });
+  offline();
+  await page.type('https://e.org/a');
+  await page.enter();
+  assert.equal(page.field.value, 'https://e.org/a');
+  Reflect.deleteProperty(dom.window.navigator, 'onLine');
+  await page.enter(); // saved now, with a key of its own
+  assert.equal(page.posts.length, 1);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, '', 'not put back again: Enter would save it a second time');
+});
+
+test('a save of this session answered while earlier receipts are checked is followed all the same', async (t) => {
+  let hold = false;
+  const page = await home(t, {
+    post: (_, n) => (n === 1 ? json(503, { error: { code: 'unavailable' } }) : json(202, RECEIPT)),
+    meWait: () => (hold ? new Promise<void>(() => {}) : Promise.resolve()),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://e.org/earlier');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  hold = true; // the check on the way back gets no answer
+  await act(async () => navigate('/'));
+  await settle();
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await act(async () => navigate('/settings'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1, 'read, though the earlier receipts are not checked yet');
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {

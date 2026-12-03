@@ -97,7 +97,7 @@ const store = {
   receipts: [] as Receipt[],
   changed: new Set<() => void>(),
   call: null as Call | null, // the latest, to follow items with whichever page shows
-  putBack: null as ((draft: Draft) => boolean) | null, // the home page's bar, while it shows
+  putBack: null as ((receipt: Receipt) => boolean) | null, // the home page's bar, while it shows
   dropBar: null as (() => void) | null, // empties the home page's bar, while it shows
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
@@ -188,6 +188,18 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
   store.timers.set(id, { timer, session });
 }
 
+/** Drops this page's receipts and stops following them (a page's memory between tests, which share the module). */
+export function forgetReceipts() {
+  forget();
+  store.owner = '';
+  store.verified = null;
+}
+
+/** A draft that left the page still in the bar, as it was put back: its receipt offers it again. */
+export function reopen(id: number) {
+  update(id, () => ({ back: false }));
+}
+
 /** The home page says how to empty its bar when another account's browser is found. */
 export function setDropBar(drop: (() => void) | null) {
   store.dropBar = drop;
@@ -236,7 +248,7 @@ export interface Receipts {
  * The receipts of this page, for `owner` (the user's id and workspace). `putBack` puts a draft into the bar when the
  * bar is empty (no text, no attachments), and says whether it did.
  */
-export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): Receipts {
+export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolean): Receipts {
   const call = useApi();
   const { session, current, recheck } = useSession();
   const token = session.state === 'in' ? session.user.csrf_token : ''; // this page's session, as the server knows it
@@ -253,6 +265,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
   // another tab may have signed in as someone else, or as the same user again, without this page knowing. What is made
   // in this visit shows at once.
   const [checked, setChecked] = useState(() => store.receipts.length === 0);
+  const checkedNow = useRef(checked);
   const receipts = store.receipts;
   const putBackRef = useRef(putBack);
   putBackRef.current = putBack;
@@ -260,57 +273,67 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
   useEffect(() => {
     const listener = () => redraw((n) => n + 1);
     store.changed.add(listener);
-    store.putBack = (draft) => putBackRef.current(draft);
+    // before the check, only a receipt made in this visit may fill the bar: an earlier one may be another account's
+    store.putBack = (receipt) => (checkedNow.current || receipt.visit === visit) && putBackRef.current(receipt);
     let live = true;
     let again: ReturnType<typeof setTimeout> | undefined;
+    let asking: AbortController | undefined;
     const show = () => {
+      checkedNow.current = true;
       setChecked(true);
       store.verified = current();
       // the latest draft from before that was not saved goes into the bar if it is empty (an unknown one stays in its
       // receipt: Enter would save it again)
       const waiting = store.receipts.find((r) => !r.back && (r.phase === 'offline' || r.phase === 'refused'));
-      if (waiting && putBackRef.current(waiting.draft)) update(waiting.id, () => ({ back: true }));
+      if (waiting && putBackRef.current(waiting)) update(waiting.id, () => ({ back: true }));
       resume();
     };
     const check = () => {
       const from = current();
-      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me').then(
-        (me) => {
-          if (!live || current() !== from) return;
-          if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
-            forget(); // someone else's browser now: this account's receipts go, unseen
-            void recheck(from);
-          } else if (me.csrf_token !== token) {
-            // the same user, another session: its receipts are retried no more (their drafts can come back) once the
-            // page has caught up
-            change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-            void recheck(from);
-          } else show();
-        },
-        (failure: unknown) => {
-          // not answered (offline, a server error): asked again shortly, what was kept staying out of sight till then;
-          // a 401 ends the session
-          if (live && !(failure instanceof ApiFailure && failure.status === 401))
-            again = setTimeout(check, CHECK_AGAIN_MS);
-        },
-      );
+      // an answer within CHECK_AGAIN_MS, or the question is given up and asked again
+      asking = new AbortController();
+      const given = asking;
+      const limit = setTimeout(() => given.abort(), CHECK_AGAIN_MS);
+      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me', undefined, {
+        signal: given.signal,
+      })
+        .then(
+          (me) => {
+            if (!live || current() !== from) return;
+            if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+              forget(); // someone else's browser now: this account's receipts go, unseen
+              void recheck(from);
+            } else if (me.csrf_token !== token) {
+              // the same user, another session: its receipts are retried no more (their drafts can come back) once the
+              // page has caught up
+              change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
+              void recheck(from);
+            } else show();
+          },
+          (failure: unknown) => {
+            // not answered (offline, a server error, no answer in time): asked again, what was kept staying out of sight
+            // till then; a 401 ends the session
+            if (!live || (failure instanceof ApiFailure && failure.status === 401)) return;
+            again = setTimeout(check, given.signal.aborted ? 0 : CHECK_AGAIN_MS);
+          },
+        )
+        .finally(() => clearTimeout(limit));
     };
     if (store.receipts.length === 0) show();
     else check();
     return () => {
       live = false;
       clearTimeout(again);
+      asking?.abort();
       store.changed.delete(listener);
       store.putBack = null;
-      // the drafts that were back in this page's bar are in no bar now: their receipts offer them again
-      if (store.receipts.some((r) => r.back)) change(store.receipts.map((r) => (r.back ? { ...r, back: false } : r)));
     };
   }, []);
 
   const send = useCallback(
     (receipt: Receipt) => {
-      const { id, draft, sent, key, unsure } = receipt;
-      const putBackNow = () => store.putBack?.(draft) ?? false;
+      const { id, sent, key, unsure } = receipt;
+      const putBackNow = () => store.putBack?.(receipt) ?? false;
       update(id, () => ({ phase: 'sending' }));
       if (!unsure && typeof navigator !== 'undefined' && navigator.onLine === false) {
         update(id, () => ({ phase: 'offline', back: putBackNow() })); // not sent: nothing was written
@@ -331,11 +354,10 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
               return;
             }
             update(id, () => ({ phase: 'saved', unsure: false, ingestion, deadline: Date.now() + POLL_FOR_MS }));
-            // followed now if it is still this session (not once it is cleared); a 202 that comes after the session
-            // ended waits for the same user to sign in again (resume)
-            // followed now in a session the server has said these receipts belong to (not once it is cleared); else
-            // once it has (resume, after the check)
-            if (find(id) && store.verified !== null && store.verified === store.current?.()) follow(id, ingestion, 0);
+            // followed now if it is still the session that sent it, or one the server has said these receipts belong
+            // to (not once it is cleared); else once it has (resume, after the check)
+            const now = store.current?.();
+            if (find(id) && (receipt.session === now || store.verified === now)) follow(id, ingestion, 0);
           },
           (failure: unknown) => {
             const status = failure instanceof ApiFailure ? failure.status : -1;
@@ -441,7 +463,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
   const restore = useCallback(
     (id: number) => {
       const receipt = find(id);
-      if (receipt && restorable(receipt) && putBackRef.current(receipt.draft)) update(id, () => ({ back: true }));
+      if (receipt && restorable(receipt) && putBackRef.current(receipt)) update(id, () => ({ back: true }));
     },
     [restorable],
   );
