@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { type Command, normalise } from '../../../../packages/command-core/src/commands.ts';
 import { useLocale, useText } from '../I18nProvider.tsx';
+import { afterMainRelease } from './press.ts';
 
 interface Props {
   id: string; // the list's id: the command bar's field points at it (aria-controls) and at the active option
@@ -29,19 +30,14 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
   // word too long for any key is not folded through).
   const typed = commands.length > 0 ? normalise(word) : '';
   // The option the main-button press now going on went to: its click is that press's, already handled (or declined,
-  // while an input method composed), so only a click with no press before it chooses. The press ends with the next
-  // release anywhere; the click a release makes comes in the same task, so the note is cleared just after it.
+  // while an input method composed), so only a click with no press before it chooses. The note goes once the main
+  // button is released, wherever (press.ts), just after the click that release makes.
   const pressed = useRef<string | null>(null);
   const notePress = (id: string) => {
     pressed.current = id;
-    window.addEventListener(
-      'mouseup',
-      () =>
-        setTimeout(() => {
-          pressed.current = null;
-        }, 0),
-      { once: true },
-    );
+    afterMainRelease(() => {
+      pressed.current = null;
+    });
   };
   return (
     <div className="menu">

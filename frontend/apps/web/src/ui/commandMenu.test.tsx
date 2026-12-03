@@ -414,8 +414,18 @@ test('a press begun while composing chooses nothing, even if composing ends befo
   await composition('compositionstart');
   await mouse('mousedown');
   await composition('compositionend');
-  await mouse('mouseup');
-  await mouse('click');
+  await act(async () => {
+    page
+      .options()[1]
+      ?.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 1 }));
+  });
+  await tick(); // a middle button released meanwhile does not end the press
+  await act(async () => {
+    // A release and the click it makes, in one task.
+    const web = page.options()[1];
+    web?.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+    web?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+  });
   assert.equal(page.typed(), '/w');
   assert.equal(page.selected(), page.options()[0]);
   await act(async () => page.root.unmount());
@@ -452,18 +462,25 @@ test('a press on the main button begun while composing submits nothing on releas
     act(async () => {
       page.field.dispatchEvent(new dom.window.CompositionEvent(type, { bubbles: true, data: '' }));
     });
+  // A release and the click it makes come in one task: dispatched together, with no turn of the event loop between.
+  const release = (button = 0) =>
+    act(async () => {
+      go?.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true, cancelable: true, button }));
+      if (button === 0)
+        go?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button }));
+    });
   await composition('compositionstart');
   await mouse('mousedown');
   await composition('compositionend');
-  await mouse('mouseup');
-  await mouse('click');
+  await release(1); // a middle button released meanwhile does not end the main button's press
+  await tick();
+  await release();
   assert.deepEqual(page.submitted, []);
   await tick();
   await act(async () => go?.click()); // a click alone (assistive technology): that press's note is gone
   assert.deepEqual(page.submitted, ['/ka']);
   await mouse('mousedown');
-  await mouse('mouseup');
-  await mouse('click');
+  await release();
   assert.deepEqual(page.submitted, ['/ka', '/ka']);
   await act(async () => page.root.unmount());
 });

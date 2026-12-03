@@ -20,6 +20,7 @@ import { useLocale, useText } from '../I18nProvider.tsx';
 import { classes, composing, shows } from './classes.ts';
 import { CommandMenu, nameOf, optionId } from './CommandMenu.tsx';
 import { type InputMode, ModeLabel } from './ModeLabel.tsx';
+import { afterMainRelease } from './press.ts';
 
 // The prototype's narrow layout (design/app.css): at 760px and below the bar gives the short hint.
 const NARROW = '(max-width: 760px)';
@@ -187,15 +188,10 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
         onMouseDown={(event) => {
           if (event.button !== 0) return;
           pressBegunComposing.current = composingNow.current;
-          // The press ends with the next release anywhere; its click comes in the same task, before this clears.
-          window.addEventListener(
-            'mouseup',
-            () =>
-              setTimeout(() => {
-                pressBegunComposing.current = false;
-              }, 0),
-            { once: true },
-          );
+          // The note goes once the main button is released (press.ts), just after the click that release makes.
+          afterMainRelease(() => {
+            pressBegunComposing.current = false;
+          });
         }}
         onClick={() => {
           // Nothing is submitted while an input method composes, nor by a press that began while it did.
