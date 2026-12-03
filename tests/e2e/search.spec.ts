@@ -65,11 +65,11 @@ test('search as you type asks once with the final text and finds by title alone 
 
   // Up and Down move through the results, the field pointing at the one they are on; Escape closes, then clears.
   const chosen = page.locator('[role="option"][aria-selected="true"] .row__title');
-  await page.setViewportSize({ width: 1280, height: 240 }); // a short window: the last result is out of sight
+  await page.setViewportSize({ width: 1280, height: 200 }); // a short window: the last result is out of sight
   await page.evaluate(() => window.scrollTo(0, 0));
   await expect(page.getByRole('option').last()).not.toBeInViewport();
   await field.press('ArrowUp');
-  await expect(page.getByRole('option').last()).toBeInViewport(); // scrolled into sight
+  await expect(page.getByRole('option').last()).toBeInViewport({ ratio: 1 }); // scrolled wholly into sight
   await expect(field).toBeFocused();
   await expect(chosen).toHaveText((await titles.allTextContents())[1] ?? '');
   await field.press('ArrowDown');
