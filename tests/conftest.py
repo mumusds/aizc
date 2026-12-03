@@ -133,7 +133,10 @@ def roles_sql(*, database: str, migrator: str, app: str, migrator_password: str,
 
 
 @contextmanager
-def build_database() -> Iterator[LiveDatabase]:
+def build_database(drop_within: float | None = None) -> Iterator[LiveDatabase]:
+    """A new database and its two roles, dropped at the end however it ends (from before it is created: a stop right
+    after CREATE DATABASE drops it too). `drop_within`: the drop connects and runs each statement within a quarter of
+    it (the end-to-end API, which Playwright gives a grace to stop in). A drop that fails says what may be left."""
     base = os.environ.get("TECHVAULT_TEST_DATABASE_URL")
     if not base:
         pytest.fail("TECHVAULT_TEST_DATABASE_URL is not set; live tests need PostgreSQL 17 (see database/README.md)")
@@ -143,17 +146,25 @@ def build_database() -> Iterator[LiveDatabase]:
     before, after = roles_sql(
         database=name, migrator=migrator, app=app, migrator_password=migrator_password, app_password=app_password
     )
-    with psycopg.connect(base, autocommit=True) as su:
-        su.execute(f"CREATE DATABASE {name}")
-    db = LiveDatabase(
-        name=name,
-        admin_url=_url(base, dbname=name),
-        migrator=migrator,
-        migrator_url=_url(base, dbname=name, user=migrator, password=migrator_password),
-        app_role=app,
-        app_url=_url(base, dbname=name, user=app, password=app_password),
+    bounds: dict[str, Any] = (
+        {}
+        if drop_within is None
+        else {
+            "connect_timeout": max(2, int(drop_within / 4)),  # libpq's least
+            "options": f"-c statement_timeout={int(drop_within * 1000 / 4)}",
+        }
     )
     try:
+        with psycopg.connect(base, autocommit=True) as su:
+            su.execute(f"CREATE DATABASE {name}")
+        db = LiveDatabase(
+            name=name,
+            admin_url=_url(base, dbname=name),
+            migrator=migrator,
+            migrator_url=_url(base, dbname=name, user=migrator, password=migrator_password),
+            app_role=app,
+            app_url=_url(base, dbname=name, user=app, password=app_password),
+        )
         with db.admin() as su:
             su.execute(before)  # roles, database owner, connect and schema usage
             su.execute("CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_trgm;")
@@ -162,10 +173,13 @@ def build_database() -> Iterator[LiveDatabase]:
             su.execute(after)  # the runtime role's table grants and revokes
         yield db
     finally:
-        with psycopg.connect(base, autocommit=True) as su:
-            su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-            su.execute(f"DROP ROLE IF EXISTS {app}")
-            su.execute(f"DROP ROLE IF EXISTS {migrator}")
+        try:
+            with psycopg.connect(base, autocommit=True, **bounds) as su:
+                su.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+                su.execute(f"DROP ROLE IF EXISTS {app}")
+                su.execute(f"DROP ROLE IF EXISTS {migrator}")
+        except psycopg.Error as error:
+            raise RuntimeError(f"the drop failed: database {name}, roles {app} and {migrator} may be left") from error
 
 
 @pytest.fixture(scope="session")

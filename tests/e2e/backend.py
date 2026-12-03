@@ -12,8 +12,8 @@ only; the worker goes on once none is left.
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
 the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
-keep it, its connection and statements bounded; a drop that does not end in time says what it left, and the exit is
-not 0.
+keep it, its connection and statements bounded (build_database's drop_within); a drop that does not end in time
+says what it left, and the exit is not 0.
 """
 
 import json
@@ -28,7 +28,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
 
-import psycopg
 import uvicorn
 from conftest import LiveDatabase, build_database
 
@@ -62,7 +61,6 @@ READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120
 API_STOP_S = 5  # requests still open when the API stops
 WORKER_STOP_S = 10  # the worker's cycle
 DROP_S = 12  # the drop; with the two above, within Playwright's grace (30 s)
-BOUND = f"-c statement_timeout={DROP_S * 1000 // 4}"
 
 
 def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
@@ -130,59 +128,17 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
         os.kill(os.getpid(), signal.SIGTERM)
 
 
-def bound_drop(db: LiveDatabase | None) -> None:
-    """Bounds the drop that follows (build_database's, on a new connection), however the process stops: connecting and
-    each statement get a share of DROP_S, through libpq's environment, and past DROP_S the process says what may be left
-    and exits, not 0, before Playwright kills it. Once only."""
-    if os.environ.get("PGOPTIONS", "").endswith(BOUND):
-        return
-    os.environ["PGCONNECT_TIMEOUT"] = str(DROP_S // 4)
-    os.environ["PGOPTIONS"] = f"{os.environ.get('PGOPTIONS', '')} {BOUND}".strip()
-
-    def give_up() -> None:
-        print(f"the drop took over {DROP_S} s: {left(db)} may be left", file=sys.stderr, flush=True)
-        os._exit(1)
-
-    timer = threading.Timer(DROP_S, give_up)
-    timer.daemon = True
-    timer.start()
-
-
-def left(db: LiveDatabase | None) -> str:
-    if db is None:
-        return "the database being made (tvtest_…) and its roles (tvapp_…, tvmig_…)"
-    return f"database {db.name}, roles {db.app_role} and {db.migrator}"
-
-
 def main() -> None:
     # The accounts file comes in the environment, not the command line: its path goes through no shell.
     port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(os.environ["TV_E2E_ACCOUNTS"])
     # Playwright stops this process with SIGTERM, and so does a failing worker. uvicorn shuts down, then raises the
-    # signal again with the handler it found: this one turns it into SystemExit, so the database below is dropped
-    # instead of the process just dying; not 0 when the worker failed.
+    # signal again with the handler it found: this one turns it into SystemExit, so the database is dropped (however
+    # far it got: build_database guards it from before it is made) instead of the process just dying; not 0 when the
+    # worker failed. A drop that does not end within DROP_S fails, saying what may be left.
     failed: list[BaseException] = []
-    made: list[LiveDatabase] = []
-
-    def stopping(*_: object) -> None:
-        if not made:  # still being made: its drop comes at once; once made, run() bounds it on its way out
-            bound_drop(None)
-        sys.exit(1 if failed else 0)
-
-    signal.signal(signal.SIGTERM, stopping)
-    try:
-        run(port, origin, accounts_file, failed, made)
-    except psycopg.Error:
-        print(f"the drop failed: {left(made[0] if made else None)} may be left", file=sys.stderr)
-        raise
-
-
-def run(port: int, origin: str, accounts_file: Path, failed: list[BaseException], made: list[LiveDatabase]) -> None:
-    with build_database() as db:
-        made.append(db)
-        try:
-            serve(db, port, origin, accounts_file, failed)
-        finally:
-            bound_drop(db)  # however it ends: stopped, failed while starting, or a failing worker
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if failed else 0))
+    with build_database(drop_within=DROP_S) as db:
+        serve(db, port, origin, accounts_file, failed)
 
 
 def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:

@@ -43,6 +43,14 @@ async function home(page: Page, name: Name, locale: Locale) {
     const body = (await response.json().catch(() => ({}))) as { ingestion_id?: string };
     answers.push({ status: response.status(), ingestion: body.ingestion_id ?? '' });
   });
+  // What the page itself reads of each ingestion (getIngestion), in order.
+  const reads = new Map<string, Ingestion[]>();
+  page.on('response', async (response) => {
+    const at = new URL(response.url()).pathname;
+    if (response.request().method() !== 'GET' || !at.startsWith(`${SAVES}/`)) return;
+    const body = (await response.json().catch(() => null)) as Ingestion | null;
+    if (body) reads.set(at, [...(reads.get(at) ?? []), body]);
+  });
   const field = page.getByRole('textbox', { name: text('command.label') });
   await expect(field).toBeVisible();
   const receipts = page.locator('section.receipts');
@@ -67,7 +75,53 @@ async function home(page: Page, name: Name, locale: Locale) {
       })),
     );
   };
-  return { text, field, posts, answers, receipts, rows };
+  /**
+   * Saves `input` with the worker held: the page reads the ingestion again and again, each item queued each time, and
+   * the first rows are `items` queued; let go, the page's own last read has each item succeeded, and the rows say done.
+   */
+  const held = async (input: string, items: Omit<Row, 'state'>[]) => {
+    let id = '';
+    const readsOf = () => reads.get(`${SAVES}/${id}`) ?? [];
+    const queued = items.map(() => 'queued');
+    const go = await holdWorker();
+    try {
+      await field.fill(input);
+      const accepted = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === SAVES && response.request().method() === 'POST',
+      );
+      await field.press('Enter');
+      id = ((await (await accepted).json()) as { ingestion_id: string }).ingestion_id;
+      await expect(field).toHaveValue('');
+      await expect.poll(() => readsOf().length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+      expect(readsOf().map((read) => [read.status, read.items.map((item) => item.status)])).toEqual(
+        readsOf().map(() => ['accepted', queued]),
+      );
+      await expect // shown as read (the page draws what it read)
+        .poll(async () => (await rows()).slice(0, items.length))
+        .toEqual(items.map((item) => ({ ...item, state: text('state.processing.queued') })));
+    } finally {
+      go();
+    }
+    await expect.poll(() => readsOf().at(-1)?.status, { timeout: WORKER_MS }).toBe('completed');
+    expect(
+      readsOf()
+        .at(-1)
+        ?.items.map((item) => item.status),
+    ).toEqual(items.map(() => 'succeeded'));
+    await expect
+      .poll(async () => (await rows()).slice(0, items.length), { timeout: WORKER_MS })
+      .toEqual(items.map((item) => ({ ...item, state: text('receipt.done') })));
+  };
+  return { text, field, posts, answers, receipts, rows, held };
+}
+
+/** A receipt row as it reads (`rows()`). */
+interface Row {
+  type: string | null;
+  glyph: string | null;
+  title: string;
+  sub: string | null;
+  state: string | null;
 }
 
 /** Saves `input` and waits until the first row of the receipts (the latest save's) says done. */
@@ -115,13 +169,6 @@ interface Ingestion {
   items: { status: string }[];
 }
 
-/** The ingestion as the server has it now, read with the page's session. */
-async function ingestion(page: Page, id: string) {
-  const response = await page.request.get(`${SAVES}/${id}`);
-  expect(response.status()).toBe(200);
-  return (await response.json()) as Ingestion;
-}
-
 for (const [locale, name] of [
   ['zh-CN', 'ingest'],
   ['en', 'ingest_en'],
@@ -132,84 +179,33 @@ for (const [locale, name] of [
     test(`a link, text with a link and a long text become rows with their types, followed until the worker is done (${locale})`, async ({
       page,
     }) => {
-      const { text, field, posts, answers, receipts, rows } = await home(page, name, locale);
+      const { text, field, posts, answers, held } = await home(page, name, locale);
       const words = locale === 'en' ? 'ai coding' : 'ai 编程';
-      // The worker held: the row shows the item queued, as getIngestion has it before the worker takes the job; let go,
-      // the page follows it to done.
-      // What the page itself reads of each ingestion (getIngestion), in order.
-      const reads = new Map<string, Ingestion[]>();
-      page.on('response', async (response) => {
-        const at = new URL(response.url()).pathname;
-        if (response.request().method() !== 'GET' || !at.startsWith(`${SAVES}/`)) return;
-        const body = (await response.json().catch(() => null)) as Ingestion | null;
-        if (body) reads.set(at, [...(reads.get(at) ?? []), body]);
-      });
-      let id = '';
-      const readsOf = () => reads.get(`${SAVES}/${id}`) ?? [];
-      const go = await holdWorker();
-      try {
-        await field.fill(`${words} https://github.com/xxx/xxx`);
-        const accepted = page.waitForResponse(
-          (response) => new URL(response.url()).pathname === SAVES && response.request().method() === 'POST',
-        );
-        await field.press('Enter');
-        id = ((await (await accepted).json()) as { ingestion_id: string }).ingestion_id;
-        await expect(field).toHaveValue('');
-        // held: the page reads it again and again, queued each time, and the row says so
-        await expect.poll(() => readsOf().length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
-        expect(readsOf().map((read) => [read.status, read.items.map((item) => item.status)])).toEqual(
-          readsOf().map(() => ['accepted', ['queued']]),
-        );
-        expect((await rows())[0]).toEqual({
-          type: text('type.project'),
-          glyph: text('mark.project'),
-          title: 'https://github.com/xxx/xxx',
-          sub: text('receipt.saved_processing'),
-          state: text('state.processing.queued'),
-        });
-      } finally {
-        go();
-      }
-      // let go: the page's own next reads follow the job to its end, and the row says done
-      await expect.poll(() => readsOf().at(-1)?.status, { timeout: WORKER_MS }).toBe('completed');
-      expect(
-        readsOf()
-          .at(-1)
-          ?.items.map((item) => item.status),
-      ).toEqual(['succeeded']);
-      await expect(receipts.locator('.row').first().locator('.pill')).toHaveText(text('receipt.done'));
+      const saved = text('receipt.saved_processing');
+      // Each save with the worker held: the rows show the items queued, as getIngestion has them before the worker
+      // takes the job; let go, the page follows them to done (held()).
+      await held(`${words} https://github.com/xxx/xxx`, [
+        { type: text('type.project'), glyph: text('mark.project'), title: 'https://github.com/xxx/xxx', sub: saved },
+      ]);
       expect(posts[0]?.body).toEqual({
         input_text: `${words} https://github.com/xxx/xxx`,
         source_kind: 'manual',
         client: 'web',
       });
       expect(posts[0]?.key).toMatch(/^[0-9a-f]{32}$/);
-      expect((await rows())[0]).toEqual({
-        type: text('type.project'),
-        glyph: text('mark.project'),
-        title: 'https://github.com/xxx/xxx',
-        sub: text('receipt.saved_processing'),
-        state: text('receipt.done'),
-      });
 
-      await save(page, 'https://www.youtube.com/watch?v=abc https://e.org/', locale);
-      await expect(page.locator('section.receipts .row .pill')).toHaveText(Array(3).fill(text('receipt.done')), {
-        timeout: WORKER_MS,
-      });
-      expect((await rows()).slice(0, 2)).toEqual([
+      await held('https://www.youtube.com/watch?v=abc https://e.org/', [
         {
           type: text('type.website.video'),
           glyph: text('mark.website.video'),
           title: 'https://www.youtube.com/watch?v=abc',
-          sub: text('receipt.saved_processing'),
-          state: text('receipt.done'),
+          sub: saved,
         },
         {
           type: text('type.website.bookmark'),
           glyph: text('mark.website.bookmark'),
           title: 'https://e.org/',
-          sub: text('receipt.saved_processing'),
-          state: text('receipt.done'),
+          sub: saved,
         },
       ]);
 
@@ -217,24 +213,18 @@ for (const [locale, name] of [
       const run = randomUUID().replaceAll('-', '').slice(0, 12);
       const last = `ivf${run}`; // this run's own, at the very end: the whole text is what is saved
       const long = `${first}\n${'HNSW 与 IVF 的取舍，'.repeat(20)}\n${last}`;
-      await save(page, long, locale);
-      expect((await rows())[0]).toEqual({
-        type: text('type.note.snippet'),
-        glyph: text('mark.note.snippet'),
-        title: first,
-        sub: text('receipt.saved_snippet'),
-        state: text('receipt.done'),
-      });
+      await held(long, [
+        {
+          type: text('type.note.snippet'),
+          glyph: text('mark.note.snippet'),
+          title: first,
+          sub: text('receipt.saved_snippet'),
+        },
+      ]);
       expect(posts).toHaveLength(3);
       expect(posts[2]?.body).toEqual({ input_text: long, source_kind: 'manual', client: 'web' });
       expect(new Set(posts.map((p) => p.key)).size).toBe(3); // a key of its own for each save
-      // what the rows say is what the server has: each save written (202) and its job done by the worker
       expect(answers.map((a) => a.status)).toEqual([202, 202, 202]);
-      for (const answer of answers) {
-        const now = await ingestion(page, answer.ingestion);
-        expect(now.status).toBe('completed');
-        expect(now.items.every((item) => item.status === 'succeeded')).toBe(true);
-      }
       // and the long text's last word finds it: the server has all of it
       await field.fill(last);
       await expect(page.locator('.mode-label')).toHaveText(text('command.mode.search'));
@@ -279,6 +269,10 @@ for (const [locale, name] of [
       await field.press('Enter');
       await expect(field).toHaveValue('');
       expect(await answered).toBe(202); // written: only the page does not know yet
+      const shown = await page.locator('body').innerText(); // all the page shows, a toast or a status line included
+      for (const key of ['receipt.saved', 'receipt.saved_processing', 'receipt.saved_snippet'] as const) {
+        expect(shown).not.toContain(text(key));
+      }
       expect((await rows())[0]).toEqual({
         type: null,
         glyph: null,
