@@ -148,6 +148,15 @@ def test_a_short_title_or_markdown_with_a_strong_secret_is_refused_as_such(body:
     assert outcome(body) == ("secret_in_plaintext", [])
 
 
+@pytest.mark.parametrize("field", ["producer", "title"])
+def test_a_body_that_does_not_parse_is_refused_by_its_field_before_the_secret_is_looked_for(field: str) -> None:
+    """The order the route keeps: parse, then the secret, then the rest (as for input_text since T001)."""
+    body = generated(generated_content={"markdown": PEM, field: "a\u0000b"})
+    assert outcome(body) == ("invalid_request", [f"body.generated_content.{field}"])
+    body["generated_content"][field] = "ab"  # that field fixed: the secret is named
+    assert outcome(body) == ("secret_in_plaintext", [])
+
+
 def test_a_long_markdown_is_not_held_back_by_the_rule_for_short_input() -> None:
     """Text outside the key block past 5 lines (or 300 characters): not short input, so saved (ADR-039)."""
     assert outcome(generated(generated_content={"markdown": "部署记录\n" * 6 + PEM})) is None

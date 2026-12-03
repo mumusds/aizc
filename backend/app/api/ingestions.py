@@ -51,7 +51,11 @@ PATH = "/api/v1/ingestions"
 def _check(body: schemas.IngestionRequest) -> list[str]:
     """The links of the request's items (none for text or generated content: one item without a link), or ApiError. A
     plaintext secret is looked for first, whatever else the request carries, so the caller learns to save it encrypted
-    (docs/32 section 5; F10): in the text, and in generated content's title and Markdown, each on its own (ADR-039)."""
+    (docs/32 section 5; F10): in the text, and in generated content's title and Markdown, each on its own (ADR-039).
+
+    First, that is, of the request as parsed: a body the model cannot parse (a field's type, length or pattern, U+0000
+    among them, or nothing to save) was refused by its field before this, as for input_text since T001. Nothing is
+    saved either way; the caller who fixes that field is then told of the secret."""
     given = body.model_fields_set
     text_in = body.input_text if "input_text" in given else ""
     generated = body.generated_content if "generated_content" in given else None
