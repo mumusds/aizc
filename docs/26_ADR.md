@@ -715,7 +715,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **决定。**
 
 - `IngestionItem` 加两个必有的字段，`resource_type` 的含义放宽：
-  - `resource_type` 与新加的 `resource_subtype`（取值同 `Resource.subtype`：memo、snippet、bookmark、video，或 null）是这一项的资源的类型与子类型：资源建好以后是资源的；之前是 worker 按同样的规则会给它的（请求的 `type_hint` 与 `fetch_content` 在先，链接按 `classify_url`，文字是 note 的 snippet），所以回执从第一次读状态起就能画出类型标记，建成之前就失败或被取消的项也是。说不出类型的项为 null（附件与生成的内容归 T048、T015，它们接入时定）；类型没有子类型时子类型为 null。
+  - `resource_type` 与新加的 `resource_subtype`（取值同 `Resource.subtype`：memo、snippet、bookmark、video，或 null；子类型只配它所属的类型，memo、snippet 配 note，bookmark、video 配 website，与 `database/001_initial.sql` 的约束一致，OpenAPI 用 `allOf` 的条件写明）是这一项的资源的类型与子类型：资源建好以后是资源的；之前是 worker 按同样的规则会给它的（请求的 `type_hint` 与 `fetch_content` 在先，链接按 `classify_url`，文字是 note 的 snippet），所以回执从第一次读状态起就能画出类型标记，建成之前就失败或被取消的项也是。说不出类型的项为 null（附件与生成的内容归 T048、T015，它们接入时定）；类型没有子类型时子类型为 null。
   - `title`（字符串或 null；字符串至少 1 个、至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行，没有非空行时是“…”；超过 500 个字符的截断，以省略号结尾。这与 worker 给资源起标题的规则相同。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP，不论有什么权限）时为 null：令牌调用方读状态是为了进度，提交的内容它自己有，MCP 背后的助手又可能是第三方模型，不能借这条路读到 `local_only` 的内容。`getIngestion` 要的权限不变，仍是 `jobs:read`。
 
   三个字段只读出已经存下的东西（`resources` 的类型、子类型与标题，`ingestion_items.input_url`，`ingestions.raw_payload` 的提示、选项与输入文字），不加表与列。
@@ -732,10 +732,14 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - `receipt.failed`：后台处理失败，已保留原始输入。/ Processing failed in the background; the original input is kept.，这一项失败（failed）：202 之前原始输入已经写进存入记录，所以不说“没有存入”，也不断言资源没有建成；
   - `receipt.cancelled`：已取消 / Cancelled，这一项被取消（cancelled）；
   - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，服务器拒绝了这份载荷，同样的载荷再发也会被拒（请求错误、超过大小、不合规则），所以确定没有写入；
-  - `receipt.unknown`：还不能确定是否已存入。你的输入还在，可以重试。/ Not sure yet whether it was saved. Your input is still here; you can retry.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，已经写入的就重放原收据，不会存出第二份。
+  - `receipt.unknown`：还不能确定是否已存入。你的输入还在，可以重试。/ Not sure yet whether it was saved. Your input is still here; you can retry.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，在幂等记录的保留期内，已经写入的就重放原收据，不会存出第二份。
 
   命令栏的 1 个放在 `command.hint.weak` 之后，也是新写的：`command.hint.files`：附件暂时不能存入。移除附件后可以存文字。/ Attachments cannot be saved yet. Remove them to save the text.，存入模式下带着附件。
-- “你的输入还在”与“可以重试”要成真：没有存入或结果不明的回执保留自己的完整输入，可以从回执重试，不占用、不覆盖命令栏里正在写的下一条。回执怎么排、何时轮询与何时停，归 T001 第 2 片，随那个 PR 审核。
+- “你的输入还在”与“可以重试”要成真：没有存入或结果不明的回执保留自己的完整输入，可以从回执重试，不占用、不覆盖命令栏里正在写的下一条。重试有两条边界：
+  - 只在提交它的账号与工作区里重试。幂等键的唯一约束是（工作区，键），同一个键在另一个工作区是一次新的存入，会把原文存进那里（T001 的验收：两个工作区同一个键各自得到 202）。登录的身份或工作区变了，这些回执不再发出请求，也不再说“可以重试”。
+  - 只在幂等记录保证的保留期内重试（docs/07 第 2 节：至少 30 天，从首次提交算起）。页面里的回执取更短的 24 小时；过了期限，结果不明的回执留着输入，不再重试，由使用者核对之后自己决定要不要再存。
+
+  回执怎么排、何时轮询与何时停，归 T001 第 2 片，随那个 PR 审核。
 
 **代价。** `getIngestion` 的回应多两个字段，客户端按 `additionalProperties: false` 严格校验的要跟着更新（现在只有本仓库的界面与测试）。`resource_type` 在资源建成以前就有值，读的一方不能再拿它判断资源建好没有，要看 `resource_id`；worker 的分类规则以后变了（T006、T060），建成前的类型跟着变，建成以后以资源为准。读状态时要连上资源的标题、类型与子类型，资源建好之前还要读存入记录的提示与选项，文字项读一次输入文字（至多 2 MiB）。令牌调用方拿不到标题。M1 里附件存不进去，要先移除。两份目录各多 12 个键。
 

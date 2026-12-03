@@ -7702,6 +7702,27 @@ components:
       - resource_subtype
       - title
       additionalProperties: false
+      allOf:
+      - if:
+          properties:
+            resource_subtype:
+              enum:
+              - memo
+              - snippet
+        then:
+          properties:
+            resource_type:
+              const: note
+      - if:
+          properties:
+            resource_subtype:
+              enum:
+              - bookmark
+              - video
+        then:
+          properties:
+            resource_type:
+              const: website
     IngestionStatus:
       type: object
       properties:
