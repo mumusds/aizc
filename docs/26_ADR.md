@@ -707,36 +707,45 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 ## ADR-037｜T001：存入回执每一项的标题与子类型，回执的文案键｜接受
 
-**背景。** T001 的步骤要求回执条目显示每一项的状态、随任务推进更新；验收要求回执里能看到按 `contracts/vectors/url_kind.json` 识别出的类型，并在原型与产品上做同一次普通链接存入、比对回执区域的截图（`w03-receipts`）。docs/31 第 5 节：存入的回执每一项一行，显示类型标记、标题（先是链接，取到后换成标题）与状态。合同在这里有两处缺口：
+**背景。** T001 的步骤要求回执条目显示每一项的状态、随任务推进更新，断网时保留输入、提示没有存入；验收要求回执里能看到按 `contracts/vectors/url_kind.json` 识别出的类型，服务器写入成功后才显示“已存入”，并在原型与产品上做同一次普通链接存入、比对回执区域的截图（`w03-receipts`）。docs/31 第 5 节：存入的回执每一项一行，显示类型标记、标题（先是链接，取到后换成标题）与状态。合同在这里有两处缺口：
 
 1. `getIngestion` 回应里的 `IngestionItem` 只有 `id`、`status`、`resource_id`、`warnings`、`resource_type`，没有这一行的标题，也没有子类型。`resource_type` 是 `website` 时分不出网址与视频，是 `note` 时分不出备忘与片段，而类型标记按子类型区分（`type.website.bookmark`、`type.website.video`、`type.note.memo`、`type.note.snippet`）。让界面自己从输入里找链接、自己分类，就要在 TypeScript 里再写一遍服务器的链接识别（`backend/app/links.py`），同一段文字两边可能分出不同的项数与类型。
-2. 原型回执用到的几句话不在 `contracts/i18n` 里：区块标题旁的“清空”，存入那一行的“完成”与“已存入，正在后台整理”，文字存成片段的“已存为片段”，没有存成的“没有存入”，重复时的“已合并”。界面文案只来自 `contracts/i18n`（D19）。
+2. 原型回执用到的几句话不在 `contracts/i18n` 里：区块标题旁的“清空”，存入那一行的“完成”与“已存入，正在后台整理”，文字存成片段的“已存为片段”，没有存成的“没有存入”，重复时的“已合并”。接上真实的服务器以后还有原型没有的情形：等待服务器回应、处理失败、被取消、服务器拒绝、结果不明。另外附件（D06：带附件的输入识别为存入）要等 T048（M4）的上传才能存，命令栏要说明。界面文案只来自 `contracts/i18n`（D19）。
 
 **决定。**
 
 - `IngestionItem` 加两个必有的字段：
-  - `title`（字符串，至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行。超过 500 个字符的截断，以省略号结尾，与 worker 给资源起标题的规则相同。
+  - `title`（字符串或 null；字符串至少 1 个、至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行，没有非空行时是“…”；超过 500 个字符的截断，以省略号结尾。这与 worker 给资源起标题的规则相同，同一项在资源建成前后的标题只差在取到真正的标题以后。标题来自收藏的内容：调用方是没有 `resource:read` 的令牌时为 null。`getIngestion` 要的权限不变，仍是 `jobs:read`；只有 `jobs:read` 的令牌照旧看得到进度、状态与类型，看不到内容。
   - `resource_subtype`（字符串或 null）：资源的子类型，取值与 `Resource.subtype` 相同（memo、snippet、bookmark、video）；资源还没有建好，或它的类型没有子类型时为 null。
 
   两个字段只读出已经存下的东西（`resources.title`、`resources.subtype`、`ingestion_items.input_url`、`ingestions.raw_payload` 的输入文字），不加表与列。
-- 两份目录各加 10 个键，放在 `receipt.offline` 之后。前 6 个取原型的原句：
+- 回执怎么显示（T001 第 2 片照此实现）：
+  - 回车以后、服务器回 202 之前：一行，标题是输入的第一个非空行，状态是 `receipt.sending`。命令栏立即清空（docs/31 第 5 节）。
+  - 202 以后每一项一行，标题是 `title`。类型标记在资源建好以后按 `resource_type` 与 `resource_subtype` 画；之前不画，留出同样大小的空位，建好时换上。资源建成之前就失败或被取消的项一直没有标记。
+  - 每一项的说明与状态：queued、processing、succeeded 是 `receipt.saved_processing`（建成片段的文字项是 `receipt.saved_snippet`）与 `receipt.done`；duplicate 是 `receipt.exists` 与 `receipt.merged`（T011）；needs_action 的状态是 `state.processing.needs_action`；failed 是 `receipt.failed` 与 `state.processing.failed`，这时原文已经存在存入记录里，不说“没有存入”；cancelled 的状态是 `receipt.cancelled`。
+  - 请求没有拿到 202：浏览器离线、请求没有发出，是 `receipt.offline` 与 `receipt.not_saved`；服务器明确拒绝（4xx 并带错误体），是 `receipt.error` 与 `receipt.not_saved`；结果不明（5xx、请求发出以后连接断开、超时），是 `receipt.unknown`，这一行带“重试”（`error.retry`），重试用原来的幂等键与原载荷，已经写入的就重放原收据，不会存出第二份。三种情形下命令栏空着就把输入放回去。
+  - 带附件时回车不发送，文字与附件都留在命令栏，提示 `command.hint.files`。
+- 两份目录各加 12 个键。回执的 11 个放在 `receipt.offline` 之后，前 6 个取原型的原句：
   - `receipt.clear`：清空 / Clear；
-  - `receipt.done`：完成 / Done，存入那一行的状态；
-  - `receipt.not_saved`：没有存入 / Not saved，没有存成那一行的状态；
-  - `receipt.merged`：已合并 / Merged，重复那一行的状态（T011 用）；
+  - `receipt.done`：完成 / Done；
+  - `receipt.not_saved`：没有存入 / Not saved；
+  - `receipt.merged`：已合并 / Merged；
   - `receipt.saved_processing`：已存入，正在后台整理 / Saved; organizing in the background；
   - `receipt.saved_snippet`：已存为片段 / Saved as a snippet。
 
-  后 4 个是接上真实接口才有的情形，原型没有后端，没有这几句，是新写的：
-  - `receipt.sending`：正在存入 / Saving，回车以后、服务器回 202 之前；
-  - `receipt.failed`：没有存入：后台处理出错。/ Not saved: something went wrong while processing it.，这一项处理失败；
-  - `receipt.cancelled`：已取消 / Cancelled，这一项被取消；
-  - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，请求被拒绝或服务器出错（断网仍用 `receipt.offline`）。
+  后 5 个是接上真实服务器才有的情形，原型没有后端，是新写的：
+  - `receipt.sending`：正在存入 / Saving；
+  - `receipt.failed`：处理出错，这一项没有存成；你提交的原文已保留。/ Processing failed, so this item was not saved; the text you sent is kept.；
+  - `receipt.cancelled`：已取消 / Cancelled；
+  - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.；
+  - `receipt.unknown`：还不能确定是否已存入。你的输入还在，可以重试。/ Not sure yet whether it was saved. Your input is still here; you can retry.。
 
-**代价。** `getIngestion` 的回应多两个字段，客户端按 `additionalProperties: false` 严格校验的要跟着更新（现在只有本仓库的界面与测试）。读状态时要连上资源的标题与子类型；文字项在资源建好之前要读一次存入记录的输入文字（至多 2 MiB）。两份目录各多 10 个键。
+  命令栏的 1 个放在 `command.hint.weak` 之后，也是新写的：`command.hint.files`：附件暂时不能存入。移除附件后可以存文字。/ Attachments cannot be saved yet. Remove them to save the text.。
+
+**代价。** `getIngestion` 的回应多两个字段，客户端按 `additionalProperties: false` 严格校验的要跟着更新（现在只有本仓库的界面与测试）。读状态时要连上资源的标题与子类型；文字项在资源建好之前要读一次存入记录的输入文字（至多 2 MiB）。只有 `jobs:read` 的令牌（例如只看进度的脚本）拿到的标题是 null，要显示标题得给令牌加 `resource:read`。资源建成之前的一小段时间回执没有类型标记。M1 里附件存不进去，要先移除。两份目录各多 12 个键。
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。两个字段的取值由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例、端到端测试与回执区域的截图比对也在 T001 第 2 片，随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。两个字段的取值（资源建成前后、全是空白的输入、只有 `jobs:read` 的令牌拿到 null）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；上面的显示规则、端到端测试与回执区域的截图比对也在 T001 第 2 片，随那个 PR 审核，不在本合同的验证范围内。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段；不新增接口、表、列、命令、类型、枚举值。
