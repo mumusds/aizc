@@ -737,6 +737,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - 并发时只由赢得（工作区，幂等键）的那个事务检查：它先写下存入记录、占住这个键，再检查归属，不合就整体回滚（不留存入记录与任务，这个键可以再用）。同键同载荷并发的另一个请求等胜者提交后读它的收据，不自己检查；胜者回滚了，它再按首次提交处理。
   - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
 - 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
+  - 这个事务先按 id 的顺序以 `FOR KEY SHARE` 锁住仍在的来源，再建文、写关系：锁住以前已经消失的来源不写关系；锁住以后的永久删除，等这个事务提交再进行。所以建文不会因为来源在中途被删而失败。
   - 202 之后、worker 建文之前有引用的资源被永久删除：文章照样建，只对还在的资源写关系；它引用过资源，`ai_policy` 仍是显式的 `disabled`。这一项不失败，原件留在存入记录里，与其他存入一样（R035）。
 - AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`。
   - 按 ADR-028 与 docs/12，`disabled` 的内容不交给任何生成模型（本机、第三方、连接器）；与其他非密文资源一样，它仍在本机做嵌入与重排（D15，内容不出实例）。
@@ -771,11 +772,11 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **代价。**
 - M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。那两个任务要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交。
 - 引用了资源的生成文章默认不交给任何生成模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。放开以后，它与来源的策略各管各的，来源再收紧也不会自动收紧它。
-- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录：永久删除的流程（T031）要一并清掉存入记录里的原件，同时保留幂等保留期内重放要用的收据与哈希。
+- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录。永久删除生成的文章（T031）时，在同一个事务里清掉那次存入记录原始载荷里的全部内容（`generated_content`、`input_text`、`hints` 的备注与标签），只留重放与读状态要用的非内容字段，同键同载荷仍得到原收据；R031 与 T031 的验收加上这一句。
 - 两份目录各多 31 个键。
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出的正例（没有被多拒）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出、并引用一个来源的正例（没有被多拒）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中有一例：两个来源，worker 建文时另一个事务永久删除其中一个，结果只有一篇显式 `disabled` 的文章、原件完整、仍在的来源恰有一条关系；并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
 
-**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句，R031、T031 的验收加上生成文章的永久删除一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。

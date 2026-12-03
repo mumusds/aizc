@@ -58,7 +58,9 @@
         "title": "内存设计笔记",
         "markdown": "# 内存设计\n\n这是AI生成的测试笔记。",
         "producer": "configured-model",
-        "source_resource_ids": []
+        "source_resource_ids": [
+          "6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f"
+        ]
       }
     }
   },
