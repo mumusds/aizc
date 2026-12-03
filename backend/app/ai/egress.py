@@ -65,7 +65,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import outbound, policy
-from app.config import AppConfig
+from app.config import AppConfig, shown_url
 from app.db import set_context
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
@@ -95,7 +95,7 @@ LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "2
 READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
-    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
+    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled, e.connector_id,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
@@ -127,6 +127,18 @@ class Call:
 def _request_hash(body: Mapping[str, Any]) -> str:
     canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _identity(entry: Any) -> dict[str, Any]:
+    """The model a run uses, as the run records it (ADR-036 point 7): the address as getAISettings shows it."""
+    return {
+        "location": entry.location,
+        "role": entry.role,
+        "provider_type": entry.provider_type,
+        "base_url": "" if entry.location == "connector" else shown_url(entry.base_url),
+        "model_name": entry.model_name,
+        "connector_id": None if entry.connector_id is None else str(entry.connector_id),
+    }
 
 
 def _target(row: Any) -> outbound.Target:
@@ -220,7 +232,9 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             "prompt": call.prompt_version,
             "model": entry.model_name,
             "state": "failed" if reason else "running",
-            "result": json.dumps({"error": reason} if reason else {}),
+            # ADR-036 point 7: the run names the model it used itself, so it stays true whatever later becomes of
+            # the entry; ending the run adds to this, never replaces it.
+            "result": json.dumps({"model": _identity(entry)} | ({"error": reason} if reason else {})),
             # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
             # refusal, which writes nothing; a remote call's cost stays unknown (null) until T029 reads replies.
             "actual": 0 if reason or entry.location != "remote" else None,
@@ -306,7 +320,7 @@ def _finish(
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         conn.execute(
             text(
-                """UPDATE ai_runs SET state = :state, result = CAST(:result AS jsonb),
+                """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb),
                           actual_cost = CASE WHEN :unsent THEN 0 ELSE actual_cost END
                    WHERE id = :id AND workspace_id = :ws"""
             ),

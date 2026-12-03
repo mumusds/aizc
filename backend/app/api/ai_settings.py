@@ -104,8 +104,7 @@ READ_SETTINGS = """
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
-                                  CASE WHEN location = 'connector' THEN '' ELSE base_url END AS stored_base_url,
-                                  encode(sha256(secret_ciphertext), 'hex') AS key_digest
+                                  base_url AS stored_base_url, encode(sha256(secret_ciphertext), 'hex') AS key_digest
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -117,8 +116,9 @@ READ_SETTINGS = """
                    WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
                      AND r.actual_cost IS NULL) AS daily_spent_unknown
     FROM (SELECT CAST(:ws AS uuid) AS id) w
-    CROSS JOIN (SELECT date_trunc('day', now(), 'UTC') AS start,
-                       date_trunc('day', now(), 'UTC') + interval '24 hours' AS next) day
+    -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
+    CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
+                       date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours' AS next) day
     LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
 
 
@@ -128,10 +128,15 @@ def _decimal(amount: float | None) -> Decimal | None:
 
 
 def version(entry: Mapping[str, Any]) -> str:
-    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity (the stored address), its
-    prices and a digest of its key's ciphertext, never the key. Any change to them is a new version."""
+    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and a digest of
+    its key's ciphertext, never the key. Any change to them is a new version. The address counts as getAISettings shows
+    it, with whether the stored one is plain: a stored address that is not plain may hide a secret in what is not
+    shown, and the last hop never sends to it, so the fingerprint must not hash it (R3-06). A connector's address is
+    the connector's own, so it does not count."""
+    stored = entry["stored_base_url"]
+    address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
     canonical = [
-        entry["location"], entry["provider_type"], entry["stored_base_url"], entry["model_name"],
+        entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
         None if entry["connector_id"] is None else str(entry["connector_id"]),
         entry["input_price"], entry["output_price"], entry["key_digest"],
     ]  # fmt: skip

@@ -135,6 +135,15 @@ def refused(engine: Engine, config: AppConfig, made: Call) -> str:
 
 
 def runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
+    """Each run's state and outcome; the model it names (ADR-036 point 7) is left out, see models()."""
+    return [(state, {k: v for k, v in result.items() if k != "model"}) for state, result in _runs(live_db, account)]
+
+
+def models(live_db: LiveDatabase, account: Account) -> list[Any]:
+    return [result.get("model") for _, result in _runs(live_db, account)]
+
+
+def _runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
     with live_db.admin() as su:
         rows = su.execute(
             "SELECT state, result FROM ai_runs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
@@ -1040,7 +1049,7 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhi
     assert deleted == [True] and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model', resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
@@ -1306,7 +1315,7 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model', resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
 
@@ -1379,3 +1388,12 @@ def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cos
     assert [(uuid.UUID(str(e)), state, cost) for e, state, cost in costs] == [
         (to_host, "succeeded", 0), (to_remote, "succeeded", None), (to_remote, "failed", 0),
     ]  # fmt: skip
+    # ADR-036 point 7: each run names the model it used, as recorded, and ending it kept that
+    remote_model = {
+        "location": "remote", "role": "generation", "provider_type": ADAPTER, "base_url": url(remote),
+        "model_name": "m", "connector_id": None,
+    }  # fmt: skip
+    assert models(live_db, account) == [
+        remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
+    ]  # fmt: skip
+    assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]

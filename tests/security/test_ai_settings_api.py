@@ -1167,5 +1167,6 @@ def test_an_entry_s_version_changes_with_its_model_or_prices_and_not_with_its_na
         version_after(output_price=1.0),
         version_after(model_name="other-model"),
         version_after(base_url="https://llm.example.org/v1"),
+        version_after(role="embedding"),  # another path and other replies (R3-01)
     }
-    assert entry["version"] not in changed and len(changed) == 4
+    assert entry["version"] not in changed and len(changed) == 5
