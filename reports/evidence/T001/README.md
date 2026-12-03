@@ -16,7 +16,7 @@
 | 合同 | ADR-038：回执区域的截图比对并入 T099，T001 比回执行的四项内容 | `agent/t001-screenshot-adr` | #51 | 人 |
 | 1 | `createIngestion`、`getIngestion`、`classify_url`、链接识别、worker 的首个任务、任务类型的失败记录与末次租约的回收 | `agent/t001-ingest` | #50 | 代理 |
 | 2 | `getIngestion` 的标题与类型（ADR-037）；首页存入模式的回车、命令栏下的回执 | `agent/t001-receipts` | #52 | 代理 |
-| 3 | 端到端测试（真实的接口与 worker，三种引擎）；本证据与任务状态 | `agent/t001-e2e` | 本 PR | 代理 |
+| 3 | 端到端测试（真实的接口与 worker，三种引擎）；端到端夹具的启停与测试库的清理（`tests/e2e/backend.py`、`tests/conftest.py`）；本证据与任务状态 | `agent/t001-e2e` | 本 PR | 代理 |
 
 ## 验收对照
 
@@ -36,13 +36,31 @@
 
 ## 验证
 
-VERIFY_TABLE
+各项最后一次的运行（环境：本机 PostgreSQL 17 容器，Node 24，Playwright 1.63）：
+
+| 范围 | 命令 | 提交 | 结果 |
+|---|---|---|---|
+| 后端全部 | `uv run --frozen python -m pytest tests --ignore=tests/e2e` | `64d3c22`（第 2 片） | 1407 通过；ruff、format、mypy 通过 |
+| 网页全部 | `node --import tsx --test 'src/**/*.test.ts' 'src/**/*.test.tsx'` | `64d3c22`（第 2 片） | 245 通过；eslint、prettier、tsc 通过 |
+| 门禁与规格校验 | `scripts/run_gates.py --established`、`scripts/verify.py` 六档 | `a0dae44`（第 2 片） | G0 至 G6、六档都是 PASS；`gates.json` SHA-256 `6b02e036…7c523` |
+| 端到端（存入） | `playwright test -c tests/e2e/playwright.config.ts tests/e2e/ingest.spec.ts` | `88d9a6a`（第 3 片；此后只改了下一行的测试） | 三种引擎 30 通过 |
+| 测试库与夹具 | `pytest tests/integration/test_test_database.py tests/unit/test_e2e_holds.py` | `3bcac15`（第 3 片） | 7 + 2 通过，测试库的用例连跑三次 |
+
+第 3 片最终提交的门禁与规格校验写在它的 PR 里。
 
 ## 审核
 
 Codex（只读）。数字是每次的高、中级条数之和。
 
-REVIEW_TABLE
+| 部分 | 强度 | 各轮 | 收口复核；之后的复核 | 变异 | 记录 |
+|---|---|---|---|---|---|
+| ADR-037 | xhigh | 4、7、3、2、2、2 | 1；0 | — | `reports/evidence/ADR-037/review.md` |
+| ADR-038 | xhigh | 4、1、2、2 | 0 | — | `reports/evidence/ADR-038/review.md` |
+| 第 1 片 | xhigh | 11、9、10、7、5、3、5、5 | 4；3、2、1、0 | 136 | `review-api.md` |
+| 第 2 片 | xhigh | 13、9、8、4、4、4 | 5；4、1、1、0 | 101 | `review-receipts.md` |
+| 第 3 片 | high | 7、5、3、5、5 | 4；3、2、2、2、0 | 34 | `review-e2e.md` |
+
+第 3 片的复核 3、4 都是 2，连续两次没有减少。按规则，把剩下有争议的范围写成已知边界（测试库的清理测试防不住别的运行故意在 `template1` 或同一把 advisory lock 上加锁），再按它复核一次，通过。
 
 ## 已知限制与后续
 
