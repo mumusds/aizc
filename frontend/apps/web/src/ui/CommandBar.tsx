@@ -109,6 +109,11 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   }, [value]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composing(event)) return;
+    // Escape held down repeats: the repeats do nothing, so one press closes the menu and keeps the text.
+    if (event.key === 'Escape' && event.repeat) {
+      event.preventDefault();
+      return;
+    }
     if (open && word !== null) {
       if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && commands.length > 0) {
         event.preventDefault();

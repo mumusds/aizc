@@ -50,11 +50,15 @@ test('while an input method composes, Enter, Tab, Space and the arrows choose no
   // Between compositionstart and compositionend the browser marks each key as composing (isComposing).
   await field.evaluate((element) => element.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
   for (const key of ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', ' ', 'Escape']) {
-    await field.evaluate((element, pressed) => {
-      element.dispatchEvent(
-        new KeyboardEvent('keydown', { key: pressed, bubbles: true, cancelable: true, isComposing: true }),
-      );
-    }, key);
+    // Nothing takes the key: the browser's own handling goes ahead (dispatchEvent is true), whatever the page shows.
+    const untouched = await field.evaluate(
+      (element, pressed) =>
+        element.dispatchEvent(
+          new KeyboardEvent('keydown', { key: pressed, bubbles: true, cancelable: true, isComposing: true }),
+        ),
+      key,
+    );
+    expect(untouched, key).toBe(true);
     await expect(options.first(), key).toHaveAttribute('aria-selected', 'true');
     await expect(options, key).toHaveCount(3);
     await expect(field, key).toHaveValue('/w');
@@ -90,8 +94,11 @@ test('at 360px the line that says no command answers uses the whole width of the
   await field.fill('/zzz');
   const none = page.locator('.menu__item--none');
   await expect(none).toHaveText(zh('command.menu.none'));
-  const list = await page.getByRole('listbox').boundingBox();
-  const line = await none.boundingBox();
-  expect(list && line).toBeTruthy();
-  if (list && line) expect(line.width).toBeGreaterThan(list.width * 0.8);
+  // The words themselves, not their row: squeezed into the 64px name column they would wrap within it.
+  const words = await none.evaluate((row) => {
+    const range = document.createRange();
+    range.selectNodeContents(row);
+    return range.getBoundingClientRect().width;
+  });
+  expect(words).toBeGreaterThan(64 * 2);
 });

@@ -285,3 +285,15 @@ test('narrow, the line that says no command answers takes the whole row; forced 
     { property: 'outline-offset', value: '-2px' },
   ]);
 });
+
+test('Escape held down closes the menu once and keeps the text; a second press clears it', async () => {
+  const page = await bar();
+  await page.type('/ky');
+  await page.press('Escape');
+  for (let i = 0; i < 3; i += 1) assert.equal(await page.press('Escape', { repeat: true }), false);
+  assert.equal(page.options().length, 0);
+  assert.equal(page.typed(), '/ky', 'repeats of the held key keep the text');
+  await page.press('Escape');
+  assert.equal(page.typed(), '');
+  await act(async () => page.root.unmount());
+});
