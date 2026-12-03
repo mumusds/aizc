@@ -226,9 +226,9 @@ URI_SAFE = "!$&'()*+,;=:@/?-._~%"
 BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
-# What UTS #46 reads as the dot between two labels: the full stop, the ideographic one, and their full-width and
-# half-width forms (the full-width one is NFKC's full stop already)
-IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+# What UTS #46 reads as the dot between two labels, besides the full stop: the ideographic full stop. NFKC has made
+# the full-width full stop the full stop already, and the half-width ideographic one the ideographic one.
+IDEOGRAPHIC_FULL_STOP = "\u3002"
 
 
 def _host(host: str) -> str | None:
@@ -236,7 +236,7 @@ def _host(host: str) -> str | None:
     as one (R5-02), and each label still not ASCII punycoded on its own, non-transitionally as UTS #46 has it (faß is
     xn--fa-hia, not fass; R4-02); None when a label cannot be."""
     labels = []
-    for label in unicodedata.normalize("NFKC", host).lower().translate(IDNA_DOTS).split("."):
+    for label in unicodedata.normalize("NFKC", host).lower().replace(IDEOGRAPHIC_FULL_STOP, ".").split("."):
         if label.isascii():  # full-width letters, say: ASCII once normalised
             labels.append(label)
             continue
