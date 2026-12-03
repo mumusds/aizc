@@ -311,7 +311,7 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/acme/one/settings-of-mine", "https://github.com/acme/one/settings-of-mine"),
         ("https://github.com/Acme/One.GIT", "https://github.com/acme/one"),
         ("https://github.com/acme/.GIT", "https://github.com/acme/.GIT"),  # no name left: not a repository
-        ("https://github.com/acme/..git", "https://github.com/acme/..git"),  # a dot segment left
+        ("https://github.com/acme/..GIT", "https://github.com/acme/..GIT"),  # a dot segment left
         ("https://github.com/acme/DEMO.GIT.GIT", "https://github.com/acme/DEMO.GIT.GIT"),  # .git once only
         ("https://github.com:80/acme/one/issues/1", "https://github.com:80/acme/one/issues/1"),  # another port
         ("https://github.com:443/acme/one", "https://github.com/acme/one"),
