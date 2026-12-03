@@ -259,11 +259,14 @@ def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made
     making: list[SentNotAnswered] = []
     asked: list[str] = []
     seen: list[str] = []  # what the helper saw, in order; anything else is what went wrong
+    pids: dict[str, int] = {}  # the server sessions of the making and of the drop, as build_database opened them
 
     def first_sent_not_answered(*args: Any, **kwargs: Any) -> Any:
         connection = real(*args, **kwargs)
         if making:
+            pids.setdefault("drop", connection.info.backend_pid)  # the next one build_database opens: its drop
             return connection
+        pids["maker"] = connection.info.backend_pid
         making.append(SentNotAnswered(connection, asked))
         return making[0]
 
@@ -285,16 +288,24 @@ def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made
         """This CREATE waits for template1 at the server and the drop waits for this CREATE's session: then, and only
         then, template1 goes, the database is made, and its session ends, and with it the making."""
         try:
-            maker = making[0].real.info.backend_pid if until("a maker", lambda: bool(making and asked)) else None
-            if maker is not None:
+            if until("a maker", lambda: bool(making and asked)):
+                maker = pids["maker"]
                 until(
                     "the CREATE waiting",
                     lambda: one("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", maker) == "Lock",
                 )
                 until(
-                    "the drop waiting for it",
-                    lambda: bool(
-                        one("SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", maker)
+                    "the drop waiting for it",  # this drop's own session, on the advisory lock, blocked by the maker
+                    lambda: (
+                        "drop" in pids
+                        and bool(
+                            one(
+                                "SELECT wait_event = 'advisory' AND %s = ANY(pg_blocking_pids(pid))"
+                                " FROM pg_stat_activity WHERE pid = %s",
+                                maker,
+                                pids["drop"],
+                            )
+                        )
                     ),
                 )
             blocker.rollback()
@@ -323,8 +334,16 @@ def test_a_stop_while_the_server_is_still_making_the_database_drops_it_once_made
         monkeypatch.undo()
         blocker.close()
         watcher.close()
-        for query in asked:  # whatever this test's run left, gone, the fixture's result taken first
-            with real(base, autocommit=True) as su:
+        # whatever this test's run left, gone, the fixture's result taken first: the making's session is ended first
+        # (a CREATE it is still at ends with it), then what it made is dropped
+        with real(base, autocommit=True) as su:
+            if "maker" in pids:
+                su.execute("SELECT pg_terminate_backend(%s)", (pids["maker"],))
+                deadline = time.monotonic() + 10
+                while su.execute("SELECT 1 FROM pg_stat_activity WHERE pid = %s", (pids["maker"],)).fetchone():
+                    assert time.monotonic() < deadline, f"the making's session {pids['maker']} did not end"
+                    time.sleep(0.05)
+            for query in asked:
                 su.execute(f"DROP DATABASE IF EXISTS {query.removeprefix('CREATE DATABASE ')} WITH (FORCE)")
     assert seen == ["a maker", "the CREATE waiting", "the drop waiting for it", "the database made"], seen
     assert left == ([], [])  # the drop waited for the making, then dropped what it made
