@@ -244,6 +244,9 @@ test('the values the rules captured leave the label', () => {
     ['[link](https://example.org/?token=Demo1234). copy Demo1234', '[link]( example.org copy'], // or ).
     ['see https://example.org/?token=Demo1234, copy Demo1234 1.2.3.4', 'see example.org copy'], // or a comma
     ['https://example.org/?token=(Demo1234) note (Demo1234) 1.2.3.4', 'example.org note'], // brackets of its own
+    ['**[link](https://example.org/?token=Demo1234)**. copy Demo1234', '**[link]( example.org copy'], // bold markup
+    ['[link](https://example.org/?token=!!!!!!!!). copy !!!!!!!!', '[link]( example.org copy'], // marks only
+    ['https://example.org/?token=\u{1F33B}Demo).x note \u{1F33B}Demo 1.2.3.4', 'example.org note'], // wide chars
     [`postgres://demo:abc…@db ${'x'.repeat(195)} abcd along`, 'x'.repeat(195)], // the cut's … completing a password
     [`postgres://reader:xy@db/ ${'a'.repeat(196)} xylophone`, `${'a'.repeat(196)} …`], // a cut leaving a short value
     ['postgres://reader:xy@db/report xylophone https://xy.example/', 'xylophone'], // in a host's name, not words

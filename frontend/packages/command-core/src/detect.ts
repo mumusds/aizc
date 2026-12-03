@@ -135,7 +135,7 @@ const PRE_TRIGGER = new RegExp(
 // A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
 // Looked for in links too, where the key rule finds keys (?service_token=…).
 const KEY_FIELD = new RegExp(`${KEY_NAME}${SET}[!-~]`, 'u');
-const VALUE_TRAIL = '.,;:!?)]}>\'"。，；：！？、）】》」』'; // marks that may follow a link in text or markup
+const MARKS = '.,;:!?)]}>\'"*_~`。，；：！？、）】》」』'; // marks that may follow a link in text or markup
 const KEY_NAMED = new RegExp(`${KEY_NAME}$`, 'u'); // a field's name that ends in a key's name, as the key rule reads one
 const HAS_URL = new RegExp(URL_SOURCE, 'u');
 const HAS_GIT_SCP = new RegExp(GIT_SCP_SOURCE, 'u');
@@ -213,12 +213,12 @@ function queryKeys(url: string): string[] {
       const mark = field.indexOf('=');
       const value = mark < 0 ? '' : field.slice(mark + 1);
       if (mark < 0 || value === '' || !KEY_NAMED.test(field.slice(0, mark))) return [];
-      // The value as it stands and without the marks a sentence or a markup puts after a link (?token=Demo1234). or
-      // [link](…?token=Demo1234)): which of them belong to the value cannot be told, so both count.
-      let end = value.length;
-      while (end > 0 && VALUE_TRAIL.includes(value.charAt(end - 1))) end -= 1;
-      const cut = value.slice(0, end);
-      return cut !== '' && cut !== value ? [value, cut] : [value];
+      // The value as it stands, and cut before each mark a sentence or markup may put after a link
+      // (?token=Demo1234)., **[link](…?token=Demo1234)**): which marks belong to the value cannot be told, so every
+      // cut counts.
+      const cuts = [value];
+      for (let i = 1; i < value.length; i += 1) if (MARKS.includes(value.charAt(i))) cuts.push(value.slice(0, i));
+      return cuts; // the marks are single UTF-16 units, so a cut falls where Python's does
     });
 }
 

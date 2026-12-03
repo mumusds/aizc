@@ -262,6 +262,9 @@ def test_only_a_whole_repository_address_is_no_email() -> None:
         ("[link](https://example.org/?token=Demo1234). copy Demo1234", "[link]( example.org copy"),  # or ).
         ("see https://example.org/?token=Demo1234, copy Demo1234 1.2.3.4", "see example.org copy"),  # or a comma
         ("https://example.org/?token=(Demo1234) note (Demo1234) 1.2.3.4", "example.org note"),  # brackets of its own
+        ("**[link](https://example.org/?token=Demo1234)**. copy Demo1234", "**[link]( example.org copy"),  # bold markup
+        ("[link](https://example.org/?token=!!!!!!!!). copy !!!!!!!!", "[link]( example.org copy"),  # marks only
+        ("https://example.org/?token=\U0001f33bDemo).x note \U0001f33bDemo 1.2.3.4", "example.org note"),  # wide chars
         ("postgres://demo:abc…@db " + "x" * 195 + " abcd along", "x" * 195),  # the cut's … completing a password
         ("postgres://reader:xy@db/ " + "a" * 196 + " xylophone", "a" * 196 + " …"),  # a cut that leaves a short value
         ("postgres://reader:xy@db/report xylophone https://xy.example/", "xylophone"),  # in a host's name, not words
