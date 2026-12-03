@@ -2,8 +2,12 @@
 saved raw input; a secret by its label alone; filters, scopes, order and pages as the contract has them."""
 
 import base64
+import dataclasses
 import json
+import random
+import re
 import time
+import types
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -309,6 +313,59 @@ def test_a_resource_deleted_between_pages_does_not_make_the_next_page_skip_one(s
     assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]  # an offset would skip made[2]
 
 
+def test_a_cursor_serves_only_the_caller_it_was_given_to(
+    searcher: Searcher, live_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """Another member of the same workspace, who finds the same resources, and another account in its own: the
+    cursor is not theirs. Nor is it its own caller's in another workspace, where the same search finds as many."""
+    for i in range(3):
+        searcher.seed(f"本人 {i}")
+    cursor = searcher.search("本人", limit=1)["next_cursor"]
+    member = make_account()
+    with searcher.db.admin() as su:  # its own workspace closed, it signs in to this one, as a member
+        su.execute("UPDATE workspaces SET disabled_at = now() WHERE id = %s", (member.workspace_id,))
+        su.execute("INSERT INTO memberships VALUES (%s, %s, 'member')", (searcher.account.workspace_id, member.user_id))
+    stranger = make_account()
+    for account in (dataclasses.replace(member, workspace_id=searcher.account.workspace_id), stranger):
+        page = browser(live_app)
+        other = Searcher(page, sign_in(page, account), account, searcher.db, contract)
+        if account is not stranger:
+            assert len(other.ids("本人", limit=3)) == 3  # the same search finds the same resources
+        refused = other.search("本人", 422, limit=1, cursor=cursor)
+        assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+    assert len(searcher.ids("本人", limit=1, cursor=cursor)) == 1  # its own caller's still
+    elsewhere = make_account()
+    with searcher.db.admin() as su:  # the caller, a member there too, signs in there once its own is closed
+        su.execute(
+            "INSERT INTO memberships VALUES (%s, %s, 'member')", (elsewhere.workspace_id, searcher.account.user_id)
+        )
+        su.execute("UPDATE workspaces SET disabled_at = now() WHERE id = %s", (searcher.account.workspace_id,))
+    moved = dataclasses.replace(searcher.account, workspace_id=elsewhere.workspace_id)
+    page = browser(live_app)
+    there = Searcher(page, sign_in(page, moved), moved, searcher.db, contract)
+    for i in range(3):
+        there.seed(f"本人 {i}")
+    assert len(there.ids("本人", limit=3)) == 3
+    refused = there.search("本人", 422, limit=1, cursor=cursor)
+    assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+
+
+def test_a_cursor_serves_for_fifteen_minutes_from_when_it_was_given(
+    searcher: Searcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for i in range(3):
+        searcher.seed(f"时限 {i}")
+    given = time.time()
+    cursor = searcher.search("时限", limit=1)["next_cursor"]
+    taken = time.time()
+    assert search_api.CURSOR_TTL == 15 * 60
+    clock = types.SimpleNamespace(time=lambda: given + 15 * 60 - 1)  # the search's clock alone is moved
+    monkeypatch.setattr(search_api, "time", clock)
+    assert len(searcher.ids("时限", limit=1, cursor=cursor)) == 1
+    clock.time = lambda: taken + 15 * 60 + 1
+    assert searcher.search("时限", 422, limit=1, cursor=cursor)["error"]["code"] == "cursor_expired"
+
+
 def test_a_cursor_serves_only_its_own_search_and_expires(searcher: Searcher) -> None:
     for i in range(3):
         searcher.seed(f"游标 {i}")
@@ -422,6 +479,59 @@ def test_the_sources_are_read_once_and_only_those_of_resources_in_the_search(sea
             # And each source is lowered once, by the node that joins it in, not once per word.
             lowering = [n for n in _all(matched[0]) if any(o.startswith("lower(") for o in n.get("Output", []))]
             assert [n["Actual Rows"] * n["Actual Loops"] for n in lowering] == [2000], outline
+    finally:
+        engine.dispose()
+
+
+LOOKED_THROUGH = re.compile(r"strpos\(lower\((?:COALESCE\()?[rp]\.(?:title|original_url|user_note)\b")
+
+
+def test_links_and_notes_are_looked_through_only_for_resources_the_filters_keep(searcher: Searcher) -> None:
+    """scope=urls: the filters (here a tag) keep their resources first, and only those resources' titles, links and
+    notes are looked through for the words; the rest of the workspace is not. 2,000 linked resources with notes, half
+    of them tagged (enough for the planner to scan them all and filter after), with fresh statistics, run by the app's
+    own role."""
+    with searcher.db.admin() as su:
+        made_tag = su.execute(
+            "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%(ws)s, '计划', '计划') RETURNING id",
+            {"ws": searcher.account.workspace_id},
+        ).fetchone()
+        assert made_tag
+        tag = made_tag[0]
+        su.execute(
+            """WITH made AS (
+                 INSERT INTO resources(workspace_id, type, title, source_kind, original_url, user_note)
+                 SELECT %(ws)s, 'website', '网址 ' || n, 'manual', 'https://example.org/' || n,
+                        repeat('备注 ', 200) || n
+                 FROM generate_series(1, 2000) n RETURNING id, title)
+               INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+               SELECT %(ws)s, id, %(tag)s, 'user' FROM made WHERE split_part(title, ' ', 2)::int <= 1000""",
+            {"ws": searcher.account.workspace_id, "tag": tag},
+        )
+        su.execute("ANALYZE resources, resource_tags, tags")
+    filters = schemas.SearchFilters.model_validate({"tag_ids": [str(tag)]})
+    conditions, params = search_api._filters(filters)
+    conditions.append(f"{search_api.linked('r.original_url')} AND r.type <> 'secret'")  # as the endpoint adds
+    statement = search_api._statement("urls", "relevance", conditions, after=False)
+    engine = create_db_engine(searcher.db.app_url, check_runtime_role=False, pool_size=1)
+    try:
+        for words in (["不在任何地方", "也不在"], ["备注", "网址"]):  # nothing found; a full page with its snippets
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
+                plan = conn.execute(
+                    text(f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {statement.text}"),
+                    {**params, "ws": searcher.account.workspace_id, "words": words, "limit": 11},
+                ).scalar_one()
+            root = plan[0]["Plan"]
+            # Each scan of the words over a resource's title, link or note runs once per resource it looks through:
+            # the 1,000 tagged ones, not the 2,000 of the workspace (the page's snippets read the page's rows alone).
+            looking = [
+                node["Actual Loops"]
+                for node in _all(root)
+                if node.get("CTE Name") == "words" and LOOKED_THROUGH.search(node.get("Filter", ""))
+            ]
+            assert len(looking) >= 3, _outline(root)
+            assert max(looking) == 1000, _outline(root)
     finally:
         engine.dispose()
 
@@ -579,6 +689,86 @@ def test_a_time_zone_offset_out_of_range_is_refused(searcher: Searcher, bound: s
     assert refused["error"]["code"] == "invalid_request"
 
 
+@pytest.mark.parametrize(
+    ("bound", "found_after"),
+    [
+        ("0000-01-01T00:00:00Z", True),  # RFC 3339's first year, before Python's first
+        ("0001-01-01T00:00:00+01:00", True),  # 1 BC in UTC
+        ("0000-02-29T00:00:00Z", True),  # year 0 is a leap year
+        ("9999-12-31T23:59:59-01:00", False),  # year 10000 in UTC
+    ],
+)
+def test_a_bound_at_either_end_of_rfc_3339_s_years_is_taken(searcher: Searcher, bound: str, found_after: bool) -> None:
+    made = searcher.seed("远端 边界")
+    assert searcher.ids("远端", filters={"created_after": bound}) == ([made] if found_after else [])
+    assert searcher.ids("远端", filters={"created_before": bound}) == ([] if found_after else [made])
+    assert searcher.search("远端", filters={"created_after": bound})["query_interpretation"]["filters"] == {
+        "created_after": bound,
+        "library_states": ["saved"],
+    }
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        "2026-02-29T00:00:00Z",
+        "0100-02-29T00:00:00Z",  # a century, not a fourth one: no leap year
+        "2026-04-31T00:00:00Z",
+        "2026-06-31T00:00:00Z",
+        "2026-09-31T00:00:00Z",
+        "2026-11-31T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-00-10T00:00:00Z",
+        "2026-01-00T00:00:00Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T12:60:00Z",
+        "2026-01-01T12:00:61Z",
+    ],
+)
+def test_a_date_or_time_that_does_not_exist_is_refused(searcher: Searcher, bound: str) -> None:
+    refused = searcher.search("x", 422, filters={"created_before": bound})
+    assert refused["error"]["code"] == "invalid_request"
+
+
+def test_a_bound_is_the_instant_postgresql_reads_from_the_same_text(searcher: Searcher) -> None:
+    """The bound's UTC text against PostgreSQL's reading of what was sent, over years, offsets and fractions: the
+    local time read as UTC, less the offset (PostgreSQL reads offsets up to 15:59 itself, RFC 3339 has up to 23:59).
+    Year 0000, which PostgreSQL does not read, is a year before year 1: 366 days before its January and February
+    (year 0 is a leap year), 365 before the rest."""
+    rng = random.Random(37)  # noqa: S311  # test inputs, seeded so a failure repeats
+    values = [
+        "0001-01-01T00:00:00Z",
+        "0001-01-01T00:59:00+01:00",
+        "9999-12-31T23:59:59.999999-23:59",
+        "2000-02-29T12:00:00Z",
+        *(f"2026-{month:02d}-31T00:00:00Z" for month in (1, 3, 5, 7, 8, 10, 12)),
+        "0000-01-01T00:00:00Z",
+        "0000-12-31T23:30:00-01:00",
+        "0000-03-01T00:00:00+23:59",
+    ]
+    for _ in range(400):
+        year, month = rng.randint(0, 9999), rng.randint(1, 12)
+        day = rng.randint(1, 28 if month == 2 else 30)
+        zone = rng.choice(["Z", f"{rng.choice('+-')}{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}"])
+        fraction = rng.choice(["", "." + str(rng.randint(0, 999_999)).zfill(6)])
+        clock = f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}"
+        values.append(f"{year:04d}-{month:02d}-{day:02d}T{clock}{fraction}{zone}")
+    with searcher.db.admin() as su:
+        for value in values:
+            moment, past = schemas.moment_bound(value)
+            assert not past
+            zone = "Z" if value.endswith("Z") else value[-6:]
+            local, offset = value[: len(value) - len(zone)], "00:00" if zone == "Z" else zone
+            year_zero = local.startswith("0000")
+            back = (366 if int(local[5:7]) <= 2 else 365) if year_zero else 0
+            same = su.execute(
+                "SELECT CAST(%s AS timestamptz)"
+                " = CAST(%s AS timestamptz) - CAST(%s AS interval) - %s * interval '1 day'",
+                (moment, ("0001" + local[4:] if year_zero else local) + "Z", offset, back),
+            ).fetchone()
+            assert same == (True,), (value, moment)
+
+
 def test_a_bound_at_the_last_moment_of_year_9999_is_taken_in_both_directions(searcher: Searcher) -> None:
     made = searcher.seed("年末 边界")
     bound = "9999-12-31T23:59:59.9999999Z"
@@ -620,7 +810,14 @@ def test_a_leap_second_is_a_bound_between_its_neighbours(searcher: Searcher) -> 
 
 @pytest.mark.parametrize(
     "bound",
-    ["2016-12-31T12:34:60Z", "2016-12-30T23:59:60Z", "2016-12-31T23:59:60+01:00", "2030-12-31T23:59:60Z"],
+    [
+        "2016-12-31T12:34:60Z",
+        "2016-12-30T23:59:60Z",
+        "2016-12-31T23:59:60+01:00",
+        "2030-12-31T23:59:60Z",
+        "0001-01-01T00:00:60+01:00",  # before year 1 in UTC: refused as no leap second, not a failure
+        "9999-12-31T23:59:60-01:00",  # past 9999 in UTC
+    ],
 )
 def test_a_sixtieth_second_is_taken_only_where_a_leap_second_was(searcher: Searcher, bound: str) -> None:
     refused = searcher.search("x", 422, filters={"created_after": bound})
