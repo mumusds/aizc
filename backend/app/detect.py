@@ -126,6 +126,7 @@ _PRE_TRIGGER = re.compile(
 # A key field begun, as the key rule reads one: a key's name with no edge on its left (service_token=) and a mark.
 # Looked for in links too, where the key rule finds keys (?service_token=…).
 _KEY_FIELD = re.compile(rf"{_KEY_NAME}{_SET}[!-~]")
+_VALUE_TRAIL = ".,;:!?)]}>'\"。，；：\uff01\uff1f、）】》」』"  # marks that may follow a link in text or markup
 _KEY_NAMED = re.compile(rf"{_KEY_NAME}$")  # a field's name that ends in a key's name, as the key rule reads one
 _QUESTION = ("?", "\uff1f")  # ? and the full-width question mark
 _HOST_NAME = re.compile("[A-Za-z0-9.-]+")
@@ -175,7 +176,10 @@ def _query_keys(url: str) -> list[str]:
     take out of the label (?token=xy&api_key=…). Whether the text is sensitive is the key rule's alone."""
     query = url.partition("#")[0].partition("?")[2]
     fields = (field.partition("=") for field in query.split("&"))
-    return [value for name, mark, value in fields if mark and value and _KEY_NAMED.search(name)]
+    found = [value for name, mark, value in fields if mark and value and _KEY_NAMED.search(name)]
+    # Each value as it stands and without the marks a sentence or a markup puts after a link (?token=Demo1234). or
+    # [link](…?token=Demo1234)): which of them belong to the value cannot be told, so both count.
+    return found + [cut for value in found if (cut := value.rstrip(_VALUE_TRAIL)) and cut != value]
 
 
 def _label_host(url: str, values: set[str]) -> str:
