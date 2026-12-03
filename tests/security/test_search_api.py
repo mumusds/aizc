@@ -288,17 +288,25 @@ def test_the_snippet_is_a_window_around_the_first_word_found_or_the_start_of_the
     assert title_hit["snippet"].startswith("正文开头 丙") and len(title_hit["snippet"]) <= 160
 
 
-def test_pages_hold_when_resources_are_saved_or_deleted_between_them(searcher: Searcher) -> None:
-    """docs/07: the next page goes on after the last result shown, so nothing repeats or is skipped."""
+def test_a_resource_saved_between_pages_does_not_make_the_next_page_repeat_one(searcher: Searcher) -> None:
+    """docs/07: the next page goes on after the last result shown, not after a count of results."""
     now = datetime.now(UTC)
-    made = [searcher.seed(f"翻页 {i}", created_at=now - timedelta(minutes=i)) for i in range(5)]
+    made = [searcher.seed(f"翻页 {i}", created_at=now - timedelta(minutes=i)) for i in range(4)]
     first = searcher.search("翻页", sort="created_desc", limit=2)
     assert [uuid.UUID(h["resource_id"]) for h in first["results"]] == made[:2]
-    searcher.seed("翻页 新", created_at=now + timedelta(minutes=1))  # would sit first
+    searcher.seed("翻页 新", created_at=now + timedelta(minutes=1))  # sits first now
+    rest = searcher.search("翻页", sort="created_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]  # an offset would repeat made[1]
+
+
+def test_a_resource_deleted_between_pages_does_not_make_the_next_page_skip_one(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    made = [searcher.seed(f"删页 {i}", created_at=now - timedelta(minutes=i)) for i in range(4)]
+    first = searcher.search("删页", sort="created_desc", limit=2)
     with searcher.db.admin() as su:
         su.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (made[0],))
-    rest = searcher.search("翻页", sort="created_desc", limit=2, cursor=first["next_cursor"])
-    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]
+    rest = searcher.search("删页", sort="created_desc", limit=2, cursor=first["next_cursor"])
+    assert [uuid.UUID(h["resource_id"]) for h in rest["results"]] == made[2:4]  # an offset would skip made[2]
 
 
 def test_a_cursor_serves_only_its_own_search_and_expires(searcher: Searcher) -> None:
@@ -364,36 +372,37 @@ def test_u_0000_cannot_be_in_a_text_so_it_finds_nothing_and_breaks_nothing(searc
 
 def test_the_sources_are_read_in_one_pass_whatever_the_number_of_resources(searcher: Searcher) -> None:
     """The raw inputs are matched in one scan of the workspace's sources, not one scan per candidate resource (there
-    is no index from a resource to its sources), as the app's own role runs the statement."""
+    is no index from a resource to its sources), as the app's own role runs the statement on a workspace of 2,000
+    resources with fresh statistics."""
     with searcher.db.admin() as su:
-        for i in range(40):
-            row = su.execute(
-                "INSERT INTO resources(workspace_id, type, title, source_kind) VALUES (%s, 'note', %s, 'manual')"
-                " RETURNING id",
-                (searcher.account.workspace_id, f"计划 {i}"),
-            ).fetchone()
-            assert row
-            su.execute(
-                "INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)"
-                " VALUES (%s, %s, 'command_bar', %s)",
-                (searcher.account.workspace_id, row[0], f"正文 {i}"),
-            )
+        su.execute(
+            """WITH made AS (
+                 INSERT INTO resources(workspace_id, type, title, source_kind)
+                 SELECT %(ws)s, 'note', '计划 ' || n, 'manual' FROM generate_series(1, 2000) n RETURNING id)
+               INSERT INTO resource_sources(workspace_id, resource_id, capture_method, raw_input)
+               SELECT %(ws)s, id, 'command_bar', '正文 ' || id FROM made""",
+            {"ws": searcher.account.workspace_id},
+        )
+        su.execute("ANALYZE resources, resource_sources")
     filters = schemas.SearchFilters()
     conditions, params = search_api._filters(filters)
     statement = search_api._statement("all", "relevance", conditions, after=False)
     engine = create_db_engine(searcher.db.app_url, check_runtime_role=False, pool_size=1)
     try:
-        with engine.begin() as conn:
-            set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
-            plan = conn.execute(
-                text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}"),
-                {**params, "ws": searcher.account.workspace_id, "words": ["不在任何地方"], "count": 1, "limit": 11},
-            ).scalar_one()
+        for word, page in (("不在任何地方", False), ("正文", True)):  # nothing found; a full page with its snippets
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=searcher.account.workspace_id, user_id=searcher.account.user_id)
+                plan = conn.execute(
+                    text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}"),
+                    {**params, "ws": searcher.account.workspace_id, "words": [word], "count": 1, "limit": 11},
+                ).scalar_one()
+            scans = list(_nodes(plan[0]["Plan"], "resource_sources"))
+            outline = _outline(plan[0]["Plan"])
+            # Each scan of the sources runs once at most: the match, and the snippets' only for a page with results.
+            assert all(node["Actual Loops"] <= 1 for node in scans), outline
+            assert sum(node["Actual Loops"] for node in scans) == (2 if page else 1), outline
     finally:
         engine.dispose()
-    scans = list(_nodes(plan[0]["Plan"], "resource_sources"))
-    assert scans, "the sources are read"
-    assert all(node["Actual Loops"] == 1 for node in scans), [node["Actual Loops"] for node in scans]
 
 
 def _nodes(node: dict[str, Any], relation: str) -> Iterator[dict[str, Any]]:
@@ -401,3 +410,67 @@ def _nodes(node: dict[str, Any], relation: str) -> Iterator[dict[str, Any]]:
         yield node
     for child in node.get("Plans", []):
         yield from _nodes(child, relation)
+
+
+def _outline(node: dict[str, Any], depth: int = 0) -> str:
+    """The plan as one line per node: kind, relation or CTE, and loops."""
+    name = node.get("Relation Name") or node.get("CTE Name") or node.get("Subplan Name") or ""
+    lines = [f"{'  ' * depth}{node['Node Type']} {name} loops={node.get('Actual Loops')}"]
+    lines += [_outline(child, depth + 1) for child in node.get("Plans", [])]
+    return "\n".join(lines)
+
+
+def test_a_domain_filter_never_finds_a_secret_by_its_hidden_link(searcher: Searcher) -> None:
+    secret = searcher.seed("内网 后台", type="secret", original_url="https://intranet.example/admin")
+    assert searcher.ids("后台") == [secret]
+    assert searcher.ids("后台", filters={"domains": ["intranet.example"]}) == []
+
+
+def test_pages_in_an_order_that_can_change_say_so(searcher: Searcher) -> None:
+    """docs/07: stars sampled anew or a text edited between pages may repeat or skip a result; the answer says so."""
+    for i in range(3):
+        searcher.seed(f"说明 {i}", type="project")
+    for sort in ("relevance", "stars_desc"):
+        first = searcher.search("说明", sort=sort, limit=2)
+        assert "page_order_may_shift" in first["degraded_reasons"], sort
+        rest = searcher.search("说明", sort=sort, limit=2, cursor=first["next_cursor"])
+        assert "page_order_may_shift" in rest["degraded_reasons"], sort
+    first = searcher.search("说明", sort="created_desc", limit=2)
+    assert first["degraded_reasons"] == []
+    assert searcher.search("说明", sort="relevance")["degraded_reasons"] == []  # one page only
+
+
+@pytest.mark.parametrize(
+    ("sort", "keys"),
+    [
+        ("relevance", [10**400, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("relevance", [1.0, "2026-01-01T00:00:00", "00000000-0000-4000-8000-000000000000"]),  # no time zone
+        ("stars_desc", [1, 2**63, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("stars_desc", [2, 5, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+        ("stars_desc", [1, -2, "2026-01-01T00:00:00+00:00", "00000000-0000-4000-8000-000000000000"]),
+    ],
+)
+def test_a_cursor_with_values_out_of_range_is_refused_not_a_failure(
+    searcher: Searcher, sort: str, keys: list[object]
+) -> None:
+    for i in range(2):
+        searcher.seed(f"越界 {i}")
+    cursor = searcher.search("越界", sort=sort, limit=1)["next_cursor"]
+    content = json.loads(base64.urlsafe_b64decode(cursor))
+    forged = base64.urlsafe_b64encode(json.dumps(content | {"k": keys}).encode()).decode()
+    refused = searcher.search("越界", 422, sort=sort, limit=1, cursor=forged)
+    assert refused["error"]["code"] == "invalid_request" and refused["error"]["details"] == {"fields": ["cursor"]}
+
+
+def test_github_data_on_a_resource_that_is_no_project_does_not_rank_it(searcher: Searcher) -> None:
+    now = datetime.now(UTC)
+    project = searcher.seed("元数据 项目", type="project", created_at=now - timedelta(days=2))
+    old_memo = searcher.seed("元数据 旧备忘", created_at=now - timedelta(days=1))
+    new_memo = searcher.seed("元数据 新备忘", created_at=now)
+    with searcher.db.admin() as su:
+        su.execute(
+            "INSERT INTO github_repositories(workspace_id, resource_id, repository_id, full_name, stars)"
+            " VALUES (%s, %s, 7, 'a/old', 999)",
+            (searcher.account.workspace_id, old_memo),
+        )
+    assert searcher.ids("元数据", sort="stars_desc") == [project, new_memo, old_memo]

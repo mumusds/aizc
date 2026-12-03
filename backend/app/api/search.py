@@ -16,6 +16,7 @@ is not signed: the configuration holds no key for it, and a forged one finds not
 import base64
 import hashlib
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -41,30 +42,53 @@ ANSWER_UNAVAILABLE = "answer_unavailable"  # answer=true: answers come with T014
 SNIPPET_CHARS = 160
 SNIPPET_LEAD = 40  # characters of the snippet before the first word found
 CURSOR_TTL = 15 * 60  # seconds a cursor serves (docs/07: a short time)
+# docs/07: pages that go by a value which can change meanwhile (stars sampled anew, a resource's text edited) may repeat
+# or skip a result; a paged answer in such an order says so.
+PAGE_ORDER_MAY_SHIFT = "page_order_may_shift"
+SHIFTING = frozenset({"relevance", "stars_desc"})
 TITLE_WEIGHT = 2  # a word in the title counts twice what it does elsewhere (docs/13 §2)
 HOST = r"lower(substring(r.original_url from '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]]*\]|[^/?#:]*)'))"
 
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
 WORDS = "SELECT lower(w.word) AS word, w.i FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, i)"
-# Each resource whose saved raw input holds a word, with the words it holds: one pass over the workspace's sources.
-SOURCED = """SELECT s.resource_id, array_agg(DISTINCT words.i) AS found
-             FROM resource_sources s JOIN words ON strpos(lower(s.raw_input), words.word) > 0
-             WHERE s.workspace_id = :ws GROUP BY s.resource_id"""
 
 
 def _found_in(column: str) -> str:
-    """The numbers of the words a column of r holds (none for a secret's)."""
+    """The numbers of the words a column holds."""
+    return f"ARRAY(SELECT words.i FROM words WHERE strpos(lower(coalesce({column}, '')), words.word) > 0)"  # noqa: S608
+
+
+# Where words are looked for besides the title, by scope; never in a secret, whose label alone is searched (its
+# sources are not read, and scope=urls leaves secrets out).
+FIELDS = {
+    "all": {"raw_input": "coalesce(src.found, '{}')"},
+    "urls": {"original_url": _found_in("p.original_url"), "user_note": _found_in("p.user_note")},
+}
+
+
+def _excerpt(column: str, name: str) -> str:
+    """A window of a column of the page's rows, around the first word in it, or its start: `name_seen` says which."""
+    at = (
+        f"(SELECT min(x.at) FROM words, LATERAL (SELECT strpos(lower(coalesce({column}, '')), words.word) AS at) x"  # noqa: S608
+        f" WHERE x.at > 0)"
+    )
     return (
-        f"CASE WHEN r.type = 'secret' THEN '{{}}'::bigint[] ELSE ARRAY(SELECT words.i FROM words"  # noqa: S608
-        f" WHERE strpos(lower(coalesce({column}, '')), words.word) > 0) END"
+        f"{at} IS NOT NULL AS {name}_seen, substring(coalesce({column}, '')"
+        f" from greatest(coalesce({at}, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS}) AS {name}_excerpt"
     )
 
 
-# Where words are looked for besides the title, by scope: each place's found words.
-FIELDS = {
-    "all": {"raw_input": "CASE WHEN r.type = 'secret' THEN '{}'::bigint[] ELSE coalesce(src.found, '{}') END"},
-    "urls": {"original_url": _found_in("r.original_url"), "user_note": _found_in("r.user_note")},
+# The page's snippets, cut in the same statement (one snapshot). For scope all: each resource's first source holding a
+# word (in the order saved), around its first word, or else its first source's start, in one pass over the sources.
+WINDOWS = {  # noqa: S608  # only the constants above are put in
+    "all": f"""SELECT DISTINCT ON (s.resource_id) s.resource_id AS id, {_excerpt("s.raw_input", "raw_input")}
+               FROM resource_sources s JOIN page ON page.id = s.resource_id AND page.type <> 'secret'
+               WHERE s.workspace_id = :ws
+               ORDER BY s.resource_id, raw_input_seen DESC, s.captured_at, s.id""",
+    "urls": f"""SELECT page.id, {_excerpt("page.original_url", "original_url")},
+                       {_excerpt("page.user_note", "user_note")}
+                FROM page WHERE page.type <> 'secret'""",
 }
 
 
@@ -81,13 +105,23 @@ class Key:
 def _number(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError("not a number")
-    return float(value)
+    number = float(value)  # an integer too large for a float raises OverflowError
+    if not math.isfinite(number):
+        raise ValueError("not a finite number")
+    return number
 
 
-def _whole(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("not a whole number")
+def _whole(value: Any, low: int = 0, high: int = 2**63 - 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError("not a whole number in range")
     return value
+
+
+def _moment(value: Any) -> datetime:
+    moment = datetime.fromisoformat(_string(value))
+    if moment.tzinfo is None:
+        raise ValueError("no time zone")
+    return moment
 
 
 def _string(value: Any) -> str:
@@ -96,9 +130,7 @@ def _string(value: Any) -> str:
     return value
 
 
-CREATED = Key(
-    "created_at", "timestamptz", lambda value: value.isoformat(), lambda v: datetime.fromisoformat(_string(v))
-)
+CREATED = Key("created_at", "timestamptz", lambda value: value.isoformat(), _moment)
 ID = Key("id", "uuid", str, lambda value: UUID(_string(value)))
 # Every key descends and is never null, so a page goes on after the last row by one row comparison.
 SORTS = {
@@ -106,7 +138,12 @@ SORTS = {
     "created_desc": (CREATED, ID),
     # Every project first, ranked by its stars (a project not yet sampled after those that were), then everything
     # else, newest first (docs/13 §3).
-    "stars_desc": (Key("project", "int", read=_whole), Key("stars", "bigint", read=_whole), CREATED, ID),
+    "stars_desc": (
+        Key("project", "int", read=lambda value: _whole(value, 0, 1)),
+        Key("stars", "bigint", read=lambda value: _whole(value, -1)),  # -1: not sampled
+        CREATED,
+        ID,
+    ),
 }
 
 
@@ -159,89 +196,77 @@ def _filters(given: schemas.SearchFilters) -> tuple[list[str], dict[str, Any]]:
         params["languages"] = [language.lower() for language in given.languages if "\x00" not in language]
     if "domains" in f and given.domains:
         # A domain matches its host and the hosts under it: github.com matches www.github.com.
+        # A secret's link is not shown, so no domain finds it.
         conditions.append(
-            f"EXISTS (SELECT 1 FROM unnest(CAST(:domains AS text[])) d(name) WHERE {HOST} = d.name"  # noqa: S608  # HOST is a constant
-            f" OR right({HOST}, length(d.name) + 1) = '.' || d.name)"
+            f"r.type <> 'secret' AND EXISTS (SELECT 1 FROM unnest(CAST(:domains AS text[])) d(name)"  # noqa: S608
+            f" WHERE {HOST} = d.name OR right({HOST}, length(d.name) + 1) = '.' || d.name)"  # HOST is a constant
         )
         params["domains"] = [domain.lower().strip(".") for domain in given.domains if "\x00" not in domain]
     return conditions, params
 
 
 def _statement(scope: str, sort: str, conditions: list[str], after: bool) -> Any:
-    """The page: the permitted resources holding every word, ranked, after the cursor's row if there is one."""
+    """One statement, one snapshot: the permitted resources first (and only their sources read), then those holding
+    every word, ranked, the page after the cursor's row if there is one, and the page's snippets."""
     fields = FIELDS[scope]
-    found = ", ".join(f"{expression} AS {name}_found" for name, expression in fields.items())
+    places = ", ".join(f"{expression} AS {name}_found" for name, expression in fields.items())
     hits = ", ".join(f"cardinality({name}_found) AS {name}_hits" for name in fields)
     every = " || ".join(["title_found", *(f"{name}_found" for name in fields)])
     weight = f"{TITLE_WEIGHT} * cardinality(title_found) + " + " + ".join(f"cardinality({n}_found)" for n in fields)
     keys = SORTS[sort]
-    page = ""
+    order = ", ".join(f"{key.expression} DESC" for key in keys)
+    later = ""
     if after:
         row = ", ".join(f"CAST(:after{i} AS {key.sql_type})" for i, key in enumerate(keys))
-        page = f"WHERE ({', '.join(key.expression for key in keys)}) < ({row})"
-    sourced = f", sourced AS ({SOURCED})" if scope == "all" else ""
-    joined = "LEFT JOIN sourced src ON src.resource_id = r.id" if scope == "all" else ""
+        later = f"WHERE ({', '.join(key.expression for key in keys)}) < ({row})"
+    sourced = ""
+    joined = ""
+    if scope == "all":
+        # Each permitted resource whose saved raw input holds a word, with the words it holds: one pass.
+        # The sources are joined to their resources (by the resources' key) under the same conditions, so the sources
+        # of resources outside the search are not read, and the sources are still scanned once.
+        sourced = f"""sourced AS (
+              SELECT s.resource_id, array_agg(DISTINCT words.i) AS found
+              FROM resource_sources s
+              JOIN resources r ON r.workspace_id = s.workspace_id AND r.id = s.resource_id
+              JOIN words ON strpos(lower(s.raw_input), words.word) > 0
+              WHERE s.workspace_id = :ws AND r.type <> 'secret' AND r.deleted_at IS NULL
+                AND r.library_state <> 'deleted' AND {" AND ".join(conditions)}
+              GROUP BY s.resource_id
+            ),"""
+        joined = "LEFT JOIN sourced src ON src.resource_id = p.id"
+    shown = ", ".join(f"w.{name}_seen, w.{name}_excerpt, page.{name}_hits" for name in fields)
     return text(
-        f"""WITH words AS ({WORDS}){sourced},
+        f"""WITH words AS ({WORDS}),
             permitted AS (
-              SELECT r.id, r.type, r.subtype, r.title, r.current_version_id, r.created_at,
-                     CASE WHEN r.type = 'secret' THEN NULL ELSE r.original_url END AS original_url,
-                     (r.type = 'project')::int AS project, coalesce(g.stars, -1) AS stars,
-                     ARRAY(SELECT words.i FROM words WHERE strpos(lower(r.title), words.word) > 0) AS title_found,
-                     {found}
+              SELECT r.id, r.type, r.subtype, r.title, r.current_version_id, r.created_at, r.original_url,
+                     r.user_note, (r.type = 'project')::int AS project, coalesce(g.stars, -1) AS stars
               FROM resources r
-              LEFT JOIN github_repositories g ON g.workspace_id = r.workspace_id AND g.resource_id = r.id
-              {joined}
+              LEFT JOIN github_repositories g
+                ON g.workspace_id = r.workspace_id AND g.resource_id = r.id AND r.type = 'project'
               WHERE r.workspace_id = :ws AND r.deleted_at IS NULL AND r.library_state <> 'deleted'
                 AND {" AND ".join(conditions)}
+            ),
+            {sourced}
+            placed AS (
+              SELECT p.*, ARRAY(SELECT words.i FROM words WHERE strpos(lower(p.title), words.word) > 0) AS title_found,
+                     {places}
+              FROM permitted p {joined}
             ),
             ranked AS (
               SELECT *, cardinality(title_found) AS title_hits, {hits},
                      ({weight})::float8 / (:count * ({TITLE_WEIGHT} + {len(fields)})) AS rank_score
-              FROM permitted
+              FROM placed
               WHERE (SELECT count(DISTINCT i) FROM unnest({every}) i) = :count
-            )
-            SELECT * FROM ranked {page}
-            ORDER BY {", ".join(f"{key.expression} DESC" for key in keys)}
-            LIMIT :limit"""  # noqa: S608  # only the constants above are put in
+            ),
+            page AS (SELECT * FROM ranked {later} ORDER BY {order} LIMIT :limit),
+            w AS ({WINDOWS[scope]})
+            SELECT page.id, page.type, page.subtype, page.title, page.current_version_id, page.created_at,
+                   page.project, page.stars, page.rank_score, page.title_hits, {shown},
+                   CASE WHEN page.type = 'secret' THEN NULL ELSE page.original_url END AS original_url
+            FROM page LEFT JOIN w ON w.id = page.id
+            ORDER BY {order}"""  # noqa: S608  # only the constants above are put in
     )
-
-
-# The page's snippets, cut in the database. For scope all: each resource's first source holding a word (in the order
-# saved), around its first word, or else its first source's start; one pass over the workspace's sources.
-SOURCE_WINDOWS = text(
-    f"""SELECT DISTINCT ON (s.resource_id) s.resource_id AS id, h.at IS NOT NULL AS found,
-               substring(s.raw_input from greatest(coalesce(h.at, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})
-                 AS excerpt
-        FROM resource_sources s
-        CROSS JOIN LATERAL (
-          SELECT min(p.at) AS at
-          FROM unnest(CAST(:words AS text[])) w(word),
-               LATERAL (SELECT strpos(lower(s.raw_input), lower(w.word)) AS at) p
-          WHERE p.at > 0
-        ) h
-        WHERE s.workspace_id = :ws AND s.resource_id = ANY(CAST(:ids AS uuid[]))
-        ORDER BY s.resource_id, h.at IS NOT NULL DESC, s.captured_at, s.id"""  # noqa: S608  # constants only
-)
-
-
-def _field_window(column: str, name: str) -> str:
-    at = (
-        f"(SELECT min(strpos(lower(coalesce({column}, '')), lower(w.word))) FROM unnest(CAST(:words AS text[])) w(word)"  # noqa: S608
-        f" WHERE strpos(lower(coalesce({column}, '')), lower(w.word)) > 0)"
-    )
-    return (
-        f"{at} IS NOT NULL AS {name}_found,"
-        f" substring(coalesce({column}, '') from greatest(coalesce({at}, 1) - {SNIPPET_LEAD}, 1) for {SNIPPET_CHARS})"
-        f" AS {name}_excerpt"
-    )
-
-
-# For scope urls: each place's window, the link's before the note's.
-FIELD_WINDOWS = text(
-    f"""SELECT r.id, {_field_window("r.original_url", "original_url")}, {_field_window("r.user_note", "user_note")}
-        FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(CAST(:ids AS uuid[]))"""  # noqa: S608
-)
 
 
 def snippet(windows: list[tuple[str, bool]]) -> str:
@@ -251,22 +276,6 @@ def snippet(windows: list[tuple[str, bool]]) -> str:
     if chosen is None:
         chosen = next((window for window, _ in windows if window.strip()), "")
     return " ".join(chosen.split())
-
-
-def _snippets(ctx: AuthContext, scope: str, ids: list[UUID], found: list[str]) -> dict[UUID, str]:
-    if not ids:
-        return {}
-    params = {"ws": ctx.principal.workspace_id, "ids": ids, "words": found}
-    if scope == "all":
-        rows = ctx.conn.execute(SOURCE_WINDOWS, params).all()
-        return {row.id: snippet([(row.excerpt, row.found)]) for row in rows}
-    rows = ctx.conn.execute(FIELD_WINDOWS, params).all()
-    return {
-        row.id: snippet(
-            [(row.original_url_excerpt, row.original_url_found), (row.user_note_excerpt, row.user_note_found)]
-        )
-        for row in rows
-    }
 
 
 def _binding(body: schemas.SearchRequest, found: list[str], applied: dict[str, Any], caller: Principal) -> str:
@@ -300,7 +309,7 @@ def _after(cursor: str, keys: tuple[Key, ...], binding: str) -> dict[str, Any]:
             raise ValueError("not this search's cursor")
         row = {f"after{i}": key.read(value) for i, (key, value) in enumerate(zip(keys, values, strict=True))}
         expired = _whole(expires) < time.time()
-    except (ValueError, TypeError, KeyError, UnicodeError):
+    except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
         raise ApiError("invalid_request", details={"fields": ["cursor"]}) from None
     if expired:
         raise ApiError("cursor_expired")
@@ -319,7 +328,8 @@ def search(
     binding = _binding(body, found, applied, ctx.principal)
     after = _after(body.cursor, keys, binding) if body.cursor is not None else {}
     if body.scope == "urls":
-        conditions.append("r.original_url IS NOT NULL")  # /网址 looks among saved links (contracts/commands.json)
+        # /网址 looks among saved links (contracts/commands.json); a secret's link is not shown, so it is not one.
+        conditions.append("r.original_url IS NOT NULL AND r.type <> 'secret'")
     # PostgreSQL text cannot hold U+0000: a word holding it is in no text, and a filter value holding it matches none.
     hopeless = any("\x00" in word for word in found) or any(
         values == [] for values in (params.get("languages"), params.get("domains")) if values is not None
@@ -340,7 +350,6 @@ def search(
             },
         ).all()
         page = rows[: body.limit]
-        snippets = _snippets(ctx, body.scope, [row.id for row in page if row.type != "secret"], found)
         for row in page:
             reasons = ["title"] if row.title_hits else []
             reasons += [name for name in fields if getattr(row, f"{name}_hits")]
@@ -350,7 +359,11 @@ def search(
                     resource_type=row.type,
                     title=row.title,
                     original_url=row.original_url,
-                    snippet=snippets.get(row.id, ""),
+                    snippet=""
+                    if row.type == "secret"
+                    else snippet(
+                        [(getattr(row, f"{n}_excerpt") or "", bool(getattr(row, f"{n}_seen"))) for n in fields]
+                    ),
                     content_version_id=row.current_version_id,
                     block_ids=[],
                     rank_score=row.rank_score,
@@ -361,6 +374,8 @@ def search(
             )
     degraded = ([HYBRID_UNAVAILABLE] if body.mode == "hybrid" else []) + ([ANSWER_UNAVAILABLE] if body.answer else [])
     more = len(rows) > body.limit
+    if body.sort in SHIFTING and (more or body.cursor is not None):
+        degraded.append(PAGE_ORDER_MAY_SHIFT)
     return schemas.SearchResponse(
         query=body.query,
         results=hits,
