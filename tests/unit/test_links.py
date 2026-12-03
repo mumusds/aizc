@@ -155,6 +155,7 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             "[https://github.com/owner/repo]()",
         ),
         ("[https://a.example](git@host:not a repo)", ["https://a.example"], "[](git@host:not a repo)"),  # no target
+        ("[https://a.example](git@host:o)", [], "[https://a.example](git@host:o)"),  # a target that is no repo
         ("见 [链接 https://a.com] 好", ["https://a.com"], "见 [链接 ] 好"),
         ("[http://[::1]/x] y", ["http://[::1]/x"], "[] y"),  # a bracket it opens itself stays
     ],
