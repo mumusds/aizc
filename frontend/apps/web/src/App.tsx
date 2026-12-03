@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { parseCommand, trim } from '../../../packages/command-core/src/commands.ts';
 import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/command-core/src/detect.ts';
+import enums from '../../../../contracts/enums.json' with { type: 'json' };
 import { useText } from './I18nProvider.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { navigate } from './router.ts';
@@ -16,15 +17,20 @@ interface Preferences {
 }
 
 const SWITCHES: readonly string[] = ['save', 'search', 'memo']; // the modes Tab moves between (docs/31 §1)
+export const SEARCH_QUERY_MAX = 4000; // SearchRequest.query's maxLength (contracts/openapi.yaml), in characters
+const FILES_PER_BATCH = enums.limits.files_per_batch;
+/** More characters (code points, as the API counts) than a search may send: the bar says so and sends nothing. */
+const tooLong = (query: string) => query.length > SEARCH_QUERY_MAX && Array.from(query).length > SEARCH_QUERY_MAX;
 
 /** What Enter would do with the text, and why (docs/31 §3, D06): the detected mode, or the one Tab chose instead. */
-function modeOf(value: string, preferences: Preferences, forced: AutoMode | null) {
+function modeOf(value: string, preferences: Preferences, forced: AutoMode | null, hasFiles = false) {
   const found = detectMode(value, {
+    hasFiles,
     autoEncryptWeak: preferences.auto_encrypt_weak,
     shortTextEnter: preferences.short_text_enter,
   });
   const switchable = found.command === null && SWITCHES.includes(found.mode);
-  const mode = trim(value) === '' ? 'search' : switchable && forced ? forced : found.mode;
+  const mode = trim(value) === '' && !hasFiles ? 'search' : switchable && forced ? forced : found.mode;
   return { found, switchable, mode };
 }
 
@@ -52,13 +58,14 @@ export function App() {
   const text = useText();
   const call = useApi();
   const [typed, setTyped] = useState('');
+  const [files, setFiles] = useState<File[]>([]); // pasted or dropped, waiting for the save (T001 sends them)
   const [forced, setForced] = useState<AutoMode | null>(null); // Tab's choice, while the text stays switchable
   const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
   const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
   const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const search = useKeywordSearch();
   const field = useRef<HTMLTextAreaElement>(null);
-  const { found, switchable, mode } = modeOf(typed, preferences ?? DEFAULTS, forced);
+  const { found, switchable, mode } = modeOf(typed, preferences ?? DEFAULTS, forced, files.length > 0);
 
   useEffect(() => {
     let current = true;
@@ -77,7 +84,8 @@ export function App() {
   const { later, clear } = search;
   useEffect(() => {
     const query = trim(typed);
-    if (preferences && mode === 'search' && found.command === null && query !== '' && liveSearchAllowed(typed)) {
+    const sendable = query !== '' && !tooLong(query) && liveSearchAllowed(typed);
+    if (preferences && mode === 'search' && found.command === null && sendable) {
       later(query);
     } else {
       clear();
@@ -118,14 +126,14 @@ export function App() {
   }, []);
 
   const edit = (next: string) => {
-    if (!modeOf(next, preferences ?? DEFAULTS, null).switchable) setForced(null);
+    if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
   const submit = (value: string) => {
     if (!preferences) return;
-    const run = modeOf(value, preferences, forced);
+    const run = modeOf(value, preferences, forced, files.length > 0);
     const asked = searchOf(value, run.found.command);
-    if (run.mode === 'search' && asked.query !== '') search.run(asked.query, asked.scope);
+    if (run.mode === 'search' && asked.query !== '' && !tooLong(asked.query)) search.run(asked.query, asked.scope);
   };
   // Results show under the text they answer: while other text waits for its own, the earlier ones do not.
   const current = searchOf(typed, found.command);
@@ -140,7 +148,9 @@ export function App() {
       ? text('command.hint.secret')
       : found.prompt_encrypt && trim(typed) !== ''
         ? text('command.hint.weak')
-        : null;
+        : mode === 'search' && tooLong(current.query)
+          ? text('search.too_long', { limit: SEARCH_QUERY_MAX })
+          : null;
 
   return (
     <main className="shell">
@@ -156,6 +166,9 @@ export function App() {
         hint={hint}
         fieldRef={field}
         menuAsked={menuAsked}
+        files={files}
+        onFiles={(added) => setFiles((held) => [...held, ...added].slice(0, FILES_PER_BATCH))}
+        onRemoveFile={(index) => setFiles((held) => held.filter((_, i) => i !== index))}
       />
       {shown &&
         search.found &&

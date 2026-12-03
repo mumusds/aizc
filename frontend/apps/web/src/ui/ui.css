@@ -157,6 +157,24 @@ textarea {
   font-size: var(--fs-xs);
   white-space: nowrap;
 }
+/* Attachments waiting under the command bar's field (docs/31 §1), each with its remove button. */
+.cmd__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+.tag__x {
+  display: inline-flex;
+  margin-left: var(--s-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.tag__x:hover {
+  color: var(--danger);
+}
 .tag--ai {
   border-style: dashed;
   border-color: var(--line-strong);

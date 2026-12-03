@@ -44,6 +44,9 @@ interface Props {
   onTab?: () => boolean; // Tab with the menu closed: true if the page took it (it moves between modes, docs/31 §1)
   fieldRef?: RefObject<HTMLTextAreaElement | null>; // the field, for a page that focuses it
   menuAsked?: number; // a change asks the menu to open again (the page's / shortcut), even after Escape or a blur
+  files?: readonly File[]; // attachments waiting to be submitted, shown under the field
+  onFiles?: (added: File[]) => void; // files pasted or dropped onto the bar
+  onRemoveFile?: (index: number) => void;
 }
 
 /**
@@ -66,11 +69,15 @@ export function CommandBar({
   onTab,
   fieldRef,
   menuAsked = 0,
+  files = [],
+  onFiles,
+  onRemoveFile,
 }: Props) {
   const text = useText();
   const { locale } = useLocale();
   const hintId = useId();
   const menuId = useId();
+  const filesId = useId();
   const word = commandWord(value);
   const commands = useMemo(() => (word === null ? [] : matchCommands(word)), [word]);
   // Closed by Escape, or by leaving the field, until the text changes.
@@ -180,7 +187,19 @@ export function CommandBar({
     }
   };
   return (
-    <div className={classes('cmd', hero && 'cmd--hero')} data-mode={mode}>
+    <div
+      className={classes('cmd', hero && 'cmd--hero')}
+      data-mode={mode}
+      // Files and images dropped onto the bar wait under the field (docs/31 §1); sending them is the save's (T001).
+      onDragOver={(event) => {
+        if (onFiles && event.dataTransfer.types.includes('Files')) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (!onFiles || event.dataTransfer.files.length === 0) return;
+        event.preventDefault();
+        onFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
       <ModeLabel mode={mode} />
       <div className="cmd__field">
         <textarea
@@ -193,6 +212,12 @@ export function CommandBar({
           spellCheck={false}
           onChange={(event) => edit(event.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={(event) => {
+            const pasted = event.clipboardData.files;
+            if (!onFiles || pasted.length === 0) return; // text pastes as text
+            event.preventDefault();
+            onFiles(Array.from(pasted));
+          }}
           onBlur={() => setClosedFor(value)}
           onCompositionStart={() => {
             composingNow.current = true;
@@ -204,6 +229,27 @@ export function CommandBar({
           aria-controls={open ? menuId : undefined}
           aria-activedescendant={open && commands.length > 0 ? optionId(menuId, active) : undefined}
         />
+        {files.length > 0 && (
+          <div className="cmd__files">
+            {files.map((file, index) => (
+              // Two files may share a name: the place is part of the key.
+              <span className="tag" key={`${index}:${file.name}`}>
+                <span id={`${filesId}-${index}`}>{file.name}</span>
+                <button
+                  type="button"
+                  className="tag__x"
+                  aria-label={text('command.attachment.remove')}
+                  aria-describedby={`${filesId}-${index}`} // which file: its name
+                  onClick={() => onRemoveFile?.(index)}
+                >
+                  <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {shows(hint) && (
           <p id={hintId} className="cmd__hint">
             {hint}

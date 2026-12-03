@@ -10,6 +10,8 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import { LIVE_SEARCH_DEBOUNCE_MS } from './search.ts';
+import { SEARCH_QUERY_MAX } from './App.tsx';
+import { readFileSync } from 'node:fs';
 
 const { document } = dom.window;
 const original = globalThis.fetch;
@@ -418,3 +420,63 @@ test('results show under the text they answer, not under other text waiting for 
   await settle();
   assert.deepEqual(page.titles(), [`${HIT.title}：数据库`]);
 });
+
+/** A paste or drop of these files, as the browser hands it over. */
+function carrying(type: 'paste' | 'drop' | 'dragover', files: File[]) {
+  const event = new dom.window.Event(type, { bubbles: true, cancelable: true });
+  const data = { files, types: ['Files'], getData: () => '' };
+  Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data });
+  return event;
+}
+
+test('a pasted or dropped file waits under the field and makes the mode save; removing it goes back', async (t) => {
+  const page = await home(t);
+  const image = new dom.window.File(['png'], 'screen.png', { type: 'image/png' });
+  await act(async () => page.field.dispatchEvent(carrying('paste', [image])));
+  assert.equal(page.label(), zh['command.mode.save'], 'has_files: save (D06)');
+  assert.deepEqual(
+    [...page.container.querySelectorAll('.cmd__files .tag')].map((tag) => tag.firstElementChild?.textContent),
+    ['screen.png'],
+  );
+  const remove = page.container.querySelector<HTMLButtonElement>('.tag__x');
+  assert.equal(remove?.getAttribute('aria-label'), zh['command.attachment.remove']);
+  await act(async () => remove?.click());
+  assert.equal(page.label(), zh['command.mode.search']);
+  const bar = page.container.querySelector('.cmd');
+  const notes = new dom.window.File(['# 笔记'], 'notes.md', { type: 'text/markdown' });
+  assert.equal(bar?.dispatchEvent(carrying('dragover', [notes])), false, 'the bar takes files dragged over it');
+  await act(async () => bar?.dispatchEvent(carrying('drop', [notes])));
+  assert.equal(page.label(), zh['command.mode.save']);
+  await page.press('Enter');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0, 'saving is T001’s: nothing is searched');
+});
+
+test('a file added while a live search waits stops it: the text is now for saving', async (t) => {
+  const page = await home(t);
+  await page.type('向量数据库');
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+  await act(async () => page.field.dispatchEvent(carrying('paste', [new dom.window.File(['x'], 'a.txt')])));
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
+});
+
+test('a search longer than the API takes is not sent, and the bar says why', async (t) => {
+  const page = await home(t);
+  assert.equal(SEARCH_QUERY_MAX, openapiQueryMax());
+  await page.type(`/搜 ${'字'.repeat(SEARCH_QUERY_MAX + 1)}`);
+  assert.equal(page.hint(), zh['search.too_long'].replace('{limit}', SEARCH_QUERY_MAX.toLocaleString('zh-CN')));
+  await page.press('Enter');
+  assert.equal(page.searches.length, 0);
+  await page.type(`/搜 ${'字'.repeat(SEARCH_QUERY_MAX)}`);
+  assert.equal(page.hint(), null);
+  await page.press('Enter');
+  assert.equal(page.searches.length, 1);
+});
+
+function openapiQueryMax(): number {
+  const openapi = JSON.parse(readFileSync(new URL('../../../../contracts/openapi.json', import.meta.url), 'utf8')) as {
+    components: { schemas: { SearchRequest: { properties: { query: { maxLength: number } } } } };
+  };
+  return openapi.components.schemas.SearchRequest.properties.query.maxLength;
+}
