@@ -2,6 +2,7 @@
 items the worker turns into resources, idempotency under concurrency, and plaintext secrets refused before anything
 is written."""
 
+import hashlib
 import json
 import logging
 import threading
@@ -19,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import jobs, pipeline, worker
+from app.api import schemas
 from app.db import create_db_engine, set_context
 
 PATH = "/api/v1/ingestions"
@@ -158,7 +160,7 @@ def test_each_link_is_an_item_in_the_order_written_and_shares_the_words_around_t
     items = saver.status(receipt["ingestion_id"])["items"]
     assert [i["resource_type"] for i in items] == ["project", "article"]
     notes = [saver.rows("SELECT user_note FROM resources WHERE id = %s", i["resource_id"])[0][0] for i in items]
-    assert notes == ["两个 与 ，都看"] * 2
+    assert notes == ["两个  与 ，都看"] * 2  # the text around the links as written (F05)
 
 
 def test_the_request_s_options_and_note_go_onto_the_resource(saver: Saver, run_jobs: Callable[[], None]) -> None:
@@ -359,3 +361,139 @@ def test_a_cancelled_ingestion_makes_nothing_when_its_job_runs(saver: Saver, run
     status = saver.status(receipt["ingestion_id"])
     assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["queued"])
     assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
+
+
+def test_a_link_keeps_the_brackets_it_opened_and_a_bad_item_fails_alone(
+    saver: Saver, run_jobs: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path with parentheses and an IPv6 host keep their closing brackets (R1 F01). An item whose resource the
+    database refuses fails on its own, with its error code; the others are made and the ingestion is partial."""
+    wiki, ipv6 = "https://en.wikipedia.org/wiki/Function_(mathematics)", "http://[2001:db8::1]/v1"
+    made = pipeline._resource
+
+    def refused_for_the_wiki(raw: dict[str, Any], link: str | None) -> dict[str, Any]:
+        out = made(raw, link)
+        return out | {"subtype": "memo"} if link == wiki else out  # an article cannot be a memo: the CHECK refuses
+
+    receipt = saver.save(f"见 {wiki}。另 {ipv6}，完")
+    monkeypatch.setattr(pipeline, "_resource", refused_for_the_wiki)
+    run_jobs()
+    status = saver.status(receipt["ingestion_id"])
+    assert status["status"] == "partial"
+    assert [(i["status"], i["warnings"]) for i in status["items"]] == [("failed", ["ITEM_FAILED"]), ("succeeded", [])]
+    assert saver.rows("SELECT input_url FROM ingestion_items WHERE ingestion_id = %s ORDER BY ordinal",
+                      receipt["ingestion_id"]) == [(wiki,), (ipv6,)]  # fmt: skip
+    assert saver.rows("SELECT original_url FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [
+        (ipv6,)
+    ]
+
+
+def test_a_first_job_that_failed_for_good_shows_the_ingestion_failed(saver: Saver) -> None:
+    """Its retries spent or its last lease lost, T019 marks the job failed: the receipt says so (R1 F02)."""
+    receipt = saver.save(REPO)
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET state = 'failed', error_code = 'handler_error' WHERE id = %s", (receipt["job_id"],))
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "failed",
+        [("failed", ["handler_error"])],
+    )
+
+
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"type_hint": "article", "subtype": "video"},
+        {"type_hint": "note", "subtype": "bookmark"},
+        {"subtype": "memo"},  # a subtype needs its type
+    ],
+)
+def test_a_subtype_that_does_not_go_with_its_type_is_refused(saver: Saver, hints: dict[str, Any]) -> None:
+    response = saver.post({"input_text": REPO, "source_kind": "manual", "hints": hints})
+    assert response.status_code == 422 and saver.counts() == (0, 0, 0)
+
+
+def test_a_request_body_over_2_mib_is_refused_by_its_bytes(saver: Saver) -> None:
+    """800,000 Chinese characters are fewer than the 2 Mi characters the schema allows, but 2.4 MB as UTF-8; with and
+    without a Content-Length (R1 F04)."""
+    body = json.dumps({"input_text": "字" * 800_000, "source_kind": "manual"}, ensure_ascii=False).encode()
+    headers = writes(saver.csrf) | {"Content-Type": "application/json"}
+    sized = saver.page.post(PATH, content=body, headers=headers | {"Idempotency-Key": "big-1"})
+    chunked = saver.page.post(
+        PATH, content=iter([body[:1000], body[1000:]]), headers=headers | {"Idempotency-Key": "big-2"}
+    )
+    for response in (sized, chunked):
+        assert response.status_code == 413
+        assert saver.contract.check("createIngestion", response)["error"]["code"] == "payload_too_large"
+    assert saver.counts() == (0, 0, 0)
+
+
+def test_the_note_is_the_text_around_the_links_as_written_and_the_request_s_note_whole(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    around = "第一行，见\n  缩进的第二行：https://example.com/x 。句末\uff01" + "长" * 25_000
+    extra = "备" * 20_000
+    receipt = saver.save(around, hints={"note": extra})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    expected = "第一行，见\n  缩进的第二行： 。句末\uff01" + "长" * 25_000 + "\n\n" + extra
+    assert saver.rows("SELECT user_note FROM resources WHERE id = %s", item["resource_id"]) == [(expected,)]
+
+
+def test_a_link_only_saved_as_an_address_is_a_bookmark(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    receipt = saver.save("https://example.com/blog/post-1", options={"fetch_content": False})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["resource_type"] == "website"
+    assert saver.rows("SELECT subtype FROM resources WHERE id = %s", item["resource_id"]) == [("bookmark",)]
+
+
+def test_a_receipt_replayed_after_its_job_was_cleaned_away_is_the_same(saver: Saver) -> None:
+    """docs/07 keeps a receipt for 30 days, jobs may be cleaned after 7: the job's id comes from the ingestion (F08)."""
+    receipt = saver.save(REPO, "kept-key")
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM jobs WHERE id = %s", (receipt["job_id"],))
+    assert saver.save(REPO, "kept-key") == receipt
+    assert saver.counts() == (1, 1, 0)  # not queued again
+
+
+def test_the_page_it_was_captured_from_is_its_source(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    receipt = saver.save(
+        "摘录里提到 https://other.example/x",
+        source_url="https://page.example/post",
+        client="extension",
+        source_kind="extension",
+    )
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows(
+        "SELECT s.source_url, r.original_url FROM resource_sources s JOIN resources r ON r.id = s.resource_id"
+        " WHERE r.id = %s",
+        item["resource_id"],
+    ) == [("https://page.example/post", "https://other.example/x")]
+
+
+def test_a_plaintext_secret_is_refused_as_such_whatever_else_comes_with_it(
+    saver: Saver, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    password = "Abc@12345xyz"
+    for extra in ({"asset_ids": [str(uuid.uuid4())]}, {}):
+        response = saver.post({"input_text": f"root {password}", "source_kind": "api", **extra})
+        assert response.status_code == 422
+        assert saver.contract.check("createIngestion", response)["error"]["code"] == "secret_in_plaintext"
+        assert password not in response.text
+    assert password not in caplog.text and saver.counts() == (0, 0, 0)
+
+
+def test_the_stored_payload_hash_is_the_winner_s_whole_body(saver: Saver, live_app: FastAPI) -> None:
+    """The hash covers the whole normalised body (options too), not only the text (F11)."""
+    first = {"input_text": REPO, "source_kind": "manual", "options": {"read_later": True}}
+    receipt = saver.post(first, "hash-key").json()
+    normalised = schemas.IngestionRequest.model_validate(first).model_dump(mode="json")
+    expected = hashlib.sha256(
+        json.dumps(normalised, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert saver.rows("SELECT payload_hash FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [(expected,)]
+    other = saver.post(first | {"options": {"read_later": False}}, "hash-key")
+    assert other.status_code == 409  # the same text with another option is another body

@@ -21,7 +21,7 @@ import json
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path
+from fastapi import APIRouter, Depends, Path, Request
 from sqlalchemy import Connection, text
 
 from app import detect, idempotency, jobs
@@ -29,26 +29,29 @@ from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.errors import ApiError
 from app.links import links_in
-from app.pipeline import INGEST, first_job_key
+from app.pipeline import INGEST, first_job_id, first_job_key
 
 router = APIRouter()
 
 CREATE = policy("createIngestion", scopes=("ingest:write",))
 READ = policy("getIngestion", scopes=("jobs:read",))
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
+REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
-    """The items the request makes (each a link, or None for text), or ApiError."""
+    """The items the request makes (each a link, or None for text), or ApiError. A plaintext secret is looked for
+    first, whatever else the request carries, so the caller learns to save it encrypted (docs/32 section 5; F10)."""
     given = body.model_fields_set
+    text_in = body.input_text if "input_text" in given else ""
+    found = detect.detect_secret(text_in)
+    if found["short"] and found["strength"] == "strong":
+        raise ApiError("secret_in_plaintext")
     if "asset_ids" in given and body.asset_ids:
         raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
     if "generated_content" in given:
         raise ApiError("invalid_request", "生成的内容还不能存入。", details={"fields": ["body.generated_content"]})
-    found = detect.detect_secret(body.input_text)
-    if found["short"] and found["strength"] == "strong":
-        raise ApiError("secret_in_plaintext")
-    links = links_in(body.input_text)
+    links = links_in(text_in)
     if len(links) > LINKS_MAX:
         raise ApiError("invalid_request", f"一次至多存 {LINKS_MAX} 个链接。", details={"fields": ["body.input_text"]})
     return links
@@ -86,6 +89,7 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
             {"ingestion_id": str(ingestion)},
             dedupe_key=first_job_key(ingestion),
             ingestion_id=ingestion,
+            job_id=first_job_id(ingestion),
         )
         return ingestion
 
@@ -93,7 +97,17 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
     return created.id
 
 
-@router.post("/api/v1/ingestions", operation_id="createIngestion", status_code=202)
+async def _within_bytes(request: Request) -> None:
+    """A request body of at most request_text_max_bytes (2 MiB, docs/09 section 5): counted in bytes as received, with
+    or without a Content-Length, before the body is read as the model (docs/11: bytes and characters are two limits).
+    Earlier than the body: FastAPI resolves this dependency before it validates the body (F04)."""
+    if len(await request.body()) > REQUEST_BYTES_MAX:
+        raise ApiError("payload_too_large")
+
+
+@router.post(
+    "/api/v1/ingestions", operation_id="createIngestion", status_code=202, dependencies=[Depends(_within_bytes)]
+)
 def create_ingestion(
     body: schemas.IngestionRequest,
     key: Annotated[str, Depends(idempotency.key_header(1, idempotency.KEY_COLUMN_LENGTH))],
@@ -101,13 +115,29 @@ def create_ingestion(
 ) -> schemas.IngestionReceipt:
     links = _check(body)  # before anything is written: a refusal leaves nothing behind
     ingestion = _create(ctx.conn, ctx, key, body, links)
-    job: UUID = ctx.conn.execute(
-        text("SELECT id FROM jobs WHERE workspace_id = :ws AND dedupe_key = :key"),
-        {"ws": ctx.principal.workspace_id, "key": first_job_key(ingestion)},
-    ).scalar_one()
+    # the first job's id comes from the ingestion, so a replay names it even after the job was cleaned away (F08)
     return schemas.IngestionReceipt(
-        ingestion_id=ingestion, job_id=job, status="accepted", status_url=f"/api/v1/ingestions/{ingestion}"
+        ingestion_id=ingestion,
+        job_id=first_job_id(ingestion),
+        status="accepted",
+        status_url=f"/api/v1/ingestions/{ingestion}",
     )
+
+
+# One statement, so the ingestion and its items come from one snapshot (F07). The first job's end counts when the
+# ingestion never got its own: a first job that failed for good (retries spent, the last lease lost) or was cancelled
+# leaves the ingestion failed and its unfinished items failed, with the job's error code as their warning (F02).
+READ_STATUS = """
+    SELECT g.state, j.state AS job_state, j.error_code AS job_error,
+           COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, r.type, i.error_code)
+                                     ORDER BY i.ordinal)
+                     FROM ingestion_items i
+                     LEFT JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
+                     WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id), '[]') AS items
+    FROM ingestions g
+    LEFT JOIN jobs j ON j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key
+    WHERE g.workspace_id = :ws AND g.id = :id"""
+UNFINISHED = ("queued", "processing")
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -117,31 +147,22 @@ def get_ingestion(
 ) -> schemas.IngestionStatus:
     """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too)."""
     row = ctx.conn.execute(
-        text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id"),
-        {"ws": ctx.principal.workspace_id, "id": ingestion_id},
+        text(READ_STATUS),
+        {"ws": ctx.principal.workspace_id, "id": ingestion_id, "job_key": first_job_key(ingestion_id)},
     ).one_or_none()
     if row is None:
         raise ApiError("not_found")
-    items = ctx.conn.execute(
-        text(
-            """SELECT i.id, i.state, i.resource_id, i.warnings, r.type AS resource_type
-               FROM ingestion_items i LEFT JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
-               WHERE i.workspace_id = :ws AND i.ingestion_id = :id ORDER BY i.ordinal"""
-        ),
-        {"ws": ctx.principal.workspace_id, "id": ingestion_id},
-    ).all()
-    return schemas.IngestionStatus(
-        id=ingestion_id,
-        status=row.state,
-        items=[
+    ended = row.job_state in ("failed", "cancelled") and row.state in ("accepted", "processing")
+    items = []
+    for item_id, state, resource_id, warnings, resource_type, error_code in row.items:
+        notes = list(warnings) + ([error_code] if error_code else [])
+        if ended and state in UNFINISHED:
+            state, notes = "failed", [*notes, row.job_error or "JOB_FAILED"]
+        items.append(
             schemas.IngestionItem(
-                id=i.id,
-                status=i.state,
-                resource_id=i.resource_id,
-                warnings=list(i.warnings),
-                resource_type=i.resource_type,
+                id=item_id, status=state, resource_id=resource_id, warnings=notes, resource_type=resource_type
             )
-            for i in items
-        ],
-        total=len(items),
+        )
+    return schemas.IngestionStatus(
+        id=ingestion_id, status="failed" if ended else row.state, items=items, total=len(items)
     )

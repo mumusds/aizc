@@ -482,6 +482,7 @@ class SearchResponse(Body):
 # ---------------------------------------------------------------- saving (createIngestion, getIngestion; R001)
 
 INPUT_TEXT_MAX = 2 * 1024 * 1024  # IngestionRequest.input_text's maxLength, in characters: 2 MiB (docs/09 section 5)
+SUBTYPE_OF = {"memo": "note", "snippet": "note", "bookmark": "website", "video": "website"}
 
 
 class Hints(Body):
@@ -490,6 +491,14 @@ class Hints(Body):
     category_ids: list[Uuid] = Field(default_factory=list, max_length=10)
     type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
     subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
+
+    @model_validator(mode="after")
+    def _subtype_of_its_type(self) -> "Hints":
+        """A subtype goes with its type (resources' CHECK): memo and snippet with note, bookmark and video with
+        website; a subtype needs the type it belongs to (F03)."""
+        if "subtype" in self.model_fields_set and SUBTYPE_OF[self.subtype] != self.type_hint:
+            raise ValueError("a subtype goes with its type (memo, snippet: note; bookmark, video: website)")
+        return self
 
 
 class IngestionOptions(Body):

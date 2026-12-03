@@ -9,6 +9,7 @@ from conftest import ROOT
 
 from app import links
 
+WIKI = "https://en.wikipedia.org/wiki/Function_(mathematics)"
 CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/url_kind.json").read_text("utf-8"))["cases"]
 
 
@@ -61,3 +62,30 @@ def test_a_link_is_normalised_conservatively(url: str, canonical: str) -> None:
 def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
     with pytest.raises(ValueError):
         links.canonical_url(url)
+
+
+@pytest.mark.parametrize(
+    ("text", "found", "note"),
+    [
+        ("ai 编程 https://github.com/xxx/xxx", ["https://github.com/xxx/xxx"], "ai 编程"),
+        (
+            f"see {WIKI}.",
+            [WIKI],
+            "see .",
+        ),
+        ("ip http://[2001:db8::1]/v1, ok", ["http://[2001:db8::1]/v1"], "ip , ok"),
+        ("(see https://e.org/a) then", ["https://e.org/a"], "(see ) then"),  # a closer the link did not open
+        ("（https://example.com/a），好", ["https://example.com/a"], "（），好"),
+        ("x https://e.org/a?b=1&c=2#top! y", ["https://e.org/a?b=1&c=2#top"], "x ! y"),
+        ("第一行\n  https://e.org/x\n第三行", ["https://e.org/x"], "第一行\n  \n第三行"),
+        ("git@github.com:o/r.git, then https://e.org", ["git@github.com:o/r.git", "https://e.org"], ", then"),
+        ("no link here", [], "no link here"),
+    ],
+)
+def test_links_are_found_where_written_and_the_rest_is_kept_as_it_is(text: str, found: list[str], note: str) -> None:
+    assert links.links_in(text) == found
+    assert links.note_of(text) == note
+
+
+def test_an_address_urlsplit_cannot_read_is_an_article() -> None:
+    assert links.classify_url("http://[2001:db8::1/x") == "article"

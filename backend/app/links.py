@@ -94,8 +94,11 @@ def classify_url(url: str) -> Kind:
     """What a link is before it is fetched: project, video, website or article (url_kind.json)."""
     if GIT_SCP.search(url):
         return "project"
-    parts = urlsplit(url)
-    host, path = (parts.hostname or "").lower(), parts.path or "/"
+    try:
+        parts = urlsplit(url)
+        host, path = (parts.hostname or "").lower(), parts.path or "/"
+    except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
+        return "article"
     if github_candidate(url):
         return "project"
     if host in ("gitee.com", "gitlab.com"):
@@ -114,14 +117,43 @@ def classify_url(url: str) -> Kind:
 # git@host:owner/repo
 SENTENCE_MARKS = "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b"
 LINK = re.compile(rf"https?://[^\s<>\"'{SENTENCE_MARKS}]+|\bgit@[A-Za-z0-9.-]+:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-TRAILING = ".,;:!?)]}'\""  # marks a sentence puts right after a link
+TRAILING = ".,;:!?'\""  # marks a sentence puts right after a link
+CLOSERS = {")": "(", "]": "[", "}": "{"}  # a closer ends a link only when the link does not open it
+
+
+def _trimmed(link: str) -> str:
+    """The link without the marks a sentence puts after it. A closing bracket stays when the link opened one: a
+    path such as /wiki/Function_(mathematics) or an IPv6 host such as http://[2001:db8::1] keeps it (F01)."""
+    while link:
+        last = link[-1]
+        unopened = last in CLOSERS and link.count(CLOSERS[last]) < link.count(last)
+        if last not in TRAILING and not unopened:
+            break
+        link = link[:-1]
+    return link
+
+
+def link_spans(input_text: str) -> list[tuple[int, int]]:
+    """Where each link is in the text, in the order written, the marks a sentence puts after it left outside."""
+    spans = []
+    for found in LINK.finditer(input_text):
+        link = _trimmed(found.group(0))
+        if link:
+            spans.append((found.start(), found.start() + len(link)))
+    return spans
 
 
 def links_in(input_text: str) -> list[str]:
-    """The links in the text, in the order written, with the marks a sentence puts after them left out."""
-    return [found.group(0).rstrip(TRAILING) for found in LINK.finditer(input_text)]
+    """The links in the text, in the order written."""
+    return [input_text[start:end] for start, end in link_spans(input_text)]
 
 
 def note_of(input_text: str) -> str:
-    """The text without its links, spaces collapsed: what a link item keeps as its note."""
-    return " ".join(LINK.sub(" ", input_text).split())
+    """The text without its links, everything else kept as written (line breaks, marks, spacing) but the space the
+    links leave at either end: what a link item keeps as its note (docs/02 section 2.2, "the rest as it is")."""
+    kept, at = [], 0
+    for start, end in link_spans(input_text):
+        kept.append(input_text[at:start])
+        at = end
+    kept.append(input_text[at:])
+    return "".join(kept).strip()
