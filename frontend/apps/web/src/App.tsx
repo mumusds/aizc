@@ -1,10 +1,13 @@
-import { type Locale, translate } from './i18n.ts';
+import { useText } from './I18nProvider.tsx';
+import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 
-export function App({ locale }: { locale: Locale }) {
+export function App() {
+  const text = useText();
   return (
     <main className="shell">
-      <h1 className="shell-title">{translate(locale, 'app.full_name')}</h1>
-      <p className="shell-tagline">{translate(locale, 'app.tagline')}</p>
+      <h1 className="shell-title">{text('app.full_name')}</h1>
+      <p className="shell-tagline">{text('app.tagline')}</p>
+      <LanguageSwitcher />
     </main>
   );
 }
