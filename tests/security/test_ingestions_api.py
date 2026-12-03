@@ -19,6 +19,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 
 from app import jobs, pipeline, worker
 from app.api import schemas
@@ -42,7 +43,28 @@ class Saver:
 
     def post(self, body: dict[str, Any], key: str | None = None) -> httpx.Response:
         headers = writes(self.csrf) | {"Idempotency-Key": key or str(uuid.uuid4())}
-        return self.page.post(PATH, content=json.dumps(body), headers=headers | {"Content-Type": "application/json"})
+        response = self.page.post(
+            PATH, content=json.dumps(body), headers=headers | {"Content-Type": "application/json"}
+        )
+        if response.status_code in (202, 409):  # what was accepted, or replayed against, is a request of the contract
+            self.request_ok(response.request)
+        return response
+
+    def request_ok(self, request: httpx.Request) -> None:
+        """The request as sent, against createIngestion's parameters and request body, formats checked (R3-10)."""
+        _, _, op = self.contract.operations["createIngestion"]
+        for parameter in op["parameters"]:
+            value = request.headers.get(parameter["name"])
+            assert value is not None or not parameter["required"], parameter["name"]
+            if value is not None:
+                self.contract.validator(parameter["schema"]).validate(value)
+        schema = op["requestBody"]["content"]["application/json"]["schema"]
+        validator = Draft202012Validator(
+            {"$ref": "urn:techvault:openapi" + schema["$ref"]},
+            registry=self.contract.registry,
+            format_checker=FormatChecker(),
+        )
+        validator.validate(json.loads(request.content))
 
     def save(self, text: str, key: str | None = None, **fields: Any) -> dict[str, Any]:
         response = self.post({"input_text": text, "source_kind": "manual", "client": "web", **fields}, key)
@@ -354,13 +376,13 @@ def test_the_first_job_run_again_makes_nothing_more(
 
 def test_a_cancelled_ingestion_makes_nothing_when_its_job_runs(saver: Saver, run_jobs: Callable[[], None]) -> None:
     """Cancelled before its first job ran (cancelIngestion is another task's; here the row says so): the job leaves
-    it as it is."""
+    it as it is, and the receipt shows it cancelled, its unfinished items too."""
     receipt = saver.save(REPO)
     with saver.db.admin() as su:
         su.execute("UPDATE ingestions SET state = 'cancelled' WHERE id = %s", (receipt["ingestion_id"],))
     run_jobs()
     status = saver.status(receipt["ingestion_id"])
-    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["queued"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled"])
     assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(0,)]
 
 
@@ -632,4 +654,115 @@ def test_the_body_limit_stops_reading_where_the_body_passes_2_mib() -> None:
     half = b"{" + b"x" * (REQUEST_BYTES_MAX // 2)  # not JSON, and never finished
     assert run(REQUEST_BYTES_MAX + 1, [half, half, half]) == (413, 0, [])
     assert run(None, [half, half, half, half]) == (413, 2, [])
-    assert run(None, [b"{}", b"  "]) == (202, 2, [b"{}", b"  "])
+    assert run(None, [b"{}", b"  "]) == (202, 2, [b"{}  "])  # the route gets the body as one message (R3-08)
+    many = [b"x"] * 10_000  # ten thousand one-byte chunks: one buffer, one message
+    assert run(None, [*many[:-1], b"{}"]) == (202, 10_000, [b"x" * 9_999 + b"{}"])
+
+
+def test_an_administrator_s_cancel_shows_and_a_retry_after_a_failure_makes_the_items(
+    saver: Saver, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    """The real paths (admin_job_action): a first job cancelled before it ran shows the ingestion and its items
+    cancelled, and nothing is made (R3-01); a first job that failed for good and is retried queues the items its
+    failure marked again, makes each once, and the receipt completes (R3-02)."""
+
+    def admin(job_id: str, action: str) -> None:
+        with saver.db.admin() as su:
+            su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+            su.execute("SELECT * FROM admin_job_action(%s, %s)", (job_id, action))
+
+    cancelled = saver.save(REPO, "to-cancel")
+    admin(cancelled["job_id"], "cancel")
+    run_jobs()
+    status = saver.status(cancelled["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled"])
+
+    failed = saver.save("重试 https://e.org/retry", "to-retry")
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+        assert claimed is not None and str(claimed.id) == failed["job_id"]
+        jobs.fail(engine, claimed, "handler_error", retryable=False)
+    finally:
+        engine.dispose()
+    assert saver.status(failed["ingestion_id"])["status"] == "failed"
+    admin(failed["job_id"], "retry")
+    run_jobs()
+    status = saver.status(failed["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "completed",
+        [("succeeded", [])],
+    )
+    assert saver.rows("SELECT count(*) FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [(1,)]
+
+
+def test_a_failure_recorded_while_the_lease_ran_out_is_rolled_back(saver: Saver, live_db: LiveDatabase) -> None:
+    """The type's record of a final failure is written first, then the lease is checked on the job's row: when the
+    record waited past the lease, nothing of it stays (R3-03)."""
+    receipt = saver.save(REPO)
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    try:
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST], lease=timedelta(seconds=1))
+        assert claimed is not None
+        outcome: list[BaseException | str] = []
+        with saver.db.admin() as holder:
+            holder.autocommit = False
+            holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (receipt["ingestion_id"],))
+
+            def fail() -> None:
+                try:
+                    outcome.append(jobs.fail(engine, claimed, "handler_error", retryable=False))
+                except jobs.LeaseLost as lost:
+                    outcome.append(lost)
+
+            thread = threading.Thread(target=fail)
+            thread.start()
+            time.sleep(1.5)  # the record waits on the ingestion's row while the lease runs out
+            holder.commit()
+        thread.join()
+    finally:
+        engine.dispose()
+    assert len(outcome) == 1 and isinstance(outcome[0], jobs.LeaseLost)
+    assert saver.status(receipt["ingestion_id"])["status"] == "accepted"
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [("running",)]
+
+
+def test_a_link_only_website_named_by_the_request_stays_a_bookmark(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    receipt = saver.save("https://e.org/post", options={"fetch_content": False}, hints={"type_hint": "website"})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows("SELECT type, subtype FROM resources WHERE id = %s", item["resource_id"]) == [
+        ("website", "bookmark")
+    ]
+
+
+def test_markdown_links_side_by_side_and_a_nested_group_s_repository(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    receipt = saver.save("[甲](https://a.example),[乙](https://b.example) git@gitlab.com:group/subgroup/repo.git")
+    run_jobs()
+    items = saver.status(receipt["ingestion_id"])["items"]
+    urls = [saver.rows("SELECT original_url FROM resources WHERE id = %s", i["resource_id"])[0][0] for i in items]
+    assert urls == ["https://a.example", "https://b.example", "https://gitlab.com/group/subgroup/repo"]
+    assert [i["resource_type"] for i in items] == ["website", "website", "project"]
+
+
+def test_a_link_in_another_script_is_saved_as_a_uri_the_search_gives_back(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    receipt = saver.save("https://例子.测试/中文手册?q=值")
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    uri = "https://xn--fsqu00a.xn--0zwm56d/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C?q=%E5%80%BC"
+    assert saver.rows("SELECT original_url FROM resources WHERE id = %s", item["resource_id"]) == [(uri,)]
+    for scope in ("all", "urls"):
+        query = {"query": "中文手册", "mode": "keyword", "scope": scope}
+        found = saver.page.post(SEARCH, json=query, headers=writes(saver.csrf)).json()["results"]
+        assert [h["original_url"] for h in found] == [uri], scope
+
+
+@pytest.mark.parametrize("url", ["https://example.org/%GG", "https://example.org:abc/item", "https://[not]/x"])
+def test_a_source_url_rfc_3986_refuses_is_refused(saver: Saver, url: str) -> None:
+    response = saver.post({"input_text": REPO, "source_kind": "manual", "source_url": url})
+    assert response.status_code == 422 and saver.counts() == (0, 0, 0)
+    assert response.json()["error"]["details"]["fields"] == ["body.source_url"]

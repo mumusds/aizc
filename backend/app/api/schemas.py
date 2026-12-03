@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from app import links
+
 Scope = Literal[
     "ingest:write",
     "resource:read",
@@ -481,12 +483,10 @@ class SearchResponse(Body):
 
 # ---------------------------------------------------------------- saving (createIngestion, getIngestion; R001)
 
-URI = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+")  # RFC 3986: a scheme, then no space or control
-
 
 def _absolute_uri(value: str | None) -> str | None:
-    """OpenAPI's format: uri, an absolute URI (RFC 3986): a scheme and the rest, nothing relative, no space (R2-08)."""
-    if value is not None and not URI.fullmatch(value):
+    """OpenAPI's format: uri, an absolute URI by RFC 3986's grammar (app.links.absolute_uri; R2-08, R3-09)."""
+    if value is not None and not links.absolute_uri(value):
         raise ValueError("an absolute URI is required")
     return value
 

@@ -118,23 +118,28 @@ class BodyLimit:
         if declared is not None and declared.isdigit() and int(declared) > REQUEST_BYTES_MAX:
             await self._refuse(scope, receive, send)
             return
-        messages: list[Message] = []
-        size = 0
+        body = bytearray()  # the body alone, within the limit, however many messages brought it (R3-08)
+        ended: Message | None = None  # a disconnect before the body was whole
         while True:
             message = await receive()
-            messages.append(message)
             if message["type"] != "http.request":
+                ended = message
                 break
-            size += len(message.get("body", b""))
-            if size > REQUEST_BYTES_MAX:
+            body += message.get("body", b"")
+            if len(body) > REQUEST_BYTES_MAX:
                 await self._refuse(scope, receive, send)
                 return
             if not message.get("more_body", False):
                 break
-        replay = iter(messages)
+        whole: Message = ended or {"type": "http.request", "body": bytes(body), "more_body": False}
+        handed = False
 
         async def replayed() -> Message:
-            return next(replay, None) or await receive()
+            nonlocal handed
+            if handed:
+                return await receive()
+            handed = True
+            return whole
 
         await self.app(scope, replayed, send)
 
@@ -162,8 +167,14 @@ def create_ingestion(
 
 # One statement, so the ingestion and its items come from one snapshot (F07). A first job that failed for good has
 # already marked them failed (app.pipeline), so what is stored is what is shown, after the job is cleaned away too.
+# A first job an administrator cancelled (admin_job_action, in the database) shows the ingestion and its unfinished
+# items cancelled while the job is there (R3-01); the retention cleanup, which no task has written yet, has to write
+# that end onto the ingestion before it removes the job.
 READ_STATUS = """
-    SELECT g.state,
+    SELECT CASE WHEN g.state IN ('accepted', 'processing')
+                 AND (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key)
+                     = 'cancelled'
+                THEN 'cancelled' ELSE g.state END AS state,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, r.type, i.error_code)
                                      ORDER BY i.ordinal)
                      FROM ingestion_items i
@@ -179,13 +190,17 @@ def get_ingestion(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
 ) -> schemas.IngestionStatus:
     """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too)."""
-    row = ctx.conn.execute(text(READ_STATUS), {"ws": ctx.principal.workspace_id, "id": ingestion_id}).one_or_none()
+    row = ctx.conn.execute(
+        text(READ_STATUS),
+        {"ws": ctx.principal.workspace_id, "id": ingestion_id, "job_key": first_job_key(ingestion_id)},
+    ).one_or_none()
     if row is None:
         raise ApiError("not_found")
+    cancelled = row.state == "cancelled"
     items = [
         schemas.IngestionItem(
             id=item_id,
-            status=state,
+            status="cancelled" if cancelled and state in ("queued", "processing") else state,
             resource_id=resource_id,
             warnings=list(warnings) + ([error_code] if error_code else []),  # an item's error code is its warning
             resource_type=resource_type,

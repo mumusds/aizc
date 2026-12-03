@@ -104,7 +104,10 @@ def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str
             kind = ("website", "bookmark")
         title, note, state = link, around, "partial"
     if hints.get("type_hint"):
-        kind = (hints["type_hint"], hints.get("subtype"))
+        # the type the request names; its subtype when it names one, else the one already found for that same type
+        # (a link-only save of a website stays a bookmark: R3-04)
+        named = hints["type_hint"]
+        kind = (named, hints.get("subtype") or (kind[1] if kind[0] == named else None))
     # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
     extra = hints.get("note") or ""
     note = "\n\n".join(part for part in (note, extra) if part)
@@ -118,6 +121,25 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         text("SELECT raw_payload, state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
         {"ws": ws, "id": ingestion},
     ).one_or_none()
+    if head is not None and head.state == "failed":
+        # An administrator retried the first job after it failed for good (admin_job_action): the items its failure
+        # marked (its error code, not ITEM_FAILED, and no resource yet) are queued again, and the ingestion with them
+        # (R3-02). Items whose own data failed stay failed.
+        w.execute(
+            text(
+                """UPDATE ingestion_items SET state = 'queued', error_code = NULL
+                   WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'failed' AND resource_id IS NULL
+                     AND error_code IS DISTINCT FROM :item_failed"""
+            ),
+            {"ws": ws, "id": ingestion, "item_failed": ITEM_FAILED},
+        )
+        head = w.execute(
+            text(
+                """UPDATE ingestions SET state = 'processing' WHERE workspace_id = :ws AND id = :id
+                   RETURNING raw_payload, state"""
+            ),
+            {"ws": ws, "id": ingestion},
+        ).one()
     if head is None or head.state not in ("accepted", "processing"):
         return  # gone, cancelled, or done already: a repeat changes nothing
     raw: Mapping[str, Any] = head.raw_payload

@@ -485,10 +485,19 @@ def fail(
         "wait": backoff(job.attempt),
         "code": _code(error_code),
     }
+    declared = _TYPES.get(job.type)
+    if not again and declared is not None and declared.when_failed is not None:
+        # The type's record of the end first, then the job row's lock and the lease checked on the database's time,
+        # as complete and block write back: a lease lost while the record waited rolls it all back (R3-03).
+        when_failed = declared.when_failed
+        with _scoped(engine, job) as conn:
+            _write_then(conn, job, lambda w: when_failed(w, job.workspace_id, job.payload, params["code"]))
+            state: str = _transition(conn, FAIL, params)
+            if before_commit is not None:
+                before_commit()
+        return state
     with _holding(engine, job) as conn:
-        state: str = _transition(conn, FAIL, params)
-        if state == "failed":
-            _when_failed(conn, job.type, job.workspace_id, job.payload, params["code"])
+        state = _transition(conn, FAIL, params)
         if before_commit is not None:
             before_commit()
     return state

@@ -85,6 +85,12 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
         ("请存\u201chttps://github.com/o/r\u201d吧", ["https://github.com/o/r"], "请存\u201c\u201d吧"),  # curly quotes
         ("    缩进\nhttps://e.org", ["https://e.org"], "    缩进"),  # the line break before a closing link goes
         ("段落\n\nhttps://e.org", ["https://e.org"], "段落\n"),  # only that one: the blank line above stays
+        (
+            "[甲](https://a.example),[乙](https://b.example)",
+            ["https://a.example", "https://b.example"],
+            "[甲](),[乙]()",
+        ),
+        ("git@gitlab.com:g/sub/repo.git x", ["git@gitlab.com:g/sub/repo.git"], "x"),
         ("https://e.org\n  第二行\n", ["https://e.org"], "  第二行\n"),  # the one after an opening link, only it
     ],
 )
@@ -114,4 +120,47 @@ def test_trimming_a_long_run_of_closers_takes_linear_time() -> None:
     link = "https://e.org/a" + ")" * 200_000
     started = time.perf_counter()
     assert links.links_in(link) == ["https://e.org/a"]
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize(
+    ("value", "uri"),
+    [
+        ("https://e.org/a?b=1#c", True),
+        ("mailto:a@b.org", True),
+        ("urn:isbn:0451450523", True),
+        ("https://[2001:db8::1]:443/x", True),
+        ("https://[v1.fe80::a+en1]/x", True),
+        ("https://example.org/%GG", False),
+        ("https://example.org:abc/item", False),
+        ("https://[not]/x", False),
+        ("https://e.org/x#a#b", False),
+        ("https://e.org/a b", False),
+        ("/relative", False),
+        ("1http://e.org", False),
+    ],
+)
+def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) -> None:
+    assert links.absolute_uri(value) is uri
+
+
+@pytest.mark.parametrize(
+    ("link", "opened"),
+    [
+        (
+            "https://例子.测试/中文手册?q=值#片",
+            "https://xn--fsqu00a.xn--0zwm56d/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C?q=%E5%80%BC#%E7%89%87",
+        ),
+        ("https://e.org/%E4%B8%AD/中", "https://e.org/%E4%B8%AD/%E4%B8%AD"),  # escapes already there are kept
+        ("git@gitlab.com:g/sub/repo.git", "https://gitlab.com/g/sub/repo"),
+    ],
+)
+def test_a_link_in_another_script_opens_as_a_uri(link: str, opened: str) -> None:
+    assert links.openable(link) == opened
+
+
+def test_a_note_with_a_long_run_of_spaces_before_a_closing_link_is_trimmed_in_linear_time() -> None:
+    text = "开头" + " " * 200_000 + "正文 https://e.org"
+    started = time.perf_counter()
+    assert links.note_of(text) == "开头" + " " * 200_000 + "正文"
     assert time.perf_counter() - started < 1.0
