@@ -10,7 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
-import type { IngestionItem, IngestionStatus } from './ingest.ts';
+import { firstLine, type IngestionItem, type IngestionStatus } from './ingest.ts';
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
@@ -1148,6 +1148,88 @@ test('a draft of spaces and line breaks is a draft: a refused input does not ove
   await settle();
   assert.equal(page.field.value, '    \n');
   assert.ok(page.button(zh['receipt.restore'])?.disabled);
+});
+
+test('back on the home page after another tab signed in as someone else, nothing of the first account shows', async (t) => {
+  let other = false;
+  const me = lin();
+  const page = await home(t, {
+    users: [me],
+    post: () => json(503, { error: { code: 'unavailable' } }),
+    me: () => (other ? { ...lin(), username: 'wang' } : me),
+  });
+  await page.type('https://e.org/甲的收藏');
+  await page.enter();
+  await page.type('甲的私人草稿');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  assert.equal(page.bar()?.value, '甲的私人草稿', 'still this session: all back');
+  assert.ok(page.container.textContent?.includes('甲的收藏'));
+  await act(async () => navigate('/settings'));
+  await settle();
+  other = true; // another tab signs in as wang: this page is not told
+  await act(async () => navigate('/'));
+  await settle();
+  assert.ok(!page.container.textContent?.includes('甲的'), 'neither the draft nor the receipt');
+  assert.equal(page.bar()?.value ?? '', '');
+});
+
+test('the same user signed in again before the next read: the following goes on at once in the new session', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : json(202, RECEIPT),
+    statuses: [
+      status('processing', [item({ status: 'processing' })]),
+      status('completed', [item({ status: 'succeeded' })]),
+    ],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0); // read once; the next one is a second away
+  await page.type('https://e.org/ends');
+  await page.enter();
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.rows().find((r) => r.title === 'https://github.com/xxx/xxx')?.meta, zh['receipt.done']);
+});
+
+test('a 202 that comes after the session ended is followed only once the same user is back', async (t) => {
+  const me = lin();
+  let late: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : new Promise<Response>((resolve) => (late = resolve)),
+    statuses: [status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type('https://github.com/xxx/xxx');
+  await page.enter(); // on its way
+  await page.type('https://e.org/ends');
+  await page.enter(); // the session ends
+  await act(async () => late(json(202, RECEIPT)));
+  await settle();
+  await page.wait(5000);
+  assert.equal(page.gets.length, 0, 'nothing read on the sign-in page');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.gets.length, 1);
+});
+
+test('the title of a row is the first line that is not blank, read only that far', () => {
+  assert.equal(firstLine('\n  \r\n  第一行 \r\n第二行'), '第一行');
+  assert.equal(firstLine(' \n\t'), '');
+  const long = `第一行\n${'x'.repeat(2 * 1024 * 1024)}`;
+  const started = performance.now();
+  for (let i = 0; i < 12; i += 1) firstLine(long);
+  assert.ok(performance.now() - started < 16, 'twelve drafts of 2 MiB within a frame');
 });
 
 test('with attachments Enter sends nothing and the bar says why, keeping the text', async (t) => {
