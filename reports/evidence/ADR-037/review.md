@@ -2,7 +2,7 @@
 
 审核者 Codex（只读）。改合同（`contracts/openapi.yaml`、`contracts/i18n`），审核强度 xhigh，由人合并；规则见 `.claude/skills/codex-review/SKILL.md`。
 
-分支 `agent/t001-receipt-adr`，从 `origin/main`（`5537c79`）拉出，审核范围是它之后的改动：`IngestionItem` 的 `title` 与 `resource_subtype`，两份目录各 10 个回执的键，ADR 正文与变更记录。编号跳过了还在 PR 里的 ADR-032 到 ADR-036（PR #35、#40、#43、#45、#48）。
+分支 `agent/t001-receipt-adr`，从 `origin/main`（`5537c79`）拉出，审核范围是它之后的改动：`IngestionItem` 的 `title` 与 `resource_subtype`（以及 `resource_type` 放宽的含义与 `allOf` 的条件），两份目录各 12 个回执的键与 1 个命令栏提示的键，ADR 正文、变更记录与 docs/07 第 7 节的一句。编号跳过了还在 PR 里的 ADR-032 到 ADR-036（PR #35、#40、#43、#45、#48）。
 
 ## 验证
 

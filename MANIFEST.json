@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T12:42:24Z",
+  "created_at": "2026-12-03T12:54:53Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14417999,
+  "total_bytes": 14418973,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 13906,
-      "sha256": "f6c3d3d160cdae0d908182dc2d83a175c6aa534f6981cb4427a2bd12287c7770"
+      "bytes": 13950,
+      "sha256": "3d4f5e1aa19e565193635075db1034a26501492c290e280c672dc32c791d716d"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 13686,
-      "sha256": "5e5995011210213ece8b72fa5cff4d03d66bedf7838a0451af1f8ac3d3353f6d"
+      "bytes": 13726,
+      "sha256": "cfc9e1241a3acd91e526d4f0991f2596bba159d75a4ab6f7b59de8d8840e1bbd"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 137740,
-      "sha256": "82d1bb6b032ac9574a0f4ed8a4ab10e4ba44578b7e081c776f2da3b122907667"
+      "bytes": 138510,
+      "sha256": "61ac3c207fce30d7269af7c0fed24f0da63324e6946f672ea31aac749458078f"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 19421,
-      "sha256": "775763c9f0e3d79d26929fc03543c48ae4c506345415c298a72cea1a2ea0ea5f"
+      "bytes": 19541,
+      "sha256": "f02e752ab67fb8830d6ef68a9a43d37fafb4844ab32cad42e54d834704edf6e2"
     },
     {
       "path": "docs/30_SOURCES.md",
