@@ -391,6 +391,29 @@ test('two first tries refused for their session both wait; a retry refused so wa
   assert.equal(page.container.querySelectorAll('.receipts button.linkish:not([disabled])').length, 1, 'only Clear');
 });
 
+test('a retry that meets an ended session stays unknown: back after signing in, its draft to put back, not retried', async (t) => {
+  const me = lin();
+  const page = await home(t, {
+    post: (_, n) =>
+      n === 1 ? json(500, { error: { code: 'internal_error' } }) : json(401, { error: { code: 'not_authenticated' } }),
+    users: [me, me],
+  });
+  await page.type('https://e.org/a');
+  await page.enter();
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.posts.length, 2);
+  assert.equal(page.bar(), null, 'the sign-in page');
+  await page.signIn();
+  assert.deepEqual(
+    page.rows().map((r) => r.sub),
+    [zh['receipt.unknown']],
+  );
+  assert.equal(page.bar()?.value, '', 'an unknown draft is not put back by itself: Enter would save it again');
+  assert.equal(page.button(zh['error.retry']), null);
+  assert.ok(page.button(zh['receipt.restore']));
+});
+
 test('an unknown outcome keeps the input in the receipt and retries it with the same key and body', async (t) => {
   const page = await home(t, {
     post: (_, n) => (n === 1 ? json(500, { error: { code: 'internal_error' } }) : json(202, RECEIPT)),

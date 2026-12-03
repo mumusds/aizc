@@ -177,8 +177,7 @@ export function useReceipts(owner: string, putBack: (draft: Draft) => boolean): 
         reads.current.set(id, read);
         call<IngestionStatus>('GET', `/ingestions/${ingestion}`, undefined, { signal: read.signal }).then(
           (status) => {
-            reads.current.delete(id);
-            if (read.signal.aborted || !going()) return;
+            reads.current.delete(id); // a late answer for a receipt cleared meanwhile changes nothing: it is gone
             update(id, () => ({ status }));
             if (!ENDED.has(status.status)) again();
           },
