@@ -310,6 +310,11 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/acme/one/issues/7", "https://github.com/acme/one"),  # a page of the repository
         ("https://github.com/acme/one/settings-of-mine", "https://github.com/acme/one/settings-of-mine"),
         ("https://github.com/Acme/One.GIT", "https://github.com/acme/one"),
+        ("https://github.com/acme/.GIT", "https://github.com/acme/.GIT"),  # no name left: not a repository
+        ("https://github.com/acme/..git", "https://github.com/acme/..git"),  # a dot segment left
+        ("https://github.com/acme/DEMO.GIT.GIT", "https://github.com/acme/DEMO.GIT.GIT"),  # .git once only
+        ("https://github.com:80/acme/one/issues/1", "https://github.com:80/acme/one/issues/1"),  # another port
+        ("https://github.com:443/acme/one", "https://github.com/acme/one"),
         ("https://github.com/acme/one#readme", "https://github.com/acme/one#readme"),  # a fragment: its own
         ("https://github.com/codespaces/new#a", "https://github.com/codespaces/new#a"),  # GitHub's own page
         ("https://github.com/Codespaces/New", "https://github.com/Codespaces/New"),  # not lower-cased as a repository
@@ -564,6 +569,8 @@ def test_a_note_of_another_type_on_inherit_keeps_the_merged_resource_private(
         ("https://example.org/f?sig=sample&part[]=1", "https://example.org/f?sig=sample&part%5B%5D=1"),  # signed
         ("https://github.com/codespaces/new#a", "https://github.com/codespaces/new#b"),
         ("https://github.com/acme/one", "https://github.com/acme/one/find/main"),  # a page not known as its own
+        ("https://github.com/acme/", "https://github.com/acme/.GIT"),  # a user's page and no repository
+        ("https://github.com/acme/one", "https://github.com:80/acme/one/issues/1"),
         ("https://a.example.org/doc", "https://a\u2024example.org/doc"),
     ],
 )
@@ -645,10 +652,13 @@ def test_a_save_takes_the_resources_there_already_in_the_order_a_model_call_does
     engine = create_db_engine(live_db.app_url, pool_size=2)
     failures: list[BaseException] = []
 
+    pids: dict[str, int] = {}
+
     def save() -> None:
         try:
             with engine.begin() as conn:
                 set_context(conn, workspace_id=ws, user_id=page.account.user_id)
+                pids["save"] = conn.execute(sql("SELECT pg_backend_pid()")).scalar_one()
                 pipeline._make(jobs.Writes(conn), ws, saving)
         except BaseException as error:  # handed to the test's own thread, which fails with it
             failures.append(error)
@@ -658,16 +668,20 @@ def test_a_save_takes_the_resources_there_already_in_the_order_a_model_call_does
         with engine.begin() as call, page.db.admin() as watcher:
             set_context(call, workspace_id=ws, user_id=page.account.user_id)
             call.execute(sql("SET LOCAL lock_timeout = '10s'"))
+            pids["call"] = call.execute(sql("SELECT pg_backend_pid()")).scalar_one()
             take = "SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR SHARE"
             call.execute(sql(take), {"ws": ws, "id": low})
             thread.start()
-            for _ in range(200):  # till the save waits for a resource's row
-                waiting = watcher.execute(
-                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE %s",
-                    ("%FOR UPDATE%",),
-                ).fetchone()
-                if waiting and waiting[0]:
-                    break
+
+            def blocked() -> bool:  # this save waits for this call, and for nothing else
+                if "save" not in pids:
+                    return False
+                found = watcher.execute("SELECT pg_blocking_pids(%s)", (pids["save"],)).fetchone()
+                return bool(found and found[0] == [pids["call"]])
+
+            deadline = time.monotonic() + 10
+            while not blocked():
+                assert time.monotonic() < deadline, "the save never waited for the call"
                 time.sleep(0.02)
             call.execute(sql(take), {"ws": ws, "id": high})  # a deadlock here, or in the save, if the orders differ
         thread.join(30)

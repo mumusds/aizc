@@ -130,13 +130,17 @@ def title_of(input_text: str, link: str | None) -> str:
     return _title((link if link is not None else _first_line(input_text)) or "…")
 
 
-def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
-    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
-    worked out once for the ingestion."""
-    hints = raw.get("hints") or {}
+def notes_of(raw: Mapping[str, Any], around: str) -> tuple[str, str]:
+    """The note of a link's item and of a text's, once for the ingestion (every item shares the one string, however
+    many items there are): the text around the links as it was written, then the request's own note, whole; neither is
+    cut (F05)."""
+    note = (raw.get("hints") or {}).get("note") or ""
+    return "\n\n".join(part for part in (around, note) if part), note
+
+
+def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, Any]:
+    """The resource an item makes: type, subtype, title, link, note (notes_of), state."""
     kind = kind_of(raw, link)
-    # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
-    note = "\n\n".join(part for part in (around if link is not None else "", hints.get("note") or "") if part)
     url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
     return {"type": kind[0], "subtype": kind[1], "title": title_of(str(raw.get("input_text") or ""), link), "url": url,
             "note": note, "state": "ready" if link is None else "partial"}  # fmt: skip
@@ -176,7 +180,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         ),
         {"ws": ws, "id": ingestion},
     ).all()
-    around = links.note_of(str(raw.get("input_text") or ""))  # once for every item (R2-03)
+    linked, unlinked = notes_of(raw, links.note_of(str(raw.get("input_text") or "")))  # once for every item (R2-03)
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
@@ -186,7 +190,8 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     # other reader of several resources takes them in (app.ai.egress); tags come after every item. The receipt keeps
     # the order written (ordinal).
     for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
-        found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, around, known[item.id], digests[item.id])
+        note = linked if item.input_url is not None else unlinked
+        found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])
         if isinstance(found, UUID):
             made.append(found)
         elif found is not None:
@@ -238,7 +243,7 @@ def _claim(
     raw: Mapping[str, Any],
     capture: str,
     item: Any,
-    around: str,
+    note: str,
     known: str | None,
     digest: str | None,
 ) -> UUID | tuple[UUID, dict[str, Any]]:
@@ -248,7 +253,7 @@ def _claim(
     resource the link has and what this save brings to it (_join). A hash another link's alias holds is no merge but
     an error (docs/06 section 8): the item fails."""
     options = raw.get("options") or {}
-    made = _resource(raw, item.input_url, around)
+    made = _resource(raw, item.input_url, note)
     w.execute(text("SAVEPOINT made"))
     resource: UUID = w.execute(
         text(
@@ -414,11 +419,17 @@ def _identity(link: str) -> str | None:
 
 
 def _repository(url: str, segments: list[str]) -> str | None:
-    """owner/name of the GitHub repository a link is, lower-cased and without .git; None if it is no repository's."""
+    """owner/name of the GitHub repository a link is, lower-cased, one .git dropped; None if it is no repository's or
+    the name is not plainly one (empty, a dot segment, or .git again: the link is then known by itself, and the
+    identity stays what it is when worked out again)."""
     if any(DOT_SEGMENT.fullmatch(segment) for segment in segments) or segments[0].lower() in GITHUB_SITE:
         return None
-    repository = links.github_candidate(url)
-    return None if repository is None else repository.removesuffix(".git")
+    if links.github_candidate(url) is None or urlsplit(url).port is not None:  # another port: no evidence of the same
+        return None
+    owner, name = segments[0].lower(), segments[1].lower().removesuffix(".git")
+    if name in ("", ".", "..") or name.endswith(".git") or not links.REPO.fullmatch(name):
+        return None
+    return f"{owner}/{name}"
 
 
 def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
