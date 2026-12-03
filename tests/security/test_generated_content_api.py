@@ -8,6 +8,7 @@ import base64
 import functools
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -313,6 +314,34 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
     assert (item["resource_type"], item["title"]) == ("article", TITLE)  # the resource's own, read without it
 
 
+def test_a_status_read_once_the_article_is_made_reads_no_part_of_its_payload(
+    saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None]
+) -> None:
+    """The payload (here 1.3 million characters of Markdown, stored out of line) is read for the receipt only while
+    the article is not made: the buffers a status read touches, browser session or token, show it."""
+    body = article()
+    body["generated_content"]["markdown"] = base64.b64encode(os.urandom(1_000_000)).decode()
+    receipt = accepted(saver, saver.post(body))
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+
+    def buffers(titles: bool) -> int:
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+            plan = conn.execute(
+                sql("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + READ_STATUS),
+                {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": titles},
+            ).scalar_one()
+        top = plan[0]["Plan"]
+        return int(top["Shared Hit Blocks"]) + int(top["Shared Read Blocks"])
+
+    try:
+        assert min(buffers(True), buffers(False)) > 300  # unmade: the payload is read (hints, options, the title)
+        run_jobs()
+        assert max(buffers(True), buffers(False)) < 50  # made: the resource's own type and title only
+    finally:
+        engine.dispose()
+
+
 def test_generated_content_is_never_merged_with_another_save(saver: Saver, run_jobs: Callable[[], None]) -> None:
     """No link, no identity (T011 does not apply): the same article saved twice is two resources."""
     receipts = [accepted(saver, saver.post(article())) for _ in range(2)]
@@ -561,16 +590,24 @@ def test_the_worker_takes_the_sources_in_their_ids_order(saver: Saver, live_db: 
     Whatever order the database reads them in: here a sequential scan, which meets the higher id first (written
     first), so only the worker's own ordering puts the lower first."""
     low, high = sorted((uuid.uuid4(), uuid.uuid4()))
-    for resource in (high, low):
-        saver.rows(
-            """INSERT INTO resources(id, workspace_id, type, title, source_kind)
-               VALUES (%s, %s, 'article', '来源', 'manual') RETURNING id""",
-            resource,
-            saver.account.workspace_id,
-        )
+    ws = saver.account.workspace_id
+    saver.rows(
+        """INSERT INTO resources(id, workspace_id, type, title, source_kind)
+           VALUES (%s, %s, 'article', '来源', 'manual'), (%s, %s, 'article', '来源', 'manual') RETURNING id""",
+        high,
+        ws,
+        low,
+        ws,
+    )
     receipt = accepted(saver, saver.post(article(str(high), str(low))))
     scans = "-c enable_indexscan=off -c enable_bitmapscan=off -c enable_indexonlyscan=off"
     engine = create_db_engine(live_db.app_url, pool_size=2, connect_args={"options": scans})
+    with engine.begin() as conn:  # the precondition: read without an order, the higher id comes first
+        set_context(conn, workspace_id=ws, user_id=saver.account.user_id)
+        unordered = conn.execute(
+            sql("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids)"), {"ws": ws, "ids": [low, high]}
+        ).scalars()
+        assert list(unordered) == [high, low]
 
     def run() -> None:
         while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):

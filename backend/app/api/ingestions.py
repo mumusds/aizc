@@ -251,11 +251,12 @@ READ_STATUS = """
                    'generated_content', CASE WHEN g.raw_payload ? 'generated_content' THEN
                        jsonb_build_object('title', g.raw_payload #> '{generated_content,title}')
                    END) END AS asked,
-           CASE WHEN :titles AND NOT g.raw_payload ? 'generated_content'
-                     AND EXISTS (SELECT 1 FROM ingestion_items t
-                                 WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
-                                   AND t.resource_id IS NULL AND t.input_url IS NULL)
-                THEN g.raw_payload->>'input_text' END AS input_text,
+           CASE WHEN NOT (:titles AND EXISTS (SELECT 1 FROM ingestion_items t
+                                              WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
+                                                AND t.resource_id IS NULL AND t.input_url IS NULL))
+                     THEN NULL
+                WHEN g.raw_payload ? 'generated_content' THEN NULL  -- CASE goes in order: only then the payload
+                ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
                                                       i.input_url, r.type, r.subtype, r.title)
                                      ORDER BY i.ordinal)
