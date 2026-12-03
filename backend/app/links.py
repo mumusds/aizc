@@ -167,8 +167,9 @@ def _target_end(text: str, scan_from: int) -> tuple[int | None, int]:
     return None, len(text)
 
 
-def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int]:
-    """Where the link that starts at `start` ends, and from where a Markdown target may be read again. Scanned forward
+def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int, bool]:
+    """Where the link that starts at `start` ends, from where a Markdown target may be read again, and whether the link
+    is a Markdown link's label (whose target, closed right after it, is the link instead: R8-01). Scanned forward
     once from `scan_from` (after its scheme), so the whole text takes time in proportion to its length however its
     links sit (R4-04):
     - marked out, it ends where its marks say, whatever it holds in between, sentence marks of another script too
@@ -183,12 +184,12 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
     if start >= max(2, plain_from) and text[start - 2 : start] == "](":
         close, stopped = _target_end(text, scan_from)
         if close is not None:
-            return close, plain_from
+            return close, plain_from, False
         plain_from = stopped  # each stretch is looked through for a target's end once
     elif start and text[start - 1] == "<":
         stop = HARD_STOP.search(text, scan_from)
         if stop is not None and stop.group() == ">":
-            return stop.start(), plain_from
+            return stop.start(), plain_from, False
     opener = text[start - 1] if start else ""
     closing = QUOTES.get(opener)
     depth, end = 0, scan_from
@@ -217,8 +218,13 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
                 break
             depth -= 1
         end += 1
-    if opener == "[" and text.startswith("](", end):
-        return end, plain_from  # a Markdown link's label, whole: its marks are its own, not a sentence's (F1)
+    if opener == "[" and text.startswith("](", end) and end + 2 >= plain_from:
+        # a Markdown link's label, whole (its marks are its own, not a sentence's), when its target closes; left
+        # open, the label is plain text and its link is trimmed as any (closing check F1, re-check F1)
+        close, stopped = _target_end(text, end + 2)
+        if close is not None:
+            return end, plain_from, True
+        plain_from = stopped
     count = {c: text.count(c, start, end) for c in "()[]{}"}
     while end > start:
         last = text[end - 1]
@@ -227,7 +233,7 @@ def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, i
         elif last not in TRAILING:
             break
         end -= 1
-    return end, plain_from
+    return end, plain_from, False
 
 
 def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int]]:
@@ -240,8 +246,8 @@ def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int
             path = SCP_PATH.match(input_text, found.end())
             end = path.end() if path else found.start()
         else:
-            end, plain_from = _end(input_text, found.start(), found.end(), plain_from)
-            if found.start() and input_text[found.start() - 1] == "[" and input_text.startswith("](", end):
+            end, plain_from, label = _end(input_text, found.start(), found.end(), plain_from)
+            if label:
                 at = max(end, found.end())  # a Markdown link's label that is a link: its target is the link (R8-01)
                 continue
         if end > found.end():  # something after the scheme (or git@host:)

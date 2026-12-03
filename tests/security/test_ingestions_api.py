@@ -1043,3 +1043,45 @@ def test_a_last_lease_whose_job_is_held_is_left_to_the_next_round_and_its_record
     finally:
         engine.dispose()
     assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"
+
+
+def test_a_first_job_s_failure_takes_the_ingestion_s_row_before_its_items(saver: Saver, live_db: LiveDatabase) -> None:
+    """The record of a final failure locks the ingestion's row first, then its items, as the job's own write does:
+    while it waits for the row another transaction holds, the items are free (re-check F3)."""
+    receipt = saver.save(REPO)
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    outcome: list[object] = []
+    try:
+        claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+        assert claimed is not None
+        with saver.db.admin() as holder:
+            holder.autocommit = False
+            holder.execute("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", (receipt["ingestion_id"],))
+            pid = holder.execute("SELECT pg_backend_pid()").fetchone()
+            assert pid is not None
+
+            def fail() -> None:
+                outcome.append(jobs.fail(engine, claimed, "handler_error", retryable=False))
+
+            thread = threading.Thread(target=fail)
+            thread.start()
+            with saver.db.admin() as watch:
+                for _ in range(500):
+                    waiting = watch.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (pid[0],)
+                    ).fetchone()
+                    if waiting and waiting[0] > 0:
+                        break
+                    time.sleep(0.02)
+                else:
+                    pytest.fail("the failure's record never waited for the ingestion's row")
+            # the items are not held by the waiting record: taken at once, or this raises
+            holder.execute(
+                "SELECT 1 FROM ingestion_items WHERE ingestion_id = %s FOR UPDATE NOWAIT", (receipt["ingestion_id"],)
+            )
+            holder.rollback()
+        thread.join(20)
+    finally:
+        engine.dispose()
+    assert outcome == ["failed"]
+    assert saver.status(receipt["ingestion_id"])["status"] == "failed"

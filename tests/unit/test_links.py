@@ -144,6 +144,7 @@ def test_what_is_no_credential_free_http_url_is_refused(url: str) -> None:
             ["https://example.org/Yahoo!"],
             "[https://example.org/Yahoo!]()",
         ),
+        ("[https://example.org.](待补", ["https://example.org"], "[.](待补"),  # target left open: plain
         ("见 [链接 https://a.com] 好", ["https://a.com"], "见 [链接 ] 好"),
         ("[http://[::1]/x] y", ["http://[::1]/x"], "[] y"),  # a bracket it opens itself stays
     ],
@@ -271,6 +272,7 @@ def test_a_link_is_classified_by_the_host_it_is_saved_with(url: str, kind: str) 
         ("https://a\u3002" + "b" * 1000 + "\u3002") * 500,  # long labels after ideographic full stops
         "https://" + "a\u3002" * 200_000 + "a/x",  # one host of 200,000 labels that goes on (R7-02)
         '](https://a "' * 50_000,  # titles left open
+        "[https://a](" * 50_000,  # labels whose targets are left open (re-check F1)
         """](https://a "](https://b '""" * 25_000,
     ],
 )

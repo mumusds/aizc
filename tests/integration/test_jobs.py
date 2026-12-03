@@ -1050,7 +1050,11 @@ def test_reaping_leaves_a_held_row_to_the_next_round_but_raises_any_other_databa
         job_id = jobs.enqueue(conn, workspace, "test_hook_error", {}, dedupe_key=uuid.uuid4().hex, max_attempts=1)
     job = taken_as(engine, workspace, ["test_hook_error"])
     expire(live_db, job.id)
-    with pytest.raises(OperationalError) as raised:
-        jobs.reap(engine, workspace)
-    assert getattr(raised.value.orig, "sqlstate", None) == "57014"  # query_canceled
-    assert row(live_db, job_id)["state"] == "running"
+    try:
+        with pytest.raises(OperationalError) as raised:
+            jobs.reap(engine, workspace)
+        assert getattr(raised.value.orig, "sqlstate", None) == "57014"  # query_canceled
+        assert row(live_db, job_id)["state"] == "running"
+    finally:  # no other test's reaping should meet it (re-check F2)
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = %s", (job_id,))
