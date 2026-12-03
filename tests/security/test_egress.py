@@ -135,8 +135,11 @@ def refused(engine: Engine, config: AppConfig, made: Call) -> str:
 
 
 def runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
-    """Each run's state and outcome; the model it names (ADR-036 point 7) is left out, see models()."""
-    return [(state, {k: v for k, v in result.items() if k != "model"}) for state, result in _runs(live_db, account)]
+    """Each run's state and outcome; what it records of the model (ADR-036: its identity, see models(), and whether
+    its cost ceiling is unknown) is left out."""
+    recorded = ("model", "ceiling_unknown")
+    rows = _runs(live_db, account)
+    return [(state, {k: v for k, v in result.items() if k not in recorded}) for state, result in rows]
 
 
 def models(live_db: LiveDatabase, account: Account) -> list[Any]:
@@ -1049,7 +1052,8 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhi
     assert deleted == [True] and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result - 'model', resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown', resource_id FROM ai_runs WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
@@ -1315,7 +1319,8 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result - 'model', resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown', resource_id FROM ai_runs WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
 
@@ -1397,6 +1402,8 @@ def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cos
         remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
     ]  # fmt: skip
     assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]
+    # ADR-036: a remote run's ceiling is unknown until T029 works it out; the refusal wrote nothing and costs 0
+    assert [result.get("ceiling_unknown") for _, result in _runs(live_db, account)] == [None, True, True]
 
 
 def test_an_address_the_settings_would_not_take_gets_nothing(

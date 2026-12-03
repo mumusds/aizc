@@ -234,7 +234,13 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             "state": "failed" if reason else "running",
             # ADR-036 point 7: the run names the model it used itself, so it stays true whatever later becomes of
             # the entry; ending the run adds to this, never replaces it.
-            "result": json.dumps({"model": _identity(entry)} | ({"error": reason} if reason else {})),
+            # A remote call's cost ceiling is not worked out before T029 (it needs prices), so it is unknown: a day
+            # with such a run, its cost still unknown, stops a budget set later that day (ADR-036, spend_unknown).
+            "result": json.dumps(
+                {"model": _identity(entry)}
+                | ({"ceiling_unknown": True} if entry.location == "remote" else {})
+                | ({"error": reason} if reason else {})
+            ),
             # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
             # refusal, which writes nothing; a remote call's cost stays unknown (null) until T029 reads replies.
             "actual": 0 if reason or entry.location != "remote" else None,
