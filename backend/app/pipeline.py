@@ -395,11 +395,11 @@ def identity(link: str) -> str | None:
 def _identity(link: str) -> str | None:
     if any(ord(c) < 32 or ord(c) == 127 for c in link):
         return None  # canonical_url refuses these as written (openable would escape them)
-    if links.SCP.fullmatch(link):
-        url = links.openable(link)
-        path = urlsplit(url).path.strip("/").split("/")
-        repository = _repository(url, path)
-        return f"https://github.com/{repository}" if repository is not None and len(path) == 2 else None
+    scp = links.SCP.fullmatch(link)
+    if scp is not None:  # git's SCP form: the path as written (links.SCP keeps one .git out of its group)
+        segments = link.split(":", 1)[1].split("/")
+        repository = _repository(scp.group(1).lower(), None, segments) if len(segments) == 2 else None
+        return None if repository is None else f"https://github.com/{repository}"
     raw, opened = urlsplit(link), urlsplit(links.openable(link))
     host = (opened.hostname or "").rstrip(".")
     url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
@@ -412,21 +412,24 @@ def _identity(link: str) -> str | None:
         and not parts.fragment
         and (len(segments) == 2 or (len(segments) > 2 and segments[2] in REPO_PAGES))
     ):
-        repository = _repository(url, segments)
+        repository = _repository(parts.hostname, parts.port, segments)
         if repository is not None:
             return f"https://github.com/{repository}"
     return url
 
 
-def _repository(url: str, segments: list[str]) -> str | None:
-    """owner/name of the GitHub repository a link is, lower-cased, one .git dropped; None if it is no repository's or
-    the name is not plainly one (empty, a dot segment, or .git again: the link is then known by itself, and the
-    identity stays what it is when worked out again)."""
-    if any(DOT_SEGMENT.fullmatch(segment) for segment in segments) or segments[0].lower() in GITHUB_SITE:
+def _repository(host: str | None, port: int | None, segments: list[str]) -> str | None:
+    """owner/name of the GitHub repository a link's host, port and path segments (as written) are, lower-cased, one
+    .git dropped, each checked once that is done; None if it is no repository's: another host or a port (no evidence
+    of the same), a dot segment, GitHub's own namespace, or a name not plainly one (empty, a dot segment, .git again:
+    the link is then known by itself, and the identity stays what it is when worked out again)."""
+    if host != "github.com" or port is not None or len(segments) < 2:
         return None
-    if links.github_candidate(url) is None or urlsplit(url).port is not None:  # another port: no evidence of the same
+    if any(DOT_SEGMENT.fullmatch(segment) for segment in segments):
         return None
     owner, name = segments[0].lower(), segments[1].lower().removesuffix(".git")
+    if owner in links.GITHUB_RESERVED or owner in GITHUB_SITE or not links.OWNER.fullmatch(owner):
+        return None
     if name in ("", ".", "..") or name.endswith(".git") or not links.REPO.fullmatch(name):
         return None
     return f"{owner}/{name}"

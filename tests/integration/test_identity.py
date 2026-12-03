@@ -313,6 +313,7 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/acme/.GIT", "https://github.com/acme/.GIT"),  # no name left: not a repository
         ("https://github.com/acme/..GIT", "https://github.com/acme/..GIT"),  # a dot segment left
         ("https://github.com/acme/DEMO.GIT.GIT", "https://github.com/acme/DEMO.GIT.GIT"),  # .git once only
+        ("git@github.com:acme/demo.git.git", None),  # in git's SCP form too
         ("https://github.com:80/acme/one/issues/1", "https://github.com:80/acme/one/issues/1"),  # another port
         ("https://github.com:443/acme/one", "https://github.com/acme/one"),
         ("https://github.com/acme/one#readme", "https://github.com/acme/one#readme"),  # a fragment: its own
@@ -457,11 +458,24 @@ def test_one_site_written_in_unicode_or_punycode_is_one_resource_and_another_sit
     ]
 
 
-def test_a_repository_and_a_longer_path_in_git_s_scp_form_stay_apart(page: Page, run_jobs: Callable[[], None]) -> None:
-    page.save("git@github.com:acme/one/../../team/two.git")
-    page.save("https://github.com/acme/one")
+@pytest.mark.parametrize("scp", ["git@github.com:acme/one/../../team/two.git", "git@github.com:acme/one.git.git"])
+def test_a_repository_and_another_path_in_git_s_scp_form_stay_apart(
+    page: Page, run_jobs: Callable[[], None], scp: str
+) -> None:
+    page.save("https://github.com/acme/one 仓库自己的备注")
     run_jobs()
-    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(2,)]
+    page.save(f"{scp} 另一个地址的备注")
+    run_jobs()
+    assert sorted(note for (note,) in page.rows("SELECT user_note FROM resources WHERE workspace_id = %s")) == [
+        "仓库自己的备注",
+        "另一个地址的备注",
+    ]
+
+
+def test_a_long_repository_name_is_one_repository_however_its_suffix_is_written() -> None:
+    name = "a" * 100  # links.REPO's longest
+    spellings = [f"https://github.com/acme/{name}{suffix}" for suffix in ("", ".git", ".GIT")]
+    assert {pipeline.identity(link) for link in spellings} == {f"https://github.com/acme/{name}"}
 
 
 @pytest.mark.parametrize("there_already", [False, True])
@@ -494,8 +508,16 @@ def test_saves_of_the_same_links_in_opposite_orders_do_not_wait_on_each_other(
                 thread.start()
             for thread in threads:
                 thread.join(60)
-            for ingestion in pair:  # the receipt in the order written
-                assert [item["status"] for item in page.status(ingestion)["items"]] != []
+            ids = dict(
+                page.rows(
+                    "SELECT original_url, id FROM resources WHERE workspace_id = %s AND original_url = ANY(%s)", links
+                )
+            )
+            for ingestion, written in zip(pair, (links, links[::-1]), strict=True):  # the receipt in the order written
+                items = page.status(ingestion)["items"]
+                assert [item["resource_id"] for item in items] == [str(ids[link]) for link in written]
+                if there_already:
+                    assert {item["status"] for item in items} == {"duplicate"}
     finally:
         engine.dispose()
     assert failures == []  # no deadlock: every save made at its first try
