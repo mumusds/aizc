@@ -321,29 +321,30 @@ def test_a_tag_that_folds_longer_than_its_column_is_saved_as_its_own(page: Page,
 
 
 def test_saves_whose_tags_come_in_opposite_orders_do_not_wait_on_each_other(page: Page, live_db: LiveDatabase) -> None:
-    ws, names = page.account.workspace_id, [f"tag{n:02d}" for n in range(20)]
-    with page.db.admin() as su:  # the tags are there already: each save takes their rows
-        for name in names:
-            su.execute("INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, %s, %s)", (ws, name, name))
+    """Two saves that make the same new tags, one in the other's reverse order: each new tag's row is held by the save
+    that made it till it commits, so taken in the order given they would wait on each other (a deadlock); taken in
+    one order, one waits for the other and both are made at their first try."""
+    ws = page.account.workspace_id
     engine = create_db_engine(live_db.app_url, pool_size=2)
     failures: list[BaseException] = []
+
+    def make(ingestion: uuid.UUID, start: threading.Barrier) -> None:
+        try:
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=ws, user_id=page.account.user_id)
+                start.wait(10)
+                pipeline._make(jobs.Writes(conn), ws, ingestion)
+        except BaseException as error:  # handed to the test's own thread, which fails with it
+            failures.append(error)
+
     try:
         for round_ in range(5):
+            names = [f"new{round_}-{n:02d}" for n in range(20)]  # new in this round: their rows are made now
             pair = [
                 page.save(f"https://example.org/up{round_}", hints={"tags": names}),
                 page.save(f"https://example.org/down{round_}", hints={"tags": names[::-1]}),
             ]
             start = threading.Barrier(2)
-
-            def make(ingestion: uuid.UUID, start: threading.Barrier) -> None:
-                try:
-                    with engine.begin() as conn:
-                        set_context(conn, workspace_id=ws, user_id=page.account.user_id)
-                        start.wait(10)
-                        pipeline._make(jobs.Writes(conn), ws, ingestion)
-                except BaseException as error:  # handed to the test's own thread, which fails with it
-                    failures.append(error)
-
             threads = [threading.Thread(target=make, args=(ingestion, start)) for ingestion in pair]
             for thread in threads:
                 thread.start()
@@ -353,3 +354,4 @@ def test_saves_whose_tags_come_in_opposite_orders_do_not_wait_on_each_other(page
         engine.dispose()
     assert failures == []  # no deadlock: every save made at its first try
     assert page.rows("SELECT count(*) FROM resource_tags WHERE workspace_id = %s") == [(200,)]
+    assert page.rows("SELECT count(*) FROM tags WHERE workspace_id = %s") == [(100,)]
