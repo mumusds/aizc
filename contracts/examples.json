@@ -33,6 +33,36 @@
     }
   },
   {
+    "name": "generated_article_with_every_allowed_option",
+    "schema": "IngestionRequest",
+    "valid": true,
+    "value": {
+      "source_kind": "ai_generated",
+      "input_text": "整理自两篇收藏",
+      "asset_ids": [],
+      "hints": {
+        "type_hint": "article",
+        "note": "给自己的备注",
+        "tags": [
+          "记忆"
+        ]
+      },
+      "options": {
+        "link_extract": "none",
+        "fetch_content": true,
+        "archive_policy": "clean_and_raw",
+        "ai_policy": "inherit",
+        "read_later": false
+      },
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。",
+        "producer": "configured-model",
+        "source_resource_ids": []
+      }
+    }
+  },
+  {
     "name": "empty_capture",
     "schema": "IngestionRequest",
     "valid": false,
