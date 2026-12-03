@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { type Command, normalise } from '../../../../packages/command-core/src/commands.ts';
 import { useLocale, useText } from '../I18nProvider.tsx';
 
@@ -27,6 +28,9 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
   // As the word is compared with the keys, to mark the part each key shares; with no options, nothing to mark (and a
   // word too long for any key is not folded through).
   const typed = commands.length > 0 ? normalise(word) : '';
+  // The option a main-button press last went to: its click is that press's, already handled (or declined, while an
+  // input method composed), so only a click with no press before it chooses.
+  const pressed = useRef<string | null>(null);
   return (
     <div className="menu">
       <ul className="menu__list" id={id} role="listbox" aria-label={text('command.label')}>
@@ -45,11 +49,18 @@ export function CommandMenu({ id, word, commands, active, onPick }: Props) {
               onMouseDown={(event) => {
                 if (event.button !== 0) return;
                 event.preventDefault();
+                pressed.current = command.id;
                 onPick(command);
               }}
-              // Activated without a press (assistive technology sends a click alone): the same choice. After a press the
-              // menu has closed, so no click follows it.
-              onClick={() => onPick(command)}
+              // Activated without a press (assistive technology sends a click alone): the same choice. A click that
+              // ends a press is that press's, and chooses nothing more.
+              onClick={() => {
+                if (pressed.current === command.id) {
+                  pressed.current = null;
+                  return;
+                }
+                onPick(command);
+              }}
             >
               <span className="menu__name">{nameOf(command, locale)}</span>
               <span className="menu__alias">

@@ -182,7 +182,9 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       <button
         type="button"
         className="cmd__go"
-        onClick={() => onSubmit(value)}
+        onClick={() => {
+          if (!composingNow.current) onSubmit(value); // nothing is submitted while an input method composes
+        }}
         // Enter held on the button repeats its activation: the repeats do nothing, so one press submits once.
         onKeyDown={(event) => {
           if (event.key === 'Enter' && event.repeat) event.preventDefault();

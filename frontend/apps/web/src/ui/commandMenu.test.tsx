@@ -18,11 +18,16 @@ const { document } = dom.window;
 /** A bar on a page, as a page holds it: what is typed, and what is submitted. */
 async function bar(locale: Locale = 'zh-CN') {
   const submitted: string[] = [];
+  const changes: string[] = []; // every text the bar hands back, in order
   let typed = '';
   function Page() {
     const [value, setValue] = useState('');
     typed = value;
-    return <CommandBar mode="search" value={value} onChange={setValue} onSubmit={(text) => submitted.push(text)} />;
+    const change = (next: string) => {
+      changes.push(next);
+      setValue(next);
+    };
+    return <CommandBar mode="search" value={value} onChange={change} onSubmit={(text) => submitted.push(text)} />;
   }
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
@@ -46,7 +51,7 @@ async function bar(locale: Locale = 'zh-CN') {
   const options = () => [...container.querySelectorAll('[role="option"]')];
   const names = () => options().map((option) => option.querySelector('.menu__name')?.textContent);
   const selected = () => options().find((option) => option.getAttribute('aria-selected') === 'true');
-  return { container, root, field, type, press, options, names, selected, submitted, typed: () => typed };
+  return { container, root, field, type, press, options, names, selected, submitted, changes, typed: () => typed };
 }
 
 test('/ alone lists every command in the registry order; the field points at the list and the active option', async () => {
@@ -377,5 +382,58 @@ test('an option activated by a click alone (as assistive technology does) is cho
   });
   await act(async () => (page.options()[1] as HTMLElement | undefined)?.click());
   assert.equal(page.typed(), '/网页 ');
+  await act(async () => page.root.unmount());
+});
+
+test('a whole mouse click on an option chooses it once: the press chooses, the click after it adds nothing', async () => {
+  const page = await bar();
+  await page.type('/w');
+  page.changes.length = 0;
+  const web = page.options()[1];
+  await act(async () => {
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      web?.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    }
+  });
+  assert.deepEqual(page.changes, ['/网页 ']);
+  await act(async () => page.root.unmount());
+});
+
+test('a press begun while composing chooses nothing, even if composing ends before the release', async () => {
+  const page = await bar();
+  await page.type('/w');
+  const web = () => page.options()[1];
+  const mouse = (type: string) =>
+    act(async () => {
+      web()?.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, button: 0 }));
+    });
+  const composition = (type: string) =>
+    act(async () => {
+      page.field.dispatchEvent(new dom.window.CompositionEvent(type, { bubbles: true, data: '' }));
+    });
+  await composition('compositionstart');
+  await mouse('mousedown');
+  await composition('compositionend');
+  await mouse('mouseup');
+  await mouse('click');
+  assert.equal(page.typed(), '/w');
+  assert.equal(page.selected(), page.options()[0]);
+  await act(async () => page.root.unmount());
+});
+
+test('the main button submits nothing while an input method composes; after it, once', async () => {
+  const page = await bar();
+  await page.type('/ka');
+  const go = page.container.querySelector<HTMLButtonElement>('.cmd__go');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true }));
+  });
+  await act(async () => go?.click());
+  assert.deepEqual(page.submitted, []);
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }));
+  });
+  await act(async () => go?.click());
+  assert.deepEqual(page.submitted, ['/ka']);
   await act(async () => page.root.unmount());
 });
