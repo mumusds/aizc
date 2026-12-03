@@ -27,7 +27,7 @@ import unicodedata
 import uuid
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import text
@@ -196,7 +196,8 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
                 {"code": ITEM_FAILED, "id": item.id},
             )
         w.execute(text("RELEASE SAVEPOINT item"))
-    _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
+    if made:  # no tag for a save none of whose items was made
+        _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
@@ -286,6 +287,15 @@ def _make_item(
 
 DOT_SEGMENT = re.compile(r"(?:\.|%2e){1,2}", re.IGNORECASE)  # "." or "..", written plainly or escaped
 NAME_ROOM = 100  # tags.normalized_name's length (database/001_initial.sql)
+# the pages of a GitHub repository a link may open besides its own (docs/11 A02: anchors kept as evidence), as the
+# third segment of its path; any other third segment is no repository's page (marketplace/actions/<name>, say)
+REPO_PAGES = frozenset(
+    {
+        "tree", "blob", "raw", "blame", "commit", "commits", "compare", "issues", "pull", "pulls", "wiki", "releases",
+        "tags", "branches", "actions", "discussions", "projects", "security", "pulse", "graphs", "network",
+        "stargazers", "watchers", "forks", "labels", "milestones", "deployments", "packages", "activity",
+    }
+)  # fmt: skip
 DIGESTED = re.compile(rf".{{{NAME_ROOM - 65}}}~[0-9a-f]{{64}}", re.DOTALL)  # tag_key's form for a name too long
 
 
@@ -294,8 +304,9 @@ def identity(link: str) -> str | None:
     which makes a resource of its own each time. A GitHub repository is https://github.com/<owner>/<name>, lower-cased
     (its repository_id is T004's), whatever page of it the link opens; in git's SCP form only a GitHub repository has
     one, and only as owner/name. Any other http(s) link is itself, conservatively normalised (links.canonical_url, which
-    refuses what it cannot take as written, control characters included) after it is written as the browser opens it
-    (links.openable); a path with a dot segment is not read as a repository's, since a browser resolves it elsewhere."""
+    refuses what it cannot take as written, control characters included), its host as the browser opens it
+    (links.openable); a path with a dot segment is not read as a repository's, since a browser resolves it elsewhere,
+    nor a link with a query or a path that is no repository's page (a site feature page)."""
     if any(ord(c) < 32 or ord(c) == 127 for c in link):
         return None  # canonical_url refuses these as written (openable would escape them)
     if links.SCP.fullmatch(link):
@@ -306,13 +317,17 @@ def identity(link: str) -> str | None:
         return f"https://github.com/{repository}" if repository is not None and exact else None
     try:
         # its host as the address it is saved under has it (openable: IDNA without transitional mapping, so faß.example
-        # stays itself and is not fass.example), the rest conservatively normalised
-        url = links.canonical_url(links.openable(link))
+        # stays itself and is not fass.example); its path, query and fragment as written (a signed query keeps its
+        # bytes, docs/11 A10), conservatively normalised
+        raw, opened = urlsplit(link), urlsplit(links.openable(link))
+        url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
     except ValueError:
         return None
-    if not any(DOT_SEGMENT.fullmatch(segment) for segment in urlsplit(url).path.split("/")):
+    parts = urlsplit(url)
+    segments = parts.path.strip("/").split("/")
+    if not any(DOT_SEGMENT.fullmatch(segment) for segment in segments) and not parts.query:
         repository = links.github_candidate(url)
-        if repository is not None:
+        if repository is not None and (len(segments) == 2 or segments[2] in REPO_PAGES):
             return f"https://github.com/{repository}"
     return url
 
@@ -345,7 +360,13 @@ def _merge(
         ],
         {row.id, this_save},
     )
-    merged = merged_policy(row.ai_policy, options.get("ai_policy", "inherit"), effective[row.id], effective[this_save])
+    merged = merged_policy(
+        row.ai_policy,
+        options.get("ai_policy", "inherit"),
+        effective[row.id],
+        effective[this_save],
+        made["type"] == row.type,
+    )
     w.execute(
         text(
             """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
@@ -374,15 +395,19 @@ def _merge(
     return resource
 
 
-def merged_policy(stored: str, asked: str, old: policy.Effective, new: policy.Effective) -> str:
+def merged_policy(stored: str, asked: str, old: policy.Effective, new: policy.Effective, same_type: bool) -> str:
     """The resource's ai_policy once a save's content joins it: no looser for either side's content, now or after a
     preference changes. Content saved without an explicit choice gets no explicit grant from the other's (ADR-028:
     explicit_per_resource sends remote only what a resource itself allows); an explicit private choice stays explicit;
-    both on inherit stay so unless this save's type is kept stricter now, which is then made explicit."""
+    both on inherit stay so unless this save's type is kept stricter now, which is then made explicit. A save on
+    inherit whose type is not the resource's cannot be stood for by the resource's inherit (another type's preference):
+    the result is then explicit, and private at least (local_only), whatever the preferences say now (D14)."""
 
     def stricter(a: str, b: str) -> str:
         return a if policy.STRICTNESS[a] >= policy.STRICTNESS[b] else b
 
+    if asked == "inherit" and not same_type:
+        return stricter(stricter(old.policy, new.policy), "local_only")
     if asked == "inherit" and stored == "inherit":
         return new.policy if policy.STRICTNESS[new.policy] > policy.STRICTNESS[old.policy] else "inherit"
     if asked == "inherit":

@@ -303,6 +303,10 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://faß.example/x", "https://xn--fa-hia.example/x"),  # the host as the saved address has it
         ("https://xn--fa-hia.example/x", "https://xn--fa-hia.example/x"),
         ("https://fass.example/x", "https://fass.example/x"),
+        ("https://github.com/codespaces/new?repo=101", "https://github.com/codespaces/new?repo=101"),  # a query
+        ("https://github.com/marketplace/actions/checkout", "https://github.com/marketplace/actions/checkout"),
+        ("https://github.com/acme/one/issues/7", "https://github.com/acme/one"),  # a page of the repository
+        ("https://github.com/acme/one/settings-of-mine", "https://github.com/acme/one/settings-of-mine"),
         ("https://a.example/x\x01y", None),  # what canonical_url refuses as written has none
     ],
 )
@@ -515,3 +519,71 @@ def test_a_tag_that_reads_like_a_long_tag_s_key_is_still_a_tag_of_its_own(
     run_jobs()
     assert page.status(saved)["items"][0]["status"] == "succeeded"
     assert page.rows("SELECT count(*) FROM resource_tags WHERE workspace_id = %s") == [(2,)]
+
+
+@pytest.mark.parametrize("both_inherit", [False, True])
+def test_a_note_of_another_type_on_inherit_keeps_the_merged_resource_private(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase, both_inherit: bool
+) -> None:
+    _prefer(page, {"note": "remote_allowed"})  # even a note may go out now, by preference
+    first = {} if both_inherit else {"options": {"ai_policy": "remote_allowed"}}
+    page.save("https://example.org/typed", **first)  # an article
+    run_jobs()
+    page.save("https://example.org/typed 当作笔记", hints={"type_hint": "note"})  # a note, on inherit
+    run_jobs()
+    _prefer(page, {"note": "local_only"})  # the preference for notes tightened afterwards
+    effective = _effective(live_db, page)
+    assert (effective.policy, effective.explicit) == ("local_only", True)  # explicit and private, whatever it says
+    refused = policy.refusal(
+        [effective],
+        location="remote",
+        role="generation",
+        remote_content_policy="public_only",
+        remote_providers_allowed=True,
+        workspace_enabled=True,
+        entry_enabled=True,
+    )
+    assert refused == "policy_forbids_remote"
+
+
+@pytest.mark.parametrize(
+    ("first", "again"),
+    [
+        ("https://github.com/codespaces/new?repo=101", "https://github.com/codespaces/new?repo=202"),
+        ("https://github.com/marketplace/actions/checkout", "https://github.com/marketplace/actions/setup-node"),
+        ("https://github.com/acme/one", "https://github.com/acme/one?tab=readme-ov-file"),
+        ("https://example.org/f?sig=sample&part[]=1", "https://example.org/f?sig=sample&part%5B%5D=1"),  # signed
+    ],
+)
+def test_pages_a_repository_or_a_signature_cannot_vouch_for_stay_apart(
+    page: Page, run_jobs: Callable[[], None], first: str, again: str
+) -> None:
+    page.save(first)
+    page.save(again)
+    run_jobs()
+    assert page.rows("SELECT count(*) FROM resources WHERE workspace_id = %s") == [(2,)]
+
+
+def test_a_repository_s_page_is_the_repository(page: Page, run_jobs: Callable[[], None]) -> None:
+    page.save("https://github.com/acme/one")
+    run_jobs()
+    again = page.save("https://github.com/acme/one/issues/7 这个问题")
+    run_jobs()
+    assert page.status(again)["items"][0]["status"] == "duplicate"
+
+
+def test_a_save_none_of_whose_items_was_made_leaves_no_tag(page: Page, run_jobs: Callable[[], None]) -> None:
+    page.save("https://example.org/kept")
+    run_jobs()
+    (resource,) = page.rows("SELECT id FROM resources WHERE workspace_id = %s")[0]
+    other = "https://example.org/collides"
+    with page.db.admin() as su:  # another link's alias carrying this link's hash: this one cannot be made
+        su.execute(
+            "INSERT INTO resource_aliases(workspace_id, resource_id, normalized_url, url_hash, kind)"
+            " VALUES (%s, %s, 'https://example.org/elsewhere', %s, 'canonical')",
+            (page.account.workspace_id, resource, hashlib.sha256(other.encode()).hexdigest()),
+        )
+    failed = page.save(other, hints={"tags": ["从未用过"]})
+    run_jobs()
+    assert page.status(failed)["status"] == "failed"
+    assert page.rows("SELECT count(*) FROM tags WHERE workspace_id = %s") == [(0,)]
