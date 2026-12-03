@@ -25,7 +25,7 @@ import re
 import threading
 import unicodedata
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -180,22 +180,20 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
-    # Made in one order for every save, their aliases' (T011): two saves of the same links written in other orders
-    # never wait on each other in turn. The receipt keeps the order written (ordinal); tags come after every item.
+    merges: list[tuple[UUID, Any, dict[str, Any]]] = []
+    # Two saves of the same links, in whatever orders, never wait on each other in turn (T011): their aliases are
+    # claimed in their hashes' order; the resources already there are then taken in their ids' order, the order every
+    # other reader of several resources takes them in (app.ai.egress); tags come after every item. The receipt keeps
+    # the order written (ordinal).
     for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
-        # Each item in a savepoint of its own: one whose data cannot be made into a resource (a value a column refuses,
-        # an address no reading can take) fails on its own, with its error code, and the others are made (F01).
-        # Anything else (a timeout, a lost connection) still ends the job, to be retried.
-        w.execute(text("SAVEPOINT item"))
-        try:
-            made.append(_make_item(w, ws, ingestion, raw, capture, item, around, known[item.id], digests[item.id]))
-        except (IntegrityError, DataError, ValueError):
-            w.execute(text("ROLLBACK TO SAVEPOINT item"))
-            w.execute(
-                text("UPDATE ingestion_items SET state = 'failed', error_code = :code WHERE id = :id"),
-                {"code": ITEM_FAILED, "id": item.id},
-            )
-        w.execute(text("RELEASE SAVEPOINT item"))
+        found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, around, known[item.id], digests[item.id])
+        if isinstance(found, UUID):
+            made.append(found)
+        elif found is not None:
+            merges.append((found[0], item, found[1]))
+    for resource, item, brought in sorted(merges, key=lambda merge: (merge[0], merge[1].ordinal)):
+        if _item(w, item, _join, w, ws, ingestion, raw, capture, item, resource, brought) is not None:
+            made.append(resource)
     if made:  # no tag for a save none of whose items was made
         _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
@@ -214,7 +212,26 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     )
 
 
-def _make_item(
+def _item(w: jobs.Writes, item: Any, step: Callable[..., Any], *args: Any) -> Any:
+    """One step of an item in a savepoint of its own: an item whose data cannot be made into a resource (a value a
+    column refuses, an address no reading can take, a hash another link's alias holds) fails on its own, with its error
+    code, and the others are made (F01). Anything else (a timeout, a lost connection) still ends the job, to be
+    retried. Gives what the step gives, None when the item failed."""
+    w.execute(text("SAVEPOINT item"))
+    try:
+        done = step(*args)
+    except (IntegrityError, DataError, ValueError):
+        w.execute(text("ROLLBACK TO SAVEPOINT item"))
+        w.execute(
+            text("UPDATE ingestion_items SET state = 'failed', error_code = :code WHERE id = :id"),
+            {"code": ITEM_FAILED, "id": item.id},
+        )
+        done = None
+    w.execute(text("RELEASE SAVEPOINT item"))
+    return done
+
+
+def _claim(
     w: jobs.Writes,
     ws: UUID,
     ingestion: UUID,
@@ -224,12 +241,14 @@ def _make_item(
     around: str,
     known: str | None,
     digest: str | None,
-) -> UUID:
-    """One item made into its resource, its source recorded, the item marked succeeded; or, when its link's resource
-    is there already, that one given the source and the note (T011), the item marked duplicate. Gives the resource."""
+) -> UUID | tuple[UUID, dict[str, Any]]:
+    """An item made into a resource of its own, its alias claimed, its source recorded, the item marked succeeded:
+    gives the resource. Or, when its link's alias is taken (the unique alias decides, docs/06 section 3: a save of the
+    same link at the same time waits here for the other's commit, then finds it taken), nothing made: gives the
+    resource the link has and what this save brings to it (_join). A hash another link's alias holds is no merge but
+    an error (docs/06 section 8): the item fails."""
     options = raw.get("options") or {}
     made = _resource(raw, item.input_url, around)
-    state = "succeeded"
     w.execute(text("SAVEPOINT made"))
     resource: UUID = w.execute(
         text(
@@ -248,8 +267,6 @@ def _make_item(
         },
     ).scalar_one()
     if known is not None and digest is not None:
-        # the unique alias decides (docs/06 section 3): a save of the same link at the same time waits here for the
-        # other's commit, then finds its alias taken
         claimed = w.execute(
             text(
                 """INSERT INTO resource_aliases(workspace_id, resource_id, normalized_url, url_hash, kind)
@@ -260,8 +277,49 @@ def _make_item(
         ).first()
         if claimed is None:
             w.execute(text("ROLLBACK TO SAVEPOINT made"))  # the resource just made goes: the link has its own
-            resource, state = _merge(w, ws, known, digest, made, options), "duplicate"
+            w.execute(text("RELEASE SAVEPOINT made"))
+            found = w.execute(
+                text(
+                    """SELECT resource_id, normalized_url FROM resource_aliases
+                       WHERE workspace_id = :ws AND url_hash = :hash"""
+                ),
+                {"ws": ws, "hash": digest},
+            ).one()
+            if found.normalized_url != known:
+                raise ValueError("another link's alias holds this link's hash")
+            return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
+    _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    return resource
+
+
+def _join(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    resource: UUID,
+    made: Mapping[str, Any],
+) -> UUID:
+    """An item whose link's resource is there already: that one given what this save brings (_merge), its source
+    recorded, the item marked duplicate."""
+    _merge(w, ws, resource, made, raw.get("options") or {})
+    _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
+    return resource
+
+
+def _source(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    resource: UUID,
+    state: str,
+) -> None:
     w.execute(
         text(
             """INSERT INTO resource_sources(workspace_id, resource_id, ingestion_id, source_url, capture_method,
@@ -282,7 +340,6 @@ def _make_item(
         text("UPDATE ingestion_items SET state = :state, resource_id = :resource WHERE id = :id"),
         {"state": state, "resource": resource, "id": item.id},
     )
-    return resource
 
 
 DOT_SEGMENT = re.compile(r"(?:\.|%2e){1,2}", re.IGNORECASE)  # "." or "..", written plainly or escaped
@@ -296,58 +353,82 @@ REPO_PAGES = frozenset(
         "stargazers", "watchers", "forks", "labels", "milestones", "deployments", "packages", "activity",
     }
 )  # fmt: skip
+# GitHub's own namespaces, which are no owner's (beyond links.GITHUB_RESERVED): a page there is no repository's
+GITHUB_SITE = frozenset(
+    {
+        "codespaces", "apps", "sponsors", "settings", "notifications", "organizations", "enterprise", "enterprises",
+        "readme", "trending", "security", "new", "account", "dashboard", "features", "marketplace", "topics",
+        "collections", "orgs", "users", "login", "logout", "signup", "join", "search", "explore", "about", "pricing",
+        "site", "team", "copilot", "solutions", "resources", "partners", "stars", "watching", "events", "issues",
+        "pulls", "discussions", "sessions", "contact", "customer-stories", "mobile", "home",
+    }
+)  # fmt: skip
 DIGESTED = re.compile(rf".{{{NAME_ROOM - 65}}}~[0-9a-f]{{64}}", re.DOTALL)  # tag_key's form for a name too long
 
 
 def identity(link: str) -> str | None:
-    """The URL a link's resource is known by in its workspace (docs/11 A02, A03), or None for a link without one,
-    which makes a resource of its own each time. A GitHub repository is https://github.com/<owner>/<name>, lower-cased
-    (its repository_id is T004's), whatever page of it the link opens; in git's SCP form only a GitHub repository has
-    one, and only as owner/name. Any other http(s) link is itself, conservatively normalised (links.canonical_url, which
-    refuses what it cannot take as written, control characters included), its host as the browser opens it
-    (links.openable); a path with a dot segment is not read as a repository's, since a browser resolves it elsewhere,
-    nor a link with a query or a path that is no repository's page (a site feature page)."""
+    """The URL a link's resource is known by in its workspace (docs/11 A02, A03), or None for a link without one, which
+    makes a resource of its own each time; never a reason for the save to fail.
+
+    Any http(s) link is itself, conservatively normalised (links.canonical_url, which refuses what it cannot take as
+    written, control characters included), its host as the address it is saved under has it (links.openable: IDNA
+    without transitional mapping, so faß.example stays itself), its path, query and fragment as written (a signed
+    query keeps its bytes, docs/11 A10). A host openable cannot write in ASCII, or that normalising changes, gives no
+    identity: the link would otherwise be known by another site's address.
+
+    A GitHub link is its repository, https://github.com/<owner>/<name> lower-cased, without .git (its repository_id is
+    T004's), only where nothing else can be meant: no query, no fragment, no dot segment, an owner that is not one of
+    GitHub's own namespaces, and a path that is the repository's own or one of its pages (REPO_PAGES). Any other GitHub
+    page is known by its own link: at worst it is not merged with its repository, never merged with something else.
+    In git's SCP form only a GitHub repository, exactly owner/name, has one."""
+    try:
+        return _identity(link)
+    except ValueError:
+        return None
+
+
+def _identity(link: str) -> str | None:
     if any(ord(c) < 32 or ord(c) == 127 for c in link):
         return None  # canonical_url refuses these as written (openable would escape them)
     if links.SCP.fullmatch(link):
         url = links.openable(link)
-        path = urlsplit(url).path.strip("/").removesuffix(".git").split("/")
-        repository = links.github_candidate(url)
-        exact = len(path) == 2 and not any(DOT_SEGMENT.fullmatch(segment) for segment in path)
-        return f"https://github.com/{repository}" if repository is not None and exact else None
-    try:
-        # its host as the address it is saved under has it (openable: IDNA without transitional mapping, so faß.example
-        # stays itself and is not fass.example); its path, query and fragment as written (a signed query keeps its
-        # bytes, docs/11 A10), conservatively normalised
-        raw, opened = urlsplit(link), urlsplit(links.openable(link))
-        url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
-    except ValueError:
+        path = urlsplit(url).path.strip("/").split("/")
+        repository = _repository(url, path)
+        return f"https://github.com/{repository}" if repository is not None and len(path) == 2 else None
+    raw, opened = urlsplit(link), urlsplit(links.openable(link))
+    host = (opened.hostname or "").rstrip(".")
+    if not host.isascii():
         return None
+    url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
     parts = urlsplit(url)
+    if parts.hostname != host.lower():
+        return None
     segments = parts.path.strip("/").split("/")
-    if not any(DOT_SEGMENT.fullmatch(segment) for segment in segments) and not parts.query:
-        repository = links.github_candidate(url)
-        if repository is not None and (len(segments) == 2 or segments[2] in REPO_PAGES):
+    if (
+        not parts.query
+        and not parts.fragment
+        and (len(segments) == 2 or (len(segments) > 2 and segments[2] in REPO_PAGES))
+    ):
+        repository = _repository(url, segments)
+        if repository is not None:
             return f"https://github.com/{repository}"
     return url
 
 
-def _merge(
-    w: jobs.Writes, ws: UUID, known: str, digest: str, made: Mapping[str, Any], options: Mapping[str, Any]
-) -> UUID:
+def _repository(url: str, segments: list[str]) -> str | None:
+    """owner/name of the GitHub repository a link is, lower-cased and without .git; None if it is no repository's."""
+    if any(DOT_SEGMENT.fullmatch(segment) for segment in segments) or segments[0].lower() in GITHUB_SITE:
+        return None
+    repository = links.github_candidate(url)
+    return None if repository is None else repository.removesuffix(".git")
+
+
+def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
     """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
     after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
     it was read; restored if deleted; an AI policy no looser for this save's content or the resource's (merged_policy);
     its revisions up, as for any change; its times those of this statement, after the row's lock (now() is the
-    transaction's start, which may come before the resource was made). A hash that another link's alias holds is no
-    merge but an error (docs/06 section 8): the item fails."""
-    found = w.execute(
-        text("SELECT resource_id, normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash"),
-        {"ws": ws, "hash": digest},
-    ).one()
-    if found.normalized_url != known:
-        raise ValueError("another link's alias holds this link's hash")
-    resource: UUID = found.resource_id
+    transaction's start, which may come before the resource was made)."""
     held = w.execute(  # the row first, locked: merges of one resource take turns
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
     ).one()
@@ -392,7 +473,6 @@ def _merge(
             "block": f"\n\n{made['note']}\n\n",
         },
     )
-    return resource
 
 
 def merged_policy(stored: str, asked: str, old: policy.Effective, new: policy.Effective, same_type: bool) -> str:
@@ -421,7 +501,7 @@ def tag_key(name: str) -> str:
     """A tag's normalized name: NFKC, case folded, the spaces around it dropped. One too long for the column (NFKC and
     folding can lengthen a name the API allows) keeps its first characters and the SHA-256 of all of it: never cut so
     that two tags become one. A name that reads like such a key is written as one too, so the two kinds never meet."""
-    normal = unicodedata.normalize("NFKC", name.strip()).casefold()
+    normal = unicodedata.normalize("NFKC", name).casefold().strip()  # NFKC can make a space of its own
     if len(normal) <= NAME_ROOM and not DIGESTED.fullmatch(normal):
         return normal
     return f"{normal[: NAME_ROOM - 65]}~{hashlib.sha256(normal.encode()).hexdigest()}"

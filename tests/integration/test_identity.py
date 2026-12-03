@@ -6,6 +6,7 @@ overwriting; a resource deleted is restored; a hash that matches another link fa
 import hashlib
 import json
 import threading
+import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
@@ -121,6 +122,7 @@ def test_twenty_saves_of_one_link_at_the_same_time_make_one_resource(page: Page,
         ("https://example.org/a?b=1", "https://example.org/a?utm_source=x&b=1&fbclid=y"),  # tracking parameters
         ("https://example.org:443/a", "https://example.org/a"),  # the default port
         ("https://github.com/Owner/Repo", "git@github.com:owner/repo.git"),  # a repository: its owner and name
+        ("https://github.com/Acme/One.GIT", "https://github.com/acme/one.git"),
         ("https://github.com/owner/repo", "https://github.com/owner/repo/tree/main/docs"),
     ],
 )
@@ -307,6 +309,13 @@ def test_a_merge_moves_the_revisions_on(page: Page, run_jobs: Callable[[], None]
         ("https://github.com/marketplace/actions/checkout", "https://github.com/marketplace/actions/checkout"),
         ("https://github.com/acme/one/issues/7", "https://github.com/acme/one"),  # a page of the repository
         ("https://github.com/acme/one/settings-of-mine", "https://github.com/acme/one/settings-of-mine"),
+        ("https://github.com/Acme/One.GIT", "https://github.com/acme/one"),
+        ("https://github.com/acme/one#readme", "https://github.com/acme/one#readme"),  # a fragment: its own
+        ("https://github.com/codespaces/new#a", "https://github.com/codespaces/new#a"),  # GitHub's own page
+        ("https://github.com/Codespaces/New", "https://github.com/Codespaces/New"),  # not lower-cased as a repository
+        ("https://github.com/enterprises/acme/security", "https://github.com/enterprises/acme/security"),
+        ("https://ab\uff3bcd.example/doc", None),  # a host the saved address keeps as written
+        ("https://a\u2024example.org/doc", None),  # one normalising would make another site's
         ("https://a.example/x\x01y", None),  # what canonical_url refuses as written has none
     ],
 )
@@ -553,6 +562,9 @@ def test_a_note_of_another_type_on_inherit_keeps_the_merged_resource_private(
         ("https://github.com/marketplace/actions/checkout", "https://github.com/marketplace/actions/setup-node"),
         ("https://github.com/acme/one", "https://github.com/acme/one?tab=readme-ov-file"),
         ("https://example.org/f?sig=sample&part[]=1", "https://example.org/f?sig=sample&part%5B%5D=1"),  # signed
+        ("https://github.com/codespaces/new#a", "https://github.com/codespaces/new#b"),
+        ("https://github.com/acme/one", "https://github.com/acme/one/find/main"),  # a page not known as its own
+        ("https://a.example.org/doc", "https://a\u2024example.org/doc"),
     ],
 )
 def test_pages_a_repository_or_a_signature_cannot_vouch_for_stay_apart(
@@ -587,3 +599,79 @@ def test_a_save_none_of_whose_items_was_made_leaves_no_tag(page: Page, run_jobs:
     run_jobs()
     assert page.status(failed)["status"] == "failed"
     assert page.rows("SELECT count(*) FROM tags WHERE workspace_id = %s") == [(0,)]
+
+
+def test_a_link_without_an_identity_does_not_hold_back_the_others_of_its_save(
+    page: Page, run_jobs: Callable[[], None]
+) -> None:
+    saved = page.save("https://ab\uff3bcd.example/doc https://example.org/fine")
+    run_jobs()
+    status = page.status(saved)
+    assert status["status"] == "completed" and status["items"]
+
+
+def test_a_tag_nfkc_writes_with_a_space_is_one_tag(page: Page, run_jobs: Callable[[], None]) -> None:
+    page.save("https://example.org/kana", hints={"tags": ["\u309b"]})  # NFKC: a space, then U+3099
+    run_jobs()
+    page.save("https://example.org/kana", hints={"tags": [" \u3099"]})
+    run_jobs()
+    assert page.rows("SELECT name FROM tags WHERE workspace_id = %s") == [("\u309b",)]  # as first written
+
+
+def test_a_save_takes_the_resources_there_already_in_the_order_a_model_call_does(
+    page: Page, run_jobs: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    """A model call locks its resources in their ids' order (app.ai.egress, FOR SHARE). A save of two links whose
+    resources are there, their aliases' hashes in the other order than their ids, must take them in that same order:
+    here the call holds the first while the save waits, then takes the second."""
+    ws = page.account.workspace_id
+    for n in range(50):  # two resources whose aliases' hashes come in the other order than their ids
+        a, b = f"https://example.org/x{n}", f"https://example.org/y{n}"
+        page.save(a)
+        page.save(b)
+        run_jobs()
+        ids = dict(
+            page.rows(
+                "SELECT original_url, id FROM resources WHERE workspace_id = %s AND original_url = ANY(%s)", [a, b]
+            )
+        )
+        hashes = {url: hashlib.sha256(str(pipeline.identity(url)).encode()).hexdigest() for url in (a, b)}
+        if (hashes[a] < hashes[b]) != (ids[a] < ids[b]):
+            break
+    else:
+        pytest.fail("no such pair in 50")
+    low, high = sorted(ids.values())
+    saving = page.save(f"{a} {b}")
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+    failures: list[BaseException] = []
+
+    def save() -> None:
+        try:
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=ws, user_id=page.account.user_id)
+                pipeline._make(jobs.Writes(conn), ws, saving)
+        except BaseException as error:  # handed to the test's own thread, which fails with it
+            failures.append(error)
+
+    thread = threading.Thread(target=save)
+    try:
+        with engine.begin() as call, page.db.admin() as watcher:
+            set_context(call, workspace_id=ws, user_id=page.account.user_id)
+            call.execute(sql("SET LOCAL lock_timeout = '10s'"))
+            take = "SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR SHARE"
+            call.execute(sql(take), {"ws": ws, "id": low})
+            thread.start()
+            for _ in range(200):  # till the save waits for a resource's row
+                waiting = watcher.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE %s",
+                    ("%FOR UPDATE%",),
+                ).fetchone()
+                if waiting and waiting[0]:
+                    break
+                time.sleep(0.02)
+            call.execute(sql(take), {"ws": ws, "id": high})  # a deadlock here, or in the save, if the orders differ
+        thread.join(30)
+    finally:
+        engine.dispose()
+    assert failures == []
+    assert [item["status"] for item in page.status(saving)["items"]] == ["duplicate", "duplicate"]
