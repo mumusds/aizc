@@ -723,8 +723,9 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
   - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`processing_state` 为 `partial`（正文版本还没有）。`user_note` 是请求的 `hints.note`（结构化提示是调用方的明确意图，docs/07 第 2 节），没有时为空。
   - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
   - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
-  - 请求的边界：生成的内容总是一篇文章，不拆链接项。带 `generated_content` 的请求，以下情形在写入之前得到 422 `invalid_request`，字段是冲突或出错的那一个；OpenAPI 的 `IngestionRequest` 条件与 `GeneratedContent` 的 `pattern` 写明这些，`contracts/examples.json` 加五个反例，每个只违反一条：
+  - 请求的边界：生成的内容总是一篇文章，不拆链接项。带 `generated_content` 的请求，以下情形在写入之前得到 422 `invalid_request`，字段是冲突或出错的那一个；OpenAPI 的 `IngestionRequest` 条件与 `GeneratedContent` 的 `pattern` 写明这些，`contracts/examples.json` 加九个反例，每个只违反一条（含 U+0000 的三个字段各一个）：
     - `options.link_extract` 是 `any` 或 `github`（字段 `body.options.link_extract`）；没有或是默认的 `none` 都不拆项，同键重发时省略与显式写 `none` 是同一份载荷；
+    - `options.fetch_content` 是 `false`，或 `options.archive_policy` 是 `link_only`（字段 `body.options.fetch_content`、`body.options.archive_policy`）：这两个都表示只收藏网址（R039），与保存整篇文章冲突；没有或是默认值都可以；
     - `hints.type_hint` 不是 `article`，或带 `hints.subtype`（字段 `body.hints.type_hint`、`body.hints.subtype`）；
     - `title`、`markdown`、`producer` 含 U+0000（字段 `body.generated_content.title` 等）：存入记录的原始载荷是 jsonb，存不下这个字符；
     - `asset_ids` 不为空（字段 `body.asset_ids`）：这次存入只有一项，没有位置交代附件的结果（R003 要求附件逐项给结果）；没有或是空数组都可以。
@@ -733,6 +734,7 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
     - 命中强信号时整次请求 422 `secret_in_plaintext`：不保存、不入队、不在日志里留正文。弱信号不拒绝；`input_text` 照旧检查。
 - 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算），而且不是密文（`type` 为 `secret`）：服务器只有密文的密文，生成的内容不可能出自它的明文，引用它与引用别处的资源一样拒绝。
   - 这个检查排在幂等判定之后（docs/07 第 2 节、J07）：同键同载荷在保留期内照样返回原收据，同键不同载荷照样 409；只有首次提交才检查归属，引用的资源后来被永久删除，原样重发仍得到原收据。
+  - 并发时只由赢得（工作区，幂等键）的那个事务检查：它先写下存入记录、占住这个键，再检查归属，不合就整体回滚（不留存入记录与任务，这个键可以再用）。同键同载荷并发的另一个请求等胜者提交后读它的收据，不自己检查；胜者回滚了，它再按首次提交处理。
   - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
 - 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
   - 202 之后、worker 建文之前有引用的资源被永久删除：文章照样建，只对还在的资源写关系；它引用过资源，`ai_policy` 仍是显式的 `disabled`。这一项不失败，原件留在存入记录里，与其他存入一样（R035）。
@@ -774,6 +776,6 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **迁移方式。** 不涉及数据。
 
-**测试。** `validation/test_contracts.py` 的五个反例（`test_examples`，各自只违反一条）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中并发一例：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据，只有一个任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
 
-**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（五个反例）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。

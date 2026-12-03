@@ -125,7 +125,7 @@
     }
   },
   {
-    "name": "generated_with_nul",
+    "name": "generated_with_nul_in_markdown",
     "schema": "IngestionRequest",
     "valid": false,
     "value": {
@@ -133,6 +133,61 @@
       "generated_content": {
         "title": "x",
         "markdown": "a\u0000b"
+      }
+    }
+  },
+  {
+    "name": "generated_with_nul_in_title",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "a\u0000b",
+        "markdown": "text"
+      }
+    }
+  },
+  {
+    "name": "generated_with_nul_in_producer",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "x",
+        "markdown": "text",
+        "producer": "a\u0000b"
+      }
+    }
+  },
+  {
+    "name": "generated_as_a_link_only",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "options": {
+        "fetch_content": false
+      }
+    }
+  },
+  {
+    "name": "generated_archived_as_a_link",
+    "schema": "IngestionRequest",
+    "valid": false,
+    "value": {
+      "source_kind": "ai_generated",
+      "generated_content": {
+        "title": "内存设计笔记",
+        "markdown": "# 内存设计\n\n这是AI生成的测试笔记。"
+      },
+      "options": {
+        "archive_policy": "link_only"
       }
     }
   },

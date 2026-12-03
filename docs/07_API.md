@@ -27,7 +27,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 }
 ```
 
-`source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。生成的内容总是一篇文章：同时带要拆项的 `options.link_extract`（`any`、`github`）、非 `article` 的 `hints.type_hint` 或 `hints.subtype`、不为空的 `asset_ids`，或文本含 U+0000 的，422（字段为出错的那一个）；标题与正文也按明文密钥的强信号规则检查。首次提交时引用的 `source_resource_ids` 都必须是本工作区的资源且不是密文，否则整次请求 422（`invalid_request`，字段 `body.generated_content.source_resource_ids`，不说是哪一个）；这个检查排在幂等判定之后。生成的文章到每个引用的资源各有一条 `derived_from` 关系；引用了资源的文章 AI 策略是显式的 `disabled`，由使用者自己放开（ADR-039）。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
+`source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。生成的内容总是一篇文章：同时带要拆项的 `options.link_extract`（`any`、`github`）、只收藏网址的 `options.fetch_content=false` 或 `options.archive_policy=link_only`、非 `article` 的 `hints.type_hint` 或 `hints.subtype`、不为空的 `asset_ids`，或文本含 U+0000 的，422（字段为出错的那一个）；标题与正文也按明文密钥的强信号规则检查。首次提交时引用的 `source_resource_ids` 都必须是本工作区的资源且不是密文，否则整次请求 422（`invalid_request`，字段 `body.generated_content.source_resource_ids`，不说是哪一个）；这个检查排在幂等判定之后，并发时只由占住幂等键的那个请求检查，不合就整体回滚。生成的文章到每个引用的资源各有一条 `derived_from` 关系；引用了资源的文章 AI 策略是显式的 `disabled`，由使用者自己放开（ADR-039）。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
 
 返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。
 

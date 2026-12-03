@@ -7627,6 +7627,10 @@ components:
               properties:
                 link_extract:
                   const: none
+                fetch_content:
+                  const: true
+                archive_policy:
+                  const: clean_and_raw
             hints:
               properties:
                 type_hint:
