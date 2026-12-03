@@ -6,10 +6,10 @@
 
 ## 验证
 
-每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`。
+每轮修复以后都重跑一遍，下面的表是最近一遍。之前的几遍每条命令的退出码都是 0：`431aeaa`（第 1 轮之前），运行目录 `reports/runtime/adr37-verify-20261203T112229Z/`，`run.txt` 的 SHA-256 `4e103d471e47193129c1919d72f241df45c9c7d6f4f5e6a019c1f27a4ea60b72`；`8535676`（第 1 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T113346Z/`，`run.txt` 的 SHA-256 `d13a5869ca99089303951d9e9e2c090fa8314f1bb541cd216ab8315907f3f758`；`0052112`（第 2 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T114544Z/`，`run.txt` 的 SHA-256 `bdc08c5c817cfffde1e7129b9c49c21f7ea0d1b9c014e4b1b759f4dca9dbc5b9`；`cf406bb`（第 3 轮修复），运行目录 `reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 的 SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`。
 
-- 受测提交：`cf406bb`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
-- 运行目录：`reports/runtime/adr37-verify-20261203T120603Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `83a7f63990ab99b2601093fdc7b9889a7dd5e0de8b0e354025d7c67342134c70`
+- 受测提交：`8a0321a`（工作区干净）；Python 3.12.14；PostgreSQL 17.12（容器 `tv-pg17`，`TECHVAULT_TEST_DATABASE_URL`）
+- 运行目录：`reports/runtime/adr37-verify-20261203T122304Z/`，`run.txt` 记着提交、工作区状态、环境、起止时间与每条命令的退出码，SHA-256 `225f6b1de1711b6f3abddebc2048d62f6ef215da536b0dad3b53b4af12217aa8`
 
 | 命令 | 结果 |
 |---|---|
@@ -25,11 +25,11 @@
 
 | 档 | `run_id` | 文件与 SHA-256 |
 |---|---|---|
-| manifest | `20261203T120603-manifest` | `result.json` `258b954a5790f30e4b31cbfbfb1a449116fe854c277c535fe7bcdd6f572dcf36` |
-| docs | `20261203T120603-docs` | `result.json` `77ef9034135ce60240f8e5864e04933d913488769a5e7f72c1723215acbecfb8`；`pytest-docs.log` `74c6daad54da0a088b568261d6fd92bb31f0a03435c99f91e5bcc75d3be4f3b9` |
-| reference | `20261203T120634-reference` | `result.json` `bba2db9185bfd11a602d1e98be5c14a40d534b1417813a98b6dd860d88847a6b`；`pytest-reference.log` `02b413b8a1ffb226b3166658dc251a3af04664e82168bf4f08487ca77aeaacc0` |
-| design | `20261203T120642-design` | `result.json` `944b8dd277caa23be8beed95bda49512a8bcfa4fded474f3c8b15cdffd09a781`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
-| db | `20261203T120643-db` | `result.json` `ad02f36323530972786317783816ed2676aab2f02c7c0cec81aa1df41345642f`；`pytest-db.log` `2a429ccf52634828d07492b4527cc798c9487606aa5868f3a90e3f2afa63c756` |
+| manifest | `20261203T122304-manifest` | `result.json` `8c4e88d2a4c8c94b475dac9d3ef0cf0ad5d7bbc7eb230130d912a88be76505e6` |
+| docs | `20261203T122304-docs` | `result.json` `6c70e5c29ba83b83fd7729dbb6aef1f97200e3fb79419ad741dc076beb2a0e88`；`pytest-docs.log` `7f43e4e3546978ceecb7c4a65e6f8f7723206d0ba07a5aaa2640e2cf5b0e6ff3` |
+| reference | `20261203T122336-reference` | `result.json` `e5fc956b2086fcdb4cbcb932fc56cd50358661818efcc500c3788246889379e5`；`pytest-reference.log` `fd21c304b54007735f553713febfcd004852be5c2f7d084a3ed0bc75e5623982` |
+| design | `20261203T122344-design` | `result.json` `1f2152368d77f7edffbceb7c9efd7b7dfae247db56bbb5b429e962486dff639c`；`pytest-design.log` `46e40c4aa685aabf039937bae986ba0f4f4e33b06dcc97ea9ab1610192572116` |
+| db | `20261203T122345-db` | `result.json` `0e8ac48acf9b5cf1e7c926e570d6910fe8dd7d6c132bc96318d5fd937743af5d`；`pytest-db.log` `cadd0df87f814a7d52b26114dfecc809fb9249fcc743a7074b3b67a9532e1e25` |
 
 ## 第 1 轮
 
@@ -83,3 +83,16 @@
 | R3-03 | 中 | OpenAPI 接受 `website/memo`、`note/video`、`null/bookmark` | 属实 | `IngestionItem` 加 `allOf` 的两个条件：memo、snippet 配 note，bookmark、video 配 website，与建表脚本一致；这三个反例与五个合法组合用 Draft 2020-12 校验过 |
 
 高、中级条数：3。
+
+## 第 4 轮
+
+- 审核的提交：`4ef84b9...ad2a69a`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 1 条（T011 对齐 `receipt.exists`，同前几轮）。
+- 原始结果：`reports/runtime/codex-review-20261203T120709Z-r4.eVvr7T/review.json`，SHA-256 `91f05cf2c9f57dfad400bb770c63681197e6383857a4125a15789b30064d6f0b`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`8a0321a`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 加了必有字段，新旧回应却共用 `2.1.0-spec` 一个版本 | 属实：docs/07 第 7 节要求发新版本；规格还没有发布，ADR-036 加必有字段也没有升版本 | ADR 写明发布之前合同在原版本上修订、接口与界面同一个 PR 升级；docs/07 第 7 节加一句；第一次发布以后照第 7 节 |
+| R4-02 | 中 | 过了重试期限，`receipt.unknown` 仍说可以重试 | 属实 | 两份 `receipt.unknown` 去掉“可以重试”；重试是这一行用 `error.retry` 的按钮，只在账号、工作区与 24 小时的边界之内出现 |
+
+高、中级条数：2。
