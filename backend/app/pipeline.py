@@ -193,7 +193,9 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         ),
         {"ws": ws, "id": ingestion},
     ).all()
-    linked, unlinked = notes_of(raw, links.note_of(str(raw.get("input_text") or "")))  # once for every item (R2-03)
+    generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
+    around = "" if generated else links.note_of(str(raw.get("input_text") or ""))  # no link of it is read
+    linked, unlinked = notes_of(raw, around)  # once for every item (R2-03)
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
@@ -204,7 +206,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     # the order written (ordinal).
     for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
         note = linked if item.input_url is not None else unlinked
-        if raw.get("generated_content") is not None:  # its one item: an article, no alias (ADR-039)
+        if generated:  # its one item: an article, no alias (ADR-039)
             found = _item(w, item, _article, w, ws, ingestion, raw, capture, item, note)
         else:
             found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])

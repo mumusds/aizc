@@ -20,10 +20,12 @@ import pytest
 from conftest import ROOT, Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import text as sql
 from test_ingestions_api import PATH, SEARCH, Saver
 
-from app import idempotency, pipeline, worker
-from app.db import create_db_engine
+from app import idempotency, links, pipeline, worker
+from app.api.ingestions import READ_STATUS
+from app.db import create_db_engine, set_context
 
 TITLE = "内存设计笔记"
 MARKDOWN = "# 内存设计\n\n整理自两篇收藏：分层缓存与写回。"
@@ -257,6 +259,45 @@ def test_a_read_only_token_is_refused_and_leaves_nothing(saver: Saver, live_app:
     agent = Agent(saver, live_app, ["resource:read", "search:read", "jobs:read"])
     error = refused(saver, agent.post(article()), 403)
     assert error["code"] == "insufficient_scope" and saver.counts() == (0, 0, 0)
+
+
+def test_omitted_options_and_their_defaults_written_out_are_one_body_for_a_key(saver: Saver) -> None:
+    """ADR-039: omitting link_extract (fetch_content, archive_policy) and writing its default are the same body, so
+    a retry that writes them out replays the first receipt."""
+    first = accepted(saver, saver.post(article(), "defaults"))
+    spelled = article(options={"link_extract": "none", "fetch_content": True, "archive_policy": "clean_and_raw"})
+    assert accepted(saver, saver.post(spelled, "defaults")) == first
+    assert saver.counts() == (1, 1, 1)
+
+
+def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
+    saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its title is its own and its note hints.note: the status read takes no input text (it may be 2 MiB, read on
+    every poll) and the worker reads no link of it (a source list may have more than any batch)."""
+    text = "\n".join(f"来源 https://e.org/{i}" for i in range(250))
+    receipt = accepted(saver, saver.post(article(input_text=text, hints={"note": "备注"})))
+    engine = create_db_engine(live_db.app_url, pool_size=1)
+    try:
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+            row = conn.execute(
+                sql(READ_STATUS),
+                {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": True},
+            ).one()
+    finally:
+        engine.dispose()
+    assert row.input_text is None and row.asked["generated_content"] == {"title": TITLE}
+    read: list[str] = []
+
+    def note_of(value: str) -> str:
+        read.append(value)
+        return ""
+
+    monkeypatch.setattr(links, "note_of", note_of)
+    run_jobs()
+    out = made(saver, receipt["ingestion_id"])
+    assert read == [] and out["note"] == "备注" and out["sources"][0][0] == text
 
 
 def test_generated_content_is_never_merged_with_another_save(saver: Saver, run_jobs: Callable[[], None]) -> None:
