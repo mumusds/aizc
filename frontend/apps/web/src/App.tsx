@@ -145,10 +145,14 @@ export function App() {
     };
   }, []);
 
+  // Tab's choice holds while the text stays switchable. Once the bar is empty (nothing typed, nothing attached, however
+  // it got there: the text cleared, the last file removed), it starts over.
+  const empty = trim(typed) === '' && files.length === 0;
+  useEffect(() => {
+    if (empty) setForced(null);
+  }, [empty]);
   const edit = (next: string) => {
-    // Tab's choice holds while the text stays switchable; cleared (nothing typed, nothing attached), the bar starts over.
-    const cleared = trim(next) === '' && files.length === 0;
-    if (cleared || !modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
+    if (!modeOf(next, preferences ?? DEFAULTS, null, files.length > 0).switchable) setForced(null);
     setTyped(next);
   };
   const submit = (value: string) => {
@@ -279,7 +283,8 @@ export function App() {
 }
 
 const DEFAULTS: Preferences = { auto_encrypt_weak: 'encrypt', short_text_enter: 'search' }; // user_settings' defaults
-// Preferences' required fields (contracts/openapi.yaml; home.test.tsx holds this list to the contract).
+// Preferences' fields, all required and no others allowed (contracts/openapi.yaml; home.test.tsx holds this list to
+// the contract).
 export const PREFERENCES_REQUIRED = [
   'locale',
   'timezone',
@@ -296,7 +301,10 @@ export const PREFERENCES_REQUIRED = [
  * field missing, null or out of its values) leaves the defaults, as preferences that cannot be read do. */
 function preferencesOf(body: unknown): Preferences {
   const given = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
-  if (!PREFERENCES_REQUIRED.every((field) => Object.hasOwn(given, field))) return DEFAULTS;
+  // Exactly Preferences' fields: every one it requires, and none it does not declare (additionalProperties: false).
+  const fields = Object.keys(given);
+  const whole = fields.length === PREFERENCES_REQUIRED.length && PREFERENCES_REQUIRED.every((f) => fields.includes(f));
+  if (!whole) return DEFAULTS;
   const weak = given.auto_encrypt_weak;
   const short = given.short_text_enter;
   return (weak === 'encrypt' || weak === 'prompt') && (short === 'search' || short === 'memo')

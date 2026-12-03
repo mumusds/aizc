@@ -791,6 +791,7 @@ test('preferences answered in another shape than the contract’s leave the defa
     { short_text_enter: 'memo' },
     { ...SAVED, auto_encrypt_weak: 'prompt', short_text_enter: 'later' }, // one field right is not enough
     { ...withoutLocale, auto_encrypt_weak: 'prompt' }, // both right, but not the whole of Preferences
+    { ...SAVED, auto_encrypt_weak: 'prompt', theme: 'dark' }, // both right, and a field Preferences does not have
   ]) {
     const page = await home(t, {}, { preferencesBody: body });
     await page.type('name@example.com');
@@ -855,9 +856,16 @@ test('the result Up and Down stand on is scrolled into sight', async (t) => {
 
 test('the fields the bar requires of the preferences are those the contract requires', () => {
   const openapi = JSON.parse(readFileSync(new URL('../../../../contracts/openapi.json', import.meta.url), 'utf8')) as {
-    components: { schemas: { Preferences: { required: string[] } } };
+    components: {
+      schemas: {
+        Preferences: { required: string[]; properties: Record<string, unknown>; additionalProperties: boolean };
+      };
+    };
   };
-  assert.deepEqual([...PREFERENCES_REQUIRED].sort(), [...openapi.components.schemas.Preferences.required].sort());
+  const { required, properties, additionalProperties } = openapi.components.schemas.Preferences;
+  assert.deepEqual([...PREFERENCES_REQUIRED].sort(), [...required].sort());
+  assert.deepEqual(Object.keys(properties).sort(), [...required].sort(), 'every field it has is required');
+  assert.equal(additionalProperties, false);
   assert.deepEqual(Object.keys(SAVED).sort(), [...PREFERENCES_REQUIRED].sort());
 });
 
@@ -875,4 +883,18 @@ test('a cleared bar drops Tab’s choice: the next short text is a memo again, a
   assert.equal(page.label(), zh['command.mode.memo']);
   await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
   assert.equal(page.searches.length, 1);
+});
+
+test('removing the last file from an empty bar drops Tab’s choice too: the next short text is a memo', async (t) => {
+  const page = await home(t, { short_text_enter: 'memo' });
+  await act(async () => page.field.dispatchEvent(carrying('paste', [new dom.window.File(['x'], 'a.txt')])));
+  await page.type('周三前过一遍文案');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.type('');
+  await act(async () => page.container.querySelector<HTMLButtonElement>('.tag__x')?.click());
+  await page.type('周四开会');
+  assert.equal(page.label(), zh['command.mode.memo']);
+  await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+  assert.equal(page.searches.length, 0);
 });
