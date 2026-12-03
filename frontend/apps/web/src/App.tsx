@@ -295,8 +295,7 @@ export const PREFERENCES_REQUIRED = [
  * field it requires there, and the two the bar reads one of their values; anything else (a body that is no object, a
  * field missing, null or out of its values) leaves the defaults, as preferences that cannot be read do. */
 function preferencesOf(body: unknown): Preferences {
-  const given =
-    typeof body === 'object' && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  const given = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {};
   if (!PREFERENCES_REQUIRED.every((field) => Object.hasOwn(given, field))) return DEFAULTS;
   const weak = given.auto_encrypt_weak;
   const short = given.short_text_enter;
