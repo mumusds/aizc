@@ -4,7 +4,7 @@ import { type AutoMode, detectMode, liveSearchAllowed } from '../../../packages/
 import { useText } from './I18nProvider.tsx';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { navigate } from './router.ts';
-import { type Hit, useKeywordSearch } from './search.ts';
+import { type Hit, type Scope, useKeywordSearch } from './search.ts';
 import { useApi } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
@@ -28,6 +28,12 @@ function modeOf(value: string, preferences: Preferences, forced: AutoMode | null
   return { found, switchable, mode };
 }
 
+/** What the text asks to search: the text itself, or what follows /搜 or /网址 (urls in the links' own scope). */
+function searchOf(value: string, command: string | null): { query: string; scope: Scope } {
+  const query = command === null ? trim(value) : parseCommand(value).rest;
+  return { query, scope: command === 'urls' ? 'urls' : 'all' };
+}
+
 /** A hit's type mark: its subtype's when it has one with a mark, else its type's (a type with none shows none). */
 function markOf(hit: Hit): MarkedType | null {
   const marked = (name: string): name is MarkedType => (MARKED_TYPES as readonly string[]).includes(name);
@@ -47,7 +53,9 @@ export function App() {
   const call = useApi();
   const [typed, setTyped] = useState('');
   const [forced, setForced] = useState<AutoMode | null>(null); // Tab's choice, while the text stays switchable
-  const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are known
+  const [preferences, setPreferences] = useState<Preferences | null>(null); // nothing is sent before they are read
+  const [menuAsked, setMenuAsked] = useState(0); // / asks the bar to open its command menu, again if need be
+  const composingNow = useRef(false); // an input method composing anywhere on the page: its keys are its own
   const search = useKeywordSearch();
   const field = useRef<HTMLTextAreaElement>(null);
   const { found, switchable, mode } = modeOf(typed, preferences ?? DEFAULTS, forced);
@@ -56,7 +64,10 @@ export function App() {
     let current = true;
     call<Preferences>('GET', '/settings/preferences').then(
       (saved) => current && setPreferences(saved),
-      () => undefined, // the session handles a 401; without them the bar sends nothing
+      // Unread (the server failed, or the network): the defaults, the most careful settings there are (weak signals
+      // encrypted, short text searched). The label says what Enter then does, and Enter does it. A 401 ends the
+      // session (useApi).
+      () => current && setPreferences(DEFAULTS),
     );
     return () => {
       current = false;
@@ -77,19 +88,33 @@ export function App() {
     const onKey = (event: KeyboardEvent) => {
       const input = field.current;
       if (!input || input.closest('[inert]')) return; // a dialog is open: its keys are its own
+      if (event.isComposing || event.keyCode === 229 || composingNow.current) return; // docs/14 §4
       const target = event.target instanceof HTMLElement ? event.target : null;
       const typing = target !== null && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable);
       if (event.key === '/' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         input.focus();
         setTyped('/');
+        setMenuAsked((asked) => asked + 1);
       } else if (event.key.toLowerCase() === 'k' && (event.ctrlKey || event.metaKey) && !event.altKey) {
         event.preventDefault();
         input.focus();
       }
     };
+    const started = () => {
+      composingNow.current = true;
+    };
+    const ended = () => {
+      composingNow.current = false;
+    };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    document.addEventListener('compositionstart', started);
+    document.addEventListener('compositionend', ended);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('compositionstart', started);
+      document.removeEventListener('compositionend', ended);
+    };
   }, []);
 
   const edit = (next: string) => {
@@ -99,10 +124,12 @@ export function App() {
   const submit = (value: string) => {
     if (!preferences) return;
     const run = modeOf(value, preferences, forced);
-    const parsed = parseCommand(value);
-    const query = run.found.command === null ? trim(value) : parsed.rest;
-    if (run.mode === 'search' && query !== '') search.run(query, run.found.command === 'urls' ? 'urls' : 'all');
+    const asked = searchOf(value, run.found.command);
+    if (run.mode === 'search' && asked.query !== '') search.run(asked.query, asked.scope);
   };
+  // Results show under the text they answer: while other text waits for its own, the earlier ones do not.
+  const current = searchOf(typed, found.command);
+  const shown = search.found && search.found.query === current.query && search.found.scope === current.scope;
   const onTab = () => {
     if (!switchable || trim(typed) === '') return false;
     setForced(mode === 'search' ? (found.mode === 'memo' ? 'memo' : 'save') : 'search');
@@ -128,8 +155,10 @@ export function App() {
         onTab={onTab}
         hint={hint}
         fieldRef={field}
+        menuAsked={menuAsked}
       />
-      {search.found &&
+      {shown &&
+        search.found &&
         (search.found.results.length === 0 ? (
           <p>{text('search.empty')}</p>
         ) : (

@@ -17,12 +17,13 @@ export interface Hit {
   is_encrypted: boolean;
 }
 
+export type Scope = 'all' | 'urls';
+
 export interface Found {
   query: string;
+  scope: Scope;
   results: Hit[];
 }
-
-export type Scope = 'all' | 'urls';
 
 export interface KeywordSearch {
   found: Found | null; // the answer of the current search; null before one comes, or after clearing
@@ -46,7 +47,7 @@ export function useKeywordSearch(): KeywordSearch {
       const mine = turn.current;
       call<{ results: Hit[] }>('POST', '/search', { query, mode: 'keyword', scope }).then(
         (body) => {
-          if (turn.current === mine) setFound({ query, results: body.results });
+          if (turn.current === mine) setFound({ query, scope, results: body.results });
         },
         () => {
           if (turn.current === mine) setFound(null); // a failure shows no stale results; the session handles a 401

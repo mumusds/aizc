@@ -12,21 +12,32 @@ test.use({ locale: 'zh-CN' });
 const DEBOUNCE_MS = 250;
 const QUIET_MS = 1_000; // well past the debounce: a request that was going to be sent has been by then
 
-/** Signs the account in on the home page; `searches` lists the search requests' bodies, in order. */
+/**
+ * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every API request
+ * the page makes (method and path), and `searches` the search requests' bodies, in order.
+ */
 async function home(page: Page, name: Name) {
   const searches: unknown[] = [];
-  page.on('request', (request) => {
-    if (request.url().endsWith('/api/v1/search')) searches.push(request.postDataJSON());
-  });
+  const sent: string[] = [];
   const { username, password } = account(name);
   await page.goto('/login');
   await page.getByLabel(zh('auth.username')).fill(username);
   await page.getByLabel(zh('auth.password'), { exact: true }).fill(password);
+  const preferences = page.waitForResponse(
+    (response) => response.url().endsWith('/api/v1/settings/preferences') && response.request().method() === 'GET',
+  );
   await page.getByRole('button', { name: zh('auth.login') }).click();
   await expect(page).toHaveURL(/\/$/);
+  expect((await preferences).status()).toBe(200);
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith('/api/')) return;
+    sent.push(`${request.method()} ${url.pathname}`);
+    if (url.pathname === '/api/v1/search') searches.push(request.postDataJSON());
+  });
   const field = page.getByRole('textbox', { name: zh('command.label') });
   await expect(field).toBeVisible();
-  return { field, searches, label: page.locator('.mode-label'), titles: page.locator('.row__title') };
+  return { field, searches, sent, label: page.locator('.mode-label'), titles: page.locator('.row__title') };
 }
 
 test('search as you type asks once with the final text and finds by title alone or by raw input alone', async ({
@@ -58,7 +69,7 @@ test('search as you type asks once with the final text and finds by title alone 
 test('what live search may not send is never sent, and Enter in secret mode sends nothing and keeps the text', async ({
   page,
 }) => {
-  const { field, searches, label } = await home(page, 'search');
+  const { field, sent, label } = await home(page, 'search');
   for (const text of ['root Abc@123', 'name@example.com', 'password: x', '/加密 公司 VPN']) {
     await field.fill(text);
     await expect(label).toHaveText(zh(text.startsWith('password') ? 'command.mode.search' : 'command.mode.secret'));
@@ -69,7 +80,7 @@ test('what live search may not send is never sent, and Enter in secret mode send
       await expect(field).toHaveValue(text);
     }
   }
-  expect(searches).toEqual([]);
+  expect(sent).toEqual([]); // no request of any kind, not only no search
 });
 
 test('weak signals only prompted, short text searched: an email is searched once on Enter, never as it is typed', async ({

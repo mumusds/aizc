@@ -3,6 +3,7 @@ import {
   type ReactNode,
   type RefObject,
   useId,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -42,6 +43,7 @@ interface Props {
   hero?: boolean; // the home page's large bar
   onTab?: () => boolean; // Tab with the menu closed: true if the page took it (it moves between modes, docs/31 §1)
   fieldRef?: RefObject<HTMLTextAreaElement | null>; // the field, for a page that focuses it
+  menuAsked?: number; // a change asks the menu to open again (the page's / shortcut), even after Escape or a blur
 }
 
 /**
@@ -54,7 +56,17 @@ interface Props {
  * exactly one of the command's keys runs it with nothing after it. With no command for the word, Enter submits the
  * text as it is. Escape closes the menu and keeps the text; Escape again clears it. Leaving the field closes it too.
  */
-export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false, onTab, fieldRef }: Props) {
+export function CommandBar({
+  mode,
+  value,
+  onChange,
+  onSubmit,
+  hint,
+  hero = false,
+  onTab,
+  fieldRef,
+  menuAsked = 0,
+}: Props) {
   const text = useText();
   const { locale } = useLocale();
   const hintId = useId();
@@ -64,6 +76,11 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   // Closed by Escape, or by leaving the field, until the text changes.
   const [closedFor, setClosedFor] = useState<string | null>(null);
   const open = word !== null && closedFor !== value;
+  useEffect(() => {
+    if (menuAsked === 0) return;
+    setClosedFor(null);
+    setCursor({ text: '', index: 0 });
+  }, [menuAsked]);
   // The active option, moved on this text: any change of the text starts again at the first command.
   const [cursor, setCursor] = useState<{ text: string; index: number }>({ text: '', index: 0 });
   const active = cursor.text === value ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
@@ -150,7 +167,10 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
       edit('');
       return;
     }
-    if (event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && onTab?.()) {
+    // Tab moves between modes only with the menu closed (design/core.js); with it open and nothing to choose, Tab is
+    // the browser's.
+    const plainTab = event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+    if (plainTab && !open && onTab?.()) {
       event.preventDefault();
       return;
     }

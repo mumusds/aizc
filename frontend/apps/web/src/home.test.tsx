@@ -46,6 +46,7 @@ interface Asked {
 /** The home page signed in, with these preferences; every search is answered with HIT. */
 interface Hold {
   preferences?: Promise<void>; // the preferences are answered once this settles
+  preferencesFail?: boolean; // the preferences are answered 503
   search?: (body: { query: string }) => Promise<void>; // each search is answered once its promise settles
 }
 
@@ -61,6 +62,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
     if (path === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
     if (path === '/settings/preferences' && request.method === 'GET') {
       await hold.preferences;
+      if (hold.preferencesFail) return json(503, { error: { code: 'unavailable' } });
       return json(200, { auto_encrypt_weak: 'encrypt', short_text_enter: 'search', ...preferences });
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
@@ -236,10 +238,11 @@ test('Enter searches at once in search mode, exactly once, and sends nothing in 
   await page.press('Enter');
   assert.deepEqual(page.searches[1]?.body, { query: 'github', mode: 'keyword', scope: 'urls' });
   for (const text of ['name@example.com', '/加密 公司 VPN', 'root Abc@123']) {
+    const before = page.asked.length;
     await page.type(text);
     await page.press('Enter');
     await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
-    assert.equal(page.searches.length, 2, text);
+    assert.deepEqual(page.asked.slice(before), [], `${text}: no request of any kind`);
     assert.equal(page.field.value, text, 'the text stays in the bar');
   }
 });
@@ -345,4 +348,73 @@ test('a failed search leaves no results from before, and a secret shows the secr
   await page.type('服务出错');
   await page.press('Enter');
   assert.deepEqual(page.titles(), []);
+});
+
+test('preferences that cannot be read leave the most careful defaults, and Enter does what the label says', async (t) => {
+  const page = await home(t, { short_text_enter: 'memo' }, { preferencesFail: true });
+  await page.type('name@example.com');
+  assert.equal(page.label(), zh['command.mode.secret'], 'weak signals encrypted');
+  await page.type('向量数据库');
+  assert.equal(page.label(), zh['command.mode.search']);
+  await page.press('Enter');
+  assert.deepEqual(
+    page.searches.map((s) => s.body),
+    [{ query: '向量数据库', mode: 'keyword', scope: 'all' }],
+  );
+});
+
+test('/ opens the command menu again after it was closed by leaving the field', async (t) => {
+  const page = await home(t);
+  page.field.blur();
+  await page.press('/', {}, document.body);
+  assert.equal(page.container.querySelectorAll('[role="option"]').length, 15);
+  await act(async () => page.field.blur());
+  assert.equal(page.container.querySelectorAll('[role="option"]').length, 0, 'closed by leaving the field');
+  await page.press('/', {}, document.body);
+  assert.equal(page.container.querySelectorAll('[role="option"]').length, 15, 'open again');
+});
+
+test('while an input method composes, Ctrl+K and / are the input method’s', async (t) => {
+  const page = await home(t);
+  const other = page.container.appendChild(document.createElement('div'));
+  other.tabIndex = 0;
+  other.focus();
+  assert.equal(await page.press('k', { ctrlKey: true, isComposing: true }, other), true);
+  assert.equal(await page.press('k', { ctrlKey: true, keyCode: 229 }, other), true);
+  await act(async () => other.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true })));
+  assert.equal(await page.press('k', { ctrlKey: true }, other), true);
+  assert.equal(await page.press('/', {}, other), true);
+  assert.equal(document.activeElement, other);
+  await act(async () => other.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true })));
+  assert.equal(await page.press('k', { ctrlKey: true }, other), false, 'after composing, the bar’s again');
+});
+
+test('Tab with the command menu open and nothing in it is the browser’s, and the mode stays', async (t) => {
+  const page = await home(t);
+  await page.type('/zzz');
+  assert.ok(page.container.querySelector('[role="listbox"]'));
+  const before = page.label();
+  assert.equal(await page.press('Tab'), true);
+  assert.equal(page.label(), before);
+});
+
+test('results show under the text they answer, not under other text waiting for its own', async (t) => {
+  const answers = new Map<string, () => void>();
+  const search = ({ query }: { query: string }) =>
+    new Promise<void>((resolve) => {
+      answers.set(query, resolve);
+    });
+  const page = await home(t, {}, { search });
+  await page.type('向量');
+  await page.press('Enter');
+  await act(async () => answers.get('向量')?.());
+  await settle();
+  assert.deepEqual(page.titles(), [`${HIT.title}：向量`]);
+  await page.type('数据库');
+  assert.deepEqual(page.titles(), [], 'the answer to 向量 is not shown under 数据库');
+  await page.press('Enter');
+  assert.deepEqual(page.titles(), [], 'nor while 数据库 is searched');
+  await act(async () => answers.get('数据库')?.());
+  await settle();
+  assert.deepEqual(page.titles(), [`${HIT.title}：数据库`]);
 });
