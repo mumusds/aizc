@@ -20,17 +20,20 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
+import re
 import threading
 import unicodedata
 import uuid
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app import jobs, links, worker
+from app.ai import policy
 
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
@@ -243,7 +246,7 @@ def _make_item(
         ).first()
         if claimed is None:
             w.execute(text("ROLLBACK TO SAVEPOINT made"))  # the resource just made goes: the link has its own
-            resource, state = _merge(w, ws, known, digest, made["note"]), "duplicate"
+            resource, state = _merge(w, ws, known, digest, made, options), "duplicate"
     w.execute(text("RELEASE SAVEPOINT made"))
     _tag(w, ws, resource, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
@@ -268,68 +271,121 @@ def _make_item(
     )
 
 
+DOT_SEGMENT = re.compile(r"(?:\.|%2e){1,2}", re.IGNORECASE)  # "." or "..", written plainly or escaped
+NAME_ROOM = 100  # tags.normalized_name's length (database/001_initial.sql)
+
+
 def identity(link: str) -> str | None:
-    """The URL a link's resource is known by in its workspace (docs/11 A02, A03): a GitHub repository as
-    https://github.com/<owner>/<name>, lower-cased (its repository_id is T004's), whatever page of it the link opens;
-    any other http(s) link conservatively normalised (links.canonical_url). None for a link without one: it makes a
-    resource of its own each time."""
-    url = links.openable(link)  # git@github.com:owner/name too
-    repository = links.github_candidate(url)
-    if repository is not None:
-        return f"https://github.com/{repository}"
+    """The URL a link's resource is known by in its workspace (docs/11 A02, A03), or None for a link without one,
+    which makes a resource of its own each time. A GitHub repository is https://github.com/<owner>/<name>, lower-cased
+    (its repository_id is T004's), whatever page of it the link opens; in git's SCP form only a GitHub repository has
+    one. Any other http(s) link is itself, conservatively normalised (links.canonical_url, which refuses what it cannot
+    take as written, control characters included); a path with a dot segment is not read as a repository's, since a
+    browser resolves it elsewhere."""
+    if links.SCP.fullmatch(link):
+        repository = links.github_candidate(links.openable(link))
+        return None if repository is None else f"https://github.com/{repository}"
     try:
-        return links.canonical_url(url)
+        url = links.canonical_url(link)
     except ValueError:
         return None
+    if not any(DOT_SEGMENT.fullmatch(segment) for segment in urlsplit(url).path.split("/")):
+        repository = links.github_candidate(url)
+        if repository is not None:
+            return f"https://github.com/{repository}"
+    return url
 
 
-def _merge(w: jobs.Writes, ws: UUID, known: str, digest: str, note: str) -> UUID:
-    """The resource a link already has: its new note added after what is there unless it is there already as a whole
-    (nothing is overwritten), and restored if it was deleted (docs/06 section 3). A hash that another link's alias
-    holds is no merge but an error (docs/06 section 8): the item fails."""
+def _merge(
+    w: jobs.Writes, ws: UUID, known: str, digest: str, made: Mapping[str, Any], options: Mapping[str, Any]
+) -> UUID:
+    """The resource a link already has, given what this save brings (docs/02 section 3, docs/06 section 3): its note
+    after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
+    it was read; restored if deleted; the stricter of its own AI policy and this save's, so that what this save adds
+    goes no further than this save allows; its revisions up, as for any change. A hash that another link's alias holds
+    is no merge but an error (docs/06 section 8): the item fails."""
     found = w.execute(
         text("SELECT resource_id, normalized_url FROM resource_aliases WHERE workspace_id = :ws AND url_hash = :hash"),
         {"ws": ws, "hash": digest},
     ).one()
     if found.normalized_url != known:
         raise ValueError("another link's alias holds this link's hash")
+    resource: UUID = found.resource_id
+    held = w.execute(  # the row first, locked: merges of one resource take turns
+        text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
+    ).one()
+    row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [held.id]}).one()
+    this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
+    effective = policy.effective_from_rows(
+        [
+            (row.id, row.type, row.ai_policy, row.preferences),
+            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences),
+        ],
+        {row.id, this_save},
+    )
+    ours, theirs = effective[this_save].policy, effective[row.id].policy
+    stricter = ours if policy.STRICTNESS[ours] > policy.STRICTNESS[theirs] else None
     w.execute(
         text(
             """UPDATE resources SET updated_at = now(), deleted_at = NULL,
+                      revision = revision + 1, user_revision = user_revision + 1,
                       library_state = CASE WHEN library_state = 'deleted' THEN 'saved' ELSE library_state END,
+                      ai_policy = COALESCE(:stricter, ai_policy),
+                      read_later_at = CASE WHEN :later AND (read_later_at IS NULL OR read_later_done_at IS NOT NULL)
+                                           THEN now() ELSE read_later_at END,
+                      read_later_done_at = CASE WHEN :later THEN NULL ELSE read_later_done_at END,
                       user_note = CASE
-                          WHEN :note = '' OR position(:block IN E'\n\n' || user_note || E'\n\n') > 0 THEN user_note
+                          WHEN :note = '' OR position(:block IN E'\\n\\n' || user_note || E'\\n\\n') > 0
+                              THEN user_note
                           WHEN user_note = '' THEN :note
-                          ELSE user_note || E'\n\n' || :note END
+                          ELSE user_note || E'\\n\\n' || :note END
                WHERE workspace_id = :ws AND id = :id"""
         ),
-        {"ws": ws, "id": found.resource_id, "note": note, "block": f"\n\n{note}\n\n"},
+        {
+            "ws": ws,
+            "id": resource,
+            "stricter": stricter,
+            "later": bool(options.get("read_later", False)),
+            "note": made["note"],
+            "block": f"\n\n{made['note']}\n\n",
+        },
     )
-    resource: UUID = found.resource_id
     return resource
 
 
+def tag_key(name: str) -> str:
+    """A tag's normalized name: NFKC, case folded, the spaces around it dropped. One too long for the column (NFKC and
+    folding can lengthen a name the API allows) keeps its first characters and the SHA-256 of all of it: never cut so
+    that two tags become one."""
+    normal = unicodedata.normalize("NFKC", name.strip()).casefold()
+    if len(normal) <= NAME_ROOM:
+        return normal
+    return f"{normal[: NAME_ROOM - 65]}~{hashlib.sha256(normal.encode()).hexdigest()}"
+
+
 def _tag(w: jobs.Writes, ws: UUID, resource: UUID, names: list[str]) -> None:
-    """The request's tags on the resource, the user's: one tag per name however it is written (NFKC, case folded,
-    spaces around it dropped), shown as it was first written."""
+    """The request's tags on the resource, the user's: one tag per normalized name, shown as it was first written,
+    taken in the order of their normalized names so that two saves never wait on each other's tags in turn."""
+    first: dict[str, str] = {}
     for name in names:
-        shown = name.strip()
-        normal = unicodedata.normalize("NFKC", shown).casefold()
-        if not normal:
-            continue
-        tag = w.execute(
+        key = tag_key(name)
+        if key:
+            first.setdefault(key, name.strip())
+    for key in sorted(first):
+        w.execute(
             text(
-                """INSERT INTO tags(workspace_id, name, normalized_name) VALUES (:ws, :name, :normal)
-                   ON CONFLICT (workspace_id, normalized_name) DO UPDATE SET name = tags.name RETURNING id"""
+                """INSERT INTO tags(workspace_id, name, normalized_name) VALUES (:ws, :name, :key)
+                   ON CONFLICT (workspace_id, normalized_name) DO NOTHING"""
             ),
-            {"ws": ws, "name": shown, "normal": normal},
-        ).scalar_one()
+            {"ws": ws, "name": first[key], "key": key},
+        )
         w.execute(
             text(
                 """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
-                   VALUES (:ws, :resource, :tag, 'user') ON CONFLICT DO NOTHING"""
+                   SELECT :ws, :resource, id, 'user' FROM tags WHERE workspace_id = :ws AND normalized_name = :key
+                   ON CONFLICT DO NOTHING"""
             ),
-            {"ws": ws, "resource": resource, "tag": tag},
+            {"ws": ws, "resource": resource, "key": key},
         )
 
 
