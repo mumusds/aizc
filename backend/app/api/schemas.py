@@ -144,6 +144,21 @@ def _amount(value: float | None) -> float | None:
 # PostgreSQL's numeric would store NaN despite its CHECK.
 Budget = Annotated[StrictFloat | None, Field(ge=0, le=BUDGET_MAX, allow_inf_nan=False), AfterValidator(_amount)]
 
+PRICE_MAX = 10_000
+
+
+def _price(value: float | None) -> float | None:
+    """ADR-036: a price, in US dollars per million tokens, has at most four decimals, read as ADR-030 reads a budget:
+    the double must be the one nearest to such an amount (at most 9 significant digits, so it round-trips). -0 is 0."""
+    if value is None:
+        return None
+    if round(value, 4) != value:
+        raise ValueError("at most four decimal places")
+    return value + 0.0
+
+
+Price = Annotated[StrictFloat | None, Field(ge=0, le=PRICE_MAX, allow_inf_nan=False), AfterValidator(_price)]
+
 
 class Routing(Body):
     generation_public: UUID | None
@@ -165,6 +180,8 @@ class AIProvider(Body):
     api_key_configured: bool
     healthy: bool | None
     last_checked_at: datetime | None
+    input_price: Price
+    output_price: Price
 
 
 def _no_nul(value: str | None) -> str | None:
@@ -184,7 +201,9 @@ class AIProviderWrite(Body):
     model_name: str = Field(min_length=1, max_length=200)
     connector_id: UUID | None = None
     enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, max_length=4096)
+    input_price: Price = None  # ADR-036: remote entries only; null is not known
+    output_price: Price = None
 
     _text = field_validator("name", "provider_type", "base_url", "model_name", "api_key")(_no_nul)
 
@@ -197,6 +216,8 @@ class AISettings(Body):
     output_locale: OutputLocale
     routing: Routing
     providers: list[AIProvider] = Field(max_length=20)
+    daily_spent: float = Field(ge=0)  # ADR-036: today (UTC); in flight or of unknown cost counts at its reservation
+    daily_spent_unknown: bool
 
 
 class AISettingsWrite(Body):

@@ -78,6 +78,11 @@ def settings(providers: Any = (), routing: dict[str, Any] | None = None, **chang
     }
 
 
+def read_back(written: dict[str, Any], spent: float = 0.0, unknown: bool = False) -> dict[str, Any]:
+    """What GET answers for settings saved as written: with today's spend, which is read only (ADR-036)."""
+    return written | {"daily_spent": spent, "daily_spent_unknown": unknown}
+
+
 def as_written(provider: dict[str, Any], **changes: Any) -> dict[str, Any]:
     return {key: provider[key] for key in WRITE_KEYS} | changes
 
@@ -152,7 +157,7 @@ def test_a_workspace_without_settings_reads_the_defaults(
     page, _ = signed_in(ai_app, account)
     response = page.get(AI)
     assert response.status_code == 200
-    assert contract.check("getAISettings", response) == settings()
+    assert contract.check("getAISettings", response) == read_back(settings())
     with live_db.admin() as su:
         row = su.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s", (account.workspace_id,)).fetchone()
     assert row is None
@@ -553,7 +558,7 @@ def test_switches_take_json_booleans_and_budgets_finite_non_negative_numbers(
 ) -> None:
     page, csrf = signed_in(ai_app, make_account())
     assert refused(put(page, csrf, settings(**changes)), contract) == [f"body.{field}"]
-    assert page.get(AI).json() == settings()
+    assert page.get(AI).json() == read_back(settings())
 
 
 @pytest.mark.parametrize(
@@ -1075,3 +1080,56 @@ def test_an_address_the_api_cannot_show_is_kept_only_switched_off_and_never_carr
     moved = put(page, csrf, settings([renamed, spare | {"location": "connector", "connector_id": lan}]))
     assert moved.status_code == 200, moved.text
     assert stored_rows(live_db, account) == {"renamed": ("remote", raw, False), "spare": ("connector", "", False)}
+
+
+def test_prices_are_saved_and_read_back_and_only_a_remote_entry_has_them(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-036 point 3: US dollars per million tokens, at most four decimals, 0 to 10,000; null is not known."""
+    page, csrf = signed_in(ai_app, make_account())
+    priced = REMOTE | {"input_price": 0.15, "output_price": 0.6}
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([priced])))["providers"]
+    assert (entry["input_price"], entry["output_price"]) == (0.15, 0.6)
+    assert contract.check("getAISettings", page.get(AI))["providers"][0] == entry
+    again = put(page, csrf, settings([as_written(entry) | {"input_price": 10000, "output_price": 0.0001}]))
+    assert [(e["input_price"], e["output_price"]) for e in contract.check("setAISettings", again)["providers"]] == [
+        (10000, 0.0001)
+    ]
+    cleared = put(page, csrf, settings([as_written(entry)]))  # not written: not known
+    assert [(e["input_price"], e["output_price"]) for e in contract.check("setAISettings", cleared)["providers"]] == [
+        (None, None)
+    ]
+    for bad in ({"input_price": 0.00001}, {"output_price": 10000.01}, {"input_price": -1}, {"output_price": "0.1"}):
+        assert refused(put(page, csrf, settings([REMOTE | bad])), contract) == [f"body.providers.0.{next(iter(bad))}"]
+    assert refused(put(page, csrf, settings([host(EMBED) | {"input_price": 0}])), contract) == [
+        "body.providers.0.input_price"
+    ]
+
+
+def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-036 point 5: a UTC day; settled runs at their actual cost, in flight or unknown at their reservation."""
+    account, other = make_account(), make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    assert (page.get(AI).json()["daily_spent"], page.get(AI).json()["daily_spent_unknown"]) == (0, False)
+    runs = [  # (yesterday, state, reserved, actual)
+        (False, "succeeded", "0.05", "0.0125"),
+        (False, "unknown", "0.02", None),  # unknown: counted at its reservation
+        (False, "failed", "0.30", "0"),  # nothing was written: settled at 0
+        (True, "succeeded", "5", "5"),  # the last microsecond of yesterday, UTC
+    ]
+    with live_db.admin() as su:
+        for yesterday, state, reserved, actual in runs:
+            su.execute(
+                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                " model_version, state, reserved_cost, actual_cost, created_at) VALUES (%s, %s, 'probe', %s, 'v1',"
+                " 'v1', %s, %s, %s,"
+                " CASE WHEN %s THEN date_trunc('day', now(), 'UTC') - interval '1 microsecond' ELSE now() END)",
+                (account.workspace_id, entry["id"], "0" * 64, state, reserved, actual, yesterday),
+            )
+    body = contract.check("getAISettings", page.get(AI))
+    assert (body["daily_spent"], body["daily_spent_unknown"]) == (0.0325, True)
+    stranger, _ = signed_in(ai_app, other)
+    assert (stranger.get(AI).json()["daily_spent"], stranger.get(AI).json()["daily_spent_unknown"]) == (0, False)

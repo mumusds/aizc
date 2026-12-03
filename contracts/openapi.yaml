@@ -2163,6 +2163,15 @@ paths:
       summary: 显式批准一次限额provider测试
       tags:
       - settings
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: 每次确认一个新键；同键同体返回原来的收据，同键异体 409（ADR-036）。
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
       responses:
         '202':
           description: 成功
@@ -9209,8 +9218,22 @@ components:
           type:
           - boolean
           - 'null'
-          description: 最近一次探测结果；从未探测为 null。
+          description: 最近一次探测结果；从未探测、或探测之后条目的模型身份、价格或密钥变了，为 null（ADR-036）。
         last_checked_at: *id007
+        input_price: &input_price
+          type:
+          - number
+          - 'null'
+          minimum: 0
+          maximum: 10000
+          description: 输入的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。
+        output_price: &output_price
+          type:
+          - number
+          - 'null'
+          minimum: 0
+          maximum: 10000
+          description: 输出的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。
       required:
       - id
       - name
@@ -9224,6 +9247,8 @@ components:
       - api_key_configured
       - healthy
       - last_checked_at
+      - input_price
+      - output_price
       additionalProperties: false
     AIProviderWrite:
       type: object
@@ -9244,6 +9269,8 @@ components:
           maxLength: 4096
           writeOnly: true
           description: 不写或 null 保留已存的密钥（位置、适配器或地址变了而没有新密钥时作废）；非空字符串替换；空字符串删除。只有 location=remote 的条目能有密钥，不能含控制字符（ADR-036）。
+        input_price: *input_price
+        output_price: *output_price
       required:
       - name
       - location

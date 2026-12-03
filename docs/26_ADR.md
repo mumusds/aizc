@@ -705,137 +705,211 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 
 **影响的文件。** `docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；实现在 T018 第 5 片：`backend/app/ai/egress.py`、`backend/app/ai/outbound.py`（1xx、回复是否完整、沿用调用的截止时间）、`tests/security/test_egress.py`。不新增接口、表、列、命令、类型、枚举值。
 
-## ADR-036｜T029 开工前：模型密钥的加密与写法、费用与每日预算、探测的费用上限、替身模型｜接受
+## ADR-036｜T029 开工前：模型密钥、价格与每次调用的费用上限、每日预算、探测、运行记下模型身份、替身模型｜接受
 
 **背景。** T029（模型可插拔与预算）的步骤与验收，以及 ADR-028、ADR-030 留给它的几件事，合同都没有写到能直接实现的程度：
 
-- **模型密钥。** `setAISettings` 要接受 `api_key`，用服务端加密主密钥（docs/21 第 4 节）加密写进 `provider_configs.secret_ciphertext`。还没定的有：主密钥放在哪个配置键、用什么算法；更新条目时 `api_key` 为 null 是什么意思；改了地址，旧密钥还留不留（T029 的步骤；在此之前非空的 `api_key` 一律 422，T018 第 2 片审核的 R1-02）。后端现在没有任何加密库。
-- **费用与预算。** ADR-030 只定了每日预算是至多两位小数的美元金额。没定的有：一次调用预留多少；费用怎么结算；服务商不报费用时怎么算（docs/12 第 5 节要求记为未知，不记为零）；“每日”按哪个时区。原型的模型页显示“已花 / 预算”，`AISettings` 里却没有已花的数。
-- **探测。** `testAIProvider` 返回任务收据，由 worker 执行（T019）。还没定的有：`max_cost` 的精度（ADR-030 留给 T029）；这个上限怎样跨重试生效；探测结果写到哪里（`AIProvider.healthy`、`last_checked_at` 现在恒为 null，`provider_configs` 没有对应的列）。
-- **探测锁住模型身份。** 按 ADR-030 第 2 条，被 AI 运行记录引用的条目不能改模型身份。探测也写运行记录，所以地址填错的条目测一次就再也改不了，也删不掉；模型条目至多 20 条，名额很快被试错占满（ADR-030 把腾名额留给 T029）。
-- **替身模型。** ADR-024 要 T029 提供替身模型。依赖它的任务在普通开发测试里都走替身，不发真实请求、不产生费用；T029 的验收用“记录调用次数的替身”检查费用上限。替身怎样配置、怎样与正式条目分开，都还没定。
+- **模型密钥。** `setAISettings` 要接受 `api_key`，用服务端加密主密钥（docs/21 第 4 节）加密写进 `provider_configs.secret_ciphertext`。还没定的有：主密钥放在哪、用什么算法；更新条目时 `api_key` 为 null 是什么意思；改了地址，旧密钥还留不留（T029 的步骤；在此之前非空的 `api_key` 一律 422）。后端现在没有任何加密库，remote 条目的地址可以是 `http://`。
+- **费用上限。** 验收要求探测的 `max_cost` 跨重试有效，单次授权不够时不调用。可是合同里没有价格：发送之前算不出一次调用最多花多少，`max_tokens` 只限制输出的长度，不限制金额。每日预算也一样，只在 ADR-030 定了取值。
+- **结算。** 合同没定服务商不报费用时怎么算（docs/12 第 5 节要求记为未知，不记为零），“每日”按哪个时区。原型的模型页显示“已花 / 预算”，`AISettings` 里却没有已花的数。
+- **探测。** `testAIProvider` 返回任务收据，由 worker 执行（T019），`status_url` 指向的 `getJob` 还没有实现。还没定的有：
+  - `max_cost` 的精度（ADR-030 留给 T029）；
+  - 回包丢失后重发，会不会多出一份授权；
+  - 入队以后条目被改了，授权会不会用在别的模型上；
+  - 探测结果写到哪里：`AIProvider.healthy`、`last_checked_at` 现在恒为 null，`provider_configs` 没有对应的列。
+- **名额。** 按 ADR-030 第 2 条，被 AI 运行记录引用的条目不能改模型身份，也删不掉。模型条目至多 20 条，用过的条目一多，工作区就换不了模型；探测也写运行记录，地址填错的条目测一次就锁死了（ADR-030 把腾名额留给 T029）。
+- **替身模型。** ADR-024 要 T029 提供替身。依赖它的任务在普通开发测试里都走替身，不发真实请求、不产生费用；验收用记录调用次数的替身检查费用上限。替身怎样与正式条目分开，生产环境怎样保证用不上它，都还没定。
 - **两列的去留。** `provider_configs.remote_policy` 与 `daily_budget` 不在接口里，去留归 T029（ADR-028 第 2 条、ADR-030 第 1 条）。
 
 **决定。**
 
 1. **主密钥与加密。**
-   - `app_config.json` 增加可选的键 `secret_key`：32 个随机字节的标准 Base64（44 个字符，可用 `python3 -c "import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"` 生成）。格式不对，程序拒绝启动。
-   - 加密用 libsodium 的 AEAD `crypto_aead_xchacha20poly1305_ietf`，经 PyNaCl 调用。后端因此新增 PyNaCl 依赖，锁文件照 `pyproject.toml` 的 `exclude-newer` 只取发布满两周的版本。这仍是 docs/04 已选的 libsodium，不自己实现密码算法（AGENTS.md）。
-   - 关联数据是 `techvault:provider-key:v1:<workspace_id>:<条目 id>`，所以一条密文搬到别的条目或别的工作区就解不开。
+   - `app_config.json` 增加可选的键 `secret_key`：32 个随机字节的标准 Base64（44 个字符）。格式不对，程序拒绝启动。
+   - 加密用 libsodium 的 AEAD `crypto_aead_xchacha20poly1305_ietf`，经 PyNaCl 调用。后端因此新增 PyNaCl 依赖，锁文件照 `pyproject.toml` 的 `exclude-newer` 取版本。这仍是 docs/04 选定的 libsodium，不自己实现密码算法。
+   - 关联数据是 `techvault:provider-key:v1:<workspace_id>:<条目 id>`：一条密文搬到别的条目或别的工作区就解不开。
    - 存储格式：1 字节版本号 `0x01`，24 字节随机 nonce，然后是密文。
-   - 只在出口最后一跳、写出请求之前解密，以 `Authorization: Bearer <密钥>` 发给这个条目自己的地址。密钥不进日志、错误、运行记录，也不进任何响应（接口只给 `api_key_configured`）。
-   - 解不开（主密钥换了、或密文损坏）时，出口不发送，记一条失败的运行，原因 `key_unreadable`；使用者重新填写密钥即可。
    - 没有配置 `secret_key` 时，带非空 `api_key` 的 `setAISettings` 返回 503（`encryption_unavailable`），不改动已存的设置。
-   - 主密钥轮换不在 M1：换主密钥以后，所有已存的密钥都要重新填写。
+   - 密钥只在出口最后一跳、写出请求之前解密，以 `Authorization: Bearer <密钥>` 发给这个条目自己的地址。
+   - **带密钥的条目只走 HTTPS。** 发送时验证证书与主机名，照旧只连校验过的地址、不跟随重定向（ADR-028 第 6 条）。
+     - 保存时，带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目返回 422，`body.providers.<序号>.base_url`。
+     - 最后一跳在解密之前再核对一次，以覆盖已有数据：不合规就不发送，原因 `insecure_transport`。
+     - 不带密钥的 `http://` 条目照旧可用，例如开发与测试用的本机记录端点。
+   - 密钥不进日志、错误、运行记录与任何响应：接口只给 `api_key_configured`。
+   - 解不开（主密钥换了，或密文损坏）时，出口不发送，原因 `key_unreadable`；使用者重新填写即可。主密钥轮换不在 M1。
 2. **`AIProviderWrite.api_key` 的写法。**
-   - 不写或为 null：保留这条已存的密钥（新条目就是没有密钥）。只有下一点的例外。
-   - 条目的 `location`、`provider_type`、`base_url` 任何一项变了，而请求没有给新的非空密钥：已存的密钥作废，`api_key_configured` 变为 false。密钥只发给使用者填写它时的那个地址，不跟着条目换地方。
-   - 非空字符串：换成这个密钥。至多 4096 个字符，不能含控制字符（C0、DEL、C1；含换行），否则 422，`body.providers.<序号>.api_key`。OpenAPI 加 `maxLength: 4096`。
+   - 不写或为 null：保留已存的密钥（新条目就是没有）。只有一个例外：条目的 `location`、`provider_type`、`base_url` 任何一项变了，而请求没有给新的非空密钥，已存的密钥作废，`api_key_configured` 变为 false。密钥只发给使用者填写它时的那个地址。
+   - 非空字符串：换成这个密钥。至多 4096 个字符，不能含控制字符（C0、DEL、C1），否则 422，`body.providers.<序号>.api_key`。OpenAPI 加 `maxLength: 4096`。
    - 空字符串：删除已存的密钥。
-   - 只有 `location=remote` 的条目能有密钥。host 与 connector 条目带非空 `api_key` 返回 422：host 条目由实例配置定义，connector 条目的密钥在连接器本机。
+   - 只有 `location=remote` 的条目能有密钥。host 与 connector 条目带非空 `api_key` 返回 422。
    - ADR-030 第 2 条“原样带上撤下的条目”要求 `api_key` 为 null 或不写，这一点不变。
-3. **费用。**
-   - 金额都是美元。`ai_runs.reserved_cost` 是发送前预留的上限；`actual_cost` 是结算后的费用，为 null 表示未知。
-   - 结算：
-     - 什么都没写出就结束的（出口拒绝，或连接没建起来），`actual_cost` 为 0。
-     - 收到回复、回复的 `usage.cost` 是有限的非负数（OpenAI 兼容接口里报费用的服务商这样返回），记为这个数，不论状态码。
-     - 其余情况（回复不带费用，没有收到可用的回复，状态是 `unknown`）记 null，即未知，不记为零（docs/12 第 5 节）。
-   - 用量：回复带 `usage.prompt_tokens`、`completion_tokens` 时，记进 `ai_runs.input_tokens`、`output_tokens`，并按条目的位置累加到 `usage_counters`：remote 记 `ai_remote_tokens`，host 与 connector 记 `ai_local_tokens`。
-   - host 与 connector 条目不计费：预留为 0，结算为 0。
-4. **每日预算。**
+3. **价格与每次调用的费用上限。**
+   - `AIProviderWrite` 与 `AIProvider` 增加 `input_price` 与 `output_price`，单位是“美元每一百万个词元”，每项为 null（不知道），或 0 到 10,000、至多四位小数的数。读取与判断照 ADR-030 第 1 条的双精度办法，只是小数位改为四位。两项存在 `provider_configs.capabilities` 的 `prices` 键里，不改表结构。
+   - 只有 remote 条目能填价格。host 与 connector 条目不计费，价格必须为 null，否则 422。
+   - 发往 remote 条目的每次调用，出口在发送前算出这次调用的**费用上限**。
+     - 输入词元的上界：按 UTF-8 计算，请求里全部要送去的文字的字节数，加上每条消息或每个输入 16 个。一个词元至少对应一个字节。
+     - 输出词元的上界：生成调用的 `max_tokens`，必填，由发起调用的任务给出，探测是 1。嵌入与重排没有输出词元。
+     - 上限 = 输入上界 × `input_price` / 1,000,000 + 输出上界 × `output_price` / 1,000,000，按十进制精确计算。
+   - 任一项价格为 null 时，上限未知。上限未知的调用：
+     - 工作区设了每日预算，或调用带费用上限（例如探测）时，不发送，原因 `price_unknown`；
+     - 没有预算也没有上限时照常发送，预留记 0，结算按第 4 条。
+   - 上限按使用者填写的价格计算。服务商实际收费高于它所报的价格时，会超出上限。按回复结算的实际费用照样计入当日已花与探测的授权余额，此后的调用照常核对。
+4. **结算与用量。**
+   - 金额都是美元。`ai_runs.reserved_cost` 是发送前预留的上限，`actual_cost` 是结算后的费用，null 表示未知。
+   - host 与 connector 条目的运行，预留与结算都是 0。
+   - remote 条目的运行按下面的顺序结算：
+     1. 什么都没写出就结束的（出口拒绝，或连接没建起来）：0；
+     2. 回复带有限的非负 `usage.cost`：这个数；
+     3. 价格已知，回复带 `usage.prompt_tokens`、`completion_tokens`：词元数乘价格；
+     4. 其余（回复不带用量或费用，没收到可用的回复，状态是 `unknown`）：null，即未知，不记为零（docs/12 第 5 节）。
+   - 回复带词元数时，记进 `ai_runs.input_tokens`、`output_tokens`，并按运行发生时条目的位置累加到 `usage_counters`：remote 记 `ai_remote_tokens`，host 与 connector 记 `ai_local_tokens`。
+   - 每个角色必须有的输出，与可有可无的计费字段分开判断：
+     - 必须有的输出（第 9 条）合规，就算成功，不论带不带用量与费用；
+     - 必须有的输出缺失或类型不对，算回复不合规。
+5. **每日预算。**
    - “每日”是 UTC 的自然日，按 `ai_runs.created_at` 归日。
-   - 当日已花：这个工作区当天 `location=remote` 的各条运行的 `COALESCE(actual_cost, reserved_cost)` 之和。已结算的按实际费用计；在途的与费用未知的，按预留计。
-   - 每次发往 remote 条目的调用都带一个费用上限（`max_cost`）。出口记录这条运行时把它记成 `reserved_cost`，同时核对预算：`daily_budget` 不为 null 且当日已花加上这次预留超过预算时，不发送，记一条失败的运行，原因 `budget_exhausted`（预留与结算都是 0）。
-   - 同一工作区的预算核对与预留按工作区串行，不会有两次调用都看到同一份余额。
+   - **当日已花**是这个工作区当天全部运行的 `COALESCE(actual_cost, reserved_cost)` 之和。按第 4 条，非 remote 的运行都是 0，所以不必看条目现在在哪里：条目后来改成 host、改了身份或被删除，它当天已经花掉的都不变。
+   - **预留。** 出口记录一条运行时，把这次调用的上限记成 `reserved_cost`。同时核对预算：`daily_budget` 不为 null，且当日已花加上这次预留超过预算时，不发送，记一条失败的运行，原因 `budget_exhausted`，预留与结算都记 0。
+   - 同一工作区的核对与预留串行：在锁住这个工作区的 `ai_settings` 行之后进行，不会有两次调用看到同一份余额。
+   - **最后一跳再核对一次。** 在 ADR-031 的最后一次判定里，锁住设置行之后，按当前的预算重新核对。这时当日已花里有这次的预留，只算一次。如果预算已经收紧、容不下这次调用，就不发送，原因 `budget_exhausted`，这次的预留结算为 0。
    - `daily_budget` 为 null 表示不设预算，不拦截。
-   - 普通调用的上限由发起调用的任务给出（T053 的路由按用途定）。T029 提供这套机制，并用探测与替身验收。
    - `AISettings`（`getAISettings` 与 `setAISettings` 的响应）增加两个只读字段：
-     - `daily_spent`：当日已花，美元，非负数；
-     - `daily_spent_unknown`：当日已花里有没有按预留计的未知费用。
+     - `daily_spent`：当日已花，美元，非负；
+     - `daily_spent_unknown`：当日有没有 `actual_cost` 为 null 的运行（在途或结算为未知）。
 
-     界面据此显示“已花 / 预算”，并在预算用尽时提示；被预算拦下的探测任务，错误码是 `budget_exhausted`。
-5. **探测（`testAIProvider`）。**
-   - `max_cost` 是这一次探测连同重试在内可以花的总上限：美元，0 到 1，至多两位小数，按 ADR-030 第 1 条的办法读取与判断。OpenAPI 在说明里写明。界面先让使用者看到并确认这个上限，取消就不发请求；提交的值就是界面显示的值。
-   - 请求时直接返回错误、不入队的情况：
-     - 条目不是本工作区的：404；
-     - 条目停用，或生成条目所在工作区的 `ai_settings.enabled` 为 false：422；
-     - connector 条目：422，连接器那一跳在 T052。
-   - 合规的请求入队一个 `ai_probe` 任务，载荷是条目 id、`max_cost` 与发起人，`max_attempts` 为 3。返回 202，`status_url` 是 `/api/v1/jobs/<id>`。
-   - 每次尝试发一个合成请求，不带任何资源内容：
+     界面据此显示“已花 / 预算”，并在预算用尽时提示。
+6. **探测（`testAIProvider`）。**
+   - **请求。**
+     - `max_cost` 是这一次探测连同重试可以花的总上限：美元，0 到 1，至多两位小数，按 ADR-030 第 1 条的办法读取。界面先让使用者看到并确认它，取消就不发请求；提交的值就是界面显示的值。
+     - 请求必须带 `Idempotency-Key`（OpenAPI 给这个操作加上必填的请求头），界面每次确认生成一个新键。同键同体返回原来的收据；同键异体返回 409 `idempotency_conflict`。所以回包丢失后重发，不会多出一份授权。
+   - **不入队、直接返回的错误。**
+     - 404：条目不是本工作区的。
+     - 422：条目停用；生成条目所在工作区的 `ai_settings.enabled` 为 false；connector 条目（那一跳在 T052）；实例撤下的 host 条目；remote 条目价格未知；`max_cost` 不够一次尝试的上限。
+   - **入队。** 合规的请求入队一个 `ai_probe` 任务，`max_attempts` 为 3，任务的 `dedupe_key` 由工作区内的幂等键决定。载荷是：
+     - 条目 id；
+     - 确认时的条目指纹：模型身份、价格与密钥密文的 SHA-256；
+     - `max_cost`，以 0 到 100 的整数美分保存，由校验过的两位小数金额精确换算，worker 按美分还原；
+     - 发起人。
+
+     返回 202，`status_url` 是 `/api/v1/jobs/<id>`。`getJob` 由 T029 实现：本工作区、`jobs:read`，只给状态与错误码。
+   - **每次尝试发什么。** 一个合成请求，不带任何资源内容，和其他调用一样经过出口的全部判定：
      - 生成条目：一条用户消息 `ping`，`max_tokens` 为 1；
      - 嵌入条目：输入 `ping`；
      - 重排条目：查询与文档都是 `ping`。
+   - **每次尝试发送之前的判定。** 在一个事务里依次进行，全部通过才发送：
+     1. 锁住任务行，核对这次的租约还是当前的租约；
+     2. 核对条目当前的指纹与载荷里的相同；
+     3. 算出授权余额：`max_cost` 减去这个任务已有各次运行的 `COALESCE(actual_cost, reserved_cost)`；
+     4. 核对这次尝试的上限不超过授权余额，也不超过当日预算的余额；
+     5. 记下带 `job_id` 的运行与预留。
 
-     这个请求和其他调用一样经过出口的全部判定。
-   - 授权余额 = `max_cost` 减去这个任务之前各次尝试的 `COALESCE(actual_cost, reserved_cost)`。remote 条目的每次尝试预留全部授权余额。
-     - 余额为 0 时不调用，任务失败，错误码 `max_cost_exhausted`。所以 `max_cost` 为 0 的 remote 探测一次也不发；第一次结果未知、余额又用完时，不会再试。
-     - 每日预算同样核对这次预留。
-   - 结果：
-     - 收到 2xx 且格式合规的回复：任务成功，条目正常；
-     - 其余明确失败（4xx、被出口拒绝、回复不合规）：任务失败，不重试，条目不可用；
-     - 没写出就断开、5xx、超时或状态未知：还有授权余额就重试，没有就失败。
-   - 探测结果写在 `provider_configs.capabilities` 的 `probe` 键里：是否正常、检查时间、任务 id。`AIProvider.healthy` 与 `last_checked_at` 从这里读，从未探测过为 null。条目的模型身份变了，这一项清空。
-6. **探测不锁模型身份。**
-   - 探测的运行（`purpose=probe`）在 `result` 里记下当时的模型身份：位置、适配器、按 `shown_url` 显示的地址、模型名。这样记录本身就说明了它测的是哪个模型。
-   - 因此，只被探测运行引用的条目可以改模型身份，不返回 409。改了以后，探测结果按第 5 条清空，密钥按第 2 条作废。被其他运行或嵌入档案引用的，照 ADR-030 第 2 条返回 409。
-   - 删除条目仍然要求没有任何运行引用。只被探测引用的条目可以就地改成别的模型，不再因为试错占名额。运行记录的保留期仍不在 M1，名额问题由使用者改用已有条目解决。
-7. **适配器。**
-   - `provider_type=openai_compatible`：按 ADR-028 第 6 条绑定的路径与模型名发送。
-     - 生成：`/chat/completions`，从 `choices[0].message.content` 取文字；
-     - 嵌入：`/embeddings`，向量必须是 1024 维（`embedding_dimension`）；
-     - 重排：`/rerank`，从 `results[].index`、`relevance_score` 取分数。
+     任何一项不通过就不发送，任务失败，错误码依次是 `lease_lost`（不改任务）、`entry_changed`、`max_cost_exhausted`、`budget_exhausted`。租约交接时，旧 worker 已经提交的预留会算进新 worker 看到的余额，所以同一份授权花不出两次。出口的最后一次判定再核对一次指纹。
+   - **结果。**
+     - 收到 2xx 且第 4 条要求的输出合规：任务成功，条目正常。
+     - 其余明确的失败（4xx、被出口拒绝、回复不合规）：任务失败，不重试，条目不可用。
+     - 没写出就断开、5xx、超时，或状态未知：授权余额还够一次尝试的上限就重试，不够就失败。状态未知的运行按预留计入余额，所以第一次结果未知、余额又不够时，不会再调用。
+   - **写回。** 探测结果写在 `provider_configs.capabilities` 的 `probe` 键里：是否正常、检查时间、任务 id、指纹。写回时核对条目当前的指纹与任务的相同，不同就丢弃。`AIProvider.healthy` 与 `last_checked_at` 只在 `probe` 的指纹等于条目当前的指纹时才给出，否则为 null。这样入队后改址、发出后回复前改址，迟到的结果都不会落到新的配置上。
+7. **运行记下模型身份，不再锁住条目。**
+   - 每条运行在记录时，就在 `result` 里写下当时的模型身份：位置、适配器、按 `shown_url` 显示的地址、模型名、连接器。结束时只往 `result` 里添加，不覆盖它们。运行记录自己说明它用的是哪个模型。
+   - ADR-030 第 2 条的“被 AI 运行记录引用的条目不能改模型身份、不能删除”改为：**只有嵌入档案**锁住条目，被嵌入档案引用的条目不能改模型身份、不能删除，因为向量依赖模型。只被运行引用的条目可以改模型身份，也可以删除。
+   - 改了身份，探测结果按第 6 条失效，密钥按第 2 条作废。
+   - 表结构：`ai_runs.provider_config_id` 可以为 null，外键改为 `ON DELETE SET NULL (provider_config_id)`。删除条目以后，它的运行留着，靠 `result` 里的身份说明用的是什么模型；当日已花不受影响。出口记录新的运行时照旧要求有条目。
+   - docs/12 第 4 节的相应说法同步修改。名额由此可以腾出：删掉或改掉不再用的条目。
+8. **两列。**
+   - `provider_configs.daily_budget` 留在表里，不读不写。
+   - `remote_policy` 不参与任何判定，工作区的开关与预算只在 `ai_settings`。条目改成非 remote 时，照旧写回 `disabled`，以满足表上的约束。
+   - 不删这两列。
+9. **适配器。**
+   - `provider_type=openai_compatible`：按 ADR-028 第 6 条绑定的路径与模型名发送。各角色必须有的输出：
+     - 生成：`/chat/completions`，`choices[0].message.content` 是字符串；
+     - 嵌入：`/embeddings`，`data[0].embedding` 是 1024 个有限数（`embedding_dimension`）；
+     - 重排：`/rerank`，`results[]` 的 `index` 与 `relevance_score`。
 
-     用量与费用按第 3 条读取。字段缺失或类型不对，都算回复不合规。
-   - M1 的能力探测只判断是否正常（第 5 条），不探测功能清单。
-8. **替身模型。**
-   - `provider_type=fake`。`app_config.json` 增加可选的键 `fake_models`，默认 false，生产环境保持 false。
-     - 为 true 时：实例的 `host_models` 可以列出替身，工作区可以写 remote 的替身条目，这类条目的 `base_url` 为空。
-     - 为 false 时：`setAISettings` 对替身条目返回 422，出口拒绝已存的替身条目，原因 `fake_disabled`。
-   - 替身在出口的最后一跳代替网络发送，此前的全部判定照常（开关、策略、预算、运行记录）。它不建立任何连接，按固定规则回复：
-     - 生成：默认回复一段写明用途的固定 JSON；测试可以在进程内按用途登记回复。
-     - 嵌入：由输入的 SHA-256 确定的 1024 维向量。
-     - 重排：按文档原有顺序给分。
-   - 用量按输入的字节数推算。费用、故障与快慢由模型名决定：
-     - `fake-cost-<金额>` 每次报这个费用；
-     - `fake-cost-unknown` 不报费用；
-     - `fake-down` 总是 503；
-     - `fake-flaky` 第一次失败、之后成功；
-     - 其余名字报 0。
-   - 替身在进程内记下每次被调用的条目与用途，测试用来数调用次数。依赖 T029 的任务在普通开发测试里都走替身，不发真实请求，不产生费用。
-   - 例外：T053 用正式适配器连本地记录端点复验出口（ADR-024）。真实模型评测（G5）仍要人签名的计费授权。
-9. **两列不用。** `provider_configs.remote_policy` 与 `daily_budget` 留在表里，接口与出口都不读不写。工作区的开关与预算只在 `ai_settings`。不改表结构。
-10. **G5 与界面另行定。**
-    - G5（真实模型评测）的入口归 T029（ADR-017），属护栏改动，由 T029 另开 PR、人合并：没有人签名的计费授权（`.ai/approvals.json` 的 `extra_billable_test_api_calls`）时判为 NOT_RUN。
-    - 模型设置页的界面（原型里探测的确认对话框、撤下条目的标示、模型页的文案键）由 T029 在实现界面之前另写 ADR 定下。
+     `usage` 与 `usage.cost` 是可有可无的计费字段，按第 4 条读取。
+   - M1 的能力探测只判断是否正常（第 6 条），不探测功能清单。
+10. **替身模型。**
+    - `provider_type=fake`。替身只能由测试代码注册：测试构造应用与 worker 时，把替身的发送实现交给出口。生产的启动入口（`techvault` 命令、API 与 worker 的进程入口）不注册替身，也没有打开它的配置键。
+    - 替身没有注册时：
+      - `setAISettings` 对新加的、启用的或被路由指向的替身条目返回 422；
+      - 已存的替身条目可以原样带上并停用，规则同 ADR-030 第 2 条对撤下的 host 条目，所以关掉外发的保存不会被它挡住；
+      - 出口拒绝替身条目，原因 `fake_unavailable`。
+    - 替身注册了以后，测试可以写 remote 的替身条目（`base_url` 为空，价格照常填写），也可以在实例的 `host_models` 里列出替身。
+    - 出口在最后一跳用替身代替网络发送，此前的全部判定照常（开关、策略、价格、预算、运行记录、指纹）。替身不建立任何连接，按固定规则回复：
+      - 生成：默认回复一段写明用途的固定 JSON，测试可以在进程内按用途登记回复；
+      - 嵌入：由输入的 SHA-256 确定的 1024 维向量；
+      - 重排：按文档原有顺序给分。
+    - 替身按输入的字节数报词元数，按条目的价格报费用。模型名决定例外：
+      - `fake-cost-<金额>`：报这个费用，可以高于上限，用来检查超收；
+      - `fake-cost-unknown`：不报费用与用量；
+      - `fake-down`：总是 503；
+      - `fake-flaky`：第一次 503，之后成功；
+      - `fake-lost`：按“已写出、回复丢失”结束，状态 `unknown`。
+    - 替身在进程内记下每次被调用的条目与用途，测试用来数调用次数。
+    - 依赖 T029 的任务在普通开发测试里都走替身。例外：T053 用正式适配器连本地记录端点复验出口（ADR-024）。真实模型评测（G5）仍要人签名的计费授权。
+11. **机器合同与最小实现同一版本。** 本决定改动的机器合同在同一个 PR 里生效：
+    - OpenAPI：`AISettings` 的两个只读字段；`AIProvider` 与 `AIProviderWrite` 的价格；`api_key` 的长度与说明；`max_cost` 的说明；`testAIProvider` 必填的 `Idempotency-Key`。
+    - 表结构：`ai_runs.provider_config_id`。
+
+    这个 PR 同时带上让门禁照旧通过的最小实现：
+    - 读写模型与这些合同一致；
+    - `daily_spent` 与 `daily_spent_unknown` 由 `ai_runs` 真实汇总；
+    - 价格的保存与读回。
+
+    其余由 T029 实现：
+    - 加密、探测、替身、结算、预算拦截；
+    - 出口记下运行的模型身份；
+    - 第 7 条放开只被运行引用的条目。
+
+    在那之前，接口对这类条目照旧返回 409。表结构已经允许删除它们，所以删除之前要先锁住条目、再查有没有运行，与出口的 `FOR KEY SHARE` 互斥。
+12. **G5 与界面另行定。**
+    - G5（真实模型评测）的入口归 T029（ADR-017），属护栏改动，由 T029 另开 PR、人合并：没有人签名的计费授权（`.ai/approvals.json` 的 `extra_billable_test_api_calls`）时判为 NOT_RUN。G5 要核对实际选用的是正式适配器而不是替身。docs/12 第 8 节“未授权时记为 BLOCKED”改为 NOT_RUN，与门禁执行器一致。
+    - 模型设置页的界面（原型里探测的确认对话框、价格的填写、撤下条目与替身条目的标示、模型页的文案键）由 T029 在实现界面之前另写 ADR 定下。
 
 **代价。**
-- 后端新增 PyNaCl 依赖（libsodium）。主密钥丢失或更换，所有已存的模型密钥都要重新填写；主密钥要与数据库备份分开保管（docs/21 第 4 节）。
-- 服务商不报费用时，每次调用都按预留计入当日已花。上限给得越宽，预算消耗得越快；界面要说明“未知费用按上限计”。
+- 后端新增 PyNaCl 依赖。主密钥丢失或更换，已存的模型密钥都要重新填写；主密钥要与数据库备份分开保管。
+- 带密钥的条目只能用 HTTPS。
+- 云端条目要填价格，才能设预算或做探测。价格按使用者填写的算，服务商收得更高时会超出上限，超出部分照样记账。
+- 上限按字节数估计输入词元，比实际宽；服务商不报费用时，按上限计入当日已花，预算消耗得比实际快。
 - 预算按 UTC 归日，东八区的使用者在早上八点换日。
-- 只被探测引用的条目可以改模型身份，于是“一条运行记录对应的条目当前的身份”对探测运行不成立，要看运行自己记下的身份。
+- 运行不再锁住条目，要知道一条运行用的是什么模型，看它自己记下的身份。条目删除以后，运行的 `provider_config_id` 为 null。
 - connector 条目在 T052 之前不能探测。
 
-**迁移方式。** 不涉及数据，也不改表结构。`app_config.json` 的两个新键都是可选的，已有的配置文件不用改。
+**迁移方式。** 产品还没有发布，没有既有数据。表结构的改动直接写进 `database/001_initial.sql`：`ai_runs.provider_config_id` 去掉 NOT NULL，外键加 `ON DELETE SET NULL (provider_config_id)`。`app_config.json` 的新键是可选的，已有的配置文件不用改。
 
 **测试。**
+- 本 PR：
+  - `validation/test_contracts.py` 用 `TestProviderRequest` 的校验器检查正反例：接受合法的 0.29；拒绝缺上限、字符串上限、越界值，以及缺少或为 false 的 `allow_billable`。
+  - 同一文件还检查：`api_key` 的 `maxLength` 是 4096；价格的范围；`AISettings` 的两个只读字段必填，且不在写入模型里；`testAIProvider` 的 `Idempotency-Key` 必填。
+  - `validation/test_database_live.py`：删除只被运行引用的条目以后，运行留着，`provider_config_id` 为 null；被嵌入档案引用的条目照旧删不掉。
+  - G2、G6 的现有一致性测试照旧通过；新增用例检查 `daily_spent` 等于当天运行的汇总（含按预留计的未知费用），价格保存后读回不变。
 - 由 T029 实现并验收：
-  - 密文的格式与关联数据：换工作区、换条目都解不开；密钥不出现在日志、错误、运行记录与响应里。
-  - `api_key` 的四种写法：不写或 null 保留；改了地址而没有新密钥时作废；非空字符串替换，超长或含控制字符 422；空字符串删除。host、connector 条目带密钥 422；没有主密钥时 503。
-  - 结算：没写出就结束的记 0；回复带费用的按回复记；不带的记 null，并按预留计入当日已花。
-  - 预算：当日已花加预留超过预算时，零次发送，记一条 `budget_exhausted` 的运行；`daily_spent`、`daily_spent_unknown` 与运行记录一致。
-  - 探测：用记录调用次数的替身检查。
-    - `max_cost` 为 0 的 remote 探测零次调用。
-    - `fake-flaky` 第一次失败后重试，两次的花费合计不超过上限。
-    - 第一次结果未知、余额用完时不再调用。
-    - 停用的条目与 connector 条目 422，没有任务入队。
-    - 结果写进 `healthy` 与 `last_checked_at`。
-  - 探测运行记下模型身份；只被探测引用的条目改地址成功，密钥作废、探测结果清空；被其他运行引用的 409。
-  - 替身：`fake_models` 为 false 时 422，出口拒绝；为 true 时零个网络连接。
-- `validation/test_contracts.py`：
-  - `AIProviderWrite.api_key` 的 `maxLength` 是 4096；
-  - `AISettings` 有 `daily_spent` 与 `daily_spent_unknown`，且都是必填；
-  - `TestProviderRequest.max_cost` 的范围是 0 到 1。
+  - 密文的格式与关联数据：换工作区、换条目都解不开。
+  - 密钥不出现在日志、错误、运行记录与响应里。
+  - `api_key` 的四种写法；`http://` 加密钥 422，最后一跳也拒绝已有的这类数据。
+  - 价格与上限：
+    - 计数替身确认 0.01 的授权，价格使上限为 0.02 时，零次调用；
+    - 重试时余额不够，零次调用；
+    - `fake-cost` 超收时，照实结算，之后的尝试按余额拦下。
+  - 结算的四种情况：
+    - 有效的 2xx 不带费用，结算为 null 且探测成功；
+    - `fake-lost` 记 `unknown`，保留预留，探测总调用次数为 1；
+    - 先在 remote 条目上花费，再把条目改成 host，当日已花不变。
+  - 预算：
+    - 超出预算时零次发送，记 `budget_exhausted`；
+    - 解析地址期间把预算降为 0，记录端点收到零次。
+  - 探测：
+    - 同一幂等键重发，只有一个任务、一次调用；
+    - 制造租约交接，同一份授权只产生一次计费调用；
+    - 入队后改址、发出后回复前改址，结果都不落到新配置上；
+    - `status_url` 读到终态。
+  - 名额：20 个条目都有普通运行时，删掉一个、加一个新模型并能调用成功；被嵌入档案引用的条目仍然 409。
+  - 替身：
+    - 没注册时，原样带上已停用的替身条目，同时关闭外发，保存成功；
+    - 生产入口读到任何配置都用不上替身；
+    - 注册以后零个网络连接。
 
 **影响的文件。**
-- 合同与文档：`contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`docs/12_AI_PROVIDERS_PROMPTS.md`（第 5 节）、`docs/21_DEPLOYMENT.md`（第 4 节）、`docs/29_REVIEW_CHANGELOG.md`、`validation/test_contracts.py`、`MANIFEST.json`。
-- 新增 `AISettings.daily_spent`、`daily_spent_unknown` 两个响应字段，与 `ai_probe` 任务类型（`jobs.type` 是自由文本，不是枚举）。不新增接口、表、列、命令、枚举值。
+- 合同：`contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`database/001_initial.sql`。
+- 文档：`docs/12_AI_PROVIDERS_PROMPTS.md`（第 4、5、8 节）、`docs/21_DEPLOYMENT.md`（第 4 节）、`docs/29_REVIEW_CHANGELOG.md`。
+- 验证与清单：`validation/test_contracts.py`、`validation/test_database_live.py`、`MANIFEST.json`。
+- 最小实现与测试：`backend/app/api/schemas.py`、`backend/app/api/ai_settings.py`，以及相应的测试。
+- 新增 `AISettings` 两个只读响应字段、`AIProvider` 与 `AIProviderWrite` 两个价格字段、`testAIProvider` 的 `Idempotency-Key` 请求头，以及 `ai_probe` 任务类型（`jobs.type` 是自由文本，不是枚举）。不新增接口、表、列、命令、枚举值。

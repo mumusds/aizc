@@ -77,7 +77,7 @@ sudo install -m 0400 -o 10001 -g 10001 app_config.json migrator_config.json ops/
 - 服务端加密主密钥用于加密模型密钥、webhook 地址等配置，与数据库备份分开保管。它**不是**保险箱的密钥——保险箱的密钥只在使用者手里。
 - 初始化密钥是一次性的：用它创建第一个管理员之后即作废。
 - 两个配置文件都是 JSON，写错或多出的键会让程序拒绝启动。T025 起用到的键：`app_config.json` 有 `database_url`（运行角色的 `postgresql://` 连接串）、`public_origin`（浏览器里的地址，如 `https://你的域名`，带 Cookie 的写请求必须来自它）、`bootstrap_secret`（至少 32 个字符，可用 `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` 生成；建好管理员后可以删掉）；`migrator_config.json` 只有 `database_url`。其余几项（加密主密钥、SMTP、对象存储路径）由实现它们的任务加入。T018 起 `app_config.json` 还有三个可选的键（[ADR-028](26_ADR.md)）：`host_models`，本机部署的模型清单，每条写 `base_url`、`provider_type`、`role`、`model_name`，工作区只能从中选用 location=host 的条目，不能自己加或改；`host_networks`，连接本机模型时对端地址必须落在的网段，默认只有回环（`127.0.0.0/8`、`::1/128`），本机模型容器在 Compose 的内部网络里时把那个网段加进来（链路本地地址不支持，模型不能部署在 `169.254.0.0/16` 或 `fe80::/10` 上）；`egress_test_allow`，远程模型条目可以连接的非公网记录端点，每条写 `ip` 与 `port`（精确到那一个端点，同一地址上的其他服务不放行），只给开发与测试用，生产环境保持为空（默认）。
-- 第三方模型的密钥由各使用者在界面里填写，不放在环境变量里。T029 起 `app_config.json` 还有两个可选的键（[ADR-036](26_ADR.md)）：`secret_key`，服务端加密主密钥，32 个随机字节的标准 Base64（44 个字符，可用 `python3 -c "import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"` 生成），用来加密使用者填写的模型密钥；没有它时不能保存模型密钥，换了它以后已存的密钥都要重新填写。`fake_models`，是否允许替身模型（`provider_type=fake`），只给开发与测试用，生产环境保持 false（默认）。
+- 第三方模型的密钥由各使用者在界面里填写，不放在环境变量里。T029 起 `app_config.json` 还有一个可选的键（[ADR-036](26_ADR.md)）：`secret_key`，服务端加密主密钥，32 个随机字节的标准 Base64（44 个字符，可用 `python3 -c "import secrets, base64; print(base64.b64encode(secrets.token_bytes(32)).decode())"` 生成），用来加密使用者填写的模型密钥；没有它时不能保存模型密钥，换了它以后已存的密钥都要重新填写。带密钥的模型条目只能用 HTTPS 地址。替身模型没有配置键，只能由测试代码注册。
 
 ## 5. 启动
 
