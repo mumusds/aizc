@@ -4,14 +4,16 @@ behind the web app's preview server, and the worker running the pipeline's jobs 
 jobs). The database is dropped when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
-Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. While the file TV_E2E_WORKER_PAUSE names exists, the worker
-takes no job (a test holds a save's job back to see it queued first); it says so with that name plus ".held", made
-between cycles, so a test knows no cycle is under way.
+Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. A test can hold the worker back to see a save's job queued
+first: while the directory TV_E2E_WORKER_PAUSE names holds a file <id>.hold, the worker takes no job, and it answers
+each with <id>.held, made between cycles, so the test knows no cycle is under way. Each test lets go of its own hold
+only; the worker goes on once none is left.
 
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
 the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
-keep it.
+keep it, its connection and statements bounded; a drop that does not end in time says what it left, and the exit is
+not 0.
 """
 
 import json
@@ -26,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
 
+import psycopg
 import uvicorn
 from conftest import LiveDatabase, build_database
 
@@ -57,7 +60,8 @@ SEARCH_PREFERENCES = {
 ENGINES = ("chromium", "firefox", "webkit")
 READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
 API_STOP_S = 5  # requests still open when the API stops
-WORKER_STOP_S = 10  # the worker's cycle; with the two above and the drop, within Playwright's grace (30 s)
+WORKER_STOP_S = 10  # the worker's cycle
+DROP_S = 12  # the drop; with the two above, within Playwright's grace (30 s)
 
 
 def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
@@ -98,18 +102,19 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
     """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
     the API stops (before its database is dropped). `ready` once a first cycle is done; a failure goes into `failed`
     and stops the process (SIGTERM: the API shuts down, the database is dropped, the exit is not 0)."""
-    pause = os.environ.get("TV_E2E_WORKER_PAUSE")
-    held = Path(f"{pause}.held") if pause else None
+    holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
     try:
         engine = worker.worker_engine(database_url, jobs.LEASE)
         try:
             while not stop.is_set():
-                if ready.is_set() and pause and held and Path(pause).exists():
-                    held.touch()
+                asked = sorted(holds.glob("*.hold")) if holds else []
+                if ready.is_set() and asked:
+                    for hold in asked:
+                        hold.with_suffix(".held").touch()
                     stop.wait(0.1)
                     continue
-                if held:
-                    held.unlink(missing_ok=True)
+                for answered in holds.glob("*.held") if holds else ():
+                    answered.unlink(missing_ok=True)
                 ran = worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE)
                 ready.set()
                 if not ran:
@@ -124,6 +129,26 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
         os.kill(os.getpid(), signal.SIGTERM)
 
 
+def bound_drop(db: LiveDatabase) -> None:
+    """Bounds the drop that follows (build_database's, on a new connection): connecting and each statement get a share
+    of DROP_S, through libpq's environment, and past DROP_S the process says what may be left and exits, not 0, before
+    Playwright kills it."""
+    os.environ["PGCONNECT_TIMEOUT"] = str(DROP_S // 4)
+    os.environ["PGOPTIONS"] = f"-c statement_timeout={DROP_S * 1000 // 4}"
+
+    def give_up() -> None:
+        print(f"the drop took over {DROP_S} s: {left(db)} may be left", file=sys.stderr, flush=True)
+        os._exit(1)
+
+    timer = threading.Timer(DROP_S, give_up)
+    timer.daemon = True
+    timer.start()
+
+
+def left(db: LiveDatabase) -> str:
+    return f"database {db.name}, roles {db.app_role} and {db.migrator}"
+
+
 def main() -> None:
     # The accounts file comes in the environment, not the command line: its path goes through no shell.
     port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(os.environ["TV_E2E_ACCOUNTS"])
@@ -132,7 +157,17 @@ def main() -> None:
     # instead of the process just dying; not 0 when the worker failed.
     failed: list[BaseException] = []
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if failed else 0))
+    made: list[LiveDatabase] = []
+    try:
+        run(port, origin, accounts_file, failed, made)
+    except psycopg.Error:
+        print(f"the drop failed: {left(made[0])} may be left" if made else "no database made", file=sys.stderr)
+        raise
+
+
+def run(port: int, origin: str, accounts_file: Path, failed: list[BaseException], made: list[LiveDatabase]) -> None:
     with build_database() as db:
+        made.append(db)
         accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
         # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
         handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -160,6 +195,7 @@ def main() -> None:
                 # still in a cycle: its connection goes with the database (WITH (FORCE)), the thread with the process
                 if thread.is_alive():
                     print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
+                bound_drop(db)
         finally:
             accounts_file.unlink(missing_ok=True)
 

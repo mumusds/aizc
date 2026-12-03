@@ -5,7 +5,8 @@
 // search finds what was saved; and the row says what the prototype's says for the same save (ADR-038).
 import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import { expect, type Page, test } from '@playwright/test';
+import path from 'node:path';
+import { expect, type Page, type Request, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
 import { DESIGN } from './playwright.config.ts';
@@ -45,9 +46,18 @@ async function home(page: Page, name: Name, locale: Locale) {
   const field = page.getByRole('textbox', { name: text('command.label') });
   await expect(field).toBeVisible();
   const receipts = page.locator('section.receipts');
-  /** The rows as they read: the mark's name and character, the title, the detail and the state. */
-  const rows = () =>
-    receipts.locator('.row').evaluateAll((all) =>
+  /**
+   * The rows as they read: the mark's name and character, the title, the detail and the state; each part there is
+   * seen on the page first (a part a style hides still has its text and its name).
+   */
+  const rows = async () => {
+    for (const row of await receipts.locator('.row').all()) {
+      for (const part of ['.mark', '.row__title', '.row__sub', '.pill']) {
+        const found = row.locator(part);
+        if ((await found.count()) > 0) await expect(found.first()).toBeVisible();
+      }
+    }
+    return receipts.locator('.row').evaluateAll((all) =>
       all.map((row) => ({
         type: row.querySelector('.mark')?.getAttribute('aria-label') ?? null,
         glyph: row.querySelector('.mark')?.textContent ?? null,
@@ -56,6 +66,7 @@ async function home(page: Page, name: Name, locale: Locale) {
         state: row.querySelector('.pill')?.textContent ?? null,
       })),
     );
+  };
   return { text, field, posts, answers, receipts, rows };
 }
 
@@ -80,16 +91,17 @@ async function current(page: Page, locale: Locale) {
 }
 
 /**
- * Holds the worker back (tests/e2e/backend.py takes no job while the file is there), once it says no cycle is under
- * way; the function returned lets it go.
+ * Holds the worker back (tests/e2e/backend.py takes no job while a hold is there), once it answers this hold between
+ * two cycles; the function returned lets go of this hold only (another test's stays).
  */
 async function holdWorker(): Promise<() => void> {
-  const pause = process.env.TV_E2E_WORKER_PAUSE;
-  if (!pause) throw new Error('TV_E2E_WORKER_PAUSE is not set (tests/e2e/playwright.config.ts)');
-  const go = () => rmSync(pause, { force: true });
-  writeFileSync(pause, '');
+  const holds = process.env.TV_E2E_WORKER_PAUSE;
+  if (!holds) throw new Error('TV_E2E_WORKER_PAUSE is not set (tests/e2e/playwright.config.ts)');
+  const hold = path.join(holds, `${randomUUID()}.hold`);
+  const go = () => rmSync(hold, { force: true });
+  writeFileSync(hold, '');
   try {
-    await expect.poll(() => existsSync(`${pause}.held`), { timeout: 5_000 }).toBe(true);
+    await expect.poll(() => existsSync(hold.replace(/\.hold$/, '.held')), { timeout: 5_000 }).toBe(true);
   } catch (error) {
     go();
     throw error;
@@ -176,7 +188,9 @@ for (const [locale, name] of [
       ]);
 
       const first = locale === 'en' ? 'Notes on vector indexes' : '向量索引的笔记';
-      const long = `${first}\n${'HNSW 与 IVF 的取舍，'.repeat(20)}`;
+      const run = randomUUID().replaceAll('-', '').slice(0, 12);
+      const last = `ivf${run}`; // this run's own, at the very end: the whole text is what is saved
+      const long = `${first}\n${'HNSW 与 IVF 的取舍，'.repeat(20)}\n${last}`;
       await save(page, long, locale);
       expect((await rows())[0]).toEqual({
         type: text('type.note.snippet'),
@@ -186,6 +200,7 @@ for (const [locale, name] of [
         state: text('receipt.done'),
       });
       expect(posts).toHaveLength(3);
+      expect(posts[2]?.body).toEqual({ input_text: long, source_kind: 'manual', client: 'web' });
       expect(new Set(posts.map((p) => p.key)).size).toBe(3); // a key of its own for each save
       // what the rows say is what the server has: each save written (202) and its job done by the worker
       expect(answers.map((a) => a.status)).toEqual([202, 202, 202]);
@@ -194,6 +209,11 @@ for (const [locale, name] of [
         expect(now.status).toBe('completed');
         expect(now.items.every((item) => item.status === 'succeeded')).toBe(true);
       }
+      // and the long text's last word finds it: the server has all of it
+      await field.fill(last);
+      await expect(page.locator('.mode-label')).toHaveText(text('command.mode.search'));
+      await field.press('Enter');
+      await expect(page.locator('[role="listbox"] .row__title')).toHaveText([first]);
     });
 
     test(`what was saved is still there after a refresh, and the command bar's search finds it (${locale})`, async ({
@@ -247,13 +267,11 @@ for (const [locale, name] of [
       });
       await page.unroute(`**${SAVES}`);
 
-      // Offline: nothing is sent, now or once the browser is back online, to any address.
+      // Offline: the page sends nothing at all, to any address, from the Enter until well after it is back online.
       const run = randomUUID().replaceAll('-', '').slice(0, 12);
       const draft = `https://e.org/offline-${run} 断网`;
-      const leaked: string[] = [];
-      page.on('request', (request) => {
-        if (request.url().includes(run) || (request.postData() ?? '').includes(run)) leaked.push(request.url());
-      });
+      const sent: string[] = [];
+      const record = (request: Request) => sent.push(`${request.method()} ${request.url()}`);
       const before = posts.length;
       const notSaved = {
         type: null,
@@ -264,12 +282,14 @@ for (const [locale, name] of [
       };
       await context.setOffline(true);
       await field.fill(draft);
+      context.on('request', record);
       await field.press('Enter');
       expect((await rows())[0]).toEqual(notSaved);
       await expect(field).toHaveValue(draft);
       await context.setOffline(false);
       await new Promise((resolve) => setTimeout(resolve, QUIET_MS)); // the page's own timers have run
-      expect(leaked).toEqual([]);
+      context.off('request', record);
+      expect(sent).toEqual([]);
       expect(posts).toHaveLength(before);
       await expect(field).toHaveValue(draft);
       expect((await rows())[0]).toEqual(notSaved);
