@@ -116,8 +116,10 @@ test('only ASCII letters match in either case: long s, dotless i and the Kelvin 
 });
 
 test('an IP address’s digits are ASCII', () => {
-  const arabicIndic = '192.168.1.1'.replace(/[0-9]/gu, (d) => String.fromCodePoint(0x660 + Number(d)));
-  assert.deepEqual(detectSecret(arabicIndic).kinds, []);
+  for (const address of ['192.168.1.1', '10.0.0.1']) {
+    const arabicIndic = address.replace(/[0-9]/gu, (d) => String.fromCodePoint(0x660 + Number(d)));
+    assert.deepEqual(detectSecret(arabicIndic).kinds, [], address);
+  }
   assert.deepEqual(detectSecret('\u0663192.168.1.1').kinds, ['ip']);
 });
 
@@ -127,4 +129,43 @@ test('lengths count characters: 120 emoji are short, 121 are not; a label is cut
   const { label } = detectSecret(`${'😀'.repeat(150)} 1.2.3.4 ${'😀'.repeat(100)}`);
   assert.equal(Array.from(label).length, 200);
   assert.ok(label.endsWith('…'));
+});
+
+test('short is at most five lines and 300 characters', () => {
+  assert.deepEqual(detectSecret('a\nb\nc\nd\n1.2.3.4').kinds, ['ip']);
+  assert.equal(detectSecret('a\nb\nc\nd\ne\n1.2.3.4').short, false);
+  assert.deepEqual(detectSecret(`${'x'.repeat(292)} 1.2.3.4`).kinds, ['ip']); // 300 characters
+  assert.equal(detectSecret(`${'x'.repeat(293)} 1.2.3.4`).short, false);
+});
+
+test('lines break where Python’s splitlines breaks them: U+001C to U+001E do, U+001F does not', () => {
+  assert.equal(detectSecret('a\x1cb\x1dc\x1ed\x1ce\x1c1.2.3.4').short, false);
+  assert.equal(detectMode('a\x1cb').mode, 'save');
+  assert.equal(detectMode('a\x1fb').mode, 'search');
+});
+
+test('spans that overlap are blanked once: the link’s host stays where it was', () => {
+  assert.equal(detectSecret('user: admin https://example.com/x').label, 'example.com');
+});
+
+test('what one key pattern found, the next does not see', () => {
+  assert.equal(detectSecret('token: sk-abcdefghijklmnop1234').label, 'token');
+});
+
+test('a word’s edge is Unicode, as the reference’s \\b reads it', () => {
+  assert.deepEqual(detectSecret('中sk-abcdefghijklmnop1234').kinds, []);
+  assert.deepEqual(detectSecret('中 sk-abcdefghijklmnop1234').kinds, ['api_key']);
+  assert.deepEqual(detectSecret(`AKIA${'A'.repeat(16)}中`).kinds, []);
+});
+
+test('a Chinese keyword with something after it stops live search', () => {
+  for (const [text, word] of [
+    ['令牌 x', '令牌'],
+    ['密钥：a', '密钥'],
+    ['口令 a', '口令'],
+    ['用户名 a', '用户名'],
+  ]) {
+    assert.equal(liveSearchAllowed(text ?? ''), false, text);
+    assert.equal(liveSearchAllowed(word ?? ''), true, word);
+  }
 });

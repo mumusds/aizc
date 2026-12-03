@@ -114,8 +114,9 @@ def test_only_ascii_letters_match_in_either_case(text: str, kinds: list[str]) ->
 
 
 def test_an_ip_address_s_digits_are_ascii() -> None:
-    arabic_indic = "".join(chr(0x660 + int(c)) if c.isdigit() else c for c in "192.168.1.1")
-    assert detect.detect_secret(arabic_indic)["kinds"] == []
+    for address in ("192.168.1.1", "10.0.0.1"):
+        arabic_indic = "".join(chr(0x660 + int(c)) if c.isdigit() else c for c in address)
+        assert detect.detect_secret(arabic_indic)["kinds"] == [], address
     assert detect.detect_secret("\u0663" + "192.168.1.1")["kinds"] == ["ip"]
 
 
@@ -138,3 +139,43 @@ def test_the_package_links_the_limits_to_the_contract_file() -> None:
     assert linked.is_symlink()
     assert linked.read_bytes() == (ROOT / "contracts/enums.json").read_bytes()
     assert json.loads(linked.read_text("utf-8"))["limits"] == detect.LIMITS
+
+
+def test_short_is_at_most_five_lines_and_300_characters() -> None:
+    """secret_short_max_lines and secret_short_max_chars: at the limit the text is looked at, past it not."""
+    assert detect.detect_secret("a\nb\nc\nd\n1.2.3.4")["kinds"] == ["ip"]
+    assert detect.detect_secret("a\nb\nc\nd\ne\n1.2.3.4")["short"] is False
+    assert detect.detect_secret("x" * 292 + " 1.2.3.4")["kinds"] == ["ip"]  # 300 characters
+    assert detect.detect_secret("x" * 293 + " 1.2.3.4")["short"] is False
+
+
+def test_lines_break_where_python_s_splitlines_breaks_them() -> None:
+    """U+001C to U+001E break lines (as \\n does); U+001F is space but breaks none: command-core splits alike."""
+    assert detect.detect_secret("a\x1cb\x1dc\x1ed\x1ce\x1c1.2.3.4")["short"] is False
+    assert detect.detect_mode("a\x1cb")["mode"] == "save"
+    assert detect.detect_mode("a\x1fb")["mode"] == "search"
+
+
+def test_spans_that_overlap_are_blanked_once() -> None:
+    """A user name found twice (with a link, and as a credential's part) leaves the link's host where it was."""
+    assert detect.detect_secret("user: admin https://example.com/x")["label"] == "example.com"
+
+
+def test_what_one_key_pattern_found_the_next_does_not_see() -> None:
+    """The sk- key is taken out before "token:" is looked for, so "token" stays in the label."""
+    assert detect.detect_secret("token: sk-abcdefghijklmnop1234")["label"] == "token"
+
+
+def test_a_word_s_edge_is_unicode_as_the_reference_s_backslash_b() -> None:
+    """A key glued to a Chinese character is inside a word, as Python's \\b reads it; a space makes it a word."""
+    assert detect.detect_secret("中sk-abcdefghijklmnop1234")["kinds"] == []
+    assert detect.detect_secret("中 sk-abcdefghijklmnop1234")["kinds"] == ["api_key"]
+    assert detect.detect_secret("AKIA" + "A" * 16 + "中")["kinds"] == []
+
+
+@pytest.mark.parametrize(
+    ("text", "word"), [("令牌 x", "令牌"), ("密钥：a", "密钥"), ("口令 a", "口令"), ("用户名 a", "用户名")]
+)
+def test_a_chinese_keyword_with_something_after_it_stops_live_search(text: str, word: str) -> None:
+    assert detect.live_search_allowed(text) is False
+    assert detect.live_search_allowed(word) is True
