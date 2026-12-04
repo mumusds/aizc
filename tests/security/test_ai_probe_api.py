@@ -135,6 +135,13 @@ def test_an_entry_that_cannot_be_probed_now_is_refused_and_nothing_is_queued(
     elif case == "connector":
         lan = add_connector(live_db, account)
         (entry,) = save(page, csrf, REMOTE | {"location": "connector", "base_url": "", "connector_id": lan})
+        with (
+            live_db.admin() as su
+        ):  # priced around setAISettings (which takes no price for it): its location refuses it
+            su.execute(
+                "UPDATE provider_configs SET capabilities = capabilities || %s::jsonb WHERE id = %s",
+                ('{"prices": {"input": 100, "output": 100}}', entry["id"]),
+            )
     elif case == "withdrawn host":
         (entry,) = save(page, csrf, host(LOCAL_GEN))
         app = create_app(live_config)  # the instance no longer runs it
