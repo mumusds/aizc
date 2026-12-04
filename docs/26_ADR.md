@@ -759,3 +759,17 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 的需求与任务表检查；四档验证与生成文档检查的记录在 `reports/evidence/ADR-034/review.md`；三页的整页比对在 T099 的入口里。
 
 **影响的文件。** `contracts/requirements.json`（R037 的验收）、`tasks/BACKLOG.json`（T037 与 T099 的验收、T061 的步骤）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-034/review.md`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-035｜T037：命令栏附件的“移除”与搜索过长的提示｜接受
+
+**背景。** T037 的步骤要求命令栏接受粘贴与拖入的图片和文件（docs/31 第 1 节：“显示为输入框下方的附件条”），附件参与模式识别（D06：显式命令优先；没有命令、也没有触发自动加密时，带附件的输入识别为存入，`mode_detect.json` 的 `has_files` 用例）。原型的附件条每一项带一个移除按钮，按钮的可读名称是“移除 / Remove”（`design/core.js` 的 `mountCmd`）；`contracts/i18n` 里没有这个键（`later.remove` 是“移出”待看，含义不同）。另外，`SearchRequest.query` 最多 4,000 个字符，命令栏用 `/搜` 或 Tab 切到搜索时可能交出更长的文字，界面要在不发请求的同时说明原因，目录里也没有这句话。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。** 两份目录各加 2 个键：`command.attachment.remove`（“移除” / “Remove”，取原型的写法），放在 `command.label` 之后；`search.too_long`（“要找的文字太长：最多 {limit} 个字。” / “Too long to search: {limit} characters at most.”），放在 `search.empty` 之后，`{limit}` 是 `SearchRequest.query` 的上限。
+
+**代价。** 目录从 336 个键增加到 338 个。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用到这两个键的界面用例在 T037 第 3 片（分支 `agent/t037-bar`，提交 `e285ac5`）的 `frontend/apps/web/src/home.test.tsx`：粘贴与拖入的附件、移除按钮的可读名称、过长时的提示与不发送；这些用例随第 3 片的 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
