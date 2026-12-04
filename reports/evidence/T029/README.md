@@ -44,10 +44,10 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 
 第 3 片（模型密钥）分三小片：主密钥与加密（本小片）；`setAISettings` 接受 `api_key`；出口最后一跳解密并发出。
 
-- `backend/app/config.py`：`app_config.json` 可选的 `secret_key`，32 个字节的标准 Base64，带填充、44 个字符，而且必须是这 32 个字节唯一的 Base64 写法（末位多出的比特为 0）；否则拒绝启动，错误只写键名与错误类型，不写值。读出的字节在 `AppConfig.master_key`，`repr` 不显示。
+- `backend/app/config.py`：`app_config.json` 可选的 `secret_key`，32 个字节的标准 Base64，带填充、44 个字符，而且必须是这 32 个字节唯一的 Base64 写法（末位多出的比特为 0）；不写这个键就是没有主密钥，写了（包括写成 null）而不合规就拒绝启动，错误只写键名与错误类型，不写值。读出的字节在 `AppConfig.master_key`，`repr` 不显示。
 - `backend/app/ai/keys.py`：
   - 关联数据：前缀 `techvault:provider-key:v2`，然后工作区 id、条目 id（都按 UUID 的标准小写写法）、`location`、`provider_type`、`base_url`，每项先写 4 字节大端的 UTF-8 字节长度，再写字节本身。
-  - 加密：libsodium 的 `crypto_aead_xchacha20poly1305_ietf`（PyNaCl 的绑定）；存储格式是版本字节 `0x01`、24 字节随机 nonce、密文。解不开（主密钥不同、关联数据不同、密文损坏、格式字节不对、长度不够）一律是 `Unreadable`，不带任何内容。
+  - 加密：libsodium 的 `crypto_aead_xchacha20poly1305_ietf`（PyNaCl 的绑定）；存储格式是版本字节 `0x01`、24 字节随机 nonce、密文。解不开（主密钥不同、关联数据不同、密文损坏、格式字节不对、长度不在 41 到 4137 字节之间）一律是 `Unreadable`，不带任何内容；超长的在切片与解密之前就拒绝。
   - `key_mac`：用 `crypto_kdf` 从主密钥派生 32 字节子密钥（上下文 `pkeymac1`，子密钥编号 1），以它为密钥对模型密钥做 32 字节的 `crypto_generichash`，存成小写十六进制。`cipher_digest` 是密文的 SHA-256，小写十六进制。
   - 密钥的字符规则：至多 4096 个 `!` 到 `~` 的字符，整串匹配（末尾的换行也不放过）；保存与最后一跳以后都用这一条。不合规的密钥不加密、不算摘要。
 - ADR-036 留给实现的细节，本小片这样定：子密钥编号 1；子密钥与摘要都是 32 字节；`key_mac`、`cipher_digest` 存十六进制；关联数据里的 id 按 UUID 的标准写法。
@@ -63,3 +63,4 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - setAISettings 还不知道替身有没有注册，对替身条目的 422 在第 4 片。
 - ADR-031 第 4 条旧的验收文字把完整的空 200 与 204 写成 `succeeded`；ADR-036 第 9 条以后它们是 `bad_reply`（本片的测试按后者）。那段是合同文档，留给人在下一次改合同时一并改（第 1 轮审核的跟进意见）。
 - `tests/security/test_egress_budget.py` 里先前就有的等锁用例仍用 `waiting_on_a_lock` 匹配整个实例，同一实例上无关的锁等待可能让它提前返回；可以像跨午夜用例那样按持锁连接的 PID 筛选（第 2 片收口后第 2 次复核的跟进意见）。
+- 出口最后一跳解密以后，除了比对 `key_mac`，还要检查解出的密钥非空且合规（`keys.well_formed`），否则按 `key_unreadable` 处理、零次发出（第 3 片第 1 小片第 2 轮审核的跟进意见，在第 3 小片做）。

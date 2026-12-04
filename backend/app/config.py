@@ -182,7 +182,9 @@ class AppConfig(BaseModel):
     @field_validator("secret_key")
     @classmethod
     def _secret_key(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is not None and secret_key_bytes(value.get_secret_value()) is None:
+        # Left out it is None; written, even as null, it must be a key: a template that wrote null by mistake is
+        # found when the program starts, not when the first key cannot be saved.
+        if value is None or secret_key_bytes(value.get_secret_value()) is None:
             raise ValueError("secret_key must be 32 bytes in standard Base64")  # never the value
         return value
 
