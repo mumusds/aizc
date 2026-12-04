@@ -315,6 +315,27 @@ def test_a_save_that_ended_cannot_be_cancelled(saver: Saver, run_jobs: Callable[
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", failed["ingestion_id"]) == [("failed",)]
 
 
+def test_a_save_made_in_part_cannot_be_cancelled(
+    saver: Saver, run_jobs: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One item failed for its own data, the other made: the save is partial, ended (409), and stays as it is."""
+    wiki, other = "https://en.wikipedia.org/wiki/Function_(mathematics)", "https://e.org/made"
+    made = pipeline._resource
+
+    def refused_for_the_wiki(raw: dict[str, Any], link: str | None, around: str) -> dict[str, Any]:
+        out = made(raw, link, around)
+        return out | {"subtype": "memo"} if link == wiki else out  # an article cannot be a memo: the CHECK refuses
+
+    receipt = saver.save(f"见 {wiki} 另 {other}")
+    monkeypatch.setattr(pipeline, "_resource", refused_for_the_wiki)
+    run_jobs()
+    shown = saver.status(receipt["ingestion_id"])
+    assert (shown["status"], [i["status"] for i in shown["items"]]) == ("partial", ["failed", "succeeded"])
+    assert code(cancel(saver, receipt["ingestion_id"])) == (409, "invalid_state")
+    assert saver.status(receipt["ingestion_id"]) == shown
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("partial",)]
+
+
 def test_a_failed_save_retried_can_be_cancelled_before_the_worker_takes_it(
     saver: Saver, run_jobs: Callable[[], None], engine: Any
 ) -> None:
@@ -517,6 +538,45 @@ def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
     ]
     agent = saver.page if via == "session" else TestClient(saver.page.app)
     assert agent.get(f"{JOBS}/{receipt['job_id']}", headers=headers or {}).status_code == 401  # as a new request
+
+
+@pytest.mark.parametrize("via", ["session", "token"])
+@pytest.mark.parametrize("what", ["cancel", "retry"])
+def test_a_revocation_under_way_when_the_request_checks_its_credential_is_waited_for(
+    saver: Saver, engine: Any, what: str, via: str
+) -> None:
+    """A revocation of the request's session (its use not recorded for a while, so recorded last) or access token is
+    under way, not committed, when the request checks its credential after its locks. The request waits for it, and
+    once it commits is refused 401: nothing it would write is committed after the revocation."""
+    receipt = saver.save(REPO)
+    if what == "retry":
+        fail_for_good(engine, saver, receipt["job_id"])
+    headers = issue(saver, ["ingest:write"])[1] if via == "token" else None
+    with saver.db.admin() as su:
+        su.execute(
+            "UPDATE sessions SET last_seen_at = now() - interval '1 hour' WHERE user_id = %s", (saver.account.user_id,)
+        )
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        table = "sessions" if via == "session" else "api_tokens"
+        holder.execute(f"UPDATE {table} SET revoked_at = now() WHERE user_id = %s", (saver.account.user_id,))  # noqa: S608
+        asked = behind(
+            saver,
+            holder,
+            lambda: (
+                retry(saver, receipt["job_id"], headers)
+                if what == "retry"
+                else cancel(saver, receipt["ingestion_id"], headers)
+            ),
+        )
+        holder.commit()
+    assert code(asked.finish()) == (401, "unauthenticated")
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [
+        ("failed" if what == "retry" else "queued",)
+    ]
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
+        ("failed" if what == "retry" else "accepted",)
+    ]
 
 
 @pytest.mark.parametrize("what", ["cancel", "retry"])
