@@ -84,5 +84,5 @@ worker 入队时在 `payload.stage` 写管线阶段名，管理后台的任务�
 
 使用者的两个操作都走接口，不经 `admin_job_action`：
 
-- `cancelIngestion`：一个事务里先锁存入记录、再锁它的任务（与 worker 写回的顺序相同），存入记录与在排或在跑的任务改为 `cancelled`（任务清空租约），还没有资源的项改为 `cancelled`。已经提交的产物都不删除。正在运行的任务的写回因租约令牌不符整体回滚。
-- `retryJob`：只接受状态为 `failed` 的存入任务，改回 `queued`、立即可领；`attempt` 不清零，`max_attempts` 改为 `attempt + 3`，一个任务一共最多做 12 次。存入记录与失败的项在 worker 重新领到任务时改回处理中。
+- `cancelIngestion`：一个事务里先锁存入记录、再锁它的任务（与 worker 写回的顺序相同），存入记录与还没有结束的任务改为 `cancelled`（任务清空租约），还有工作要做的项改为 `cancelled`；已经提交的逐项结果（建成的、合并的、因数据本身失败的）与产物都不改、不删除。正在运行的任务的写回因租约令牌不符整体回滚。
+- `retryJob`：只接受状态为 `failed` 的存入任务，改回 `queued`、立即可领；`attempt` 不清零，`max_attempts` 改为 `attempt + 3` 与 12 中较小的一个，一个任务一共最多做 12 次。存入记录与失败的项在 worker 重新领到任务时改回处理中。
