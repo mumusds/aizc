@@ -219,3 +219,22 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`757e29a`，tv-pg17）：五个测试文件 468 个通过，`reports/runtime/t029-2-mutants/five-9.out` SHA-256 `cc1bf188aa97a4a8e699868b2e28cd9ad494a45eb6035942f037c5bb58309e44`。
 
 高、中级条数：7、5、6、5、3、2、3、3。八轮用完，按规则停审，对第 8 轮之后的修复（`4872086...757e29a`）做收口复核。
+
+## 收口复核：没有通过
+
+- 审核的提交：第 8 轮之后的修复差异（`4872086...757e29a`，effort xhigh）
+- 结论：changes_requested；高 0、中 2、低 0；没有跟进意见
+- 原始结果：`reports/runtime/codex-review-20261204T182112Z-rclosing.lrZBBn/review.json`，SHA-256 `d7b9a55b53bdf1d4eb21d6324bb6524af2418af1eeb51809adcc2bba95e4459b`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`9965488`） |
+|---|---|---|---|---|
+| R8-01-C | 中 | 跨午夜用例在 Python 里给数据库返回的本地时间加偏移：会话时区跨过夏令时切换时，循环要多持锁一小时，调用先超时；建连或等锁超过预设的 2 秒，事务开始在午夜之前的断言也会让正确实现失败 | 成立：带时区的 `datetime` 在同一时区里相减不计夏令时；2 秒是假设，不是测出来的 | 不再预设偏移，也不再循环：调用等设置行时，按持锁连接的 PID（`pg_blocking_pids`）在 `pg_stat_activity` 里找到被它挡住的那个会话（断言恰好一个），取它的 `xact_start` 与库里的当前时刻，换成 UTC 再算；两者的中点映射成午夜，偏移与前一天一分钟前花光预算的运行提交后立即放锁。断言事务开始在偏移后的午夜之前、当前时刻在午夜之后；其余断言不变（调用发出、替身收到一次、预留 0.01、记在午夜以后） |
+| R8-02-C | 中 | 改成 host 的用例只改了 `location`，条目的价格还是 remote 的 | 成立：ADR-036 第 3 条要求 host 条目的两项价格都是 null；汇总若错误地跳过“条目仍在、现价为空”的运行，原用例两组都会通过 | 同一条 UPDATE 把 `capabilities.prices` 的 `input`、`output` 都设为 JSON null；被拒与替身只收到一次调用的断言不变 |
+
+用例：`tests/security/test_egress_budget.py`。
+
+变异（`spec11.json`，4 个，在 `9965488` 上跑）：4 个全部被抓到。当日已花按事务开始的日子筛选（`now()`），以及运行记成事务开始的时刻，被改写后的跨午夜用例抓到；当日已花只算现在仍是 remote 的条目的运行，被改成 host 的一组抓到；当日已花跳过现价为空的条目的运行（新增），整份文件跑时先被解析地址期间启用预算（价格未知）的用例抓到，单独跑 R8-02 的用例时被改成 host 的一组抓到、删除的一组照常通过（`spec11b.json`，日志 `reports/runtime/t029-2-mutants/batch9b/mutants.log`，SHA-256 `d19d2c7d2c92cfb5b569b044f07cdc42685eca27e939a4a496696d0dc07a8f89`）。日志 `reports/runtime/t029-2-mutants/batch9/mutants.log`，SHA-256 `87cbb5333662d00078649e648ea3ec8d42e30c9643983e4b5de33279fc9e1d93`。
+
+回归（`9965488`，tv-pg17）：五个测试文件 468 个通过，`reports/runtime/t029-2-mutants/five-10.out` SHA-256 `163a0a00960aa8726924c0f64d2f201ad2cc02132dcd5486e49f2c1eebc44a84`。
+
+按停审以后的做法，修复后只复核修复差异（`757e29a` 之后），最多 5 次。
