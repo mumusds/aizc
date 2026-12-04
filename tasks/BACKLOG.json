@@ -1122,7 +1122,7 @@
     "requirements": [
       "R035"
     ],
-    "status": "planned",
+    "status": "done",
     "acceptance": "后续处理失败时（M1 用测试替身让处理任务失败，M2 接入抓取与解析后同样适用）用户的原始输入仍在并可重试；撤销一次存入不会删除其他来源也指向的资源。",
     "reads": [
       "docs/09_INGESTION_PIPELINE.md"
