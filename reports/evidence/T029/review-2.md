@@ -65,3 +65,64 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`367903c`，tv-pg17）：五个测试文件 407 个通过，`reports/runtime/t029-2-mutants/five-3.out` SHA-256 `3b99de4c628b2fe85e365b88e1a412742cbe05f6190ff939e5b48fc548d62026`。
 
 高、中级条数：7、5。
+
+第 2 轮之后的变异（`reports/runtime/t029-2-mutants/spec3.json`，57 个，在 `642b861` 上跑）：56 个被抓到，1 个漏网：`any-tool-type`（不查工具的 `type`）。原因是拒绝用例里类型不对的工具同时缺了函数名，被 `_named_function` 先拒了。第 3 轮补了一个只有类型不对的工具，第 2 批抓到。日志 `reports/runtime/t029-2-mutants/batch1/mutants.log`，SHA-256 `3213032898cca517b00d7e2fd9db44121ff2e2a250852cfa74d61e12e111259f`。
+
+## 第 3 轮
+
+- 审核的提交：`334a23e...642b861`（effort xhigh）
+- 结论：changes_requested；高 1、中 5、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T161304Z-r3.qPNdEZ/review.json`，SHA-256 `b83d11f7a71ee35d130564920d2f393c9a7658f1282efc91ea112707b2fa35ed`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`e0844c1`） |
+|---|---|---|---|---|
+| R3-01 | 高 | 消息角色与按名字指定的函数名能带上限没算进去的文字 | 成立：`_message` 不查 `role`，`sent_bytes` 不计 `tool_choice` 里的函数名 | 角色只许 `ROLES`（system、developer、user、assistant），没写或不是字符串都拒绝；`tool_choice` 指定的函数名按 UTF-8 计入上限 |
+| R3-02 | 中 | 回复格式的 `type` 是数组或对象时抛 `TypeError`，没有 `bad_payload` 也没有运行记录 | 成立：在 `frozenset` 里查不可哈希的值 | 先确认是字符串再查格式名 |
+| R3-03 | 中 | 没设每日预算的远程调用，最后一跳也在设置行的共享锁里加总全天 | 成立：只看 `remote` 就执行 `TODAY` | 锁住的设置里有预算才加总全天；没有就用 `RUN_TODAY` 只查本次运行是不是当天（UTC）的，改价与跨日的核对都还在 |
+| R3-04 | 中 | 改写后的快照用例分不出首次判定被拆成多条查询 | 成立：翻转事务被设置行锁挡到判定之后才提交 | 快照用例改用 host 条目（记录不锁设置行），翻转在读条目那条语句之后、同一个钩子里同步提交 |
+| R3-05 | 中 | 超时用例没有让 PostgreSQL 真的中断语句，去掉保存点也能过 | 成立：Python 的 `_OutOfTime` 在发出 `TODAY` 之前就抛出 | 原用例保留；新增用例让另一个会话以 `ACCESS EXCLUSIVE` 占着 `ai_runs`，读当日已花的语句被锁等待超时中断，结果仍是一条 `timed_out` 的 `failed` 运行，两个金额都是 0，替身零次 |
+| R3-06 | 中 | 预算用例分不出 UTC 自然日与滚动 24 小时 | 成立：昨天的费用记在整整一天以前 | 费用分别记在当天 UTC 零点前 1 微秒（不占预算）与零点整（占预算）；预算用例在 `PGTZ=Pacific/Kiritimati` 的会话里跑，先断言 `SHOW TimeZone` |
+
+跟进意见：第 2 轮记录说替身的普通回答不受 `max_tokens` 限制已经写进 README，实际没有。成立，`e0844c1` 补进 `reports/evidence/T029/README.md` 的“已知边界与后续”，同时写明远程生成请求的白名单。
+
+用例（`tests/security/test_egress_budget.py`，`tests/security/test_egress.py`）：
+
+- 预留：按名字指定函数时，函数名再算一次（1 + 25 + 1 字节）。
+- 被拒的写法：没写角色、未知角色、`tool` 角色、不是字符串的角色；只有类型不对的工具；`type` 是数组或对象的回复格式（拒绝，不是报错）。
+- 日界：零点前 1 微秒的费用 5 不占预算；零点整的费用 0.991 占预算，`budget_exhausted`。最后一跳按昨天记的运行：`day_changed`。
+- 没有预算：最后一跳不执行加总全天的语句，只执行一次查当天；设了预算之后加总两次（记录与最后一跳）。
+- 真实的语句超时：见 R3-05。
+
+回归（`e0844c1`，tv-pg17）：五个测试文件 420 个通过，`reports/runtime/t029-2-mutants/five-4.out` SHA-256 `b5eebd9bd3aff98755393deb0a68ef94c768e401f2657e5d3469d07134e0267c`。
+
+变异（`spec4.json`，12 个，在 `e0844c1` 上跑）：12 个全部被抓到，包括去掉保存点（被真实语句超时的用例抓到）、判定拆成两条查询（被设置行缺席时按默认值判定的用例抓到）、会话时区的日界、滚动 24 小时。日志 `reports/runtime/t029-2-mutants/batch2/mutants.log`，SHA-256 `481085ff8c4a9edfb97174cb92907f9c2d88ee10938fe0307c45db8f832e8f8a`。
+
+高、中级条数：7、5、6。第 3 轮没有减少；第 4 轮仍不少于 6 条就按收敛检查停审，修完做收口复核。
+
+## 第 4 轮
+
+- 审核的提交：`334a23e...e0844c1`（effort xhigh）
+- 结论：changes_requested；高 0、中 5、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T163145Z-r4.Aqi7uf/review.json`，SHA-256 `2f18912fa623a7c3559f7d8aff009862569c878d0adbc7c3e8cf2273c92ba53c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`d8179cb`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 采样字段只查名字，值里的任意 JSON 原样发出 | 成立：`temperature` 写成带字符串的对象，`bounded` 仍为真，上限不变 | 写了就要合形状（`_sampling`）：`temperature`、`top_p`、`presence_penalty`、`frequency_penalty` 是数，`seed` 是整数，`stop` 是字符串或字符串列表，null 不算不写。`stop` 是请求送去的文字，按第 3 条原文“按 UTF-8 计算，请求里全部要送去的文字的字节数”计入上限 |
+| R4-02 | 中 | 嵌套很深的 schema 让字节计数递归溢出，异常退出记录事务，没有运行记录 | 成立：600 层的 `parameters` 能过入口的 JSON 复制（实测 5,000 层仍能），递归的 `_structure` 在 600 层抛 `RecursionError` | `_structure` 改用显式的栈 |
+| R4-03 | 中 | 等锁的用例没有预算、只有一个条目，证明不了两个条目按同一份预算串行 | 成立 | 新用例：预算 0.01，同一工作区两个 remote 条目，各一次上限 0.01 的调用；第二笔在第一笔读完当日已花之后、预留提交之前开始，等在设置行上；第一笔在最后一跳之前等第二笔结束（不结算）。第二笔 `budget_exhausted`，替身一次，运行只有第一笔预留 0.01 |
+| R4-04 | 中 | 最后一跳的 `spend_unknown` 用例把未知费用插在预留之后 | 成立：ADR-036 验收原文“一笔价格与费用都未知的调用之后，另一笔价格已知的调用完成预留，在它解析地址期间启用预算：后一笔零次写出，预留结算为 0，原因 `spend_unknown`” | 那一例删掉，改成按这个顺序的新用例：先真的调用一次 `fake-cost-unknown`（没有价格、没有预算：预留 0、`ceiling_unknown`、实际费用 null），再对价格已知的条目调用，预留之后、最后一跳之前只设预算：`spend_unknown`，替身零次，预留 0.01、结算 0 |
+| R4-05 | 中 | 快照用例的两条 UPDATE 实际分两次提交 | 成立：`LiveDatabase.admin()` 是 autocommit 连接（`tests/conftest.py` 第 98 行） | 两条 UPDATE 放进 `su.transaction()`，一次提交 |
+
+跟进意见：替身的普通回答不受 `max_tokens` 限制，同第 2 轮的跟进意见，已记在 README 的“已知边界与后续”，探测一片处理。
+
+用例（`tests/security/test_egress_budget.py`，`tests/security/test_egress.py`）：
+
+- 被拒的写法：`temperature` 为对象或字符串，`top_p` 为 true，`presence_penalty` 为列表，`frequency_penalty` 为 null，`seed` 为 1.5、"7" 或 false，`stop` 为 7、`["\n", 7]`、对象或 null。正对照带 `seed` -7、`frequency_penalty` -0.5、`stop` `["\n"]`。
+- 预留：`stop` `["ab", "é"]`（1 + 2 + 2 字节）；`stop` "ab"（1 + 2）；工具的 `parameters` 嵌套 3,000 层（1 + 25 + 10 + 3,000）。
+- R4-03、R4-04 的两个新用例，见上表。
+
+变异（`spec5.json` 10 个、`spec6.json` 1 个，在 `d8179cb` 上跑）：11 个全部被抓到，每个都由针对它的用例抓到。递归计数被嵌套 3,000 层的预留用例抓到；不查采样字段、不计 `stop`、只计列表形式的 `stop`、`seed` 收小数、把 true 当数、`stop` 列表收非字符串、`stop` 的 null 当作不写，各被对应的拒绝或预留用例抓到；当日已花只按本条目加总，被两个条目的用例抓到；最后一跳只看本次运行之后记下的未知运行，被新的 `spend_unknown` 用例抓到；判定拆成两条查询，只跑快照用例也被抓到。日志 `reports/runtime/t029-2-mutants/batch3/mutants.log`，SHA-256 `64416e021fd2a8b0ea9de2448e23264625279619ef97218982c116eb664e2dcc`；`batch4/mutants.log`，SHA-256 `cf1e6d22f3e142d0e706f6db902bc059424856a8130c2fa8bec80e431fd938f0`。
+
+回归（`d8179cb`，tv-pg17）：五个测试文件 436 个通过，`reports/runtime/t029-2-mutants/five-5.out` SHA-256 `8eea8e6bd90a1ed6ea3d0e6849bb1a09d6267db3cbe03c245b2906457ade25f9`。
+
+高、中级条数：7、5、6、5。第 4 轮比第 3 轮少，继续审。
