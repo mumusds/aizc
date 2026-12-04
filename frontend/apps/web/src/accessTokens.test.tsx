@@ -4,9 +4,11 @@ import { readFileSync } from 'node:fs';
 import { afterEach, mock, test } from 'node:test';
 import { act } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
+import { forgetCreations } from './AccessTokens.tsx';
 import { catalogs, type Locale } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
+import { navigate } from './router.ts';
 
 // Settings → Access tokens (T015, w18-settings) against a stubbed API: what each operation is asked, and what the
 // page shows of each answer. The end-to-end run against the real server is slice 3's. (Not tokens.test.tsx: beside
@@ -16,6 +18,7 @@ const original = globalThis.fetch;
 const mounted: ReactRoot[] = [];
 afterEach(async () => {
   mock.timers.reset();
+  forgetCreations();
   globalThis.fetch = original;
   Reflect.deleteProperty(dom.window.navigator, 'clipboard');
   await act(async () => {
@@ -159,14 +162,16 @@ const noAnswer: Answer = (_body, init) =>
     init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError'))),
   );
 /** A yes whose body never ends until the request is given up. */
-const hangingBody: Answer = (_body, init) =>
-  new Response(
-    new ReadableStream({
-      start: (stream) =>
-        init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
-    }),
-    { status: 201, headers: { 'content-type': 'application/json' } },
-  );
+const hangingBody =
+  (status: number): Answer =>
+  (_body, init) =>
+    new Response(
+      new ReadableStream({
+        start: (stream) =>
+          init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+      }),
+      { status, headers: { 'content-type': 'application/json' } },
+    );
 const REVOKE_TEXT = zh['settings.tokens.revoke'];
 
 test('the section lists the tokens, revoked and expired ones too, and the signed-in devices', async () => {
@@ -334,7 +339,7 @@ test('a creation given up after its wait keeps the form when no answer came, and
       () => json(200, { items: [] }),
       () => json(200, { items: [ACTIVE] }),
     ],
-    'POST /api/v1/tokens': [noAnswer, hangingBody],
+    'POST /api/v1/tokens': [noAnswer, hangingBody(201)],
   });
   await open();
   await click(button(zh['settings.tokens.create']));
@@ -532,6 +537,125 @@ test('a revocation or sign-out answered 404 has the list read again', async () =
     [`Firefox · Linux${zh['settings.devices.current']}`],
   );
   assert.equal(asked.filter((each) => each.call.startsWith('GET')).length, 4);
+});
+
+test('a revocation or sign-out with no whole answer within its wait: a yes is done, none has the list read again', async (t) => {
+  const asked = server({
+    ...listing([ACTIVE]),
+    'GET /api/v1/auth/sessions': [() => json(200, { items: devices() }), () => json(200, { items: devices() })],
+    [`DELETE /api/v1/tokens/${TOKEN.id}`]: hangingBody(200),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: noAnswer,
+  });
+  await open();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await click(button(zh['settings.tokens.revoke']));
+  await click(dialog()?.querySelector('.btn--danger'));
+  await act(async () => t.mock.timers.tick(30_000));
+  t.mock.timers.reset();
+  await settle();
+  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoked'], 'its yes had come');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await click(button(zh['settings.devices.sign_out']));
+  assert.equal(button(zh['settings.devices.sign_out'])?.disabled, true, 'on its way');
+  await act(async () => t.mock.timers.tick(30_000));
+  t.mock.timers.reset();
+  await settle();
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  assert.equal(asked.filter((each) => each.call === 'GET /api/v1/auth/sessions').length, 2, 'read again');
+  assert.equal(button(zh['settings.devices.sign_out'])?.disabled, false, 'it can be asked again');
+});
+
+test('a listing with no answer within its wait is given up and says so', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  server({ ...listing([]), 'GET /api/v1/auth/sessions': noAnswer });
+  await open();
+  await act(async () => t.mock.timers.tick(30_000));
+  t.mock.timers.reset();
+  await settle();
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+});
+
+test('a device listing that comes after another device was signed out does not bring that one back', async () => {
+  const third = { ...devices()[1], id: '00000000-0000-4000-8000-00000000000c', client: 'Chrome · Windows' };
+  let late = () => {};
+  server({
+    ...listing([]),
+    'GET /api/v1/auth/sessions': [
+      () => json(200, { items: [...devices(), third] }),
+      // read again after the 404 below, answered once the other device is signed out: it was read before that
+      () =>
+        new Promise<Response>((done) => {
+          late = () => done(json(200, { items: devices() }));
+        }),
+    ],
+    [`DELETE /api/v1/auth/sessions/${third.id}`]: () => json(404, { error: { code: 'not_found' } }),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: () => json(200, { ok: true }),
+  });
+  await open();
+  await click(rows(1)[2]?.querySelector('button')); // already gone: 404, read again
+  await click(rows(1)[1]?.querySelector('button'));
+  late();
+  await settle();
+  assert.deepEqual(
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
+  );
+});
+
+test('a token made after the page moved away is shown, once, when the section opens again', async () => {
+  let answer = () => {};
+  const made = { ...TOKEN, name: 'away', expires_at: at(90 * DAY), revoked: false };
+  server({
+    'GET /api/v1/tokens': () => json(200, { items: [] }), // each listing read before the token was made
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+    'POST /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        answer = () => done(json(201, { token: 'zct_away', info: made }));
+      }),
+  });
+  await open();
+  await make('away');
+  await act(async () => navigate('/settings')); // back, while it is on its way
+  answer();
+  await settle();
+  await act(async () => navigate('/settings/tokens'));
+  await settle();
+  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_away');
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['away'],
+  );
+  await click(button(zh['settings.tokens.saved']));
+  await act(async () => navigate('/settings'));
+  await act(async () => navigate('/settings/tokens'));
+  await settle();
+  assert.ok(dialog() === null, 'shown once');
+});
+
+test('a token made after the page moved away and back is shown in the section open now', async () => {
+  let answer = () => {};
+  const made = { ...TOKEN, name: 'back', expires_at: at(90 * DAY), revoked: false };
+  const asked = server({
+    'GET /api/v1/tokens': () => json(200, { items: [] }),
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+    'POST /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        answer = () => done(json(201, { token: 'zct_back', info: made }));
+      }),
+  });
+  await open();
+  await make('back');
+  await act(async () => navigate('/settings'));
+  await act(async () => navigate('/settings/tokens'));
+  await settle();
+  answer();
+  await settle();
+  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_back');
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['back'],
+  );
+  assert.equal(asked.filter((each) => each.call.startsWith('POST')).length, 1);
 });
 
 test('a revocation that fails leaves the token as it was and says so', async () => {

@@ -3,7 +3,7 @@ import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { useNotify } from './notices.tsx';
-import { SessionEnded, useApi } from './session.tsx';
+import { SessionEnded, useApi, useSession } from './session.tsx';
 import { Button } from './ui/Button.tsx';
 import { Dialog } from './ui/Dialog.tsx';
 import { Field } from './ui/Field.tsx';
@@ -35,7 +35,7 @@ const VALID_FOR: [number, MessageKey][] = [
 const DAY_MS = 86_400_000;
 const NAME_MAX = 100; // TokenRequest.name's maxLength
 const TICK_MS = 15_000; // how often "expired" and "how long ago" are worked out again while the section is open
-const CREATE_WAIT_MS = 30_000; // a creation with no whole answer by then, its body included, is given up (unknown)
+const WAIT_MS = 30_000; // a request with no whole answer by then, its body included, is given up (as ingest's saves)
 
 interface Token {
   id: string;
@@ -60,6 +60,42 @@ function ago(locale: string, at: string, now: number): string {
   if (Math.abs(seconds) < 86_400) return words.format(Math.trunc(seconds / 3600), 'hour');
   return words.format(Math.trunc(seconds / 86_400), 'day');
 }
+
+/**
+ * Asks with a limit: a request with no whole answer within WAIT_MS, its body included, is given up. It then fails as
+ * unreachable, or as incomplete when a yes had come (api.ts). `closed`, given, gives it up too (the section closed).
+ */
+async function waited<T>(ask: (signal: AbortSignal) => Promise<T>, closed?: AbortSignal): Promise<T> {
+  const wait = new AbortController();
+  const timer = setTimeout(() => wait.abort(), WAIT_MS);
+  try {
+    return await ask(closed ? AbortSignal.any([closed, wait.signal]) : wait.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Where a creation's outcome goes: a token made, with its secret, or a creation that may have made one (`made` absent:
+ * the listing is read again). The section that asked may have closed meanwhile (the page moved away while it was on
+ * its way): the section open now gets it, or else the next one to open keeps the token made, once. Either shows it
+ * only in the session it was asked in.
+ */
+interface Outcome {
+  since: number;
+  made?: { info: Token; token: string };
+}
+let receiver: ((outcome: Outcome) => void) | null = null;
+const kept: Outcome[] = [];
+const deliver = (outcome: Outcome) => {
+  if (receiver) receiver(outcome);
+  else if (outcome.made) kept.push(outcome); // a re-read needs no keeping: the next opening reads the listing anyway
+};
+/** Forgets what was kept, as a new page would (tests: each starts as one). */
+export const forgetCreations = () => {
+  kept.splice(0);
+  receiver = null;
+};
 
 /** The server said yes (a 2xx status), but the answer's body never came whole: what was asked has been done. */
 const answeredYes = (failure: unknown) =>
@@ -103,11 +139,12 @@ export function AccessTokens() {
   const text = useText();
   const { locale } = useLocale();
   const call = useApi();
+  const { current } = useSession();
   const notify = useNotify();
   const [tokens, setTokens] = useState<Token[] | null>(null);
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [creating, setCreating] = useState(false);
-  const [secret, setSecret] = useState<string | null>(null);
+  const [secrets, setSecrets] = useState<string[]>([]); // made and not yet closed, shown one at a time
   const [revoking, setRevoking] = useState<Token | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // the row whose revocation or sign-out is on its way
   const now = useNow();
@@ -118,38 +155,57 @@ export function AccessTokens() {
   };
 
   const shown = useRef(new AbortController()); // one per opening of the section, aborted when it closes
+  const gone = useRef(new Set<string>()); // devices signed out from here: an older listing does not bring them back
   const read = <T,>(path: string, keep: (items: T[]) => void) => {
-    const { signal } = shown.current;
-    return call<{ items: T[] }>('GET', path, undefined, { signal }).then(
+    const closed = shown.current.signal;
+    return waited((signal) => call<{ items: T[] }>('GET', path, undefined, { signal }), closed).then(
       (answer) => keep(answer.items),
       (failure: unknown) => {
-        if (!signal.aborted) failed(failure);
+        if (!closed.aborted) failed(failure);
       },
     );
   };
   const readTokens = () => read<Token>('/tokens', (items) => setTokens((list) => merged(items, list)));
-  const readDevices = () => read<Device>('/auth/sessions', setDevices);
+  const readDevices = () =>
+    read<Device>('/auth/sessions', (items) => setDevices(items.filter((each) => !gone.current.has(each.id))));
 
   useEffect(() => {
     const opened = new AbortController();
     shown.current = opened;
+    const receive = (outcome: Outcome) => {
+      if (outcome.since !== current()) return; // asked in another session: not this one's to show
+      const { made } = outcome;
+      if (!made) return void readTokens();
+      setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.info.id), made.info]);
+      setSecrets((list) => [...list, made.token]);
+    };
+    receiver = receive;
     void readTokens();
     void readDevices();
-    return () => opened.abort();
+    for (const outcome of kept.splice(0)) receive(outcome);
+    return () => {
+      opened.abort();
+      if (receiver === receive) receiver = null;
+    };
   }, []); // read when the section opens
 
-  // A yes whose body never came is a yes. A 404 says the list is out of date (already gone): it is read again.
+  // A yes whose body never came is a yes. A 404 (already gone) or no answer leaves the list in doubt: it is read again.
+  const done = (path: string) =>
+    waited((signal) => call('DELETE', path, undefined, { signal })).catch((failure: unknown) => {
+      if (!answeredYes(failure)) throw failure;
+    });
+  const doubtful = (failure: unknown) =>
+    failure instanceof ApiFailure && (failure.status === 404 || failure.status === 0);
+
   const revoke = async (token: Token) => {
     setRevoking(null);
     setBusy(token.id);
     try {
-      await call('DELETE', `/tokens/${token.id}`).catch((failure: unknown) => {
-        if (!answeredYes(failure)) throw failure;
-      });
+      await done(`/tokens/${token.id}`);
       setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list);
     } catch (failure) {
       failed(failure);
-      if (failure instanceof ApiFailure && failure.status === 404) void readTokens();
+      if (doubtful(failure)) void readTokens();
     } finally {
       setBusy(null);
     }
@@ -158,14 +214,13 @@ export function AccessTokens() {
   const signOut = async (device: Device) => {
     setBusy(device.id);
     try {
-      await call('DELETE', `/auth/sessions/${device.id}`).catch((failure: unknown) => {
-        if (!answeredYes(failure)) throw failure;
-      });
+      await done(`/auth/sessions/${device.id}`);
+      gone.current.add(device.id);
       setDevices((list) => list?.filter((each) => each.id !== device.id) ?? list);
       notify('settings.devices.signed_out');
     } catch (failure) {
       failed(failure);
-      if (failure instanceof ApiFailure && failure.status === 404) void readDevices();
+      if (doubtful(failure)) void readDevices();
     } finally {
       setBusy(null);
     }
@@ -269,27 +324,14 @@ export function AccessTokens() {
           </table>
         </div>
       </section>
-      {creating && (
-        <CreateToken
-          onClose={() => setCreating(false)}
-          onCreated={(made, token) => {
-            setCreating(false);
-            setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
-            setSecret(token);
-          }}
-          onUnsure={(made) => {
-            // A token may have been made whose secret never came: the listing shows it, to be revoked.
-            if (made) {
-              setCreating(false);
-              notify('auth.unavailable', 'warn');
-            }
-            void readTokens();
-          }}
-        />
-      )}
-      {secret !== null && (
+      {creating && <CreateToken onClose={() => setCreating(false)} />}
+      {secrets[0] !== undefined && (
         // Closes this secret only: a copy that ends after it was closed must not close the next one.
-        <ShownOnce secret={secret} onClose={() => setSecret((shown) => (shown === secret ? null : shown))} />
+        <ShownOnce
+          key={secrets[0]}
+          secret={secrets[0]}
+          onClose={(secret) => setSecrets((list) => list.filter((each) => each !== secret))}
+        />
       )}
       {revoking && (
         <Dialog
@@ -314,21 +356,16 @@ export function AccessTokens() {
 type Problem = 'name' | 'scope' | 'form';
 
 /**
- * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. An answer
- * that was a yes but whose body never came (`made`), or no answer at all (within CREATE_WAIT_MS), may have made a
- * token: `onUnsure` has the listing read again; after a yes the form closes, so the same token is not asked for twice.
+ * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. The
+ * outcome is delivered (`deliver`), not handed to the section that opened this: it may have closed meanwhile. A yes
+ * whose body never came, or no answer at all (within WAIT_MS), may have made a token: the listing is read again. After
+ * a yes the form closes, so the same token is not asked for twice.
  */
-function CreateToken({
-  onClose,
-  onCreated,
-  onUnsure,
-}: {
-  onClose: () => void;
-  onCreated: (made: Token, token: string) => void;
-  onUnsure: (made: boolean) => void;
-}) {
+function CreateToken({ onClose }: { onClose: () => void }) {
   const text = useText();
   const call = useApi();
+  const { current } = useSession();
+  const notify = useNotify();
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState(() => new Set(FIRST_CHECKED));
   const [days, setDays] = useState(90);
@@ -350,28 +387,32 @@ function CreateToken({
     if (!name.trim()) return setProblem('name');
     if (scopes.size === 0) return setProblem('scope');
     setBusy(true);
-    const wait = new AbortController();
-    const timer = setTimeout(() => wait.abort(), CREATE_WAIT_MS);
+    const since = current();
     try {
-      const made = await call<{ token: string; info: Token }>(
-        'POST',
-        '/tokens',
-        {
-          name: name.trim(),
-          scopes: SCOPES.filter((scope) => scopes.has(scope)),
-          expires_at: new Date(Date.now() + days * DAY_MS).toISOString(),
-        },
-        { status: 201, signal: wait.signal },
+      const made = await waited((signal) =>
+        call<{ token: string; info: Token }>(
+          'POST',
+          '/tokens',
+          {
+            name: name.trim(),
+            scopes: SCOPES.filter((scope) => scopes.has(scope)),
+            expires_at: new Date(Date.now() + days * DAY_MS).toISOString(),
+          },
+          { status: 201, signal },
+        ),
       );
-      onCreated(made.info, made.token);
+      onClose(); // this form is done (not `close`, which waits for the answer)
+      deliver({ since, made: { info: made.info, token: made.token } });
     } catch (failure) {
       setBusy(false);
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
-      if (answeredYes(failure)) return onUnsure(true);
-      if (failure instanceof ApiFailure && failure.status === 0) onUnsure(false);
+      if (answeredYes(failure)) {
+        onClose();
+        notify('auth.unavailable', 'warn');
+        return deliver({ since });
+      }
+      if (failure instanceof ApiFailure && failure.status === 0) deliver({ since });
       setProblem('form');
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -449,7 +490,7 @@ function CreateToken({
 }
 
 /** The new token's secret, shown this once (TokenCreated.token): copied, or selected and copied by hand. */
-function ShownOnce({ secret, onClose }: { secret: string; onClose: () => void }) {
+function ShownOnce({ secret, onClose }: { secret: string; onClose: (secret: string) => void }) {
   const text = useText();
   const [blocked, setBlocked] = useState(false);
   const copy = async () => {
@@ -460,17 +501,17 @@ function ShownOnce({ secret, onClose }: { secret: string; onClose: () => void })
       // dialog says so itself (outside it the page is inert while it is open).
       return setBlocked(true);
     }
-    onClose();
+    onClose(secret);
   };
   return (
     <Dialog
       title={text('settings.tokens.created')}
       wide
-      onClose={onClose}
+      onClose={() => onClose(secret)}
       actions={
         <>
           <Button onClick={() => void copy()}>{text('settings.tokens.copy')}</Button>
-          <Button variant="primary" onClick={onClose}>
+          <Button variant="primary" onClick={() => onClose(secret)}>
             {text('settings.tokens.saved')}
           </Button>
         </>
