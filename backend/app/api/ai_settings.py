@@ -48,6 +48,10 @@ API keys are not stored yet: that needs the server-side encryption key of docs/2
 adapters (T029). Until then a non-null api_key is refused rather than dropped.
 """
 
+import hashlib
+import json
+import math
+import sys
 from collections.abc import Mapping
 from decimal import Decimal
 from types import SimpleNamespace
@@ -87,6 +91,7 @@ DEFAULTS: Mapping[str, Any] = {
 }
 IDENTITY = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")  # which model it is
 WRITTEN = ("name", *IDENTITY, "enabled")
+PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
@@ -98,10 +103,27 @@ READ_SETTINGS = """
                                   -- the server does not know a connector's model address (AIProvider.base_url)
                                   CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
                                   model_name, connector_id, enabled,
-                                  secret_ciphertext IS NOT NULL AS api_key_configured
+                                  secret_ciphertext IS NOT NULL AS api_key_configured,
+                                  capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
+                                  capabilities->'prices'->'output' AS output_price,
+                                  base_url AS stored_base_url,
+                                  capabilities->>'key_mac' AS key_digest  -- ADR-036: never decrypted here
                            FROM provider_configs WHERE workspace_id = w.id) p),
-                    '[]') AS providers
-    FROM (SELECT CAST(:ws AS uuid) AS id) w LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
+                    '[]') AS providers,
+           -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
+           -- reservation while in flight or of unknown cost. Runs of host and connector entries are 0 by rule, so
+           -- the sum does not depend on where an entry is now, nor on whether it still exists. Each run counts at
+           -- most :most_shown, the largest amount shown (_spent_shown), so no day's sum is past what numeric holds.
+           (SELECT COALESCE(sum(LEAST(COALESCE(r.actual_cost, r.reserved_cost), :most_shown)), 0) FROM ai_runs r
+            WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next) AS daily_spent,
+           EXISTS (SELECT 1 FROM ai_runs r
+                   WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
+                     AND r.actual_cost IS NULL) AS daily_spent_unknown
+    FROM (SELECT CAST(:ws AS uuid) AS id) w
+    -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
+    CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
+                       date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours' AS next) day
+    LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
 
 
 def _decimal(amount: float | None) -> Decimal | None:
@@ -109,8 +131,35 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
+def version(entry: Mapping[str, Any]) -> str:
+    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
+    digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
+    version. The address counts as getAISettings shows it, with whether the stored one is plain: a stored address that
+    is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must
+    not hash it (R3-06). A connector's address is the connector's own, so it does not count."""
+    stored = entry["stored_base_url"]
+    address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
+    canonical = [
+        entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
+        None if entry["connector_id"] is None else str(entry["connector_id"]),
+        entry["input_price"], entry["output_price"], entry["key_digest"],
+    ]  # fmt: skip
+    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
+
+
+def _spent_shown(spent: Decimal) -> float:
+    """A day's spend as the response's JSON number, read as a double (ADR-030 point 1): the nearest double, except that
+    an amount spent is never shown as nothing and one past the largest double is shown as that. The runs keep their
+    exact costs; only what is shown is rounded."""
+    shown = min(float(spent), sys.float_info.max)
+    return shown if shown > 0 or spent == 0 else math.ulp(0.0)
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
-    row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
+    row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
     return schemas.AISettings(
         enabled=s["enabled"],
@@ -120,15 +169,18 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
         providers=[
-            # healthy and last_checked_at come from probing, which T029 adds; never probed reads as null.
+            # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
             schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in ("created_at", "base_url")},
+                **{k: v for k, v in e.items() if k not in ("created_at", "base_url", "stored_base_url", "key_digest")},
                 base_url=shown_url(e["base_url"]),
+                version=version(e),
                 healthy=None,
                 last_checked_at=None,
             )
             for e in row.providers
         ],
+        daily_spent=_spent_shown(row.daily_spent),
+        daily_spent_unknown=row.daily_spent_unknown,
     )
 
 
@@ -139,7 +191,9 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
             # too: an old row that still holds one is kept as GET shows it, not taken for another model (R4-01).
             """SELECT id, name, location, role, provider_type,
                       CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
-                      model_name, connector_id, enabled
+                      model_name, connector_id, enabled,
+                      CAST(capabilities->'prices'->>'input' AS float8) AS input_price,
+                      CAST(capabilities->'prices'->>'output' AS float8) AS output_price
                FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
         ),
         {"ws": ws},
@@ -162,7 +216,7 @@ def _as_stored(
     out = []
     for item in items:
         if item.id is None and item.api_key is None:
-            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in WRITTEN)), None)
+            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))), None)
             if match is not None:
                 free.remove(match)
                 item = item.model_copy(update={"id": match.id})
@@ -261,6 +315,8 @@ def _check_entries(
             seen.add(item.id)
         if item.api_key is not None:
             problems.append(f"{at}.api_key")
+        if item.location != "remote":  # ADR-036: host and connector entries are not billed
+            problems += [f"{at}.{price}" for price in PRICES if getattr(item, price) is not None]
         fixed, live = _entry_problems(item, hosts, connectors)
         problems += [f"{at}.{field}" for field in fixed]
         if live is not None and item.id is not None and _kept(item, stored):
@@ -300,20 +356,22 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
         row = conn.execute(
             text(
                 """INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url,
-                                                model_name, connector_id, enabled)
+                                                model_name, connector_id, enabled, capabilities)
                    VALUES (:ws, :name, :location, :role, :provider_type, :base_url, :model_name, :connector_id,
-                           :enabled)
+                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)))
                    RETURNING id, role, location"""
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
                           provider_type = :provider_type, base_url = :base_url, model_name = :model_name,
                           connector_id = :connector_id, enabled = :enabled,
+                          capabilities = jsonb_set(capabilities, '{prices}', CAST(:prices AS jsonb)),
                           -- not in the API, T029 decides its fate; a non-remote entry must keep it disabled
                           remote_policy = CASE WHEN :location = 'remote' THEN remote_policy ELSE 'disabled' END
                         WHERE id = :id AND workspace_id = :ws
                         RETURNING id, role, location"""
             ),
-            item.model_dump(exclude={"api_key"}) | {"ws": ws},
+            item.model_dump(exclude={"api_key", "input_price", "output_price"})
+            | {"ws": ws, "prices": json.dumps({"input": item.input_price, "output": item.output_price})},
         ).one()
         saved[row.id] = row
     return saved
@@ -337,6 +395,19 @@ def _routing_problems(
 
 
 def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
+    # ai_runs no longer blocks the delete itself (ADR-036: it keeps its runs, their entry set to null), but until the
+    # egress records each run's model identity (T029) an entry a run used is kept, as before. Locked first (FOR
+    # UPDATE waits for the egress's FOR KEY SHARE), so no run is recorded between this check and the delete.
+    conn.execute(
+        text("SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+        {"ws": ws, "ids": ids},
+    )
+    used = conn.execute(
+        text("SELECT EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"),
+        {"ws": ws, "ids": ids},
+    ).scalar_one()
+    if used:
+        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。")
     try:
         conn.execute(
             text("DELETE FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids)"), {"ws": ws, "ids": ids}

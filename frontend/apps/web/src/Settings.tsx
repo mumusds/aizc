@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { AccessTokens } from './AccessTokens.tsx';
 import { useText } from './I18nProvider.tsx';
+import type { MessageKey } from './i18n.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { PasswordDialog } from './PasswordDialog.tsx';
 import { useNotify } from './notices.tsx';
@@ -7,11 +9,17 @@ import { navigate } from './router.ts';
 import { useSession } from './session.tsx';
 import { Button } from './ui/Button.tsx';
 
+type Section = 'prefs' | 'tokens';
+/** The sections served so far, by address, in the prototype's order; the other seven come with their own tasks. */
+export const SECTIONS: Partial<Record<string, Section>> = { '/settings': 'prefs', '/settings/tokens': 'tokens' };
+const NAMES: Record<Section, MessageKey> = { prefs: 'settings.section.prefs', tokens: 'settings.section.tokens' };
+
 /**
- * Settings (w18-settings), its Preferences section: the interface language, and the account, where the sign-in
- * password is changed and this device signs out. The other eight sections come with their own tasks.
+ * Settings (w18-settings). Preferences: the interface language, and the account, where the sign-in password is changed
+ * and this device signs out. Access tokens (T015): the tokens for the extension, the CLI and MCP, and the signed-in
+ * devices.
  */
-export function Settings() {
+export function Settings({ section }: { section: Section }) {
   const text = useText();
   const { session, signOut } = useSession();
   const notify = useNotify();
@@ -35,48 +43,57 @@ export function Settings() {
       <h1 className="page__title">{text('nav.settings')}</h1>
       <div className="settings">
         <nav className="subnav">
-          <a
-            href="/settings"
-            aria-current="page"
-            className="is-on"
-            onClick={(event) => {
-              event.preventDefault();
-              navigate('/settings');
-            }}
-          >
-            {text('settings.section.prefs')}
-          </a>
+          {Object.entries(SECTIONS).map(([path, each]) =>
+            each === undefined ? null : (
+              <a
+                key={path}
+                href={path}
+                aria-current={each === section ? 'page' : undefined}
+                className={each === section ? 'is-on' : undefined}
+                onClick={(event) => {
+                  event.preventDefault();
+                  navigate(path);
+                }}
+              >
+                {text(NAMES[each])}
+              </a>
+            ),
+          )}
         </nav>
-        <div className="stack">
-          <section className="panel">
-            <h2 className="panel__head">{text('settings.section.prefs')}</h2>
-            <div className="panel__body">
-              <div className="setrow">
-                <div>{text('settings.pref.language')}</div>
-                <LanguageSwitcher />
-              </div>
-            </div>
-          </section>
-          <section className="panel">
-            <h2 className="panel__head">{text('settings.account')}</h2>
-            <div className="panel__body">
-              <div className="setrow">
-                <div>
-                  {username}
-                  <small>{text('settings.account.note')}</small>
-                </div>
-                <div className="inline">
-                  <Button small onClick={() => setChanging(true)}>
-                    {text('settings.account.change_password')}
-                  </Button>
-                  <Button small onClick={() => void leave()} disabled={leaving}>
-                    {text('settings.account.sign_out')}
-                  </Button>
+        {section === 'tokens' ? (
+          <AccessTokens />
+        ) : (
+          <div className="stack">
+            <section className="panel">
+              <h2 className="panel__head">{text('settings.section.prefs')}</h2>
+              <div className="panel__body">
+                <div className="setrow">
+                  <div>{text('settings.pref.language')}</div>
+                  <LanguageSwitcher />
                 </div>
               </div>
-            </div>
-          </section>
-        </div>
+            </section>
+            <section className="panel">
+              <h2 className="panel__head">{text('settings.account')}</h2>
+              <div className="panel__body">
+                <div className="setrow">
+                  <div>
+                    {username}
+                    <small>{text('settings.account.note')}</small>
+                  </div>
+                  <div className="inline">
+                    <Button small onClick={() => setChanging(true)}>
+                      {text('settings.account.change_password')}
+                    </Button>
+                    <Button small onClick={() => void leave()} disabled={leaving}>
+                      {text('settings.account.sign_out')}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
       </div>
       {changing && <PasswordDialog onClose={() => setChanging(false)} />}
     </main>
