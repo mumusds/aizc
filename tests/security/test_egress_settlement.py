@@ -366,8 +366,11 @@ def usage_reply(**usage: Any) -> bytes:
         (usage_reply(cost="true", prompt_tokens="true", completion_tokens=2), PRICES, None, (None, 2)),
         # whole numbers written with a fraction or an exponent are counted
         (usage_reply(prompt_tokens="4.0", completion_tokens="1e0"), PRICES, Decimal("0.0000075"), (4, 1)),
+        (usage_reply(prompt_tokens="4.5", completion_tokens=1), PRICES, None, (None, 1)),  # not a whole number
         # a reported cost is taken to its last digit whenever the database's numeric holds it, ending zeros or not
-        (usage_reply(cost="0.25" + "0" * 40, prompt_tokens=1, completion_tokens=1), PRICES, Decimal("0.25"), (1, 1)),
+        # (more ending zeros than the numeric has places: dropped, as they do not change the number)
+        (usage_reply(cost="0.25" + "0" * 16400, prompt_tokens=1, completion_tokens=1), PRICES, Decimal("0.25"), (1, 1)),
+        (usage_reply(cost="0e-20000", prompt_tokens=10, completion_tokens=0), PRICES, Decimal(0), (10, 0)),
         (usage_reply(cost="0." + "1" * 41), None, Decimal("0." + "1" * 41), (None, None)),
         (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("1e-50"), (10, 0)),
         (usage_reply(cost="1e-16383"), None, Decimal("1e-16383"), (None, None)),
