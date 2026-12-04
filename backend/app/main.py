@@ -14,6 +14,7 @@ from sqlalchemy import Engine
 from app import commands, errors
 from app.api import ai_settings, auth, ingestions, preferences, search, tokens
 from app.api import commands as commands_api
+from app.api import jobs as jobs_api
 from app.config import AppConfig, load_app_config
 from app.db import create_db_engine
 
@@ -55,6 +56,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
             *commands_api.router.routes,
             *search.router.routes,
             *ingestions.router.routes,
+            *jobs_api.router.routes,
         ],
     )
     app.state.config = config

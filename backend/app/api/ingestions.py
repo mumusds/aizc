@@ -1,4 +1,5 @@
-"""createIngestion and getIngestion (R001, docs/07 section 2, docs/09 section 1): saving from the command bar.
+"""createIngestion, getIngestion and cancelIngestion (R001, R035, docs/07 section 2, docs/09 section 1): saving from the
+command bar.
 
 The fast path: the caller and its scope, the request checked, then one transaction writes the raw input (the
 ingestion with its key and payload hash), its items and the first job, and answers 202 (docs/09 section 1). What
@@ -34,15 +35,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import detect, idempotency, jobs
 from app.api import schemas
-from app.auth import AuthContext, authenticated_transaction, policy
+from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
 from app.links import links_in
-from app.pipeline import INGEST, first_job_id, first_job_key, kind_of, title_of
+from app.pipeline import INGEST, ITEM_FAILED, first_job_id, first_job_key, kind_of, title_of
 
 router = APIRouter()
 
 CREATE = policy("createIngestion", scopes=("ingest:write",))
 READ = policy("getIngestion", scopes=("jobs:read",))
+CANCEL = policy("cancelIngestion", scopes=("ingest:write",))
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
@@ -290,7 +292,8 @@ def get_ingestion(
     status, items = row.state, []
     # What the first job does now, when the ingestion has not yet caught up with it (R3-01, R4-01): an administrator
     # cancelled it (before it ran, or after a retry was asked), or retried it after it failed for good and it has not
-    # run again yet. Items it would make (not made yet) follow it; their old error code no longer says anything.
+    # run again yet. Items it would make (not made yet) follow it; their old error code no longer says anything. An
+    # item that failed for its own data (ITEM_FAILED) is no work of the job's: it stays failed, with its code (ADR-040).
     if status == "cancelled" or (row.job == "cancelled" and status in ("accepted", "processing", "failed")):
         status, follows = "cancelled", "cancelled"  # the ingestion itself cancelled (cancelIngestion), or its job
     elif row.job in ("queued", "retry_wait", "running") and status == "failed":
@@ -299,7 +302,12 @@ def get_ingestion(
         follows = None
     for item_id, state, resource_id, warnings, error_code, link, made_type, made_subtype, made_title in row.items:
         notes = list(warnings) + ([error_code] if error_code else [])  # an item's error code is its warning
-        if follows is not None and resource_id is None and state in ("queued", "processing", "failed"):
+        if (
+            follows is not None
+            and resource_id is None
+            and state in ("queued", "processing", "failed")
+            and error_code != ITEM_FAILED
+        ):
             state, notes = follows, list(warnings)
         kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
         shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
@@ -311,3 +319,63 @@ def get_ingestion(
             )
         )
     return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))
+
+
+AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
+LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
+LOCK_JOBS = text(
+    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id ORDER BY id FOR UPDATE"""
+)  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
+# Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
+# after this transaction's start (now()), and a job's time does not go back.
+CANCEL_SAVE = text(
+    "UPDATE ingestions SET state = 'cancelled', updated_at = clock_timestamp() WHERE workspace_id = :ws AND id = :id"
+)
+CANCEL_JOBS = text(
+    """UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+       WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'retry_wait', 'running', 'blocked')"""
+)
+# The items with work left: not made yet, or failed with their job (its code), waiting for the job queued again. An
+# item's own result, once committed, stays: made, merged, or failed for its data (ITEM_FAILED).
+CANCEL_ITEMS = text(
+    """UPDATE ingestion_items SET state = 'cancelled', error_code = NULL
+       WHERE workspace_id = :ws AND ingestion_id = :id AND resource_id IS NULL
+         AND (state IN ('queued', 'processing') OR (state = 'failed' AND error_code IS DISTINCT FROM :own))"""
+)
+
+
+@router.post("/api/v1/ingestions/{id}/cancel", operation_id="cancelIngestion")
+def cancel_ingestion(
+    ingestion_id: Annotated[schemas.Uuid, Path(alias="id")],
+    ctx: Annotated[AuthContext, Depends(authenticated_transaction(CANCEL), scope="function")],
+) -> schemas.OK:
+    """Stops a save still in progress: nothing it has committed is deleted (ADR-040, J04).
+
+    In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
+    and its first job is queued again (retried). The save's row first, then its jobs' (the order the worker's
+    write-back takes them in): the save, and each job not yet ended, become cancelled (a running job's lease cleared,
+    so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). In M1 a save's writes and
+    its job's end are one transaction, so a cancel comes either before them (nothing is made) or after (the save is
+    done: 409). One already shown cancelled is answered 200 (a repeat whose answer was lost; or its first job was
+    cancelled by an administrator, and the rest of it is cancelled now); another workspace's, or none, 404.
+    """
+    conn, p = ctx.conn, ctx.principal
+    params = {"ws": p.workspace_id, "id": ingestion_id}
+    save = conn.execute(LOCK_SAVE, params).one_or_none()
+    states = {row.id: row.state for row in conn.execute(LOCK_JOBS, params)} if save else {}
+    still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
+    if save is None:
+        raise ApiError("not_found")
+    if save.state == "cancelled":
+        return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
+    first = states.get(first_job_id(ingestion_id))
+    in_progress = save.state in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
+    # Its first job cancelled by an administrator: getIngestion shows the save cancelled already, and the user's cancel
+    # makes it so in its rows too (the save, its other jobs, its items).
+    shown_cancelled = first == "cancelled" and save.state in ("accepted", "processing", "failed")
+    if not (in_progress or shown_cancelled):
+        raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
+    conn.execute(CANCEL_SAVE, params)
+    conn.execute(CANCEL_JOBS, params)
+    conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED})
+    return schemas.OK(ok=True)
