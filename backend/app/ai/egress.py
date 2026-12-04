@@ -65,7 +65,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import outbound, policy
-from app.config import AppConfig
+from app.config import AppConfig, shown_url
 from app.db import set_context
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
@@ -75,8 +75,9 @@ PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank"
 LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.workspace_id
                 WHERE p.workspace_id = :ws AND p.id = :id FOR KEY SHARE"""
 RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash, prompt_version,
-                                   model_version, state, result)
-                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb))
+                                   model_version, state, result, actual_cost)
+                VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb),
+                        :actual)
                 RETURNING id"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
 SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
@@ -94,7 +95,7 @@ LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "2
 READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
-    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
+    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled, e.connector_id,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
@@ -126,6 +127,18 @@ class Call:
 def _request_hash(body: Mapping[str, Any]) -> str:
     canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _identity(entry: Any) -> dict[str, Any]:
+    """The model a run uses, as the run records it (ADR-036 point 7): the address as getAISettings shows it."""
+    return {
+        "location": entry.location,
+        "role": entry.role,
+        "provider_type": entry.provider_type,
+        "base_url": "" if entry.location == "connector" else shown_url(entry.base_url),
+        "model_name": entry.model_name,
+        "connector_id": None if entry.connector_id is None else str(entry.connector_id),
+    }
 
 
 def _target(row: Any) -> outbound.Target:
@@ -219,7 +232,18 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             "prompt": call.prompt_version,
             "model": entry.model_name,
             "state": "failed" if reason else "running",
-            "result": json.dumps({"error": reason} if reason else {}),
+            # ADR-036 point 7: the run names the model it used itself, so it stays true whatever later becomes of
+            # the entry; ending the run adds to this, never replaces it.
+            # A remote call's cost ceiling is not worked out before T029 (it needs prices), so it is unknown: a day
+            # with such a run, its cost still unknown, stops a budget set later that day (ADR-036, spend_unknown).
+            "result": json.dumps(
+                {"model": _identity(entry)}
+                | ({"ceiling_unknown": True} if entry.location == "remote" else {})
+                | ({"error": reason} if reason else {})
+            ),
+            # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
+            # refusal, which writes nothing; a remote call's cost stays unknown (null) until T029 reads replies.
+            "actual": 0 if reason or entry.location != "remote" else None,
         }
         try:
             with conn.begin_nested():
@@ -294,15 +318,19 @@ def _decided_again(
     return deciding
 
 
-def _finish(engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any]) -> None:
+def _finish(
+    engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any], *, unsent: bool = False
+) -> None:
+    """Records how the run ended; `unsent`: nothing was written, so it cost nothing (ADR-036 point 4)."""
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         conn.execute(
             text(
-                """UPDATE ai_runs SET state = :state, result = CAST(:result AS jsonb)
+                """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb),
+                          actual_cost = CASE WHEN :unsent THEN 0 ELSE actual_cost END
                    WHERE id = :id AND workspace_id = :ws"""
             ),
-            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id},
+            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id, "unsent": unsent},
         )
 
 
@@ -328,14 +356,14 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
             config, target, PATHS[target.role], body, end=end,
             sending=_decided_again(engine, call, target),
         )  # fmt: skip
-    except outbound.Refused as exc:
-        _finish(engine, call, run_id, "failed", {"error": exc.reason})
+    except outbound.Refused as exc:  # the last hop refused: nothing was written
+        _finish(engine, call, run_id, "failed", {"error": exc.reason}, unsent=True)
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
             _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
             raise Blocked("http_status") from None
-        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason})
+        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason}, unsent=not exc.sent)
         raise Blocked(exc.reason) from None
     except BaseException:
         _finish(engine, call, run_id, "unknown", {"error": "interrupted"})
