@@ -82,3 +82,20 @@ R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强�
 端到端（`1bf8b48`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-6.out`，SHA-256 `ee57cae4fb4ac2ff6a91ff27bbc84e71259709b94016100c79a1214c39247da8`；之后扫描没有命中。
 
 高、中级条数：2、2、1、2。没有连续三轮不减（第 4 轮比第 3 轮多），继续第 5 轮。
+
+## 第 5 轮
+
+- 审核的提交：`f13f6f4...21868af`（effort high）
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T090437Z-r5.PjZ4en/review.json`，SHA-256 `e649cfe2c8feaefb9390598574bb49543592be3b9f6ec0cae1e0731c05edaab6`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`21d2452`） |
+|---|---|---|---|---|
+| R5-01 | 中 | 令牌拆成多个文本节点显示时，明文消失检查会误通过：`shows()` 只在 `page.content()` 序列化的 HTML 里找完整令牌，前缀与其余字符放进相邻的行内元素就找不到，用户却能看到、复制完整令牌 | 成立，实测：刷新以后把写入者的明文拆成两个 `span` 放到页面上，改前通过 | `shows()` 同时查标记、页面文字（`textContent` 与 `innerText`，跨元素连在一起）与输入框的值，仍只给“是否成立” |
+| R5-02 | 中 | 权限范围被隐藏时列表检查仍会通过：`toHaveText()` 能匹配隐藏元素 | 成立，实测：刷新以后给 `.scope` 加 `visibility: hidden`，改前通过 | 两行的权限范围都只取看得见的（`filter({ visible: true })`），要正好是所勾的那些 |
+
+实测（chromium，只跑第一个测试，各变体跑完还原）：两个变体改前都通过，改后都失败（明文那条是“listed again, the writer’s secret is not shown again”，权限范围那条是 `toHaveText`），四次运行都没有命中。记录 `reports/runtime/t015-e2e-mutants/failpath5.log`，SHA-256 `bc1d447e223f03620b21faeab6ef6ad37ad22567deb164944dd607f9af2ed45b`。
+
+端到端（`21d2452`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-7.out`，SHA-256 `dd72ab33356afbf9ef3d856f9ce16795b642ee6a0d525ebd4d203617eec5bda4`；之后对 `reports/runtime/` 与临时目录扫描，没有命中。
+
+高、中级条数：2、2、1、2、2。第 4、5 两轮都没有比前一轮少，按收敛检查停审，对修复差异（`21868af...21d2452`）做收口复核。
