@@ -51,6 +51,7 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "payload_too_large": Code(413, "内容超出大小限制。"),
         "unsupported_media_type": Code(415, "不支持这种类型。"),
         "invalid_request": Code(422, "请求格式不对。"),
+        "cursor_expired": Code(422, "翻页已过期，请重新搜索。"),  # docs/07: a page cursor serves for a short time
         "current_password_invalid": Code(422, "当前密码不对。"),
         # Plaintext secrets in a short input (docs/07 section 1, docs/32 section 5): not saved; the command bar and the
         # extension encrypt on the device. Which inputs count is T001's and T037's.
