@@ -1,6 +1,7 @@
 // The receipts under the command bar (docs/31 §5, w03-receipts, ADR-037): one row for each item of a save, its type
 // mark, its title and its state; one row for a save that has no items yet (sending, or not saved), titled by the first
-// line of what was typed. The latest save first.
+// line of what was typed. The latest save first. A save that ended with items it did not make shows its one remedy
+// (ADR-040) on the first of them: its job's retry, or its draft put back into the bar.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
 import { type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi, unsettled } from './ingest.ts';
@@ -75,29 +76,51 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
       if (!receipt.status || receipt.status.items.length === 0) {
         return [one(text('receipt.saved_processing'), <Pill>{text('state.processing.queued')}</Pill>)];
       }
-      return receipt.status.items.map((item) => {
-        const mark = markFor(item.resource_type, item.resource_subtype);
-        const { sub, pill, tone } = stateOf(item, text);
-        return (
-          <Row
-            key={`${receipt.id}-${item.id}`}
-            mark={mark && <TypeMark type={mark} />}
-            title={item.title ?? title}
-            sub={sub ?? false}
-            meta={<Pill tone={tone}>{pill}</Pill>}
-          />
+      {
+        const remedy = api.jobRetryable(receipt) ? (
+          <button type="button" className="linkish" onClick={() => api.retryJob(receipt.id)}>
+            {text('error.retry')}
+          </button>
+        ) : (
+          restore
         );
-      });
+        const first = receipt.status.items.find((item) => item.status === 'failed');
+        return receipt.status.items.map((item) => {
+          const mark = markFor(item.resource_type, item.resource_subtype);
+          const { sub, pill, tone } = stateOf(item, text);
+          return (
+            <Row
+              key={`${receipt.id}-${item.id}`}
+              mark={mark && <TypeMark type={mark} />}
+              title={item.title ?? title}
+              sub={sub ?? false}
+              meta={
+                <>
+                  <Pill tone={tone}>{pill}</Pill>
+                  {item === first && remedy}
+                </>
+              }
+            />
+          );
+        });
+      }
   }
 }
 
 /**
- * At most as many rows as the prototype keeps (twelve), the latest first: the rows of receipts not settled (their
- * draft or their outcome waits for the user) before the others, so none of them is hidden behind settled ones; one
- * handled makes room for the next.
+ * At most as many rows as the prototype keeps (twelve), the latest first: the rows that wait for the user before the
+ * others, so none of them is hidden behind settled ones; one handled makes room for the next. A receipt not settled
+ * (its draft or its outcome) waits; of a saved one, the items it did not make (ADR-040): before its draft is put back
+ * and saved anew, they are to be seen, however long the list. Once its draft is back, they wait no more.
  */
 function shownRows(all: { rows: ReactNode[]; receipt: Receipt }[]): ReactNode[] {
-  const rows = all.flatMap(({ rows, receipt }) => rows.map((row) => ({ row, waits: unsettled(receipt) })));
+  const rows = all.flatMap(({ rows, receipt }) =>
+    rows.map((row, at) => ({
+      row,
+      // a saved receipt's rows are its items, in order
+      waits: unsettled(receipt) && (receipt.phase !== 'saved' || receipt.status?.items[at]?.status === 'failed'),
+    })),
+  );
   const waiting = rows.filter((r) => r.waits).slice(0, RECEIPTS_KEPT);
   const room = RECEIPTS_KEPT - waiting.length;
   const settled = rows.filter((r) => !r.waits).slice(0, room);
