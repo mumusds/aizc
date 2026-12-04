@@ -4,8 +4,9 @@ tests/contract compares each model with its contract schema (fields, required, l
 validate every response body against the contract.
 """
 
+import re
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import available_timezones
 
@@ -312,3 +313,190 @@ class PreferencesWrite(Body):
         if not self.model_fields_set:
             raise ValueError("at least one preference")
         return self
+
+
+# searchKnowledge (docs/07, docs/13). A filter that is not given restricts nothing; the defaults below only make the
+# fields optional (the contract has no null for them), and the search reads which fields the request set.
+NOT_GIVEN: Any = None  # the default of an optional field the contract does not let be null
+LibraryState = Literal["saved", "discovered", "archived"]
+Subtype = Literal["memo", "snippet", "bookmark", "video"]
+Limit = Annotated[int, Field(ge=1, le=100), BeforeValidator(_whole_number)]
+
+
+def _saved_only() -> list[LibraryState]:
+    return ["saved"]  # deleted is never searched; discovered and archived only when asked for (docs/13 §3)
+
+
+# OpenAPI's date-time is RFC 3339's: a string with a time zone (Pydantic alone would also take a number, Unix time).
+# It stays the string the caller sent, so it is echoed as sent; the search compares with moment_bound's instant.
+RFC3339 = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?([Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+# The UTC days that ended with a leap second (IERS); there has been none since.
+LEAP_SECOND_DAYS = frozenset(
+    {
+        "1972-06-30", "1972-12-31", "1973-12-31", "1974-12-31", "1975-12-31", "1976-12-31", "1977-12-31",
+        "1978-12-31", "1979-12-31", "1981-06-30", "1982-06-30", "1983-06-30", "1985-06-30", "1987-12-31",
+        "1989-12-31", "1990-12-31", "1992-06-30", "1993-06-30", "1994-06-30", "1995-12-31", "1997-06-30",
+        "1998-12-31", "2005-12-31", "2008-12-31", "2012-06-30", "2015-06-30", "2016-12-31",
+    }
+)  # fmt: skip
+
+
+def _days_from_civil(year: int, month: int, day: int) -> int:
+    """Days from 1970-01-01 to a date of the proleptic Gregorian calendar, any year (0000 included, as RFC 3339's
+    grammar allows; Python's dates start at 0001)."""
+    year -= month <= 2
+    era, of_era = divmod(year, 400)
+    of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    return era * 146097 + of_era * 365 + of_era // 4 - of_era // 100 + of_year - 719468
+
+
+def _civil_from_days(days: int) -> tuple[int, int, int]:
+    """The date that many days from 1970-01-01, any year (the inverse of _days_from_civil)."""
+    era, of_era = divmod(days + 719468, 146097)
+    year_of_era = (of_era - of_era // 1460 + of_era // 36524 - of_era // 146096) // 365
+    of_year = of_era - (365 * year_of_era + year_of_era // 4 - year_of_era // 100)
+    shifted = (5 * of_year + 2) // 153
+    month = shifted + (3 if shifted < 10 else -9)
+    return year_of_era + era * 400 + (month <= 2), month, of_year - (153 * shifted + 2) // 5 + 1
+
+
+def _month_days(year: int, month: int) -> int:
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    return 29 if month == 2 and leap else (30 if month in (4, 6, 9, 11) else 28 if month == 2 else 31)
+
+
+def moment_bound(value: str) -> tuple[str, bool]:
+    """The instant to the microsecond PostgreSQL keeps, in UTC, as PostgreSQL reads it (a year before 1 is written
+    BC, one past 9999 in five digits: every RFC 3339 date-time, year 0000 and offsets past either end included), and
+    whether the value goes on past it (12:00:00.0000001): then a bound lies just after that microsecond, which the
+    search compares accordingly, as at full precision."""
+    found = RFC3339.fullmatch(value)
+    if not found:
+        raise ValueError("an RFC 3339 date-time is required")
+    base, fraction, zone = found.groups()
+    year, month, day = int(base[0:4]), int(base[5:7]), int(base[8:10])
+    hour, minute, second = int(base[11:13]), int(base[14:16]), int(base[17:19])
+    if not (1 <= month <= 12 and 1 <= day <= _month_days(year, month) and hour <= 23 and minute <= 59 and second <= 60):
+        raise ValueError("no such date-time")
+    offset = 0 if zone in "Zz" else (-1 if zone[0] == "-" else 1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+    digits = (fraction or ".")[1:]
+    micro, past = int((digits + "000000")[:6]), bool(digits[6:].strip("0"))
+    seconds = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset
+    days, of_day = divmod(seconds, 86400)
+    if second == 60:
+        # A leap second lies after the last microsecond of 23:59:59 UTC and before the next day: whatever its fraction,
+        # a bound there sits just past that microsecond. Only the leap seconds there were.
+        days, of_day = divmod(days * 86400 + of_day - 1, 86400)
+        leap_year, leap_month, leap_day = _civil_from_days(days)
+        if of_day != 86399 or f"{leap_year:04d}-{leap_month:02d}-{leap_day:02d}" not in LEAP_SECOND_DAYS:
+            raise ValueError("no leap second then")
+        micro, past = 999_999, True
+    year, month, day = _civil_from_days(days)
+    hours, rest = divmod(of_day, 3600)
+    era = f"{year:04d}" if year > 0 else f"{1 - year:04d}"  # PostgreSQL has no year 0: the year before 1 is 1 BC
+    moment = f"{era}-{month:02d}-{day:02d} {hours:02d}:{rest // 60:02d}:{rest % 60:02d}.{micro:06d}+00"
+    return moment + ("" if year > 0 else " BC"), past
+
+
+def _rfc3339(value: str) -> str:
+    moment_bound(value)  # well formed, and a moment that exists
+    return value
+
+
+DateTime = Annotated[str, Field(json_schema_extra={"format": "date-time"}), AfterValidator(_rfc3339)]
+# OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
+UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def _hyphenated(value: object) -> object:
+    if not isinstance(value, str) or not UUID_FORM.fullmatch(value):
+        raise ValueError("a hyphenated UUID is required")
+    return value
+
+
+Uuid = Annotated[UUID, BeforeValidator(_hyphenated)]
+
+
+class SearchFilters(Body):
+    library_states: list[LibraryState] = Field(default_factory=_saved_only, min_length=1, max_length=3)
+    types: list[ResourceType] = Field(default=NOT_GIVEN, max_length=7)
+    tag_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
+    category_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=10)
+    created_after: DateTime = Field(default=NOT_GIVEN)
+    created_before: DateTime = Field(default=NOT_GIVEN)
+    subtypes: list[Subtype] = Field(default=NOT_GIVEN, max_length=4)
+    read_later: Literal["pending", "done"] = Field(default=NOT_GIVEN)
+    languages: list[Annotated[str, Field(min_length=2, max_length=35)]] = Field(default=NOT_GIVEN, max_length=5)
+    domains: list[Annotated[str, Field(min_length=1, max_length=253)]] = Field(default=NOT_GIVEN, max_length=20)
+
+
+class SearchRequest(Body):
+    query: str = Field(min_length=1, max_length=4000)
+    filters: SearchFilters = Field(default_factory=SearchFilters)
+    mode: Literal["keyword", "hybrid"] = "hybrid"
+    answer: StrictBool = False
+    answer_sources: Literal["all", "remote_allowed_only"] = "all"
+    limit: Limit = 10
+    cursor: Annotated[str, Field(max_length=4000)] | None = None
+    scope: Literal["all", "urls"] = "all"
+    sort: Literal["relevance", "created_desc", "stars_desc"] = "relevance"
+    locale: Locale = Field(default=NOT_GIVEN)
+
+
+SubtypeOrNone = Annotated[
+    Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
+]
+
+
+class SearchHit(Body):
+    resource_id: UUID
+    resource_type: ResourceType
+    title: str
+    original_url: Annotated[str, Field(json_schema_extra={"format": "uri"})] | None
+    snippet: str
+    content_version_id: UUID | None
+    block_ids: list[str]
+    rank_score: float
+    match_reasons: list[str]
+    resource_subtype: SubtypeOrNone
+    is_encrypted: bool
+
+
+class Citation(Body):
+    resource_id: UUID
+    version_id: UUID
+    block_id: str
+    quote: str = Field(min_length=1, max_length=2000)
+    display_label: str
+
+
+class SearchAnswer(Body):
+    """answered has a citation at least; no_evidence and vault_only have none (the contract's if/then/else)."""
+
+    status: Literal["answered", "no_evidence", "vault_only"]
+    text: str
+    citations: list[Citation]
+
+    @model_validator(mode="after")
+    def _citations_follow_status(self) -> "SearchAnswer":
+        if (self.status == "answered") != bool(self.citations):
+            raise ValueError("answered needs a citation; no_evidence and vault_only take none")
+        return self
+
+
+class QueryInterpretation(Body):
+    explanation: str
+    filters: SearchFilters
+
+
+class SearchResponse(Body):
+    query: str
+    results: list[SearchHit]
+    query_interpretation: QueryInterpretation
+    answer: SearchAnswer | None
+    degraded_reasons: list[str]
+    next_cursor: str | None
