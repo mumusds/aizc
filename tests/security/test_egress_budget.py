@@ -835,13 +835,17 @@ def test_a_call_that_waits_past_midnight_is_checked_against_the_new_day(
         with psycopg.connect(live_db.admin_url) as holder:
             holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
             caller.start()
-            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
             with live_db.admin() as su:
-                blocked = su.execute(
-                    "SELECT a.xact_start, clock_timestamp() FROM pg_stat_activity a"
-                    " WHERE %s = ANY(pg_blocking_pids(a.pid))",
-                    (holder.info.backend_pid,),
-                ).fetchall()
+                for _ in range(200):  # at most ten seconds, for the call to wait on the row `holder` holds
+                    blocked = su.execute(
+                        "SELECT a.xact_start, clock_timestamp() FROM pg_stat_activity a"
+                        " WHERE a.wait_event_type = 'Lock' AND position('FOR NO KEY UPDATE' in a.query) > 0"
+                        " AND %s = ANY(pg_blocking_pids(a.pid))",
+                        (holder.info.backend_pid,),
+                    ).fetchall()
+                    if blocked:
+                        break
+                    time.sleep(0.05)
                 assert len(blocked) == 1  # the call, its transaction begun, waiting for the settings row
                 began, now = (moment.astimezone(UTC) for moment in blocked[0])  # in UTC: no daylight saving
                 halfway = began + (now - began) / 2  # midnight on the shifted clock
