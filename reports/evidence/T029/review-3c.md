@@ -207,3 +207,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 变异（`spec8.json`，2 个，在 `c264c1b` 上跑）全部被抓到：收任何映射；按 `Mapping` 判断。日志 `reports/runtime/t029-3c-mutants/batch8/mutants.log`，SHA-256 `c0912cce265512337cd090bf11f7a19ecb659d0e92916995e56e0e3649bc6a3a`。
 
 测试（`c264c1b`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，341 个通过。
+
+## 收口复核之后的再次复核（第 2 次）：通过
+
+- 审核的提交：`a14f67f...23cacd2`，只审上一次复核之后的修复差异（effort xhigh）
+- 结论：pass；高 0、中 0、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T224820Z-rclosing.zmVCc4/review.json`，SHA-256 `a8efeb0e87390dd33afddb41ffefdab1b1548a3dff2005e50321ba5050e58333`
+
+跟进意见（补一个 `dict` 子类的用例，防止以后把精确类型检查放宽成 `isinstance`）按低级问题处理（`e997d7e`）：`items()` 把两个键的值合成一个头的 `dict` 子类，分别由两方给出，都 `bad_header`、零次发出。变异（`spec9.json`）“改成 `isinstance(headers, dict)`”被抓到，日志 `reports/runtime/t029-3c-mutants/batch9/mutants.log`，SHA-256 `2a5c7a9175ec528d453bffb16dc33ed9f291729b95b17e89c4c8b1cb00e5938b`。
+
+## 结论
+
+第 1 至 5 轮的高、中级条数是 6、4、3、3、3，第 4、5 轮连续两轮没有减少，按规则停审。收口复核有 1 条中级问题（C-01），修复后再次复核两次，第 2 次通过。审核期间共跑变异 9 批，53 个变异中 52 个被抓到，没抓到的 1 个是等价变异（第 1 批）。
+
+受审的最后一个代码提交是 `c264c1b`。之后只有：低级问题的用例（`e997d7e`，只改测试）、README（`ad4bbcb`）、本记录与 `.ai/state.json`，以及合并 main。
