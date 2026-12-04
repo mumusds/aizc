@@ -22,7 +22,11 @@ environment is used. Non-ASCII characters of the path are sent percent-encoded a
 control character is refused before anything parses it (urlsplit would silently drop tabs and line breaks).
 
 Header names must be tokens and values printable Latin-1 (tab allowed); anything else is refused before connecting,
-with a fixed reason that never repeats the value (an API key copied with a trailing newline, say).
+with a fixed reason that never repeats the value (an API key copied with a trailing newline, say). The headers that
+frame the request and name its destination (Host, Content-Length, Transfer-Encoding, Connection, Content-Type) are
+the transport's own, made from the checked address and the body, and refused the same way: a Host given otherwise
+could send the request, a key with it, to another site behind the verified one (R4-02). A header named twice by one
+side, whatever its case, is refused too (R5-02).
 
 `timeout` starts before the lookup. An IP literal needs no lookup. A name is looked up on a small pool of resolver
 threads and the caller waits only for
@@ -45,10 +49,12 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.config import AppConfig, plain_http_url
+from app.links import ascii_host
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -156,11 +162,33 @@ def _address_allowed(config: AppConfig, target: Target, candidate: Candidate, po
 
 
 HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+TRANSPORT_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "content-type"})
+
+
+def _copied(headers: dict[str, str] | None) -> dict[str, str]:
+    """One side's headers, copied and checked: a plain dict, each header well formed and named once, whatever its
+    case, so two Authorization headers never leave the receiver to pick one (R5-02). Only a plain dict holds each key
+    once and gives its items as they are: another mapping (a multi-value header dict) may give a name twice, or join
+    two values into one that passes (closing check C-01), so it is refused. Raises Refused("bad_header") otherwise."""
+    if headers is None:
+        return {}
+    if type(headers) is not dict:
+        raise Refused("bad_header")
+    copied: dict[str, str] = {}
+    for name, value in headers.items():
+        if not (isinstance(name, str) and isinstance(value, str) and _header_ok(name, value)):
+            raise Refused("bad_header")
+        if any(name.lower() == seen.lower() for seen in copied):
+            raise Refused("bad_header")
+        copied[name] = value
+    return copied
 
 
 def _header_ok(name: str, value: str) -> bool:
-    return bool(HEADER_NAME.fullmatch(name)) and all(
-        c == "\t" or 0x20 <= ord(c) <= 0x7E or 0xA0 <= ord(c) <= 0xFF for c in value
+    return (
+        bool(HEADER_NAME.fullmatch(name))
+        and name.lower() not in TRANSPORT_HEADERS
+        and all(c == "\t" or 0x20 <= ord(c) <= 0x7E or 0xA0 <= ord(c) <= 0xFF for c in value)
     )
 
 
@@ -371,8 +399,16 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
         raise Refused("bad_url")
     if "%" in parts.hostname:
         raise Refused("bad_url")
+    # The name looked up, verified and sent as Host is the one a browser reaches (UTS #46, non-transitional), not
+    # what Python's IDNA 2003 codec would make of a name in another script (R3-01), mapped from the name as written:
+    # urlsplit's hostname is lowercased by str.lower, which makes a capital sigma before a hyphen a final one, another
+    # name (R4-01). The netloc holds no user info here, so the name is what comes before the port. An IP literal is
+    # kept.
+    host = parts.hostname if ":" in parts.hostname else ascii_host(parts.netloc.partition(":")[0])
+    if not host:
+        raise Refused("bad_url")
     # http.client writes the request line as ASCII; existing %-escapes are kept.
-    return parts.scheme, parts.hostname, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
+    return parts.scheme, host, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
 
 
 def post_json(
@@ -381,11 +417,11 @@ def post_json(
     path: str,
     payload: Mapping[str, Any],
     *,
-    headers: Mapping[str, str] | None = None,
+    headers: dict[str, str] | None = None,
     timeout: float = 60.0,
     end: float | None = None,
-    tls: ssl.SSLContext | None = None,
-    sending: Callable[[float], AbstractContextManager[object]] | None = None,
+    trust: Path | None = None,
+    sending: Callable[[float], AbstractContextManager[dict[str, str] | None]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
@@ -393,20 +429,32 @@ def post_json(
     point 4). The exchange ends at `end`, the caller's monotonic deadline, if given, so time spent before this call
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
-    entry (Refused, say) ends the call with nothing sent."""
+    entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
+    request in place of any `headers` of the same name, whatever its case. Credentials go only over https: headers
+    `sending` gives, and an Authorization header among `headers`, are refused otherwise (`insecure_transport`), the
+    latter before connecting. `headers` is copied once, on entry, so what is checked is what is sent. The TLS context
+    is made here, for an https call alone, checking the certificate and the host name; `trust` (a PEM file of the
+    certificates a test trusts, in place of the system's) is the only thing a caller can set (R3-03). One that cannot
+    be loaded ends the call before anything is connected to: Unavailable, connection_failed, nothing sent (R4-03)."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     scheme, host, port, request_path = _url(config, target, path)
-    if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
-        raise Refused("bad_header")
+    headers = _copied(headers)  # before anything reads them
+    verified = scheme == "https"
+    if not verified and any(name.lower() == "authorization" for name in headers):
+        raise Refused("insecure_transport")
     candidates = resolve(host, port, end, "host" if target.location == "host" else "remote")
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
-    conn: _PinnedHTTP | _PinnedHTTPS = (
-        _PinnedHTTPS(host, port, checked, end, tls or ssl.create_default_context())
-        if scheme == "https"
-        else _PinnedHTTP(host, port, checked, end)
-    )
+    conn: _PinnedHTTP | _PinnedHTTPS
+    if scheme == "https":
+        try:  # nobody else holds it
+            context = ssl.create_default_context(cafile=None if trust is None else str(trust))
+        except (OSError, ValueError):  # ssl.SSLError is an OSError
+            raise Unavailable("connection_failed", sent=False) from None
+        conn = _PinnedHTTPS(host, port, checked, end, context)
+    else:
+        conn = _PinnedHTTP(host, port, checked, end)
     # compact, as the egress counts a request's tools and response format toward its cost ceiling (ADR-036 point 3)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
@@ -418,7 +466,12 @@ def post_json(
     writing = False
     try:
         with deadline:
-            with sending(end) if sending is not None else contextlib.nullcontext():
+            with sending(end) if sending is not None else contextlib.nullcontext() as given:
+                credentials = _copied(given)  # checked first, as the caller's headers are (R5-03)
+                if credentials and not verified:
+                    raise Refused("insecure_transport")
+                given_names = {name.lower() for name in credentials}
+                kept = {name: value for name, value in headers.items() if name.lower() not in given_names}
                 if deadline.passed():  # checked right before anything is written
                     raise TimeoutError("timed out before anything was written")
                 writing = True
@@ -426,8 +479,10 @@ def post_json(
                     "POST",
                     request_path,
                     body=body,
-                    headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
-                )
+                    headers={
+                        **kept, **credentials, "Content-Type": "application/json", "Connection": "close"
+                    },
+                )  # fmt: skip
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
