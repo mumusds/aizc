@@ -68,3 +68,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 第 3 轮的变异：第 5 批 10 个（`e287bb8`，同第 4 批的命令），全部抓到：整数位与小数位的边界、显示成 0、不截到最大双精度、结算在保护之外、保护里再算价格、替身在锁内作答、分量不设界、边界含等号、用 `abs()` 比较。`reports/runtime/t029-1-mutants/batch5/mutants.log`，SHA-256 `2e00289c21d08eb32da9d8801fa79c79d20c02e301a52112b2b733bc28d48080`。
 
 高、中级条数：6（R3-03 不改，理由见上）。
+
+## 第 4 轮
+
+- 审核的提交：`4640824...6a7c7af`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1（同前）
+- 原始结果：`reports/runtime/codex-review-20261204T120044Z-r4.4KoFux/review.json`，SHA-256 `f5e12fc5acf95c2ff1da8e20966e7b69576789ff847675387f2495b8201b43d7`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`8bf2325`） |
+|---|---|---|---|---|
+| R4-01 | 高 | 两笔各自存得下的 `9e131071`，当日之和超过 numeric，`read_settings` 在显示之前就出错，GET 与 PUT 都失败 | 成立 | 当日之和里每条运行至多按最大双精度计（再大显示出来也是最大双精度），和不会超出 numeric；显示不变 |
+| R4-02 | 中 | 已存的价格不是数（`true`）时 `Decimal()` 抛错，运行记不下；负价格算出负费用，违反 `actual_cost >= 0` | 成立（setAISettings 写不出这样的价格，只有别处写的行） | 只认不小于 0 的 JSON 数，其余当作价格未知；嵌套 `CASE`，转 numeric 的那一步只会遇到数 |
+| R4-03 | 中 | 替身一直不作答时调用一直等 | 成立 | 替身的回答在另一个线程里，只等到截止时间，过了就以 `timed_out` 结束（请求已收下，`unknown`）；作答之后的截止检查因此用不到，删掉 |
+
+第 4 轮的变异：第 6 批 4 个（`8bf2325`，同前的命令），全部抓到：和不设上限、价格不查类型、价格不查负数、一直等替身。`reports/runtime/t029-1-mutants/batch6/mutants.log`，SHA-256 `acca3fe1043c4648cabad5289a3811693fdde2db53cdbeeef4d1721a88803e0a`。
+
+高、中级条数：3。
