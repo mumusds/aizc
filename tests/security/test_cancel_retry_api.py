@@ -334,6 +334,7 @@ def test_a_save_made_in_part_cannot_be_cancelled(
     assert code(cancel(saver, receipt["ingestion_id"])) == (409, "invalid_state")
     assert saver.status(receipt["ingestion_id"]) == shown
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("partial",)]
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [("succeeded",)]
 
 
 def test_a_failed_save_retried_can_be_cancelled_before_the_worker_takes_it(
