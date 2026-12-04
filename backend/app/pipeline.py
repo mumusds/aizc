@@ -1,6 +1,7 @@
 """What the worker does with a saved input (docs/09, docs/02 section 2): in M1, the first job of an ingestion turns each
-of its items into a resource. The later stages (fetching, cleaning, metadata, tags, de-duplication) belong to the
-tasks that add them, each a stage of its own after this one (T002, T004, T006, T007, T009, T011, T060).
+of its items into a resource, one per link in a workspace (T011: a link already saved gets the save, which makes no
+resource of its own). The later stages (fetching, cleaning, metadata, tags from the text) belong to the tasks that add
+them, each a stage of its own after this one (T002, T004, T006, T007, T009, T060).
 
 An item with a link becomes a resource of the link's kind (classify_url; a type the request names first):
 - a code repository: project;
@@ -14,21 +15,31 @@ saved, what the later stages make of it is not yet there.
 An item without a link is the text itself: a note, subtype snippet (docs/02 section 2.2); its title is its first line
 (at most TITLE_MAX characters), and its text is the raw input the search reads (T037). It is ready.
 
+Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
+ai_generated, its note the request's hints.note, partial until a later stage makes its body version from the Markdown
+the ingestion keeps (T007, T033). It has no identity: each save is a resource of its own. It gets a derived_from
+relation to each resource it cites that is still there, and, citing any, an explicit disabled AI policy.
+
 Every resource keeps the raw input it came from (resource_sources.raw_input) and the request's AI policy (applied the
 first time any model could read it, docs/12 section 3), and goes into Later when options.read_later asks. Its item
 then succeeds; the ingestion completes once every item has.
 """
 
+import hashlib
+import re
 import threading
+import unicodedata
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
 from app import jobs, links, worker
+from app.ai import policy
 
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
@@ -98,8 +109,11 @@ def _first_line(value: str) -> str:
 
 
 def kind_of(raw: Mapping[str, Any], link: str | None) -> tuple[str, str | None]:
-    """The type and subtype an item's resource is given: the request's type_hint first, then the link's kind (or a
-    snippet for text). getIngestion shows it before the resource is made (ADR-037)."""
+    """The type and subtype an item's resource is given: an article for generated content (ADR-039); else the
+    request's type_hint first, then the link's kind (or a snippet for text). getIngestion shows it before the resource
+    is made (ADR-037)."""
+    if raw.get("generated_content") is not None:
+        return ("article", None)
     hints = raw.get("hints") or {}
     options = raw.get("options") or {}
     if link is None:
@@ -119,21 +133,30 @@ def kind_of(raw: Mapping[str, Any], link: str | None) -> tuple[str, str | None]:
     return kind
 
 
-def title_of(input_text: str, link: str | None) -> str:
-    """The title an item's resource is given: its link, or the text's first line; "…" when there is neither."""
+def title_of(raw: Mapping[str, Any], input_text: str, link: str | None) -> str:
+    """The title an item's resource is given: generated content's own (ADR-039); else its link, or the text's first
+    line; "…" when there is neither."""
+    generated = raw.get("generated_content")
+    if generated is not None:
+        return _title(str(generated["title"]))
     return _title((link if link is not None else _first_line(input_text)) or "…")
 
 
-def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
-    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
-    worked out once for the ingestion."""
-    hints = raw.get("hints") or {}
+def notes_of(raw: Mapping[str, Any], around: str) -> tuple[str, str]:
+    """The note of a link's item and of a text's, once for the ingestion (every item shares the one string, however
+    many items there are): the text around the links as it was written, then the request's own note, whole; neither is
+    cut (F05)."""
+    note = (raw.get("hints") or {}).get("note") or ""
+    return "\n\n".join(part for part in (around, note) if part), note
+
+
+def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, Any]:
+    """The resource an item makes: type, subtype, title, link, note (notes_of), state."""
     kind = kind_of(raw, link)
-    # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
-    note = "\n\n".join(part for part in (around if link is not None else "", hints.get("note") or "") if part)
     url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
-    return {"type": kind[0], "subtype": kind[1], "title": title_of(str(raw.get("input_text") or ""), link), "url": url,
-            "note": note, "state": "ready" if link is None else "partial"}  # fmt: skip
+    ready = link is None and raw.get("generated_content") is None  # generated content waits for its body version
+    return {"type": kind[0], "subtype": kind[1], "title": title_of(raw, str(raw.get("input_text") or ""), link),
+            "url": url, "note": note, "state": "ready" if ready else "partial"}  # fmt: skip
 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
@@ -165,33 +188,45 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     capture = CAPTURE.get(str(raw.get("client")), "api" if raw.get("source_kind") == "api" else "command_bar")
     items = w.execute(
         text(
-            """SELECT id, input_url FROM ingestion_items
+            """SELECT id, ordinal, input_url FROM ingestion_items
                WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'queued' ORDER BY ordinal FOR UPDATE"""
         ),
         {"ws": ws, "id": ingestion},
     ).all()
-    around = links.note_of(str(raw.get("input_text") or ""))  # once for every item (R2-03)
-    for item in items:
-        # Each item in a savepoint of its own: one whose data cannot be made into a resource (a value a column refuses,
-        # an address no reading can take) fails on its own, with its error code, and the others are made (F01).
-        # Anything else (a timeout, a lost connection) still ends the job, to be retried.
-        w.execute(text("SAVEPOINT item"))
-        try:
-            _make_item(w, ws, ingestion, raw, capture, item, around)
-        except (IntegrityError, DataError, ValueError):
-            w.execute(text("ROLLBACK TO SAVEPOINT item"))
-            w.execute(
-                text("UPDATE ingestion_items SET state = 'failed', error_code = :code WHERE id = :id"),
-                {"code": ITEM_FAILED, "id": item.id},
-            )
-        w.execute(text("RELEASE SAVEPOINT item"))
+    generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
+    around = "" if generated else links.note_of(str(raw.get("input_text") or ""))  # no link of it is read
+    linked, unlinked = notes_of(raw, around)  # once for every item (R2-03)
+    known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
+    digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
+    made: list[UUID] = []
+    merges: list[tuple[UUID, Any, dict[str, Any]]] = []
+    # Two saves of the same links, in whatever orders, never wait on each other in turn (T011): their aliases are
+    # claimed in their hashes' order; the resources already there are then taken in their ids' order, the order every
+    # other reader of several resources takes them in (app.ai.egress); tags come after every item. The receipt keeps
+    # the order written (ordinal).
+    for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
+        note = linked if item.input_url is not None else unlinked
+        if generated:  # its one item: an article, no alias (ADR-039)
+            found = _item(w, item, _article, w, ws, ingestion, raw, capture, item, note)
+        else:
+            found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])
+        if isinstance(found, UUID):
+            made.append(found)
+        elif found is not None:
+            merges.append((found[0], item, found[1]))
+    for resource, item, brought in sorted(merges, key=lambda merge: (merge[0], merge[1].ordinal)):
+        if _item(w, item, _join, w, ws, ingestion, raw, capture, item, resource, brought) is not None:
+            made.append(resource)
+    if made:  # no tag for a save none of whose items was made
+        _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
                       state = CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
                                                 AND i.ingestion_id = :id AND i.state = 'failed')
                                    THEN CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
-                                                          AND i.ingestion_id = :id AND i.state = 'succeeded')
+                                                          AND i.ingestion_id = :id
+                                                          AND i.state IN ('succeeded', 'duplicate'))
                                              THEN 'partial' ELSE 'failed' END
                                    ELSE 'completed' END
                WHERE workspace_id = :ws AND id = :id"""
@@ -200,12 +235,73 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     )
 
 
-def _make_item(
-    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, around: str
-) -> None:
-    """One item made into its resource, its source recorded, the item marked succeeded."""
-    options = raw.get("options") or {}
-    made = _resource(raw, item.input_url, around)
+def _item(w: jobs.Writes, item: Any, step: Callable[..., Any], *args: Any) -> Any:
+    """One step of an item in a savepoint of its own: an item whose data cannot be made into a resource (a value a
+    column refuses, an address no reading can take, a hash another link's alias holds) fails on its own, with its error
+    code, and the others are made (F01). Anything else (a timeout, a lost connection) still ends the job, to be
+    retried. Gives what the step gives, None when the item failed."""
+    w.execute(text("SAVEPOINT item"))
+    try:
+        done = step(*args)
+    except (IntegrityError, DataError, ValueError):
+        w.execute(text("ROLLBACK TO SAVEPOINT item"))
+        w.execute(
+            text("UPDATE ingestion_items SET state = 'failed', error_code = :code WHERE id = :id"),
+            {"code": ITEM_FAILED, "id": item.id},
+        )
+        done = None
+    w.execute(text("RELEASE SAVEPOINT item"))
+    return done
+
+
+def _claim(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    note: str,
+    known: str | None,
+    digest: str | None,
+) -> UUID | tuple[UUID, dict[str, Any]]:
+    """An item made into a resource of its own, its alias claimed, its source recorded, the item marked succeeded:
+    gives the resource. Or, when its link's alias is taken (the unique alias decides, docs/06 section 3: a save of the
+    same link at the same time waits here for the other's commit, then finds it taken), nothing made: gives the
+    resource the link has and what this save brings to it (_join). A hash another link's alias holds is no merge but
+    an error (docs/06 section 8): the item fails."""
+    made = _resource(raw, item.input_url, note)
+    w.execute(text("SAVEPOINT made"))
+    resource = _insert(w, ws, raw, made, (raw.get("options") or {}).get("ai_policy", "inherit"))
+    if known is not None and digest is not None:
+        claimed = w.execute(
+            text(
+                """INSERT INTO resource_aliases(workspace_id, resource_id, normalized_url, url_hash, kind)
+                   VALUES (:ws, :resource, :url, :hash, 'canonical')
+                   ON CONFLICT (workspace_id, url_hash) DO NOTHING RETURNING id"""
+            ),
+            {"ws": ws, "resource": resource, "url": known, "hash": digest},
+        ).first()
+        if claimed is None:
+            w.execute(text("ROLLBACK TO SAVEPOINT made"))  # the resource just made goes: the link has its own
+            w.execute(text("RELEASE SAVEPOINT made"))
+            found = w.execute(
+                text(
+                    """SELECT resource_id, normalized_url FROM resource_aliases
+                       WHERE workspace_id = :ws AND url_hash = :hash"""
+                ),
+                {"ws": ws, "hash": digest},
+            ).one()
+            if found.normalized_url != known:
+                raise ValueError("another link's alias holds this link's hash")
+            return found.resource_id, made
+    w.execute(text("RELEASE SAVEPOINT made"))
+    _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    return resource
+
+
+def _insert(w: jobs.Writes, ws: UUID, raw: Mapping[str, Any], made: Mapping[str, Any], ai_policy: str) -> UUID:
+    """The resource an item makes (_resource), with the request's source kind and Later, and this AI policy."""
     resource: UUID = w.execute(
         text(
             """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
@@ -218,10 +314,73 @@ def _make_item(
             "ws": ws,
             **made,
             "source_kind": raw.get("source_kind", "manual"),
-            "ai_policy": options.get("ai_policy", "inherit"),
-            "later": bool(options.get("read_later", False)),
+            "ai_policy": ai_policy,
+            "later": bool((raw.get("options") or {}).get("read_later", False)),
         },
     ).scalar_one()
+    return resource
+
+
+def _article(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, note: str
+) -> UUID:
+    """Generated content's item made into its article (ADR-039), its source recorded, the item marked succeeded.
+
+    The resources it cites that are still here are locked first, in their ids' order (the order every reader of
+    several resources takes them in), so that a permanent deletion of one waits for this transaction rather than fail
+    it; one gone before is left out. Each still here gets a derived_from relation from the article. An article citing
+    any (still here or not) is explicitly disabled for every model, so it is never looser than what it came from,
+    whatever they become; one citing none takes the policy asked for."""
+    cited = raw["generated_content"].get("source_resource_ids") or []
+    present = (
+        w.execute(
+            text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR KEY SHARE"),
+            {"ws": ws, "ids": cited},
+        )
+        .scalars()
+        .all()
+    )
+    asked = (raw.get("options") or {}).get("ai_policy", "inherit")
+    resource = _insert(w, ws, raw, _resource(raw, None, note), "disabled" if cited else asked)
+    for source in present:
+        w.execute(
+            text(
+                """INSERT INTO relations(workspace_id, source_resource_id, target_resource_id, relation_type)
+                   VALUES (:ws, :article, :source, 'derived_from')"""
+            ),
+            {"ws": ws, "article": resource, "source": source},
+        )
+    _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    return resource
+
+
+def _join(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    resource: UUID,
+    made: Mapping[str, Any],
+) -> UUID:
+    """An item whose link's resource is there already: that one given what this save brings (_merge), its source
+    recorded, the item marked duplicate."""
+    _merge(w, ws, resource, made, raw.get("options") or {})
+    _source(w, ws, ingestion, raw, capture, item, resource, "duplicate")
+    return resource
+
+
+def _source(
+    w: jobs.Writes,
+    ws: UUID,
+    ingestion: UUID,
+    raw: Mapping[str, Any],
+    capture: str,
+    item: Any,
+    resource: UUID,
+    state: str,
+) -> None:
     w.execute(
         text(
             """INSERT INTO resource_sources(workspace_id, resource_id, ingestion_id, source_url, capture_method,
@@ -239,9 +398,212 @@ def _make_item(
         },
     )
     w.execute(
-        text("UPDATE ingestion_items SET state = 'succeeded', resource_id = :resource WHERE id = :id"),
-        {"resource": resource, "id": item.id},
+        text("UPDATE ingestion_items SET state = :state, resource_id = :resource WHERE id = :id"),
+        {"state": state, "resource": resource, "id": item.id},
     )
+
+
+DOT_SEGMENT = re.compile(r"(?:\.|%2e){1,2}", re.IGNORECASE)  # "." or "..", written plainly or escaped
+NAME_ROOM = 100  # tags.normalized_name's length (database/001_initial.sql)
+# the pages of a GitHub repository a link may open besides its own (docs/11 A02: anchors kept as evidence), as the
+# third segment of its path; any other third segment is no repository's page (marketplace/actions/<name>, say)
+REPO_PAGES = frozenset(
+    {
+        "tree", "blob", "raw", "blame", "commit", "commits", "compare", "issues", "pull", "pulls", "wiki", "releases",
+        "tags", "branches", "actions", "discussions", "projects", "security", "pulse", "graphs", "network",
+        "stargazers", "watchers", "forks", "labels", "milestones", "deployments", "packages", "activity",
+    }
+)  # fmt: skip
+# GitHub's own namespaces, which are no owner's: links.GITHUB_RESERVED and more; a page there is no repository's
+GITHUB_SITE = links.GITHUB_RESERVED | frozenset(
+    {
+        "codespaces", "apps", "notifications", "organizations", "enterprise", "enterprises", "readme", "trending",
+        "security", "new", "account", "dashboard", "signup", "logout", "join", "site", "team", "copilot", "solutions",
+        "resources", "partners", "stars", "watching", "events", "issues", "pulls", "discussions", "sessions", "contact",
+        "customer-stories", "mobile", "home",
+    }
+)  # fmt: skip
+DIGESTED = re.compile(rf".{{{NAME_ROOM - 65}}}~[0-9a-f]{{64}}", re.DOTALL)  # tag_key's form for a name too long
+
+
+def identity(link: str) -> str | None:
+    """The URL a link's resource is known by in its workspace (docs/11 A02, A03), or None for a link without one, which
+    makes a resource of its own each time; never a reason for the save to fail.
+
+    Any http(s) link is itself, conservatively normalised (links.canonical_url, which refuses what it cannot take as
+    written, control characters included), its host as the address it is saved under has it (links.openable: IDNA
+    without transitional mapping, so faß.example stays itself), its path, query and fragment as written (a signed
+    query keeps its bytes, docs/11 A10). A host that normalising changes from the saved address's (one openable
+    leaves as written, say) gives no identity: the link would otherwise be known by another site's address.
+
+    A GitHub link is its repository, https://github.com/<owner>/<name> lower-cased, without .git (its repository_id is
+    T004's), only where nothing else can be meant: no query, no fragment, no dot segment, an owner that is not one of
+    GitHub's own namespaces, and a path that is the repository's own or one of its pages (REPO_PAGES). Any other GitHub
+    page is known by its own link: at worst it is not merged with its repository, never merged with something else.
+    In git's SCP form only a GitHub repository, exactly owner/name, has one."""
+    try:
+        return _identity(link)
+    except ValueError:
+        return None
+
+
+def _identity(link: str) -> str | None:
+    if any(ord(c) < 32 or ord(c) == 127 for c in link):
+        return None  # canonical_url refuses these as written (openable would escape them)
+    scp = links.SCP.fullmatch(link)
+    if scp is not None:  # git's SCP form: the path as written (links.SCP keeps one .git out of its group)
+        segments = link.split(":", 1)[1].split("/")
+        host = scp.group(1).lower().removesuffix(".")  # the root dot, one at most
+        repository = _repository(host, None, segments) if len(segments) == 2 else None
+        return None if repository is None else f"https://github.com/{repository}"
+    raw, opened = urlsplit(link), urlsplit(links.openable(link))
+    host = (opened.hostname or "").removesuffix(".")
+    url = links.canonical_url(urlunsplit((raw.scheme, opened.netloc, raw.path, raw.query, raw.fragment)))
+    parts = urlsplit(url)
+    if parts.hostname != host.lower():
+        return None
+    segments = parts.path.removeprefix("/").removesuffix("/").split("/")  # an empty segment stays, and fails
+    if (
+        not parts.query
+        and not parts.fragment
+        and (len(segments) == 2 or (len(segments) > 2 and segments[2] in REPO_PAGES))
+    ):
+        repository = _repository(parts.hostname, parts.port, segments)
+        if repository is not None:
+            return f"https://github.com/{repository}"
+    return url
+
+
+def _repository(host: str | None, port: int | None, segments: list[str]) -> str | None:
+    """owner/name of the GitHub repository a link's host, port and path segments (as written) are, lower-cased, one
+    .git dropped, each checked once that is done; None if it is no repository's: another host or a port (no evidence
+    of the same), a dot segment, GitHub's own namespace, or a name not plainly one (empty, a dot segment, .git again:
+    the link is then known by itself, and the identity stays what it is when worked out again)."""
+    if host != "github.com" or port is not None or len(segments) < 2:
+        return None
+    if any(DOT_SEGMENT.fullmatch(segment) for segment in segments):
+        return None
+    if not (segments[0].isascii() and segments[1].isascii()):  # lower() would make some letters ASCII (K is k)
+        return None
+    owner, name = segments[0].lower(), segments[1].lower().removesuffix(".git")
+    if owner in GITHUB_SITE or not links.OWNER.fullmatch(owner):
+        return None
+    if name in ("", ".", "..") or name.endswith(".git") or not links.REPO.fullmatch(name):
+        return None
+    return f"{owner}/{name}"
+
+
+def _merge(w: jobs.Writes, ws: UUID, resource: UUID, made: Mapping[str, Any], options: Mapping[str, Any]) -> None:
+    """The resource a link already has, given what this save brings (docs/02 section 2.3, docs/06 section 3): its note
+    after what is there unless it is there already as a whole (nothing is overwritten); read later when asked, again if
+    it was read; back in the library (saved) whatever state it was in, deleted, archived or only discovered, as the
+    prototype does (design/web/app.js); an AI policy no looser for this save's content or the resource's
+    (merged_policy); its revisions up, as for any change; its times those of this statement, after the row's lock
+    (now() is the transaction's start, which may come before the resource was made)."""
+    held = w.execute(  # the row first, locked: merges of one resource take turns
+        text("SELECT id FROM resources WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": resource}
+    ).one()
+    row = w.execute(text(policy.READ_POLICIES), {"ws": ws, "ids": [held.id]}).one()
+    this_save = uuid.uuid4()  # this save's own policy, worked out as if it made a resource of its own
+    effective = policy.effective_from_rows(
+        [
+            (row.id, row.type, row.ai_policy, row.preferences),
+            (this_save, made["type"], options.get("ai_policy", "inherit"), row.preferences),
+        ],
+        {row.id, this_save},
+    )
+    merged = merged_policy(
+        row.ai_policy,
+        options.get("ai_policy", "inherit"),
+        effective[row.id],
+        effective[this_save],
+        made["type"] == row.type,
+    )
+    w.execute(
+        text(
+            """UPDATE resources SET updated_at = statement_timestamp(), deleted_at = NULL,
+                      revision = revision + 1, user_revision = user_revision + 1,
+                      library_state = 'saved',
+                      ai_policy = :merged,
+                      read_later_at = CASE WHEN :later AND (read_later_at IS NULL OR read_later_done_at IS NOT NULL)
+                                           THEN statement_timestamp() ELSE read_later_at END,
+                      read_later_done_at = CASE WHEN :later THEN NULL ELSE read_later_done_at END,
+                      user_note = CASE
+                          WHEN :note = '' OR position(:block IN E'\\n\\n' || user_note || E'\\n\\n') > 0
+                              THEN user_note
+                          WHEN user_note = '' THEN :note
+                          ELSE user_note || E'\\n\\n' || :note END
+               WHERE workspace_id = :ws AND id = :id"""
+        ),
+        {
+            "ws": ws,
+            "id": resource,
+            "merged": merged,
+            "later": bool(options.get("read_later", False)),
+            "note": made["note"],
+            "block": f"\n\n{made['note']}\n\n",
+        },
+    )
+
+
+def merged_policy(stored: str, asked: str, old: policy.Effective, new: policy.Effective, same_type: bool) -> str:
+    """The resource's ai_policy once a save's content joins it: no looser for either side's content, now or after a
+    preference changes. Content saved without an explicit choice gets no explicit grant from the other's (ADR-028:
+    explicit_per_resource sends remote only what a resource itself allows); an explicit private choice stays explicit;
+    both on inherit stay so unless this save's type is kept stricter now, which is then made explicit. A save on
+    inherit whose type is not the resource's cannot be stood for by the resource's inherit (another type's preference):
+    the result is then explicit, and private at least (local_only), whatever the preferences say now (D14)."""
+
+    def stricter(a: str, b: str) -> str:
+        return a if policy.STRICTNESS[a] >= policy.STRICTNESS[b] else b
+
+    if asked == "inherit" and not same_type:
+        return stricter(stricter(old.policy, new.policy), "local_only")
+    if asked == "inherit" and stored == "inherit":
+        return new.policy if policy.STRICTNESS[new.policy] > policy.STRICTNESS[old.policy] else "inherit"
+    if asked == "inherit":
+        return "inherit" if stored == "remote_allowed" else stricter(stored, new.policy)
+    if stored == "inherit":
+        return "inherit" if asked == "remote_allowed" else stricter(asked, old.policy)
+    return stricter(stored, asked)
+
+
+def tag_key(name: str) -> str:
+    """A tag's normalized name: NFKC, case folded, the spaces around it dropped. One too long for the column (NFKC and
+    folding can lengthen a name the API allows) keeps its first characters and the SHA-256 of all of it: never cut so
+    that two tags become one. A name that reads like such a key is written as one too, so the two kinds never meet."""
+    normal = unicodedata.normalize("NFKC", name).casefold().strip()  # NFKC can make a space of its own
+    if len(normal) <= NAME_ROOM and not DIGESTED.fullmatch(normal):
+        return normal
+    return f"{normal[: NAME_ROOM - 65]}~{hashlib.sha256(normal.encode()).hexdigest()}"
+
+
+def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> None:
+    """The request's tags on its resources, the user's: one tag per normalized name, shown as it was first written,
+    taken in the order of their normalized names, after every item is made, so that two saves never wait on each
+    other's tags or aliases in turn."""
+    first: dict[str, str] = {}
+    for name in names:
+        key = tag_key(name)
+        if key:
+            first.setdefault(key, name)  # shown as first written, spaces and all
+    for key in sorted(first):
+        w.execute(
+            text(
+                """INSERT INTO tags(workspace_id, name, normalized_name) VALUES (:ws, :name, :key)
+                   ON CONFLICT (workspace_id, normalized_name) DO NOTHING"""
+            ),
+            {"ws": ws, "name": first[key], "key": key},
+        )
+        for resource in sorted(set(resources)):
+            w.execute(
+                text(
+                    """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+                       SELECT :ws, :resource, id, 'user' FROM tags WHERE workspace_id = :ws AND normalized_name = :key
+                       ON CONFLICT DO NOTHING"""
+                ),
+                {"ws": ws, "resource": resource, "key": key},
+            )
 
 
 def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:

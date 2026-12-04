@@ -10,11 +10,17 @@ the items become is the worker's (app.pipeline).
 - A short input_text (5 lines and 300 characters at most) holding a strong signal is refused with 422
   secret_in_plaintext before anything is written or queued, and the text goes into no log (docs/07, docs/32 section
   5; detect_secret is T037's, shared with the command bar).
-- Assets (uploads, T048 and T006) and generated content (T015) are refused with 422 naming the field until their tasks
-  take them; a link list longer than a batch may hold (200 links, docs/09 section 5) too.
+- Assets (uploads, T048 and T006) are refused with 422 naming the field until their tasks take them; a link list
+  longer than a batch may hold (200 links, docs/09 section 5) too.
 
 Items, in M1: each link in the text is an item, in the order written; text with no link is one item. The text around
 the links is kept as the note of each (docs/02 section 2.2).
+
+Generated content (T015, ADR-039) is one item without a link, made into one article: what would split it, keep only
+its address, name another type or bring assets is refused with 422 naming each field at fault, and its title and
+Markdown go through the plaintext-secret rule as input_text does. The resources it cites must be the workspace's own
+and no secret: checked once, after the idempotency decision, by the request whose creation holds the key, so a replay
+gets its receipt whatever happened to them since, and a refusal rolls the whole creation back, the key with it.
 """
 
 import json
@@ -43,21 +49,72 @@ PATH = "/api/v1/ingestions"
 
 
 def _check(body: schemas.IngestionRequest) -> list[str]:
-    """The items the request makes (each a link, or None for text), or ApiError. A plaintext secret is looked for
-    first, whatever else the request carries, so the caller learns to save it encrypted (docs/32 section 5; F10)."""
+    """The links of the request's items (none for text or generated content: one item without a link), or ApiError. A
+    plaintext secret is looked for first, whatever else the request carries, so the caller learns to save it encrypted
+    (docs/32 section 5; F10): in the text, and in generated content's title and Markdown, each on its own (ADR-039).
+
+    First, that is, of the request as parsed: a body the model cannot parse (a field's type, length or pattern, U+0000
+    among them, or nothing to save) was refused by its field before this, as for input_text since T001. Nothing is
+    saved either way; the caller who fixes that field is then told of the secret."""
     given = body.model_fields_set
     text_in = body.input_text if "input_text" in given else ""
-    found = detect.detect_secret(text_in)
-    if found["short"] and found["strength"] == "strong":
-        raise ApiError("secret_in_plaintext")
+    generated = body.generated_content if "generated_content" in given else None
+    for each in (text_in,) if generated is None else (text_in, generated.title, generated.markdown):
+        found = detect.detect_secret(each)
+        if found["short"] and found["strength"] == "strong":
+            raise ApiError("secret_in_plaintext")
+    if generated is not None:
+        wrong = _not_one_article(body)
+        if wrong:
+            raise ApiError("invalid_request", "生成的内容只能存成一篇文章。", details={"fields": wrong})
+        return []  # the text is kept as it came, its links no items of their own
+    hints = body.hints
+    if "subtype" in hints.model_fields_set and schemas.SUBTYPE_OF[hints.subtype] != hints.type_hint:
+        # a subtype goes with its type (resources' CHECK), and needs it named (F03): a rule across two fields the
+        # contract's schema does not write, so it comes after the secret, naming the subtype (ADR-039)
+        raise ApiError("invalid_request", "子类型要与它的类型一起给出。", details={"fields": ["body.hints.subtype"]})
     if "asset_ids" in given and body.asset_ids:
         raise ApiError("invalid_request", "上传的文件还不能存入。", details={"fields": ["body.asset_ids"]})
-    if "generated_content" in given:
-        raise ApiError("invalid_request", "生成的内容还不能存入。", details={"fields": ["body.generated_content"]})
     links = links_in(text_in, LINKS_MAX)  # stops looking at the 201st (R4-04)
     if len(links) > LINKS_MAX:
         raise ApiError("invalid_request", f"一次至多存 {LINKS_MAX} 个链接。", details={"fields": ["body.input_text"]})
     return links
+
+
+def _not_one_article(body: schemas.IngestionRequest) -> list[str]:
+    """The fields of a request with generated content that would make it other than one article (ADR-039): links split
+    out, only the address kept, another type or a subtype, assets with no item to answer for them. Defaults, omitted or
+    written out, are no fault."""
+    hints, options = body.hints, body.options
+    faults = {  # in the order a validation error gives its fields: sorted
+        "body.asset_ids": "asset_ids" in body.model_fields_set and bool(body.asset_ids),
+        "body.hints.subtype": "subtype" in hints.model_fields_set,
+        "body.hints.type_hint": "type_hint" in hints.model_fields_set and hints.type_hint != "article",
+        "body.options.archive_policy": options.archive_policy == "link_only",
+        "body.options.fetch_content": not options.fetch_content,
+        "body.options.link_extract": options.link_extract != "none",
+    }
+    return [field for field, fault in faults.items() if fault]
+
+
+def _cited(conn: Connection, ws: UUID, sources: list[UUID]) -> None:
+    """Every resource generated content cites is this workspace's (in the trash or not) and no secret: the server has a
+    secret's ciphertext only, so nothing was generated from it (ADR-039). Which one is not, and whether it is anywhere
+    else, goes unsaid, as with not_found."""
+    wanted = set(sources)
+    found = conn.execute(
+        text(
+            """SELECT count(*) FROM resources
+               WHERE workspace_id = :ws AND id = ANY(:ids) AND type <> 'secret'"""
+        ),
+        {"ws": ws, "ids": list(wanted)},
+    ).scalar_one()
+    if found != len(wanted):
+        raise ApiError(
+            "invalid_request",
+            "引用的资源须是本工作区里的，且不是密文。",
+            details={"fields": ["body.generated_content.source_resource_ids"]},
+        )
 
 
 def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.IngestionRequest, links: list[str]) -> UUID:
@@ -77,6 +134,10 @@ def _create(conn: Connection, ctx: AuthContext, key: str, body: schemas.Ingestio
                 "user": user,
             },
         ).scalar_one()
+        if "generated_content" in body.model_fields_set:
+            # only now, with the key held: a request waiting on it replays this one's receipt once it commits, or, if
+            # this refusal rolls it back, creates (and checks) for itself (ADR-039)
+            _cited(conn, ws, body.generated_content.source_resource_ids)
         for ordinal, link in enumerate(links or [None]):
             conn.execute(
                 text(
@@ -177,15 +238,25 @@ def create_ingestion(
 #
 # Each item's type, subtype and title are its resource's once made; before, the worker's own (ADR-037), worked out from
 # the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
-# the input text, read only then (it may be 2 MiB).
+# the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
+# read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
+# payload is read only while an item is not made: once every item is, each shows its resource's own.
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
-           jsonb_build_object('hints', g.raw_payload->'hints', 'options', g.raw_payload->'options') AS asked,
-           CASE WHEN :titles AND EXISTS (SELECT 1 FROM ingestion_items t
-                                         WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
-                                           AND t.resource_id IS NULL AND t.input_url IS NULL)
-                THEN g.raw_payload->>'input_text' END AS input_text,
+           CASE WHEN EXISTS (SELECT 1 FROM ingestion_items t
+                             WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id AND t.resource_id IS NULL)
+                THEN jsonb_build_object(
+                   'hints', g.raw_payload->'hints', 'options', g.raw_payload->'options',
+                   'generated_content', CASE WHEN g.raw_payload ? 'generated_content' THEN
+                       jsonb_build_object('title', g.raw_payload #> '{generated_content,title}')
+                   END) END AS asked,
+           CASE WHEN NOT (:titles AND EXISTS (SELECT 1 FROM ingestion_items t
+                                              WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
+                                                AND t.resource_id IS NULL AND t.input_url IS NULL))
+                     THEN NULL
+                WHEN g.raw_payload ? 'generated_content' THEN NULL  -- CASE goes in order: only then the payload
+                ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
                                                       i.input_url, r.type, r.subtype, r.title)
                                      ORDER BY i.ordinal)
@@ -231,7 +302,8 @@ def get_ingestion(
         if follows is not None and resource_id is None and state in ("queued", "processing", "failed"):
             state, notes = follows, list(warnings)
         kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
-        title = (made_title if resource_id is not None else title_of(row.input_text or "", link)) if titles else None
+        shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
+        title = shown if titles else None
         fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title}  # checked by the model
         items.append(
             schemas.IngestionItem.model_validate(
