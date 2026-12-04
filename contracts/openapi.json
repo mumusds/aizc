@@ -3531,6 +3531,19 @@
         "tags": [
           "settings"
         ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "每次确认一个新键；同键同体返回原来的收据，同键异体 409（ADR-036）。",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
         "responses": {
           "202": {
             "description": "成功",
@@ -12603,19 +12616,22 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 500
+            "maxLength": 500,
+            "pattern": "^[^\\u0000]*$"
           },
           "markdown": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 1500000
+            "maxLength": 1500000,
+            "pattern": "^[^\\u0000]*$"
           },
           "producer": {
             "type": [
               "string",
               "null"
             ],
-            "maxLength": 200
+            "maxLength": 200,
+            "pattern": "^[^\\u0000]*$"
           },
           "source_resource_ids": {
             "type": "array",
@@ -12745,9 +12761,38 @@
               ]
             },
             "then": {
+              "description": "生成的内容总是一篇文章（ADR-039）：不拆链接项，类型只能是 article，不带子类型。",
               "properties": {
                 "source_kind": {
                   "const": "ai_generated"
+                },
+                "asset_ids": {
+                  "maxItems": 0
+                },
+                "options": {
+                  "properties": {
+                    "link_extract": {
+                      "const": "none"
+                    },
+                    "fetch_content": {
+                      "const": true
+                    },
+                    "archive_policy": {
+                      "const": "clean_and_raw"
+                    }
+                  }
+                },
+                "hints": {
+                  "properties": {
+                    "type_hint": {
+                      "const": "article"
+                    }
+                  },
+                  "not": {
+                    "required": [
+                      "subtype"
+                    ]
+                  }
                 }
               }
             }
@@ -14441,6 +14486,15 @@
               "$ref": "#/components/schemas/AIProvider"
             },
             "maxItems": 20
+          },
+          "daily_spent": {
+            "type": "number",
+            "minimum": 0,
+            "description": "当日（UTC）发往云端模型的已花费用，美元；在途的与费用未知的按预留计（ADR-036）。只读。"
+          },
+          "daily_spent_unknown": {
+            "type": "boolean",
+            "description": "当日已花里有没有按预留计入的未知费用（ADR-036）。只读。"
           }
         },
         "required": [
@@ -14450,7 +14504,9 @@
           "embedding_dimension",
           "output_locale",
           "routing",
-          "providers"
+          "providers",
+          "daily_spent",
+          "daily_spent_unknown"
         ],
         "additionalProperties": false
       },
@@ -14989,17 +15045,24 @@
           "max_cost": {
             "type": "number",
             "minimum": 0,
-            "maximum": 1
+            "maximum": 1,
+            "description": "这一次探测连同重试可以花的总上限，美元，至多两位小数（ADR-036、ADR-030）。"
           },
           "provider_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "provider_version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "确认框展示时条目的 version；与条目当前的不同就返回 409，要求重新确认（ADR-036）。"
           }
         },
         "required": [
           "allow_billable",
           "max_cost",
-          "provider_id"
+          "provider_id",
+          "provider_version"
         ],
         "additionalProperties": false
       },
@@ -15099,7 +15162,7 @@
               "boolean",
               "null"
             ],
-            "description": "最近一次探测结果；从未探测为 null。"
+            "description": "最近一次探测结果；从未探测、或探测之后条目的模型身份、价格或密钥变了，为 null（ADR-036）。"
           },
           "last_checked_at": {
             "type": [
@@ -15107,6 +15170,29 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "input_price": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "输入的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。"
+          },
+          "output_price": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "输出的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。"
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "条目的版本：模型身份、价格与密钥的指纹，不含密钥本身。探测请求回传它，条目变了就要重新确认（ADR-036）。只读。"
           }
         },
         "required": [
@@ -15121,7 +15207,10 @@
           "enabled",
           "api_key_configured",
           "healthy",
-          "last_checked_at"
+          "last_checked_at",
+          "input_price",
+          "output_price",
+          "version"
         ],
         "additionalProperties": false
       },
@@ -15189,7 +15278,32 @@
               "string",
               "null"
             ],
-            "writeOnly": true
+            "maxLength": 4096,
+            "pattern": "^[!-~]*$",
+            "not": {
+              "type": "string",
+              "pattern": "[^!-~]"
+            },
+            "writeOnly": true,
+            "description": "不写或 null 保留已存的密钥（位置、适配器或地址变了而没有新密钥时作废）；非空字符串替换；空字符串删除。只有 location=remote 的条目能有密钥，只能由可见的 ASCII 字符组成，不含空格，这样能放进 Authorization 请求头（ADR-036）。"
+          },
+          "input_price": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "输入的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。"
+          },
+          "output_price": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "输出的价格，美元每一百万个词元，至多四位小数；null 为不知道。只有 location=remote 的条目能填（ADR-036）。"
           }
         },
         "required": [
