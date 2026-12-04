@@ -2,22 +2,24 @@
   "schema_version": "2.0",
   "spec_version": "2.1",
   "phase": "M1",
-  "current_task": "T037",
+  "current_task": "T029",
   "status": "in_progress",
-  "last_verified_commit": "0ea51cab53015019d852e7829262e85afb7ded83",
-  "iteration": 5,
+  "last_verified_commit": "bd2c85b24d4ebc124ecd327c50285ce94671bdca",
+  "iteration": 7,
   "completed_tasks": [
     "T000",
+    "T001",
     "T018",
     "T019",
     "T020",
     "T025",
     "T032",
+    "T037",
     "T038",
     "T054",
     "T061",
     "T062"
   ],
   "blockers": [],
-  "next_action": "合同与护栏 PR #35、#37、#40、#43、#45、#48、#49、#51、#55、#58 都已进 main；T061（#36、#38、#39）与 T038（#41、#42）已合并。代理按 merge-pr 依次合并余下的产品 PR，每次先把 main 合进来、重跑全套检查：#44（T037 第 1 片）→ #47（T037 第 3 片，T037 完成）→ agent/t001-receipts-prereq 与 #52（T001 第 2 片）→ #54（T011）→ #57（T015 第 2 片）→ #62（T015 第 3 片）→ T029 第 1 片；另一串 #59 → #60 → #61（T035）。叠放分支合并 main 时，docs/26_ADR.md 与 docs/29_REVIEW_CHANGELOG.md 取 main 的版本，产品 PR 不改合同。T029：第 1 片（替身、必有输出、结算与用量）审核结束，收口后第 2 次复核通过，见 reports/evidence/T029/review-1.md；第 2 片（费用上限、预留与每日预算，ADR-036 第 3、5 条）在审；之后是探测、密钥、G5 与界面。之后按依赖做 T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
+  "next_action": "合同与护栏 PR #35、#37、#40、#43、#45、#48、#49、#51、#55、#58 都已进 main；T061（#36、#38、#39）、T038（#41、#42）、T037（#44、#47）与 T001（#50、#52、#53）已合并：#47 单独进 main 与 ADR-037 的回执字段不符，随 #52 一起合并。代理按 merge-pr 依次合并余下的产品 PR，每次先把 main 合进来、重跑全套检查：#54（T011）→ #57（T015 第 2 片）→ #62（T015 第 3 片）→ T029 第 1 片；另一串 #59 → #60 → #61（T035）。叠放分支合并 main 时，docs/26_ADR.md 与 docs/29_REVIEW_CHANGELOG.md 取 main 的版本，产品 PR 不改合同。T029：第 1 片（替身、必有输出、结算与用量）审核结束，收口后第 2 次复核通过，见 reports/evidence/T029/review-1.md；第 2 片（费用上限、预留与每日预算，ADR-036 第 3、5 条）在审；之后是探测、密钥、G5 与界面。之后按依赖做 T053、T001 等 M1 任务。M1 是硬检查点，出关时停下等人批准。待人决定：Idempotency-Key 长度上限的合同矛盾（OpenAPI 200、库列 128，M4 接口）。"
 }

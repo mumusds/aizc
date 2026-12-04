@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine
 
 from app import commands, errors
-from app.api import ai_settings, auth, preferences, search, tokens
+from app.api import ai_settings, auth, ingestions, preferences, search, tokens
 from app.api import commands as commands_api
 from app.config import AppConfig, load_app_config
 from app.db import create_db_engine
@@ -54,12 +54,14 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
             *preferences.router.routes,
             *commands_api.router.routes,
             *search.router.routes,
+            *ingestions.router.routes,
         ],
     )
     app.state.config = config
     app.state.engine = engine
     app.state.limiters = auth.Limiters.default()
     errors.install(app)
+    app.add_middleware(ingestions.BodyLimit)  # createIngestion's 2 MiB, counted before the body is read
 
     @app.get("/health/live", operation_id="liveness")
     def liveness() -> Health:

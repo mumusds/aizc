@@ -246,3 +246,18 @@
     overflow-x: auto;
   }
 }
+
+/* The receipts under the command bar keep their state and their actions below 760px, under the text, as the
+   prototype's rows do (design/app.css), where other lists fold their meta away (docs/14 §6). */
+@media (max-width: 760px) {
+  .receipts .row__meta {
+    display: flex;
+    grid-column: 2;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: left;
+    white-space: normal;
+  }
+}

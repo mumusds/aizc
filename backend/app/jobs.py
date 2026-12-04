@@ -53,6 +53,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, CursorResult, Engine, Executable, TextClause, text
+from sqlalchemy.exc import OperationalError
 
 from app.db import WORKSPACE_SETTING
 
@@ -100,11 +101,18 @@ class DuplicateJob(Exception):
     """The dedupe key already names a job with a different type or payload."""
 
 
+# What a job type does once one of its jobs has failed for good (its retries spent, its last lease lost): runs in the
+# transaction that records `failed`, with the workspace, the payload and the error code (T001: the ingestion it was
+# to make says so, as the job may later be cleaned away).
+WhenFailed = Callable[["Writes", UUID, Mapping[str, Any], str], None]
+
+
 @dataclass(frozen=True)
 class JobType:
     name: str
     fields: Mapping[str, Kind]
     required: frozenset[str] = field(default_factory=frozenset)
+    when_failed: WhenFailed | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +141,9 @@ def register(job_type: JobType) -> None:
             isinstance(kind, frozenset) and kind and all(isinstance(value, str) for value in kind)
         ):
             raise ValueError(f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int or a frozenset of str")
-    frozen = JobType(job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required))
+    frozen = JobType(
+        job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed
+    )
     if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
 
@@ -210,11 +220,13 @@ def enqueue(
     max_attempts: int = 3,
     ingestion_id: UUID | None = None,
     item_id: UUID | None = None,
+    job_id: UUID | None = None,
 ) -> UUID:
     """Queue a job in the caller's transaction (or a write-back's), which must be scoped to workspace_id.
 
     The same dedupe key returns the job already there when it is the same job: same type, payload, ingestion and
-    item. Otherwise DuplicateJob.
+    item. Otherwise DuplicateJob. `job_id`, when given, is the new job's id: a caller that must name the job again
+    after it is gone (a receipt replayed after the retention cleanup removed the job) derives it from its own record.
     """
     stored = check_payload(job_type, payload)
     params = {
@@ -226,6 +238,7 @@ def enqueue(
         "key": dedupe_key,
         "priority": priority,
         "max": max_attempts,
+        "id": job_id,
     }
     for _ in range(ENQUEUE_TRIES):
         new = conn.execute(INSERT_JOB, params).scalar_one_or_none()
@@ -250,8 +263,9 @@ def _uuid(value: object) -> UUID | None:
 
 
 INSERT_JOB = text("""
-INSERT INTO jobs(workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)
-VALUES (:ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key, :priority, :max)
+INSERT INTO jobs(id, workspace_id, ingestion_id, item_id, type, payload, dedupe_key, priority, max_attempts)
+VALUES (COALESCE(CAST(:id AS uuid), gen_random_uuid()), :ws, :ingestion, :item, :type, CAST(:payload AS jsonb), :key,
+        :priority, :max)
 ON CONFLICT (workspace_id, dedupe_key) DO NOTHING
 RETURNING id
 """)
@@ -283,19 +297,44 @@ FROM candidate c WHERE j.id = c.id
 RETURNING j.id, j.workspace_id, j.type, j.payload, j.attempt, j.max_attempts, j.lease_token, j.lease_expires_at
 """)
 
+# A lease that ran out with attempts left: the job waits to be retried. One that was the last: see reap.
 REAP = text("""
 WITH expired AS (
   SELECT id FROM jobs
   WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
+    AND attempt < max_attempts
   FOR NO KEY UPDATE SKIP LOCKED
 )
 UPDATE jobs j
-SET state = CASE WHEN j.attempt < j.max_attempts THEN 'retry_wait' ELSE 'failed' END,
-    next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+SET state = 'retry_wait', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
     error_code = :code, updated_at = clock_timestamp()
 FROM expired e WHERE j.id = e.id
 RETURNING j.id
 """)
+
+EXPIRED_FOR_GOOD = text("""
+SELECT id, type, payload, lease_token FROM jobs
+WHERE workspace_id = :ws AND state = 'running' AND lease_expires_at <= clock_timestamp()
+  AND attempt >= max_attempts
+""")
+
+FAIL_EXPIRED = text("""
+WITH held AS (
+  SELECT id FROM jobs
+  WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
+    AND lease_expires_at <= clock_timestamp()
+  FOR NO KEY UPDATE SKIP LOCKED
+)
+UPDATE jobs j SET state = 'failed', next_run_at = now(), lease_token = NULL, lease_expires_at = NULL,
+    error_code = :code, updated_at = clock_timestamp()
+FROM held h WHERE j.id = h.id
+RETURNING j.id
+""")
+
+# How long reaping waits for a row another transaction holds (a write-back of the job it reaps, say) before it leaves
+# that job to the next round: the worker's cycle is not held up by one job (closing check F3).
+REAP_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '200ms'")
+LOCK_NOT_AVAILABLE = "55P03"  # lock_timeout ran out
 
 # The id of the current transaction (assigned now if it has none): a write-back that commits or rolls back by statement
 # leaves the transition in another one.
@@ -370,10 +409,46 @@ def claim(engine: Engine, workspace_id: UUID, types: Collection[str], *, lease: 
 
 
 def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
-    """End the leases that have passed in one workspace; returns the jobs taken back."""
+    """End the leases that have passed in one workspace; returns the jobs taken back.
+
+    A job with attempts left waits to be retried. A job whose last lease ran out fails for good, each in a transaction
+    of its own: its type's record first, then the job's row, locked and checked again (still running on that lease),
+    which is the order a worker's write-back takes (the type's rows, then the job's), so the two never wait on each
+    other in a circle (R8-04). Reaping does not wait for either: a row another transaction holds past
+    REAP_LOCK_TIMEOUT, or a job row held at all, leaves the job to the next round, its record rolled back with it; so
+    does a job that finished, was renewed or was reaped meanwhile.
+    """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
-        return [row.id for row in conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED})]
+        taken: list[UUID] = list(conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).scalars())
+        last = conn.execute(EXPIRED_FOR_GOOD, {"ws": workspace_id}).all()
+    for row in last:
+        with engine.connect() as conn:
+            transaction = conn.begin()
+            try:
+                _scope(conn, workspace_id)
+                conn.execute(REAP_LOCK_TIMEOUT)
+                _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
+                params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
+                failed = conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is not None
+            except OperationalError as error:
+                transaction.rollback()
+                if getattr(error.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+                    raise
+                continue  # a row held past the timeout: the next round
+            if not failed:
+                transaction.rollback()
+                continue
+            transaction.commit()
+        taken.append(row.id)
+    return taken
+
+
+def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """The job type's own record of a job that failed for good, in the transaction that marks it failed."""
+    declared = _TYPES.get(job_type)
+    if declared is not None and declared.when_failed is not None:
+        declared.when_failed(Writes(conn), workspace_id, payload, code)
 
 
 def _held(job: Claimed) -> dict[str, Any]:
@@ -461,8 +536,19 @@ def fail(
         "wait": backoff(job.attempt),
         "code": _code(error_code),
     }
+    declared = _TYPES.get(job.type)
+    if not again and declared is not None and declared.when_failed is not None:
+        # The type's record of the end first, then the job row's lock and the lease checked on the database's time,
+        # as complete and block write back: a lease lost while the record waited rolls it all back (R3-03).
+        when_failed = declared.when_failed
+        with _scoped(engine, job) as conn:
+            _write_then(conn, job, lambda w: when_failed(w, job.workspace_id, job.payload, params["code"]))
+            state: str = _transition(conn, FAIL, params)
+            if before_commit is not None:
+                before_commit()
+        return state
     with _holding(engine, job) as conn:
-        state: str = _transition(conn, FAIL, params)
+        state = _transition(conn, FAIL, params)
         if before_commit is not None:
             before_commit()
     return state

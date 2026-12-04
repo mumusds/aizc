@@ -15,9 +15,10 @@ from app.main import create_app
 from app.migrations.versions import v0001_initial
 
 REQUIREMENTS = {r["id"]: r for r in json.loads((ROOT / "contracts/requirements.json").read_text(encoding="utf-8"))}
-SERVED = ("R025", "R018", "R054", "R038")  # requirements whose operations are implemented so far
-# Operations served before the rest of their requirement: R037's searchKnowledge (T037); its createIngestion is T001's.
-SERVED_AHEAD = {"searchKnowledge": "R037"}
+SERVED = ("R025", "R018", "R054", "R038", "R001", "R037")  # requirements whose operations are implemented so far
+# Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
+# readiness comes with its own task. (R037's searchKnowledge came with T037, its createIngestion with T001.)
+SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
@@ -40,6 +41,12 @@ MODELS: dict[str, type[BaseModel]] = {
         "PreferencesWrite",
         "SearchFilters",
         "SearchRequest",
+        "Hints",
+        "IngestionOptions",
+        "GeneratedContent",
+        "IngestionReceipt",
+        "IngestionItem",
+        "IngestionStatus",
         "SearchHit",
         "Citation",
         "SearchAnswer",
@@ -109,18 +116,23 @@ def test_access_rules_and_scopes_match_the_contract(offline_config: AppConfig, c
         assert rule.access == expected, operation_id
         assert list(rule.scopes) == op["x-required-scopes"], operation_id
         checked += 1
-    assert checked == sum(len(REQUIREMENTS[r]["operation_ids"]) for r in SERVED) + len(SERVED_AHEAD)
+    # an operation two served requirements share (createIngestion: R001 and R037) is served, and counted, once;
+    # liveness, public and outside the access rules, is not counted
+    whole = {o for r in SERVED for o in REQUIREMENTS[r]["operation_ids"]}
+    assert checked == len((whole | set(SERVED_AHEAD)) - {"liveness"})
 
 
-@pytest.mark.parametrize(("operation_id", "requirement"), SERVED_AHEAD.items())
-def test_an_operation_served_ahead_belongs_to_a_requirement_not_yet_served(
-    operation_id: str, requirement: str, offline_config: AppConfig
-) -> None:
-    """Once the whole requirement is served it moves to SERVED, and the operation leaves this list."""
-    assert operation_id in REQUIREMENTS[requirement]["operation_ids"]
-    assert requirement not in SERVED
-    assert operation_id in served_operations(offline_config)
-    assert not set(REQUIREMENTS[requirement]["operation_ids"]) <= set(served_operations(offline_config))
+def test_an_operation_served_ahead_belongs_to_a_requirement_not_yet_served(offline_config: AppConfig) -> None:
+    """What is served beyond the served requirements is exactly SERVED_AHEAD, checked whatever the list holds (R5-05);
+    each such operation belongs to a requirement not yet whole, which moves to SERVED, and the operation leaves this
+    list, once the rest of it is served."""
+    served = set(served_operations(offline_config))
+    whole = {o for r in SERVED for o in REQUIREMENTS[r]["operation_ids"]}
+    assert served - whole == set(SERVED_AHEAD)
+    for operation_id, requirement in SERVED_AHEAD.items():
+        assert operation_id in REQUIREMENTS[requirement]["operation_ids"]
+        assert requirement not in SERVED
+        assert not set(REQUIREMENTS[requirement]["operation_ids"]) <= served
 
 
 def test_token_scopes_are_the_contract_scopes_without_instance_admin() -> None:

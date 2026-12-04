@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from app import links
+
 Scope = Literal[
     "ingest:write",
     "resource:read",
@@ -500,3 +502,117 @@ class SearchResponse(Body):
     answer: SearchAnswer | None
     degraded_reasons: list[str]
     next_cursor: str | None
+
+
+# ---------------------------------------------------------------- saving (createIngestion, getIngestion; R001)
+
+
+def _absolute_uri(value: str | None) -> str | None:
+    """OpenAPI's format: uri, an absolute URI by RFC 3986's grammar (app.links.absolute_uri; R2-08, R3-09)."""
+    if value is not None and not links.absolute_uri(value):
+        raise ValueError("an absolute URI is required")
+    return value
+
+
+INPUT_TEXT_MAX = 2 * 1024 * 1024  # IngestionRequest.input_text's maxLength, in characters: 2 MiB (docs/09 section 5)
+SUBTYPE_OF = {"memo": "note", "snippet": "note", "bookmark": "website", "video": "website"}
+
+
+class Hints(Body):
+    tags: list[Annotated[str, Field(min_length=1, max_length=80), AfterValidator(_no_nul)]] = Field(
+        default_factory=list, max_length=20
+    )
+    note: str | None = Field(default=None, max_length=20000)
+
+    _text = field_validator("note")(_no_nul)  # jsonb cannot hold U+0000 (R2-09)
+    category_ids: list[Uuid] = Field(default_factory=list, max_length=10)
+    type_hint: Literal["project", "article", "website", "document", "note", "image"] = Field(default=NOT_GIVEN)
+    subtype: Literal["memo", "snippet", "bookmark", "video"] = Field(default=NOT_GIVEN)
+
+    @model_validator(mode="after")
+    def _subtype_of_its_type(self) -> "Hints":
+        """A subtype goes with its type (resources' CHECK): memo and snippet with note, bookmark and video with
+        website; a subtype needs the type it belongs to (F03)."""
+        if "subtype" in self.model_fields_set and SUBTYPE_OF[self.subtype] != self.type_hint:
+            raise ValueError("a subtype goes with its type (memo, snippet: note; bookmark, video: website)")
+        return self
+
+
+class IngestionOptions(Body):
+    discovery_policy: Literal["suggest", "save", "none"] = "suggest"
+    archive_policy: Literal["clean_and_raw", "link_only"] = "clean_and_raw"
+    ai_policy: Literal["inherit", "disabled", "local_only", "remote_allowed"] = "inherit"
+    read_later: StrictBool = False
+    link_extract: Literal["none", "any", "github"] = "none"
+    fetch_content: StrictBool = True
+
+
+class GeneratedContent(Body):
+    title: str = Field(min_length=1, max_length=500)
+    markdown: str = Field(min_length=1, max_length=1_500_000)
+    producer: str | None = Field(default=None, max_length=200)
+    source_resource_ids: list[Uuid] = Field(default_factory=list, max_length=100)
+
+
+class IngestionRequest(Body):
+    """The contract's anyOf and allOf as a check after the fields: something to save (text that is not empty, at least
+    one asset, or generated content), and generated content only as ai_generated."""
+
+    input_text: str = Field(default=NOT_GIVEN, max_length=INPUT_TEXT_MAX)
+    asset_ids: list[Uuid] = Field(default=NOT_GIVEN, max_length=20)
+    source_kind: Literal["manual", "extension", "api", "import", "ai_generated"]
+    source_url: Annotated[str | None, AfterValidator(_absolute_uri)] = Field(
+        default=None, json_schema_extra={"format": "uri"}
+    )
+    hints: Hints = Field(default_factory=Hints)
+    options: IngestionOptions = Field(default_factory=IngestionOptions)
+    generated_content: GeneratedContent = Field(default=NOT_GIVEN)
+    command: Literal[
+        "open_source", "web", "document", "memo", "remind", "later", "encrypt", "import", "search", "ask", "urls",
+        "top", "recent", "discover", "review",
+    ] = Field(default=NOT_GIVEN)  # fmt: skip
+    client: Literal["web", "extension", "cli", "api", "mcp"] = Field(default=NOT_GIVEN)
+
+    _text = field_validator("input_text")(_no_nul)
+
+    @model_validator(mode="after")
+    def _something_to_save(self) -> "IngestionRequest":
+        given = self.model_fields_set
+        if not (("input_text" in given and self.input_text) or ("asset_ids" in given and self.asset_ids)) and (
+            "generated_content" not in given
+        ):
+            raise ValueError("input_text, asset_ids or generated_content is required")
+        if "generated_content" in given and self.source_kind != "ai_generated":
+            raise ValueError("generated_content comes as source_kind ai_generated")
+        return self
+
+
+class IngestionReceipt(Body):
+    ingestion_id: UUID
+    job_id: UUID
+    status: Literal["accepted"]
+    status_url: str
+
+
+class IngestionItem(Body):
+    id: UUID
+    status: Literal["queued", "processing", "succeeded", "duplicate", "needs_action", "failed", "cancelled"]
+    resource_id: UUID | None
+    warnings: list[str]
+    # The contract writes this as type [string, null] with null among the enum values (as OutputLocale).
+    # The type and subtype of the item's resource: the resource's once made, before that the worker's own (ADR-037).
+    resource_type: Annotated[
+        Literal["project", "article", "website", "document", "note", "image", "secret", None],
+        Field(json_schema_extra={"type": ["string", "null"]}),
+    ]
+    resource_subtype: Annotated[
+        Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
+    ]
+    title: Annotated[str | None, Field(min_length=1, max_length=500)]  # browser sessions only (ADR-037)
+
+
+class IngestionStatus(Body):
+    id: UUID
+    status: Literal["accepted", "processing", "completed", "partial", "failed", "cancelled"]
+    items: list[IngestionItem]
+    total: int = Field(ge=0)

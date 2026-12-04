@@ -13,6 +13,7 @@ import psycopg
 import pytest
 from conftest import LiveDatabase
 from sqlalchemy import Engine, event, text
+from sqlalchemy.exc import OperationalError
 
 from app import jobs
 from app.db import create_db_engine
@@ -1029,3 +1030,31 @@ def test_a_job_removed_between_the_insert_and_the_lookup_is_queued_again(
     assert removed == [True]
     assert again != old
     assert row(live_db, again)["state"] == "queued"
+
+
+def _hook_that_times_out(w: jobs.Writes, ws: uuid.UUID, payload: Any, code: str) -> None:
+    w.execute(text("SET LOCAL statement_timeout = '10ms'"))
+    w.execute(text("SELECT pg_sleep(1)"))  # cancelled: an error of the database that is no held row
+
+
+jobs.register(jobs.JobType("test_hook_error", {}, when_failed=_hook_that_times_out))
+
+
+def test_reaping_leaves_a_held_row_to_the_next_round_but_raises_any_other_database_error(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """Only a row held past the lock timeout leaves a job to the next round: any other error of the database in the
+    type's record of a last lease is raised, the job left running for the next try (T001 closing check)."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(workspace)})
+        job_id = jobs.enqueue(conn, workspace, "test_hook_error", {}, dedupe_key=uuid.uuid4().hex, max_attempts=1)
+    job = taken_as(engine, workspace, ["test_hook_error"])
+    expire(live_db, job.id)
+    try:
+        with pytest.raises(OperationalError) as raised:
+            jobs.reap(engine, workspace)
+        assert getattr(raised.value.orig, "sqlstate", None) == "57014"  # query_canceled
+        assert row(live_db, job_id)["state"] == "running"
+    finally:  # no other test's reaping should meet it (re-check F2)
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = %s", (job_id,))

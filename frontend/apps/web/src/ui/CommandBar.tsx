@@ -1,7 +1,9 @@
 import {
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
   useId,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -39,28 +41,59 @@ interface Props {
   onSubmit: (text: string) => void; // what to run: the text, or `/name` when Enter runs a command chosen exactly
   hint?: ReactNode;
   hero?: boolean; // the home page's large bar
+  onTab?: () => boolean; // Tab with the menu closed: true if the page took it (it moves between modes, docs/31 §1)
+  fieldRef?: RefObject<HTMLTextAreaElement | null>; // the field, for a page that focuses it
+  menuAsked?: number; // a change asks the menu to open again (the page's / shortcut), even after Escape or a blur
+  files?: readonly File[]; // attachments waiting to be submitted, shown under the field
+  onFiles?: (added: File[]) => void; // files pasted or dropped onto the bar
+  onRemoveFile?: (index: number) => void;
+  // The page's own list under the bar (search results): with the menu closed, Up and Down move in it and the first
+  // Escape closes it (docs/31 §7); true when the page took the key.
+  onListKey?: (key: 'ArrowUp' | 'ArrowDown' | 'Escape') => boolean;
+  list?: { id: string; active: string | undefined } | undefined; // that list's id, and its active row's
 }
 
 /**
  * docs/39 §5 command bar: the mode label, the input and the main action, the border and glow in the mode's colour.
  * Enter submits and Shift+Enter starts a new line; while an input method is composing, no key does anything
- * (docs/14 §4). Which mode the text means is T037's.
+ * (docs/14 §4). The page says which mode the text means (the home page detects it, T037) and what Tab does.
  *
  * The command menu (docs/31 §2.1, T038) is open while the text is `/` and a word with no space yet. Up and Down move;
  * Enter, Tab and Space choose the active command, writing `/name ` for its content, except that Enter on a word that is
  * exactly one of the command's keys runs it with nothing after it. With no command for the word, Enter submits the
  * text as it is. Escape closes the menu and keeps the text; Escape again clears it. Leaving the field closes it too.
  */
-export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false }: Props) {
+export function CommandBar({
+  mode,
+  value,
+  onChange,
+  onSubmit,
+  hint,
+  hero = false,
+  onTab,
+  fieldRef,
+  menuAsked = 0,
+  files = [],
+  onFiles,
+  onRemoveFile,
+  onListKey,
+  list,
+}: Props) {
   const text = useText();
   const { locale } = useLocale();
   const hintId = useId();
   const menuId = useId();
+  const filesId = useId();
   const word = commandWord(value);
   const commands = useMemo(() => (word === null ? [] : matchCommands(word)), [word]);
   // Closed by Escape, or by leaving the field, until the text changes.
   const [closedFor, setClosedFor] = useState<string | null>(null);
   const open = word !== null && closedFor !== value;
+  useEffect(() => {
+    if (menuAsked === 0) return;
+    setClosedFor(null);
+    setCursor({ text: '', index: 0 });
+  }, [menuAsked]);
   // The active option, moved on this text: any change of the text starts again at the first command.
   const [cursor, setCursor] = useState<{ text: string; index: number }>({ text: '', index: 0 });
   const active = cursor.text === value ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
@@ -89,7 +122,8 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
   // The field grows with what is typed, wrapped lines included, as the prototype's does (design/core.js); the bar's
   // max-height (180px) then lets it scroll. Measured again when the text or the field's width changes.
-  const field = useRef<HTMLTextAreaElement>(null);
+  const ownField = useRef<HTMLTextAreaElement>(null);
+  const field = fieldRef ?? ownField;
   useLayoutEffect(() => {
     const element = field.current;
     if (!element) return;
@@ -112,7 +146,7 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [value]);
+  }, [value, field]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // Composing: the key says so, or it comes between compositionstart and compositionend without saying so.
     if (composing(event) || composingNow.current) return;
@@ -141,18 +175,44 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
         setClosedFor(value);
         return;
       }
+    } else if (
+      (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'Escape') &&
+      onListKey?.(event.key)
+    ) {
+      event.preventDefault();
+      return;
     } else if (event.key === 'Escape' && value !== '') {
       event.preventDefault();
       edit('');
       return;
     }
+    // Tab moves between modes only with the menu closed (design/core.js); with it open and nothing to choose, Tab is
+    // the browser's.
+    const plainTab = event.key === 'Tab' && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey;
+    if (plainTab && !open && onTab?.()) {
+      event.preventDefault();
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
+      if (open) setClosedFor(value); // no command matched: the text is submitted as it is, and the menu closes
       onSubmit(value);
     }
   };
   return (
-    <div className={classes('cmd', hero && 'cmd--hero')} data-mode={mode}>
+    <div
+      className={classes('cmd', hero && 'cmd--hero')}
+      data-mode={mode}
+      // Files and images dropped onto the bar wait under the field (docs/31 §1); sending them is the save's (T001).
+      onDragOver={(event) => {
+        if (onFiles && event.dataTransfer.types.includes('Files')) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (!onFiles || event.dataTransfer.files.length === 0) return;
+        event.preventDefault();
+        onFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
       <ModeLabel mode={mode} />
       <div className="cmd__field">
         <textarea
@@ -165,6 +225,12 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           spellCheck={false}
           onChange={(event) => edit(event.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={(event) => {
+            const pasted = event.clipboardData.files;
+            if (!onFiles || pasted.length === 0) return; // text pastes as text
+            event.preventDefault();
+            onFiles(Array.from(pasted));
+          }}
           onBlur={() => setClosedFor(value)}
           onCompositionStart={() => {
             composingNow.current = true;
@@ -173,9 +239,32 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
             composingNow.current = false;
           }}
           aria-autocomplete="list"
-          aria-controls={open ? menuId : undefined}
-          aria-activedescendant={open && commands.length > 0 ? optionId(menuId, active) : undefined}
+          aria-controls={open ? menuId : list?.id}
+          aria-activedescendant={open ? (commands.length > 0 ? optionId(menuId, active) : undefined) : list?.active}
         />
+        {files.length > 0 && (
+          <div className="cmd__files">
+            {files.map((file, index) => (
+              // Two files may share a name: the place is part of the key.
+              <span className="tag" key={`${index}:${file.name}`}>
+                <span id={`${filesId}-${index}`} className="tag__name" title={file.name}>
+                  {file.name}
+                </span>
+                <button
+                  type="button"
+                  className="tag__x"
+                  aria-label={text('command.attachment.remove')}
+                  aria-describedby={`${filesId}-${index}`} // which file: its name
+                  onClick={() => onRemoveFile?.(index)}
+                >
+                  <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {shows(hint) && (
           <p id={hintId} className="cmd__hint">
             {hint}

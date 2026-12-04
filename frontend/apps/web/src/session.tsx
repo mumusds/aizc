@@ -5,6 +5,8 @@ import type { Locale } from './i18n.ts';
 
 /** The signed-in user, as currentUser and login return it (contracts/openapi.yaml, User); the fields used here. */
 export interface User {
+  id: string;
+  workspace_id: string;
   username: string;
   csrf_token: string;
   locale: Locale;
@@ -235,15 +237,26 @@ export function useSession(): SessionApi {
  * write refused for its CSRF token means the cookie is another session's, so the page asks who is signed in.
  */
 /** A signed-in page's request: method, path and body (no signal: these requests are not given up). */
-export type Call = <T>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown) => Promise<T>;
+/** `options`: headers of the operation's own (createIngestion's Idempotency-Key), and a signal that gives it up. */
+export interface CallOptions {
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  status?: number; // the one success status the operation answers (api's `expect`)
+}
+export type Call = <T>(
+  method: 'GET' | 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+  options?: CallOptions,
+) => Promise<T>;
 
 export function useApi(): Call {
   const { ended, current, recheck } = useSession();
   return useCallback(
-    async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<T> => {
+    async <T,>(method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, options: CallOptions = {}) => {
       const from = current(); // the session the request goes in: a 401 ends that one only
       try {
-        return await api<T>(method, path, body);
+        return await api<T>(method, path, body, options.signal, options.headers, options.status);
       } catch (failure) {
         if (failure instanceof ApiFailure && failure.status === 401 && ended(from)) {
           throw new SessionEnded(failure.status, failure.code);

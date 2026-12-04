@@ -157,6 +157,50 @@ textarea {
   font-size: var(--fs-xs);
   white-space: nowrap;
 }
+/* Attachments waiting under the command bar's field (docs/31 §1), each with its remove button. A long name is cut
+   short with an ellipsis, so the tag stays within the bar and its remove button in reach. */
+.cmd__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+.cmd__files .tag {
+  max-width: 100%;
+}
+.tag__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tag__x {
+  display: inline-flex;
+  flex: none;
+  margin-left: var(--s-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.tag__x:hover {
+  color: var(--danger);
+}
+/* docs/14 §6: on a touch screen the remove button is a full touch target, and its tag grows to hold it. */
+@media (any-pointer: coarse) {
+  .cmd__files .tag {
+    height: auto;
+  }
+  .tag__x {
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+    align-items: center;
+    justify-content: center;
+  }
+}
+/* The search result the arrow keys stand on. */
+.row--active {
+  background: var(--bg-hover);
+}
 .tag--ai {
   border-style: dashed;
   border-color: var(--line-strong);
@@ -593,6 +637,61 @@ body:has(.statusbar) {
   .cmd__go {
     min-width: var(--s-7);
   }
+}
+
+/* State pill: a short state in its tone's colour, a stadium as high as a small mark. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  height: 22px;
+  padding: 0 var(--s-2);
+  border-radius: var(--r-panel);
+  background: var(--hue-slate-soft);
+  color: var(--hue-slate);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pill--ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.pill--warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.pill--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.pill--info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+.spin {
+  width: 12px;
+  height: 12px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin calc(var(--dur) * 4.5) linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* A section's title over its list, an action at its end. */
+.section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: var(--s-6) 0 var(--s-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 650;
 }
 
 /* Rows: content is a list separated by hairlines, not a grid of identical cards. */

@@ -1,0 +1,439 @@
+"""What a saved link is before anything is fetched (docs/09 "链接分类", docs/02 section 2.2): classify_url, every case
+of contracts/vectors/url_kind.json, as validation/reference_v2.py states the rule. T060 reuses it.
+
+- A code repository is a project: a GitHub repository (github_candidate), one written as git@host:owner/repo, or a
+  gitee or gitlab path with an owner and a name that is not one of their own pages.
+- A video page of a known video site is a video (D09: only its link, title and summary are kept).
+- A site's root with no query is a website.
+- Anything else is first fetched as an article; one whose cleaned text turns out too short becomes a website later
+  (docs/09), which is the fetching task's.
+
+canonical_url is validation/reference.py's conservative normalisation, which github_candidate stands on; T011 builds
+its de-duplication on the same function.
+"""
+
+import ipaddress
+import re
+from typing import Literal
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+
+import idna
+
+from app.commands import SPACE
+
+Kind = Literal["project", "video", "article", "website"]
+
+TRACKING = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"})
+SIGNED = frozenset({"sig", "signature", "x-amz-signature", "x-goog-signature", "sn"})
+# GitHub's own pages, which are no repository's owner
+GITHUB_RESERVED = frozenset(
+    {
+        "login", "settings", "search", "explore", "topics", "marketplace", "collections", "orgs", "users", "features",
+        "about", "pricing", "sponsors",
+    }
+)  # fmt: skip
+FORGE_RESERVED = frozenset(  # gitee's and gitlab's own pages
+    {"explore", "topics", "search", "login", "users", "groups", "help", "about", "pricing", "features", "-"}
+)
+GIT_SCP = re.compile(r"\bgit@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?=$|[\s,，;；])")
+OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+# (host, path): the pages of a video site that are videos
+VIDEO_PAGES = (
+    (re.compile(r"(?:^|\.)youtube\.com$"), re.compile(r"^/(?:watch|shorts/|live/)")),
+    (re.compile(r"^youtu\.be$"), re.compile(r"^/.+")),
+    (re.compile(r"(?:^|\.)bilibili\.com$"), re.compile(r"^/video/")),
+    (re.compile(r"^b23\.tv$"), re.compile(r"^/.+")),
+    (re.compile(r"^v\.qq\.com$"), re.compile(r"^/x/")),
+    (re.compile(r"(?:^|\.)vimeo\.com$"), re.compile(r"^/\d+")),
+    (re.compile(r"(?:^|\.)douyin\.com$"), re.compile(r"^/video/")),
+    (re.compile(r"(?:^|\.)tiktok\.com$"), re.compile(r"/video/")),
+    (re.compile(r"(?:^|\.)ixigua\.com$"), re.compile(r"^/\d+")),
+)
+
+
+def canonical_url(value: str) -> str:
+    """A credential-free http(s) URL, conservatively normalised: scheme and host lower-cased, the host's root dot and
+    a default port dropped, tracking parameters removed unless the query looks signed. The path is not decoded and
+    the rest of the query keeps its order. Raises ValueError for anything else."""
+    if not value or any(ord(c) < 32 for c in value):
+        raise ValueError("invalid URL")
+    parts = urlsplit(value.strip())
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise ValueError("only HTTP(S) URLs")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("only credential-free URLs")
+    host = parts.hostname.encode("idna").decode().lower().rstrip(".")
+    port = parts.port  # ValueError for a port that is not a number from 0 to 65535
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and (parts.scheme.lower(), port) not in {("http", 80), ("https", 443)}:
+        netloc += f":{port}"
+    keys = {unquote(pair.split("=", 1)[0]).lower() for pair in parts.query.split("&")}
+    query = (
+        parts.query
+        if keys & SIGNED
+        else "&".join(p for p in parts.query.split("&") if unquote(p.split("=", 1)[0]).lower() not in TRACKING)
+    )
+    return urlunsplit((parts.scheme.lower(), netloc, parts.path or "/", query, parts.fragment))
+
+
+def github_candidate(url: str) -> str | None:
+    """The owner/name (lower-cased) of the GitHub repository a URL points into, or None."""
+    try:
+        parts = urlsplit(canonical_url(url))
+    except ValueError:
+        return None
+    if parts.hostname != "github.com" or parts.port not in {None, 80, 443}:
+        return None
+    path = parts.path.strip("/").split("/")
+    if len(path) < 2 or path[0].lower() in GITHUB_RESERVED:
+        return None
+    owner, repo = path[:2]
+    repo = repo.removesuffix(".git")
+    if not OWNER.fullmatch(owner) or not REPO.fullmatch(repo) or repo in {".", ".."}:
+        return None
+    return f"{owner.lower()}/{repo.lower()}"
+
+
+def classify_url(url: str) -> Kind:
+    """What a link is before it is fetched: project, video, website or article (url_kind.json)."""
+    if GIT_SCP.search(url) or SCP.fullmatch(url):  # SCP: a nested group's repository too (R3-05)
+        return "project"
+    try:
+        parts = urlsplit(url)
+        hostname, path = parts.hostname or "", parts.path or "/"
+    except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
+        return "article"
+    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03)
+    host = (_host(hostname) or hostname.lower()).rstrip(".")
+    if github_candidate(openable(url)):  # its host as saved, its other checks as they are (R7-05)
+        return "project"
+    if host in ("gitee.com", "gitlab.com"):
+        segments = [s for s in path.split("/") if s]
+        if len(segments) >= 2 and segments[0].lower() not in FORGE_RESERVED:
+            return "project"
+    if any(h.search(host) and p.search(path) for h, p in VIDEO_PAGES):
+        return "video"
+    if path in ("", "/") and not parts.query:
+        return "website"
+    return "article"
+
+
+# A link as typed: http(s), its scheme in any case, up to the first space (any the command bar reads as one: the
+# full-width space, a no-break space; R5-01) or a mark that ends a sentence around it (the full-width comma, full
+# stop, semicolon, enumeration comma, exclamation and question marks, parentheses, quotation brackets and curly
+# quotation marks), or git@host:path/to/repo (nested groups included)
+SENTENCE_MARKS = (
+    "\uff0c\u3002\uff1b\u3001\uff01\uff1f\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b\u201c\u201d\u2018\u2019"
+)
+START = re.compile(r"(?i:https?)://|\bgit@[A-Za-z0-9.-]+:")  # where a link may begin
+HARD_STOPS = SPACE + '<>"'  # what no link holds, however it is marked out
+HARD_STOP = re.compile(f"[{re.escape(HARD_STOPS)}]")
+TARGET_MARKS = re.compile(f"[(){re.escape(HARD_STOPS)}]")  # what a Markdown target's end is looked for among
+STOPS = frozenset(HARD_STOPS + SENTENCE_MARKS)  # what a link written in a sentence never holds (an apostrophe it may)
+IDEOGRAPHIC_FULL_STOP = "\u3002"
+# After an ideographic full stop in a host: labels (divided by more of them), then what goes on with an address (its
+# path, query, fragment or port). Each full stop is then the dot between two labels, as UTS #46 reads it (R6-01,
+# R7-02); else the first ends a sentence.
+_LABEL = f"[^/?#:@{re.escape(HARD_STOPS + SENTENCE_MARKS)}]+"
+HOST_GOES_ON = re.compile(f"{_LABEL}(?:{IDEOGRAPHIC_FULL_STOP}{_LABEL})*(?=[/?#]|:[0-9])")
+# What closes a Markdown link after its destination: spaces, a title in quotation marks if any, the parenthesis
+AFTER_TARGET = re.compile(r"""[ \t]*(?:(?:"[^"]*"|'[^']*')[ \t]*)?\)""")
+GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
+SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
+SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
+TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
+CLOSERS = {")": "(", "]": "[", "}": "{"}  # a closer ends a link only when the link does not open it
+# A mark just before a link that the same link closes: a parenthesis, a quote, a Markdown link's label "[https://..."
+QUOTES = {"(": ")", "'": "'", "[": "]"}
+
+
+def _target(text: str, at: int) -> tuple[tuple[int, int] | None, int]:
+    """A Markdown link's destination that starts at `at`: where it ends and where the link closes (its parenthesis),
+    or None when it does not close; with where the search stopped. In angle brackets it ends at the ">"; bare, at its
+    closing parenthesis (one it opened itself does not close it), or at the space before a title or before the
+    parenthesis (R7-04, re-check F1). A title in quotation marks may come before the parenthesis."""
+    if text.startswith("<", at):
+        stop = HARD_STOP.search(text, at + 1)
+        if stop is None or stop.group() != ">":
+            return None, stop.start() if stop is not None else len(text)
+        after = AFTER_TARGET.match(text, stop.end())
+        return ((stop.start(), after.end() - 1) if after is not None else None), stop.start()
+    depth = 0
+    for mark in TARGET_MARKS.finditer(text, at):
+        if mark.group() == "(":
+            depth += 1
+        elif mark.group() != ")":  # a space, a quotation mark, an angle bracket
+            after = AFTER_TARGET.match(text, mark.start()) if depth == 0 else None
+            return ((mark.start(), after.end() - 1) if after is not None else None), mark.start()
+        elif depth == 0:
+            return (mark.start(), mark.start()), mark.start()
+        else:
+            depth -= 1
+    return None, len(text)
+
+
+def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int, tuple[int, int] | None]:
+    """Where the link that starts at `start` ends, from where a Markdown target may be read again, and, when the link
+    is a Markdown link's label, its target (where it ends and where the link closes), which is the link instead
+    (R8-01). Scanned forward
+    once from `scan_from` (after its scheme), so the whole text takes time in proportion to its length however its
+    links sit (R4-04):
+    - marked out, it ends where its marks say, whatever it holds in between, sentence marks of another script too
+      (R6-01): a Markdown target "[a](https://...)" at its closing parenthesis, "<https://...>" at the angle bracket.
+      A target left open before a space reads the links up to that space as plain ones;
+    - else it ends at the first character no link holds (a space, a quotation mark, a sentence mark of another script;
+      an ideographic full stop in its host only when the host goes on after it: R6-01);
+    - opened by a parenthesis or an apostrophe written just before it (a quoted 'https://...'), it ends at the first
+      such mark it does not open itself (R3-05, R4-03);
+    - then the marks a sentence puts after a link go, but a closing bracket the link opened stays (/wiki/F_(x), an
+      IPv6 host [2001:db8::1])."""
+    if start >= max(2, plain_from) and text[start - 2 : start] == "](":
+        target, stopped = _target(text, scan_from)
+        if target is not None:
+            return target[0], plain_from, None
+        plain_from = stopped  # each stretch is looked through for a target's end once
+    elif start and text[start - 1] == "<":
+        stop = HARD_STOP.search(text, scan_from)
+        if stop is not None and stop.group() == ">":
+            return stop.start(), plain_from, None
+    opener = text[start - 1] if start else ""
+    closing = QUOTES.get(opener)
+    depth, end = 0, scan_from
+    authority = in_host = True  # in the authority, and in its host (not past a colon: a port or a password)
+    host_goes_on = -1  # the host is read up to here, full stops and all, once for all of them (linear: R7-02)
+    while end < len(text):
+        c = text[end]
+        if c in STOPS:
+            if not (c == IDEOGRAPHIC_FULL_STOP and in_host):
+                break
+            if end >= host_goes_on:
+                labels = HOST_GOES_ON.match(text, end + 1)
+                if labels is None:
+                    break
+                host_goes_on = labels.end()
+        if c in "/?#":
+            authority = in_host = False  # a path, a query or a fragment: no host after it, "@" or not (R7-03)
+        elif c == ":":
+            in_host = False
+        elif c == "@":
+            in_host = authority  # the host after the user information
+        if c == opener and closing != opener:  # one it opens itself: a parenthesis, a bracket (an IPv6 host)
+            depth += 1
+        elif c == closing:
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    if opener == "[" and text.startswith("](", end) and end + 2 >= plain_from:
+        # a Markdown link's label, whole (its marks are its own, not a sentence's), when its target closes; left
+        # open, the label is plain text and its link is trimmed as any (closing check F1, re-check F1)
+        target, stopped = _target(text, end + 2)
+        if target is not None:
+            return end, plain_from, target
+        plain_from = stopped
+    count = {c: text.count(c, start, end) for c in "()[]{}"}
+    while end > start:
+        last = text[end - 1]
+        if last in CLOSERS and count[CLOSERS[last]] < count[last]:
+            count[last] -= 1
+        elif last not in TRAILING:
+            break
+        end -= 1
+    return end, plain_from, None
+
+
+def link_spans(input_text: str, limit: int | None = None) -> list[tuple[int, int]]:
+    """Where each link is in the text, in the order written; at most `limit` + 1 of them when a limit is given, so a
+    caller refusing more than `limit` stops looking (R4-04)."""
+    spans: list[tuple[int, int]] = []
+    at = plain_from = 0
+    while (found := START.search(input_text, at)) is not None:
+        if found.group(0).startswith("git@"):
+            path = SCP_PATH.match(input_text, found.end())
+            end = path.end() if path else found.start()
+        else:
+            end, plain_from, target = _end(input_text, found.start(), found.end(), plain_from)
+            if target is not None:
+                # A Markdown link's label that is a link: the link is its target, read here, and the text goes on
+                # after the link's parenthesis, so a target is read once however they nest (R8-01, re-check F1, F2).
+                begins = end + 2 + input_text.startswith("<", end + 2)
+                scheme = START.match(input_text, begins)
+                if scheme is not None and (
+                    SCP.fullmatch(input_text, begins, target[0])  # git@host:path/repo, the whole of it (re-check 3)
+                    if scheme.group(0).startswith("git@")
+                    else target[0] > scheme.end()
+                ):
+                    spans.append((begins, target[0]))
+                    if limit is not None and len(spans) > limit:
+                        break
+                at = target[1] + 1
+                continue
+        if end > found.end():  # something after the scheme (or git@host:)
+            spans.append((found.start(), end))
+            if limit is not None and len(spans) > limit:
+                break
+        at = max(end, found.end())
+    return spans
+
+
+def links_in(input_text: str, limit: int | None = None) -> list[str]:
+    """The links in the text, in the order written, as written; at most `limit` + 1 when a limit is given."""
+    return [input_text[start:end] for start, end in link_spans(input_text, limit)]
+
+
+def _after_link(text: str) -> str:
+    """The spaces, then the one line break, that set apart a link before this text."""
+    text = text.lstrip(GAP)
+    return text[2:] if text.startswith("\r\n") else text[1:] if text.startswith("\n") else text
+
+
+def _before_link(text: str) -> str:
+    """The spaces, then the one line break, that set apart a link after this text (from the end, in one pass: R3-07)."""
+    text = text.rstrip(GAP)
+    return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+
+
+def note_of(input_text: str) -> str:
+    """The text without its links, everything else kept as written (indentation, line breaks, marks): what a link
+    item keeps as its note (docs/02 section 2.2, "the rest as it is"). Only what set a link apart at either end of
+    the text goes with it: the spaces and one line break after a link that starts the text, before one that ends it."""
+    spans = link_spans(input_text)
+    if not spans:
+        return input_text
+    kept, at = [], 0
+    for start, end in spans:
+        kept.append(input_text[at:start])
+        at = end
+    kept.append(input_text[at:])
+    if not kept[0].strip():
+        kept[0] = ""
+        kept[1] = _after_link(kept[1])
+    if not kept[-1].strip():
+        kept[-1] = ""
+        kept[-2] = _before_link(kept[-2])
+    return "".join(kept)
+
+
+# What a path, query or fragment holds as it is (RFC 3986 pchar, "/" and "?", and escapes): the rest is
+# percent-encoded as UTF-8, "[" and "]" included (only a host may hold them).
+URI_SAFE = "!$&'()*+,;=:@/?-._~%"
+BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
+
+
+# What no host holds once decoded (the URL standard's forbidden domain code points, besides the controls)
+FORBIDDEN_HOST = frozenset(" #%/:<>?@[\\]^|\x7f")
+
+
+def _host(host: str) -> str | None:
+    """A host as a browser reaches it (the URL standard's domain to ASCII): mapped by UTS #46, non-transitionally and
+    without STD3's rules (case folded, compatibility forms made plain, every dot UTS #46 reads as one a full stop, what
+    it ignores dropped: a soft hyphen; R4-02, R5-02, R6-03), then each label still not ASCII punycoded (faß is
+    xn--fa-hia, not fass); None when the host cannot be (a character UTS #46 refuses)."""
+    try:
+        # escapes first, as a browser reads a host: bü%63her is bücher (R7-01); bytes that are no UTF-8 decode to
+        # U+FFFD, which UTS #46 refuses, so they are no host
+        mapped = idna.uts46_remap(unquote(host), std3_rules=False)  # non-transitional, as idna has it
+    except idna.IDNAError:
+        return None
+    if any(c in FORBIDDEN_HOST or c < " " for c in mapped):  # "/" or "@" decoded: no host, and no other (R8-02)
+        return None
+    labels = []
+    for label in mapped.split("."):
+        if label.isascii():
+            labels.append(label)
+            continue
+        try:
+            labels.append("xn--" + label.encode("punycode").decode("ascii"))
+        except UnicodeError:
+            return None
+    return ".".join(labels)
+
+
+def _escaped(part: str) -> str:
+    return quote(BARE_PERCENT.sub("%25", part), safe=URI_SAFE)
+
+
+def openable(link: str) -> str:
+    """A link a browser can open, as a URI the search reads back (R2-06, R3-06, R4-02): git@host:path/repo(.git) as
+    https://host/path/repo; a host in another script as a browser encodes it; any character a URI does not hold as it
+    is in the path, query or fragment percent-encoded as UTF-8 ("[]" in a query too), escapes already there kept, a
+    lone % escaped. A link that is still no absolute URI afterwards is kept as written (the search then shows none)."""
+    found = SCP.fullmatch(link)
+    if found is not None:
+        host, path = found.groups()
+        return f"https://{host.lower()}/{path}"
+    try:
+        parts = urlsplit(link)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return link
+    if host is None:
+        return link
+    reached = host if ":" in host else _host(host)  # an IPv6 literal stays as it is
+    if reached is None:
+        return link
+    userinfo = parts.netloc.rpartition("@")[0]
+    netloc = (
+        (f"{_escaped(userinfo)}@" if userinfo else "")
+        + (f"[{reached}]" if ":" in reached else reached)
+        + ("" if port is None else f":{port}")
+    )
+    uri = urlunsplit(
+        (parts.scheme.lower(), netloc, _escaped(parts.path), _escaped(parts.query), _escaped(parts.fragment))
+    )
+    return uri if absolute_uri(uri) else link
+
+
+# RFC 3986, section 3 and appendix A: an absolute URI, read part by part.
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_PCT = r"%[0-9A-Fa-f]{2}"
+_SUB = r"[!$&'()*+,;=]"
+_UNRES = r"[A-Za-z0-9._~-]"
+_PCHAR = rf"(?:{_UNRES}|{_PCT}|{_SUB}|[:@])"
+_USERINFO = re.compile(rf"(?:{_UNRES}|{_PCT}|{_SUB}|:)*")
+_REG_NAME = re.compile(rf"(?:{_UNRES}|{_PCT}|{_SUB})*")
+_PATH = re.compile(rf"(?:{_PCHAR}|/)*")
+_QUERY = re.compile(rf"(?:{_PCHAR}|[/?])*")
+_IPVFUTURE = re.compile(rf"v[0-9A-Fa-f]+\.(?:{_UNRES}|{_SUB}|:)+")
+
+
+def absolute_uri(value: str) -> bool:
+    """Whether the value is an absolute URI by RFC 3986's grammar: a scheme, then an authority (user info, a host that
+    is a registered name, an IPv4 address or a bracketed IPv6 address or IPvFuture, a port of digits) and a path, or a
+    path alone (mailto:, urn:), a query and one fragment, every % an escape (R3-09)."""
+    scheme, colon, rest = value.partition(":")
+    if not colon or not _SCHEME.fullmatch(scheme):
+        return False
+    rest, hash_mark, fragment = rest.partition("#")
+    if hash_mark and not _QUERY.fullmatch(fragment):
+        return False
+    rest, question, query = rest.partition("?")
+    if question and not _QUERY.fullmatch(query):
+        return False
+    if not rest.startswith("//"):
+        return bool(_PATH.fullmatch(rest)) and not rest.startswith("//")
+    authority, slash, path = rest[2:].partition("/")
+    if not _PATH.fullmatch(slash + path):
+        return False
+    userinfo, at, hostport = authority.rpartition("@")
+    if at and not _USERINFO.fullmatch(userinfo):
+        return False
+    if hostport.startswith("["):
+        host, bracket, port = hostport[1:].partition("]")
+        if not bracket or (port and not port.startswith(":")):
+            return False
+        port = port[1:]
+        if not _IPVFUTURE.fullmatch(host):
+            # RFC 3986's IP-literal: hex digits, colons and a dotted IPv4 tail only (no zone, R4-06), then the value
+            if not re.fullmatch(r"[0-9A-Fa-f:.]+", host):
+                return False
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                return False
+    else:
+        host, _, port = hostport.partition(":")
+        if not _REG_NAME.fullmatch(host):
+            return False
+    return port == "" or (port.isascii() and port.isdigit())

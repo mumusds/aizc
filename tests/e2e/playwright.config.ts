@@ -2,7 +2,7 @@
 // reads the junit report it writes to PLAYWRIGHT_JUNIT_OUTPUT_NAME.
 import { defineConfig, devices } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -86,6 +86,8 @@ if (runner && !process.argv.includes('--list')) {
     { stdio: 'ignore' },
   );
   process.env.TV_E2E_ACCOUNTS = path.join(made, 'accounts.json');
+  process.env.TV_E2E_WORKER_PAUSE = path.join(made, 'worker-holds'); // while it holds a hold, the worker takes no job
+  mkdirSync(process.env.TV_E2E_WORKER_PAUSE);
   process.env.TV_TLS_CERT = path.join(made, 'cert.pem');
   process.env.TV_TLS_KEY = path.join(made, 'key.pem');
 }
@@ -125,7 +127,7 @@ export default defineConfig({
       url: `${API}/health/live`,
       reuseExistingServer: false,
       timeout: 120_000,
-      gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
+      gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 }, // the API, the worker and the drop (backend.py)
     },
     {
       // The built app, served as it ships.
