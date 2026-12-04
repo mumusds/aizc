@@ -115,3 +115,19 @@ R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强�
 端到端（`a02bf43`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-8.out`，SHA-256 `c85153e86da7f8782c2824a19171c87fe0d6095a11d25c9c333764216d554e5d`；之后扫描没有命中。
 
 收口复核没有通过，按约定只复核修复差异（`5002160...a02bf43`），至多 5 次，连续两次不减就停。
+
+## 复核 1
+
+- 复核的差异：`5002160...5c9512f`（收口复核的修复，effort high）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T091320Z-rclosing.KRF3ZW/review.json`，SHA-256 `33d1fdf4178179e6dabb074eb6455cb314e7b2d563c9b48212487580e1a1b6e9`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1a63795`） |
+|---|---|---|---|---|
+| R5-C02 | 中 | 权限标签缩放到零时，列表断言仍会通过：只用 `checkVisibility(SEEN)` 筛选，`transform: scale(0)` 的标签仍有布局框、opacity 与 visibility 正常，`innerText` 照样读出；原来的 `filter({ visible: true })` 会排除包围盒宽高为零的标签 | 成立，实测：刷新以后给 `.scope` 加 `transform: scale(0)`，改前通过；明文同样（`code.token` 缩放到零，改前通过） | 明文与权限标签共用一个判断 `looks`：包围盒要有面积（Playwright 的可见性），同时满足 `SEEN`（不隐藏、不透明） |
+
+实测（chromium，只跑第一个测试，各变体跑完还原）：权限标签、明文缩放到零，改前都通过、改后都失败；改后再跑“权限标签的容器透明”“权限标签隐藏”“明文透明”，都失败；七次运行都没有命中。记录 `reports/runtime/t015-e2e-mutants/failpath7.log`，SHA-256 `59f325756631ff22a627475361c618da521036d3ee77fa1c051dc0ce072c88f1`。
+
+端到端（`1a63795`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-9.out`，SHA-256 `07577ff828e5dda261ebcd11ed897b3d042d06aae58cd868f608bca43e62f0e4`；之后扫描没有命中。
+
+高、中级条数：收口 1、复核 1 为 1，没有减少（第一次）。做复核 2（`5c9512f...` 以后的修复差异）。
