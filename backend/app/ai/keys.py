@@ -33,10 +33,12 @@ PREFIX = b"techvault:provider-key:v2"  # of the associated data
 MAC_CONTEXT = b"pkeymac1"  # crypto_kdf's context for the subkey of key_mac (8 bytes)
 MAC_SUBKEY = 1  # crypto_kdf's subkey id
 MAC_BYTES = 32  # crypto_generichash_BYTES, for the subkey and the digest alike
+LONGEST = 4096  # characters, each one byte, of a key (ADR-036 point 2)
 # A key goes as it is into `Authorization: Bearer <key>`: at most 4096 visible ASCII characters, no space (ADR-036
 # point 2). Saving and the last hop check this one rule; fullmatch, so a trailing newline is not let through as `$`
 # would.
-KEY = re.compile(r"[!-~]{0,4096}")
+KEY = re.compile(rf"[!-~]{{0,{LONGEST}}}")
+SEALED = range(len(FORMAT) + NONCE + TAG, len(FORMAT) + NONCE + LONGEST + TAG + 1)  # what a stored key can measure
 
 
 class Unreadable(Exception):
@@ -70,8 +72,8 @@ def seal(master: bytes, api_key: str, associated: bytes) -> bytes:
 
 
 def unseal(master: bytes, stored: bytes, associated: bytes) -> str:
-    """The key, or Unreadable."""
-    if len(stored) < len(FORMAT) + NONCE + TAG or not stored.startswith(FORMAT):
+    """The key, or Unreadable. A stored value no key could seal to is Unreadable before anything is copied."""
+    if len(stored) not in SEALED or not stored.startswith(FORMAT):
         raise Unreadable
     nonce, sealed = stored[len(FORMAT) : len(FORMAT) + NONCE], stored[len(FORMAT) + NONCE :]
     try:

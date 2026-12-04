@@ -11,6 +11,7 @@ import struct
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import nacl.bindings
 import pytest
 from pydantic import ValidationError
 
@@ -130,6 +131,30 @@ def test_a_damaged_ciphertext_is_unreadable(damage: object) -> None:
     assert str(raised.value) == "" and raised.value.__cause__ is None
 
 
+def test_a_stored_value_longer_than_any_sealed_key_is_unreadable_before_it_is_decrypted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The longest key, 4096 characters, seals to 1 + 24 + 4096 + 16 = 4137 bytes and opens; one byte more is
+    Unreadable without the decryption being tried."""
+    longest = "~" * 4096
+    stored = keys.seal(MASTER, longest, ad())
+    assert len(stored) == 4137 and keys.unseal(MASTER, stored, ad()) == longest
+    tried: list[int] = []
+    decrypt = nacl.bindings.crypto_aead_xchacha20poly1305_ietf_decrypt
+
+    def counted(*args: bytes) -> bytes:
+        tried.append(len(args[0]))
+        result: bytes = decrypt(*args)
+        return result
+
+    monkeypatch.setattr(nacl.bindings, "crypto_aead_xchacha20poly1305_ietf_decrypt", counted)
+    assert keys.unseal(MASTER, stored, ad()) == longest and tried == [4096 + 16]
+    for too_long in (stored + b"\x00", stored + bytes(1 << 20)):
+        with pytest.raises(keys.Unreadable):
+            keys.unseal(MASTER, too_long, ad())
+    assert tried == [4096 + 16]
+
+
 def test_the_digest_depends_on_the_key_and_the_secret_key_only() -> None:
     assert keys.key_mac(MASTER, KEY) == keys.key_mac(MASTER, KEY)
     assert keys.key_mac(MASTER, KEY) != keys.key_mac(MASTER, KEY + "x")
@@ -164,8 +189,12 @@ def config(**extra: object) -> dict[str, object]:
     return {"database_url": "postgresql://nobody:nothing@127.0.0.1:9/none", "public_origin": "https://x", **extra}
 
 
-def test_the_secret_key_is_optional_and_its_bytes_are_read() -> None:
+def test_the_secret_key_is_optional_and_its_bytes_are_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert AppConfig.model_validate(config()).master_key is None
+    path = tmp_path / "app_config.json"
+    path.write_text(json.dumps(config()), encoding="utf-8")
+    monkeypatch.setenv(CONFIG_ENV, str(path))
+    assert load_app_config().master_key is None  # left out, the program starts without one
     written = base64.b64encode(MASTER).decode()
     loaded = AppConfig.model_validate(config(secret_key=written))
     assert loaded.master_key == MASTER
@@ -187,11 +216,15 @@ ZEROS = base64.b64encode(bytes(32)).decode()  # 43 "A" and "="
         " " + ZEROS,
         ZEROS + "\n",
         "",
+        None,  # written as null: a key is either left out or given
     ],
-    ids=["unpadded", "not canonical", "url-safe", "31 bytes", "33 bytes", "hex", "leading space", "newline", "empty"],
-)
+    ids=[
+        "unpadded", "not canonical", "url-safe", "31 bytes", "33 bytes", "hex", "leading space", "newline", "empty",
+        "null",
+    ],
+)  # fmt: skip
 def test_a_secret_key_not_written_as_32_bytes_of_standard_base64_stops_the_start(
-    written: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    written: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with pytest.raises(ValidationError):
         AppConfig.model_validate(config(secret_key=written))
