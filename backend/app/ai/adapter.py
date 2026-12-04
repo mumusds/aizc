@@ -287,7 +287,15 @@ def _message(message: Any) -> bool:
 
 
 def _named_function(value: Any, fields: frozenset[str]) -> bool:
-    return isinstance(value, dict) and value.keys() <= fields and isinstance(value.get("name"), str)
+    """A function or a schema with nothing beside `fields`, its name a string; when given, its description a string,
+    its strictness true or false and its parameters or schema an object, so none carries anything else."""
+    if not (isinstance(value, dict) and value.keys() <= fields and isinstance(value.get("name"), str)):
+        return False
+    return (
+        ("description" not in value or isinstance(value["description"], str))
+        and ("strict" not in value or isinstance(value["strict"], bool))
+        and all(field not in value or isinstance(value[field], dict) for field in ("parameters", "schema"))
+    )
 
 
 def _function_tool(tool: Any) -> bool:

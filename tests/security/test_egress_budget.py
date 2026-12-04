@@ -327,6 +327,9 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"tools": [{"type": "function", "function": {"description": "a function with no name"}}]},
         {"tools": [{"type": "function"}]},
         {"tools": [{"type": "web_search", "function": {"name": "f"}}]},
+        {"tools": [{"type": "function", "function": {"name": "f", "description": {}}}]},  # not text
+        {"tools": [{"type": "function", "function": {"name": "f", "strict": "false"}}]},
+        {"tools": [{"type": "function", "function": {"name": "f", "parameters": "an object, as text"}}]},
         {"response_format": "json"},
         {"response_format": {"type": "text", "cache_control": {"type": "ephemeral"}}},
         {"response_format": {"type": "grammar"}},
@@ -335,6 +338,9 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"response_format": {"type": "json_schema"}},
         {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "cache_control": {}}}},
         {"response_format": {"type": "text", "json_schema": {"name": "n"}}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "strict": "false"}}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "description": 7}}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "schema": []}}},
         {"tool_choice": "web_search"},
         {"tool_choice": {"type": "web_search"}},
         {"tool_choice": {"type": "function", "function": {"name": "f", "strict": True}}},
@@ -647,6 +653,28 @@ def test_what_changes_while_the_address_is_looked_up_stops_the_request_before_it
     assert looked_up != [] and model.requests == []
     reserved = Decimal("0.01") if prices is not None else Decimal(0)
     assert _by_entry(live_db, account)[-1] == (to_model, "failed", reason, reserved, Decimal(0))
+
+
+def test_a_call_whose_reply_was_lost_keeps_its_reservation_in_the_day(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 points 4 and 5: a request written whose reply is lost (`fake-lost`) is settled as not known, as it may
+    have been charged; its reservation stays in the day's spending. With a budget of $0.01 and a ceiling of $0.01 it
+    leaves no room: the next call, to another entry, is refused, reserving and settled at 0, and not sent."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    lost = add_entry(live_db, account, "remote", "", model="fake-lost", prices=CENT_A_10K)
+    other = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    fake = Fake()
+    with pytest.raises(Blocked, match="connection_failed"):
+        send(engine, live_config, ask(account, lost, TEN_K), fake=fake)
+    assert _by_entry(live_db, account) == [(lost, "unknown", "connection_failed", Decimal("0.01"), None)]
+    with pytest.raises(Blocked, match="budget_exhausted"):
+        send(engine, live_config, ask(account, other, TEN_K), fake=fake)
+    assert fake.calls == [(lost, "summarize")]
+    assert _by_entry(live_db, account)[1] == (other, "failed", "budget_exhausted", Decimal(0), Decimal(0))
 
 
 def test_recording_a_call_waits_for_the_settings_row(
