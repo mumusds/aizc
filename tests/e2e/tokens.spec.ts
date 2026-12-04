@@ -21,9 +21,19 @@ test.afterEach(async ({ page }) => {
   await page.goto('about:blank');
 });
 
-/** Whether `secret` is anywhere on the page, its markup included: a yes or a no, never the secret itself. */
+/**
+ * Whether `secret` is anywhere on the page: in its markup, in its text (one secret split across elements included, as
+ * the text runs on from one to the next) or in a field's value. A yes or a no, never the secret itself.
+ */
 async function shows(page: Page, secret: string): Promise<boolean> {
-  return (await page.content()).includes(secret);
+  const texts = await page.evaluate(() => [
+    document.documentElement.textContent ?? '',
+    document.body.innerText,
+    ...[...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].map(
+      (field) => field.value,
+    ),
+  ]);
+  return [await page.content(), ...texts].some((text) => text.includes(secret));
 }
 
 /**
@@ -131,8 +141,11 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
     await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
     const rows = page.locator('table tbody tr');
     const writerRow = rows.filter({ hasText: 'e2e writer' });
-    await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
-    await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope')).toHaveText(['resource:read']);
+    // Each row's scopes as one sees them: the visible ones, exactly these.
+    await expect(writerRow.locator('.scope').filter({ visible: true })).toHaveText(['ingest:write', 'jobs:read']);
+    await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope').filter({ visible: true })).toHaveText([
+      'resource:read',
+    ]);
     expect(await page.locator('code.token').count(), 'no secret element').toBe(0);
     expect(await shows(page, writer), 'listed again, the writer’s secret is not shown again').toBe(false);
     expect(await shows(page, reader), 'listed again, the reader’s secret is not shown again').toBe(false);
