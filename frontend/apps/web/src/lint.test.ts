@@ -160,3 +160,14 @@ test('styles live in CSS with the tokens: no style attribute, no style written f
 test('tests may hold literal copy (docs/37 §1)', async () => {
   assert.equal(await refusals(wrap('<p>存入 Save</p>'), 'frontend/apps/web/src/Fixture.test.tsx'), 0);
 });
+
+test('generated contract data is exempt from the copy rules only as the one file checked against the contract', async () => {
+  const data = "export const REGISTRY = { name_zh: '开源' } as const;\n";
+  assert.equal(await refusals(data, 'frontend/packages/command-core/src/registry.generated.ts'), 0);
+  assert.equal(
+    await refusals(data, 'frontend/packages/command-core/src/labels.generated.ts'),
+    1,
+    'another generated file',
+  );
+  assert.equal(await refusals(data, 'frontend/apps/web/src/registry.generated.ts'), 1, 'the same name elsewhere');
+});

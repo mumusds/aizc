@@ -11,8 +11,9 @@ from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine
 
-from app import errors
+from app import commands, errors
 from app.api import ai_settings, auth, preferences, tokens
+from app.api import commands as commands_api
 from app.config import AppConfig, load_app_config
 from app.db import create_db_engine
 
@@ -30,6 +31,7 @@ class Health(BaseModel):
 def create_app(config: AppConfig | None = None, *, engine: Engine | None = None) -> FastAPI:
     """With no arguments (the `techvault serve` path) the configuration comes from TECHVAULT_CONFIG_FILE."""
     config = config or load_app_config()
+    commands.registry()  # contracts/commands.json: a tree without it stops here, not at a request
     engine = engine or create_db_engine(config.database_url)
 
     @asynccontextmanager
@@ -45,7 +47,13 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
-        routes=[*auth.router.routes, *tokens.router.routes, *ai_settings.router.routes, *preferences.router.routes],
+        routes=[
+            *auth.router.routes,
+            *tokens.router.routes,
+            *ai_settings.router.routes,
+            *preferences.router.routes,
+            *commands_api.router.routes,
+        ],
     )
     app.state.config = config
     app.state.engine = engine

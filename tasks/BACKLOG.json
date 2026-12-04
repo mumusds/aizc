@@ -1222,7 +1222,7 @@
     "requirements": [
       "R038"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "contracts/vectors/command_match.json 的全部用例在 TypeScript 与 Python 两份实现上通过；命令菜单由注册表生成，没有手写的命令清单；中文名、拼音首字母、全拼、英文名、单字母都能调出对应命令；中文输入法组词过程中不触发选择。",
     "reads": [
       "docs/31_COMMAND_BAR.md"

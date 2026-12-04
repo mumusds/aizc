@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prebuild": "node --import tsx ../../packages/command-core/src/generate.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\" \"../../packages/command-core/src/**/*.test.ts\"",
     "preview": "vite preview"
   },
   "devDependencies": {
