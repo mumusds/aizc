@@ -31,3 +31,15 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片加密模型密钥、�
 变异（`spec2.json`，4 个，在 `295bb97` 上跑）：4 个全部被抓到。null 的主密钥放行，以及去掉长度上限、上限少 1 字节，都被对应的新用例抓到；密钥长度上限改为 4097（第 1 批同一个变异，按新写法重跑）被 4097 字符的用例抓到。日志 `reports/runtime/t029-3-mutants/batch2/mutants.log`，SHA-256 `b5c6765c8d86b26852d18994f9f6ccc0c8f3a0ba901138cc8f7841fc787e2404`。
 
 高、中级条数：2。
+
+## 第 2 轮：通过
+
+- 审核的提交：`origin/main...a941c73`（重点 `d3a3bb4..a941c73`，effort xhigh）
+- 结论：pass；高 0、中 0、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T200108Z-r2.mSzHa4/review.json`，SHA-256 `9a6e8e13cf7825d9be1401956c72bf1ccad8614c677cfaea7fb7dd2809adfb3a`
+- 审核没有核对的：只读环境没有重跑 pytest 与变异（结果见上一节）；`setAISettings` 与出口属于后两小片。审核独立复算了三组子密钥与 `key_mac` 的已知答案，结果吻合。
+- 跟进意见（第 3 小片处理）：出口解密以后，除了比对 `key_mac`，还要检查解出的密钥非空且合规（`well_formed`）；`unseal` 的 ASCII 解码可能得到空格或控制字符，而 `well_formed` 接受表示删除的空串。这类情况按 `key_unreadable` 处理、零次发出，并有用例。
+
+高、中级条数：各轮 2、0。
+
+第 3 片第 1 小片审核结束：第 2 轮通过。受审的最后提交是 `a941c73`；之后只有这份记录、证据说明 `README.md` 与 `.ai/state.json`。
