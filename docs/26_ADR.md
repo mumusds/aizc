@@ -727,3 +727,595 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。T054 第 2 片（PR #34）的前端测试 `frontend/apps/web/src/i18n.test.ts` 还会用国际化库格式化两份目录的每一条；它合并之前，main 上的 `i18n.test.ts` 只核对 `app.full_name`。界面里每种语言用它自己的名字（中文、English）称呼，取自平台的 CLDR 数据（T054 第 2 片的 `ownName`），不进目录。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-033｜T038：命令菜单页脚的按键名｜接受
+
+**背景。** T038 做命令菜单（`w02-command-menu`）。原型的菜单页脚是三组按键说明：`↑ ↓ 移动`、`Enter Tab 选中`、`Esc 关闭`（`design/core.js` 的 `cmdbarHTML`）。说明文字已有键（`command.menu.move`、`.select`、`.close`），按键名只有 `key.enter`（ADR-032）。界面文案只来自 `contracts/i18n`（D19），lint 拒绝写在源码里的任何可见文字，箭头符号也不例外；改目录是改合同。
+
+**决定。** 两份目录在 `key.enter` 之后同时加 4 个键，取原型的按键名，两种语言相同：`key.up`（↑）、`key.down`（↓）、`key.tab`（Tab）、`key.escape`（Esc）。
+
+**代价。** 目录从 332 个键增加到 336 个。按键名不随语言变化，两份目录写同样的值。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用国际化库格式化两份目录每一条的前端测试来自 T054 第 2 片（PR #34，已合并进 main）；本分支叠在 ADR-032 上、早于它，分支上的 `frontend/apps/web/src/i18n.test.ts` 只核对 `app.full_name`，合并进 main 以后这四个键才经过那项逐条格式化。命令菜单的界面用例在 T038 第 2 片。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-034｜T037：首页与命令菜单的整页截图比对并入 T099｜接受
+
+**背景。** R037 与 T037 的验收要求首页（`w01-home`）与命令菜单（`w02-command-menu`）两页和 `design/web` 的对应页面做截图比对，差异在 docs/39 第 9 节的阈值内（差异像素不超过 2%；T061 的比对设施按 `design/pages.json` 的视口整页比较，两页是 1440×900 与 1440×1100）。ADR-023 把这两页的比对归给 T037，T061 的步骤也这样写。两页的基线除了命令栏与命令菜单，还有：左侧导航（11 个入口，待看与提醒带数字）、右上角的通知与头像、五个可以点的示例、“最近存入”列表（种子数据的星标数、标签、相对时间）、底部状态栏（模型在线状态、保险箱状态）。其中通知中心归 T042（docs/33 第 3 节“通知通道”的“应用内”一行，入口在网页右上角），状态栏组件归 T061，状态栏上的模型与保险箱状态由各自的任务提供；左侧导航、五个示例、“最近存入”列表，以及首页把通知与状态栏接进来，没有任务实现，示例与“最近存入”的文案在 `contracts/i18n` 里也没有键；星标数要来自 GitHub 的真实采样（T004，M3），不能为截图编造。
+
+只比命令栏一块也过不了：原型首页的命令栏用了令牌表里没有的数值（`design/app.css` 的 `.cmd--hero`：外框内边距 14px、圆角 18px、输入字号 18px；`.cmd--hero .cmd__mode` 上下内边距 7px），界面只能用 `design/tokens.css` 的令牌（D24），T061 取了最近的令牌（`--s-3` 12px、`--r-bar` 14px、`--fs-xl` 20px、`--s-2` 8px）。在 T037 第 3 片的分支（`agent/t037-bar`，`7505187`）上，用 Playwright（Chromium）在同一个浏览器里把两边的首页命令栏各自截图：原型是 760×70，界面是 1392×62（首页还没有 760px 的栏宽）；记录见 `reports/evidence/ADR-034/review.md`。
+
+**选项。** 一、T037 补齐导航、示例、最近存入与首页外壳，并造种子数据：超出任务，要新文案，星标不能编造。二、只比命令栏区域，或放宽阈值：docs/39 不许放宽，而命令栏区域在令牌定下之前也比不过。三、两页的整页比对并入 T099：它已负责存入回执页 `w03-receipts` 的整页比对，到那时三页的内容都已实现。
+
+**决定。** 取第三种。T037 不做页面截图比对，它的验收（R037 与任务表）把这一句改为指向 T099；T099 的整页截图比对从存入回执页扩为首页、命令菜单与存入回执页三页；T061 的步骤相应改写。ADR-023 关于“首页与命令菜单两页归 T037”的一点由本条取代。另有两件事要人决定，在实现首页外观的任务开工前按 ADR 定下：左侧导航、五个示例、“最近存入”列表，以及首页接入通知中心（T042）与状态栏（T061 的组件）由哪个任务实现（示例与“最近存入”要先加文案键）；原型 hero 命令栏的四个数值（外框内边距、圆角、输入字号、模式标签的上下内边距）是补进令牌表，还是把原型改用现有令牌。
+
+**代价。** M1 出关时首页与命令菜单没有截图比对。T037 合并以后，它的命令栏行为由组件测试（`frontend/apps/web/src/home.test.tsx`）与三种浏览器引擎的端到端测试（`tests/e2e/search.spec.ts`）覆盖：回车前的模式标签、Tab 切换、边输边搜的防抖与不发送、回车按模式执行、`/` 与 Ctrl/⌘+K、切换语言后文字仍在、首页只有一个主输入框；这些测试在 `agent/t037-bar`（`7505187`）上，本分支没有。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的需求与任务表检查；四档验证与生成文档检查的记录在 `reports/evidence/ADR-034/review.md`；三页的整页比对在 T099 的入口里。
+
+**影响的文件。** `contracts/requirements.json`（R037 的验收）、`tasks/BACKLOG.json`（T037 与 T099 的验收、T061 的步骤）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-034/review.md`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-035｜T037：命令栏附件的“移除”与搜索过长的提示｜接受
+
+**背景。** T037 的步骤要求命令栏接受粘贴与拖入的图片和文件（docs/31 第 1 节：“显示为输入框下方的附件条”），附件参与模式识别（D06：显式命令优先；没有命令、也没有触发自动加密时，带附件的输入识别为存入，`mode_detect.json` 的 `has_files` 用例）。原型的附件条每一项带一个移除按钮，按钮的可读名称是“移除 / Remove”（`design/core.js` 的 `mountCmd`）；`contracts/i18n` 里没有这个键（`later.remove` 是“移出”待看，含义不同）。另外，`SearchRequest.query` 最多 4,000 个字符，命令栏用 `/搜` 或 Tab 切到搜索时可能交出更长的文字，界面要在不发请求的同时说明原因，目录里也没有这句话。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。** 两份目录各加 2 个键：`command.attachment.remove`（“移除” / “Remove”，取原型的写法），放在 `command.label` 之后；`search.too_long`（“要找的文字太长：最多 {limit} 个字。” / “Too long to search: {limit} characters at most.”），放在 `search.empty` 之后，`{limit}` 是 `SearchRequest.query` 的上限。
+
+**代价。** 目录从 336 个键增加到 338 个。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用到这两个键的界面用例在 T037 第 3 片（分支 `agent/t037-bar`，提交 `e285ac5`）的 `frontend/apps/web/src/home.test.tsx`：粘贴与拖入的附件、移除按钮的可读名称、过长时的提示与不发送；这些用例随第 3 片的 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-036｜T029 开工前：模型密钥、价格与每次调用的费用上限、每日预算、探测、运行记下模型身份、替身模型｜接受
+
+**背景。** T029（模型可插拔与预算）的步骤与验收，以及 ADR-028、ADR-030 留给它的几件事，合同都没有写到能直接实现的程度：
+
+- **模型密钥。** `setAISettings` 要接受 `api_key`，用服务端加密主密钥（docs/21 第 4 节）加密写进 `provider_configs.secret_ciphertext`。还没定的有：主密钥放在哪、用什么算法；更新条目时 `api_key` 为 null 是什么意思；改了地址，旧密钥还留不留（T029 的步骤；在此之前非空的 `api_key` 一律 422）。后端现在没有任何加密库，remote 条目的地址可以是 `http://`。
+- **费用上限。** 验收要求探测的 `max_cost` 跨重试有效，单次授权不够时不调用。可是合同里没有价格：发送之前算不出一次调用最多花多少，`max_tokens` 只限制输出的长度，不限制金额。每日预算也一样，只在 ADR-030 定了取值。
+- **结算。** 合同没定服务商不报费用时怎么算（docs/12 第 5 节要求记为未知，不记为零），“每日”按哪个时区。原型的模型页显示“已花 / 预算”，`AISettings` 里却没有已花的数。
+- **探测。** `testAIProvider` 返回任务收据，由 worker 执行（T019），`status_url` 指向的 `getJob` 还没有实现。还没定的有：
+  - `max_cost` 的精度（ADR-030 留给 T029）；
+  - 回包丢失后重发，会不会多出一份授权；
+  - 入队以后条目被改了，授权会不会用在别的模型上；
+  - 探测结果写到哪里：`AIProvider.healthy`、`last_checked_at` 现在恒为 null，`provider_configs` 没有对应的列。
+- **名额。** 按 ADR-030 第 2 条，被 AI 运行记录引用的条目不能改模型身份，也删不掉。模型条目至多 20 条，用过的条目一多，工作区就换不了模型；探测也写运行记录，地址填错的条目测一次就锁死了（ADR-030 把腾名额留给 T029）。
+- **替身模型。** ADR-024 要 T029 提供替身。依赖它的任务在普通开发测试里都走替身，不发真实请求、不产生费用；验收用记录调用次数的替身检查费用上限。替身怎样与正式条目分开，生产环境怎样保证用不上它，都还没定。
+- **两列的去留。** `provider_configs.remote_policy` 与 `daily_budget` 不在接口里，去留归 T029（ADR-028 第 2 条、ADR-030 第 1 条）。
+
+**决定。**
+
+1. **主密钥与加密。**
+   - `app_config.json` 增加可选的键 `secret_key`：32 个随机字节的标准 Base64（44 个字符）。格式不对，程序拒绝启动。
+   - 加密用 libsodium 的 AEAD `crypto_aead_xchacha20poly1305_ietf`，经 PyNaCl 调用。后端因此新增 PyNaCl 依赖，锁文件照 `pyproject.toml` 的 `exclude-newer` 取版本。这仍是 docs/04 选定的 libsodium，不自己实现密码算法。
+   - 关联数据由固定顺序的五个字段编码而成：工作区 id、条目 id、`location`、`provider_type`、`base_url`，后三项取填写密钥时条目的值。
+     - 编码：前缀 `techvault:provider-key:v2`，然后每个字段依次写 4 字节大端的 UTF-8 字节长度，再写字段本身。
+     - 字段里有冒号或其他分隔符也不会混淆：适配器名与地址的不同组合，得到的关联数据也不同。
+
+     最后一跳用锁住的条目当前的值解密，所以：
+     - 一条密文搬到别的条目或别的工作区，就解不开；
+     - 条目的地址、位置或适配器不论经什么途径变了，旧密钥都解不开，不会发往新的目的地。
+
+     为新地址显式填写密钥时，重新加密。
+   - 最后一跳解密以后，再按第 1 条的办法算出所得密钥的带密钥摘要，与锁住的条目的 `key_mac` 比对。不同就不发送，按 `key_unreadable` 处理。所以密文被换回轮换之前的旧密文时，请求不会带着与 `version` 不符的旧密钥发出。
+   - 存储格式：1 字节版本号 `0x01`，24 字节随机 nonce，然后是密文。
+   - 另存一个密钥的带密钥摘要，放在 `provider_configs.capabilities` 的 `key_mac` 键里：用 libsodium 的 `crypto_kdf` 从主密钥派生子密钥（上下文 `pkeymac1`），再以它为密钥对模型密钥做 `crypto_generichash`。设置接口靠它判断请求里的密钥是否与已存的相同（第 2 条），条目的 `version` 也用它（第 6 条）。所以设置接口从不解密，重新加密也不改 `version`。
+   - 没有配置 `secret_key` 时，带非空 `api_key` 的 `setAISettings` 返回 503（`encryption_unavailable`），不改动已存的设置。
+   - 密钥只在出口最后一跳、写出请求之前解密，以 `Authorization: Bearer <密钥>` 发给这个条目自己的地址。别的地方都不解密。
+   - **带密钥的条目只走 HTTPS。** 发送时验证证书与主机名，照旧只连校验过的地址、不跟随重定向（ADR-028 第 6 条）。
+     - 保存时，带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目返回 422，`body.providers.<序号>.base_url`。
+     - 最后一跳在解密之前再核对一次，以覆盖已有数据：不合规就不发送，原因 `insecure_transport`。
+     - 不带密钥的 `http://` 条目照旧可用，例如开发与测试用的本机记录端点。
+     - 最后一跳只发往设置接口收得下的地址（`plain_http_url`，含合同的 2,000 个字符上限）。绕过接口写入、getAISettings 显示不出来的地址，例如路径里有空格的或超长的，一律不发送，原因 `bad_url`。所以接口显示的地址、运行与指纹记下的地址，就是请求去的地址。本 PR 起这样执行。
+   - 密钥不进日志、错误、运行记录与任何响应：接口只给 `api_key_configured`。
+   - 写入密文时，同时在 `capabilities` 的 `cipher_digest` 里记下密文的 SHA-256。
+   - 解不开（主密钥换了，或密文损坏）时，出口不发送，原因 `key_unreadable`，并在 `capabilities` 里记下 `key_unreadable`。
+   - 使用者重新填写同一个密钥（摘要与 `key_mac` 相同）时，在下面任一情况下重新加密、替换密文，并清掉标记：
+     - 有这个标记；
+     - 已存密文的 SHA-256 不等于 `cipher_digest`，即密文已经损坏，即使出口还没试过解密。
+
+     否则保留原来的密文（第 2 条）。主密钥轮换不在 M1。
+2. **`AIProviderWrite.api_key` 的写法。**
+   - 不写或为 null：保留已存的密钥（新条目就是没有）。只有一个例外：条目的 `location`、`provider_type`、`base_url` 任何一项变了，而请求没有给新的非空密钥，已存的密钥作废，`api_key_configured` 变为 false。密钥只发给使用者填写它时的那个地址。
+   - 非空字符串：换成这个密钥。至多 4096 个字符，只能由可见的 ASCII 字符组成（`!` 到 `~`，不含空格），这样能原样放进 `Authorization` 请求头。否则 422，`body.providers.<序号>.api_key`。OpenAPI 加 `maxLength: 4096`、`pattern: ^[!-~]*$`，再加一条 `not`：凡含 `!` 到 `~` 以外字符的字符串都不合规。常见的正则实现里 `$` 会放过末尾的换行，所以要这一条。保存校验与最后一跳用同一条规则。
+   - 空字符串：删除已存的密钥。
+   - **重发同一份保存。** `setAISettings` 回包丢失后原样重发，结果不变。没带 id 的条目按下面的顺序对应到已存条目，每条已存条目至多对应一次：
+     1. 带 id 的条目先占住各自的已存条目；
+     2. 带非空密钥的条目：各个写入字段（含价格）都相同，而密钥的带密钥摘要等于已存的 `key_mac`，对应到其中 `(created_at, id)` 最早的一条；
+     3. 不带密钥的条目，按 ADR-030 第 2 条的规则对应到剩下的。
+
+     请求里的密钥与已存的相同（摘要相同），就保留原来的密文，不重新加密。所以条目的 id、`api_key_configured`、`version` 与等待执行的探测授权都不变。
+   - 只有 `location=remote` 的条目能有密钥。host 与 connector 条目带非空 `api_key` 返回 422。
+   - ADR-030 第 2 条“原样带上撤下的条目”要求 `api_key` 为 null 或不写，这一点不变。
+3. **价格与每次调用的费用上限。**
+   - `AIProviderWrite` 与 `AIProvider` 增加 `input_price` 与 `output_price`，单位是“美元每一百万个词元”，每项为 null（不知道），或 0 到 10,000、至多四位小数的数。读取与判断照 ADR-030 第 1 条的双精度办法，只是小数位改为四位。两项存在 `provider_configs.capabilities` 的 `prices` 键里，不改表结构。
+   - 只有 remote 条目能填价格。host 与 connector 条目不计费，价格必须为 null，否则 422。
+   - 发往 remote 条目的每次调用，出口在发送前算出这次调用的**费用上限**。
+     - 输入词元的上界：按 UTF-8 计算，请求里全部要送去的文字的字节数，加上每条消息或每个输入 16 个，再加每次调用 1,024 个，作为服务端套用的模板与附加提示的余量。一个词元至少对应一个字节。
+     - 输出词元的上界：生成调用的 `max_tokens`，必填，由发起调用的任务给出，探测是 1。嵌入与重排没有输出词元。
+     - 一次生成只要一个候选：发往 remote 条目的生成请求里，`n` 与 `best_of` 只能不写或为 1，否则出口不发送，原因 `bad_payload`。所以 `max_tokens` 就是整次请求的输出上界。
+     - 上限 = 输入上界 × `input_price` / 1,000,000 + 输出上界 × `output_price` / 1,000,000，按十进制精确计算。
+   - 任一项价格为 null 时，上限未知。上限未知的调用：
+     - 工作区设了每日预算，或调用带费用上限（例如探测）时，不发送，原因 `price_unknown`；
+     - 没有预算也没有上限时照常发送，预留记 0，结算按第 4 条。运行的 `result` 记下 `ceiling_unknown`，与上限确实为 0 的运行区分开。
+     - 本 PR 的出口还不计算上限，所以从本 PR 起，发往 remote 条目的每条运行都记下 `ceiling_unknown`。T029 上线的当天启用预算时，这些运行照样触发下面的 `spend_unknown`。什么都没写出、结算为 0 的不算。
+   - 上限的保证有前提：价格是服务商实际收的价格，服务端在送去的文字之外附加的词元不超过上面的余量。T029 不能在发送前验证这两点。
+
+     超出前提的，实际费用会高于上限：服务商收费高于所报的价格，或某个模型的模板与附加提示更长。这时按回复结算的实际费用照样计入当日已花与探测的授权余额，此后的调用照常核对，余额不够就不再调用。
+
+     设置页在填写价格的地方说明这一点（界面的 ADR）。
+   - 带上限的调用（探测的 `max_cost`）也只在这两个前提下保证。前提不成立时，第一次调用的实际费用就可能超出使用者确认的上限。OpenAI 兼容接口没有让服务端强制费用上限的通用办法，T029 也无从在发送前验证服务端的模板。所以 T029 的验收里“单次授权不够时不调用”，按这里算出的上限判断授权够不够。**这一点由人在合并本 ADR 时确认。**
+4. **结算与用量。**
+   - 金额都是美元。`ai_runs.reserved_cost` 是发送前预留的上限，`actual_cost` 是结算后的费用，null 表示未知。
+   - host 与 connector 条目的运行，预留与结算都是 0。
+   - remote 条目的运行按下面的顺序结算：
+     1. 什么都没写出就结束的（出口拒绝，或连接没建起来）：0；
+     2. 回复带有限的非负 `usage.cost`：这个数；
+     3. 价格已知，回复带 `usage.prompt_tokens`、`completion_tokens`：词元数乘价格；
+     4. 其余（回复不带用量或费用，没收到可用的回复，状态是 `unknown`）：null，即未知，不记为零（docs/12 第 5 节）。
+   - 回复带词元数时，记进 `ai_runs.input_tokens`、`output_tokens`，并按运行发生时条目的位置累加到 `usage_counters`：remote 记 `ai_remote_tokens`，host 与 connector 记 `ai_local_tokens`。
+   - 每个角色必须有的输出，与可有可无的计费字段分开判断：
+     - 必须有的输出（第 9 条）合规，就算成功，不论带不带用量与费用；
+     - 必须有的输出缺失或类型不对，算回复不合规。
+5. **每日预算。**
+   - “每日”是 UTC 的自然日，按 `ai_runs.created_at` 归日。读取与核对时的“当天”取执行那条语句的时刻（`statement_timestamp()`），不是事务开始的时刻：等锁跨过午夜的请求，看到的是新的一天。
+   - **当日已花**是这个工作区当天全部运行的 `COALESCE(actual_cost, reserved_cost)` 之和。按第 4 条，非 remote 的运行都是 0，所以不必看条目现在在哪里：条目后来改成 host、改了身份或被删除，它当天已经花掉的都不变。
+   - **只管 remote 条目。** host 与 connector 条目的调用不核对预算，预算用尽时本机的嵌入、重排与检索照常。
+   - **预留。** 出口记录一条发往 remote 条目的运行时，把这次调用的上限记成 `reserved_cost`。`daily_budget` 不为 null 时同时核对，下面任何一项成立就不发送，记一条失败的运行，预留与结算都记 0：
+     - 当日已花已经不少于预算，包括预算为 0、上限也为 0 的调用：原因 `budget_exhausted`；
+     - 当日已花加上这次的上限超过预算：原因 `budget_exhausted`；
+     - 当天有 `ceiling_unknown` 而实际费用仍未知的 remote 运行（多半是设预算之前发出的）：原因 `spend_unknown`。它花了多少无从知道，在这一天剩下的时间里不再发送，界面提示原因。
+   - 同一工作区的核对与预留串行：在锁住这个工作区的 `ai_settings` 行之后进行，不会有两次调用看到同一份余额。
+   - **结算也排进同一把锁。** remote 运行的结算会改当日已花。结算之前先锁住这个工作区的 `ai_settings` 行（`FOR NO KEY UPDATE`）；带 `job_id` 的，再锁任务行（`FOR NO KEY UPDATE`）。
+     - 最后一跳持有设置行与任务行的 `FOR SHARE` 到请求写完，两者冲突，所以结算与最后一跳的核对按锁排序：在核对之前提交的结算，核对看得到；在核对之后的，等请求写完。
+     - 加锁的顺序总是先设置行、后任务行，与最后一跳相同。
+   - **最后一跳再核对一次。** 发往 remote 条目的每次调用，都在 ADR-031 的最后一次判定里，锁住设置行与条目之后，按当前的价格与预算重新核对。这时当日已花里有这次的预留，只算一次。运行在记录时写下它预留所用的价格，以便比对。不发送的情况：
+     - 条目的价格已经不是预留时的价格：原因 `price_changed`，可以重试，按新价格重新预留；
+     - 价格已经变成未知，而工作区现在设了预算：原因 `price_unknown`；
+     - 预算已经收紧、容不下这次调用：原因 `budget_exhausted`；
+     - 工作区现在设了预算，而当天有 `ceiling_unknown`、实际费用仍未知的其他 remote 运行：原因 `spend_unknown`；
+     - 这次运行记录的那一天（UTC）已经过去：原因 `day_changed`，可以重试，重新预留时算进新的一天。
+
+     这几种情况下，这次的预留都结算为 0。
+   - `daily_budget` 为 null 表示不设预算，不拦截。
+   - `AISettings`（`getAISettings` 与 `setAISettings` 的响应）增加两个只读字段：
+     - `daily_spent`：当日已花，美元，非负；
+     - `daily_spent_unknown`：当日有没有 `actual_cost` 为 null 的运行（在途或结算为未知）。
+
+     界面据此显示“已花 / 预算”，并在预算用尽时提示。
+6. **探测（`testAIProvider`）。**
+   - **请求。**
+     - `max_cost` 是这一次探测连同重试可以花的总上限：美元，0 到 1，至多两位小数，按 ADR-030 第 1 条的办法读取。界面先让使用者看到并确认它，取消就不发请求；提交的值就是界面显示的值。
+     - 请求带 `provider_version`，即确认框展示时条目的 `version`。`AIProvider` 增加只读的 `version`：模型身份（connector 条目不计地址）、价格与密钥的带密钥摘要（`key_mac`）的 SHA-256，不含密钥本身。
+     - 请求必须带 `Idempotency-Key`（OpenAPI 给这个操作加上必填的请求头），界面每次确认生成一个新键。
+     - 服务端先按工作区与这个键找已有的探测任务：
+       - 找到，而规范化以后的请求（`provider_id`、换算成美分的 `max_cost`、`provider_version`）相同：返回原来的收据，不再检查条目现在的状态；
+       - 找到，而请求不同：409 `idempotency_conflict`。
+
+       所以回包丢失后重发，即使条目随后被改价、停用或删除，也只有原来那一份授权。
+     - 没有找到才检查条目，合规就入队。`provider_version` 与条目当前的不同时，返回 409 `provider_changed`，界面要使用者重新确认。
+   - **不入队、直接返回的错误。**
+     - 404：条目不是本工作区的。
+     - 422：条目停用；生成条目所在工作区的 `ai_settings.enabled` 为 false；connector 条目（那一跳在 T052）；实例撤下的 host 条目；remote 条目价格未知；`max_cost` 不够一次尝试的上限。
+   - **入队。** 合规的请求入队一个 `ai_probe` 任务，`max_attempts` 为 3，任务的 `dedupe_key` 由工作区内的幂等键决定。载荷是：
+     - 条目 id；
+     - `provider_version`，即使用者确认时的指纹。指纹的模型身份包括 `location`、`role`、`provider_type`、`model_name`、`connector_id`，以及按 getAISettings 显示的地址与已存地址是否合规（connector 条目不计地址）。已存地址里不显示的部分可能藏着秘密，它从不被发送（最后一跳拒绝不合规的地址），所以不进指纹。
+     - `max_cost`，以 0 到 100 的整数美分保存，由校验过的两位小数金额精确换算，worker 按美分还原；
+     - 发起人。
+
+     T019 的队列为指纹增加一种受限字段：只接受 64 位小写十六进制。
+
+     返回 202，`status_url` 是 `/api/v1/jobs/<id>`。`getJob` 由 T029 实现：本工作区、`jobs:read`，按 OpenAPI 的 `Job` 返回全部字段（`id`、`state`、`stage`、`attempt`、`max_attempts`、`error_code`、`updated_at`），不返回载荷。
+   - **每次尝试发什么。** 一个合成请求，不带任何资源内容，和其他调用一样经过出口的全部判定：
+     - 生成条目：一条用户消息 `ping`，`max_tokens` 为 1；
+     - 嵌入条目：输入 `ping`；
+     - 重排条目：查询与文档都是 `ping`。
+   - **每次尝试发送之前的判定。** 在一个事务里依次进行，全部通过才发送：
+     1. 先锁工作区的 `ai_settings` 行（`FOR NO KEY UPDATE`，remote 条目才需要），再锁任务行（`FOR UPDATE`），然后核对这次的租约还是当前的租约。探测的预留、结算与最后一跳都按“先设置行、后任务行”的顺序取锁，取齐以后才读租约、结果与余额，不会互相等成死锁；
+     2. 看这个任务已有的运行里有没有确定的结果。每条探测运行在 `result` 里记下 `probe_outcome`，预留、最后一跳与租约回收都只按它判断：
+        - `ok`：收到 2xx 且第 4 条要求的输出合规；
+        - `failed`：关于条目本身的明确失败，包括收到 4xx、回复不合规，以及出口因条目或工作区的设置拒绝（条目停用、策略不许、地址不合规、密钥解不开、实例没有这个本机模型等）；
+        - `none`：其余的，即没有写出就断开、5xx、超时、状态未知，以及只关乎这一次尝试的拒绝（`lease_lost`、`day_changed`、`price_changed`、`max_cost_exhausted`、`budget_exhausted`、`spend_unknown`）。
+
+        已有 `ok` 就直接把任务记为成功，不再调用；已有 `failed` 就记为失败；只有 `none` 时才往下走。
+        - 写出之前就因 `lease_lost` 被拒的旧尝试记 `none`，未发送的预留结算为 0，所以它不会替持有租约的新尝试决定结果。
+        - 租约有效时已经写出请求的旧尝试，之后收到的回复与费用照实记进它自己的运行（可能是 `ok`）。任务的终态由当前持有租约的 worker 或回收器按上面的规则决定。
+
+        这样，运行已经提交、任务还没记下终态时 worker 退出，接手的 worker 不会重复付费。尝试次数已经用完时没有下一个 worker 来接手：T019 的租约回收把这类任务判为失败之前，对 `ai_probe` 任务先看它的运行，已有确定的结果就按那个结果收尾，所以最后一次尝试成功后 worker 退出，任务仍记为成功；
+     3. 核对条目当前的指纹与载荷里的相同；
+     4. 算出授权余额：`max_cost` 减去这个任务已有各次运行的 `COALESCE(actual_cost, reserved_cost)`；
+     5. 核对这次尝试的上限不超过授权余额，也不超过当日预算的余额。
+
+        余额不够，而占着余额的是同一任务仍在途的运行（`reserved` 或 `running`，还没有结果）时，不判失败，等那些运行有结果再决定。
+        - **等待不消耗发送尝试。** worker 在同一次领取里释放数据库锁、续租、过一会儿重新判定，不把任务交回队列，所以 `attempt` 不增加。
+        - **回收器同样等待。** 尝试次数已经用完的探测，只要还有在途的运行在宽限期内，就不判失败。
+        - **宽限期**是在途运行的调用时限再加 60 秒。期满仍没有结果，就按状态未知计入。
+        - **之后重新做两项检查**：授权余额不够，以 `max_cost_exhausted` 结束；授权够而当日预算不够，以 `budget_exhausted` 结束。
+
+        所以接手的 worker，包括最后一次领取，都不会因为旧请求还没入账，就把随后成功的探测判为失败，也不会把预算不足报成授权不足；
+     6. 记下带 `job_id` 的运行与预留。
+
+     任何一项不通过就不发送，任务失败，错误码依次是 `lease_lost`（不改任务）、`provider_changed`、`max_cost_exhausted`、`budget_exhausted`。
+
+     指纹不符不论发生在哪一步，任务对外的错误码（`getJob` 的 `error_code`）都是 `provider_changed`：入队后、第一次预留之前，预留以后、写出之前，或最后一跳。出口内部记下的拒绝原因可以不同。host 条目的尝试不核对授权余额与预算，预留为 0。
+
+     租约交接时，旧 worker 已经提交的预留会算进新 worker 看到的余额。
+   - **写出之前再核对一次。** 带 `job_id` 的调用，出口的最后一次判定还要锁住任务行（`FOR SHARE`），按数据库当前的时间核对：
+     - 任务仍是 `running`，租约令牌仍是这次的，租约没有过期；
+     - 同一任务的其他运行还没有确定的结果。已有的话，这次不发送，未发送的预留结算为 0，任务按那个结果收尾；
+     - 条目的指纹仍是载荷里的；
+     - 按同一任务其他运行当前的 `COALESCE(actual_cost, reserved_cost)` 重新算出授权余额，这次的上限仍放得下。
+
+     这把锁持有到请求写完。取消任务、接管租约，以及结算同一任务的其他运行，都要改任务行或先锁它（`FOR NO KEY UPDATE`），因此与这次判定按同一把锁排序：
+     - 在它之前提交的，这次判定看得到；
+     - 在它之后的，等这次请求写完。
+
+     失去任务的 worker 不会再写出。旧尝试迟到的超收在这次判定之前入账的，这次就不发送，原因 `max_cost_exhausted`。
+   - **结果。**
+     - 收到 2xx 且第 4 条要求的输出合规：任务成功，条目正常。
+     - 其余明确的失败（4xx、被出口拒绝、回复不合规）：任务失败，不重试，条目不可用。
+     - 没写出就断开、5xx、超时，或状态未知：授权余额还够一次尝试的上限就重试，不够就失败。状态未知的运行按预留计入余额，所以第一次结果未知、余额又不够时，不会再调用。
+     - 被最后一跳以 `day_changed` 拦下的尝试不算失败：结算为 0，不改条目的健康状态，按重试处理，下一次尝试在新的一天重新预留（指纹没变）。
+     - 条目的价格或身份变了（`price_changed`，或指纹不符）：探测以错误码 `provider_changed` 结束，结算为 0，不改条目的健康状态。使用者确认的是原来的价格，要按新价格探测得重新确认。普通的 remote 调用遇到 `price_changed` 才按新价格重试。
+   - **写回。** 探测结果写在 `provider_configs.capabilities` 的 `probe` 键里：是否正常、检查时间、任务 id、运行 id、指纹。
+     - 检查时间是那条运行取得确定结果时的数据库时间，记在运行里，不论之后由谁收尾都用它。
+     - 写回时核对条目当前的指纹与任务的相同，并且只在比已存的检查更新时覆盖：检查时间更晚，或时间相同而运行 id 更大。
+     - 所以回收器为旧任务收尾，不会盖掉另一项更晚的探测结果。`AIProvider.healthy` 与 `last_checked_at` 只在 `probe` 的指纹等于条目当前的指纹时才给出，否则为 null。这样入队后改址、发出后回复前改址，迟到的结果都不会落到新的配置上。
+7. **运行记下模型身份，不再锁住条目。**
+   - 每条运行在记录时，就在 `result` 的 `model` 键里写下当时的模型身份：位置、角色、适配器、按 `shown_url` 显示的地址、模型名、连接器。结束时只往 `result` 里添加，不覆盖它。运行记录自己说明它用的是哪个模型。出口从本 PR 起这样记录，所以放开删除以前产生的运行都有身份。
+   - ADR-030 第 2 条的“被 AI 运行记录引用的条目不能改模型身份、不能删除”改为：**只有嵌入档案**锁住条目，被嵌入档案引用的条目不能改模型身份、不能删除，因为向量依赖模型。只被运行引用的条目可以改模型身份，也可以删除。
+   - 改了身份，探测结果按第 6 条失效，密钥按第 2 条作废。
+   - 表结构：`ai_runs.provider_config_id` 可以为 null，外键改为 `ON DELETE SET NULL (provider_config_id)`。删除条目以后，它的运行留着，靠 `result` 里的身份说明用的是什么模型；当日已花不受影响。出口记录新的运行时照旧要求有条目。
+   - docs/12 第 4 节的相应说法同步修改。名额由此可以腾出：删掉或改掉不再用的条目。
+8. **两列。**
+   - `provider_configs.daily_budget` 留在表里，不读不写。
+   - `remote_policy` 不参与任何判定，工作区的开关与预算只在 `ai_settings`。条目改成非 remote 时，照旧写回 `disabled`，以满足表上的约束。
+   - 不删这两列。
+9. **适配器。**
+   - `provider_type=openai_compatible`：按 ADR-028 第 6 条绑定的路径与模型名发送。各角色必须有的输出：
+     - 生成：`/chat/completions`，`choices[0].message.content` 是字符串；
+     - 嵌入：`/embeddings`，`data[0].embedding` 是 1024 个有限数（`embedding_dimension`）；
+     - 重排：`/rerank`，`results[]` 的 `index` 与 `relevance_score`。
+
+     `usage` 与 `usage.cost` 是可有可无的计费字段，按第 4 条读取。
+   - M1 的能力探测只判断是否正常（第 6 条），不探测功能清单。
+10. **替身模型。**
+    - `provider_type=fake`。替身只能由测试代码注册：测试构造应用与 worker 时，把替身的发送实现交给出口。生产的启动入口（`techvault` 命令、API 与 worker 的进程入口）不注册替身，也没有打开它的配置键。
+    - 替身没有注册时：
+      - `setAISettings` 对新加的或启用的替身条目、以及新改成指向替身的路由槽位返回 422；原来就指向它的槽位可以不变，用到它的调用被出口拒绝；
+      - 已存的替身条目可以原样带上并停用，规则同 ADR-030 第 2 条对撤下的 host 条目，所以关掉外发的保存不会被它挡住；
+      - 出口拒绝替身条目，原因 `fake_unavailable`。
+    - 替身注册了以后，测试可以写 remote 的替身条目（`base_url` 为空，价格照常填写），也可以在实例的 `host_models` 里列出替身。
+    - 出口在最后一跳用替身代替网络发送，此前的全部判定照常（开关、策略、价格、预算、运行记录、指纹）。替身不建立任何连接，按固定规则回复：
+      - 生成：默认回复一段写明用途的固定 JSON，测试可以在进程内按用途登记回复；
+      - 嵌入：由输入的 SHA-256 确定的 1024 维向量；
+      - 重排：按文档原有顺序给分。
+    - 替身按输入的字节数报词元数，按条目的价格报费用。模型名决定例外：
+      - `fake-cost-<金额>`：报这个费用，可以高于上限，用来检查超收；
+      - `fake-cost-unknown`：不报费用与用量；
+      - `fake-down`：总是 503；
+      - `fake-flaky`：第一次 503，之后成功；
+      - `fake-lost`：按“已写出、回复丢失”结束，状态 `unknown`。
+    - 替身在进程内记下每次被调用的条目与用途，测试用来数调用次数。
+    - 依赖 T029 的任务在普通开发测试里都走替身。例外：T053 用正式适配器连本地记录端点复验出口（ADR-024）。真实模型评测（G5）仍要人签名的计费授权。
+11. **机器合同与最小实现同一版本。** 本决定改动的机器合同在同一个 PR 里生效：
+    - OpenAPI：`AISettings` 的两个只读字段；`AIProvider` 与 `AIProviderWrite` 的价格；`AIProvider.version` 与 `TestProviderRequest.provider_version`；`api_key` 的长度与说明；`max_cost` 的说明；`testAIProvider` 必填的 `Idempotency-Key`。
+    - 表结构：`ai_runs.provider_config_id`。
+
+    这个 PR 同时带上让门禁照旧通过的最小实现：
+    - 读写模型与这些合同一致；
+    - `daily_spent` 与 `daily_spent_unknown` 由 `ai_runs` 真实汇总；出口在记录与结束运行时，把确定不花钱的（host、connector 条目，什么都没写出的）结算为 0，所以本机调用不会让当天显示有未知费用；
+    - 价格的保存与读回；不带 id 的条目按包括价格在内的全部写入字段对应到已存条目；
+    - 条目的 `version`；
+    - 出口在每条运行的 `result` 里记下模型身份（第 7 条），结束时只添加、不覆盖；
+    - 发往 remote 条目的运行记下 `ceiling_unknown`（第 3 条）；
+    - 当日已花按语句执行的时刻归日。
+    - 最后一跳不发往设置接口收不下的地址。
+
+    其余由 T029 实现：
+    - 加密、探测、替身、结算、预算拦截；
+    - 出口记下运行的模型身份；
+    - 第 7 条放开只被运行引用的条目。
+
+    在那之前，接口对这类条目照旧返回 409。表结构已经允许删除它们，所以删除之前要先锁住条目、再查有没有运行，与出口的 `FOR KEY SHARE` 互斥。
+12. **G5 与界面另行定。**
+    - G5（真实模型评测）的入口归 T029（ADR-017），属护栏改动，由 T029 另开 PR、人合并：没有人签名的计费授权（`.ai/approvals.json` 的 `extra_billable_test_api_calls`）时判为 NOT_RUN。G5 要核对实际选用的是正式适配器而不是替身。docs/12 第 8 节“未授权时记为 BLOCKED”改为 NOT_RUN，与门禁执行器一致。
+    - 模型设置页的界面（原型里探测的确认对话框、价格的填写、撤下条目与替身条目的标示、模型页的文案键）由 T029 在实现界面之前另写 ADR 定下。
+
+**代价。**
+- 后端新增 PyNaCl 依赖。主密钥丢失或更换，已存的模型密钥都要重新填写；主密钥要与数据库备份分开保管。
+- 带密钥的条目只能用 HTTPS。
+- 云端条目要填价格，才能设预算或做探测。价格按使用者填写的算，服务商收得更高时会超出上限，超出部分照样记账。
+- 上限按字节数估计输入词元，比实际宽；服务商不报费用时，按上限计入当日已花，预算消耗得比实际快。
+- 预算按 UTC 归日，东八区的使用者在早上八点换日。
+- 运行不再锁住条目，要知道一条运行用的是什么模型，看它自己记下的身份。条目删除以后，运行的 `provider_config_id` 为 null。
+- connector 条目在 T052 之前不能探测。
+
+**迁移方式。** 产品还没有发布，没有既有数据。表结构的改动直接写进 `database/001_initial.sql`：`ai_runs.provider_config_id` 去掉 NOT NULL，外键加 `ON DELETE SET NULL (provider_config_id)`。`app_config.json` 的新键是可选的，已有的配置文件不用改。
+
+**测试。**
+- 本 PR：
+  - `validation/test_contracts.py` 用 `TestProviderRequest` 的校验器检查正反例：接受合法的 0.29；拒绝缺上限、字符串上限、越界值，以及缺少或为 false 的 `allow_billable`。
+  - 同一文件还检查：`api_key` 的 `maxLength` 是 4096、`pattern` 是 `^[!-~]*$`；价格的范围；`AISettings` 的两个只读字段必填，且不在写入模型里；`testAIProvider` 的 `Idempotency-Key` 必填。
+  - `validation/test_database_live.py`：删除只被运行引用的条目以后，运行留着，`provider_config_id` 为 null；被嵌入档案引用的条目照旧删不掉。
+  - G2、G6 的现有一致性测试照旧通过。
+  - 新增用例检查：
+    - `daily_spent` 等于当天运行的汇总（含按预留计的未知费用）；
+    - 经出口的本机调用与拒绝结算为 0，每条运行记下模型身份，结束以后仍在；发往 remote 条目的运行记下 `ceiling_unknown`；
+    - 价格保存后读回不变；
+    - 只差价格的两条条目按价格对应；
+    - `version` 随模型身份（含角色）与价格变，不随名称与启停变。
+    - 路径里有空格的、2,001 个字符的启用条目零次发送，2,000 个字符的照常发送。
+- 由 T029 实现并验收：
+  - 密文的格式与关联数据：换工作区、换条目都解不开；保留条目 id 与密文、只把地址改成另一个合法的 HTTPS 地址，新的目的地收不到凭据。
+  - 关联数据：适配器名与地址同时改变、字段里含冒号时，两组关联数据不同，旧密文解不开。
+  - 只损坏密文、保留 `key_mac`：出口失败之后重新填写，与出口还没试过就直接重新填写，两种顺序都修复，之后探测成功；没有损坏时原样重发，保留原密文与 `version`。
+  - 密钥不出现在日志、错误、运行记录与响应里。
+  - `api_key` 的四种写法；含非 ASCII 字符（例如 `demo-雪`）、空格或末尾换行的密钥 422；`http://` 加密钥 422，最后一跳也拒绝已有的这类数据。
+  - 同一地址轮换密钥以后，只把密文换回旧的：端点收到零次请求，原因 `key_unreadable`。
+  - 价格与上限：
+    - 计数替身确认 0.01 的授权，价格使上限为 0.02 时，零次调用；
+    - 重试时余额不够，零次调用；
+    - `fake-cost` 超收，或模板开销超过余量时，照实结算，之后的尝试按余额拦下。
+    - `n=2` 的生成请求零次发送。
+  - 结算的四种情况：
+    - 有效的 2xx 不带费用，结算为 null 且探测成功；
+    - `fake-lost` 记 `unknown`，保留预留，探测总调用次数为 1；
+    - 先在 remote 条目上花费，再把条目改成 host，当日已花不变。
+  - 预算：
+    - 超出预算时零次发送，记 `budget_exhausted`；
+    - 预算为 0、价格也为 0 时，remote 调用零次；
+    - 同一天先在没有预算、价格未知时发出调用，再填价格、设预算：之后的 remote 调用零次，原因 `spend_unknown`；
+    - 一笔价格与费用都未知的调用之后，另一笔价格已知的调用完成预留，在它解析地址期间启用预算：后一笔零次写出，预留结算为 0，原因 `spend_unknown`；
+    - 本 PR 的出口产生的 remote 运行，同日启用预算以后不能再发送；结算为 0 的不触发；
+    - 当日已花超过下调后的预算时，host 嵌入照常成功；
+    - 解析地址期间把预算降为 0，记录端点收到零次；
+    - 跨 UTC 午夜、同时收紧预算，记录端点收到零次；新一天预算充足时，探测重新预留，只发送一次；
+    - 解析地址期间启用预算（价格未知）或改价，普通的 remote 调用零次写出。
+  - 探测：
+    - 同一幂等键重发，只有一个任务、一次调用；回包丢失后条目改价、停用或删除，重发仍拿回原收据；
+    - 两个会话：确认框展示以后、提交之前另一会话改了地址，返回 409 `provider_changed`，不入队；
+    - 解析地址期间取消任务，或租约交接，旧 worker 写出零次；旧尝试的超收在新预留之后、新请求写出之前入账时，总发送次数为一；
+    - 入队后、第一次预留之前改价，与解析地址期间改价：探测都以 `provider_changed` 结束、零次写出，条目健康状态不变；普通调用按新价格重试；
+    - 运行成功提交以后、任务记下终态之前终止 worker：`status_url` 最终成功，替身总调用次数为 1；`status_url` 的响应按 OpenAPI 的 `Job` 校验；
+    - 两个不同任务：结算先提交时，另一次调用零次写出；另一次调用先通过最后核对时，结算等它写完；
+    - 同一任务的旧尝试在新预留之后、写出之前提交成功（余额够两次）：总调用次数为 1；旧尝试的结算与新尝试的预留并发，不出现死锁；
+    - 前两次可以重试、第三次成功后 worker 退出：收据最终为 `succeeded`，没有第四次调用；
+    - 交接时旧尝试先提交它的 `lease_lost` 拒绝，新尝试照样成功，端点总共只收到一次请求；
+    - 只够一次的授权：旧请求写出以后发生交接，接手者先到、旧请求随后成功：收据最终为 `succeeded`，旧运行记 `ok`，端点只收到一次请求；
+    - 第三次领取遇到在途的预留，旧请求在宽限期内成功：收据最终为 `succeeded`，端点只收到一次请求；
+    - 回收器：授权只够一次，旧请求已写出，最后一次领取的 worker 在等待中退出、租约在宽限期内过期。
+      1. 先回收一次：收据仍是非终态，既没有失败也没有成功；
+      2. 旧运行随后提交 `ok`，第二次回收之前，收据仍是非终态；
+      3. 再回收一次：收据变为 `succeeded`，端点总共只收到一次请求；
+    - 在途预留超时以后授权仍够、当日预算不够：收据的错误码是 `budget_exhausted`；
+    - 探测 A 失败后 worker 退出，另一项探测 B 随后成功，回收器再为 A 收尾：A、B 各自的任务终态正确，设置页仍显示 B 的结果；
+    - 带密钥的新条目保存后回包丢失，原样重发，条目 id、`version` 与等待中的探测都不变；一次保存里有两条除密钥外完全相同的无 id 条目（一条带密钥、一条不带），两种数据库排序下重发，id、`api_key_configured` 与 `version` 都不变；
+
+    - 入队后改址、发出后回复前改址，结果都不落到新配置上；
+    - `status_url` 读到终态。
+  - 名额：20 个条目都有普通运行时，删掉一个、加一个新模型并能调用成功；被嵌入档案引用的条目仍然 409。
+  - 替身：
+    - 没注册时，原样带上已停用的替身条目、保留原来指向它的槽位，同时关闭外发，保存成功；新指向替身的槽位 422；
+    - 生产入口读到任何配置都用不上替身；
+    - 注册以后零个网络连接。
+
+**影响的文件。**
+- 合同：`contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`database/001_initial.sql`。
+- 文档：`docs/12_AI_PROVIDERS_PROMPTS.md`（第 4、5、8 节）、`docs/21_DEPLOYMENT.md`（第 4 节）、`docs/29_REVIEW_CHANGELOG.md`。
+- 验证与清单：`validation/test_contracts.py`、`validation/test_database_live.py`、`MANIFEST.json`。
+- 最小实现与测试：`backend/app/api/schemas.py`、`backend/app/api/ai_settings.py`，以及相应的测试。
+- 新增 `AISettings` 两个只读响应字段、`AIProvider` 与 `AIProviderWrite` 两个价格字段、`testAIProvider` 的 `Idempotency-Key` 请求头，以及 `ai_probe` 任务类型（`jobs.type` 是自由文本，不是枚举）。不新增接口、表、列、命令、枚举值。
+
+## ADR-037｜T001：存入回执每一项的标题与类型，回执的文案键｜接受
+
+**背景。** T001 的步骤要求回执条目显示每一项的状态、随任务推进更新，断网时保留输入、提示没有存入；验收要求回执里能看到按 `contracts/vectors/url_kind.json` 识别出的类型，服务器写入成功后才显示“已存入”，并在原型与产品上做同一次普通链接存入、比对回执区域的截图（`w03-receipts`）。docs/31 第 5 节：存入的回执每一项一行，显示类型标记、标题（先是链接，取到后换成标题）与状态。合同在这里有两处缺口：
+
+1. `getIngestion` 回应里的 `IngestionItem` 只有 `id`、`status`、`resource_id`、`warnings`、`resource_type`。没有这一行的标题；没有子类型，`website` 分不出网址与视频，`note` 分不出备忘与片段，而类型标记按子类型区分（`type.website.bookmark`、`type.website.video`、`type.note.memo`、`type.note.snippet`）；`resource_type` 只在 worker 建好资源以后才有，之前、以及建好之前就失败的项画不出标记，原型里失败的链接也带着类型（`design/web/app.js` 的回执）。让界面自己从输入里找链接、自己分类，就要在 TypeScript 里再写一遍服务器的链接识别（`backend/app/links.py`），同一段文字两边可能分出不同的项数与类型。
+2. 原型回执用到的几句话不在 `contracts/i18n` 里：区块标题旁的“清空”，存入那一行的“完成”与“已存入，正在后台整理”，文字存成片段的“已存为片段”，没有存入的“没有存入”，重复时的“已合并”。接上真实的服务器以后还有原型没有的情形：等服务器回应、后台处理失败、被取消、服务器拒绝、结果不明。另外 T001 让回车在存入模式下真正发出请求，而附件（D06：带附件的输入识别为存入）要等 T048（M4）的上传才能存，回车时要说明。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。**
+
+- `IngestionItem` 加两个必有的字段，`resource_type` 的含义放宽：
+  - `resource_type` 与新加的 `resource_subtype`（取值同 `Resource.subtype`：memo、snippet、bookmark、video，或 null；子类型只配它所属的类型，memo、snippet 配 note，bookmark、video 配 website，与 `database/001_initial.sql` 的约束一致；`resource_id` 不为空时类型不为空，资源总有类型；OpenAPI 用 `allOf` 的条件写明）是这一项的资源的类型与子类型：资源建好以后是资源的；之前是 worker 按同样的规则会给它的（请求的 `type_hint` 与 `fetch_content` 在先，链接按 `classify_url`，文字是 note 的 snippet），所以回执从第一次读状态起就能画出类型标记，建成之前就失败或被取消的项也是。说不出类型的项为 null（附件与生成的内容归 T048、T015，它们接入时定）；类型没有子类型时子类型为 null。
+  - `title`（字符串或 null；字符串至少 1 个、至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行，没有非空行时是“…”；超过 500 个字符的截断，以省略号结尾。这与 worker 给资源起标题的规则相同。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP，不论有什么权限）时为 null：令牌调用方读状态是为了进度，提交的内容它自己有，MCP 背后的助手又可能是第三方模型，不能借这条路读到 `local_only` 的内容。`getIngestion` 要的权限不变，仍是 `jobs:read`。
+
+  三个字段只读出已经存下的东西（`resources` 的类型、子类型与标题，`ingestion_items.input_url`，`ingestions.raw_payload` 的提示、选项与输入文字），不加表与列。
+- 两份目录各加 13 个键。回执的 12 个放在 `receipt.offline` 之后，前 6 个取原型的原句：
+  - `receipt.clear`：清空 / Clear，回执区块标题旁的按钮；
+  - `receipt.done`：完成 / Done，这一项成功（succeeded）；排队与处理中仍用已有的 `state.processing.queued`、`state.processing.processing`；
+  - `receipt.not_saved`：没有存入 / Not saved，请求没有拿到 202，而且确定什么都没有写入（浏览器离线没有发出，或服务器拒绝了这份载荷）；
+  - `receipt.merged`：已合并 / Merged，重复（duplicate，T011 接入）；
+  - `receipt.saved_processing`：已存入，正在后台整理 / Saved; organizing in the background，拿到 202 以后的链接项；
+  - `receipt.saved_snippet`：已存为片段 / Saved as a snippet，文字项存成了片段。
+
+  后 6 个是接上真实服务器才有的情形，原型没有后端，是新写的：
+  - `receipt.sending`：正在存入 / Saving，回车以后、拿到回应之前；
+  - `receipt.failed`：后台处理失败，已保留原始输入。/ Processing failed in the background; the original input is kept.，这一项失败（failed）：202 之前原始输入已经写进存入记录，所以不说“没有存入”，也不断言资源没有建成；
+  - `receipt.cancelled`：已取消 / Cancelled，这一项被取消（cancelled）；
+  - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，服务器拒绝了这次请求，确定没有写入：第一次提交得到登录失效以外的 4xx（请求错误、超过大小、不合规则、CSRF 不对、被限流），或者结果不明之后的重试得到同样的载荷再发也会被拒的回应（请求错误、超过大小、不合规则）。第一次提交得到 401 也是确定没有写入（过期的会话在写入之前就被拒绝），这时会话结束、页面回到登录页，输入的保留见下面；
+  - `receipt.unknown`：还不能确定是否已存入。你的输入还在。/ Not sure yet whether it was saved. Your input is still here.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，在幂等记录的保留期内，已经写入的就重放原收据，不会存出第二份；
+  - `receipt.restore`：放回命令栏 / Put back in the bar，没有存入的回执这一行的按钮，见下面。
+
+  命令栏的 1 个放在 `command.hint.weak` 之后，也是新写的：`command.hint.files`：附件暂时不能存入。移除附件后可以存文字。/ Attachments cannot be saved yet. Remove them to save the text.，存入模式下带着附件。
+- “你的输入还在”要成真，重试只给结果不明的回执：
+  - 没有存入的（浏览器离线没有发出，或服务器拒绝了这次请求），命令栏空着就把输入放回去；命令栏已经有字就不动它：放在前面或后面都会改变下一次回车的动作（行首的 `/加密` 不再在行首，或者把这一条一起加密）。这时回执保留完整输入，命令栏空出来以后可以用这一行的“放回命令栏”（`receipt.restore`）取回。使用者改过或照样再按回车，是新的一次存入，用新的幂等键；服务器拒绝的载荷原样再发也会被拒（例如 413），所以不原样重试。
+  - 结果不明的回执保留自己的完整输入，不放回命令栏（再按回车会用新的键再存一份），由这一行的“重试”原样重发，不占用、不覆盖命令栏里正在写的下一条。
+
+  - 第一次提交得到 401：输入留在这个页面的内存里，不写进浏览器的存储；同一个账号回到同一个工作区（`User` 的 `id` 与 `workspace_id` 都相同）重新登录以后，这些回执回到命令栏下面，显示 `receipt.error` 与 `receipt.not_saved`，命令栏空着就放回去，否则用“放回命令栏”取回，由使用者决定要不要再存；换了账号或工作区就丢弃，不发出任何请求。刷新或关闭页面以后不再保留。
+
+  原样重试有两条边界：
+  - 只在提交它的账号与工作区里重试。幂等键的唯一约束是（工作区，键），同一个键在另一个工作区是一次新的存入，会把原文存进那里（T001 的验收：两个工作区同一个键各自得到 202）。登录的身份或工作区变了，这些回执不再发出请求，也不再说“可以重试”。
+  - 只在幂等记录保证的保留期内重试（docs/07 第 2 节：至少 30 天，从首次提交算起）。页面里的回执取更短的 24 小时；过了期限，结果不明的回执留着输入，不再重试，由使用者核对之后自己决定要不要再存。
+
+  “重试”是回执这一行的按钮，用已有的 `error.retry`，只在这两条边界之内出现；`receipt.unknown` 本身只说结果还不确定、输入还在，不承诺能重试。
+
+  回执怎么排、何时轮询与何时停，归 T001 第 2 片，随那个 PR 审核。
+
+- 版本：docs/07 第 7 节规定增加必有字段要发布新版本。规格 2.1 还没有发布（版本号 `2.1.0-spec`），没有已经发出去的客户端与服务端；发布之前，合同按 ADR 在这个版本上原地修订，接口与界面在同一个 PR 里一起升级（T001 第 2 片），ADR-036 给 `AISettings` 加必有字段也是这样。第 7 节加一句写明；第一次发布以后照第 7 节发新版本。
+
+**代价。** 两份目录各多 13 个键。`getIngestion` 的回应多两个字段，按 `additionalProperties: false` 严格校验的旧客户端读新回应会失败，新客户端读旧回应也会失败，所以接口与界面要同时升级（现在只有本仓库的界面与测试）。`resource_type` 在资源建成以前就有值，读的一方不能再拿它判断资源建好没有，要看 `resource_id`；worker 的分类规则以后变了（T006、T060），建成前的类型跟着变，建成以后以资源为准。读状态时要连上资源的标题、类型与子类型，资源建好之前还要读存入记录的提示与选项，文字项读一次输入文字（至多 2 MiB）。令牌调用方拿不到标题。M1 里附件存不进去，要先移除。登录失效时没有存入的输入只留在这个页面的内存里，刷新或关闭页面就没有了。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。三个字段的取值（资源建成前后、建成前就失败、`type_hint` 与 `fetch_content`、全是空白的输入、令牌拿到 null 的标题）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例在 T001 第 2 片，端到端测试在第 3 片，各自随那个 PR 审核，不在本合同的验证范围内；回执区域的截图比对按 ADR-038 并入 T099。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 7 节）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段、放宽 `resource_type` 的含义；不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-038｜T001：回执区域的截图比对并入 T099｜接受
+
+**背景。** R001 与 T001 的验收要求在原型与产品上做同一次普通链接存入，比对回执区域的截图，差异在 docs/39 第 9 节的阈值内（差异像素不超过 2%）。含备忘、提醒、加密、失败回执的整页比对（`w03-receipts`）已经在 T099。
+
+T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/backend.py` 加上 worker）上，用 Playwright（Chromium，1440×900，浅色）在同一个浏览器里，对原型与产品各存入一次 `https://example.com/post/1`，等它完成，再截取回执区域（区块标题与列表）。差异按 Playwright 默认的逐像素阈值（YIQ 色差 0.2）计：
+
+- 原型的回执区域是 760×96。原型首页有 760px 宽的内容栏，产品是 1392×100，首页还没有这一栏，首页外壳由 ADR-034 留给人定。
+- 把产品的回执区域设成同样的 760px 宽，仍有 7.09% 的像素不同。这是测量脚本的读数，不是 T061 比较器的结论：两边高 96 与 100，按左上角对齐，多出的四行（3,040 个像素）全算作不同，分母是较大的 760×100；不做抗锯齿判别，只会多算。尺寸不同本身已经过不了比对。
+- 原因是两个数值。原型的行标题是 15px，产品用 `--fs-lg` 16px（T061 的行列表）；原型说明行上方的间距是 2px，产品用 `--s-1` 4px。只把这两处换成原型的数值，差异降到 0.30%；再把状态胶囊的内边距 9px、圆角 11px 换成原型的（产品用 `--s-2` 8px、`--r-panel` 10px），降到 0.14%。
+- 这几个数值都不在 `design/tokens.css` 里，界面只能用令牌（D24）。
+
+测量用的脚本、截图与结果在 `reports/runtime/adr38-measure/`，记录见 `reports/evidence/ADR-038/review.md`。
+
+**选项。**
+
+1. 把这几个数值补进令牌表：要改设计合同，由人定。
+2. 放宽阈值：docs/39 不许。
+3. 回执区域的截图比对并入 T099。到那时首页外壳与这些数值都已定下，存入回执页本来就要比。
+
+**决定。** 取第三种。
+
+- R001 与 T001 的验收改为：在原型与产品上做同一次普通链接存入，取到网页标题之前，回执那一行的类型标记、标题（按 docs/31 第 5 节先是链接）与说明和原型相同；处理完成以后，状态和原型相同；回执区域的截图比对并入 T099。原型存入时把标题抄进回执，之后取到的标题不会出现在回执上；产品取到标题以后换成标题。M1 不抓取网页，处理完成时标题仍是链接，所以 M1 的端到端测试可以在完成以后一次核对四项。取到标题以后换成标题，由 T007（正文清洗，取网页标题）在它的端到端测试里用受控页面验证；T007 接入时，T001 的这条端到端测试改用受控文章页、延迟返回正文，先比前三项，放行抓取、两端完成以后再比状态。T007 的步骤加上这两条。这一比对由 T001 第 3 片的端到端测试做，在三种浏览器引擎里等这次存入完成，再逐项比较那一行的四项内容：比的是写着什么，不比像素。
+- T099 的验收在存入回执页的整页比对之外，再对同一次普通链接存入的回执区域单独截图比对，差异按这一区域的像素计算，阈值相同。为了两边显示同样的内容：用受控的文章页，它的网页标题与所存的链接相同（原型的回执一直显示链接，产品取到标题以后换成标题）；在干净的工作区里存入，没有显式标签，也没有自动加标签的规则，这篇文章的有效 `ai_policy` 是 disabled，不生成标签与简介（原型的回执没有标签，R009 的标签展示由 R009 验收）；两端都显示完成以后，截取区块标题与这一条回执。整页 1440×1100 的 2% 是 31,680 个像素，一条回执行的差异放在整页里占不到 1%，只比整页就发现不了。
+- T061 的步骤里“存入回执在 T001”改为：存入回执页与回执区域的截图比对在 T099，T001 核对回执行的四项内容。
+- 另一件事要人决定，与 ADR-034 的首页外壳和 hero 命令栏的四个数值一起，在实现首页外观的任务开工前按 ADR 定下：这几个数值是补进令牌表，还是把原型改用现有令牌。它们是行标题字号 15px、说明行上方间距 2px、状态胶囊的内边距 9px 与圆角 11px。
+
+**代价。** M1 出关时回执区域没有像素比对，行的样式出入（字号、间距、内边距）要到 T099 的回执区域比对才发现。行的内容出入由 T001 第 3 片的端到端测试发现；那些测试随第 3 片的 PR 交付，本合同合并时还没有。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的需求与任务表检查（R001 与 T001 的验收逐字相同）。四档验证与生成文档检查的记录在 `reports/evidence/ADR-038/review.md`。回执行内容的比对是 T001 第 3 片要交付的端到端测试，随那个 PR 审核，届时在它的记录里写明用例、提交号与三种引擎的结果。
+
+**影响的文件。** `contracts/requirements.json`（R001 的验收）、`tasks/BACKLOG.json`（T001 与 T099 的验收，T061 与 T007 的步骤）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-038/review.md`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-039｜T015：生成的文章在 M1 怎么存，引用资源的归属；访问令牌与已登录设备的文案键｜接受
+
+**背景。** T015 的验收：外部程序用带 `ingest:write` 的令牌提交 Markdown 得到 202，来源标为 `ai_generated`；只读令牌得到 403；引用的资源不属于本工作区时拒绝；设置的“访问令牌”分区能创建令牌（明文只显示一次）、列出与撤销令牌、列出与撤销已登录的设备。步骤：`generated_content` 走与手动存入相同的管线，版本作者标为 ai；校验 `source_resource_ids` 的归属。合同在这里有几处没有说清或做不到：
+
+1. M1 没有把 Markdown 变成正文版本的解析阶段：`content_versions` 要规范 AST（`contracts/content.schema.json`），建立正文版本的是 T007（M2，正文清洗与保真）与 T033（M2，文档转成清洁正文）。手动存入在 M1 也只有资源与原始输入，没有正文版本。`content_versions.author_kind` 只能是 `parser` 或 `user`（`database/001_initial.sql`），没有 `ai`，步骤里的“版本作者标为 ai”现在写不进去。
+2. 生成的内容做成什么资源、在资源建成之前回执的标题与类型是什么，没有写（ADR-037 把它们留给 T015）；Markdown 存在哪里也没有写。AGENTS.md 要求原件、清洁正文、用户写的、AI 生成的四样分开存。
+3. `source_resource_ids` 不属于本工作区时用哪个错误码，没有写；docs/11 只说 AI 文章与原文“由 derived_from 关联”。
+4. 生成的文章由引用的资源导出，引用的资源是私人的（`local_only`、`disabled`）时，文章按 `article` 的出厂默认是 `remote_allowed`，会让私人内容的派生物发往第三方模型（D14）。
+5. 设置页“访问令牌”分区的文字不在 `contracts/i18n` 里（D19：界面文案只来自目录）。原型（`design/web/app2.js` 的 `tokens()`）有令牌与已登录设备两块。
+
+**决定。**
+
+- `createIngestion` 收下 `generated_content`（OpenAPI 已要求它配 `source_kind=ai_generated`）。T001 现在按字段拒收它，T015 接上：
+  - 一次存入只有一项，没有链接；请求里的 `input_text`（可以没有）原样存为这次存入来源的原始输入（`resource_sources.raw_input`），不另拆出链接项。
+  - Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为 AI 生成内容的原件，M1 不复制到别处。
+  - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`processing_state` 为 `partial`（正文版本还没有）。`user_note` 是请求的 `hints.note`（结构化提示是调用方的明确意图，docs/07 第 2 节），没有时为空。
+  - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
+  - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
+  - 请求的边界：生成的内容总是一篇文章，不拆链接项。带 `generated_content` 的请求，以下情形在写入之前得到 422 `invalid_request`，字段是冲突或出错的那一个；OpenAPI 的 `IngestionRequest` 条件与 `GeneratedContent` 的 `pattern` 写明这些，`contracts/examples.json` 加九个反例，每个只违反一条（含 U+0000 的三个字段各一个）：
+    - `options.link_extract` 是 `any` 或 `github`（字段 `body.options.link_extract`）；没有或是默认的 `none` 都不拆项，同键重发时省略与显式写 `none` 是同一份载荷；
+    - `options.fetch_content` 是 `false`，或 `options.archive_policy` 是 `link_only`（字段 `body.options.fetch_content`、`body.options.archive_policy`）：这两个都表示只收藏网址（R039），与保存整篇文章冲突；没有或是默认值都可以；
+    - `hints.type_hint` 不是 `article`，或带 `hints.subtype`（字段 `body.hints.type_hint`、`body.hints.subtype`）；
+    - `title`、`markdown`、`producer` 含 U+0000（字段 `body.generated_content.title` 等）：存入记录的原始载荷是 jsonb，存不下这个字符；
+    - `asset_ids` 不为空（字段 `body.asset_ids`）：这次存入只有一项，没有位置交代附件的结果（R003 要求附件逐项给结果）；没有或是空数组都可以。
+  - 明文密钥：生成的内容也按 docs/32 第 5 节检查，用 `input_text` 现在用的同一个检测（参考实现 `validation/reference_v2.py` 的 `detect_secret`，后端是同一套规则），口径不变。
+    - `generated_content.title` 与 `generated_content.markdown` 各自检查：先除去 PEM 私钥块，再按剩下的文字算行数与字符数，短的（不超过 5 行且不超过 300 个字符）才查，PEM 块本身是强信号。所以正文只有 PEM 块的要拒，块外的文字已经超过范围的不拒，与 `input_text` 一样。
+    - 命中强信号时整次请求 422 `secret_in_plaintext`：不保存、不入队、不在日志里留正文。弱信号不拒绝；`input_text` 照旧检查。
+- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算），而且不是密文（`type` 为 `secret`）：服务器只有密文的密文，生成的内容不可能出自它的明文，引用它与引用别处的资源一样拒绝。
+  - 这个检查排在幂等判定之后（docs/07 第 2 节、J07）：同键同载荷在保留期内照样返回原收据，同键不同载荷照样 409；只有首次提交才检查归属，引用的资源后来被永久删除，原样重发仍得到原收据。
+  - 并发时只由赢得（工作区，幂等键）的那个事务检查：它先写下存入记录、占住这个键，再检查归属，不合就整体回滚（不留存入记录与任务，这个键可以再用）。同键同载荷并发的另一个请求等胜者提交后读它的收据，不自己检查；胜者回滚了，它再按首次提交处理。
+  - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
+- 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
+  - 这个事务先按 id 的顺序以 `FOR KEY SHARE` 锁住仍在的来源，再建文、写关系：锁住以前已经消失的来源不写关系；锁住以后的永久删除，等这个事务提交再进行。所以建文不会因为来源在中途被删而失败。
+  - 202 之后、worker 建文之前有引用的资源被永久删除：文章照样建，只对还在的资源写关系；它引用过资源，`ai_policy` 仍是显式的 `disabled`。这一项不失败，原件留在存入记录里，与其他存入一样（R035）。
+- AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`。
+  - 按 ADR-028 与 docs/12，`disabled` 的内容不交给任何生成模型（本机、第三方、连接器）；与其他非密文资源一样，它仍在本机做嵌入与重排（D15，内容不出实例）。
+  - 不放开时，它的生成权限不比任何来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
+  - 要让生成模型处理它，由使用者在这个资源上明确改它的策略（资源的编辑接口，`updateResource`、`batchUpdateResources`，要 `resource:write`）。这是使用者对这篇文章本身的授权，与来源各自的策略独立：放开以后来源再收紧，不回头约束这篇文章；要收回，同样在文章上改。
+  - 没有引用资源的生成文章，`ai_policy` 取请求的 `options.ai_policy`（默认 `inherit`），与手动存入相同。
+- 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。补建 M1 里已经存下的生成文章的首个正文版本归 T007，写进 R007 与 T007 的验收。
+- 两份目录各加 31 个键。30 个放在 `settings.pref.weak_encrypt.prompt` 之后，前 24 个是访问令牌一块，取原型原句的有 21 个：
+  - `settings.section.tokens`：访问令牌 / Access tokens；
+  - `settings.tokens.note`：给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。/ For the browser extension, the command-line tool and MCP. A token is shown once, when created.；
+  - 列表的表头：`settings.tokens.name`：名称 / Name；`settings.tokens.scopes`：权限 / Scopes；`settings.tokens.expires`：到期 / Expires；
+  - `settings.tokens.create`：创建令牌 / Create a token；`settings.tokens.revoke`：吊销 / Revoke；
+  - 创建对话框：`settings.tokens.dialog_title`：创建访问令牌 / Create an access token；`settings.tokens.valid_for`：有效期 / Valid for；`settings.tokens.days_30`：30 天 / 30 days；`settings.tokens.days_90`：90 天 / 90 days；`settings.tokens.days_365`：一年 / One year；`settings.tokens.submit`：创建 / Create；`settings.tokens.need_name`：起个名字 / Give it a name；`settings.tokens.need_scope`：至少选一个权限 / Pick at least one scope；
+  - 创建以后：`settings.tokens.created`：令牌已创建 / Token created；`settings.tokens.shown_once`：只显示这一次，请现在复制。/ Shown only once. Copy it now.；`settings.tokens.copy`：复制令牌 / Copy token；`settings.tokens.saved`：我已保存 / Saved it；
+  - 吊销的确认：`settings.tokens.revoke_title`：吊销这个令牌 / Revoke this token；`settings.tokens.revoke_note`：用它的程序将立即无法访问。/ Anything using it loses access at once.
+
+  接上真实接口才有的 3 个是新写的：`listTokens` 也列出已吊销与已过期的令牌，原型只有有效的。
+  - `settings.tokens.revoked`：已吊销 / Revoked；
+  - `settings.tokens.expired`：已过期 / Expired；
+  - `settings.tokens.none`：还没有访问令牌 / No access tokens yet。
+
+  后 6 个是已登录设备一块，全取原型原句：
+  - `settings.devices.title`：已登录的设备 / Signed-in devices；
+  - `settings.devices.device`：设备 / Device；`settings.devices.last_used`：最近使用 / Last used；
+  - `settings.devices.current`：当前 / This one；
+  - `settings.devices.sign_out`：让它下线 / Sign out；`settings.devices.signed_out`：已让它下线 / Signed out。
+
+  还有 1 个共用的放在 `common.theme` 之后，取原型原句（`design/core.js` 的 `copy()`）：`common.clipboard_blocked`：这个环境不允许写剪贴板，请手动选中复制 / The clipboard is blocked here; select the text and copy it yourself，一次性令牌复制失败时提示，令牌留在对话框里可以手动复制。
+
+  权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
+
+**代价。**
+- M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。T007 要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交，重跑不多建版本（R007、T007 的验收）。
+- 引用了资源的生成文章默认不交给任何生成模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。放开以后，它与来源的策略各管各的，来源再收紧也不会自动收紧它。
+- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录。永久删除出自带 `generated_content` 的那次存入的文章（T031；那次存入只有这一项）时，在同一个事务里清掉那次存入记录原始载荷里的全部内容（`generated_content`、`input_text`、`hints` 的备注与标签），只留重放与读状态要用的非内容字段，同键同载荷仍得到原收据；没有 `generated_content` 的 `ai_generated` 存入可能有多项，照常处理，不清整批。R031 与 T031 的验收加上这一句。
+- 两份目录各多 31 个键。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出、并引用一个来源的正例（没有被多拒：显式写出的合法字段，任何一个被禁止，这个正例都会失败）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中有一例：两个来源，worker 建文时另一个事务永久删除其中一个，结果只有一篇显式 `disabled` 的文章、原件完整、仍在的来源恰有一条关系；并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句，R031、T031 的验收加上生成文章的永久删除一句，R007、T007 的验收加上补建正文版本一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-040｜T035：撤销与重试一次存入，失败回执上的补救｜接受
+
+**背景。** T035 的验收（R035，门禁 G4）：后续处理失败时（M1 用测试替身让处理任务失败）用户的原始输入仍在并可重试；撤销一次存入不会删除其他来源也指向的资源。任务表里 T035 的步骤：每一项独立记录失败原因与可执行的补救动作；撤销只回退本次存入新建的产物；界面提供“重试”“只留链接”，“改用扩展收藏”按原型是提示文字（ADR-023）。R035 的接口是 `cancelIngestion` 与 `getIngestion`；“可重试”要用的 `retryJob` 与它回执里 `status_url` 指向的 `getJob` 属于 R019，T019 已完成，这两个接口还没有提供（ADR-036 让 T029 提供 `getJob`，T029 还没有开工）。几处文字没有说清，或者互相不一致：
+
+1. 撤销回退什么。docs/07 第 2 节：`cancel` “停止后续工作；不删除已存在或多来源复用资源”；T035 的步骤：“撤销只回退本次存入新建的产物”；J04 的验收：“取消仅阻止未提交的新产物，不能倒退其他来源共有资源”；OpenAPI：`cancelIngestion` “取消尚未完成的入库任务”。前两处说撤销会回退本次存入新建的产物，J04 读起来是只阻止还没有提交的。
+2. 使用者的重试有多少次。docs/07：“retry 不绕开次数/预算”，OpenAPI：“有界重试作业”，都没有给出界限。管理员的重试（`admin_job_action`，ADR-011）把次数清零。
+3. 界面。ADR-037 只给结果不明的回执一个“重试”（原样重发）；后台处理失败（`receipt.failed`）的回执没有操作，原型 `w03-receipts` 的失败回执也只有提示文字。T035 的步骤要“只留链接”：目录里已有这个键（`error.fetch.keep_link`），它在 docs/14 第 67 行是服务器抓不到正文时的按钮之一（“这个页面需要登录才能读取，服务器抓不到正文。你的输入已保留。”）；docs/09 的 `FETCH_BLOCKED` 是“链接已保存，暂时无法读取正文”。M1 没有抓取，存入失败只有两种：任务失败到底（暂时的错误用完了次数），或一项的数据本身建不成资源（`ITEM_FAILED`，例如不是有效的链接）。两种都不是“抓不到正文”，把原来的请求改成只留链接另存一次，类型、外发策略与已经建成的项都会跟着变（ADR 审核第 3、4 轮的六条意见）。
+4. M1 没有抓取与解析，真实的处理任务几乎不会失败；端到端测试要在真实浏览器里看到失败与补救，需要让任务失败的替身，放在哪里没有规定。
+
+**决定。**
+
+- **撤销（`cancelIngestion`）只回退本次存入新建、没有其他来源指向、使用者也还没有动过的产物**，从不删除存入之前就有的资源，不删除另一次存入（或别的来源）也指向的资源，也不删除使用者在存入之后写过东西的资源（备注、标注、改过的字段，或别的使用者写的内容）；撤销的调用方自己没有删除资源的权限（`resource:delete`）时，不回退任何已经提交的产物。这与 docs/07、T035 的步骤一致；J04 的“仅阻止未提交的新产物”在 M1 里与它结果相同（见下）。
+  - 可以撤销的存入：`getIngestion` 此时会说 `accepted` 或 `processing` 的，即存入记录的状态是 `accepted`、`processing`，或它的任务在失败以后又排上了（`queued`、`retry_wait`、`running`）。已经撤销的（`getIngestion` 说 `cancelled`）再撤销一次回 200（回应丢了的重发）。其余（`completed`、`partial`、`failed` 且任务没有再排上）回 409，错误码 `invalid_state`。别的工作区的与不存在的回 404。
+  - 一个事务里，先锁存入记录、再锁它的全部任务（worker 写回的顺序，两边不会互等成环）。存入记录改为 `cancelled`；还没有结束的任务（`queued`、`retry_wait`、`running`、`blocked`）改为 `cancelled`、清空租约，正在运行的任务的写回因租约不符整体回滚。还有工作要做的项改为 `cancelled`、清空错误码：还没有资源、状态为 `queued` 或 `processing` 的项，以及因任务失败到底而标为 `failed`、等着重新排上的任务的项（错误码是任务的，不是 `ITEM_FAILED`）。已经提交的逐项结果保留状态与错误码：建成的、合并的、因数据本身建不成资源而失败的（`ITEM_FAILED`）。
+  - M1 里一次存入的全部写入与它的任务结束在同一个事务里（T001），所以撤销要么在任务的写入提交之前提交（什么都没建，没有要回退的），要么在之后（存入已经结束，回 409）。M1 的撤销因此不删除任何东西。M2 分阶段提交以后，撤销一次还在进行的存入时，调用方有 `resource:delete`（浏览器会话都有）才回退它已经提交的新产物中没有其他来源指向、使用者也还没有动过的那些，回退是移到回收站（与使用者自己删除一样，可以恢复），动过的保留；只有 `ingest:write` 的调用方（例如只能存入的令牌）撤销时，已经提交的产物都保留，只停止其余的工作。两种情况存入都改为撤销；怎么做由把管线分阶段的任务（T006、T007）按这条不变式实现，随那时的 PR 审核。
+  - `getIngestion` 按各项自己的结果显示：撤销以后只有被撤销的项显示 `cancelled`；因数据本身失败的项仍是 `failed`，警告里有 `ITEM_FAILED`，任务被撤销或又排上时也一样。
+- **使用者的重试（`retryJob`）有界，不清零次数。**
+  - 只接受本工作区、状态为 `failed` 的存入任务（类型 `ingest`）；其他状态回 409 `invalid_state`。其他类型的任务能否由使用者重试，由建立那个类型的任务决定，之前回 409。别的工作区的与不存在的回 404。
+  - 重试把任务改回 `queued`、立即可领、清空租约与错误码；已做的次数（`attempt`）不清零，`max_attempts` 改为 `attempt + 3` 与 12 中较小的一个（再给至多一轮默认的三次）。worker 只领 `attempt` 小于 `max_attempts` 的任务，所以一个任务一共最多做 12 次，重试以后的自动重试也算在内；`attempt` 已到 12 的回 409 `invalid_state`。只有管理员的重试清零次数。
+  - 重试不碰预算：任务里每一次模型调用照常按预算与上限检查（T029）。
+  - 存入记录与它因任务失败的项在 worker 重新领到任务时才改回处理中（T001 已为管理员的重试这样做）；之前 `getIngestion` 已经按任务说 `processing`，这些项说 `queued`。
+  - 一项因数据本身建不成资源而失败（`ITEM_FAILED`，任务照常成功，存入是 `partial` 或 `failed`）不能经 `retryJob` 重试：任务没有失败，再做一次结果相同。它的补救是把原来的输入放回命令栏，改了再存（见下）；逐项重试归 M2 的分阶段管线（J04）。
+  - 回 202 与 `JobReceipt`，`status_url` 是 `/api/v1/jobs/{id}`。任务行按保留期清理以后（docs/16），失败的存入不能再经 `retryJob` 重试（404），只能重新存一次。
+- **`getJob`** 回本工作区一个任务的状态：`stage` 取任务载荷的 `stage`，没有时取任务类型（与 `admin_jobs.stage` 相同）；错误码是任务自己的；不返回载荷。别的工作区的与不存在的回 404。T035 先于 T029 提供 `getJob` 与 `retryJob`，ADR-036 里 T029 用的 `getJob` 就是这一个；R019 的两个接口就都有了。
+- **错误码。** 新加 `invalid_state`（409，“现在的状态不能这样操作。”），只用于上面两种 409。错误码不在合同的枚举里，写在这里备查。
+- **失败回执上的补救**（T035 第 2 片）。原因：失败的项显示 `receipt.failed`（已保留原始输入）；各项的错误码在 `getIngestion` 的警告里，M2 按 docs/09 第 6 节给各种原因加文案，由加那种原因的任务定。M1 的补救按失败的种类，每次存入同一时间只有一个：
+  - 任务失败到底：“重试”（已有的 `error.retry`）。存入是 `failed` 时，用 202 收据里的 `job_id` 以 `getJob` 读它的任务：任务是 `failed` 而且 `attempt` 小于 12，才有“重试”。回 202 以后，回执从这时起按 T001 的规则重新跟随（十分钟）。回 409，或重试的请求没有得到回答（断网、超时），就再读一次任务与存入：任务已经排上就照样跟随，仍是 `failed` 而且次数没用完就仍有“重试”。这与 ADR-037 结果不明时的“重试”（原样重发）同名，回执的状态不同，不会同时出现。“重试”只在提交它的账号与工作区里、首次提交起 24 小时之内出现（ADR-037 的两条边界）。
+  - 一项因数据本身失败（`ITEM_FAILED`，存入是 `partial` 或 `failed`），或任务失败到底而“重试”不再出现（次数用完、过了 24 小时）：“放回命令栏”（已有的 `receipt.restore`），把这次存入的原文与输入模式放回命令栏，规则与 ADR-037 相同（命令栏空着才可以按，换了账号或工作区就丢弃）。使用者改过再按回车是新的一次存入，用新的幂等键，与任何一次再存一样：T011 认得出是同一个的链接合并到已有的资源，认不出的（T011 没有给它规范化身份的，每存一次就建一份）再建一份；所以部分成功的存入，使用者应先从原文里删去已经建成的那几个链接再存（回执的一行是一项，不是原文的一行：同一行原文可以有几个链接，成败各不相同）。放回以后回执不再显示这个按钮，直到原文在命令栏里再也取不回时再出现：离开了这一页，从命令栏存了别的（改过再存的也算），或另一条回执的原文放进了空出的命令栏；只是清空或改写、还没有存，不算。这与 ADR-037 的放回在界面上的做法相同（T001 第 2 片）。
+  - “只留链接”（`error.fetch.keep_link`）不在 M1 的回执上：它是抓不到正文时的补救，由 M2 加入抓取的任务（T006）与那时的抓取失败一起实现，并按那时的合同定它做什么（`FETCH_BLOCKED` 已经保存了链接）。“改用扩展收藏”照 ADR-023 是提示文字，由 T028 验收。
+  - 跟随到期（十分钟）以后仍在处理中的存入，回执区重新显示时（回到首页）再读一次；还在处理就再跟随十分钟。
+  - 网页界面不提供撤销按钮：T035 的步骤与原型都没有；`cancelIngestion` 在 M1 给令牌的调用方（扩展、命令行、MCP）用。
+- **测试替身只在测试里。** 接口与集成测试在测试进程里让存入任务失败（领到任务后按失败到底写回），或暂停在写回之中。端到端测试（T035 第 3 片）由 `tests/e2e/backend.py` 给一个专用的测试账号的工作区装一个先失败、放行后照常处理的处理函数，放行的方式与那里已有的暂停文件相同。产品代码（`backend/app/`）里不加让任务失败的开关或环境变量。
+
+**代价。** 一个存入的任务最多做 12 次，用完以后使用者只能放回命令栏再存一次，或请管理员重试。M1 的撤销只对还没有被 worker 写完的存入有效，网页上没有撤销按钮；M2 里只能存入的令牌撤销时，已经提交的产物留下，要删由使用者自己删。T035 的步骤里的“只留链接”推迟到 M2 的抓取（T006），M1 的失败回执上没有它；数据本身失败的项要使用者改了原文再存；部分成功的清单整份再存时，已经建成的项照 T011 合并（来源多一条，归档或删除了的回到资料库），T011 认不出是同一个的链接会多一份资源，与任何一次再存相同，这是使用者看过原文以后自己按的回车。回执跟随的时限仍是十分钟；重试以后的任务若因暂时错误退避（第 4、5 次之后分别等 4、8 分钟），可能超过这个时限，回到首页时再读。任务行被清理以后不能再重试。`getIngestion` 只把重试以后又在排的任务（`queued`、`retry_wait`、`running`）显示为处理中；存入的哪个阶段会进入 `blocked`，由加入那个阶段的任务同时补上它在回执里的显示。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** T035 第 1 片：`cancelIngestion`、`retryJob`、`getJob` 的接口测试按 OpenAPI 校验请求与回应（真实 PostgreSQL）：撤销前后另一次存入的资源、来源、别名与标签不变；撤销与 worker 写回的两种先后；已撤销的再撤销、已结束的撤销；已经提交的逐项结果不被撤销改动，`getIngestion` 照样显示 `ITEM_FAILED` 的项为失败；失败以后、重试以后存入记录的原始载荷逐字段不变，最终来源的原始输入是完整原文；失败任务的重试与次数上限（`attempt` 为 11 时只剩一次，12 时 409）；别的工作区的 404；令牌的权限。第 2 片：回执的“重试”与“放回命令栏”的界面测试（任务失败到底时有“重试”，次数用完或过了 24 小时改为“放回命令栏”；数据本身失败的项只有“放回命令栏”；按“放回命令栏”以后，这次存入的原文与输入模式确实回到命令栏，命令栏有字时按钮不可按，放回以后按钮不再出现，从命令栏存了别的以后再出现；重试的回答丢失以后恢复跟随；跟随到期以后回到首页再读；没有“只留链接”）。第 3 片：端到端测试用上面的替身，失败、重试、成功。各自随那个 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `docs/07_API.md`（第 2 节）、`docs/16_BACKEND_JOBS.md`（加“使用者的重试与撤销”）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、文案键。
