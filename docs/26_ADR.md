@@ -1113,3 +1113,58 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 - 验证与清单：`validation/test_contracts.py`、`validation/test_database_live.py`、`MANIFEST.json`。
 - 最小实现与测试：`backend/app/api/schemas.py`、`backend/app/api/ai_settings.py`，以及相应的测试。
 - 新增 `AISettings` 两个只读响应字段、`AIProvider` 与 `AIProviderWrite` 两个价格字段、`testAIProvider` 的 `Idempotency-Key` 请求头，以及 `ai_probe` 任务类型（`jobs.type` 是自由文本，不是枚举）。不新增接口、表、列、命令、枚举值。
+
+## ADR-037｜T001：存入回执每一项的标题与类型，回执的文案键｜接受
+
+**背景。** T001 的步骤要求回执条目显示每一项的状态、随任务推进更新，断网时保留输入、提示没有存入；验收要求回执里能看到按 `contracts/vectors/url_kind.json` 识别出的类型，服务器写入成功后才显示“已存入”，并在原型与产品上做同一次普通链接存入、比对回执区域的截图（`w03-receipts`）。docs/31 第 5 节：存入的回执每一项一行，显示类型标记、标题（先是链接，取到后换成标题）与状态。合同在这里有两处缺口：
+
+1. `getIngestion` 回应里的 `IngestionItem` 只有 `id`、`status`、`resource_id`、`warnings`、`resource_type`。没有这一行的标题；没有子类型，`website` 分不出网址与视频，`note` 分不出备忘与片段，而类型标记按子类型区分（`type.website.bookmark`、`type.website.video`、`type.note.memo`、`type.note.snippet`）；`resource_type` 只在 worker 建好资源以后才有，之前、以及建好之前就失败的项画不出标记，原型里失败的链接也带着类型（`design/web/app.js` 的回执）。让界面自己从输入里找链接、自己分类，就要在 TypeScript 里再写一遍服务器的链接识别（`backend/app/links.py`），同一段文字两边可能分出不同的项数与类型。
+2. 原型回执用到的几句话不在 `contracts/i18n` 里：区块标题旁的“清空”，存入那一行的“完成”与“已存入，正在后台整理”，文字存成片段的“已存为片段”，没有存入的“没有存入”，重复时的“已合并”。接上真实的服务器以后还有原型没有的情形：等服务器回应、后台处理失败、被取消、服务器拒绝、结果不明。另外 T001 让回车在存入模式下真正发出请求，而附件（D06：带附件的输入识别为存入）要等 T048（M4）的上传才能存，回车时要说明。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。**
+
+- `IngestionItem` 加两个必有的字段，`resource_type` 的含义放宽：
+  - `resource_type` 与新加的 `resource_subtype`（取值同 `Resource.subtype`：memo、snippet、bookmark、video，或 null；子类型只配它所属的类型，memo、snippet 配 note，bookmark、video 配 website，与 `database/001_initial.sql` 的约束一致；`resource_id` 不为空时类型不为空，资源总有类型；OpenAPI 用 `allOf` 的条件写明）是这一项的资源的类型与子类型：资源建好以后是资源的；之前是 worker 按同样的规则会给它的（请求的 `type_hint` 与 `fetch_content` 在先，链接按 `classify_url`，文字是 note 的 snippet），所以回执从第一次读状态起就能画出类型标记，建成之前就失败或被取消的项也是。说不出类型的项为 null（附件与生成的内容归 T048、T015，它们接入时定）；类型没有子类型时子类型为 null。
+  - `title`（字符串或 null；字符串至少 1 个、至多 500 个字符）：这一行的标题。资源建好以后是资源的标题；之前，链接项是它的链接（按写下的样子），文字项是输入文字的第一个非空行，没有非空行时是“…”；超过 500 个字符的截断，以省略号结尾。这与 worker 给资源起标题的规则相同。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP，不论有什么权限）时为 null：令牌调用方读状态是为了进度，提交的内容它自己有，MCP 背后的助手又可能是第三方模型，不能借这条路读到 `local_only` 的内容。`getIngestion` 要的权限不变，仍是 `jobs:read`。
+
+  三个字段只读出已经存下的东西（`resources` 的类型、子类型与标题，`ingestion_items.input_url`，`ingestions.raw_payload` 的提示、选项与输入文字），不加表与列。
+- 两份目录各加 13 个键。回执的 12 个放在 `receipt.offline` 之后，前 6 个取原型的原句：
+  - `receipt.clear`：清空 / Clear，回执区块标题旁的按钮；
+  - `receipt.done`：完成 / Done，这一项成功（succeeded）；排队与处理中仍用已有的 `state.processing.queued`、`state.processing.processing`；
+  - `receipt.not_saved`：没有存入 / Not saved，请求没有拿到 202，而且确定什么都没有写入（浏览器离线没有发出，或服务器拒绝了这份载荷）；
+  - `receipt.merged`：已合并 / Merged，重复（duplicate，T011 接入）；
+  - `receipt.saved_processing`：已存入，正在后台整理 / Saved; organizing in the background，拿到 202 以后的链接项；
+  - `receipt.saved_snippet`：已存为片段 / Saved as a snippet，文字项存成了片段。
+
+  后 6 个是接上真实服务器才有的情形，原型没有后端，是新写的：
+  - `receipt.sending`：正在存入 / Saving，回车以后、拿到回应之前；
+  - `receipt.failed`：后台处理失败，已保留原始输入。/ Processing failed in the background; the original input is kept.，这一项失败（failed）：202 之前原始输入已经写进存入记录，所以不说“没有存入”，也不断言资源没有建成；
+  - `receipt.cancelled`：已取消 / Cancelled，这一项被取消（cancelled）；
+  - `receipt.error`：没有存入：服务器没有收下。你的输入还在。/ Not saved: the server did not take it. Your input is still here.，服务器拒绝了这次请求，确定没有写入：第一次提交得到登录失效以外的 4xx（请求错误、超过大小、不合规则、CSRF 不对、被限流），或者结果不明之后的重试得到同样的载荷再发也会被拒的回应（请求错误、超过大小、不合规则）。第一次提交得到 401 也是确定没有写入（过期的会话在写入之前就被拒绝），这时会话结束、页面回到登录页，输入的保留见下面；
+  - `receipt.unknown`：还不能确定是否已存入。你的输入还在。/ Not sure yet whether it was saved. Your input is still here.，结果不明（服务器出错、请求发出以后断开、超时），以及结果不明之后的重试没有得出结果（离线、登录失效、被限流）：重试用原来的幂等键与原载荷，在幂等记录的保留期内，已经写入的就重放原收据，不会存出第二份；
+  - `receipt.restore`：放回命令栏 / Put back in the bar，没有存入的回执这一行的按钮，见下面。
+
+  命令栏的 1 个放在 `command.hint.weak` 之后，也是新写的：`command.hint.files`：附件暂时不能存入。移除附件后可以存文字。/ Attachments cannot be saved yet. Remove them to save the text.，存入模式下带着附件。
+- “你的输入还在”要成真，重试只给结果不明的回执：
+  - 没有存入的（浏览器离线没有发出，或服务器拒绝了这次请求），命令栏空着就把输入放回去；命令栏已经有字就不动它：放在前面或后面都会改变下一次回车的动作（行首的 `/加密` 不再在行首，或者把这一条一起加密）。这时回执保留完整输入，命令栏空出来以后可以用这一行的“放回命令栏”（`receipt.restore`）取回。使用者改过或照样再按回车，是新的一次存入，用新的幂等键；服务器拒绝的载荷原样再发也会被拒（例如 413），所以不原样重试。
+  - 结果不明的回执保留自己的完整输入，不放回命令栏（再按回车会用新的键再存一份），由这一行的“重试”原样重发，不占用、不覆盖命令栏里正在写的下一条。
+
+  - 第一次提交得到 401：输入留在这个页面的内存里，不写进浏览器的存储；同一个账号回到同一个工作区（`User` 的 `id` 与 `workspace_id` 都相同）重新登录以后，这些回执回到命令栏下面，显示 `receipt.error` 与 `receipt.not_saved`，命令栏空着就放回去，否则用“放回命令栏”取回，由使用者决定要不要再存；换了账号或工作区就丢弃，不发出任何请求。刷新或关闭页面以后不再保留。
+
+  原样重试有两条边界：
+  - 只在提交它的账号与工作区里重试。幂等键的唯一约束是（工作区，键），同一个键在另一个工作区是一次新的存入，会把原文存进那里（T001 的验收：两个工作区同一个键各自得到 202）。登录的身份或工作区变了，这些回执不再发出请求，也不再说“可以重试”。
+  - 只在幂等记录保证的保留期内重试（docs/07 第 2 节：至少 30 天，从首次提交算起）。页面里的回执取更短的 24 小时；过了期限，结果不明的回执留着输入，不再重试，由使用者核对之后自己决定要不要再存。
+
+  “重试”是回执这一行的按钮，用已有的 `error.retry`，只在这两条边界之内出现；`receipt.unknown` 本身只说结果还不确定、输入还在，不承诺能重试。
+
+  回执怎么排、何时轮询与何时停，归 T001 第 2 片，随那个 PR 审核。
+
+- 版本：docs/07 第 7 节规定增加必有字段要发布新版本。规格 2.1 还没有发布（版本号 `2.1.0-spec`），没有已经发出去的客户端与服务端；发布之前，合同按 ADR 在这个版本上原地修订，接口与界面在同一个 PR 里一起升级（T001 第 2 片），ADR-036 给 `AISettings` 加必有字段也是这样。第 7 节加一句写明；第一次发布以后照第 7 节发新版本。
+
+**代价。** 两份目录各多 13 个键。`getIngestion` 的回应多两个字段，按 `additionalProperties: false` 严格校验的旧客户端读新回应会失败，新客户端读旧回应也会失败，所以接口与界面要同时升级（现在只有本仓库的界面与测试）。`resource_type` 在资源建成以前就有值，读的一方不能再拿它判断资源建好没有，要看 `resource_id`；worker 的分类规则以后变了（T006、T060），建成前的类型跟着变，建成以后以资源为准。读状态时要连上资源的标题、类型与子类型，资源建好之前还要读存入记录的提示与选项，文字项读一次输入文字（至多 2 MiB）。令牌调用方拿不到标题。M1 里附件存不进去，要先移除。登录失效时没有存入的输入只留在这个页面的内存里，刷新或关闭页面就没有了。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）与 OpenAPI 的结构检查。三个字段的取值（资源建成前后、建成前就失败、`type_hint` 与 `fetch_content`、全是空白的输入、令牌拿到 null 的标题）由 T001 第 2 片的接口测试按 OpenAPI 校验回应（`tests/security/test_ingestions_api.py`）；用到这些键的界面用例在 T001 第 2 片，端到端测试在第 3 片，各自随那个 PR 审核，不在本合同的验证范围内；回执区域的截图比对按 ADR-038 并入 T099。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 7 节）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。新增 `IngestionItem` 的两个回应字段、放宽 `resource_type` 的含义；不新增接口、表、列、命令、类型、枚举值。

@@ -12839,7 +12839,31 @@
               "image",
               "secret",
               null
-            ]
+            ],
+            "description": "这一项的资源的类型（ADR-037）。资源建好以后是资源的类型；之前是 worker 按同样的规则会给它的类型（请求的 type_hint 与 fetch_content 在先，链接按 classify_url，文字是 note），回执在资源建成之前、建成之前就失败时都能画出类型标记；说不出类型的项为 null。"
+          },
+          "resource_subtype": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "memo",
+              "snippet",
+              "bookmark",
+              "video",
+              null
+            ],
+            "description": "这一项的资源的子类型（ADR-037），取值同 Resource.subtype，与 resource_type 同一来源：资源建好以后是资源的，之前是 worker 会给它的；类型没有子类型时为 null。"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "回执这一行的标题（ADR-037）。资源建好以后是资源的标题；之前，链接项是它的链接，文字项是输入文字的第一个非空行，没有非空行时是“…”，超过 500 个字符的截断并以省略号结尾。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP）时为 null。"
           }
         },
         "required": [
@@ -12847,9 +12871,70 @@
           "status",
           "resource_id",
           "warnings",
-          "resource_type"
+          "resource_type",
+          "resource_subtype",
+          "title"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "resource_subtype": {
+                  "enum": [
+                    "memo",
+                    "snippet"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_type": {
+                  "const": "note"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "resource_subtype": {
+                  "enum": [
+                    "bookmark",
+                    "video"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_type": {
+                  "const": "website"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "resource_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "resource_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "resource_type": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ]
       },
       "IngestionStatus": {
         "type": "object",
