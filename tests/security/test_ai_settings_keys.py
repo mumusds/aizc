@@ -244,13 +244,17 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
 
 
 def _reorder(live_db: LiveDatabase, account: Account, first: str) -> None:
-    """Puts `first` before the workspace's other entries in (created_at, id) order."""
+    """Puts `first` before the workspace's other entries in (created_at, id) order, a second before the earliest."""
     with live_db.admin() as su:
         su.execute(
-            "UPDATE provider_configs SET created_at = created_at + CASE WHEN id = %s THEN interval '0'"
-            " ELSE interval '1 second' END WHERE workspace_id = %s",
-            (first, account.workspace_id),
+            "UPDATE provider_configs SET created_at = (SELECT min(created_at) - interval '1 second'"
+            " FROM provider_configs WHERE workspace_id = %s) WHERE id = %s",
+            (account.workspace_id, first),
         )
+        ordered = su.execute(
+            "SELECT id FROM provider_configs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
+        ).fetchall()
+    assert str(ordered[0][0]) == first  # R6-01: the order is the one asked for, whatever times the rows had
 
 
 @pytest.mark.parametrize("keyed_stored_first", [True, False], ids=["keyed row first", "keyless row first"])
