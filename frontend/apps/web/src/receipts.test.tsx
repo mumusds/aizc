@@ -131,7 +131,8 @@ async function home(
     preferences?: Promise<void>; // the preferences are answered once this settles
     me?: () => typeof LIN; // who GET /auth/me says is signed in, once the page is up (another tab may change it)
     meWait?: () => Promise<void>; // GET /auth/me answers once this settles, once the page is up
-    jobs?: (Job | 'fail' | 'gone')[]; // each GET of the save's job, the next of these (the last again when they run out)
+    // each GET of the save's job, the next of these (the last again when they run out); 'hang' never answers
+    jobs?: (Job | 'fail' | 'gone' | 'hang')[];
     retried?: (n: number) => Promise<Response> | Response; // each POST of its retry (202 with its JobReceipt by default)
   } = {},
 ) {
@@ -199,6 +200,11 @@ async function home(
       jobGets.push(path);
       const next = jobs[Math.min(jobGets.length, jobs.length) - 1];
       if (next === 'gone') return json(404, { error: { code: 'not_found' } }); // its row cleared (docs/16)
+      if (next === 'hang') {
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
+        );
+      }
       if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
       return json(200, next);
     }
@@ -2635,6 +2641,39 @@ test('after a 409, a save read still to come when the home page shows again wait
   assert.ok(page.button(zh['receipt.restore']));
   await page.wait(POLL_LATER_MS);
   assert.equal(page.gets.length, 3, 'the read that was to come is not made');
+});
+
+test('after a 409, a save read that was to come is not made while the job read afresh has not answered', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), 'fail', status('failed', failed())],
+    jobs: [job(), job({ attempt: 6 }), 'hang', job({ attempt: SPENT })],
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(
+    [page.jobGets.length, page.gets.length],
+    [2, 2],
+    'the job read, the save read failed: read again soon',
+  );
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3, 'the job read afresh, not answered');
+  await page.wait(1000);
+  assert.equal(page.gets.length, 2, 'the save read that was to come is not made');
+  await page.wait(READ_WAIT_MS); // given up: the job asked again three seconds on, then the save
+  await page.wait(POLL_LATER_MS);
+  await page.wait(0);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [4, 3]);
+  assert.ok(page.button(zh['error.retry']) === null, 'its attempts spent meanwhile');
+  assert.ok(page.button(zh['receipt.restore']));
 });
 
 test('a retry queued (202), its save not read in its ten minutes: back home, a job no longer there has the save read first', async (t) => {
