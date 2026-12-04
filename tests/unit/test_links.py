@@ -222,6 +222,12 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         ("https://e.org/%E4%B8%AD/中", "https://e.org/%E4%B8%AD/%E4%B8%AD"),  # escapes already there are kept
         ("git@gitlab.com:g/sub/repo.git", "https://gitlab.com/g/sub/repo"),
         ("https://faß.example/", "https://xn--fa-hia.example/"),  # non-transitional, as browsers
+        # a capital sigma is the small one (U+03C3) as UTS #46 maps it, even where str.lower would make it the final
+        # one (U+03C2) instead (T029 slice 3 round 4 follow-up)
+        ("https://ΟΣ-model.example/", "https://xn---model-h0e6a.example/"),
+        ("https://u@ΟΣ-model.example:8443/x", "https://u@xn---model-h0e6a.example:8443/x"),
+        ("https://ΣΑΣ.example/", "https://xn--mxa9ab.example/"),
+        ("https://ος-model.example/", "https://xn---model-h0ey.example/"),  # a final sigma written stays one
         ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
         ("https://例子\uff61测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a half-width ideographic one too
         ("https://\uff45\uff58\uff0e\uff4f\uff52\uff47/", "https://ex.org/"),  # full-width letters and dot
