@@ -5,8 +5,8 @@
 - **分片**：
   1. 接口与 worker（本片，分支 `agent/t015-api`，叠在 T011 的 `agent/t011-identity` 上，并入了 ADR-039 的 `agent/t015-adr`）；
   2. 设置页“访问令牌”分区（令牌与已登录设备），用 ADR-039 的 31 个文案键（分支 `agent/t015-settings`）；
-  3. 端到端。
-- **审核记录**：第 1 片 `reports/evidence/T015/review-api.md`，第 2 片 `reports/evidence/T015/review-ui.md`。
+  3. 端到端（分支 `agent/t015-e2e`，叠在第 2 片上）：`tests/e2e/tokens.spec.ts`，三个引擎。
+- **审核记录**：第 1 片 `reports/evidence/T015/review-api.md`，第 2 片 `reports/evidence/T015/review-ui.md`，第 3 片 `reports/evidence/T015/review-e2e.md`。
 
 ## 第 1 片做了什么
 
@@ -84,9 +84,18 @@
 
 撤销后用它的请求得到 401 的接口在 T025；端到端在第 3 片。
 
+## 第 3 片做了什么
+
+`tests/e2e/tokens.spec.ts`，对真实 API 与 worker，三个引擎：
+- 在分区里建写入者（`ingest:write`、`jobs:read`）与只读者（`resource:read`）两个令牌，明文各只显示一次，关闭以后页面上不再有；刷新以后表里两行与权限范围由服务器的列表给出。
+- 外部程序（不带浏览器 cookie 的请求，`Authorization: Bearer`）用写入者提交生成的 Markdown：202；用同一个令牌跟随到 `completed`，唯一一项 `succeeded`、`article`、带 `resource_id`。只读者提交：403。
+- 在分区里确认撤销写入者：行显示“已撤销”，刷新以后也是；之后写入者提交与读取都是 401。
+- 明文不进证据（docs/18 第 6 节）：本文件关掉 trace 与截图；明文在页面里读，只按个数与“看得见”（包围盒有面积、不隐藏、不透明）断言；失败时错误只以去掉明文的消息与调用栈抛出，每个用例结束都把页面换成空白（Playwright 失败后给页面拍的快照因此是空白页）。超时、透明、缩放到零、拆开显示等失败的变体都实测过，运行目录按令牌前缀扫描没有命中（`review-e2e.md`）。
+- 另一个浏览器上下文登录同一账号：设备表两行，当前设备没有退出按钮；从这里退出另一台：表只剩当前设备（刷新以后也是），另一台的 `/auth/me` 是 401、刷新回到登录页，这一台仍是 200。
+
 ## 验证
 
-各项最后一次的运行见 `review-api.md` 与 `review-ui.md`；门禁（G0 至 G6）与规格校验在开 PR 前对最终提交再跑一次，结果写在 PR 里。
+各项最后一次的运行见 `review-api.md`、`review-ui.md` 与 `review-e2e.md`；门禁（G0 至 G6）与规格校验在开 PR 前对最终提交再跑一次，结果写在 PR 里。
 
 ## 已知边界与后续
 
