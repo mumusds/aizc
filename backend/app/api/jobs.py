@@ -60,10 +60,10 @@ def retry_job(
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": job_id}
     job = conn.execute(LOCK_JOB, params).one_or_none()
+    still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if job is None:
         raise ApiError("not_found")
     if job.type != INGEST or job.state != "failed" or job.attempt >= ATTEMPTS_MAX:
         raise ApiError("invalid_state")
-    still_signed_in(conn, p)  # after the lock it may have waited for
     conn.execute(REQUEUE, params | {"round": ROUND, "most": ATTEMPTS_MAX})
     return schemas.JobReceipt(job_id=job_id, status_url=f"/api/v1/jobs/{job_id}")

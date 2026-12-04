@@ -356,21 +356,25 @@ def cancel_ingestion(
     write-back takes them in): the save, and each job not yet ended, become cancelled (a running job's lease cleared,
     so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). In M1 a save's writes and
     its job's end are one transaction, so a cancel comes either before them (nothing is made) or after (the save is
-    done: 409). One already shown cancelled is answered 200 again (a repeat whose answer was lost); another
-    workspace's, or none, 404.
+    done: 409). One already shown cancelled is answered 200 (a repeat whose answer was lost; or its first job was
+    cancelled by an administrator, and the rest of it is cancelled now); another workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
     save = conn.execute(LOCK_SAVE, params).one_or_none()
+    states = {row.id: row.state for row in conn.execute(LOCK_JOBS, params)} if save else {}
+    still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
     if save is None:
         raise ApiError("not_found")
-    states = {row.id: row.state for row in conn.execute(LOCK_JOBS, params)}
+    if save.state == "cancelled":
+        return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
     first = states.get(first_job_id(ingestion_id))
-    if save.state == "cancelled" or (first == "cancelled" and save.state in ("accepted", "processing", "failed")):
-        return schemas.OK(ok=True)  # cancelled already: as getIngestion shows it
-    if save.state not in ("accepted", "processing") and not (save.state == "failed" and first in AGAIN):
+    in_progress = save.state in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
+    # Its first job cancelled by an administrator: getIngestion shows the save cancelled already, and the user's cancel
+    # makes it so in its rows too (the save, its other jobs, its items).
+    shown_cancelled = first == "cancelled" and save.state in ("accepted", "processing", "failed")
+    if not (in_progress or shown_cancelled):
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
-    still_signed_in(conn, p)  # after the locks it may have waited for
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED})
