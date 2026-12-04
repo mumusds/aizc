@@ -110,15 +110,15 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
 /**
  * At most as many rows as the prototype keeps (twelve), the latest first: the rows that wait for the user before the
  * others, so none of them is hidden behind settled ones; one handled makes room for the next. A receipt not settled
- * (its draft or its outcome) waits, and so does an item a save did not make (ADR-040): before its draft is put back
- * and saved anew, the items not made are to be seen, however long the list.
+ * (its draft or its outcome) waits; of a saved one, the items it did not make (ADR-040): before its draft is put back
+ * and saved anew, they are to be seen, however long the list. Once its draft is back, they wait no more.
  */
 function shownRows(all: { rows: ReactNode[]; receipt: Receipt }[]): ReactNode[] {
   const rows = all.flatMap(({ rows, receipt }) =>
     rows.map((row, at) => ({
       row,
       // a saved receipt's rows are its items, in order
-      waits: unsettled(receipt) || (receipt.phase === 'saved' && receipt.status?.items[at]?.status === 'failed'),
+      waits: unsettled(receipt) && (receipt.phase !== 'saved' || receipt.status?.items[at]?.status === 'failed'),
     })),
   );
   const waiting = rows.filter((r) => r.waits).slice(0, RECEIPTS_KEPT);

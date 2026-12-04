@@ -103,6 +103,9 @@ export const POLL_LATER_MS = 3000;
 export const POLL_FOR_MS = 10 * 60 * 1000;
 export const ATTEMPTS_MAX = 12; // a job's attempts in all, its user's retries included (ADR-040)
 const AGAIN = new Set(['queued', 'retry_wait', 'running']); // a job queued again (by a retry from elsewhere)
+// getJob's 404, not a job state: the job's row was cleared after its retention (docs/16); only saving again is left
+const GONE = 'gone';
+const OWN_FAILURE = 'ITEM_FAILED'; // an item that failed for its own data, not for its job's failure (ADR-040)
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
@@ -155,15 +158,33 @@ function resume() {
     const going = store.timers.has(receipt.id) || store.reads.has(receipt.id);
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     if (receipt.phase !== 'saved' || !ingestion || going) continue;
-    if (!ended) {
+    // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
+    const goingOn = !ended || (receipt.jobState !== null && (AGAIN.has(receipt.jobState.state) || stale(receipt)));
+    if (goingOn) {
       if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
       follow(receipt.id, ingestion, 0);
     } else if (receipt.status?.status === 'failed' && receipt.jobState === null) readJob(receipt.id, session);
   }
 }
-/** Not settled: its outcome or its draft still waits for the user. */
+/**
+ * Not settled: its outcome or its draft still waits for the user; so does a save that did not make all its items, its
+ * draft not back in the bar (ADR-040).
+ */
 export const unsettled = (r: Receipt) =>
-  r.phase === 'sending' || ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back);
+  r.phase === 'sending' ||
+  ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back) ||
+  (r.phase === 'saved' && !r.back && (r.status?.status === 'failed' || r.status?.status === 'partial'));
+/**
+ * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
+ * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
+ */
+const stale = (r: Receipt) =>
+  r.status?.status === 'failed' &&
+  r.jobState !== null &&
+  r.jobState.state !== 'failed' &&
+  r.jobState.state !== GONE &&
+  !AGAIN.has(r.jobState.state) &&
+  r.status.items.some((item) => item.status === 'failed' && !item.warnings.includes(OWN_FAILURE));
 
 /** Follows a saved receipt's items: at once, then each second for ten seconds, then every three, until it ends. */
 function follow(id: number, ingestion: string, wait: number, session = store.current?.() ?? -1) {
@@ -228,15 +249,22 @@ function readJob(id: number, session: number) {
         if (typeof answer.state !== 'string' || typeof answer.attempt !== 'number') return;
         const jobState = { state: answer.state, attempt: answer.attempt };
         update(id, () => ({ jobState }));
-        const ingestion = find(id)?.ingestion;
-        if (AGAIN.has(jobState.state) && ingestion) follow(id, ingestion, POLL_LATER_MS, session);
+        const now = find(id);
+        // queued again elsewhere, or done since the save was read: the save is read again
+        if (now?.ingestion && (AGAIN.has(jobState.state) || stale(now)))
+          follow(id, now.ingestion, POLL_LATER_MS, session);
       },
       (failure: unknown) => {
         if (!mine()) return;
         store.reads.delete(id);
-        // asked again while the receipt is followed (else when the home page shows again); a 401 ends the session
+        // asked again while the receipt is followed (else when the home page shows again); a 401 ends the session; a
+        // job no longer there (404) leaves only saving again
         const now = find(id);
         if (failure instanceof ApiFailure && failure.status === 401) return;
+        if (failure instanceof ApiFailure && failure.status === 404) {
+          if (now) update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
+          return;
+        }
         if (!now || Date.now() + POLL_LATER_MS >= now.deadline) return;
         const timer = setTimeout(() => {
           store.timers.delete(id);
@@ -486,8 +514,8 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       receipt.phase === 'unknown' && receipt.session === current() && Date.now() - receipt.first < RETRY_FOR_MS,
     [current],
   );
-  // A failed save's job, retried within a day while it failed for good with attempts left (ADR-040); the page's own
-  // owner is the account and workspace that saved it.
+  // A failed save's job, retried within a day while it failed for good with attempts left (ADR-040), and, as a save's
+  // own retry (ADR-037), only in the session that saved it: the page's owner is the account and workspace that did.
   const jobRetryable = useCallback(
     (receipt: Receipt) =>
       receipt.phase === 'saved' &&
@@ -495,20 +523,22 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       receipt.jobState?.state === 'failed' &&
       receipt.jobState.attempt < ATTEMPTS_MAX &&
       !receipt.retrying &&
+      receipt.session === current() &&
       Date.now() - receipt.first < RETRY_FOR_MS,
-    [],
+    [current],
   );
   // A save that ended with items it did not make and no retry for it: an item failed for its own data (partial, or
-  // failed with its job done), or its job failed with its attempts spent or its day over (ADR-040).
+  // failed with its job done), or its job failed with its attempts spent, its day over or in an earlier session, or the
+  // job is no longer there (ADR-040).
   const undone = useCallback(
-    (receipt: Receipt) =>
-      receipt.phase === 'saved' &&
-      !receipt.retrying &&
-      (receipt.status?.status === 'partial' ||
-        (receipt.status?.status === 'failed' &&
-          receipt.jobState !== null &&
-          !AGAIN.has(receipt.jobState.state) &&
-          !jobRetryable(receipt))),
+    (receipt: Receipt) => {
+      if (receipt.phase !== 'saved' || receipt.retrying) return false;
+      if (receipt.status?.status === 'partial') return true;
+      if (receipt.status?.status !== 'failed' || receipt.jobState === null) return false;
+      const { state } = receipt.jobState;
+      if (state === 'failed') return !jobRetryable(receipt);
+      return state === GONE || (!AGAIN.has(state) && !stale(receipt));
+    },
     [jobRetryable],
   );
   const restorable = useCallback(
@@ -532,33 +562,40 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
 
   /**
    * Runs `go` only in this same session, as the server knows it: another tab may have signed in as someone else
-   * meanwhile, or as the same user again (a new session, its own token). Else `not` runs.
+   * meanwhile, or as the same user again (a new session, its own token). Else `not` runs, as it does when the server
+   * gives no answer within CHECK_AGAIN_MS.
    */
   const inThisSession = useCallback(
     (go: () => void, not: () => void) => {
       const from = current();
-      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me').then(
-        (me) => {
-          if (current() !== from || store.owner !== owner) return not(); // the page has moved on since it asked
-          if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
-            // someone else's browser now: this account's receipts, drafts and bar go at once (shown or kept for another
-            // page), and the page catches up
-            forget();
-            store.dropBar?.();
-            void recheck(from);
-            return not();
-          }
-          if (me.csrf_token !== token) {
-            // the same user, another session: this session's unknown receipts are retried no more, at once (their
-            // drafts can be put back), whether or not the page manages to catch up now
-            change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
-            void recheck(from);
-            return not();
-          }
-          go();
-        },
-        not, // not asked: nothing sent (a 401 ends the session, and the receipt stays in the store)
-      );
+      const given = new AbortController();
+      const limit = setTimeout(() => given.abort(), CHECK_AGAIN_MS);
+      call<{ id?: unknown; workspace_id?: unknown; csrf_token?: unknown }>('GET', '/auth/me', undefined, {
+        signal: given.signal,
+      })
+        .then(
+          (me) => {
+            if (current() !== from || store.owner !== owner) return not(); // the page has moved on since it asked
+            if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
+              // someone else's browser now: this account's receipts, drafts and bar go at once (shown or kept for another
+              // page), and the page catches up
+              forget();
+              store.dropBar?.();
+              void recheck(from);
+              return not();
+            }
+            if (me.csrf_token !== token) {
+              // the same user, another session: this session's unknown receipts are retried no more, at once (their
+              // drafts can be put back), whether or not the page manages to catch up now
+              change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
+              void recheck(from);
+              return not();
+            }
+            go();
+          },
+          not, // not asked: nothing sent (a 401 ends the session, and the receipt stays in the store)
+        )
+        .finally(() => clearTimeout(limit));
     },
     [current, call, owner, token, recheck],
   );
@@ -581,18 +618,24 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const receipt = find(id);
       if (!receipt || !jobRetryable(receipt) || !receipt.job || !receipt.ingestion) return;
       const { job, ingestion } = receipt;
+      const from = current();
       update(id, () => ({ retrying: true }));
-      // Whatever the answer (202, 409, none in time), the job and the save are read again and followed: a retry whose
-      // answer was lost may have queued the job, and a 409 may say another page did.
+      // Whatever the answer (202, 409, none in time), the job and the save are read again and followed, in the session
+      // that asked (else once the same user is back: resume): a retry whose answer was lost may have queued the job,
+      // and a 409 may say another page did.
       const again = () => {
         if (!find(id)) return;
         update(id, () => ({ retrying: false, jobState: null, deadline: Date.now() + POLL_FOR_MS }));
-        follow(id, ingestion, 0);
+        follow(id, ingestion, 0, from);
       };
       inThisSession(
         () => {
           const now = find(id);
           if (!now || !now.retrying) return;
+          if (Date.now() - now.first >= RETRY_FOR_MS) {
+            update(id, () => ({ retrying: false })); // its day ran out while the session was checked
+            return;
+          }
           const wait = new AbortController();
           const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
           call<unknown>('POST', `/jobs/${job}/retry`, undefined, { signal: wait.signal, status: 202 })
@@ -608,14 +651,23 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         () => update(id, () => ({ retrying: false })),
       );
     },
-    [jobRetryable, inThisSession, call],
+    [jobRetryable, inThisSession, call, current],
   );
   const restore = useCallback(
     (id: number) => {
       const receipt = find(id);
-      if (receipt && restorable(receipt) && putBackRef.current(receipt)) update(id, () => ({ back: true }));
+      if (!receipt || !restorable(receipt)) return;
+      const put = () => {
+        const now = find(id); // still kept: another account's receipts are gone, unshown
+        if (now && restorable(now) && putBackRef.current(now)) update(id, () => ({ back: true }));
+      };
+      // A saved one only once the server says the browser is still this session's (ADR-040: another account's drafts
+      // are dropped; the same user's new session, once the page has caught up with it); one not saved at once, offline
+      // too (ADR-037).
+      if (receipt.phase === 'saved') inThisSession(put, () => {});
+      else put();
     },
-    [restorable],
+    [restorable, inThisSession],
   );
   const clear = useCallback(() => forget(), []);
 
