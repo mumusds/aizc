@@ -95,6 +95,18 @@ const noChineseInSource = [
     message: CHINESE,
   },
 ];
+// 样式写在 CSS 里，只用 design/tokens.css 的令牌（docs/39 第 4 节）：源码里不写 style 属性、不改元素的 style，
+// 也不写十六进制色值。
+const STYLE = '样式写在 CSS 里，只用 design/tokens.css 的令牌（docs/39_DESIGN_SYSTEM.md 第 4 节）';
+const HEX = '/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i';
+const noStyleInSource = [
+  { selector: "JSXAttribute[name.name='style']", message: STYLE },
+  { selector: "AssignmentExpression[left.property.name='style']", message: STYLE },
+  { selector: "AssignmentExpression[left.object.property.name='style']", message: STYLE },
+  { selector: "CallExpression[callee.object.property.name='style']", message: STYLE },
+  { selector: `Literal[value=${HEX}]`, message: STYLE },
+  { selector: `TemplateElement[value.cooked=${HEX}]`, message: STYLE },
+];
 // docs/37 §1：测试与日志不受此限。
 const TESTS = ['frontend/**/*.test.{ts,tsx}', 'frontend/**/*.testing.ts'];
 
@@ -106,7 +118,9 @@ export default defineConfig(
     files: ['frontend/**/*.{ts,tsx}'],
     ignores: TESTS,
     languageOptions: { globals: globals.browser },
-    rules: { 'no-restricted-syntax': ['error', ...noCopyInJsx, ...noCopyShown, ...noChineseInSource] },
+    rules: {
+      'no-restricted-syntax': ['error', ...noCopyInJsx, ...noCopyShown, ...noChineseInSource, ...noStyleInSource],
+    },
   },
   { files: TESTS, languageOptions: { globals: { ...globals.browser, ...globals.node } } },
   {

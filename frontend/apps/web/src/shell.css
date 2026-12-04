@@ -1,10 +1,4 @@
-/* Only tokens from design/tokens.css (D24). */
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-sans);
-}
+/* Only tokens from design/tokens.css (D24); the page itself is styled in ui/ui.css. */
 .shell {
   padding: var(--s-5);
 }

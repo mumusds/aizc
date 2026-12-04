@@ -16,3 +16,32 @@ test('on touch screens each language button is at least 44px high', () => {
   assert.ok(value, `${token} is not a px token`);
   assert.ok(Number(value[1]) >= 44, `${token} is ${value[1]}px`);
 });
+
+test('on touch screens buttons and inputs are at least 44px high, and a button at least 44px wide', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const size = (name: string) => Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1] ?? 0);
+  const coarse =
+    /@media \(any-pointer: coarse\) \{\s*\.btn,\s*\.input \{\s*min-height: var\(--([\w-]+)\);\s*\}\s*\.btn \{\s*min-width: var\(--([\w-]+)\);/.exec(
+      ui,
+    );
+  assert.ok(coarse, 'no touch-screen size for buttons and inputs');
+  assert.ok(size(coarse[1] ?? '') >= 44 && size(coarse[2] ?? '') >= 44, `${coarse[1]}, ${coarse[2]}`);
+});
+
+test('on touch screens the status bar is a touch target high, so a button in it is not cut', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const bar = /@media \(any-pointer: coarse\) \{\s*:root \{\s*--statusbar-h: var\(--([\w-]+)\);/.exec(ui);
+  assert.ok(bar, 'the status bar keeps its mouse height on touch screens');
+  const value = new RegExp(`--${bar[1]}:\\s*(\\d+)px`).exec(tokens);
+  assert.ok(Number(value?.[1]) >= 44, `--${bar[1]} is ${value?.[1]}px`);
+  assert.match(ui, /\.statusbar \{[^}]*height: var\(--statusbar-h\);/, 'the bar takes its height from --statusbar-h');
+  assert.match(ui, /body:has\(\.statusbar\) \{\s*padding-bottom: var\(--statusbar-h\);/, 'the page keeps room for it');
+  const inBar =
+    /@media \(any-pointer: coarse\) \{\s*\.statusbar__item button \{\s*min-width: var\(--([\w-]+)\);\s*min-height: var\(--([\w-]+)\);/.exec(
+      ui,
+    );
+  assert.ok(inBar, 'a button in the bar is not a touch target of its own');
+  for (const name of [inBar[1], inBar[2]]) {
+    assert.ok(Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1]) >= 44, `--${name}`);
+  }
+});
