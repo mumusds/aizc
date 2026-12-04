@@ -139,3 +139,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 回归（`e9a10c3`，tv-pg17）：四个测试文件 328 个通过；`reports/runtime/t029-1-mutants/trio-c1.out` SHA-256 `d9ce0de531e0127c2e755c8e0bad61bcd6092b33fd4ca604949d23dc3ec96f0a`。
 
 按停审以后的做法，修复后只复核修复差异（`ce06830` 之后），最多 5 次。
+
+## 收口复核之后的复核，第 1 次：没有通过
+
+- 审核的提交：`350829d` 之前的修复差异（`ce06830...350829d`，effort xhigh）
+- 结论：changes_requested；高 0、中 1、低 0；跟进意见 1（同前）
+- 原始结果：`reports/runtime/codex-review-20261204T142317Z-rclosing.cODFIx/review.json`，SHA-256 `a6f9b581a33872f0003d6f3691baacf4b02ba0fdf56f66d4c07cda1003340f74`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`006f103`） |
+|---|---|---|---|---|
+| C1-01 | 中 | 出口在持有最后一跳锁的调用线程里调用 `Fake.take`，`take` 等替身自己的互斥锁没有时限，取得以后也不复查截止时间：替身的锁被占着时设置行一直锁着，放开以后还会登记调用 | 成立 | `take` 多了参数 `end`（调用的截止时间），按剩余时间等替身的锁，等不到就以 `Unavailable("timed_out", sent=False)` 结束；取得以后、改调用记录之前再查一次截止时间，过了同样按没写出结束。没被收下的请求就是没写出，运行 `failed`（`timed_out`），费用 0。用例 `test_a_fake_whose_own_lock_is_held_past_the_deadline_takes_nothing`：另一个线程占住替身的锁，调用 3 秒内以 `timed_out` 结束；锁还占着时另一个连接 `FOR UPDATE NOWAIT` 拿得到设置行；放开以后调用数仍为 0，运行 `failed`、费用 0；正对照是锁空闲时同一调用被收下 |
+
+这次修复的变异：第 10 批 2 个（`006f103`，`tests/security/test_egress_settlement.py`），全部抓到：等替身的锁不设时限、等不到按写出计。`reports/runtime/t029-1-mutants/batch10/mutants.log` SHA-256 `d78f8991e6d440b5b0bfaa1f11b2dce6a3f1a248e2cd4b4991d142124ea6ca0b`。
+
+回归（`006f103`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py tests/security/test_outbound.py` 退出码 0，329 个通过；`reports/runtime/t029-1-mutants/trio-c2.out` SHA-256 `801fcf7fd0d6bef7ee712946c00e5c384e55f540c2022d72dfde48abdba04e92`。
+
+修复后只复核这次的修复差异（`350829d` 之后），这是第 2 次（至多 5 次）。
