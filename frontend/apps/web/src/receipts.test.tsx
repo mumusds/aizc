@@ -11,7 +11,6 @@ import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 import {
-  ATTEMPTS_MAX,
   firstLine,
   forgetReceipts,
   type IngestionItem,
@@ -1670,6 +1669,7 @@ const made = () => [
   item({ id: 'a', status: 'succeeded' }),
   item({ id: 'b', status: 'succeeded', resource_type: 'website', title: 'https://e.org/b' }),
 ];
+const SPENT = 12; // ADR-040: a job runs at most twelve times, its user's retries included
 const metas = (page: Awaited<ReturnType<typeof home>>) => page.rows().map((row) => row.meta);
 const FAILED = zh['state.processing.failed'];
 
@@ -1702,7 +1702,7 @@ test('a save whose job failed for good has one retry, on its first failed item; 
 });
 
 test('a job whose attempts are spent has no retry: the save can be put back into the bar, when it is empty', async (t) => {
-  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job({ attempt: ATTEMPTS_MAX })] });
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job({ attempt: SPENT })] });
   await page.type(LINKS);
   await page.enter();
   await page.wait(0);
@@ -1721,7 +1721,7 @@ test('a job whose attempts are spent has no retry: the save can be put back into
 test('a failed save put back comes with the mode Tab chose; its button is back once the text is gone from the bar', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed()), status('completed', made())], // the second save is made
-    jobs: [job({ attempt: ATTEMPTS_MAX })],
+    jobs: [job({ attempt: SPENT })],
   });
   await page.type('向量');
   await act(async () => {
@@ -1773,14 +1773,14 @@ test('a save whose items all failed for their own data has no retry (its job is 
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
 });
 
-test('a retry whose answer is lost reads the save again: queued, it is followed; still failed, the retry is back', async (t) => {
+test('a retry whose answer is lost reads the job again: queued after all, the save is followed to its end', async (t) => {
   const page = await home(t, {
     statuses: [
       status('failed', failed()),
       status('processing', [item({ status: 'queued' })]),
       status('completed', made()),
     ],
-    jobs: [job()],
+    jobs: [job(), job({ state: 'queued', attempt: 3, error_code: null })],
     retried: () => new Promise<Response>(() => {}), // no answer
   });
   await page.type(LINKS);
@@ -1793,6 +1793,8 @@ test('a retry whose answer is lost reads the save again: queued, it is followed;
   assert.equal(page.button(zh['receipt.restore']), null, 'nor the bar: the job may be queued again');
   await page.wait(SAVE_WAIT_MS); // given up
   await page.wait(0);
+  assert.equal(page.jobGets.length, 2, 'the job read again');
+  await page.wait(POLL_LATER_MS); // queued: the save read again
   assert.deepEqual(metas(page), [zh['state.processing.queued']], 'the job was queued after all');
   await page.wait(1000);
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
@@ -1821,7 +1823,7 @@ test('a failed save whose job is queued again (a retry from another page) has no
 
 test('a retry refused (409) or failed reads the job again: what it says now decides the remedy', async (t) => {
   for (const [answer, now, remedy] of [
-    [json(409, { error: { code: 'invalid_state' } }), job({ attempt: ATTEMPTS_MAX }), zh['receipt.restore']],
+    [json(409, { error: { code: 'invalid_state' } }), job({ attempt: SPENT }), zh['receipt.restore']],
     [json(503, { error: { code: 'unavailable' } }), job(), zh['error.retry']],
   ] as const) {
     forgetReceipts();
@@ -1934,7 +1936,7 @@ test('signed in again as the same user, a failed save of the earlier session has
 test('a failed save put back once the browser is found to be another account’s: nothing comes back, the receipts go', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
-    jobs: [job({ attempt: ATTEMPTS_MAX })],
+    jobs: [job({ attempt: SPENT })],
     me: () => lin(),
   });
   await page.type(LINKS);
@@ -1951,7 +1953,7 @@ test('a failed save put back in another session of the same user comes back once
   const page = await home(t, {
     users: [me],
     statuses: [status('failed', failed())],
-    jobs: [job({ attempt: ATTEMPTS_MAX })],
+    jobs: [job({ attempt: SPENT })],
     me: () => ({ ...me, csrf_token: 'another-session' }),
   });
   await page.type(LINKS);
@@ -2038,7 +2040,7 @@ test('a failed save’s rows wait for the user only until its draft is back: the
 test('a failed save whose draft waits is kept however many saves come after it', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed()), status('completed', [item({ status: 'succeeded' })])],
-    jobs: [job({ attempt: ATTEMPTS_MAX })],
+    jobs: [job({ attempt: SPENT })],
   });
   await page.type(LINKS);
   await page.enter();
@@ -2141,6 +2143,161 @@ test('a failed save whose job was queued again as its ten minutes ended is follo
   await settle();
   await page.wait(0);
   assert.equal(page.gets.length, 3, 'read again when the home page shows');
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a job that has made eleven attempts still has its retry, one more', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job({ attempt: SPENT - 1 })] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+});
+
+test('a put-back asked as the page is left puts nothing into a bar no longer there: its receipt still offers it', async (t) => {
+  let answered: () => void = () => {};
+  let hold = true;
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job({ attempt: SPENT })],
+    meWait: () =>
+      hold
+        ? new Promise<void>((resolve) => {
+            answered = resolve;
+          })
+        : Promise.resolve(),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  await act(async () => navigate('/settings'));
+  await settle();
+  hold = false;
+  await act(async () => answered()); // still this session: but the home page is gone
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.bar()?.value, '');
+  assert.ok(page.button(zh['receipt.restore']), 'its draft is not lost');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS);
+});
+
+test('a failed save retried after twelve more saves is kept while it runs again: failed again, its retry is there', async (t) => {
+  const done = status('completed', [item({ status: 'succeeded' })]);
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      ...Array.from({ length: 12 }, () => done),
+      status('processing', [item({ status: 'queued' })]), // the retried save
+      done, // one more save
+      status('failed', failed()), // the retried save fails again
+    ],
+    jobs: [job(), job({ attempt: 6 })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < 12; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0); // processing
+  await page.type('https://e.org/more');
+  await page.enter();
+  await page.wait(0);
+  await page.wait(1000); // the retried save read again: failed, and its job
+  assert.equal(page.jobGets.length, 2);
+  assert.ok(page.button(zh['error.retry']), 'still there to retry');
+});
+
+test('a retry refused for the session (403) reads nothing: the page catches up, the draft can come back', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job()],
+    retried: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  const asked = page.gets.length;
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.retries(), 1);
+  assert.equal(page.gets.length, asked, 'not done: the save is not read');
+  assert.equal(page.jobGets.length, 1);
+  assert.equal(page.button(zh['error.retry']), null, 'the browser is another session now: not retried (ADR-037)');
+  assert.ok(page.button(zh['receipt.restore']));
+});
+
+test('a retry answered once the same user is signed in again and checked is followed at once', async (t) => {
+  const me = lin();
+  let answer: (response: Response) => void = () => {};
+  const page = await home(t, {
+    users: [me, me],
+    post: (sent) =>
+      sent.body.input_text === 'https://e.org/ends'
+        ? json(401, { error: { code: 'not_authenticated' } })
+        : json(202, RECEIPT),
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]),
+      status('completed', made()),
+    ],
+    jobs: [job()],
+    retried: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.type('https://e.org/ends');
+  await page.enter(); // this ends the session
+  await page.signIn();
+  await page.wait(0); // the same user, checked
+  await act(async () => answer(json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` })));
+  await settle();
+  await page.wait(0);
+  await page.wait(1000);
+  assert.deepEqual(metas(page).slice(-2), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a failed save whose job could not be read in its ten minutes is read again, ten minutes more, on the way back', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]),
+      status('completed', made()),
+    ],
+    jobs: ['fail', 'fail', job({ state: 'queued', error_code: null })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await page.later(POLL_FOR_MS);
+  await page.wait(POLL_LATER_MS); // asked again, not answered: its ten minutes are over
+  await page.wait(60_000);
+  assert.equal(page.jobGets.length, 2);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3, 'read when the home page shows: queued again');
+  await page.wait(POLL_LATER_MS);
   await page.wait(1000);
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
 });

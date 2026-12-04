@@ -160,20 +160,27 @@ function resume() {
     if (receipt.phase !== 'saved' || !ingestion || going) continue;
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const goingOn = !ended || (receipt.jobState !== null && (AGAIN.has(receipt.jobState.state) || stale(receipt)));
-    if (goingOn) {
-      if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
-      follow(receipt.id, ingestion, 0);
-    } else if (receipt.status?.status === 'failed' && receipt.jobState === null) readJob(receipt.id, session);
+    const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
+    if (!goingOn && !unread) continue;
+    // ten minutes more from now for one past them: its job, if read now and queued again, is followed
+    if (Date.now() >= receipt.deadline) update(receipt.id, () => ({ deadline: Date.now() + POLL_FOR_MS }));
+    if (goingOn) follow(receipt.id, ingestion, 0);
+    else readJob(receipt.id, session);
   }
 }
 /**
- * Not settled: its outcome or its draft still waits for the user; so does a save that did not make all its items, its
- * draft not back in the bar (ADR-040).
+ * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
+ * fail), or one that did not make all its items, its draft not back in the bar (ADR-040).
  */
 export const unsettled = (r: Receipt) =>
   r.phase === 'sending' ||
   ((r.phase === 'unknown' || r.phase === 'offline' || r.phase === 'refused') && !r.back) ||
-  (r.phase === 'saved' && !r.back && (r.status?.status === 'failed' || r.status?.status === 'partial'));
+  (r.phase === 'saved' &&
+    !r.back &&
+    (r.status === null ||
+      !ENDED.has(r.status.status) ||
+      r.status.status === 'failed' ||
+      r.status.status === 'partial'));
 /**
  * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
  * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
@@ -620,13 +627,18 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const { job, ingestion } = receipt;
       const from = current();
       update(id, () => ({ retrying: true }));
-      // Whatever the answer (202, 409, none in time), the job and the save are read again and followed, in the session
-      // that asked (else once the same user is back: resume): a retry whose answer was lost may have queued the job,
-      // and a 409 may say another page did.
-      const again = () => {
+      // Queued (202): the save is followed again, ten minutes (ADR-040). A 409, a server error or no answer in time:
+      // the job is read again, and the save with it if the job is queued again or done since (readJob), as a retry whose
+      // answer was lost may have queued it and a 409 may say another page did. Either in the session that asked, or one
+      // the server has since said these receipts belong to (the same user signed in again); else once the same user is
+      // back (resume).
+      const again = (queued: boolean) => {
         if (!find(id)) return;
         update(id, () => ({ retrying: false, jobState: null, deadline: Date.now() + POLL_FOR_MS }));
-        follow(id, ingestion, 0, from);
+        const session = store.current?.() ?? -1;
+        if (session !== from && store.verified !== session) return;
+        if (queued) follow(id, ingestion, 0, session);
+        else readJob(id, session);
       };
       inThisSession(
         () => {
@@ -639,13 +651,19 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
           const wait = new AbortController();
           const timer = setTimeout(() => wait.abort(), SAVE_WAIT_MS);
           call<unknown>('POST', `/jobs/${job}/retry`, undefined, { signal: wait.signal, status: 202 })
-            .then(again, (failure: unknown) => {
-              if (failure instanceof ApiFailure && failure.status === 401) {
-                update(id, () => ({ retrying: false })); // the session ended: the job is read when it is back
-                return;
-              }
-              again();
-            })
+            .then(
+              () => again(true),
+              (failure: unknown) => {
+                const status = failure instanceof ApiFailure ? failure.status : -1;
+                if (status === 401 || status === 403) {
+                  // not done: the session ended, or the browser's is another (the page catches up); the job is read
+                  // when the same user is back
+                  update(id, () => ({ retrying: false }));
+                } else if (status === 404) {
+                  update(id, () => ({ retrying: false, jobState: { state: GONE, attempt: 0 } })); // its row cleared
+                } else again(false);
+              },
+            )
             .finally(() => clearTimeout(timer));
         },
         () => update(id, () => ({ retrying: false })),
@@ -658,8 +676,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const receipt = find(id);
       if (!receipt || !restorable(receipt)) return;
       const put = () => {
-        const now = find(id); // still kept: another account's receipts are gone, unshown
-        if (now && restorable(now) && putBackRef.current(now)) update(id, () => ({ back: true }));
+        // still kept (another account's receipts are gone, unshown), into the bar of the home page showing now (none
+        // once the page was left while the server was asked: the draft stays in its receipt)
+        const now = find(id);
+        if (now && restorable(now) && (store.putBack?.(now) ?? false)) update(id, () => ({ back: true }));
       };
       // A saved one only once the server says the browser is still this session's (ADR-040: another account's drafts
       // are dropped; the same user's new session, once the page has caught up with it); one not saved at once, offline
