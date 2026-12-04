@@ -174,3 +174,28 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`d1d2281`，tv-pg17）：五个测试文件 461 个通过，`reports/runtime/t029-2-mutants/five-7.out` SHA-256 `b040f41f912274c3cdeb24b4685bc4076d867f014bb127f07aca97f47cfc5867`。
 
 高、中级条数：7、5、6、5、3、2。继续审。
+
+## 第 7 轮
+
+- 审核的提交：`334a23e...50511aa`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T173341Z-r7.A8aY4b/review.json`，SHA-256 `e47b8e426fdae3d11900c2e66556590bc128aa4f17855a230a053840e744e5ab`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`0f404fd`） |
+|---|---|---|---|---|
+| R7-01 | 高 | 上限按紧凑 JSON 计工具与回复格式，出口发送却用 `json.dumps` 的默认分隔符（逗号、冒号后带空格） | 成立：`outbound.py` 写出的字节多于计入的字节；容器多的 schema 能超出预留 | 出口改按紧凑 JSON 写出（分隔符 `,` 与 `:`），与计数一致 |
+| R7-02 | 中 | 没有用例验证实际费用低于预留时，下一笔能用上省下的余额 | 成立：把当日已花里的 `COALESCE(actual_cost, reserved_cost)` 改成取较大值，现有断言都过 | 新用例：预算 0.02，第一笔预留 0.02、按 `fake-cost-0.005` 结算；第二笔上限 0.015，正好够，发出 |
+| R7-03 | 中 | 本机预算豁免的用例没有走嵌入，也没有已花 | 成立：ADR-036 验收原文“当日已花超过下调后的预算时，host 嵌入照常成功” | 新用例：先有一笔按 `fake-cost-0.05` 结算 0.05 的 remote 调用，预算下调到 0.01：下一笔 remote 调用 `budget_exhausted`；同一工作区的 host 嵌入发出，拿回 1,024 维的向量，预留与结算都是 0 |
+
+跟进意见：同前几轮（替身的普通回答不受 `max_tokens` 限制），已记在 README，探测一片处理。
+
+用例（`tests/security/test_egress_budget.py`）：
+
+- 成对的边界用例走正式适配器与本地记录端点：输入每百万 1 美元、预算 0.01，工具 `examples` 里 2,000 个空对象、正文补到 8,960 字节时发出，端点收到的请求体正是紧凑 JSON（含 `"examples":[{},{},`，没有逗号或冒号后的空格），预留 0.01；2,001 个时 `budget_exhausted`，端点零次。
+- R7-02、R7-03 的新用例，见上表。
+
+变异（`spec9.json`，3 个，在 `0f404fd` 上跑）：3 个全部被抓到，各由针对它的新用例抓到：出口按默认分隔符写出、当日已花取实际与预留中较大的、host 嵌入在有预算时也走预留。日志 `reports/runtime/t029-2-mutants/batch7/mutants.log`，SHA-256 `71e16620529e2a0e949b18a441cfdbcb5e76af83c5638e511f7995d8c64e3480`。
+
+回归（`0f404fd`，tv-pg17）：五个测试文件 465 个通过，`reports/runtime/t029-2-mutants/five-8.out` SHA-256 `389e617a773df09120c807c638961fe852411be35a6663bf2e2c32030a62cf1a`。
+
+高、中级条数：7、5、6、5、3、2、3。第 7 轮没有比第 6 轮少；第 8 轮是最后一轮，没有通过就停审，做收口复核。
