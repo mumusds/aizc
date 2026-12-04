@@ -2301,3 +2301,20 @@ test('a failed save whose job could not be read in its ten minutes is read again
   await page.wait(1000);
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
 });
+
+test('a retry answered 404 (its job no longer there) leaves putting the draft back, the job not read again', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job()],
+    retried: () => json(404, { error: { code: 'not_found' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
+  await page.wait(60_000);
+  assert.equal(page.jobGets.length, 1);
+});
