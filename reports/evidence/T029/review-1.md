@@ -121,3 +121,21 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 回归（`89a61f6`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py tests/security/test_outbound.py` 退出码 0，327 个通过；`reports/runtime/t029-1-mutants/trio-89a61f6.out` SHA-256 `062b4a6b3cda1d54b900938fb7c3103d673b635a3435c6c3d225a9503bc1fefb`。
 
 高、中级条数：各轮 8、4、6、3、3、3。第 4、5、6 轮都是 3，连续两轮没有减少，按收敛检查停审，对第 6 轮之后的修复（`4d09c6a` 之后）做收口复核。
+
+## 收口复核：没有通过
+
+- 审核的提交：`ce06830...` 之前的修复差异（`4d09c6a...ce06830`，effort xhigh）
+- 结论：changes_requested；高 0、中 3、低 0；跟进意见 1（同前）
+- 原始结果：`reports/runtime/codex-review-20261204T140550Z-rclosing.GqdEe1/review.json`，SHA-256 `8cd87b96dfdae2d06823a9a0d27665997d29dcfbaf3e865a5d4e42183cade1d8`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`e9a10c3`） |
+|---|---|---|---|---|
+| C-01 | 中 | 替身在截止检查之后、登记之前被挂起时，出口超时放锁以后替身仍会登记调用 | 成立 | 替身分成 `receive` 与 `take`：`receive` 只做写出请求里测试可以拖慢或卡住的部分，不登记，出口在另一个线程里等它，只等到截止时间；`take` 由出口在调用线程里、最后一跳的锁还持有时执行，登记调用。请求要么在锁内被收下，要么根本没被收下。用例：Probing 在 `take` 时探设置行（锁着），并核对 `take` 在调用线程里执行；卡住的替身放行以后没有登记调用 |
+| C-02 | 中 | 收请求的线程启动之前就到期时，运行按写出过记成 `unknown`、费用 null | 成立 | `_by_deadline` 带参数 `written`：收请求阶段的所有超时都是没写出（没被 `take` 的请求就是没写出），运行 `failed`（`timed_out`），费用 0；作答阶段仍是写出过 |
+| C-03 | 中 | 作答阶段在截止之后才取到的 503 被记成 `unknown/timed_out` | 成立：`outbound.post_json` 读完后的截止检查带上 `response.status` | 作答阶段越过截止时，已取到的回复的状态码随 `Unavailable` 带出，按非 2xx 记 `failed/http_status`；正文仍不收。用例参数化：`fake-down` 的 503 记 `failed`（http_status，503），200 的仍是 `unknown/timed_out` |
+
+收口修复的变异：第 9 批 3 个（`e9a10c3`，同第 7 批的命令），全部抓到：`take` 挪进替身的线程、收请求阶段按写出计、迟到回复丢掉状态码。`reports/runtime/t029-1-mutants/batch9/mutants.log` SHA-256 `43a4b7470633804b0373d188168eac39f65e32cebe867582fff9112b810f1425`。
+
+回归（`e9a10c3`，tv-pg17）：四个测试文件 328 个通过；`reports/runtime/t029-1-mutants/trio-c1.out` SHA-256 `d9ce0de531e0127c2e755c8e0bad61bcd6092b33fd4ca604949d23dc3ec96f0a`。
+
+按停审以后的做法，修复后只复核修复差异（`ce06830` 之后），最多 5 次。
