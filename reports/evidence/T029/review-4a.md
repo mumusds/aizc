@@ -18,3 +18,24 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片新增一个带费用�
 审核之前：`tests/security/test_ai_probe_api.py` 22 个通过；`tests/unit`、`tests/contract`、`tests/integration/test_jobs.py`、`tests/security/test_ai_settings_api.py` 与它合跑 945 个通过（`e65dc60`，R029 记为已实现之后）。
 
 变异（`reports/runtime/t029-4a-mutants/spec1.json`，14 个，在 `e65dc60` 上跑）抓到 13 个，没抓到的是“connector 条目放行”：设置接口不收 connector 条目的价格，它同时被“价格未知”拒绝。用例改为在接口之外写入价格（`40f0634`），再跑（`spec2.json`）被抓到。日志 `reports/runtime/t029-4a-mutants/batch1/mutants.log`（SHA-256 `fdfff35cc98c48fcb3de889d3c495df3fadcfe6dda0c4bf4461dda06bc4a7819`）、`batch2/mutants.log`（SHA-256 `4aa782050519985ffa926642dddc3edf09448e63f1f5d5ef63af2584175f67f5`）。
+
+## 第 1 轮
+
+审核 `b2d1b05..ed022ca`，合同 `contract-1.txt`。按规定跑两次，求捕获—再捕获估计：
+
+| 运行 | 审核结果 | SHA-256 | 结论 |
+|---|---|---|---|
+| A | `reports/runtime/codex-review-20261204T224845Z-r1.A4EhjQ/review.json` | `48e8b409c77a90b071a24e5a01df3d61893a6aa08fa4d18fc2db137ca7f272c4` | 2 高 2 中 |
+| B | `reports/runtime/codex-review-20261204T224932Z-r1.7hyEYS/review.json` | `0454bbb8848674dcac476d8a883fcab43797b8853bfa6114ae4662b0ddc736a8` | 1 高 3 中 |
+
+两次合起来是 5 个不同的问题。A 与 B 各报 4 个，共同的 3 个（同键竞态、费用比较、等待后不复核凭据），估计总数 4 × 4 ÷ 3 ≈ 5.3，没看到的约 0～1 个。A 的第 4 条（竞态用例只看线程活着）在 B 的第 1 条建议里也有；B 的第 4 条（`allow_billable` 为 1）A 列为没核实的事项。
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R1-01 | 高 | 查任务与查条目是两次 READ COMMITTED 读：重发请求查任务时首个请求还没提交，查条目时首个请求已提交、条目又被停用或删除，重发就得到 422 或 404，拿不到原任务的收据 | 成立 | 同一工作区、同一幂等键的请求先取事务级咨询锁（`pg_advisory_xact_lock` 的两个 int4 键，与 `BOOTSTRAP_LOCK` 的单键空间分开），排队之后再查任务；取得锁之后的语句用新快照，看得见前一个请求提交的任务。锁内只有本操作入队，`DuplicateJob` 的分支去掉 |
+| R1-02 | 高（B 为中） | 绕过设置接口写入的价格（输入价 `1e-16383`）使一次尝试的上限算不成金额（`None`），比较被跳过；`ceiling * 100` 按默认 28 位精度舍入，`0.010000000000000000000000000001044` 美元与 1 美分比较相等 | 成立：用 `ed022ca` 的 `probe.attempt_ceiling` 算过这两个数 | remote 生成条目的上限算不成金额，按“价格未知”422（`body.provider_id`），与出口把它当作上限未知一致；上限与 `Decimal(美分).scaleb(-2)` 直接比较 |
+| R1-03 | 中 | 同键请求在入队时等另一事务，等待期间凭据被吊销，仍从 `_replayed` 得到 409，知道这个键被占用 | 成立 | 取得锁之后、查任务之前调 `still_signed_in`，等待之后的任何结果都在复核之后 |
+| R1-04（A） | 中 | 竞态用例只用 `racing.is_alive()`，不能证明请求真在等锁 | 成立 | 用例取得与请求相同的锁，用 `pg_blocking_pids` 确认请求在等持锁会话，再提交 |
+| R1-04（B） | 中 | `allow_billable: Literal[True]` 在宽松解析下收数字 1 与 1.0，OpenAPI 的 `const: true` 不收 | 成立：锁定版本的 Pydantic 对 `{"a": 1}`、`{"a": 1.0}` 都给出 True | 校验前要求原始值就是 `True`（`BeforeValidator`），生成的 schema 不变（`const: true`） |
+
+后续事项（B）：`provider_version` 的 `pattern` 在 Draft 2020-12 校验器里接受末尾换行；运行时（pydantic-core 的正则）拒绝，接口用例里有这一条。合同里给 `TestProviderRequest.provider_version` 与 `AIProvider.version` 加 `maxLength: 64` 要走改合同流程，记入 README 的后续事项。
