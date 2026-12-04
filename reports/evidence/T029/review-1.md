@@ -155,3 +155,12 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 回归（`006f103`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py tests/security/test_outbound.py` 退出码 0，329 个通过；`reports/runtime/t029-1-mutants/trio-c2.out` SHA-256 `801fcf7fd0d6bef7ee712946c00e5c384e55f540c2022d72dfde48abdba04e92`。
 
 修复后只复核这次的修复差异（`350829d` 之后），这是第 2 次（至多 5 次）。
+
+## 收口复核之后的复核，第 2 次：通过
+
+- 审核的提交：`350829d...35b4b5c` 的修复差异（`006f103` 的修复与本记录），effort xhigh
+- 结论：pass；高 0、中 0、低 0；没有跟进意见
+- 原始结果：`reports/runtime/codex-review-20261204T150740Z-rclosing.8yaG73/review.json`，SHA-256 `4ae0cb6f983a4886feab002e550712bdae71f6c26b7044128bebd8ca1dc5212d`
+- 审核没有核对的：取得替身的锁时已过截止时间的分支只做了静态核查（用例覆盖的是等锁超时）；只读环境没有复跑 PostgreSQL 回归与变异（结果见上一节）。
+
+第 1 片审核结束：8、4、6、3、3、3 六轮后按收敛检查停审，收口复核不通过，修复后第 2 次复核通过。
