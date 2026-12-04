@@ -100,3 +100,30 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 测试（`c6638d2`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py -W error -q -p no:cacheprovider` 退出码 0，169 个通过。
 
 高、中级条数：4（第 1 轮 6）。
+
+## 第 3 轮
+
+- 审核的提交：`b2d1b05...313284f`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T215728Z-r3.8RzbXP/review.json`，SHA-256 `c013ce249e3825ab6b687f6e385ee76492c916a19e5f7f988cd3a0776a31fed7`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`8ba15c8`） |
+|---|---|---|---|---|
+| R3-01 | 高 | 设置接口收下国际化域名（如 `faß.example`）；`post_json` 把 Unicode 主机名直接交给 DNS 与 TLS，Python 的 IDNA 2003 编码得到 `fass.example`，浏览器到的是 `xn--fa-hia.example`。后者之外的 `fass.example` 若证书有效，密钥就发给了它 | 成立：本小片之前就会这样把请求正文发出，本小片起还带上密钥 | `outbound._url` 用仓库已有的 UTS #46 非过渡规则（`links.ascii_host`，即 `links._host`）把主机名变成浏览器到的 ASCII 名，查询、证书核对与 `Host` 头都用它；IP 字面量不变；变不出的 `bad_url`。用例：带密钥的 `https://faß.test` 条目，查询的只有 `xn--fa-hia.test`，`Host` 是它，证书只为它签发，`fass.test` 也解析到同一地址而从未被查 |
+| R3-02 | 中 | 密文已丢而 `capabilities` 里 `key_mac` 为 JSON null 时，`->>'key_mac' IS NOT NULL` 为假，条目被当成没有密钥，不带凭据把正文发出；设置接口删除密钥时去掉整个键，所以这样的行只能是损坏 | 成立 | `keyed`、`has_mac` 与标记的条件改为 `capabilities->'key_mac' IS NOT NULL`（键在，值是什么都算）。用例：密文已丢、`key_mac` 为 null 的 https 条目 `key_unreadable`、零次发出、记下标记；同样的 http 条目在端点不在时仍报 `insecure_transport` |
+| R3-03 | 中 | `verified` 在解析之前读一次，握手用的是调用方传入的同一个可变 `SSLContext`；解析期间别处关掉主机名核对，凭据照样发出 | 成立（只有显式传 `tls` 的调用） | `send` 与 `post_json` 不再收 `SSLContext`，改收 `trust`：测试信任的 PEM 文件。上下文每次调用自己建，核对证书与主机名，别处拿不到。第 2 轮 R2-02 的用例改为：证书不包含的名字（同一地址）零次收到，`sending` 给的与调用方的凭据都一样；阳性对照用证书里的名字 |
+
+跟进意见（设置接口的 `READ_SETTINGS` 与 `_stored` 仍会把超长的 `key_mac` 整段读进 API 进程）记进 README 的后续事项，与 JSON null 的 `key_mac` 在设置接口里怎么算一起，在设置接口下次改动时处理。
+
+变异（`spec4.json`，5 个，在 `8ba15c8` 上跑）全部被抓到：
+- 主机名保持 Unicode 交给 DNS 与 TLS；
+- 记录时把 JSON null 的 `key_mac` 当成没有密钥；
+- 最后一跳把它当成没有密钥；
+- 标记的条件把它当成没有密钥；
+- 出口自己建的上下文不核对主机名。
+
+日志 `reports/runtime/t029-3c-mutants/batch4/mutants.log`，SHA-256 `d77cfd304a378f5d3a564a31ff4dff07b51584ba3a0ed360cfb708c166cc189c`。
+
+测试（`8ba15c8`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，326 个通过。
+
+高、中级条数：3（第 2 轮 4，第 1 轮 6）。
