@@ -2317,6 +2317,23 @@ test('a retry queued (202) whose answer’s body did not come whole is followed 
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
 });
 
+test('a retry answered 200 is not the answer retryJob has (202): the job is read, then the save', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), 'fail'], // the save cannot be read after it
+    jobs: [job(), job({ attempt: 6 })],
+    retried: () => json(200, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.retries(), 1);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'the job, then the save (not answered)');
+  assert.deepEqual(metas(page), [FAILED, FAILED], 'no remedy until the save is read');
+});
+
 test('a retry answered once the same user is signed in again and checked is followed at once', async (t) => {
   const me = lin();
   let answer: (response: Response) => void = () => {};

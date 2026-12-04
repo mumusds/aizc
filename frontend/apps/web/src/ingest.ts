@@ -748,8 +748,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
               () => again(true),
               (failure: unknown) => {
                 const status = failure instanceof ApiFailure ? failure.status : -1;
-                if (status >= 200 && status < 300)
-                  again(true); // queued, though its answer's body did not come whole
+                // queued (202, the answer retryJob has), though its body did not come whole; any other status,
+                // a 200 included, is not that answer: the job is read
+                if (status === 202) again(true);
                 else if (status === 401 || status === 403) {
                   // not done: the session ended, or the browser's is another; the job is read when the same user is
                   // back. A 403 has the session checked whatever its body said (csrf_failed, or none that came whole);
