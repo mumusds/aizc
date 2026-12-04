@@ -1,9 +1,11 @@
 """Model keys at the last hop (ADR-036 point 1): decrypted under the entry's lock with the entry's own values and
-sent as `Authorization: Bearer <key>` to its https address; a key that does not open there, opens to one the key rule
-refuses, or is not the one the entry's key_mac was taken of, sends nothing (key_unreadable, marked on the entry); a
-keyed entry on http sends nothing and is not decrypted (insecure_transport); the key reaches no run and no log."""
+sent as `Authorization: Bearer <key>` to its https address; a key that cannot be had there (does not open, is gone,
+opens to one the key rule refuses or that is not the one the entry's key_mac was taken of) sends nothing
+(key_unreadable, marked on the entry); a keyed entry on http sends nothing and is not decrypted (insecure_transport);
+the key reaches no run and no log."""
 
 import base64
+import hashlib
 import logging
 import ssl
 import uuid
@@ -15,8 +17,9 @@ from typing import Any
 import nacl.bindings
 import pytest
 from conftest import Account, LiveDatabase
+from psycopg.types.json import Jsonb
 from pydantic import SecretStr
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from test_ai_settings_api import REMOTE, as_written, put, signed_in
 from test_ai_settings_api import settings as settings_body
 from test_egress import VALID, call, remote_allowed, runs  # noqa: F401  (remote_allowed: a fixture, used by name)
@@ -26,7 +29,7 @@ from app.ai import egress as egress_module
 from app.ai import keys, outbound
 from app.ai.egress import send
 from app.config import AppConfig
-from app.db import create_db_engine
+from app.db import create_db_engine, set_context
 from app.main import create_app
 
 MASTER = bytes(range(32))
@@ -89,6 +92,11 @@ def saved(live_config: AppConfig, account: Account, *providers: dict[str, Any]) 
         app.state.engine.dispose()
 
 
+def authorizations(endpoint: Recorder) -> list[list[str]]:
+    """Each request's Authorization headers, whatever their case."""
+    return [[value for name, value in headers if name.lower() == "authorization"] for headers in endpoint.seen_headers]
+
+
 def refused(engine: Engine, config: AppConfig, made: egress_module.Call, tls: ssl.SSLContext) -> str:
     with pytest.raises(egress_module.Blocked) as caught:
         send(engine, config, made, timeout=5, tls=tls)
@@ -134,9 +142,8 @@ def test_a_key_goes_as_a_bearer_header_to_its_entry_s_https_address(
     cfg = config(live_config, endpoint)
     for entry in (keyed, keyless):
         assert send(engine, cfg, call(account, uuid.UUID(entry["id"])), timeout=5, tls=trusting).status == 200
-    assert [(path, headers.get("Authorization")) for (path, _), headers in zip(
-        endpoint.requests, endpoint.seen_headers, strict=True)] == [
-        ("/v1/chat/completions", f"Bearer {KEY}"), ("/v2/chat/completions", None)]  # fmt: skip
+    assert [path for path, _ in endpoint.requests] == ["/v1/chat/completions", "/v2/chat/completions"]
+    assert authorizations(endpoint) == [[f"Bearer {KEY}"], []]
     assert [state for state, _ in runs(live_db, account)] == ["succeeded", "succeeded"]
     with live_db.admin() as su:
         recorded = su.execute("SELECT string_agg(r::text, ' ') FROM ai_runs r WHERE workspace_id = %s",
@@ -149,32 +156,59 @@ def test_a_ciphertext_swapped_back_to_the_one_before_the_key_changed_sends_nothi
     endpoint: Recorder, trusting: ssl.SSLContext,
 ) -> None:  # fmt: skip
     """It opens (same entry, same address) to the old key, whose digest is not the entry's key_mac: nothing is sent,
-    the run fails as key_unreadable and the entry is marked. Entering the key again clears the mark and it is sent."""
+    the run fails as key_unreadable and the entry is marked, with the three pooled connections a call takes (ADR-031
+    point 3: recording, the last decision, the settlement). Entering the key again clears the mark and it is sent."""
     account = make_account()
     (entry,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
     before, _ = stored(live_db, entry["id"])
     saved(live_config, account, as_written(entry, api_key=OTHER))
     change(live_db, entry["id"], secret_ciphertext=before)
     cfg, made = config(live_config, endpoint), call(account, uuid.UUID(entry["id"]))
-    assert refused(engine, cfg, made, trusting) == "key_unreadable"
+    taken: list[object] = []
+    event.listen(engine, "checkout", lambda *_: taken.append(None))
+    assert refused(engine, cfg, made, trusting) == "key_unreadable" and len(taken) == 3
     assert endpoint.requests == [] and stored(live_db, entry["id"])[1]["key_unreadable"] is True
     assert runs(live_db, account) == [("failed", {"error": "key_unreadable"})]
     saved(live_config, account, as_written(entry, api_key=OTHER))  # the same key, marked: sealed again
     assert "key_unreadable" not in stored(live_db, entry["id"])[1]
     assert send(engine, cfg, made, timeout=5, tls=trusting).status == 200
-    assert [headers["Authorization"] for headers in endpoint.seen_headers] == [f"Bearer {OTHER}"]
+    assert authorizations(endpoint) == [[f"Bearer {OTHER}"]]
+
+
+def test_a_key_entered_again_after_the_call_was_recorded_is_the_one_sent(
+    engine: Engine, live_config: AppConfig, make_account: Callable[..., Account], endpoint: Recorder,
+    trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-06: the key is read where the request is written, under the entry's lock: one replaced through
+    setAISettings after the call was recorded (here, while the name is looked up) is the one sent."""
+    account = make_account()
+    (entry,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
+    real = outbound.resolve
+
+    def resolve(*args: Any, **kwargs: Any) -> Any:
+        saved(live_config, account, as_written(entry, api_key=OTHER))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(outbound, "resolve", resolve)
+    assert (
+        send(engine, config(live_config, endpoint), call(account, uuid.UUID(entry["id"])), tls=trusting).status == 200
+    )
+    assert authorizations(endpoint) == [[f"Bearer {OTHER}"]]
 
 
 @pytest.mark.parametrize(
-    "moved", ["address", "adapter", "another entry", "another secret_key", "no secret_key", "key_mac"]
+    "moved", ["address", "adapter", "another entry", "another secret_key", "no secret_key", "key_mac",
+              "ciphertext gone", "too long", "not an object"]
 )  # fmt: skip
 def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
     moved: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     endpoint: Recorder, trusting: ssl.SSLContext,
 ) -> None:  # fmt: skip
     """Changed around setAISettings: the address or the adapter, the ciphertext and its key_mac copied to another
-    entry, the instance's secret_key changed or gone, or a key_mac that is not hex. Nothing reaches the endpoint, the
-    new destination included, and the run fails as key_unreadable, not as interrupted."""
+    entry, the instance's secret_key changed or gone, a key_mac that is not hex, the ciphertext gone with its key_mac
+    left (R1-01), one longer than any key seals to, or capabilities that are not a JSON object. Nothing reaches the
+    endpoint, the new destination included; the run fails as key_unreadable, not as interrupted, and the entry is
+    marked, a non-object replaced rather than added to."""
     account = make_account()
     keyed, other = saved(
         live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY},
@@ -191,6 +225,10 @@ def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
         plant(live_db, target, sealed, capabilities["key_mac"])
     elif moved == "key_mac":
         plant(live_db, target, stored(live_db, target)[0], "не hex")
+    elif moved in ("ciphertext gone", "too long"):
+        change(live_db, target, secret_ciphertext=None if moved == "ciphertext gone" else b"\x01" + bytes(1 << 20))
+    elif moved == "not an object":
+        change(live_db, target, capabilities=Jsonb([1]))
     else:
         master = bytes(32) if moved == "another secret_key" else b""
     made = call(account, uuid.UUID(target))
@@ -218,28 +256,44 @@ def test_a_key_that_opens_but_breaks_the_key_rule_sends_nothing(
     assert endpoint.requests == []
 
 
+@pytest.mark.parametrize("when", ["listening", "nothing listening", "keyed after the call was recorded"])
 def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
-    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    when: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """Its address changed to http around setAISettings (which refuses it, 422): insecure_transport, before the key
-    is decrypted; the entry is not marked, as its key may be sound."""
+    """A key on an http entry, written around setAISettings (which refuses it, 422): insecure_transport. Refused when
+    the call is recorded, before anything is connected to, so not a connection failure where nothing listens (R1-02);
+    and at the last hop for a key that came after the call was recorded. Never decrypted; the entry is not marked."""
     plain = Recorder("127.0.0.1", body=VALID).start()
     try:
         account = make_account()
-        (entry,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
-        change(live_db, entry["id"], base_url=f"http://127.0.0.1:{plain.port}/v1")
+        keyed, target = saved(
+            live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY},
+            REMOTE | {"base_url": f"http://127.0.0.1:{plain.port}/v1", "name": "plain"},
+        )  # fmt: skip
+        sealed, capabilities = stored(live_db, keyed["id"])
         opened: list[bytes] = []
 
         def unseal(master: bytes, stored: bytes, associated: bytes) -> str:
             opened.append(stored)
             return KEY
 
+        def resolve(*args: Any, **kwargs: Any) -> Any:
+            plant(live_db, target["id"], sealed, capabilities["key_mac"])
+            return real(*args, **kwargs)
+
         monkeypatch.setattr(keys, "unseal", unseal)
-        made = call(account, uuid.UUID(entry["id"]))
+        real = outbound.resolve
+        if when == "keyed after the call was recorded":
+            monkeypatch.setattr(outbound, "resolve", resolve)
+        else:
+            plant(live_db, target["id"], sealed, capabilities["key_mac"])
+        if when == "nothing listening":
+            plain.close()
+        made = call(account, uuid.UUID(target["id"]))
         assert refused(engine, config(live_config, endpoint, plain), made, trusting) == "insecure_transport"
         assert (plain.requests, opened) == ([], [])
-        assert "key_unreadable" not in stored(live_db, entry["id"])[1]
+        assert "key_unreadable" not in stored(live_db, target["id"])[1]
     finally:
         plain.close()
 
@@ -248,34 +302,42 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     endpoint: Recorder,
 ) -> None:  # fmt: skip
-    """The mark is written after the last decision's locks are let go, so only while the entry still holds the
-    ciphertext that was tried: one sealed again meanwhile is not marked."""
+    """The mark is written after the last decision's locks are let go, so only while the entry still holds what was
+    tried: the ciphertext (by its SHA-256), or no ciphertext but a key_mac. One sealed again meanwhile, or an entry
+    whose key was deleted meanwhile, is not marked."""
     account = make_account()
     (entry,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
     tried, _ = stored(live_db, entry["id"])
-    assert tried is not None
     saved(live_config, account, as_written(entry, api_key=OTHER))
     made = call(account, uuid.UUID(entry["id"]))
-    egress_module._mark_unreadable(engine, made, tried)
-    assert "key_unreadable" not in stored(live_db, entry["id"])[1]
-    now, _ = stored(live_db, entry["id"])
-    assert now is not None
-    egress_module._mark_unreadable(engine, made, now)
-    assert stored(live_db, entry["id"])[1]["key_unreadable"] is True
+    for ciphertext, marked in ((tried, False), (stored(live_db, entry["id"])[0], True)):
+        assert ciphertext is not None
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+            egress_module._mark_unreadable(conn, made, hashlib.sha256(ciphertext).digest())
+        assert ("key_unreadable" in stored(live_db, entry["id"])[1]) is marked
+    saved(live_config, account, as_written(entry, api_key=""))
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+        egress_module._mark_unreadable(conn, made, None)
+    assert stored(live_db, entry["id"]) == (None, {"prices": {"input": None, "output": None}})
 
 
 @pytest.mark.parametrize(
-    ("headers", "tls", "reason"),
+    ("given", "headers", "tls", "reason"),
     [
-        ({"Authorization": f"Bearer {KEY}"}, False, "insecure_transport"),
-        ({"Authorization": f"Bearer {KEY}\r\nX-Injected: 1"}, True, "bad_header"),
+        ({"Authorization": f"Bearer {KEY}"}, {}, False, "insecure_transport"),
+        ({}, {"Authorization": f"Bearer {KEY}"}, False, "insecure_transport"),
+        ({"Authorization": f"Bearer {KEY}\r\nX-Injected: 1"}, {}, True, "bad_header"),
+        ({"Authorization": f"Bearer {OTHER}"}, {"authorization": f"Bearer {KEY}"}, True, None),
     ],
-    ids=["http", "a line break"],
+    ids=["http", "http, from the caller", "a line break", "one Authorization"],
 )
-def test_outbound_sends_what_sending_gives_only_over_https_and_well_formed(
-    headers: dict[str, str], tls: bool, reason: str, offline_config: AppConfig, trusting: ssl.SSLContext,
-    request: pytest.FixtureRequest,
+def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
+    given: dict[str, str], headers: dict[str, str], tls: bool, reason: str | None, offline_config: AppConfig,
+    trusting: ssl.SSLContext, request: pytest.FixtureRequest,
 ) -> None:  # fmt: skip
+    """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
     try:
         scheme = "https" if tls else "http"
@@ -284,11 +346,16 @@ def test_outbound_sends_what_sending_gives_only_over_https_and_well_formed(
 
         @contextmanager
         def sending(end: float) -> Iterator[dict[str, str]]:
-            yield headers
+            yield given
 
         cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
+        post = {"headers": headers, "sending": sending, "tls": trusting}
+        if reason is None:
+            assert outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, **post).status == 200  # type: ignore[arg-type]
+            assert authorizations(recorder) == [[f"Bearer {OTHER}"]]
+            return
         with pytest.raises(outbound.Refused, match=f"^{reason}$"):
-            outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, sending=sending, tls=trusting)
+            outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, **post)  # type: ignore[arg-type]
         assert recorder.requests == []
     finally:
         recorder.close()

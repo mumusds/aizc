@@ -50,14 +50,14 @@ class Recorder:
         chunk: int = 1,
     ) -> None:
         self.requests: list[tuple[str, bytes]] = []
-        self.seen_headers: list[dict[str, str]] = []  # each request's headers, as received
+        self.seen_headers: list[list[tuple[str, str]]] = []  # each request's headers, as received, repeats kept
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1" if chunks else "HTTP/1.0"
 
             def do_POST(self) -> None:
-                recorder.seen_headers.append(dict(self.headers.items()))
+                recorder.seen_headers.append(list(self.headers.items()))
                 recorder.requests.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
                 if chunks:  # a chunked reply of `chunks` one-byte chunks
                     self.send_response(status)
@@ -595,7 +595,7 @@ def test_a_malformed_header_is_refused_without_repeating_its_value(
         outbound.post_json(cfg, to, "/x", PAYLOAD, headers=headers, timeout=5)
     assert "s3cret" not in str(refused.value) and "s3cret" not in repr(refused.value.args)
     assert endpoint.requests == []
-    assert outbound.post_json(cfg, to, "/x", PAYLOAD, headers={"Authorization": "Bearer ok"}, timeout=5).status == 200
+    assert outbound.post_json(cfg, to, "/x", PAYLOAD, headers={"X-Request-Id": "ok"}, timeout=5).status == 200
 
 
 def test_slow_names_of_remote_models_do_not_hold_up_a_host_model_name(

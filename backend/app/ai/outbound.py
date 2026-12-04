@@ -394,11 +394,15 @@ def post_json(
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
     entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
-    request, and only over https: otherwise nothing is sent (`insecure_transport`)."""
+    request in place of any `headers` of the same name, whatever its case. Credentials go only over https: headers
+    `sending` gives, and an Authorization header among `headers`, are refused otherwise (`insecure_transport`), the
+    latter before connecting."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
         raise Refused("bad_header")
+    if scheme != "https" and any(name.lower() == "authorization" for name in headers or {}):
+        raise Refused("insecure_transport")
     candidates = resolve(host, port, end, "host" if target.location == "host" else "remote")
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
@@ -425,6 +429,8 @@ def post_json(
                     raise Refused("insecure_transport")
                 if not all(_header_ok(name, value) for name, value in credentials.items()):
                     raise Refused("bad_header")
+                given_names = {name.lower() for name in credentials}
+                kept = {name: value for name, value in (headers or {}).items() if name.lower() not in given_names}
                 if deadline.passed():  # checked right before anything is written
                     raise TimeoutError("timed out before anything was written")
                 writing = True
@@ -433,7 +439,7 @@ def post_json(
                     request_path,
                     body=body,
                     headers={
-                        **(headers or {}), **credentials, "Content-Type": "application/json", "Connection": "close"
+                        **kept, **credentials, "Content-Type": "application/json", "Connection": "close"
                     },
                 )  # fmt: skip
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
