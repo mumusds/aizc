@@ -1717,6 +1717,36 @@ test('a job whose attempts are spent has no retry: the save can be put back into
   assert.equal(page.retries(), 0);
 });
 
+test('a failed save put back comes with the mode Tab chose; its button is back once the text is gone from the bar', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), status('completed', made())], // the second save is made
+    jobs: [job({ attempt: ATTEMPTS_MAX })],
+  });
+  await page.type('向量');
+  await act(async () => {
+    page.field.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  });
+  assert.equal(page.label(), zh['command.mode.save']);
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.field.value, '', 'saved: the bar is free');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.field.value, '向量');
+  assert.equal(page.label(), zh['command.mode.save'], 'the mode it was saved in');
+  assert.equal(page.button(zh['receipt.restore']), null);
+  await page.type('');
+  await page.type('https://e.org/else');
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.posts.length, 2, 'something else saved from the bar');
+  assert.ok(page.button(zh['receipt.restore']), 'the draft is offered again: nothing of it is lost');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.field.value, '向量');
+  assert.equal(page.label(), zh['command.mode.save']);
+});
+
 test('a retry is offered a day from the first try: then the save can be put back instead', async (t) => {
   const page = await home(t, { statuses: [status('failed', failed())], jobs: [job()] });
   await page.type(LINKS);
