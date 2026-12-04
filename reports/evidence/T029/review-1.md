@@ -102,3 +102,22 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 受影响的三个测试文件（`0b3081e`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py` 退出码 0，231 个通过。
 
 高、中级条数：3。各轮 8、4、6、3、3：第 5 轮没有比第 4 轮少，第 6 轮若仍不少于 3 就停审，做收口复核。
+
+## 第 6 轮
+
+- 审核的提交：`4640824...4d09c6a`（effort xhigh）
+- 结论：changes_requested；高 0、中 3、低 1；跟进意见 1（同前）
+- 原始结果：`reports/runtime/codex-review-20261204T131119Z-r6.0Ezn4e/review.json`，SHA-256 `c011f7550e46e556bd3a05dba276e1f702a126520a0bba05128aa23c680d5a12`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`89a61f6`、`76988e4`） |
+|---|---|---|---|---|
+| R6-01 | 中 | 等替身回答的时长在启动线程之前算好，启动耗掉的时间不扣，越过截止时间的回答仍被收下 | 成立 | 新的 `_by_deadline`：启动线程之后按绝对截止时间算等待时长；取到结果后再查一次截止时间，过了就以 `timed_out` 结束（请求已写出，`unknown`），与 `outbound.post_json` 读完以后的检查一致。用例把作答线程的启动拖过截止时间：回答立即就绪也不收 |
+| R6-02 | 中 | 替身收请求时阻塞，最后一跳的锁会超过调用时限 | 成立 | 替身收请求也经 `_by_deadline` 在另一个线程里做，出口只等到截止时间，到时离开最后一跳、锁随事务放开；`Fake.receive` 多了参数 `end`，在自己的锁里先查截止时间，过了就不记下这次调用。用例（替换第 5 轮的 LateTaker）：替身收请求时一直等测试放行，调用 3 秒内以 `timed_out` 结束，这时另一个连接 `FOR UPDATE NOWAIT` 拿得到设置行；放行以后替身没有记下调用 |
+| R6-03 | 中 | 嵌入与重排的回复缺有效的输出词元数时记成 NULL | 成立：第 3 条“嵌入与重排没有输出词元” | 解析成对象的嵌入与重排回复，没给出有效的 `completion_tokens`（没有、null、不是计数、只报费用、没有 usage）就记 0，不看输入词元读不读得出；给出有效计数的照记。用例六种 |
+| R6-04 | 低 | UTF-8 正例缺双字节字符 | 成立 | 加上 `é` |
+
+第 6 轮的变异：第 8 批 4 个（`89a61f6`，同第 7 批的命令），抓到 3 个；“取到结果后不查截止”没有抓到：替身收请求也改在线程里以后，用例拖慢的是收请求的线程，超时由作答前的检查给出，测的不是这条路。`76988e4` 改为只拖慢第二个线程（作答的），并核对正好启动了两个线程；单独重跑这个变异，抓到。`reports/runtime/t029-1-mutants/batch8/mutants.log` SHA-256 `8323a4ac6672c51e6daf457b933096f89d071d5618d49dbacb2680900258b7c9`；`batch8b/mutants.log` SHA-256 `7452513f66269cd166acb3ec9303024b63cb7e9f092581d849e3abf175d10646`。
+
+回归（`89a61f6`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py tests/security/test_outbound.py` 退出码 0，327 个通过；`reports/runtime/t029-1-mutants/trio-89a61f6.out` SHA-256 `062b4a6b3cda1d54b900938fb7c3103d673b635a3435c6c3d225a9503bc1fefb`。
+
+高、中级条数：各轮 8、4、6、3、3、3。第 4、5、6 轮都是 3，连续两轮没有减少，按收敛检查停审，对第 6 轮之后的修复（`4d09c6a` 之后）做收口复核。
