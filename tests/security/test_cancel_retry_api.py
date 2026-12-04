@@ -105,6 +105,17 @@ def waiting(saver: Saver) -> list[int]:
     return [int(row[0]) for row in rows]
 
 
+def issue(saver: Saver, scopes: list[str]) -> tuple[str, dict[str, str]]:
+    """An access token of the account's, with these scopes: its id and its Authorization header."""
+    issued = saver.page.post(
+        "/api/v1/tokens",
+        json={"name": "agent", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
+        headers=writes(saver.csrf),
+    )
+    assert issued.status_code == 201, issued.text
+    return issued.json()["info"]["id"], bearer(issued.json()["token"])
+
+
 class Background(threading.Thread):
     """A call in a thread of its own, whose exception the test sees when it joins."""
 
@@ -127,6 +138,17 @@ class Background(threading.Thread):
         if self.error is not None:
             raise self.error
         return self.result
+
+
+def behind(saver: Saver, holder: Any, call: Callable[[], Any]) -> Background:
+    """The call, started in a thread of its own, once it waits on a lock the holder's connection has."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    asked = Background(call)
+    deadline = time.monotonic() + 10
+    while not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "the request never waited"
+        time.sleep(0.05)
+    return asked
 
 
 # ---------------------------------------------------------------- cancelling a save
@@ -258,6 +280,32 @@ def test_a_failed_save_retried_can_be_cancelled_before_the_worker_takes_it(
     assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")  # cancelled: not failed
 
 
+@pytest.mark.parametrize("ended", ["completed", "failed"])
+def test_another_job_of_an_ended_save_does_not_make_it_cancellable(
+    saver: Saver, run_jobs: Callable[[], None], engine: Any, ended: str
+) -> None:
+    """Only the save's first job, queued again after a failure, makes an ended save one in progress (as getIngestion
+    shows it): another job of the save, queued, does not."""
+    receipt = saver.save(REPO)
+    if ended == "completed":
+        run_jobs()
+    else:
+        fail_for_good(engine, saver, receipt["job_id"])
+    other = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            "INSERT INTO jobs(id, workspace_id, ingestion_id, type, payload, dedupe_key, state)"
+            " VALUES (%s, %s, %s, 'ingest', '{}', %s, 'queued')",
+            (other, saver.account.workspace_id, receipt["ingestion_id"], f"another:{other}"),
+        )
+    shown = saver.status(receipt["ingestion_id"])["status"]
+    assert shown == ended
+    assert code(cancel(saver, receipt["ingestion_id"])) == (409, "invalid_state")
+    assert saver.status(receipt["ingestion_id"])["status"] == shown
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", other) == [("queued",)]
+    assert job(saver, receipt["job_id"])["state"] == ("succeeded" if ended == "completed" else "failed")
+
+
 def test_a_cancel_keeps_each_item_s_result_already_committed(saver: Saver) -> None:
     """Only the items with work left are cancelled: one whose data could not be made into a resource (ITEM_FAILED)
     keeps its state and code, as a staged pipeline (M2) may commit it before the rest; one failed with its job, waiting
@@ -309,39 +357,82 @@ def test_a_retried_job_an_administrator_cancelled_is_cancelled_already(saver: Sa
     assert cancel(saver, receipt["ingestion_id"]).status_code == 200
 
 
+@pytest.mark.parametrize("who", ["session", "token"])
 @pytest.mark.parametrize("what", ["cancel", "retry"])
-def test_a_session_signed_out_while_its_request_waited_for_a_lock_writes_nothing(
-    saver: Saver, engine: Any, what: str
+def test_a_session_or_token_revoked_while_its_request_waited_for_a_lock_writes_nothing(
+    saver: Saver, engine: Any, what: str, who: str
 ) -> None:
-    """The request waits on the save's row (cancel) or the job's (retry), held by someone else; the session is revoked
-    meanwhile: once the lock is let go the request is refused 401 and nothing changes."""
+    """The request waits on the save's row (cancel) or the job's (retry), held by someone else; its browser session,
+    or its access token, is revoked meanwhile: once the lock is let go the request is refused 401, nothing changed."""
     receipt = saver.save(REPO)
     if what == "retry":
         fail_for_good(engine, saver, receipt["job_id"])
+    token_id, headers = issue(saver, ["ingest:write"]) if who == "token" else ("", None)
     held = ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", receipt["ingestion_id"])
     if what == "retry":
         held = ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", receipt["job_id"])
     with saver.db.admin() as holder:
         holder.autocommit = False
         holder.execute(held[0], (held[1],))
-        holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
-        asked = Background(
-            lambda: (cancel if what == "cancel" else retry)(
-                saver, receipt["ingestion_id"] if what == "cancel" else receipt["job_id"]
-            )
+        asked = behind(
+            saver,
+            holder,
+            lambda: (
+                cancel(saver, receipt["ingestion_id"], headers)
+                if what == "cancel"
+                else retry(saver, receipt["job_id"], headers)
+            ),
         )
-        deadline = time.monotonic() + 10
-        while not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
-            assert time.monotonic() < deadline, "the request never waited"
-            time.sleep(0.05)
         with saver.db.admin() as su:
-            su.execute("UPDATE sessions SET revoked_at = now() WHERE user_id = %s", (saver.account.user_id,))
+            if who == "token":
+                su.execute("UPDATE api_tokens SET revoked_at = now() WHERE id = %s", (token_id,))
+            else:
+                su.execute("UPDATE sessions SET revoked_at = now() WHERE user_id = %s", (saver.account.user_id,))
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
     assert job(saver_again(saver), receipt["job_id"])["state"] == ("queued" if what == "cancel" else "failed")
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
         ("accepted" if what == "cancel" else "failed",)
     ]
+
+
+@pytest.mark.parametrize("what", ["cancel", "retry"])
+def test_a_job_s_time_never_goes_back_when_its_request_waited_for_a_lock(saver: Saver, engine: Any, what: str) -> None:
+    """The request begins, then waits on a lock; meanwhile the worker takes the job (cancel), or fails it for good
+    (retry), at its own time. The request's change, written after, is dated after that, not at its own start."""
+    receipt = saver.save(REPO)
+    if what == "retry":
+        assert jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST]) is not None
+    held = ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", receipt["ingestion_id"])
+    if what == "retry":
+        held = ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", receipt["job_id"])
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute(held[0], (held[1],))
+        asked = behind(
+            saver,
+            holder,
+            lambda: cancel(saver, receipt["ingestion_id"]) if what == "cancel" else retry(saver, receipt["job_id"]),
+        )
+        time.sleep(0.05)  # the request's transaction began some time before the worker's change
+        if what == "cancel":
+            assert jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST]) is not None
+            ((before,),) = saver.rows("SELECT updated_at FROM jobs WHERE id = %s", receipt["job_id"])
+        else:
+            (before,) = holder.execute(  # type: ignore[misc]
+                "UPDATE jobs SET state = 'failed', lease_token = NULL, lease_expires_at = NULL,"
+                " error_code = 'handler_error', updated_at = clock_timestamp() WHERE id = %s RETURNING updated_at",
+                (receipt["job_id"],),
+            ).fetchone()
+        holder.commit()
+    assert asked.finish().status_code == (200 if what == "cancel" else 202)
+    after = job(saver, receipt["job_id"])
+    assert after["state"] == ("cancelled" if what == "cancel" else "queued")
+    ((written,),) = saver.rows("SELECT updated_at FROM jobs WHERE id = %s", receipt["job_id"])
+    assert written >= before, (written, before)
+    if what == "cancel":
+        ((saved,),) = saver.rows("SELECT updated_at FROM ingestions WHERE id = %s", receipt["ingestion_id"])
+        assert saved >= before, (saved, before)
 
 
 def saver_again(saver: Saver) -> Saver:
@@ -493,20 +584,35 @@ def test_another_workspace_s_save_and_job_are_not_found(
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("failed",)]
 
 
+@pytest.mark.parametrize("operation", ["cancelIngestion", "retryJob", "getJob"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "{01234567-89ab-cdef-0123-456789abcdef}",
+        "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+        "not-a-job",
+    ],
+)
+def test_an_id_in_the_path_is_a_hyphenated_uuid(saver: Saver, operation: str, value: str) -> None:
+    """The path's id is the contract's (format uuid, hyphenated): anything else is refused 422 before any lookup; a
+    hyphenated one in capitals is a uuid, here of nothing (404)."""
+    send = {
+        "cancelIngestion": lambda ident: saver.page.post(f"{PATH}/{ident}/cancel", headers=writes(saver.csrf)),
+        "retryJob": lambda ident: saver.page.post(f"{JOBS}/{ident}/retry", headers=writes(saver.csrf)),
+        "getJob": lambda ident: saver.page.get(f"{JOBS}/{ident}"),
+    }[operation]
+    refused = send(value)
+    assert code(refused) == (422, "invalid_request")
+    saver.contract.check(operation, refused)
+    assert code(send("01234567-89AB-CDEF-0123-456789ABCDEF")) == (404, "not_found")
+
+
 def test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read(
     saver: Saver, live_app: FastAPI, engine: Any
 ) -> None:
-    def token(scopes: list[str]) -> dict[str, str]:
-        issued = saver.page.post(
-            "/api/v1/tokens",
-            json={"name": "agent", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
-            headers=writes(saver.csrf),
-        )
-        assert issued.status_code == 201, issued.text
-        return bearer(issued.json()["token"])
-
     agent = TestClient(live_app)
-    reader, writer = token(["jobs:read"]), token(["ingest:write"])
+    (_, reader), (_, writer) = issue(saver, ["jobs:read"]), issue(saver, ["ingest:write"])
     failed = saver.save("https://e.org/failed")
     fail_for_good(engine, saver, failed["job_id"])
     waiting_save = saver.save(REPO)

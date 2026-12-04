@@ -31,10 +31,10 @@ READ_JOB = text(
 )  # the stage as admin_jobs gives it
 LOCK_JOB = text("SELECT type, state, attempt FROM jobs WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 REQUEUE = text(
-    """UPDATE jobs SET state = 'queued', max_attempts = LEAST(attempt + :round, :most), next_run_at = now(),
-                      lease_token = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = now()
+    """UPDATE jobs SET state = 'queued', max_attempts = LEAST(attempt + :round, :most), next_run_at = clock_timestamp(),
+                      lease_token = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = clock_timestamp()
        WHERE workspace_id = :ws AND id = :id"""
-)
+)  # on the clock, after the lock: the worker's failure, written while this waited, is not dated after it
 
 
 @router.get(PATH, operation_id="getJob")

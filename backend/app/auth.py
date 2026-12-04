@@ -220,14 +220,22 @@ def authenticated_transaction(rule: Policy) -> Callable[[Request], Iterator[Auth
 SESSION_STILL_VALID = text(
     "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = :id AND revoked_at IS NULL AND expires_at > clock_timestamp())"
 )
+TOKEN_STILL_VALID = text(
+    "SELECT EXISTS (SELECT 1 FROM api_tokens WHERE id = :id AND revoked_at IS NULL AND expires_at > clock_timestamp())"
+)
 
 
 def still_signed_in(conn: Connection, principal: Principal) -> None:
-    """For a request that waited on a lock after it was authenticated: 401 if its session was revoked meanwhile, or
-    ran out (on the clock, not the transaction's start). A writer that waited checks this before it writes."""
-    if principal.session_id is None:
+    """For a request that waited on a lock after it was authenticated: 401 if its session, or its access token, was
+    revoked meanwhile, or ran out (on the clock, not the transaction's start). A writer that waited checks this before
+    it writes."""
+    if principal.session_id is not None:
+        still = conn.execute(SESSION_STILL_VALID, {"id": principal.session_id}).scalar_one()
+    elif principal.token_id is not None:
+        still = conn.execute(TOKEN_STILL_VALID, {"id": principal.token_id}).scalar_one()
+    else:
         return
-    if not conn.execute(SESSION_STILL_VALID, {"id": principal.session_id}).scalar_one():
+    if not still:
         raise unauthenticated()
 
 
