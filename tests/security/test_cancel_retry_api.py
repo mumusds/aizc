@@ -294,6 +294,60 @@ def test_a_job_an_administrator_cancelled_is_cancelled_already(saver: Saver) -> 
     assert cancel(saver, receipt["ingestion_id"]).status_code == 200
 
 
+def test_a_retried_job_an_administrator_cancelled_is_cancelled_already(saver: Saver, engine: Any) -> None:
+    """The save failed, its job was retried, then cancelled by an administrator: getIngestion shows it cancelled, and
+    a cancel says so too (200), though the save's own row still says failed."""
+    receipt = saver.save(REPO)
+    fail_for_good(engine, saver, receipt["job_id"])
+    assert retry(saver, receipt["job_id"]).status_code == 202
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+        su.execute("SELECT * FROM admin_job_action(%s, 'cancel')", (receipt["job_id"],))
+    assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+
+
+@pytest.mark.parametrize("what", ["cancel", "retry"])
+def test_a_session_signed_out_while_its_request_waited_for_a_lock_writes_nothing(
+    saver: Saver, engine: Any, what: str
+) -> None:
+    """The request waits on the save's row (cancel) or the job's (retry), held by someone else; the session is revoked
+    meanwhile: once the lock is let go the request is refused 401 and nothing changes."""
+    receipt = saver.save(REPO)
+    if what == "retry":
+        fail_for_good(engine, saver, receipt["job_id"])
+    held = ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", receipt["ingestion_id"])
+    if what == "retry":
+        held = ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", receipt["job_id"])
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute(held[0], (held[1],))
+        holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])  # type: ignore[index]
+        asked = Background(
+            lambda: (cancel if what == "cancel" else retry)(
+                saver, receipt["ingestion_id"] if what == "cancel" else receipt["job_id"]
+            )
+        )
+        deadline = time.monotonic() + 10
+        while not any(holder_pid in blockers(saver, pid) for pid in waiting(saver)):
+            assert time.monotonic() < deadline, "the request never waited"
+            time.sleep(0.05)
+        with saver.db.admin() as su:
+            su.execute("UPDATE sessions SET revoked_at = now() WHERE user_id = %s", (saver.account.user_id,))
+        holder.commit()
+    assert code(asked.finish()) == (401, "unauthenticated")
+    assert job(saver_again(saver), receipt["job_id"])["state"] == ("queued" if what == "cancel" else "failed")
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
+        ("accepted" if what == "cancel" else "failed",)
+    ]
+
+
+def saver_again(saver: Saver) -> Saver:
+    """The same account signed in again on a page of its own."""
+    page = TestClient(saver.page.app, base_url=str(saver.page.base_url), headers=dict(saver.page.headers))
+    return Saver(page, sign_in(page, saver.account), saver.account, saver.db, saver.contract)
+
+
 # ---------------------------------------------------------------- retrying a failed save job
 
 
