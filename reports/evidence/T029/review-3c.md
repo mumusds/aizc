@@ -127,3 +127,30 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 测试（`8ba15c8`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，326 个通过。
 
 高、中级条数：3（第 2 轮 4，第 1 轮 6）。
+
+## 第 4 轮
+
+- 审核的提交：`b2d1b05...8bab6b2`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T221012Z-r4.D5ePP6/review.json`，SHA-256 `58bfd4f7f12c2e7f874bdb0136acb5a2773d190ad5069542b33c40c784856493`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`3fcf789`） |
+|---|---|---|---|---|
+| R4-01 | 高 | 交给 UTS #46 的是 `urlsplit` 的 `hostname`，已经被 `str.lower` 转过小写：连字符前的大写 Σ 变成词尾 ς，`ΟΣ-model.test` 被映射成 `xn---model-h0ey.test`，浏览器到的是 `xn---model-h0e6a.test` | 成立：在本机复现，`plain_http_url` 收下这个地址 | 从 `netloc` 取写下时的主机名（用户信息已被拒绝，端口之前的部分就是主机名）再映射；IP 字面量不变。IDN 用例参数化为两种：`faß.test` 与 `ΟΣ-model.test`；证书对两种写法都有效、两种写法都解析到同一地址，只查询浏览器的那个，`Host` 也是它 |
+| R4-02 | 中 | 调用方或 `sending` 给的 `Host` 头原样进入请求，TLS 核对的是条目的名字，HTTP 却可以指向另一个虚拟主机，凭据随之送到那里 | 成立（`egress.send` 只给 `Authorization`，`post_json` 两种来源都收） | 构成请求框架与目的地的头归传输层：`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Content-Type` 不论来源、不论大小写，一律 `bad_header`，零次发出。用例加三种：`sending` 给的 `Host`、调用方的 `host`、调用方的 `Content-Length` |
+| R4-03 | 中 | `ssl.create_default_context` 在建连的异常处理之外、http 调用也会执行；信任文件读不出时异常落进 `send` 的 `BaseException` 分支，零次发出的运行被记为 unknown/interrupted、费用未知，还占着当日预留 | 成立（只有测试传 `trust`） | 只在 https 调用建上下文；加载失败是 `Unavailable("connection_failed", sent=False)`，运行 failed、费用 0。用例：缺失与损坏的信任文件各一次，零次发出，两条运行都是 failed/connection_failed、`actual_cost` 为 0；http 调用带着缺失的信任文件照常发出 |
+
+跟进意见（`links.openable` 同样把小写后的 `hostname` 交给 `_host`，收藏的链接可能因此打开另一个域名）不在本小片：它属于收藏链接（T001），记进 README 的后续事项，单独修。
+
+变异（`spec5.json`，5 个，在 `3fcf789` 上跑）全部被抓到：
+- 映射小写后的 `hostname`；
+- 放过 `Host`；
+- 放过 `Content-Length`；
+- 加载失败的异常不转换；
+- http 调用也加载信任文件。
+
+日志 `reports/runtime/t029-3c-mutants/batch5/mutants.log`，SHA-256 `7290131985291bd0382611449eba8441d268109d46827d0a2d6dd5217f88c428`。
+
+测试（`3fcf789`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，332 个通过。
+
+高、中级条数：3（第 3 轮 3，第 2 轮 4）。第 4 轮没有减少；第 5 轮也不减少就停审，做收口复核。
