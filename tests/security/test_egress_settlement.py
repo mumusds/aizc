@@ -210,6 +210,7 @@ class Probing(Fake):
         super().__init__()
         self.live_db, self.workspace = live_db, workspace
         self.settings_free: list[tuple[str, bool]] = []
+        self.taken_in: list[threading.Thread] = []
 
     def _probe(self, phase: str) -> None:
         with psycopg.connect(self.live_db.admin_url) as other:
@@ -223,6 +224,11 @@ class Probing(Fake):
         self._probe("receive")
         return super().receive(*args)
 
+    def take(self, request: Any) -> Any:
+        self._probe("take")
+        self.taken_in.append(threading.current_thread())
+        return super().take(request)
+
     def answer(self, request: Any) -> Any:
         self._probe("answer")
         return super().answer(request)
@@ -232,15 +238,17 @@ def test_the_fake_takes_the_request_under_the_last_decisions_locks_and_answers_a
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
 ) -> None:  # fmt: skip
-    """As a real request is written while the last decision's locks are held, so the fake takes it then: switching
-    the workspace off meanwhile waits until it has the request. As a real reply is read once they are let go, so the
-    fake answers then: however long it takes, nothing waits for it."""
+    """As a real request is written while the last decision's locks are held, so the fake receives it then, and the
+    egress takes it then, in the calling thread: switching the workspace off meanwhile waits until it has the request.
+    As a real reply is read once they are let go, so the fake answers then: however long it takes, nothing waits for
+    it."""
     account = make_account()
     settings(live_db, account)
     fake = Probing(live_db, account.workspace_id)
     entry = add_entry(live_db, account, "remote", "")
     send(engine, live_config, made(account, entry), fake=fake)
-    assert fake.settings_free == [("receive", False), ("answer", True)]
+    assert fake.settings_free == [("receive", False), ("take", False), ("answer", True)]
+    assert fake.taken_in == [threading.current_thread()]
     with psycopg.connect(live_db.admin_url) as other:  # positive control: once the call is over, the row is free
         other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,))
 
@@ -291,33 +299,28 @@ def test_a_fake_that_does_not_answer_ends_the_call_at_its_deadline(
 
 
 class BlockedTaker(Fake):
-    """A fake that, taking a request, waits until the test lets it go, then takes it as a fake does."""
+    """A fake that, receiving a request, waits until the test lets it go."""
 
     def __init__(self) -> None:
         super().__init__()
         self.let_go, self.returned = threading.Event(), threading.Event()
-        self.outcome: list[str] = []
 
     def receive(self, *args: Any) -> Any:
         try:
             self.let_go.wait(10)
-            taken = super().receive(*args)
-            self.outcome.append("taken")
-            return taken
-        except outbound.Unavailable as exc:
-            self.outcome.append(exc.reason)
-            raise
+            return super().receive(*args)
         finally:
             self.returned.set()
 
 
-def test_a_fake_still_taking_the_request_at_the_deadline_lets_the_locks_go_and_takes_nothing(
+def test_a_fake_still_receiving_the_request_at_the_deadline_lets_the_locks_go_and_takes_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
 ) -> None:  # fmt: skip
-    """As outbound's timer ends a request still being written at the deadline: the call ends then (timed_out; the run
-    unknown, as the request was being written), the last decision's locks go with it, so the workspace's settings can
-    be changed while the fake is still taking the request, and a fake that gets to it afterwards does not take it."""
+    """As outbound's timer ends a request still being written at the deadline, the call ends then (timed_out) and the
+    last decision's locks go with it: the workspace's settings can be changed while the fake is still receiving the
+    request. The request is taken only in time, under the locks, so it never is: once the fake gets to it the call is
+    over and nothing is taken. Nothing was written, so the run failed and costs 0 (ADR-036 point 4)."""
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
@@ -327,7 +330,7 @@ def test_a_fake_still_taking_the_request_at_the_deadline_lets_the_locks_go_and_t
         with pytest.raises(Blocked, match="timed_out"):
             send(engine, live_config, made(account, entry), timeout=1, fake=blocked_taker)
         assert time.monotonic() - started < 3
-        assert not blocked_taker.returned.is_set()  # still taking it
+        assert not blocked_taker.returned.is_set()  # still receiving it
         with psycopg.connect(live_db.admin_url) as other:  # the locks were let go: NOWAIT gets the row
             other.execute(
                 "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,)
@@ -335,21 +338,30 @@ def test_a_fake_still_taking_the_request_at_the_deadline_lets_the_locks_go_and_t
     finally:
         blocked_taker.let_go.set()
     assert blocked_taker.returned.wait(5)
-    assert blocked_taker.outcome == ["timed_out"]
+    time.sleep(0.2)  # what the fake's thread does once it has received the request
     assert blocked_taker.calls == []
-    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+    assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
+    assert settled(live_db, account) == ("failed", Decimal(0), None, None)
 
 
+@pytest.mark.parametrize(
+    ("model", "state", "outcome"),
+    [
+        ("fake-m", "unknown", {"error": "timed_out"}),
+        ("fake-down", "failed", {"error": "http_status", "status": 503}),  # its status kept, as outbound keeps it
+    ],
+)
 def test_a_fake_result_that_comes_as_the_deadline_passes_is_not_taken(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch, model: str, state: str, outcome: dict[str, Any],
 ) -> None:  # fmt: skip
     """Starting the thread that waits for the fake's answer takes the rest of the call's time (it is slowed down
-    here): the answer is ready at once, but only after the deadline, so it is not taken; the run is unknown. The fake
-    hop starts two threads, the one taking the request, then the one answering it; only the second is slowed."""
+    here): the answer is ready at once, but only after the deadline, so its body is not taken; the run is unknown,
+    unless the reply's status says the model answered no. The fake hop starts two threads, the one receiving the
+    request, then the one answering it; only the second is slowed."""
     account = make_account()
     settings(live_db, account)
-    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    entry = add_entry(live_db, account, "remote", "", model=model, prices=PRICES)
     fake = Fake()
     fake.reply_for("summarize", "late")
     deadline: list[float] = []
@@ -364,13 +376,14 @@ def test_a_fake_result_that_comes_as_the_deadline_passes_is_not_taken(
 
     monkeypatch.setattr(threading.Thread, "start", slow_start)
     deadline.append(time.monotonic() + 1)
-    with pytest.raises(Blocked, match="timed_out"):
+    with pytest.raises(Blocked, match=str(outcome["error"])):
         send(engine, live_config, made(account, entry), timeout=1, fake=fake)
     monkeypatch.undo()
     assert started == ["fake", "fake"]
     assert fake.calls == [(entry, "summarize")]
-    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
-    send(engine, live_config, made(account, entry), fake=fake)  # positive control: the same call, in time
+    assert runs(live_db, account)[-1] == (state, outcome)
+    if model == "fake-m":
+        send(engine, live_config, made(account, entry), fake=fake)  # positive control: the same call, in time
 
 
 def test_a_fake_reply_is_taken_as_one_from_the_network(

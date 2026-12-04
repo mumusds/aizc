@@ -4,9 +4,10 @@ Only test code makes one and hands it to the egress (`egress.send(..., fake=...)
 `techvault` command, the API and worker processes) makes one or has a setting that would. An entry is the fake's when
 its provider_type is `fake`; without a registered fake the egress refuses it (`fake_unavailable`). The egress makes
 every decision for it as for any entry (switches, policy, prices, the run it records) and its last decision too. The
-fake then takes the request (`receive`) while that decision's locks are held, where a real request is written, and
-answers it (`answer`) once they are let go, where a real reply is read, in place of the network, with no connection
-made.
+fake then receives the request (`receive`) while that decision's locks are held, where a real request is written,
+and answers it (`answer`) once they are let go, where a real reply is read, in place of the network, with no
+connection made. The egress waits for each until the call's deadline only, and takes the request (`take`) itself,
+still under the locks, once it was received in time: a request not taken was not written.
 
 It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
 as many output tokens as its reply's; it reports the cost those tokens make at the entry's prices when both are
@@ -21,8 +22,7 @@ order they came. The model name makes the exceptions:
 - `fake-flaky`: 503 the first time an entry is called, then answers;
 - `fake-lost`: the request was written and its reply lost (the run's state is then `unknown`).
 
-It records each call it took (the entry and the purpose), for tests to count: only one taken before the call's
-deadline, as the egress waits for nothing after it.
+It records each call it took (the entry and the purpose), for tests to count.
 """
 
 import hashlib
@@ -30,9 +30,8 @@ import json
 import math
 import re
 import threading
-import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -69,8 +68,8 @@ class Request:
     model: str
     body: Mapping[str, Any]
     prices: adapter.Prices
-    first: bool  # the first call to its entry (fake-flaky)
-    registered: str | None  # the generation reply registered for its purpose, if any
+    first: bool = False  # the first call to its entry (fake-flaky); known once taken
+    registered: str | None = None  # the generation reply registered for its purpose, if any; known once taken
 
 
 class Fake:
@@ -86,26 +85,22 @@ class Fake:
             self._replies[purpose] = content
 
     def receive(
-        self,
-        entry: UUID,
-        purpose: str,
-        role: str,
-        model: str,
-        body: Mapping[str, Any],
-        prices: adapter.Prices,
-        end: float,
+        self, entry: UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
     ) -> Request:
-        """Takes a request the egress writes to a fake entry, under the last decision's locks, if it comes before
-        `end`, the call's deadline (time.monotonic): after it the egress no longer waits and has let the locks go, so
-        the request is not taken (raises Unavailable, `timed_out`)."""
-        with self._lock:  # the egress waits for this in another thread, until the deadline only (egress._by_deadline)
-            if time.monotonic() >= end:
-                raise outbound.Unavailable("timed_out", sent=True)
-            self.calls.append((entry, purpose))
-            first = entry not in self._answered
-            self._answered.add(entry)
-            registered = self._replies.get(purpose)
-        return Request(entry, purpose, role, model, body, prices, first, registered)
+        """Receives a request the egress writes to a fake entry, under the last decision's locks: the part of writing
+        it a test may slow down or hold up (the egress waits for it until the call's deadline only). It is not taken
+        yet (`take`)."""
+        return Request(entry, purpose, role, model, body, prices)
+
+    def take(self, request: Request) -> Request:
+        """Takes a request received in time: the egress calls this itself, still under the last decision's locks, so
+        a request is taken while they are held or not at all. Records the call."""
+        with self._lock:
+            self.calls.append((request.entry, request.purpose))
+            first = request.entry not in self._answered
+            self._answered.add(request.entry)
+            registered = self._replies.get(request.purpose)
+        return replace(request, first=first, registered=registered)
 
     def answer(self, request: Request) -> outbound.Reply:
         """The reply to a request taken, read once the locks are let go; raises Unavailable for `fake-lost`."""

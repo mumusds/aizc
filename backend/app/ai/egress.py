@@ -436,11 +436,11 @@ def _finish(
             )
 
 
-def _by_deadline(work: Callable[[], Any], end: float) -> Any:
+def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
     """What `work` gives, done in a thread of its own and waited for until the call's deadline and no longer, as
     outbound's timer ends a request being written or a reply being read: work still going on then is left to finish
-    on its own, and the call ends `timed_out` with the request written (`unknown`). So does a result that comes as the
-    deadline passes, as outbound takes nothing read after it."""
+    on its own, and the call ends `timed_out`, the request `written` or not. So does a result that comes as the
+    deadline passes, as outbound takes nothing read after it; a reply's status is kept, as outbound keeps it."""
     done: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def doing() -> None:
@@ -450,15 +450,16 @@ def _by_deadline(work: Callable[[], Any], end: float) -> Any:
             done.put((False, exc))
 
     if time.monotonic() >= end:
-        raise outbound.Unavailable("timed_out", sent=True)
+        raise outbound.Unavailable("timed_out", sent=written)
     threading.Thread(target=doing, name="fake", daemon=True).start()
     try:
         # what is left from now: starting the thread took time too
         finished, got = done.get(timeout=max(0.0, end - time.monotonic()))
     except queue.Empty:
-        raise outbound.Unavailable("timed_out", sent=True) from None
+        raise outbound.Unavailable("timed_out", sent=written) from None
     if time.monotonic() >= end:
-        raise outbound.Unavailable("timed_out", sent=True)
+        status = got.status if finished and isinstance(got, outbound.Reply) else None
+        raise outbound.Unavailable("timed_out", sent=written, status=status)
     if not finished:
         raise got
     return got
@@ -481,15 +482,19 @@ def _fake_hop(
     with sending(end):
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
-        # where a request is written: under the last decision's locks, which a fake still taking it at the deadline
-        # does not keep, as it is no longer waited for; nor does it take the request after that (Fake.receive)
-        taken: FakeRequest = _by_deadline(
+        # Where a request is written: under the last decision's locks. The fake's receiving it is waited for until
+        # the deadline only, so a fake still at it then does not keep the locks; the request is taken here, before
+        # they go, once it was received in time, so a request is taken under them or not at all, and one not taken
+        # was not written.
+        received: FakeRequest = _by_deadline(
             lambda: fake.receive(
-                call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices, end
+                call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
             ),
             end,
+            written=False,
         )
-    reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end)  # where a reply is read: the locks let go
+        taken = fake.take(received)
+    reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end, written=True)  # the locks let go
     # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_by_deadline),
     # nor larger than the last hop takes
     if len(reply.body) > outbound.MAX_REPLY:
