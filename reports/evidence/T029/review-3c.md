@@ -193,3 +193,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 测试（`eea0652`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，339 个通过。
 
 收口复核没通过，按审核规则只再复核修复差异，至多 5 次。
+
+## 收口复核之后的再次复核（第 1 次）
+
+- 审核的提交：`5e27040...a14f67f`，只审 C-01 的修复差异（effort xhigh）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T224215Z-rclosing.UHlNou/review.json`，SHA-256 `13dbcb6bb2994df59f080f4d54fb732e1fb186c47a4902259798af508194a38d`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`c264c1b`） |
+|---|---|---|---|---|
+| C-01（续） | 中 | 逐项复制仍依赖 `.items()`：有的多值映射的 `.items()` 本身就把同名项合并成一个值（httpx 的 `Headers` 给出 `('authorization', 'a, b')`），查重看不见 | 成立：本机用 httpx 的 `Headers` 复现 | 收紧输入约定：`post_json` 的 `headers` 与 `sending` 给的头只收普通 `dict`（每个键只有一个），别的映射一律 `bad_header`、零次发出；类型标注同步改为 `dict[str, str]`。用例：httpx 的 `Headers` 分别由两方给出，都 `bad_header`、零次发出；上一次的 `Repeated` 用例照旧 |
+
+变异（`spec8.json`，2 个，在 `c264c1b` 上跑）全部被抓到：收任何映射；按 `Mapping` 判断。日志 `reports/runtime/t029-3c-mutants/batch8/mutants.log`，SHA-256 `c0912cce265512337cd090bf11f7a19ecb659d0e92916995e56e0e3649bc6a3a`。
+
+测试（`c264c1b`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，341 个通过。
