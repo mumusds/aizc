@@ -227,7 +227,6 @@ def test_a_host_entry_must_match_the_instance_configuration_exactly(
         (REMOTE | {"name": "nul\u0000name"}, ["name"]),
         (REMOTE | {"model_name": "model\u0000"}, ["model_name"]),
         (REMOTE | {"connector_id": str(uuid.uuid4())}, ["connector_id"]),
-        (REMOTE | {"api_key": "sk-synthetic-not-stored"}, ["api_key"]),
         (REMOTE | {"location": "connector"}, ["base_url", "connector_id"]),
         (REMOTE | {"location": "connector", "base_url": "", "role": "embedding"}, ["role", "connector_id"]),
         (REMOTE | {"id": str(uuid.uuid4())}, ["id"]),
@@ -1213,7 +1212,7 @@ def test_an_api_key_that_cannot_go_into_an_authorization_header_is_refused(
 ) -> None:
     """ADR-036: visible ASCII only, a final line feed included. The request model itself refuses it: with another
     field wrong in the same entry, only the bad key adds its own field to the model's errors (a well-formed key does
-    not), so this holds before T029 lets keys be saved (re-check R2)."""
+    not), so a 422 for the key comes before the 503 an instance without a secret_key answers (re-check R2)."""
     page, csrf = signed_in(ai_app, make_account())
     assert refused(put(page, csrf, settings([REMOTE | {"api_key": key}])), contract) == ["body.providers.0.api_key"]
     unnamed = REMOTE | {"name": ""}
