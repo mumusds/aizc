@@ -34,6 +34,7 @@ from app.main import create_app
 
 MASTER = bytes(range(32))
 KEY, OTHER = "sk-synthetic-key-1", "sk-synthetic-key-2"
+LEGACY = "http://llm.example.com/v1?legacy=1"  # http, and with a query the settings do not take
 
 
 @pytest.fixture
@@ -178,6 +179,23 @@ def test_a_key_goes_only_to_an_https_address(
     assert entry["api_key_configured"] is False
 
 
+def test_a_keyed_entry_kept_as_stored_for_an_address_no_longer_taken_does_not_stop_a_save(
+    keyed_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R2-02: a key on an http address the settings no longer take (a row written around the API). The entry can only
+    be sent back as it is, switched off and api_key null (ADR-030 point 2, ADR-036 point 2), and is never sent to
+    (bad_url): the save goes through, the key kept."""
+    account = make_account()
+    page, csrf = signed_in(keyed_app, account)
+    (keyed,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET base_url = %s WHERE id = %s", (LEGACY, keyed["id"]))
+    (shown,) = contract.check("getAISettings", page.get(AI))["providers"]
+    (kept,) = saved(page, csrf, contract, as_written(shown, enabled=False))
+    assert (kept["id"], kept["api_key_configured"], kept["enabled"]) == (keyed["id"], True, False)
+    assert stored(live_db, keyed["id"])[0] is not None
+
+
 @pytest.mark.parametrize("location", ["host", "connector"])
 def test_only_a_remote_entry_takes_a_key(
     location: str, keyed_app: FastAPI, make_account: Callable[..., Account], contract: Contract
@@ -192,7 +210,7 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
     live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract,
     caplog: pytest.LogCaptureFixture,
 ) -> None:  # fmt: skip
-    """ADR-036 point 1: 503 encryption_unavailable once the request passes every 422 rule; the stored settings stay.
+    """ADR-036 point 1: 503 encryption_unavailable, before any 422 rule is judged (R2-03); the stored settings stay.
     Deleting a key needs no secret_key."""
     app = create_app(live_config)
     try:
@@ -209,8 +227,8 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
         assert body["error"]["code"] == "encryption_unavailable" and body["error"]["retryable"] is False
         assert page.get(AI).json() == before
         assert KEY not in response.text and KEY not in caplog.text
-        response = put(page, csrf, settings([as_written(entry, name="", api_key=KEY)]))
-        assert refused(response, contract) == ["body.providers.0.name"]  # a 422 comes first
+        response = put(page, csrf, settings([as_written(entry, location="host", api_key=KEY)]))
+        assert refused(response, contract, 503) == []  # not the 422 a host entry with a key meets with one
         (deleted,) = saved(page, csrf, contract, as_written(entry, api_key=""))
         assert deleted["api_key_configured"] is False
     finally:
@@ -248,6 +266,25 @@ def test_a_retried_save_keeps_ids_keys_and_versions(
     shown = {e["id"]: (e["api_key_configured"], e["version"]) for e in again}
     assert shown == {e["id"]: (e["api_key_configured"], e["version"]) for e in first}
     assert stored(live_db, with_key["id"])[0] == sealed
+
+
+def test_a_retried_save_maps_its_entries_as_the_first_did_after_the_clock_went_back(
+    keyed_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R2-01: a keyed entry stored with a time the clock has gone back past. Two entries the same as it, without ids,
+    one leaving the key out and one deleting it (""): the first keeps the stored key, the second is added, and added
+    after it, so the save sent again maps them the same way and no key is deleted."""
+    account = make_account()
+    page, csrf = signed_in(keyed_app, account)
+    (keyed,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET created_at = now() + interval '1 day' WHERE id = %s", (keyed["id"],))
+    sent = [REMOTE, REMOTE | {"api_key": ""}]
+    first = saved(page, csrf, contract, *sent)
+    shown = [(e["id"], e["api_key_configured"], e["version"]) for e in first]
+    assert shown[0] == (keyed["id"], True, keyed["version"]) and not shown[1][1]
+    assert [(e["id"], e["api_key_configured"], e["version"]) for e in saved(page, csrf, contract, *sent)] == shown
+    assert stored(live_db, keyed["id"])[0] is not None
 
 
 def test_a_retried_save_matches_keyed_entries_by_their_key(
@@ -340,14 +377,15 @@ def test_without_a_secret_key_a_retried_keyed_entry_a_slot_names_is_refused_with
     keyed_app: FastAPI, live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase,
     contract: Contract,
 ) -> None:  # fmt: skip
-    """R1-03: saved with a secret_key and routed to; then, on an instance without one, the same entry sent again
-    without its id and with its key, the slot still naming it: 503, not a routing 422, and nothing changes. Deleting
-    the key there ("") is saved."""
+    """R1-03, R2-03: two entries the same but for their keys, saved with a secret_key, the slot naming the second;
+    then, on an instance without one, only the second sent again without its id and with its key, the slot still
+    naming it: 503, not a routing 422 from taking it for the first, and nothing changes. Deleting the key there ("")
+    is saved."""
     account = make_account()
     page, csrf = signed_in(keyed_app, account)
-    (entry,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
+    other, entry = saved(page, csrf, contract, REMOTE | {"api_key": OTHER}, REMOTE | {"api_key": KEY})
     routing = {**NO_ROUTING, "generation_public": entry["id"]}
-    assert put(page, csrf, settings([as_written(entry)], routing=routing)).status_code == 200
+    assert put(page, csrf, settings([as_written(other), as_written(entry)], routing=routing)).status_code == 200
     sealed = stored(live_db, entry["id"])[0]
     keyless = create_app(live_config)
     try:
@@ -358,40 +396,42 @@ def test_without_a_secret_key_a_retried_keyed_entry_a_slot_names_is_refused_with
         assert response.status_code == 503, response.text
         assert contract.check("setAISettings", response)["error"]["code"] == "encryption_unavailable"
         assert page.get(AI).json() == before and stored(live_db, entry["id"])[0] == sealed
-        response = put(page, csrf, settings([as_written(entry, api_key="")], routing=routing))
+        response = put(page, csrf, settings([as_written(other), as_written(entry, api_key="")], routing=routing))
         assert response.status_code == 200, response.text
-        assert stored(live_db, entry["id"])[0] is None
+        assert stored(live_db, entry["id"])[0] is None and stored(live_db, other["id"])[0] is not None
     finally:
         keyless.state.engine.dispose()
 
 
-@pytest.mark.parametrize("damage", ["ciphertext", "marked"])
+@pytest.mark.parametrize("damage", ["ciphertext", "marked", "missing"])
 def test_entering_the_same_key_again_repairs_a_damaged_ciphertext(
     damage: str, keyed_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     """ADR-036 point 1: the same key (equal key_mac) is sealed again when the stored ciphertext no longer matches its
-    digest, before the last hop has tried it, or the last hop marked it unreadable; the version stays."""
+    digest, before the last hop has tried it, is gone (R2-04), or the last hop marked it unreadable; sent again
+    without its id, the entry is found by its key_mac, and its id and version stay."""
     account = make_account()
     page, csrf = signed_in(keyed_app, account)
     (entry,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
     sealed, _ = stored(live_db, entry["id"])
     assert sealed is not None
     with live_db.admin() as su:
-        if damage == "ciphertext":
-            broken = sealed[:-1] + bytes([sealed[-1] ^ 1])
+        if damage != "marked":
+            broken = sealed[:-1] + bytes([sealed[-1] ^ 1]) if damage == "ciphertext" else None
             su.execute("UPDATE provider_configs SET secret_ciphertext = %s WHERE id = %s", (broken, entry["id"]))
         else:
             su.execute(
                 "UPDATE provider_configs SET capabilities = capabilities || '{\"key_unreadable\": true}' WHERE id = %s",
                 (entry["id"],),
             )
-    (repaired,) = saved(page, csrf, contract, as_written(entry, api_key=KEY))
+    retried = {k: v for k, v in as_written(entry, api_key=KEY).items() if k != "id"}
+    (repaired,) = saved(page, csrf, contract, retried)
     resealed, capabilities = stored(live_db, entry["id"])
     assert resealed is not None and resealed != sealed and opens(account, entry, resealed) == KEY
     assert (
         capabilities["cipher_digest"] == hashlib.sha256(resealed).hexdigest() and "key_unreadable" not in capabilities
     )
-    assert repaired["version"] == entry["version"] and repaired["api_key_configured"]
+    assert (repaired["id"], repaired["version"]) == (entry["id"], entry["version"]) and repaired["api_key_configured"]
 
 
 def test_a_key_never_reaches_a_response_or_a_log(

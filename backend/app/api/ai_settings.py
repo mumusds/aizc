@@ -49,15 +49,16 @@ A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the ins
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
 location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
 address it was entered for, or the entry is not remote. A non-empty key replaces it; "" deletes it. Saving never
-decrypts: a key equal to the
-stored one (their keyed digests, key_mac, equal) keeps its ciphertext, and so the entry's version, unless the stored
-ciphertext is marked unreadable or no longer matches its SHA-256 (cipher_digest): then it is sealed again, which
-repairs it. Only remote entries take a key; one with a key, new or kept, must have an https address, with no exemption
-for an entry kept as stored ("" deletes the key and saves the rest). A retried save matches keyed entries by their
-key_mac, and a new entry is created at its insert, after every entry the save matched against. A request with a
-non-empty key on an instance without a secret_key is refused as a whole (503 encryption_unavailable) once it passes
-every 422 rule, and changes nothing. A key is never returned, logged or put in an error: the response says only
-api_key_configured.
+decrypts: a key equal to the stored one (their keyed digests, key_mac, equal) keeps its ciphertext, and so the entry's
+version, unless the stored ciphertext is missing, marked unreadable or no longer matches its SHA-256 (cipher_digest):
+then it is sealed again, which repairs it. Only remote entries take a key; one with a key, new or kept, must have an
+https address ("" deletes the key and saves the rest). The one exemption is an entry kept as stored under ADR-030
+point 2 because its address is one the settings no longer take: it can only be carried as it is, with api_key null,
+the last hop never sends to its address (bad_url), and so it does not stop a save, one that turns remote calls off
+included (R2-02). A retried save matches keyed entries by their key_mac, and a new entry is created after every entry
+of its workspace, by the clock and in (created_at, id) order alike. A request with a non-empty key on an instance
+without a secret_key is refused as a whole before anything else is checked (503 encryption_unavailable), and changes
+nothing. A key is never returned, logged or put in an error: the response says only api_key_configured.
 """
 
 import hashlib
@@ -228,9 +229,9 @@ def _as_stored(
 ) -> list[schemas.AIProviderWrite]:
     """The entries as they would be stored. One without an id that equals an unclaimed stored entry, as getAISettings
     shows it, in every written field gets that entry's id, the earliest (created_at, id) such entry. Entries with ids
-    claim theirs first, then those with a non-empty key, which also need the stored key to be theirs (key_mac), then
-    those without one (ADR-036 point 2). An address sent back as shown, at the same location, is the stored address
-    (closing check C-01; re-check C2-01, C2-02)."""
+    claim theirs first, then those with a non-empty key, which also need the stored key_mac to be their key's, whether
+    or not its ciphertext is still there (R2-04), then those without one (ADR-036 point 2). An address sent back as
+    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02)."""
     claimed = {item.id for item in items if item.id is not None}
     free = [entry for entry in stored.values() if entry.id not in claimed]
     ids = [item.id for item in items]
@@ -244,9 +245,8 @@ def _as_stored(
                     e
                     for e in free
                     if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))
-                    # without a secret_key the digest is unknown: matched by a stored key, to judge the rest (the
-                    # request is then refused as a whole, 503, and nothing is saved)
-                    and (not keyed or (e.has_key and (e.key_mac == digest if master else True)))
+                    # a keyed entry never comes here without a secret_key (503 first), nor with a key the rules refuse
+                    and (not keyed or (digest is not None and e.key_mac == digest))
                 ),
                 None,
             )
@@ -377,11 +377,13 @@ def _check_entries(
             stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
         elif live is not None:
             problems.append(f"{at}.{live}" if live else at)
-        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept; a kept entry is not exempt, as
-        # sending "" deletes the key and saves the rest.
+        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept: "" deletes it and saves the
+        # rest. An entry kept as stored because the settings no longer take its address (`stale`) can only be sent
+        # back as it is, api_key null (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not
+        # refused, so it never stops a save (R2-02).
         keyed = bool(item.api_key) or _key_kept(item, stored)
         plain = item.location == "remote" and _scheme(item.base_url) == "http" and f"{at}.base_url" not in problems
-        if plain and keyed:
+        if plain and keyed and item.id not in stale:
             problems.append(f"{at}.base_url")
     return problems, stale
 
@@ -421,12 +423,16 @@ def _save_entries(
     for item in items:
         row = conn.execute(
             text(
-                # created when inserted, not when the transaction began: after every entry this save matched
-                # against, which a writer that took the settings row first may have committed (ADR-036 point 2)
+                # Created after every entry of the workspace, so a retried save maps its entries as the first did
+                # (ADR-036 point 2): when inserted, not when the transaction began, after any a writer that took the
+                # settings row first committed; and after a stored time the clock has gone back past (R2-01). The
+                # settings row, held, keeps others from adding entries meanwhile.
                 """INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url,
                                                 model_name, connector_id, enabled, capabilities, created_at)
                    VALUES (:ws, :name, :location, :role, :provider_type, :base_url, :model_name, :connector_id,
-                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)), clock_timestamp())
+                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)),
+                           GREATEST(clock_timestamp(), (SELECT max(created_at) + interval '1 microsecond'
+                                                        FROM provider_configs WHERE workspace_id = :ws)))
                    RETURNING id, role, location"""
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
@@ -536,6 +542,11 @@ def set_ai_settings(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(SET_AI_SETTINGS), scope="function")],
 ) -> schemas.AISettings:
     conn, ws = ctx.conn, ctx.principal.workspace_id
+    master = ctx.config.master_key
+    if master is None and any(item.api_key for item in body.providers):
+        # ADR-036 point 1, before anything is matched or checked: a key's entry cannot be told without its digest,
+        # so no 422 judged on a guess hides this (R2-03)
+        raise ApiError("encryption_unavailable")
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
     conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
     row = conn.execute(
@@ -547,7 +558,6 @@ def set_ai_settings(
     ).one()
     before = dict(row._mapping)
     stored = _stored_entries(conn, ws)
-    master = ctx.config.master_key
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
     connectors = _connector_states(conn, ws, items, stored, body.routing, before)
@@ -559,8 +569,6 @@ def set_ai_settings(
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
         raise ApiError("invalid_request", "AI 设置不符合要求。", details={"fields": problems})
-    if master is None and any(item.api_key for item in items):
-        raise ApiError("encryption_unavailable")  # ADR-036 point 1: and nothing saved above is kept
     # Only a request that passes every 422 rule meets the 409 (ADR-030); `stored` is the snapshot read before saving.
     _refuse_model_changes_of_referenced(conn, ws, items, stored)
     conn.execute(
