@@ -9,6 +9,7 @@ PostgreSQL 17 上的 G3 集成测试。
 import os
 import uuid
 import warnings
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -331,6 +332,23 @@ def test_job_lease_constraint_and_skip_locked_claim(db):
         assert j1 != j2
         assert w2.execute(claim, (ws,)).fetchone() is None
         w1.rollback(); w2.rollback()
+
+
+def test_a_run_keeps_its_record_when_its_entry_is_deleted_but_an_embedding_profile_pins_its_entry(db):
+    # ADR-036 第 7 条：运行记下自己的模型身份，删除只被运行引用的条目时运行留着、provider_config_id 置空；
+    # 嵌入档案照旧锁住它引用的条目。
+    a = db['ids']['a']
+    c = db['conn']
+    used = c.execute("INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,model_name) VALUES (%s,'云端','openai_compatible','https://api.example.org/v1','m') RETURNING id", (a['ws'],)).fetchone()[0]
+    run = c.execute("""INSERT INTO ai_runs(workspace_id,provider_config_id,purpose,input_hash,prompt_version,model_version,state,reserved_cost,actual_cost)
+                       VALUES (%s,%s,'probe',repeat('0',64),'p1','m','succeeded',0.01,0.002) RETURNING id""", (a['ws'], used)).fetchone()[0]
+    c.execute('DELETE FROM provider_configs WHERE id=%s', (used,))
+    assert c.execute('SELECT workspace_id, provider_config_id, actual_cost FROM ai_runs WHERE id=%s', (run,)).fetchone() == (a['ws'], None, Decimal('0.002'))
+    pinned = c.execute("INSERT INTO provider_configs(workspace_id,name,provider_type,base_url,location,role) VALUES (%s,'本机','local','http://embed:8080','host','embedding') RETURNING id", (a['ws'],)).fetchone()[0]
+    c.execute("INSERT INTO embedding_profiles(workspace_id,provider_config_id,model_name,model_version,normalization,status) VALUES (%s,%s,'m','pin','l2','retired')", (a['ws'], pinned))
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with c.transaction():
+            c.execute('DELETE FROM provider_configs WHERE id=%s', (pinned,))
 
 
 def test_vector_and_single_active_profile(db):

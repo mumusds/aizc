@@ -135,6 +135,18 @@ def refused(engine: Engine, config: AppConfig, made: Call) -> str:
 
 
 def runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
+    """Each run's state and outcome; what it records of the model (ADR-036: its identity, see models(), and whether
+    its cost ceiling is unknown) is left out."""
+    recorded = ("model", "ceiling_unknown")
+    rows = _runs(live_db, account)
+    return [(state, {k: v for k, v in result.items() if k not in recorded}) for state, result in rows]
+
+
+def models(live_db: LiveDatabase, account: Account) -> list[Any]:
+    return [result.get("model") for _, result in _runs(live_db, account)]
+
+
+def _runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
     with live_db.admin() as su:
         rows = su.execute(
             "SELECT state, result FROM ai_runs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
@@ -1040,7 +1052,8 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhi
     assert deleted == [True] and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown', resource_id FROM ai_runs WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
@@ -1306,7 +1319,8 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown', resource_id FROM ai_runs WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
 
@@ -1352,3 +1366,61 @@ def test_a_held_workspace_row_ends_the_call_in_time(
         finally:
             let_go.cancel()
     assert took < 2.5 and remote.requests == [] and runs(live_db, account) == []
+
+
+def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 4: a host entry's run and a refusal (nothing written) cost 0, so a day of local calls shows no
+    unknown cost; a remote reply's cost is unknown (null) until T029 reads it from the reply."""
+    account = make_account()
+    settings(live_db, account)
+    local, remote = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    to_host = entry(live_db, account, "host", url(local))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+    switch_off(live_db, to_remote)
+    assert refused(engine, config, call(account, to_remote)) == "entry_disabled"
+    with live_db.admin() as su:
+        costs = su.execute(
+            "SELECT provider_config_id, state, actual_cost FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at, id",
+            (account.workspace_id,),
+        ).fetchall()
+    assert [(uuid.UUID(str(e)), state, cost) for e, state, cost in costs] == [
+        (to_host, "succeeded", 0), (to_remote, "succeeded", None), (to_remote, "failed", 0),
+    ]  # fmt: skip
+    # ADR-036 point 7: each run names the model it used, as recorded, and ending it kept that
+    remote_model = {
+        "location": "remote", "role": "generation", "provider_type": ADAPTER, "base_url": url(remote),
+        "model_name": "m", "connector_id": None,
+    }  # fmt: skip
+    assert models(live_db, account) == [
+        remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
+    ]  # fmt: skip
+    assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]
+    # ADR-036: a remote run's ceiling is unknown until T029 works it out; the refusal wrote nothing and costs 0
+    assert [result.get("ceiling_unknown") for _, result in _runs(live_db, account)] == [None, True, True]
+
+
+def test_an_address_the_settings_would_not_take_gets_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """An enabled entry written around the settings API with a space in its path: getAISettings cannot show its
+    address, so neither a run nor a version can name it, and it is not sent to (ADR-036, R4-03)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    spaced = entry(live_db, account, "remote", f"http://127.0.0.1:{remote.port}/v 1")
+    assert refused(engine, config, call(account, spaced)) == "bad_url"
+    base = f"http://127.0.0.1:{remote.port}/"
+    too_long = entry(live_db, account, "remote", base + "v" * (2001 - len(base)))  # the contract holds 2,000 (R5-05)
+    assert refused(engine, config, call(account, too_long)) == "bad_url"
+    assert remote.requests == []
+    longest = entry(live_db, account, "remote", base + "v" * (2000 - len(base)))
+    assert send(engine, config, call(account, longest), timeout=5).status == 200 and len(remote.requests) == 1

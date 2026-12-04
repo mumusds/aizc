@@ -145,6 +145,30 @@ def test_enums_match_between_contracts():
     for name in ('AISettings', 'AISettingsWrite'):
         budget = S[name]['properties']['daily_budget']
         assert (budget['minimum'], budget['maximum'], 'multipleOf' in budget) == (0, 1000000, False)
+    # ADR-036：模型密钥至多 4096 个字符、只写；价格是 0 到 10,000 的数或 null；当日已花只读；探测要幂等键
+    key = S['AIProviderWrite']['properties']['api_key']
+    assert (key['type'], key['maxLength'], key['pattern'], key['writeOnly']) == (['string', 'null'], 4096, '^[!-~]*$', True)
+    entry = {'name': 'n', 'location': 'remote', 'role': 'generation', 'provider_type': 'openai_compatible', 'model_name': 'm', 'enabled': True}
+    v = api_validator('AIProviderWrite')
+    for ok in (None, '', 'sk-proj_ABC.123~!'):
+        assert not list(v.iter_errors(entry | {'api_key': ok})), ok
+    for bad in ('demo\n', '\n', 'demo key', 'demo-雪', 'k' * 4097):  # a regex $ alone lets a final line feed through
+        assert list(v.iter_errors(entry | {'api_key': bad})), bad
+    assert 'api_key' not in S['AIProvider']['properties'] and S['AIProvider']['properties']['api_key_configured']['type'] == 'boolean'
+    for name in ('AIProvider', 'AIProviderWrite'):
+        for price in ('input_price', 'output_price'):
+            field = S[name]['properties'][price]
+            assert (field['type'], field['minimum'], field['maximum'], 'multipleOf' in field) == (['number', 'null'], 0, 10000, False)
+    assert {'input_price', 'output_price'} <= set(S['AIProvider']['required'])
+    spent = S['AISettings']['properties']
+    assert (spent['daily_spent']['type'], spent['daily_spent']['minimum'], spent['daily_spent_unknown']['type']) == ('number', 0, 'boolean')
+    assert {'daily_spent', 'daily_spent_unknown'} <= set(S['AISettings']['required'])
+    assert not {'daily_spent', 'daily_spent_unknown'} & set(S['AISettingsWrite']['properties'])
+    version = S['AIProvider']['properties']['version']
+    assert (version['type'], version['pattern'], 'version' in S['AIProvider']['required']) == ('string', '^[0-9a-f]{64}$', True)
+    assert 'version' not in S['AIProviderWrite']['properties']
+    probe = O['paths']['/api/v1/settings/ai/test']['post']
+    assert [(x['name'], x['in'], x['required']) for x in probe['parameters']] == [('Idempotency-Key', 'header', True)]
     assert S['VaultItemWrite']['properties']['detected_kinds']['items']['enum'] == E['secret_kinds']
     # ADR-011：回答状态、令牌权限、正文来源三处枚举与唯一来源一致
     assert S['SearchAnswer']['properties']['status']['enum'] == E['answer_statuses']
@@ -528,3 +552,26 @@ def test_source_anchor_targets_exist():
     for p in list((R / 'docs').glob('*.md')) + [R / 'START_HERE.md']:
         for sid in re.findall(r'30_SOURCES\.md#(s\d+)', p.read_text(encoding='utf-8')):
             assert sid in ids, (p.name, sid)
+
+
+def test_a_probe_request_carries_a_billing_approval_and_a_cap_of_at_most_one_dollar():
+    # ADR-036：探测要显式批准计费，上限是 0 到 1 美元的数；两位小数由接口层按 ADR-030 的办法判断
+    v = api_validator('TestProviderRequest')
+    ok = {'allow_billable': True, 'max_cost': 0.29, 'provider_id': '00000000-0000-4000-8000-000000000001',
+          'provider_version': 'a' * 64}
+    assert not list(v.iter_errors(ok))
+    assert not list(v.iter_errors(ok | {'max_cost': 0})) and not list(v.iter_errors(ok | {'max_cost': 1}))
+    refused = [
+        {k: x for k, x in ok.items() if k != 'max_cost'},
+        ok | {'max_cost': '0.29'},
+        ok | {'max_cost': 1.01},
+        ok | {'max_cost': -0.01},
+        {k: x for k, x in ok.items() if k != 'allow_billable'},
+        ok | {'allow_billable': False},
+        {k: x for k, x in ok.items() if k != 'provider_version'},
+        ok | {'provider_version': 'A' * 64},
+        ok | {'provider_version': 'a' * 63},
+        ok | {'extra': 1},
+    ]
+    for body in refused:
+        assert list(v.iter_errors(body)), body

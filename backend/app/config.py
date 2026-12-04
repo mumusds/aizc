@@ -55,12 +55,16 @@ def _host_ok(host: str) -> bool:
     return len(name) <= 253 and all(HOST_LABEL.fullmatch(label) for label in labels)
 
 
+URL_MAX = 2000  # AIProvider.base_url's maxLength (contracts/openapi.yaml)
+
+
 def plain_http_url(url: str) -> bool:
     """An http(s) address with a host and a usable port, and nothing that could hold a secret: no credentials, query
     or fragment. Model addresses are stored and returned by getAISettings, so keys go elsewhere (docs/17 section 6).
     Whitespace and control characters are refused before parsing: urlsplit drops some of them and keeps the rest in a
-    host name, while the stored text keeps them all."""
-    if any(c.isspace() or unicodedata.category(c) == "Cc" for c in url):  # C0, DEL and C1 controls (R2-02)
+    host name, while the stored text keeps them all. At most URL_MAX characters, as the contract holds an address: the
+    settings, what they show, an entry's version and the last hop all take the same addresses (ADR-036)."""
+    if len(url) > URL_MAX or any(c.isspace() or unicodedata.category(c) == "Cc" for c in url):  # C0, DEL, C1 (R2-02)
         return False
     try:
         parts = urlsplit(url)
