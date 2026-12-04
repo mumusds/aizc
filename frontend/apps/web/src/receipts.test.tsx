@@ -1830,3 +1830,24 @@ test('a retry asked once the browser is signed in as another account sends nothi
   assert.equal(page.retries(), 0);
   assert.equal(page.section(), null);
 });
+
+test('in a long list the items a save did not make are shown before those it made, within the twelve rows', async (t) => {
+  const links = Array.from({ length: 14 }, (_, n) => `https://e.org/${n}`);
+  const items = links.map((link, n) =>
+    item({
+      id: `i${n}`,
+      title: link,
+      resource_type: 'website',
+      ...(n < 12 ? { status: 'succeeded' } : { status: 'failed', warnings: ['ITEM_FAILED'] }),
+    }),
+  );
+  const page = await home(t, { statuses: [status('partial', items)] });
+  await page.type(links.join('\n'));
+  await page.enter();
+  await page.wait(0);
+  const titles = page.rows().map((row) => row.title);
+  assert.equal(titles.length, 12);
+  assert.deepEqual(titles.slice(-2), ['https://e.org/12', 'https://e.org/13'], 'the two not made are there');
+  assert.deepEqual(titles.slice(0, 10), links.slice(0, 10), 'the rest in order, as many as there is room for');
+  assert.deepEqual(page.rows()[10]?.meta, FAILED + zh['receipt.restore']);
+});
