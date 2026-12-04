@@ -177,15 +177,15 @@ def _strings(items: Any) -> list[str]:
 
 
 def _content(content: Any) -> list[str]:
-    """A message's text: its content when that is a string, else the text of each of its `text` parts."""
+    """A message's text: its content when that is a string, else the `text` of each of its parts that has one."""
     if isinstance(content, str):
         return [content]
     parts = content if isinstance(content, list) else []
-    return _strings([p.get("text") for p in parts if isinstance(p, dict) and p.get("type") == "text"])
+    return _strings([p.get("text") for p in parts if isinstance(p, dict)])
 
 
 def texts(role: str, body: Mapping[str, Any]) -> list[str]:
-    """The pieces of text a request gives a model: each message's content (a string, or the text of its text parts),
+    """The pieces of text a request gives a model: each message's content (a string, or the text of its parts),
     each input, the query and each document."""
     if role == "generation":
         messages = body.get("messages")
