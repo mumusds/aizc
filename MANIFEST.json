@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-04T02:57:17Z",
+  "created_at": "2026-12-04T04:23:22Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14409299,
+  "total_bytes": 14418095,
   "files": [
     {
       "path": ".gitignore",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 25464,
-      "sha256": "816501e47914694505bb4a2f876c221aa49b863e13b9d97add8e09eb0847a9d8"
+      "bytes": 25641,
+      "sha256": "1831486795c4ce9021624ecc9fed77ca6aef4b240b09161e3a87c65076d1f8f1"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -689,8 +689,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 5304,
-      "sha256": "7c4713c37937c81a00d7f523354eda34f4872c8ae0676c76f70084902a241563"
+      "bytes": 6034,
+      "sha256": "a3335f7612b1da0ff9d43869ef520410b9967cabf107ee84f7cbaf43595ad5ff"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 131669,
-      "sha256": "0175628f076b1bdf380bd7306928b18694f5b0cfaecba1d7b990e4df7134fedf"
+      "bytes": 138983,
+      "sha256": "e7a92f08ce4c10dfde350a6ed35cd159b80c411a2af7e41abd0117802bf0f576"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 18720,
-      "sha256": "7278a8fa2ec54ebd3749447c26cea6895fa589e854ecab9466dea664dfbf7888"
+      "bytes": 19295,
+      "sha256": "1f84a61d1edb0698f1f4949e7579f31801fdadfe4747f4d01489b8933dd9cc8c"
     },
     {
       "path": "docs/30_SOURCES.md",
