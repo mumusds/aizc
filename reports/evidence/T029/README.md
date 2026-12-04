@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`。
 
 ## 第 1 片做了什么
 
@@ -39,6 +39,20 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
   - “当天”取执行那条语句的时刻（`statement_timestamp()`）：等锁跨过午夜的调用按新的一天核对，运行也记在新的一天。
   - 最后一跳按锁住时读到的值再核对一次：价格没变（`price_changed`）、有预算时上限已知、按现在的预算仍有余额（自己的预留只算一次）、记录的那天还没过去（`day_changed`）。被这些拦下的调用费用为 0。
   - 没有预算、价格又未知的调用照旧发出，预留 0，记 `ceiling_unknown`。
+
+## 第 3 片第 1 小片做了什么
+
+第 3 片（模型密钥）分三小片：主密钥与加密（本小片）；`setAISettings` 接受 `api_key`；出口最后一跳解密并发出。
+
+- `backend/app/config.py`：`app_config.json` 可选的 `secret_key`，32 个字节的标准 Base64，带填充、44 个字符，而且必须是这 32 个字节唯一的 Base64 写法（末位多出的比特为 0）；否则拒绝启动，错误只写键名与错误类型，不写值。读出的字节在 `AppConfig.master_key`，`repr` 不显示。
+- `backend/app/ai/keys.py`：
+  - 关联数据：前缀 `techvault:provider-key:v2`，然后工作区 id、条目 id（都按 UUID 的标准小写写法）、`location`、`provider_type`、`base_url`，每项先写 4 字节大端的 UTF-8 字节长度，再写字节本身。
+  - 加密：libsodium 的 `crypto_aead_xchacha20poly1305_ietf`（PyNaCl 的绑定）；存储格式是版本字节 `0x01`、24 字节随机 nonce、密文。解不开（主密钥不同、关联数据不同、密文损坏、格式字节不对、长度不够）一律是 `Unreadable`，不带任何内容。
+  - `key_mac`：用 `crypto_kdf` 从主密钥派生 32 字节子密钥（上下文 `pkeymac1`，子密钥编号 1），以它为密钥对模型密钥做 32 字节的 `crypto_generichash`，存成小写十六进制。`cipher_digest` 是密文的 SHA-256，小写十六进制。
+  - 密钥的字符规则：至多 4096 个 `!` 到 `~` 的字符，整串匹配（末尾的换行也不放过）；保存与最后一跳以后都用这一条。不合规的密钥不加密、不算摘要。
+- ADR-036 留给实现的细节，本小片这样定：子密钥编号 1；子密钥与摘要都是 32 字节；`key_mac`、`cipher_digest` 存十六进制；关联数据里的 id 按 UUID 的标准写法。
+- PyNaCl 1.6.2 没有绑定 `crypto_kdf`。libsodium 的 `crypto_kdf_derive_from_key` 就是一次带盐与个性化参数的 BLAKE2b（以主密钥为密钥，子密钥编号的 8 字节小端写法作盐，上下文作个性化参数，消息为空），PyNaCl 绑定了这个 BLAKE2b，所以子密钥用它算，仍是 libsodium 的函数，不自己实现密码算法。单元测试用系统 libsodium 1.0.18 自己的 `crypto_kdf_derive_from_key`、`crypto_generichash` 与 `crypto_aead_xchacha20poly1305_ietf_encrypt` 算出的已知答案核对（脚本 `reports/runtime/t029-3-mutants/sodium_vectors.py`，经 ctypes 调用系统库，不经 PyNaCl）。
+- 后端新增依赖 PyNaCl 1.6.2（ADR-036 第 1 条），按 `exclude-newer` 解析。
 
 ## 已知边界与后续
 
