@@ -361,14 +361,27 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
         ({}, {"Authorization": f"Bearer {KEY}"}, False, "insecure_transport"),
         ({"Authorization": f"Bearer {KEY}\r\nX-Injected: 1"}, {}, True, "bad_header"),
         ({"Authorization": f"Bearer {OTHER}"}, {"authorization": f"Bearer {KEY}"}, True, None),
+        ({"Authorization": f"Bearer {KEY}", "Host": "other.test"}, {}, True, "bad_header"),
+        ({"Authorization": f"Bearer {KEY}"}, {"host": "other.test"}, True, "bad_header"),
+        ({"Authorization": f"Bearer {KEY}"}, {"Content-Length": "0"}, True, "bad_header"),
     ],
-    ids=["http", "http, from the caller", "a line break", "one Authorization"],
+    ids=[
+        "http",
+        "http, from the caller",
+        "a line break",
+        "one Authorization",
+        "Host given",
+        "Host from the caller",
+        "Content-Length from the caller",
+    ],
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
     given: dict[str, str], headers: dict[str, str], tls: bool, reason: str | None, offline_config: AppConfig,
     trust: Path, request: pytest.FixtureRequest,
 ) -> None:  # fmt: skip
-    """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run)."""
+    """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run).
+    The headers that frame the request and name its destination are the transport's: one given, from either side,
+    sends nothing (R4-02)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
     try:
         scheme = "https" if tls else "http"
@@ -445,30 +458,42 @@ def test_outbound_sends_credentials_only_to_the_name_its_certificate_holds(
         recorder.close()
 
 
+# Names in another script, as written, as a browser reaches them (the URL standard: UTS #46, non-transitional, mapped
+# from the name as written) and as Python's IDNA 2003 codec or str.lower would make them, another host.
+IDN = [
+    ("faß.test", "xn--fa-hia.test", "fass.test"),
+    ("ΟΣ-model.test", "xn---model-h0e6a.test", "xn---model-h0ey.test"),  # a capital sigma, final once lowercased
+]
+
+
 @pytest.fixture(scope="session")
 def idn_certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    """A throwaway certificate for xn--fa-hia.test, faß.test as a browser reaches it."""
+    """A throwaway certificate valid for both forms of each IDN name, as each site would hold its own: only the name
+    looked up, verified and sent as Host tells them apart."""
     assert OPENSSL, "openssl is needed to make a test certificate"
     where = tmp_path_factory.mktemp("tls-idn")
     cert, key = where / "cert.pem", where / "key.pem"
+    names = ",".join(f"DNS:{name}" for _, browser, other in IDN for name in (browser, other))
     subprocess.run(
         [OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=xn--fa-hia.test",
-         "-addext", "subjectAltName=DNS:xn--fa-hia.test"],
+         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=idn.test",
+         "-addext", f"subjectAltName={names}"],
         check=True, capture_output=True,
     )  # fmt: skip
     return cert, key
 
 
+@pytest.mark.parametrize(("written", "browser", "other"), IDN, ids=["faß", "capital sigma"])
 def test_a_key_goes_to_an_internationalized_name_as_a_browser_reaches_it(
-    engine: Engine, live_config: AppConfig, make_account: Callable[..., Account], idn_certificate: tuple[Path, Path],
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+    written: str, browser: str, other: str, engine: Engine, live_config: AppConfig,
+    make_account: Callable[..., Account], idn_certificate: tuple[Path, Path], request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """faß.test is xn--fa-hia.test to a browser (UTS #46, non-transitional) and fass.test to Python's IDNA 2003 codec.
-    The name looked up, verified against the certificate and sent as Host is the browser's, so the key goes to the
-    host the user saw (R3-01); fass.test, were it reached, holds a certificate as valid for its own name."""
-    names = request.getfixturevalue("dns")
-    names.update({"xn--fa-hia.test": [["127.0.0.1"]], "fass.test": [["127.0.0.1"]]})
+    """The name looked up, verified against the certificate and sent as Host is the one a browser reaches, so the key
+    goes to the host the user saw (R3-01): faß.test is xn--fa-hia.test, not fass.test as Python's IDNA 2003 codec has
+    it; ΟΣ-model.test keeps its capital sigma a plain one, not the final one str.lower makes of it (R4-01). The other
+    form resolves to the same address with a certificate as valid, and is never looked up."""
+    request.getfixturevalue("dns").update({browser: [["127.0.0.1"]], other: [["127.0.0.1"]]})
     looked_up: list[str] = []
     lookup = socket.getaddrinfo
 
@@ -481,12 +506,42 @@ def test_a_key_goes_to_an_internationalized_name_as_a_browser_reaches_it(
     endpoint = Recorder("127.0.0.1", body=VALID).tls(cert, key).start()
     try:
         account = make_account()
-        base_url = f"https://faß.test:{endpoint.port}/v1"
+        base_url = f"https://{written}:{endpoint.port}/v1"
         (entry,) = saved(live_config, account, REMOTE | {"base_url": base_url, "api_key": KEY})
         made = call(account, uuid.UUID(entry["id"]))
         assert send(engine, config(live_config, endpoint), made, timeout=5, trust=cert).status == 200
         hosts = [value for name, value in endpoint.seen_headers[0] if name.lower() == "host"]
-        assert (looked_up, hosts) == (["xn--fa-hia.test"], [f"xn--fa-hia.test:{endpoint.port}"])
+        assert (looked_up, hosts) == ([browser], [f"{browser}:{endpoint.port}"])
         assert authorizations(endpoint) == [[f"Bearer {KEY}"]]
     finally:
         endpoint.close()
+
+
+def test_a_trust_file_that_cannot_be_loaded_sends_nothing_and_costs_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    endpoint: Recorder, offline_config: AppConfig, tmp_path: Path,
+) -> None:  # fmt: skip
+    """A certificate file a test names that does not load ends an https call before anything is connected to: the
+    run fails as connection_failed at no cost, not as interrupted with its cost unknown (R4-03). An http call never
+    reads it."""
+    missing, damaged = tmp_path / "missing.pem", tmp_path / "damaged.pem"
+    damaged.write_text("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
+    account = make_account()
+    (entry,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
+    for trust in (missing, damaged):
+        made = call(account, uuid.UUID(entry["id"]))
+        assert refused(engine, config(live_config, endpoint), made, trust) == "connection_failed"
+    assert endpoint.requests == []
+    assert runs(live_db, account) == [("failed", {"error": "connection_failed"})] * 2
+    with live_db.admin() as su:
+        costs = su.execute(
+            "SELECT actual_cost FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+        ).fetchall()
+    assert costs == [(0,), (0,)]
+    plain = Recorder("127.0.0.1").start()
+    try:
+        to = outbound.Target("remote", f"http://127.0.0.1:{plain.port}/v1", "openai_compatible", "generation", "m")
+        cfg = offline_config.model_copy(update={"egress_test_allow": allow(plain)})
+        assert outbound.post_json(cfg, to, "/chat/completions", PAYLOAD, trust=missing).status == 200
+    finally:
+        plain.close()
