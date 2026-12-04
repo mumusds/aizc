@@ -52,12 +52,23 @@ def api(live_config: AppConfig) -> Iterator[FastAPI]:
     app.state.engine.dispose()
 
 
+# A reply that carries what every role must give back (ADR-036 point 9): a recording endpoint answers each call with it
+# unless a test says otherwise, so a call it receives succeeds whatever its role.
+VALID = json.dumps(
+    {
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        "data": [{"index": 0, "embedding": [0.0] * 1024}],
+        "results": [{"index": 0, "relevance_score": 1.0}],
+    }
+).encode()
+
+
 @pytest.fixture
 def recorders() -> Iterator[Callable[..., Recorder]]:
     made: list[Recorder] = []
 
     def make(address: str = "127.0.0.1", **reply: Any) -> Recorder:
-        made.append(Recorder(address, **reply).start())
+        made.append(Recorder(address, **({"body": VALID} | reply)).start())
         return made[-1]
 
     yield make
@@ -135,6 +146,18 @@ def refused(engine: Engine, config: AppConfig, made: Call) -> str:
 
 
 def runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
+    """Each run's state and outcome; what it records of the model (ADR-036: its identity, see models(), whether its
+    cost ceiling is unknown, and the prices a remote run is settled at) is left out."""
+    recorded = ("model", "ceiling_unknown", "prices")
+    rows = _runs(live_db, account)
+    return [(state, {k: v for k, v in result.items() if k not in recorded}) for state, result in rows]
+
+
+def models(live_db: LiveDatabase, account: Account) -> list[Any]:
+    return [result.get("model") for _, result in _runs(live_db, account)]
+
+
+def _runs(live_db: LiveDatabase, account: Account) -> list[tuple[str, dict[str, Any]]]:
     with live_db.admin() as su:
         rows = su.execute(
             "SELECT state, result FROM ai_runs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
@@ -846,7 +869,13 @@ def test_a_2xx_reply_counts_only_within_the_size_cap(
     account = make_account()
     settings(live_db, account)
     size = 8 * 1024 * 1024 + over  # ADR-031 point 4, not the implementation's own constant
-    reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + b"x" * size
+    head, tail = (
+        b'{"choices": [{"message": {"content": "',
+        b'"}}]}',
+    )  # a generation reply (ADR-036 point 9) of `size` bytes
+    reply = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + head + b"x" * (size - len(head) - len(tail)) + tail
+    )
     server = socket.create_server(("127.0.0.1", 0))
     address = f"http://127.0.0.1:{server.getsockname()[1]}/v1"
     with server, ThreadPoolExecutor(1) as pool:
@@ -925,7 +954,9 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
         assert len(endpoint.requests) == 1
 
 
-CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
+OK = b'{"choices": [{"message": {"content": "ok"}}]}'  # what a generation reply must give back (ADR-036 point 9)
+NO_OUTPUT_204 = ("failed", {"error": "bad_reply", "status": 204})  # taken whole, with no output to give
+CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(OK), OK)
 
 
 @pytest.mark.parametrize(
@@ -935,18 +966,18 @@ CHUNKED = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"
         (b"HTTP/1.1 200 OK\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # neither a length nor chunked: it ends where the connection does
         (b"HTTP/1.1 200 OK\r\nX-A: b\r\n\r\n{}", ("unknown", {"error": "unframed_reply"}), None),
-        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("succeeded", {"status": 200}), b""),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ("failed", {"error": "bad_reply", "status": 200}), None),
         # a length was announced, but the headers never reached their blank line
         (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # 204 has no body by definition, so its end is where its headers end, whatever it announces
-        (b"HTTP/1.1 204 No Content\r\n\r\n", ("succeeded", {"status": 204}), b""),
-        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", ("succeeded", {"status": 204}), b""),
-        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked \r\n\r\n", ("succeeded", {"status": 204}), b""),
+        (b"HTTP/1.1 204 No Content\r\n\r\n", NO_OUTPUT_204, None),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", NO_OUTPUT_204, None),
+        (b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked \r\n\r\n", NO_OUTPUT_204, None),
         (b"HTTP/1.1 204 No Content\r\nX-A: b\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         # chunked: whole, then cut after the last (zero) chunk, then cut inside a trailer field
-        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
+        (CHUNKED + b"0\r\n\r\n", ("succeeded", {"status": 200}), OK),
         # optional whitespace around the field value: still chunked, and decoded
-        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200}), b"{}"),
+        (CHUNKED.replace(b"chunked", b"chunked \t") + b"0\r\n\r\n", ("succeeded", {"status": 200}), OK),
         (CHUNKED + b"0\r\n", ("unknown", {"error": "incomplete_reply"}), None),
         (CHUNKED + b"0\r\nX-T: a", ("unknown", {"error": "incomplete_reply"}), None),
         # chunked announced, then cut before the headers' blank line
@@ -961,9 +992,10 @@ def test_a_2xx_reply_counts_only_when_its_end_is_known(
     reply: bytes, outcome: tuple[str, dict[str, Any]], body: bytes | None,
 ) -> None:  # fmt: skip
     """ADR-031 point 4. A 200 whose length is neither given nor chunked ends where the connection does, so a cut-off
-    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 succeeds, and so does a 204,
-    which has no body; either one cut off before the blank line that ends its headers is unknown. A chunked 200 counts
-    only with the blank line that ends it after the last chunk (and any trailer)."""
+    reply cannot be told from a whole one: unknown. An empty 200 that says its length is 0 is taken whole, and so is a
+    204, which has no body; having no output, each then fails as bad_reply (ADR-036 point 9), while either one cut off
+    before the blank line that ends its headers is unknown. A chunked 200 counts only with the blank line that ends it
+    after the last chunk (and any trailer)."""
     account = make_account()
     settings(live_db, account)
     server = socket.create_server(("127.0.0.1", 0))
@@ -1040,7 +1072,9 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_deleted_meanwhi
     assert deleted == [True] and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown' - 'prices', resource_id FROM ai_runs"
+            " WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
@@ -1093,19 +1127,38 @@ def test_the_last_decision_keeps_to_the_call_deadline(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
-    """While another transaction holds the workspace's settings row, the last decision cannot lock it: the call ends
-    at its deadline with nothing written and a failed run, not whenever the database lets go."""
+    """While another transaction holds the workspace's settings row, the last decision cannot lock it: it gives up at
+    the call's deadline with nothing written, not whenever the database lets go. Settling the run then waits for the
+    same row with no time limit (ADR-036 point 5; writing the result back is not part of the deadline, ADR-031 point
+    3), so the call ends, refused and recorded as failed, once the row is let go."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
     to_remote = entry(live_db, account, "remote", url(remote))
+    outcome: list[str] = []
+
+    def calling() -> None:
+        with pytest.raises(Blocked) as caught:
+            send(engine, config, call(account, to_remote, text="held"), timeout=1)
+        outcome.append(caught.value.reason)
+
+    sender = threading.Thread(target=calling)
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+        let_go = threading.Timer(6.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
         started = time.monotonic()
-        with pytest.raises(Blocked, match="timed_out"):
-            send(engine, config, call(account, to_remote, text="held"), timeout=1)
-        assert time.monotonic() - started < 3
+        sender.start()
+        try:
+            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")  # the settlement: the last decision has given up
+            assert time.monotonic() - started < 3
+            assert remote.requests == []
+            assert runs(live_db, account)[-1] == ("running", {})
+        finally:
+            let_go.cancel()
+    sender.join(10)
+    assert outcome == ["timed_out"]
     assert remote.requests == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
@@ -1197,7 +1250,7 @@ def test_the_final_status_is_the_one_after_interim_responses(
     reply = (
         b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n"
         b"HTTP/1.1 100 Continue\r\n\r\n"
-        b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{"ok": true}'
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(OK), OK)
     )
     with server, ThreadPoolExecutor(1) as pool:
         answering = pool.submit(answer_once, server, reply, reset=False)
@@ -1205,7 +1258,7 @@ def test_the_final_status_is_the_one_after_interim_responses(
         to_host = entry(live_db, account, "host", address, model="h")
         answer = send(engine, cfg(live_config, hinted), call(account, to_host), timeout=5)
         answering.result(timeout=10)
-    assert (answer.status, answer.body) == (200, b'{"ok": true}')
+    assert (answer.status, answer.body) == (200, OK)
     assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
 
 
@@ -1306,7 +1359,9 @@ def test_a_decided_refusal_is_recorded_even_when_its_resource_is_held(
     assert took < 2.5 and remote.requests == []
     with live_db.admin() as su:
         rows = su.execute(
-            "SELECT state, result, resource_id FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,)
+            "SELECT state, result - 'model' - 'ceiling_unknown' - 'prices', resource_id FROM ai_runs"
+            " WHERE workspace_id = %s",
+            (account.workspace_id,),
         )
         assert rows.fetchall() == [("failed", {"error": "policy_forbids_remote"}, None)]
 
@@ -1352,3 +1407,61 @@ def test_a_held_workspace_row_ends_the_call_in_time(
         finally:
             let_go.cancel()
     assert took < 2.5 and remote.requests == [] and runs(live_db, account) == []
+
+
+def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 4: a host entry's run and a refusal (nothing written) cost 0, so a day of local calls shows no
+    unknown cost; a remote reply's cost is unknown (null) until T029 reads it from the reply."""
+    account = make_account()
+    settings(live_db, account)
+    local, remote = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    to_host = entry(live_db, account, "host", url(local))
+    to_remote = entry(live_db, account, "remote", url(remote))
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+    switch_off(live_db, to_remote)
+    assert refused(engine, config, call(account, to_remote)) == "entry_disabled"
+    with live_db.admin() as su:
+        costs = su.execute(
+            "SELECT provider_config_id, state, actual_cost FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at, id",
+            (account.workspace_id,),
+        ).fetchall()
+    assert [(uuid.UUID(str(e)), state, cost) for e, state, cost in costs] == [
+        (to_host, "succeeded", 0), (to_remote, "succeeded", None), (to_remote, "failed", 0),
+    ]  # fmt: skip
+    # ADR-036 point 7: each run names the model it used, as recorded, and ending it kept that
+    remote_model = {
+        "location": "remote", "role": "generation", "provider_type": ADAPTER, "base_url": url(remote),
+        "model_name": "m", "connector_id": None,
+    }  # fmt: skip
+    assert models(live_db, account) == [
+        remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
+    ]  # fmt: skip
+    assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]
+    # ADR-036: a remote run's ceiling is unknown until T029 works it out; the refusal wrote nothing and costs 0
+    assert [result.get("ceiling_unknown") for _, result in _runs(live_db, account)] == [None, True, True]
+
+
+def test_an_address_the_settings_would_not_take_gets_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """An enabled entry written around the settings API with a space in its path: getAISettings cannot show its
+    address, so neither a run nor a version can name it, and it is not sent to (ADR-036, R4-03)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    spaced = entry(live_db, account, "remote", f"http://127.0.0.1:{remote.port}/v 1")
+    assert refused(engine, config, call(account, spaced)) == "bad_url"
+    base = f"http://127.0.0.1:{remote.port}/"
+    too_long = entry(live_db, account, "remote", base + "v" * (2001 - len(base)))  # the contract holds 2,000 (R5-05)
+    assert refused(engine, config, call(account, too_long)) == "bad_url"
+    assert remote.requests == []
+    longest = entry(live_db, account, "remote", base + "v" * (2000 - len(base)))
+    assert send(engine, config, call(account, longest), timeout=5).status == 200 and len(remote.requests) == 1

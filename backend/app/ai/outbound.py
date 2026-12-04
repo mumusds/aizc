@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
-from app.config import AppConfig
+from app.config import AppConfig, plain_http_url
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -340,14 +340,24 @@ def _read_capped(response: http.client.HTTPResponse) -> bytes:
     return bytes(data)
 
 
+def host_listed(config: AppConfig, target: Target) -> bool:
+    """Whether a host target equals, in address, adapter, role and model name, a model the instance runs now."""
+    key = (target.base_url, target.provider_type, target.role, target.model_name)
+    return key in {(m.base_url, m.provider_type, m.role, m.model_name) for m in config.host_models}
+
+
 def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, str]:
     """Scheme, host name, port and request path, refusing what the target may not use."""
     if target.location == "host":
-        key = (target.base_url, target.provider_type, target.role, target.model_name)
-        if key not in {(m.base_url, m.provider_type, m.role, m.model_name) for m in config.host_models}:
+        if not host_listed(config, target):
             raise Refused("host_model_not_configured")
     elif target.location != "remote":
         raise Refused("not_a_direct_target")
+    # Only an address the settings would take (ADR-036): what getAISettings shows, and what a run and an entry's
+    # version record, is then the address the request goes to. A row written another way (a space in its path, say)
+    # is not sent to.
+    if not plain_http_url(target.base_url):
+        raise Refused("bad_url")
     raw = target.base_url + path
     if not path.startswith("/") or any(c in raw for c in "?#\\") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
         raise Refused("bad_url")
