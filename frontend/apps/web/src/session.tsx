@@ -37,6 +37,11 @@ interface SessionApi {
   recheck: (from: number) => Promise<void>;
   /** This session's saving of the interface language (LanguageSwitcher): one at a time, the latest choice last. */
   localeSaves: () => LocaleSaves;
+  /**
+   * Runs `work` in a turn of the sign-ins and sign-outs (oneTurn): none, in this tab or another, between its start and
+   * its end, so an answer of who is signed in is still true when it is acted on. Its requests share the turn's limit.
+   */
+  turn: <T>(work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
 }
 
 /**
@@ -220,6 +225,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       current,
       recheck,
       localeSaves,
+      turn: oneTurn,
     }),
     [session, start, current, recheck, localeSaves],
   );
