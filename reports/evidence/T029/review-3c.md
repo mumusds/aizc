@@ -71,3 +71,32 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 日志 `reports/runtime/t029-3c-mutants/batch2/mutants.log`，SHA-256 `f0be0c8945896a52017fdbeb6ac9155b6531ce900999b8055cc7796d8e6a55c4`。没有测“超长密文不读出”的变异：去掉以后行为相同（`keys.unseal` 照样按长度拒绝），只是多读多传，测试看不出来。
 
 高、中级条数：6（两次相同的 5 条，加各自独有的 1 条，共 7 条，全部处理）。
+
+## 第 2 轮
+
+- 审核的提交：`b2d1b05...36ed796`（effort xhigh；`b2d1b05` 是合并了第 2 小片的 main）
+- 结论：changes_requested；高 0、中 4、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T214127Z-r2.oZ1P9R/review.json`，SHA-256 `11768137f1295a400c3beb2e738f64135e8d47ffb206091f8430024fcc5620c1`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`c6638d2`） |
+|---|---|---|---|---|
+| R2-01 | 中 | `post_json` 在检查之后、写出之前重新读调用方的请求头映射；映射在这之间被改（例如 `sending` 运行时），`Authorization` 就可能经 http 发出 | 成立 | 一进入就复制一份，检查的与发出的是同一份。用例：`sending` 里往调用方的映射加 `Authorization`，经 http 发出的请求不带它 |
+| R2-02 | 中 | `send` 与 `post_json` 的 `tls` 参数可以传入不核对主机名、不验证证书的上下文，凭据照样发出 | 成立：ADR-036 第 1 条“发送时验证证书与主机名” | 凭据（`sending` 给的，或调用方的 `Authorization`）只在 https 且上下文 `check_hostname` 为真时发出，否则 `insecure_transport`；`check_hostname` 为真时 `ssl` 不允许 `CERT_NONE`，所以它同时说明证书也验证。用例：同一份受信任的上下文关掉主机名核对，两种来源都拒绝、零次发出 |
+| R2-03 | 中 | 带密钥、地址设置接口收不下的 http 条目（路径里有空格）在记录时报 `insecure_transport`，按 ADR-036 第 1 条应报 `bad_url` | 成立 | 记录时的提前拒绝只针对 `plain_http_url` 收得下的 http 地址；其余的到最后一跳，由 `_url` 报 `bad_url`，不解密。用例加一种：带密钥、路径有空格的 http 条目 |
+| R2-04 | 中 | 最后一次判定把没有长度上限的 `key_mac` 整块读进 worker | 成立 | 只读不超过摘要长度（64 个字符）的 `key_mac`，另读 `has_mac` 判断条目是否持有密钥，所以过长的 `key_mac` 照样 `key_unreadable`，不会被当成没有密钥。用例加两种：过长的 `key_mac`，以及密文已丢、只剩过长的 `key_mac`；所有“解不开”的用例都核对 worker 读到的密文与 `key_mac` 不超过上限 |
+
+跟进意见（设置接口收下的 https 路径可以有反斜杠，`outbound._url` 在调用时报 `bad_url`）在第 2 小片的 README 里已经记下，不在本小片改。
+
+变异（`spec3.json`，6 个，在 `c6638d2` 上跑）全部被抓到：
+- 不复制调用方的请求头；
+- 不要求核对主机名；
+- 地址设置接口收不下的 http 条目也提前报 `insecure_transport`；
+- `key_mac` 整块读出；
+- 密文整块读出（第 1 轮没有用例能区分，这次由“worker 读到的长度”的断言抓到）；
+- 用截短后的 `key_mac` 判断条目是否持有密钥（密文已丢、只剩过长的 `key_mac` 时不带凭据发出）。
+
+日志 `reports/runtime/t029-3c-mutants/batch3/mutants.log`，SHA-256 `aaf45fe0a8dd6568e440b85aa3012d488c37abe12c89f2f935c84ad4fd86b50b`。
+
+测试（`c6638d2`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py -W error -q -p no:cacheprovider` 退出码 0，169 个通过。
+
+高、中级条数：4（第 1 轮 6）。
