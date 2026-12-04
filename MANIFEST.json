@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-04T03:17:51Z",
+  "created_at": "2026-12-04T12:23:17Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14465677,
+  "total_bytes": 14475426,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 15444,
-      "sha256": "67381924f853c20af429bf2b78220b38bca231d842d82d32082302431ba64abe"
+      "bytes": 15640,
+      "sha256": "6c2dc3e565fb395c1d8c59d4589c2777939f376fee0adf9f1a7b023344d8b375"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 15233,
-      "sha256": "b51ab7f3bbbcfcf390aa865f985de941ff245ad1eaa4dd1ea87a4f9bb525a4ff"
+      "bytes": 15430,
+      "sha256": "e1b0f1e1192d47ddc6e96d3eabcfe6b96c0d15074db9c2562d3f472cf9e37d20"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 52621,
-      "sha256": "f1eaafc95bf5791aed42335692feb6e087edf75a5b46688c68baf28eb4a05cfa"
+      "bytes": 52579,
+      "sha256": "6414ae31ea92e8de1fb34d3e7a24c4b9f4d23daa79b46da1b0900dc4ea449356"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 173175,
-      "sha256": "a4b922eab364e4694c2637968126be695390d4194a948bc815697d36ddcce94b"
+      "bytes": 181133,
+      "sha256": "b3521de424f5596104801a249553b1460a87c381ff317657aa870a0a58137cb5"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 20377,
-      "sha256": "eeb2e611baa7599a04ced164184da568008b8ca3c2b8efecaa1adc865eb31130"
+      "bytes": 21691,
+      "sha256": "c43e3e40e16ba091083f5e32204b8ef1cdfcceaab0be03c7c5909b427b9d9acd"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1329,8 +1329,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 77561,
-      "sha256": "7a0573d43769c55887df1f93ac6d2eb60cafb79d9ceabb19e7d87c75a7e30d86"
+      "bytes": 77653,
+      "sha256": "7de0ce3958cfba76f611126da422930c381d3b159928dd0040aade63c15db640"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 29475,
-      "sha256": "423bc051f1579f81519e0d8fed1862304fca9f79b77f20f650f9a4791a7e0a03"
+      "bytes": 29509,
+      "sha256": "ab3566ccf647b17f968c1619d13f085944e2e28db061e49a3f4553a3c15a155d"
     },
     {
       "path": "validation/README.md",
