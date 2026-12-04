@@ -198,17 +198,19 @@ def test_a_key_entered_again_after_the_call_was_recorded_is_the_one_sent(
 
 @pytest.mark.parametrize(
     "moved", ["address", "adapter", "another entry", "another secret_key", "no secret_key", "key_mac",
-              "ciphertext gone", "too long", "not an object"]
+              "ciphertext gone", "too long", "key_mac too long", "ciphertext gone, key_mac too long",
+              "not an object"]
 )  # fmt: skip
 def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
     moved: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    endpoint: Recorder, trusting: ssl.SSLContext,
+    endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """Changed around setAISettings: the address or the adapter, the ciphertext and its key_mac copied to another
     entry, the instance's secret_key changed or gone, a key_mac that is not hex, the ciphertext gone with its key_mac
-    left (R1-01), one longer than any key seals to, or capabilities that are not a JSON object. Nothing reaches the
-    endpoint, the new destination included; the run fails as key_unreadable, not as interrupted, and the entry is
-    marked, a non-object replaced rather than added to."""
+    left (R1-01), a ciphertext longer than any key seals to or a key_mac longer than a digest (neither read in full,
+    R2-04; the latter with no ciphertext still a key that is gone), or capabilities that are not a JSON object.
+    Nothing reaches the endpoint, the new destination included; the run fails as key_unreadable, not as interrupted,
+    and the entry is marked, a non-object replaced rather than added to."""
     account = make_account()
     keyed, other = saved(
         live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY},
@@ -227,13 +229,24 @@ def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
         plant(live_db, target, stored(live_db, target)[0], "не hex")
     elif moved in ("ciphertext gone", "too long"):
         change(live_db, target, secret_ciphertext=None if moved == "ciphertext gone" else b"\x01" + bytes(1 << 20))
+    elif moved.endswith("key_mac too long"):
+        plant(live_db, target, None if moved.startswith("ciphertext gone") else stored(live_db, target)[0], "a" * 65)
     elif moved == "not an object":
         change(live_db, target, capabilities=Jsonb([1]))
     else:
         master = bytes(32) if moved == "another secret_key" else b""
+    read: list[tuple[int, int]] = []
+
+    def credentials(master: bytes | None, made: egress_module.Call, entry: Any) -> dict[str, str]:
+        read.append((len(entry.secret_ciphertext or b""), len(entry.key_mac or "")))
+        return real(master, made, entry)
+
+    real = egress_module._credentials
+    monkeypatch.setattr(egress_module, "_credentials", credentials)
     made = call(account, uuid.UUID(target))
     assert refused(engine, config(live_config, endpoint, master=master), made, trusting) == "key_unreadable"
     assert endpoint.requests == [] and stored(live_db, target)[1]["key_unreadable"] is True
+    assert len(read) == 1 and read[0][0] <= keys.SEALED[-1] and read[0][1] <= 2 * keys.MAC_BYTES
 
 
 @pytest.mark.parametrize("opened", ["", "sk test"], ids=["empty", "a space"])
@@ -256,14 +269,23 @@ def test_a_key_that_opens_but_breaks_the_key_rule_sends_nothing(
     assert endpoint.requests == []
 
 
-@pytest.mark.parametrize("when", ["listening", "nothing listening", "keyed after the call was recorded"])
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("listening", "insecure_transport"),
+        ("nothing listening", "insecure_transport"),
+        ("keyed after the call was recorded", "insecure_transport"),
+        ("at an address the settings would not take", "bad_url"),
+    ],
+)
 def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
-    when: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
+    when: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """A key on an http entry, written around setAISettings (which refuses it, 422): insecure_transport. Refused when
     the call is recorded, before anything is connected to, so not a connection failure where nothing listens (R1-02);
-    and at the last hop for a key that came after the call was recorded. Never decrypted; the entry is not marked."""
+    and at the last hop for a key that came after the call was recorded. One whose address the settings would not
+    take is bad_url, as any entry there is (R2-03). Never decrypted; the entry is not marked."""
     plain = Recorder("127.0.0.1", body=VALID).start()
     try:
         account = make_account()
@@ -290,8 +312,10 @@ def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
             plant(live_db, target["id"], sealed, capabilities["key_mac"])
         if when == "nothing listening":
             plain.close()
+        elif when == "at an address the settings would not take":
+            change(live_db, target["id"], base_url=f"http://127.0.0.1:{plain.port}/v 1")
         made = call(account, uuid.UUID(target["id"]))
-        assert refused(engine, config(live_config, endpoint, plain), made, trusting) == "insecure_transport"
+        assert refused(engine, config(live_config, endpoint, plain), made, trusting) == reason
         assert (plain.requests, opened) == ([], [])
         assert "key_unreadable" not in stored(live_db, target["id"])[1]
     finally:
@@ -356,6 +380,56 @@ def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
             return
         with pytest.raises(outbound.Refused, match=f"^{reason}$"):
             outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, **post)  # type: ignore[arg-type]
+        assert recorder.requests == []
+    finally:
+        recorder.close()
+
+
+def test_outbound_sends_the_caller_s_headers_as_they_were_checked(offline_config: AppConfig) -> None:
+    """The caller's headers are copied on entry: an Authorization added to its mapping after the check (while
+    `sending` runs, say) is not sent over http (R2-01)."""
+    recorder = Recorder("127.0.0.1").start()
+    try:
+        target = outbound.Target("remote", f"http://127.0.0.1:{recorder.port}/v1", "openai_compatible",
+                                 "generation", "m")  # fmt: skip
+        headers = {"X-Request-Id": "ok"}
+
+        @contextmanager
+        def sending(end: float) -> Iterator[None]:
+            headers["Authorization"] = f"Bearer {KEY}"
+            yield None
+
+        cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
+        reply = outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, headers=headers, sending=sending)
+        assert reply.status == 200 and authorizations(recorder) == [[]]
+        assert [value for name, value in recorder.seen_headers[0] if name.lower() == "x-request-id"] == ["ok"]
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("source", ["sending", "the caller"])
+def test_outbound_sends_credentials_only_where_the_host_name_is_checked(
+    source: str, offline_config: AppConfig, trusting: ssl.SSLContext, request: pytest.FixtureRequest
+) -> None:
+    """A TLS context that does not check the host name (and so may not check the certificate either) is not trusted
+    with credentials: insecure_transport, nothing sent (R2-02). The same context checking it sends (the last case of
+    the test above)."""
+    recorder = Recorder("127.0.0.1").tls(*models_test(request)).start()
+    try:
+        target = outbound.Target("remote", address(recorder), "openai_compatible", "generation", "m")
+        credentials = {"Authorization": f"Bearer {KEY}"}
+
+        @contextmanager
+        def sending(end: float) -> Iterator[dict[str, str]]:
+            yield credentials if source == "sending" else {}
+
+        trusting.check_hostname = False
+        cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
+        headers = {} if source == "sending" else credentials
+        with pytest.raises(outbound.Refused, match=r"^insecure_transport$"):
+            outbound.post_json(
+                cfg, target, "/chat/completions", PAYLOAD, headers=headers, sending=sending, tls=trusting
+            )
         assert recorder.requests == []
     finally:
         recorder.close()

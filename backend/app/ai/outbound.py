@@ -394,23 +394,26 @@ def post_json(
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
     entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
-    request in place of any `headers` of the same name, whatever its case. Credentials go only over https: headers
-    `sending` gives, and an Authorization header among `headers`, are refused otherwise (`insecure_transport`), the
-    latter before connecting."""
+    request in place of any `headers` of the same name, whatever its case. Credentials go only over https whose
+    certificate and host name are checked: headers `sending` gives, and an Authorization header among `headers`, are
+    refused otherwise (`insecure_transport`), the latter before connecting. `headers` is copied once, on entry, so
+    what is checked is what is sent."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
+    headers = dict(headers or {})
     scheme, host, port, request_path = _url(config, target, path)
-    if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
+    if not all(_header_ok(name, value) for name, value in headers.items()):
         raise Refused("bad_header")
-    if scheme != "https" and any(name.lower() == "authorization" for name in headers or {}):
+    context = tls or ssl.create_default_context()
+    # check_hostname cannot be on with verify_mode CERT_NONE (ssl raises ValueError), so it means both are checked
+    verified = scheme == "https" and context.check_hostname
+    if not verified and any(name.lower() == "authorization" for name in headers):
         raise Refused("insecure_transport")
     candidates = resolve(host, port, end, "host" if target.location == "host" else "remote")
     if not candidates or not all(_address_allowed(config, target, c, port) for c in candidates):
         raise Refused("address_not_allowed")
     checked = list(dict.fromkeys(candidates))
     conn: _PinnedHTTP | _PinnedHTTPS = (
-        _PinnedHTTPS(host, port, checked, end, tls or ssl.create_default_context())
-        if scheme == "https"
-        else _PinnedHTTP(host, port, checked, end)
+        _PinnedHTTPS(host, port, checked, end, context) if scheme == "https" else _PinnedHTTP(host, port, checked, end)
     )
     # compact, as the egress counts a request's tools and response format toward its cost ceiling (ADR-036 point 3)
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -425,12 +428,12 @@ def post_json(
         with deadline:
             with sending(end) if sending is not None else contextlib.nullcontext() as given:
                 credentials = dict(given or {})
-                if credentials and scheme != "https":
+                if credentials and not verified:
                     raise Refused("insecure_transport")
                 if not all(_header_ok(name, value) for name, value in credentials.items()):
                     raise Refused("bad_header")
                 given_names = {name.lower() for name in credentials}
-                kept = {name: value for name, value in (headers or {}).items() if name.lower() not in given_names}
+                kept = {name: value for name, value in headers.items() if name.lower() not in given_names}
                 if deadline.passed():  # checked right before anything is written
                     raise TimeoutError("timed out before anything was written")
                 writing = True

@@ -84,8 +84,9 @@ as `Authorization: Bearer <key>`: an entry holding a key (a ciphertext or a key_
 (`insecure_transport`) when the call is recorded, before anything is connected to, and again at the last hop before
 decrypting; `outbound` sends credentials over https only. A key that cannot be had sends nothing (`key_unreadable`):
 a ciphertext that does not open (no secret_key, another one, damaged, moved, or longer than any key seals to, which
-is never read in full), a key_mac whose ciphertext is gone, or a key that opens empty, breaks the key rule or is not
-the one the entry's key_mac was taken of (a ciphertext swapped back to one from before the key was changed). The
+is never read in full, nor is a key_mac longer than a digest), a key_mac whose ciphertext is gone, or a key that
+opens empty, breaks the key rule or is not the one the entry's key_mac was taken of (a ciphertext swapped back to one
+from before the key was changed). An address the settings would not take is refused as bad_url before any of this. The
 entry is then marked `key_unreadable` (a value that is not a JSON object is replaced, as nothing the program reads is
 in it) where the run is settled, so the call takes no more pooled connections (ADR-031 point 3), and only if the
 entry still holds what was tried: entering the key again (setAISettings) is not undone. The key is never logged,
@@ -120,7 +121,7 @@ from app.ai import adapter, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import Fake
 from app.ai.fake import Request as FakeRequest
-from app.config import AppConfig, shown_url
+from app.config import AppConfig, plain_http_url, shown_url
 from app.db import set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
@@ -195,7 +196,10 @@ ENTRY_FOR_SHARE = f"""
            -- a ciphertext longer than any key seals to is not read: it cannot open
            CASE WHEN octet_length(e.secret_ciphertext) <= {keys.SEALED[-1]} THEN e.secret_ciphertext END
                AS secret_ciphertext,
-           sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->>'key_mac' AS key_mac
+           sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->>'key_mac' IS NOT NULL AS has_mac,
+           -- nor a key_mac longer than a digest: it cannot match
+           CASE WHEN length(e.capabilities->>'key_mac') <= {keys.MAC_BYTES * 2} THEN e.capabilities->>'key_mac' END
+               AS key_mac
     FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id FOR SHARE"""  # noqa: S608
 # The day's spending (ADR-036 point 5), the day being the one (UTC) the statement runs in, besides the run :run (none
 # when a call is recorded): what the rest of the day spent, each run counted at no more than a dollar over the largest
@@ -421,8 +425,10 @@ def _decide_and_record(
         unknown_resource = reason == "resource_not_found"
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
-        if reason is None and entry.keyed and _plain_http(entry.base_url):
-            reason = "insecure_transport"  # ADR-036 point 1: refused before anything is connected to
+        if reason is None and entry.keyed and _plain_http(entry.base_url) and plain_http_url(entry.base_url):
+            # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
+            # refused by the last hop as bad_url, whatever else holds
+            reason = "insecure_transport"
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         reservation = _Reservation(None, None)
@@ -515,7 +521,7 @@ def _credentials(master: bytes | None, call: Call, entry: Any) -> dict[str, str]
     """The locked entry's key as the request's header, or none for an entry that holds no key: neither a ciphertext
     nor a key_mac (ADR-036 point 1). One with a key_mac and no ciphertext lost its key and sends nothing."""
     seen = None if entry.cipher_sha is None else bytes(entry.cipher_sha)
-    if seen is None and entry.key_mac is None:
+    if seen is None and not entry.has_mac:
         return {}
     if _plain_http(entry.base_url):  # before decrypting
         raise outbound.Refused("insecure_transport")
