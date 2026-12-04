@@ -40,6 +40,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片新增一个带费用�
 
 后续事项（B）：`provider_version` 的 `pattern` 在 Draft 2020-12 校验器里接受末尾换行；运行时（pydantic-core 的正则）拒绝，接口用例里有这一条。合同里给 `TestProviderRequest.provider_version` 与 `AIProvider.version` 加 `maxLength: 64` 要走改合同流程，记入 README 的后续事项。
 
-修复在 `775f483`（代码与用例）与 `2bcb0b9`（用例）。`tests/security/test_ai_probe_api.py` 27 个通过；`tests/unit`、`tests/contract`、`tests/integration/test_jobs.py`、`tests/security/test_ai_settings_api.py` 与它合跑 953 个通过（`775f483`）；ruff 与 mypy 通过。
+修复在 `775f483`（代码与用例）与 `2bcb0b9`（用例）。`tests/security/test_ai_probe_api.py` 27 个通过；`uv run --frozen python -m pytest tests/unit tests/contract tests/integration/test_jobs.py tests/security/test_ai_settings_api.py tests/security/test_ai_probe_api.py -q` 在 `775f483` 上退出码 0，953 个通过（本机虚拟机，Python 3.12.14，PostgreSQL 17 容器 `tv-pg17`；日志 `reports/runtime/t029-4a-mutants/regress-r1.log`，SHA-256 `dd52ad11421ceebed9afb82fda7c967ad0421989653ab7d68cd83430aa4707fc`）；`uv run --frozen ruff check backend tests` 退出码 0；`uv run --frozen mypy backend/app` 退出码 0（日志 `mypy-r1.log`，SHA-256 `522d7b3a15704213950b7053c882b6ddd0c41149631300ce6c1933d21b5971c3`）。
 
 变异（`spec3.json`，8 个，在 `775f483` 上跑）全部被抓到：去掉同键锁、锁只按工作区、先复核凭据再等锁、不复核凭据、上限算不成金额时放行、按 28 位精度比较、remote 嵌入条目也要求上限、`allow_billable` 宽松比较。日志 `reports/runtime/t029-4a-mutants/batch3/mutants.log`（SHA-256 `9c77df3ece8e9a014a969cd601bc1cdd5f1e284e139947bb686f05a6d22fae16`）。其中“先复核凭据再等锁”是靠 900 秒超时抓到的：变异后请求先锁住会话行再等咨询锁，用例让会话过期的更新等这一行，持锁的用例又在等那条更新，于是挂住。用例给那条更新加上 5 秒 `lock_timeout`（`2bcb0b9`），再跑（`spec4.json`）10 秒内被抓到，日志 `batch4/mutants.log`（SHA-256 `e75430beeea345b6457985a9a353b8048ca4d9048873570a7b27723c556abe1b`）。
+
+## 第 2 轮
+
+审核 `b2d1b05..6113b8e`，合同 `contract-2.txt`。结果 `reports/runtime/codex-review-20261204T233218Z-r2.gaNHzI/review.json`（SHA-256 `33824ab3376aa1065fc3f7f360dfcb1a7ed82c856c059244e6a7952cc07036b8`）：0 高 1 中 1 低。
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 中 | `version` 用 JSON 解码成双精度的价格算指纹，费用检查用十进制原值：绕过设置接口把输入价从 `100.0` 改成 `100.000000000000001`，两者是同一个双精度值，指纹不变，旧的确认仍能入队 | 成立 | getAISettings 与 testAIProvider 都改为对每个价格已存的 JSON 文本（`::text`）取指纹，JSON null 与没有价格一样读作 NULL（否则只是把 null 写成显式 null 也会换指纹，`test_a_connector_entry_never_shows_or_keeps_a_model_address` 抓到了这一点）。testAIProvider 里按出口读法读的价格改名为 `egress_*_price`，与之区分。新用例：先存 `100.0`、再存 `100.000000000000001`，getAISettings 显示的价格相同而 version 不同，旧 version 409 `provider_changed`、不入队，新 version 入队 |
+| R2-02 | 低 | 第 1 轮 953 个通过的记录没有命令、环境、退出码与日志 | 成立 | 补上命令、环境、退出码与日志路径和 SHA-256（见上一节）；以后每轮照此记录 |
+
+修复在 `8e95af6`。`tests/security/test_ai_probe_api.py` 28 个通过；第 1 轮同一条命令退出码 0，954 个通过（日志 `reports/runtime/t029-4a-mutants/regress-r2.log`，SHA-256 `4690bc6459cb7b0b6d595f135cef326ef301133eac4963e46c2481081a87cc0d`；跑的是 `6113b8e` 加上随后提交为 `8e95af6` 的改动）；ruff 与 mypy 退出码 0。
+
+变异（`spec5.json`，6 个，在 `8e95af6` 上跑）全部被抓到：testAIProvider 或 getAISettings 一方仍按双精度取指纹、一方把 JSON null 当成文本、指纹不含输入价、两方都按双精度（原来的缺陷）。日志 `batch5/mutants.log`（SHA-256 `8b25dd59885a4ac822ca2015c39c157bcd1945c0318dede5d59d21e6787a8fd0`）。
