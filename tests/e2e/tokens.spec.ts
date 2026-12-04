@@ -3,7 +3,7 @@
 // made its article, while one with a read scope alone is refused (403); revoked here, the token is refused (401).
 // Another signed-in device is listed and signed out from here, and that device's session ends.
 import { randomUUID } from 'node:crypto';
-import { type APIRequestContext, expect, type Page, test } from '@playwright/test';
+import { type APIRequestContext, expect, type Locator, type Page, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
 
@@ -20,6 +20,27 @@ test.use({ locale: 'zh-CN', trace: 'off', screenshot: 'off' });
 test.afterEach(async ({ page }) => {
   await page.goto('about:blank');
 });
+
+// Seen, not only laid out: not hidden by visibility, nor transparent (an ancestor's opacity counts too), which
+// Playwright's own visibility does not look at; each option under both its names, as the three engines took them up at
+// different times.
+const SEEN: CheckVisibilityOptions = {
+  opacityProperty: true,
+  checkOpacity: true,
+  visibilityProperty: true,
+  checkVisibilityCSS: true,
+};
+
+/** The text of each of `elements` that one can see (SEEN), in order. */
+function seen(elements: Locator): Promise<string[]> {
+  return elements.evaluateAll(
+    (all, options) =>
+      all
+        .filter((element) => element.checkVisibility(options))
+        .map((element) => (element as HTMLElement).innerText.trim()),
+    SEEN,
+  );
+}
 
 /**
  * Whether `secret` is anywhere on the page: in its markup, in its text (one secret split across elements included, as
@@ -87,18 +108,13 @@ async function makeToken(page: Page, name: string, scopes: string[], secrets: st
   await expect(made.getByText(zh('settings.tokens.shown_once'))).toBeVisible();
   // Read in the page and checked by count and visibility alone: no locator's account of the element (a strict-mode
   // error lists what it found) can carry the secret into the log.
-  const found = await page.evaluate(() =>
-    [...document.querySelectorAll<HTMLElement>('[role="dialog"] code.token')].map((code) => ({
-      // Shown, not only laid out: not hidden by visibility, nor transparent (an ancestor's opacity counts too); each
-      // option under both its names, as the three engines took them up at different times.
-      visible: code.checkVisibility({
-        opacityProperty: true,
-        checkOpacity: true,
-        visibilityProperty: true,
-        checkVisibilityCSS: true,
-      }),
-      text: code.innerText.trim(),
-    })),
+  const found = await page.evaluate(
+    (options) =>
+      [...document.querySelectorAll<HTMLElement>('[role="dialog"] code.token')].map((code) => ({
+        visible: code.checkVisibility(options), // seen (SEEN), not only laid out
+        text: code.innerText.trim(),
+      })),
+    SEEN,
   );
   expect(
     found.map((code) => code.visible),
@@ -141,11 +157,9 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
     await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
     const rows = page.locator('table tbody tr');
     const writerRow = rows.filter({ hasText: 'e2e writer' });
-    // Each row's scopes as one sees them: the visible ones, exactly these.
-    await expect(writerRow.locator('.scope').filter({ visible: true })).toHaveText(['ingest:write', 'jobs:read']);
-    await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope').filter({ visible: true })).toHaveText([
-      'resource:read',
-    ]);
+    // Each row's scopes as one sees them (SEEN): exactly these.
+    await expect.poll(() => seen(writerRow.locator('.scope'))).toEqual(['ingest:write', 'jobs:read']);
+    await expect.poll(() => seen(rows.filter({ hasText: 'e2e reader' }).locator('.scope'))).toEqual(['resource:read']);
     expect(await page.locator('code.token').count(), 'no secret element').toBe(0);
     expect(await shows(page, writer), 'listed again, the writer’s secret is not shown again').toBe(false);
     expect(await shows(page, reader), 'listed again, the reader’s secret is not shown again').toBe(false);
