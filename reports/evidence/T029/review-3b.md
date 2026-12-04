@@ -100,3 +100,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片改设置接口里模�
 变异（`spec6.json`，1 个，在 `c68e743` 上跑）被抓到：按冒号切出协议。日志 `reports/runtime/t029-3b-mutants/batch6/mutants.log`，SHA-256 `4418672fc44a12c3baeef416f5be7df3d8da46725ae55fbd48da9f0aecdf28c6`。
 
 高、中级条数：1（第 4 轮 1；与上一轮持平一次，还没到连续两轮不减少）。
+
+## 第 6 轮
+
+- 审核的提交：`cfeedb7...1b38ab9`（effort xhigh；上一轮之后的修复 `0f8518c..1b38ab9`）
+- 结论：changes_requested；高 0、中 1、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T205954Z-r6.iDQnPs/review.json`，SHA-256 `33a6ce129e04a2007bfbaf36c3ef28cbe979d98e9d9cfbf206c2c51e7f4e71d7`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`677083c`） |
+|---|---|---|---|---|
+| R6-01 | 中 | 测试辅助函数 `_reorder` 只给其他行的 `created_at` 加一秒；两行本来相差一秒以上时，指定的行并没有排到首位，而调用方没有断言实际顺序，重发用例可能没测到“库里顺序与请求相反” | 成立 | 把指定行的 `created_at` 设为本工作区最早时间减一秒，并在辅助函数里断言它按 `(created_at, id)` 排在首位。变异（`spec7.json`：重排不生效）被抓到 |
+
+跟进意见（不在本小片）：`plain_http_url` 收下路径里带反斜杠的 https 地址，而最后一跳的 `_url` 对它返回 `bad_url`，使用者能保存、用的时候才发现不可用。留给以后统一地址校验时处理，记进 README 的已知边界。
+
+测试（`677083c`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_ai_settings_keys.py tests/security/test_ai_settings_api.py tests/contract` 退出码 0，263 个通过；`reports/runtime/t029-3b-mutants/tests-6.out` SHA-256 `15ec96143a0d25d6ecf1e53f8bfd297786f7be358428edbe451c980dba6ab776`。变异日志 `reports/runtime/t029-3b-mutants/batch7/mutants.log`，SHA-256 `f5e9b54e59188a5e63543151cdf4c8e644fba175bec52e1cb81556c3f2ce08d0`。
+
+高、中级条数：1（第 4、5 轮各 1）。第 4、5、6 轮连续两轮没有减少，按 codex-review 第 5 条停审，对 `1b38ab9` 之后的修复做收口复核。
