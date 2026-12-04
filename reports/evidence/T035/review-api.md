@@ -1,0 +1,69 @@
+# T035 第 1 片审核记录（分支 agent/t035-api）
+
+`cancelIngestion`、`retryJob`、`getJob` 三个接口与它们的测试（R035、R019，ADR-040）。叠在 `agent/t011-identity`（PR #54）上；审核的差异是 `agent/t035-prereq...HEAD`，`agent/t035-prereq` 是 `agent/t011-identity` 合并 ADR-040 分支（PR #58）。规则见 `.claude/skills/codex-review/SKILL.md`；接口、认证与数据，用 xhigh。合同原文（T035 的验收与步骤、OpenAPI、docs/07、docs/16、ADR-040 的接口部分与代价、已有实现的事实）在每轮的 `prompt.md` 里。
+
+## 第 1 轮
+
+- 审核的提交：`0f8ed62...fbc8e3a`
+- 结论：changes_requested；高 1、中 3、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261204T045300Z-r1.1iiayO/review.json`，SHA-256 `3943bf8132cf242c07398849c315b80a891f1f48b1e4afa94c64da3fb1329646`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`00047e6`） |
+|---|---|---|---|---|
+| R1-01 | 高 | 等锁期间被吊销或过期的访问令牌仍能撤销、重试：`still_signed_in` 只核对浏览器会话 | 成立 | `still_signed_in` 也核对令牌（`TOKEN_STILL_VALID`）；测试加令牌的情形 |
+| R1-02 | 中 | 同一存入的另一个任务在排，就让已结束的存入可以撤销；`getIngestion` 只看第一个任务 | 成立 | 只有第一个任务在失败以后又排上，才算还在进行；测试：已完成、已失败的存入另有任务在排仍回 409 |
+| R1-03 | 中 | 撤销与重试的 `updated_at` 用事务开始时的 `now()`，等锁期间 worker 写下的时间可能更晚，任务的时间倒退 | 成立 | 三处改用锁之后的 `clock_timestamp()`；测试两种先后 |
+| R1-04 | 中 | 测试没有覆盖路径参数的格式：换成接受无连字符的 `UUID` 也能通过 | 成立 | 三个接口各四种非法写法回 422，大写的合法写法回 404 |
+
+变异（`fbc8e3a` 之后的提交上，8 个，全部抓到）：`reports/runtime/t035-mutants/batch3/mutants.log`，SHA-256 `56aef17facef5fc0ceaded58b7b20cfcb9143a9fa4d7583804b45ab22cfaa389`。
+
+后续待办：ADR 文字与合同引文的版本（第 3 轮前把 ADR 的最终版合进 prereq，已对齐）；`pipeline._make`、`_failed` 的失败项条件没有排除 `ITEM_FAILED`（见文末）。
+
+高、中级条数：4。
+
+## 第 2 轮
+
+- 审核的提交：`0f8ed62...00047e6`
+- 结论：changes_requested；高 1、中 3、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261204T050223Z-r2.5oVo30/review.json`，SHA-256 `c828108d53f67f2a5d02a7c1e55ace1375a0389a814d13fe7ddade1f75becb24`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`689c13e`、`faa63ab`） |
+|---|---|---|---|---|
+| R2-01 | 高 | 等锁期间停用了用户或工作区，请求照样写入；新的请求已经会 401 | 成立 | 锁后的核对与认证问的一样：用户与工作区没有停用；测试会话与令牌各三种（吊销、停用用户、停用工作区） |
+| R2-02 | 中 | 管理员取消了第一个任务以后，使用者的撤销只回 200，不把存入、其余任务与项改为撤销 | 成立 | 这种情形照常写入撤销；测试核对存入、项与另一个任务的状态 |
+| R2-03 | 中 | 状态判断在锁后的认证核对之前，已失效的调用方能分辨“已撤销”与“已结束” | 成立 | 锁一拿到就核对，之后才回答找到的任何东西（包括 404）；测试持锁方改了状态又吊销会话，回 401 |
+| R2-04 | 中 | 测试留下载荷为空、可以被领的 `ingest` 任务，后面的 `run_jobs` 会处理它 | 成立 | 附属任务改用没有处理函数的类型（`usage_rollup`） |
+
+变异 5 个（`689c13e`）：`token-ignores-disabled` 没有抓到，补令牌加停用用户、工作区的用例（`faa63ab`）后重跑抓到。`reports/runtime/t035-mutants/batch4/mutants.log`，SHA-256 `170136c01653cf853c3d04aba28b6fe0873f6e1793571dc7af0fbaa4c1558aca`；`batch5/mutants.log`，SHA-256 `126adfb108ba38f3bbea73162b878582871d031b28451633b339db263e4480d1`。
+
+高、中级条数：4、4。
+
+## 第 3 轮
+
+- 审核的提交：`0f8ed62...faa63ab`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 2 条
+- 原始结果：`reports/runtime/codex-review-20261204T051023Z-r3.vosUmv/review.json`，SHA-256 `85949b8d7c8a90bcd2cd763c016e826304cb56aa7082efc90f2045c778f46e61`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`4dd3e32`） |
+|---|---|---|---|---|
+| R3-01 | 中 | 共享资源的测试只核对资源与来源还在，移到回收站也能通过 | 成立 | 撤销前后资源的 `library_state`、`deleted_at`、`revision`、`updated_at` 都不变 |
+| R3-02 | 中 | “撤销先提交”的测试在 worker 第一次核对租约时就失败，没有经过写回结束时的最后核对 | 成立 | 新用例：worker 过了第一次核对、开始写回以后撤销提交，写回由最后核对整体回滚，任务仍是撤销 |
+
+之前把 ADR-040 的最终版（PR #58 的 `9d332f1`）合进 `agent/t035-prereq`（`f66f3d4`）与本分支（`81fcd89`）。变异 2 个（`succeed-unchecked`、`cancel-trashes`），全部抓到：`batch6/mutants.log`，SHA-256 `88bdfda579fbab336dac86a0b317251c4b8f23d3204a9163835fa2046c3cb138`。
+
+高、中级条数：4、4、2。
+
+## 第 4 轮
+
+- 审核的提交：`f66f3d4...4dd3e32`
+- 结论：changes_requested；高 0、中 2、低 0；后续待办 1 条
+- 原始结果：`reports/runtime/codex-review-20261204T052248Z-r4.dUZp6l/review.json`，SHA-256 `bbb7c98d88eba600f83ca7a2593f48f03eb3e35b0ccb659858c982af84baef49`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`29db777`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 撤销只测了附属任务在排的情形；删掉 `retry_wait` 或 `blocked`，或整个状态条件，测试照样通过 | 成立 | 七种状态逐一核对：没有结束的四种改为撤销并清空租约，已结束的三种不变 |
+| R4-02 | 中 | 测试只按 OpenAPI 校验回应，没有校验请求 | 成立 | 请求按合同的操作构造（方法、路径），核对它只要求路径上的 `id`、没有请求体，`id` 按合同的格式校验；非法写法的用例先确认合同的格式也拒绝它 |
+
+变异 3 个，全部抓到：`batch7/mutants.log`，SHA-256 `1b0c877da4be8eff238f50c6c1181a2fc3b34c9eff82d63f89b6b46f1844bd18`。
+
+高、中级条数：4、4、2、2。
