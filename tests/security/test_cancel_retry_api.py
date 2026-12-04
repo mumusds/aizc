@@ -580,6 +580,53 @@ def test_a_revocation_under_way_when_the_request_checks_its_credential_is_waited
     ]
 
 
+@pytest.mark.parametrize("via", ["session", "token"])
+@pytest.mark.parametrize("what", ["cancel", "retry"])
+def test_a_credential_that_ran_out_while_the_request_waited_for_its_row_is_refused(
+    saver: Saver, engine: Any, what: str, via: str
+) -> None:
+    """The request's session or access token runs out while the request waits for the credential's row, which another
+    transaction holds and then rolls back (nothing changed in the row): the check after the wait sees the time, 401,
+    and nothing is written."""
+    receipt = saver.save(REPO)
+    if what == "retry":
+        fail_for_good(engine, saver, receipt["job_id"])
+    headers = issue(saver, ["ingest:write"])[1] if via == "token" else None
+    table = "sessions" if via == "session" else "api_tokens"
+    with saver.db.admin() as su:
+        su.execute(
+            f"UPDATE {table} SET expires_at = clock_timestamp() + interval '2 seconds' WHERE user_id = %s",  # noqa: S608
+            (saver.account.user_id,),
+        )
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute(f"SELECT 1 FROM {table} WHERE user_id = %s FOR UPDATE", (saver.account.user_id,))  # noqa: S608
+        asked = behind(
+            saver,
+            holder,
+            lambda: (
+                retry(saver, receipt["job_id"], headers)
+                if what == "retry"
+                else cancel(saver, receipt["ingestion_id"], headers)
+            ),
+        )
+        deadline = time.monotonic() + 10
+        while saver.rows(
+            f"SELECT 1 FROM {table} WHERE user_id = %s AND expires_at > clock_timestamp()",  # noqa: S608
+            saver.account.user_id,
+        ):
+            assert time.monotonic() < deadline, "the credential never ran out"
+            time.sleep(0.05)
+        holder.rollback()
+    assert code(asked.finish()) == (401, "unauthenticated")
+    assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [
+        ("failed" if what == "retry" else "queued",)
+    ]
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
+        ("failed" if what == "retry" else "accepted",)
+    ]
+
+
 @pytest.mark.parametrize("what", ["cancel", "retry"])
 def test_a_caller_ended_while_it_waited_learns_nothing_of_what_it_waited_for(
     saver: Saver, engine: Any, what: str
