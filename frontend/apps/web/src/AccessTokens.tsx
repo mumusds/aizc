@@ -35,6 +35,7 @@ const VALID_FOR: [number, MessageKey][] = [
 const DAY_MS = 86_400_000;
 const NAME_MAX = 100; // TokenRequest.name's maxLength
 const TICK_MS = 15_000; // how often "expired" and "how long ago" are worked out again while the section is open
+const CREATE_WAIT_MS = 30_000; // a creation with no whole answer by then, its body included, is given up (unknown)
 
 interface Token {
   id: string;
@@ -59,6 +60,10 @@ function ago(locale: string, at: string, now: number): string {
   if (Math.abs(seconds) < 86_400) return words.format(Math.trunc(seconds / 3600), 'hour');
   return words.format(Math.trunc(seconds / 86_400), 'day');
 }
+
+/** The server said yes (a 2xx status), but the answer's body never came whole: what was asked has been done. */
+const answeredYes = (failure: unknown) =>
+  failure instanceof ApiFailure && failure.status >= 200 && failure.status < 300;
 
 /**
  * A listing as listTokens gives it, with what this page did while it was on its way: tokens made since (kept, after the
@@ -123,23 +128,28 @@ export function AccessTokens() {
     );
   };
   const readTokens = () => read<Token>('/tokens', (items) => setTokens((list) => merged(items, list)));
+  const readDevices = () => read<Device>('/auth/sessions', setDevices);
 
   useEffect(() => {
     const opened = new AbortController();
     shown.current = opened;
     void readTokens();
-    void read<Device>('/auth/sessions', setDevices);
+    void readDevices();
     return () => opened.abort();
   }, []); // read when the section opens
 
+  // A yes whose body never came is a yes. A 404 says the list is out of date (already gone): it is read again.
   const revoke = async (token: Token) => {
     setRevoking(null);
     setBusy(token.id);
     try {
-      await call('DELETE', `/tokens/${token.id}`);
+      await call('DELETE', `/tokens/${token.id}`).catch((failure: unknown) => {
+        if (!answeredYes(failure)) throw failure;
+      });
       setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list);
     } catch (failure) {
       failed(failure);
+      if (failure instanceof ApiFailure && failure.status === 404) void readTokens();
     } finally {
       setBusy(null);
     }
@@ -148,26 +158,31 @@ export function AccessTokens() {
   const signOut = async (device: Device) => {
     setBusy(device.id);
     try {
-      await call('DELETE', `/auth/sessions/${device.id}`);
+      await call('DELETE', `/auth/sessions/${device.id}`).catch((failure: unknown) => {
+        if (!answeredYes(failure)) throw failure;
+      });
       setDevices((list) => list?.filter((each) => each.id !== device.id) ?? list);
       notify('settings.devices.signed_out');
     } catch (failure) {
       failed(failure);
+      if (failure instanceof ApiFailure && failure.status === 404) void readDevices();
     } finally {
       setBusy(null);
     }
   };
 
   const date = new Intl.DateTimeFormat(locale, { dateStyle: 'medium' });
+  // Expired by this device's clock, which may run ahead of the server's: it can still be revoked.
   const state = (token: Token) =>
     token.revoked ? (
       <Pill>{text('settings.tokens.revoked')}</Pill>
-    ) : Date.parse(token.expires_at) <= now ? (
-      <Pill tone="warn">{text('settings.tokens.expired')}</Pill>
     ) : (
-      <Button small variant="danger" disabled={busy === token.id} onClick={() => setRevoking(token)}>
-        {text('settings.tokens.revoke')}
-      </Button>
+      <span className="inline">
+        {Date.parse(token.expires_at) <= now && <Pill tone="warn">{text('settings.tokens.expired')}</Pill>}
+        <Button small variant="danger" disabled={busy === token.id} onClick={() => setRevoking(token)}>
+          {text('settings.tokens.revoke')}
+        </Button>
+      </span>
     );
 
   return (
@@ -272,7 +287,10 @@ export function AccessTokens() {
           }}
         />
       )}
-      {secret !== null && <ShownOnce secret={secret} onClose={() => setSecret(null)} />}
+      {secret !== null && (
+        // Closes this secret only: a copy that ends after it was closed must not close the next one.
+        <ShownOnce secret={secret} onClose={() => setSecret((shown) => (shown === secret ? null : shown))} />
+      )}
       {revoking && (
         <Dialog
           title={text('settings.tokens.revoke_title')}
@@ -297,8 +315,8 @@ type Problem = 'name' | 'scope' | 'form';
 
 /**
  * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. An answer
- * that was a yes but whose body never came (`made`), or no answer at all, may have made a token: `onUnsure` has the
- * listing read again; after a yes the form closes, so that the same token is not asked for twice.
+ * that was a yes but whose body never came (`made`), or no answer at all (within CREATE_WAIT_MS), may have made a
+ * token: `onUnsure` has the listing read again; after a yes the form closes, so the same token is not asked for twice.
  */
 function CreateToken({
   onClose,
@@ -332,6 +350,8 @@ function CreateToken({
     if (!name.trim()) return setProblem('name');
     if (scopes.size === 0) return setProblem('scope');
     setBusy(true);
+    const wait = new AbortController();
+    const timer = setTimeout(() => wait.abort(), CREATE_WAIT_MS);
     try {
       const made = await call<{ token: string; info: Token }>(
         'POST',
@@ -341,15 +361,17 @@ function CreateToken({
           scopes: SCOPES.filter((scope) => scopes.has(scope)),
           expires_at: new Date(Date.now() + days * DAY_MS).toISOString(),
         },
-        { status: 201 },
+        { status: 201, signal: wait.signal },
       );
       onCreated(made.info, made.token);
     } catch (failure) {
       setBusy(false);
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
-      if (failure instanceof ApiFailure && failure.status >= 200 && failure.status < 300) return onUnsure(true);
+      if (answeredYes(failure)) return onUnsure(true);
       if (failure instanceof ApiFailure && failure.status === 0) onUnsure(false);
       setProblem('form');
+    } finally {
+      clearTimeout(timer);
     }
   };
 

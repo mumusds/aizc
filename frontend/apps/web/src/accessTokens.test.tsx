@@ -74,7 +74,7 @@ const CONTRACT_SCOPES = (
   }
 ).components.schemas.TokenRequest.properties.scopes.items.enum;
 
-type Answer = (body: unknown) => Response | Promise<Response>;
+type Answer = (body: unknown, init?: RequestInit) => Response | Promise<Response>;
 /** Answers currentUser, then each request by its method and path; `asked` records each with its body. */
 function server(routes: Record<string, Answer | Answer[]>, locale: Locale = 'zh-CN') {
   const asked: { call: string; body: unknown }[] = [];
@@ -86,7 +86,7 @@ function server(routes: Record<string, Answer | Answer[]>, locale: Locale = 'zh-
     const route = routes[call];
     const answer = Array.isArray(route) ? route.shift() : route;
     if (!answer) throw new Error(`unexpected ${call}`);
-    return answer(body);
+    return answer(body, init);
   }) as typeof fetch;
   return asked;
 }
@@ -147,12 +147,27 @@ const make = async (name: string) => {
   await type(dialog()?.querySelector('input:not([type="checkbox"])') as HTMLInputElement, name);
   await submit();
 };
-/** A 201 whose body breaks on the way: the token was made, its secret never came. */
-const brokenBody = () =>
+/** A yes whose body breaks on the way: what was asked was done (a token made: its secret never came). */
+const brokenBody = (status: number) => () =>
   new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError('the connection broke')) }), {
-    status: 201,
+    status,
     headers: { 'content-type': 'application/json' },
   });
+/** No answer until the request is given up; then it fails as fetch fails then. */
+const noAnswer: Answer = (_body, init) =>
+  new Promise((_answer, fail) =>
+    init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError'))),
+  );
+/** A yes whose body never ends until the request is given up. */
+const hangingBody: Answer = (_body, init) =>
+  new Response(
+    new ReadableStream({
+      start: (stream) =>
+        init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+    }),
+    { status: 201, headers: { 'content-type': 'application/json' } },
+  );
+const REVOKE_TEXT = zh['settings.tokens.revoke'];
 
 test('the section lists the tokens, revoked and expired ones too, and the signed-in devices', async () => {
   const asked = server(listing());
@@ -164,7 +179,8 @@ test('the section lists the tokens, revoked and expired ones too, and the signed
   assert.deepEqual(rows(0).map(cells), [
     ['mcp', 'ingest:writesearch:read', date.format(Date.parse(ACTIVE.expires_at)), zh['settings.tokens.revoke']],
     ['旧扩展', 'ingest:write', date.format(Date.parse(REVOKED.expires_at)), zh['settings.tokens.revoked']],
-    ['cli', 'resource:read', date.format(Date.parse(EXPIRED.expires_at)), zh['settings.tokens.expired']],
+    // expired by this device's clock, which may run ahead of the server's: it can still be revoked
+    ['cli', 'resource:read', date.format(Date.parse(EXPIRED.expires_at)), zh['settings.tokens.expired'] + REVOKE_TEXT],
   ]);
   const words = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' });
   assert.deepEqual(rows(1).map(cells), [
@@ -281,6 +297,71 @@ test('copying the secret closes it; where the clipboard is refused, the dialog s
   assert.deepEqual(notices(), []);
 });
 
+test("a copy that ends after its secret was closed leaves the next token's secret open", async () => {
+  const made = { ...TOKEN, expires_at: at(90 * DAY), revoked: false };
+  server({
+    ...listing([]),
+    'POST /api/v1/tokens': [
+      () => json(201, { token: 'zct_one', info: made }),
+      () => json(201, { token: 'zct_two', info: { ...made, id: '00000000-0000-4000-8000-000000000009' } }),
+    ],
+  });
+  await open();
+  let copiedLate = () => {};
+  Object.defineProperty(dom.window.navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: () =>
+        new Promise<void>((done) => {
+          copiedLate = done;
+        }),
+    },
+  });
+  await make('mcp');
+  await click(button(zh['settings.tokens.copy'])); // still copying
+  await click(button(zh['settings.tokens.saved']));
+  await make('mcp');
+  copiedLate();
+  await settle();
+  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_two');
+});
+
+test('a creation given up after its wait keeps the form when no answer came, and closes it when a yes came', async (t) => {
+  const asked = server({
+    ...listing([]),
+    'GET /api/v1/tokens': [
+      () => json(200, { items: [] }),
+      () => json(200, { items: [] }),
+      () => json(200, { items: [ACTIVE] }),
+    ],
+    'POST /api/v1/tokens': [noAnswer, hangingBody],
+  });
+  await open();
+  await click(button(zh['settings.tokens.create']));
+  await type(dialog()?.querySelector('input:not([type="checkbox"])') as HTMLInputElement, 'mcp');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await submit();
+  await act(async () => t.mock.timers.tick(29_999));
+  assert.equal(button(zh['settings.tokens.submit'])?.disabled, true, 'still waiting');
+  await act(async () => t.mock.timers.tick(1));
+  t.mock.timers.reset();
+  await settle();
+  assert.equal(dialog()?.querySelector('.form__error')?.textContent, zh['auth.unavailable']);
+  assert.equal(button(zh['settings.tokens.submit'])?.disabled, false, 'it can be sent again');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await submit();
+  await act(async () => t.mock.timers.tick(30_000));
+  t.mock.timers.reset();
+  await settle();
+  assert.ok(dialog() === null, 'a yes came: closed, not asked for twice');
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  assert.equal(asked.filter((each) => each.call === 'GET /api/v1/tokens').length, 3, 'read again after each');
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['mcp'],
+  );
+});
+
 test('a token that cannot be made says so in the dialog, which stays with what was filled in', async () => {
   server({ ...listing([]), 'POST /api/v1/tokens': () => json(500, { error: { code: 'internal' } }) });
   await open();
@@ -298,7 +379,7 @@ test('a token made whose secret never came closes the form and is listed again, 
   const asked = server({
     'GET /api/v1/tokens': [() => json(200, { items: [] }), () => json(200, { items: [lost] })],
     'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
-    'POST /api/v1/tokens': brokenBody,
+    'POST /api/v1/tokens': brokenBody(201),
   });
   await open();
   await make('lost');
@@ -382,7 +463,7 @@ test('expiry and how long ago are worked out again while the section is open, an
   assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoke']);
   assert.equal(cells(rows(1)[1])[1], words.format(-3, 'hour'));
   await act(async () => mock.timers.tick(15_000));
-  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.expired'], 'expired while the section was open');
+  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.expired'] + REVOKE_TEXT, 'expired while the section was open');
   await act(async () => {
     mock.timers.setTime(Date.now() + 3_600_000); // an hour away, no tick meanwhile
     document.dispatchEvent(new dom.window.Event('visibilitychange'));
@@ -405,6 +486,52 @@ test('a token is revoked only once confirmed, and then shows as revoked', async 
     [`DELETE /api/v1/tokens/${TOKEN.id}`],
   );
   assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoked']);
+});
+
+test('a revocation or sign-out whose yes lost its body is done', async () => {
+  const asked = server({
+    ...listing([ACTIVE]),
+    [`DELETE /api/v1/tokens/${TOKEN.id}`]: brokenBody(200),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: brokenBody(200),
+  });
+  await open();
+  await click(button(zh['settings.tokens.revoke']));
+  await click(dialog()?.querySelector('.btn--danger'));
+  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoked']);
+  await click(button(zh['settings.devices.sign_out']));
+  assert.deepEqual(
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
+  );
+  assert.deepEqual(notices(), [zh['settings.devices.signed_out']]);
+  assert.equal(asked.filter((each) => each.call.startsWith('GET')).length, 2, 'nothing read again after a yes');
+});
+
+test('a revocation or sign-out answered 404 has the list read again', async () => {
+  const asked = server({
+    'GET /api/v1/tokens': [
+      () => json(200, { items: [ACTIVE] }),
+      () => json(200, { items: [{ ...ACTIVE, revoked: true }] }),
+    ],
+    'GET /api/v1/auth/sessions': [
+      () => json(200, { items: devices() }),
+      () => json(200, { items: devices().slice(0, 1) }),
+    ],
+    [`DELETE /api/v1/tokens/${TOKEN.id}`]: () => json(404, { error: { code: 'not_found' } }),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: () => json(404, { error: { code: 'not_found' } }),
+  });
+  await open();
+  await click(button(zh['settings.tokens.revoke']));
+  await click(dialog()?.querySelector('.btn--danger'));
+  await settle();
+  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoked'], 'as the server lists it now');
+  await click(button(zh['settings.devices.sign_out']));
+  await settle();
+  assert.deepEqual(
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
+  );
+  assert.equal(asked.filter((each) => each.call.startsWith('GET')).length, 4);
 });
 
 test('a revocation that fails leaves the token as it was and says so', async () => {
