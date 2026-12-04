@@ -390,11 +390,13 @@ def _check_entries(
 
 def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
     """The fields a non-empty key refuses, whatever stored entry the item is taken for: only a remote entry takes a
-    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1)."""
+    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1), so any other scheme too
+    (R4-01)."""
     if not item.api_key:
         return []
     fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
-    return [*fields, "base_url"] if _plain(item) else fields
+    https = item.base_url.split(":", 1)[0].lower() == "https"
+    return [*fields, "base_url"] if item.location == "remote" and not https else fields
 
 
 def _plain(item: schemas.AIProviderWrite) -> bool:

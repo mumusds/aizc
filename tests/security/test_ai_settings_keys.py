@@ -230,9 +230,12 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
         assert body["error"]["code"] == "encryption_unavailable" and body["error"]["retryable"] is False
         assert page.get(AI).json() == before
         assert KEY not in response.text and KEY not in caplog.text
-        plain = as_written(entry, base_url="http://llm.example.com/v1", api_key=KEY)
-        response = put(page, csrf, settings([as_written(entry, location="host", api_key=KEY), plain]))
-        assert refused(response, contract) == ["body.providers.0.api_key", "body.providers.1.base_url"]
+        keyed = [
+            REMOTE | {"location": "host", "api_key": KEY},
+            *(REMOTE | {"base_url": f"{scheme}://llm.example.com/v1", "api_key": KEY} for scheme in ("http", "ftp")),
+        ]
+        fields = ["body.providers.0.api_key", "body.providers.1.base_url", "body.providers.2.base_url"]
+        assert refused(put(page, csrf, settings(keyed)), contract) == fields
         (deleted,) = saved(page, csrf, contract, as_written(entry, api_key=""))
         assert deleted["api_key_configured"] is False
     finally:
