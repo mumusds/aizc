@@ -64,3 +64,11 @@ test('on touch screens each command in the command menu is a touch target high',
   const value = new RegExp(`--${rule[1]}:\\s*(\\d+)px`).exec(tokens);
   assert.ok(Number(value?.[1]) >= 44, `--${rule[1]} is ${value?.[1]}px`);
 });
+
+test('on touch screens each scope in the token dialog is a touch target high: its whole row is the checkbox', () => {
+  const pages = readFileSync(new URL('./pages.css', import.meta.url), 'utf8');
+  const rule = /@media \(any-pointer: coarse\) \{[^@]*?\.checks label \{\s*min-height: var\(--([\w-]+)\);/.exec(pages);
+  assert.ok(rule, 'no touch-screen height for the scope rows');
+  const value = new RegExp(`--${rule[1]}:\\s*(\\d+)px`).exec(tokens);
+  assert.ok(Number(value?.[1]) >= 44, `--${rule[1]} is ${value?.[1]}px`);
+});

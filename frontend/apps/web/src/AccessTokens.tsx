@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
@@ -10,7 +10,7 @@ import { Field } from './ui/Field.tsx';
 import { Pill } from './ui/Pill.tsx';
 
 /** TokenRequest's scopes (contracts/openapi.yaml), in its order, shown as written (ADR-039: not translated). */
-export const SCOPES = [
+const SCOPES = [
   'ingest:write',
   'resource:read',
   'resource:write',
@@ -34,6 +34,7 @@ const VALID_FOR: [number, MessageKey][] = [
 ];
 const DAY_MS = 86_400_000;
 const NAME_MAX = 100; // TokenRequest.name's maxLength
+const TICK_MS = 15_000; // how often "expired" and "how long ago" are worked out again while the section is open
 
 interface Token {
   id: string;
@@ -60,6 +61,35 @@ function ago(locale: string, at: string, now: number): string {
 }
 
 /**
+ * A listing as listTokens gives it, with what this page did while it was on its way: tokens made since (kept, after the
+ * listing's) and revocations (a revoked token stays revoked). Neither is undone by an older listing.
+ */
+function merged(items: Token[], list: Token[] | null): Token[] {
+  const seen = new Map((list ?? []).map((each) => [each.id, each]));
+  const listed = items.map((each) => (seen.get(each.id)?.revoked ? { ...each, revoked: true } : each));
+  const ids = new Set(items.map((each) => each.id));
+  return [...listed, ...(list ?? []).filter((each) => !ids.has(each.id))];
+}
+
+/** The time now, worked out again every TICK_MS and as soon as the page is shown again. */
+function useNow(): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    const timer = setInterval(tick, TICK_MS);
+    const shown = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    document.addEventListener('visibilitychange', shown);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', shown);
+    };
+  }, []);
+  return now;
+}
+
+/**
  * Settings → Access tokens (w18-settings, T015): the account's tokens for the browser extension, the command-line tool
  * and MCP (listTokens, createToken, revokeToken), and its signed-in devices (listSessions, revokeSession). A token's
  * secret is shown once, when it is made; a revoked or expired one stays listed, as listTokens gives it.
@@ -75,26 +105,32 @@ export function AccessTokens() {
   const [secret, setSecret] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<Token | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // the row whose revocation or sign-out is on its way
-  const [now] = useState(Date.now);
+  const now = useNow();
 
   // A failure the sign-in page does not already answer: the server could not be reached or could not do it.
   const failed = (failure: unknown) => {
     if (!(failure instanceof SessionEnded)) notify('auth.unavailable', 'warn');
   };
 
+  const shown = useRef(new AbortController()); // one per opening of the section, aborted when it closes
+  const read = <T,>(path: string, keep: (items: T[]) => void) => {
+    const { signal } = shown.current;
+    return call<{ items: T[] }>('GET', path, undefined, { signal }).then(
+      (answer) => keep(answer.items),
+      (failure: unknown) => {
+        if (!signal.aborted) failed(failure);
+      },
+    );
+  };
+  const readTokens = () => read<Token>('/tokens', (items) => setTokens((list) => merged(items, list)));
+
   useEffect(() => {
-    const leaving = new AbortController();
-    const read = <T,>(path: string, keep: (items: T[]) => void) =>
-      call<{ items: T[] }>('GET', path, undefined, { signal: leaving.signal }).then(
-        (answer) => keep(answer.items),
-        (failure: unknown) => {
-          if (!leaving.signal.aborted) failed(failure);
-        },
-      );
-    void read<Token>('/tokens', setTokens);
+    const opened = new AbortController();
+    shown.current = opened;
+    void readTokens();
     void read<Device>('/auth/sessions', setDevices);
-    return () => leaving.abort();
-  }, []); // read once, when the section opens
+    return () => opened.abort();
+  }, []); // read when the section opens
 
   const revoke = async (token: Token) => {
     setRevoking(null);
@@ -223,8 +259,16 @@ export function AccessTokens() {
           onClose={() => setCreating(false)}
           onCreated={(made, token) => {
             setCreating(false);
-            setTokens((list) => [...(list ?? []), made]);
+            setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
             setSecret(token);
+          }}
+          onUnsure={(made) => {
+            // A token may have been made whose secret never came: the listing shows it, to be revoked.
+            if (made) {
+              setCreating(false);
+              notify('auth.unavailable', 'warn');
+            }
+            void readTokens();
           }}
         />
       )}
@@ -251,8 +295,20 @@ export function AccessTokens() {
 
 type Problem = 'name' | 'scope' | 'form';
 
-/** createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. */
-function CreateToken({ onClose, onCreated }: { onClose: () => void; onCreated: (made: Token, token: string) => void }) {
+/**
+ * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. An answer
+ * that was a yes but whose body never came (`made`), or no answer at all, may have made a token: `onUnsure` has the
+ * listing read again; after a yes the form closes, so that the same token is not asked for twice.
+ */
+function CreateToken({
+  onClose,
+  onCreated,
+  onUnsure,
+}: {
+  onClose: () => void;
+  onCreated: (made: Token, token: string) => void;
+  onUnsure: (made: boolean) => void;
+}) {
   const text = useText();
   const call = useApi();
   const [name, setName] = useState('');
@@ -291,6 +347,8 @@ function CreateToken({ onClose, onCreated }: { onClose: () => void; onCreated: (
     } catch (failure) {
       setBusy(false);
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
+      if (failure instanceof ApiFailure && failure.status >= 200 && failure.status < 300) return onUnsure(true);
+      if (failure instanceof ApiFailure && failure.status === 0) onUnsure(false);
       setProblem('form');
     }
   };
@@ -371,13 +429,14 @@ function CreateToken({ onClose, onCreated }: { onClose: () => void; onCreated: (
 /** The new token's secret, shown this once (TokenCreated.token): copied, or selected and copied by hand. */
 function ShownOnce({ secret, onClose }: { secret: string; onClose: () => void }) {
   const text = useText();
-  const notify = useNotify();
+  const [blocked, setBlocked] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(secret);
     } catch {
-      // No clipboard here (an insecure origin, a refusal): the token stays in the dialog to be copied by hand.
-      return notify('common.clipboard_blocked', 'warn');
+      // No clipboard here (an insecure origin, a refusal): the token stays in the dialog to be copied by hand, and the
+      // dialog says so itself (outside it the page is inert while it is open).
+      return setBlocked(true);
     }
     onClose();
   };
@@ -397,6 +456,9 @@ function ShownOnce({ secret, onClose }: { secret: string; onClose: () => void })
     >
       <p className="muted">{text('settings.tokens.shown_once')}</p>
       <code className="token">{secret}</code>
+      <p className="form__error" role="alert">
+        {blocked && text('common.clipboard_blocked')}
+      </p>
     </Dialog>
   );
 }

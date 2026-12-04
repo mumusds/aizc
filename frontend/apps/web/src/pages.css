@@ -148,6 +148,10 @@
     min-width: var(--s-7);
     min-height: var(--s-7);
   }
+  /* A scope's whole row is its checkbox's target (createToken's dialog). */
+  .checks label {
+    min-height: var(--s-7);
+  }
 }
 @media (max-width: 1100px) {
   .auth {
