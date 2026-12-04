@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine
 
 from app import commands, errors
-from app.api import ai_settings, auth, ingestions, preferences, search, tokens
+from app.api import ai_probe, ai_settings, auth, ingestions, preferences, search, tokens
 from app.api import commands as commands_api
 from app.api import jobs as jobs_api
 from app.config import AppConfig, load_app_config
@@ -52,6 +52,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
             *auth.router.routes,
             *tokens.router.routes,
             *ai_settings.router.routes,
+            *ai_probe.router.routes,
             *preferences.router.routes,
             *commands_api.router.routes,
             *search.router.routes,

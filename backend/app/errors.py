@@ -50,6 +50,8 @@ CODES: Mapping[str, Code] = MappingProxyType(
         # has used its attempts (ADR-040).
         "invalid_state": Code(409, "现在的状态不能这样操作。"),
         "idempotency_conflict": Code(409, "这个幂等键已经用于另一份不同的请求。"),
+        # A probe confirmed for a version of a model entry that is no longer its version (ADR-036 point 6).
+        "provider_changed": Code(409, "模型条目已经改动，请重新确认这次测试。"),
         "precondition_failed": Code(412, "内容已被修改，请刷新后重试。"),
         "payload_too_large": Code(413, "内容超出大小限制。"),
         "unsupported_media_type": Code(415, "不支持这种类型。"),

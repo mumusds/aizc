@@ -29,7 +29,8 @@ The transitions, each one short transaction timed by the database clock:
   (T019's second slice) reaps each workspace before it claims there.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
-integer, or one value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
+integer, a fingerprint (64 lowercase hex digits, a SHA-256: an AI probe's model entry version, ADR-036 point 6), or one
+value of a fixed set, and enqueue refuses anything else. A text body or a secret has nowhere to go.
 
 Write-backs are this project's own handler code, not something a user supplies. They get `Writes`, which runs
 statements in the job's transaction and has no transaction methods, and they must not issue transaction control
@@ -63,7 +64,8 @@ BACKOFF_CAP = timedelta(hours=1)
 LEASE_EXPIRED = "lease_expired"
 ENQUEUE_TRIES = 3
 
-Kind = Literal["uuid", "int"] | frozenset[str]
+Kind = Literal["uuid", "int", "hex64"] | frozenset[str]
+HEX64 = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")  # FETCH_TIMEOUT (docs/09), lease_expired
 _INT_RANGE = range(-(2**53) + 1, 2**53)
@@ -137,10 +139,12 @@ def register(job_type: JobType) -> None:
     for name, kind in job_type.fields.items():
         if not _NAME.fullmatch(name):
             raise ValueError(f"bad field name {name!r} in job type {job_type.name!r}")
-        if kind not in ("uuid", "int") and not (
+        if kind not in ("uuid", "int", "hex64") and not (
             isinstance(kind, frozenset) and kind and all(isinstance(value, str) for value in kind)
         ):
-            raise ValueError(f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int or a frozenset of str")
+            raise ValueError(
+                f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int, hex64 or a frozenset of str"
+            )
     frozen = JobType(
         job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed
     )
@@ -178,6 +182,8 @@ def _reference(kind: Kind, value: object) -> str | int | None:
         return None
     if kind == "int":
         return value if type(value) is int and value in _INT_RANGE else None
+    if kind == "hex64":
+        return value if type(value) is str and HEX64.fullmatch(value) else None
     return value if isinstance(value, str) and value in kind else None
 
 
