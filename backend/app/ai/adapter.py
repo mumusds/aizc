@@ -13,7 +13,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, localcontext
-from typing import Any
+from typing import Any, TypeGuard
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 EMBEDDING_DIMENSION = 1024  # D15; embedding_profiles.dimension
@@ -210,18 +210,25 @@ def _content(content: Any) -> list[str]:
 
 # What a generation request sent to a remote entry may hold (ADR-036 point 3): only what costs no more than the text it
 # gives the model and the tokens it may write, so its ceiling bounds it. Anything else (a search, an audio part or
-# reference, a priced service tier, a tool the server runs) is refused before it is sent (`bad_payload`).
+# reference, a priced service tier or cache, a tool the server runs) is refused before it is sent (`bad_payload`); so
+# is `user`, as a request carries no one's identity (docs/12 section 4).
 GENERATION_FIELDS = frozenset(
     {
         "model", "messages", "max_tokens", "max_completion_tokens", "n", "best_of", "temperature", "top_p", "stop",
-        "seed", "presence_penalty", "frequency_penalty", "response_format", "tools", "tool_choice", "user",
+        "seed", "presence_penalty", "frequency_penalty", "response_format", "tools", "tool_choice",
     }
 )  # fmt: skip
 MESSAGE_FIELDS = frozenset({"role", "content", "name"})
 TEXT_PART_FIELDS = frozenset({"type", "text"})
+TOOL_FIELDS = frozenset({"type", "function"})
+FUNCTION_FIELDS = frozenset({"name", "description", "parameters", "strict"})  # parameters: a schema, given as text
+RESPONSE_FORMATS = frozenset({"text", "json_object", "json_schema"})
+RESPONSE_FORMAT_FIELDS = frozenset({"type", "json_schema"})
+JSON_SCHEMA_FIELDS = frozenset({"name", "description", "schema", "strict"})  # schema: given as text
+TOOL_CHOICES = frozenset({"none", "auto", "required"})
 
 
-def _whole(value: Any) -> bool:
+def _whole(value: Any) -> TypeGuard[int]:
     """A whole JSON number, not negative, that a bigint holds (true and false are not numbers)."""
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63
 
@@ -251,16 +258,55 @@ def _message(message: Any) -> bool:
     )
 
 
+def _named_function(value: Any, fields: frozenset[str]) -> bool:
+    return isinstance(value, dict) and value.keys() <= fields and isinstance(value.get("name"), str)
+
+
 def _function_tool(tool: Any) -> bool:
-    return isinstance(tool, dict) and tool.get("type") == "function"
+    """A function the model may call, described as text: nothing beside its name, description, parameters and
+    strictness, on it or around it."""
+    return (
+        isinstance(tool, dict)
+        and tool.keys() <= TOOL_FIELDS
+        and tool.get("type") == "function"
+        and _named_function(tool.get("function"), FUNCTION_FIELDS)
+    )
+
+
+def _response_format(value: Any) -> bool:
+    """Text, a JSON object, or JSON to a schema given as text."""
+    if not isinstance(value, dict) or not value.keys() <= RESPONSE_FORMAT_FIELDS:
+        return False
+    kind, schema = value.get("type"), value.get("json_schema")
+    if kind == "json_schema":
+        return _named_function(schema, JSON_SCHEMA_FIELDS)
+    return kind in RESPONSE_FORMATS and "json_schema" not in value
+
+
+def _tool_choice(value: Any) -> bool:
+    """none, auto, required, or one function by its name."""
+    if isinstance(value, str):
+        return value in TOOL_CHOICES
+    return (
+        isinstance(value, dict)
+        and value.keys() == TOOL_FIELDS
+        and value.get("type") == "function"
+        and _named_function(value.get("function"), frozenset({"name"}))
+    )
+
+
+def _output_bound(body: Mapping[str, Any]) -> bool:
+    """`max_tokens` a whole number; `max_completion_tokens`, if given, a whole number no larger."""
+    most, other = body.get("max_tokens"), body.get("max_completion_tokens")
+    return _whole(most) and ("max_completion_tokens" not in body or (_whole(other) and other <= most))
 
 
 def bounded(role: str, body: Mapping[str, Any]) -> bool:
     """Whether a request's cost ceiling (`ceiling`) bounds what it can cost (ADR-036 point 3). Only a generation has
     one (a remote entry only generates: policy.refusal); it holds nothing but GENERATION_FIELDS, its messages are text
-    (`_message`), its tools functions and its response format an object, it asks for one candidate (`n` and `best_of`
-    left out or 1) and says the most tokens it may write (`max_tokens`, and `max_completion_tokens` if it gives that
-    too, each a whole number)."""
+    (`_message`), its tools functions (`_function_tool`), its response format and tool choice as they may be, it asks
+    for one candidate (`n` and `best_of` left out or 1) and says the most tokens it may write (`max_tokens`, a whole
+    number, the bound of the whole request: a `max_completion_tokens` it may give too is a whole number no larger)."""
     if role != "generation":
         return False
     messages, tools = body.get("messages"), body.get("tools")
@@ -269,11 +315,11 @@ def bounded(role: str, body: Mapping[str, Any]) -> bool:
         and isinstance(messages, list)
         and all(_message(m) for m in messages)
         and ("tools" not in body or (isinstance(tools, list) and all(_function_tool(t) for t in tools)))
-        and ("response_format" not in body or isinstance(body["response_format"], dict))
+        and ("response_format" not in body or _response_format(body["response_format"]))
+        and ("tool_choice" not in body or _tool_choice(body["tool_choice"]))
         and _one_candidate(body, "n")
         and _one_candidate(body, "best_of")
-        and _whole(body.get("max_tokens"))
-        and ("max_completion_tokens" not in body or _whole(body["max_completion_tokens"]))
+        and _output_bound(body)
     )
 
 
@@ -310,11 +356,11 @@ def ceiling(body: Mapping[str, Any], prices: Prices) -> Decimal | None:
     a price is not known, or the result is not an amount (`amount`: only prices stored other than by setAISettings,
     which takes none above 10,000 or with more than four decimals, make one). Its input tokens are at most the bytes
     of the text it gives the model (`sent_bytes`), as a token is at least a byte, plus 16 for each message and 1,024
-    for the call; its output tokens at most the larger of `max_tokens` and `max_completion_tokens`."""
+    for the call; its output tokens at most `max_tokens`."""
     if prices.input is None or prices.output is None:
         return None
     inputs = sent_bytes(body) + PER_PIECE_TOKENS * len(body["messages"]) + PER_CALL_TOKENS
-    outputs = max(body["max_tokens"], body.get("max_completion_tokens", 0))
+    outputs = body["max_tokens"]
     with localcontext(EXACT):
         return amount((inputs * prices.input + outputs * prices.output).scaleb(-6))
 

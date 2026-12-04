@@ -17,11 +17,11 @@ from typing import Any
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from test_egress import cfg, runs, settings, waiting_on_a_lock
 from test_egress_settlement import NOWHERE, PRICES, add_entry, settled
 
-from app.ai import egress
+from app.ai import adapter, egress
 from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
@@ -117,12 +117,12 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
     ("body", "sent", "messages", "outputs"),
     [
         (ASK, 6, 1, 100),  # héllo: é is two bytes
-        (  # two messages; the larger of max_tokens and max_completion_tokens; a tool's text is given, so counted
+        (  # two messages; max_tokens, whatever smaller max_completion_tokens; a tool's text is given, so counted
             {
                 "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": [TEXT_PART]}],
-                "max_tokens": 100, "max_completion_tokens": 300, "tools": [FUNCTION],
+                "max_tokens": 100, "max_completion_tokens": 50, "tools": [FUNCTION], "tool_choice": "auto",
             },
-            1 + 1 + 25, 2, 300,
+            1 + 1 + 25, 2, 100,
         ),
         (  # a newline and quotes count as the text has them, not as JSON escapes them; a name; a response format
             {
@@ -203,6 +203,7 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"best_of": None},
         {"max_completion_tokens": "300"},
         {"max_completion_tokens": None},
+        {"max_completion_tokens": 101},  # more than max_tokens (100), the bound of the whole request
         {
             "messages": [
                 {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]}
@@ -220,7 +221,20 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"modalities": ["text", "audio"]},
         {"tools": [{"type": "web_search"}]},
         {"tools": FUNCTION},
+        {"tools": [FUNCTION | {"cache_control": {"type": "ephemeral"}}]},  # on the tool
+        {"tools": [{"type": "function", "function": {"name": "f", "cache_control": {"type": "ephemeral"}}}]},
+        {"tools": [{"type": "function", "function": {"description": "a function with no name"}}]},
+        {"tools": [{"type": "function"}]},
         {"response_format": "json"},
+        {"response_format": {"type": "text", "cache_control": {"type": "ephemeral"}}},
+        {"response_format": {"type": "grammar"}},
+        {"response_format": {"type": "json_schema"}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "cache_control": {}}}},
+        {"response_format": {"type": "text", "json_schema": {"name": "n"}}},
+        {"tool_choice": "web_search"},
+        {"tool_choice": {"type": "web_search"}},
+        {"tool_choice": {"type": "function", "function": {"name": "f", "strict": True}}},
+        {"user": "someone@example.com"},  # no one's identity goes with a request (docs/12 section 4)
     ],
 )
 def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
@@ -239,12 +253,21 @@ def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
     assert fake.calls == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "bad_payload"})
     assert last_run(live_db, account)[:2] == (Decimal(0), Decimal(0))
-    # positive control: every field a request may hold, one candidate said outright, a named message of text parts
+    # positive control: every field a request may hold, each part of a tool and of a response format, one candidate
+    # said outright, a named message of text parts, max_completion_tokens as large as max_tokens
     fine = ASK | {
         "messages": [{"role": "user", "content": [TEXT_PART], "name": "ann"}],
-        "n": 1, "best_of": 1, "max_completion_tokens": 5, "temperature": 0.2, "top_p": 1, "stop": ["\n"], "seed": 7,
-        "presence_penalty": 0, "frequency_penalty": 0, "response_format": {"type": "text"}, "tools": [FUNCTION],
-        "tool_choice": "auto", "user": "u",
+        "n": 1, "best_of": 1, "max_completion_tokens": 100, "temperature": 0.2, "top_p": 1, "stop": ["\n"],
+        "seed": 7, "presence_penalty": 0, "frequency_penalty": 0,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "n", "description": "d", "schema": {"type": "object"}, "strict": True},
+        },
+        "tools": [{
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}, "strict": True},
+        }],
+        "tool_choice": {"type": "function", "function": {"name": "f"}},
     }  # fmt: skip
     send(engine, live_config, ask(account, entry, fine), fake=fake)
     assert fake.calls == [(entry, "summarize")]
@@ -481,15 +504,25 @@ def test_a_call_that_found_no_settings_row_to_lock_is_decided_on_the_defaults(
 
 def test_a_call_is_recorded_at_the_time_its_budget_is_checked(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None,
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """ADR-036 point 5: the day a call is checked against is the one its statement runs in, and the run counts on it:
-    a call that waited for the settings row is recorded once it had it, not when its transaction began (so one that
-    waits across midnight is checked against, and counts on, the new day)."""
+    """ADR-036 point 5: the day a call is checked against is the one its statement runs in, and the run counts on it.
+    A call that waited for the settings row is recorded at the time of the check that read the day (TODAY), not when
+    its transaction began, nor when the row is written a moment later: one that waits, or is written, across midnight
+    counts on the day it was checked against."""
     account = make_account()
     settings(live_db, account)
     budget(live_db, account, "1.00")
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    checked: list[Any] = []
+    over_budget = egress._over_budget
+
+    def read_then_wait(budget: Decimal, day: Any, ceiling: Decimal) -> str | None:
+        checked.append(day.at)
+        time.sleep(0.3)  # the row is written later than the day was read
+        return over_budget(budget, day, ceiling)
+
+    monkeypatch.setattr(egress, "_over_budget", read_then_wait)
     fake, outcome = Fake(), list[str]()
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
@@ -502,9 +535,35 @@ def test_a_call_is_recorded_at_the_time_its_budget_is_checked(
         holder.rollback()
         sender.join(15)
     assert outcome == ["sent"]
+    assert checked[0] >= row[0]  # the check came once the row was let go, after the transaction began
     with live_db.admin() as su:
         recorded = su.execute("SELECT created_at FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,))
-        assert [r[0] >= row[0] for r in recorded.fetchall()] == [True]
+        assert [r[0] for r in recorded.fetchall()] == [checked[0]]
+
+
+def test_a_deadline_that_passes_once_the_entry_is_read_is_a_recorded_refusal(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-031 point 4 leaves no run only when the entry was not held and read in time: once it was, a deadline that
+    passes while the day's budget is read is a refusal like any other, recorded (`timed_out`), costing 0."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "1.00")
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    worked_out = adapter.ceiling
+
+    def slowly(body: Any, prices: Any) -> Decimal | None:
+        time.sleep(1.2)  # past the call's deadline, the entry read and held
+        return worked_out(body, prices)
+
+    monkeypatch.setattr(adapter, "ceiling", slowly)
+    fake = Fake()
+    with pytest.raises(Blocked, match="timed_out"):
+        send(engine, live_config, ask(account, entry, ASK), timeout=1, fake=fake)
+    assert fake.calls == []
+    assert runs(live_db, account) == [("failed", {"error": "timed_out"})]
+    assert last_run(live_db, account)[:2] == (Decimal(0), Decimal(0))
 
 
 def test_a_host_call_does_not_wait_for_the_settings_row(
@@ -529,12 +588,15 @@ def test_a_call_to_an_entry_that_became_remote_meanwhile_waits_for_the_settings_
 ) -> None:  # fmt: skip
     """The entry is read as host before any lock, so the call does not take the settings row and waits for its entry;
     the entry is made remote meanwhile. The call is then decided again, taking the settings row first: it waits while
-    another call holds it, and goes, reserving its ceiling, once it is let go."""
+    another call holds it, and goes, reserving its ceiling, once it is let go. Deciding again takes no connection of
+    its own: the call takes three in all (recording, the last decision, the settlement; ADR-031 point 3)."""
     account = make_account()
     settings(live_db, account)
     config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="generation", model_name="fake-m"))
     entry = add_entry(live_db, account, "host", NOWHERE)
     fake, outcome = Fake(), list[str]()
+    taken: list[object] = []
+    event.listen(engine, "checkout", lambda *_: taken.append(None))
     with psycopg.connect(live_db.admin_url) as shared, psycopg.connect(live_db.admin_url) as holder:
         shared.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
         holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (entry,))
@@ -552,4 +614,5 @@ def test_a_call_to_an_entry_that_became_remote_meanwhile_waits_for_the_settings_
         sender.join(15)
     assert outcome == ["sent"]
     assert fake.calls == [(entry, "summarize")]
+    assert len(taken) == 3
     assert last_run(live_db, account)[0] == ceiling(PRICES, sent=6, messages=1, outputs=100)

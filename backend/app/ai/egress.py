@@ -329,7 +329,8 @@ def _reservation(
 ) -> _Reservation:
     """A call to a remote entry, recorded under the settings row's lock: its cost ceiling, and why it may not go
     (ADR-036 points 3 and 5): a request whose ceiling would not bound what it can cost; with a daily budget, a ceiling
-    not known, or one the day's budget has no room for."""
+    not known, or one the day's budget has no room for. The entry is held and read by now, so a deadline that passes
+    while the day is read is a refusal recorded like any other (`timed_out`, ADR-031 point 4)."""
     if not adapter.bounded(entry.role, body):
         return _Reservation(None, "bad_payload")
     ceiling = adapter.ceiling(body, prices)
@@ -337,18 +338,27 @@ def _reservation(
         return _Reservation(ceiling, None)
     if ceiling is None:
         return _Reservation(None, "price_unknown")
-    _bound(conn, end)
-    day = conn.execute(text(TODAY), {"ws": call.workspace_id, "run": None, "most": MOST_BUDGET + 1}).one()
+    try:
+        with conn.begin_nested():  # a statement cut short leaves the transaction, its locks and all, usable
+            _bound(conn, end)
+            day = conn.execute(text(TODAY), {"ws": call.workspace_id, "run": None, "most": MOST_BUDGET + 1}).one()
+    except (_OutOfTime, DBAPIError) as exc:
+        if isinstance(exc, DBAPIError) and not _timed_out(exc):
+            raise
+        return _Reservation(None, "timed_out")
     return _Reservation(ceiling, _over_budget(entry.daily_budget, day, ceiling), day.at)
 
 
 def _prepare(engine: Engine, call: Call, end: float, fake: Fake | None) -> _Prepared:
-    """Decides and records the call in one transaction; returns its ai_runs id, where it goes, the body and prices."""
+    """Decides and records the call in one transaction; returns its ai_runs id, where it goes, the body and prices.
+    Deciding again (`_Remote`) takes a second transaction on the same connection: a call takes at most three from the
+    pool (ADR-031 point 3)."""
     try:
-        try:
-            return _decide_and_record(engine, call, end, fake, spending=None)
-        except _Remote:
-            return _decide_and_record(engine, call, end, fake, spending=True)
+        with engine.connect() as conn:
+            try:
+                return _decide_and_record(conn, call, end, fake, spending=None)
+            except _Remote:
+                return _decide_and_record(conn, call, end, fake, spending=True)
     except (_OutOfTime, PoolTimeout):
         raise Blocked("timed_out") from None
     except DBAPIError as exc:
@@ -358,11 +368,11 @@ def _prepare(engine: Engine, call: Call, end: float, fake: Fake | None) -> _Prep
 
 
 def _decide_and_record(
-    engine: Engine, call: Call, end: float, fake: Fake | None, *, spending: bool | None
+    conn: Connection, call: Call, end: float, fake: Fake | None, *, spending: bool | None
 ) -> _Prepared:
     """`spending`: whether to lock the settings row (ADR-036 point 5); None to lock it if the entry is remote now."""
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
-    with engine.begin() as conn:
+    with conn.begin():
         conn.execute(text(READ_COMMITTED))
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         if spending is None:
