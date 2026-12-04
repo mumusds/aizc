@@ -39,3 +39,7 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片新增一个带费用�
 | R1-04（B） | 中 | `allow_billable: Literal[True]` 在宽松解析下收数字 1 与 1.0，OpenAPI 的 `const: true` 不收 | 成立：锁定版本的 Pydantic 对 `{"a": 1}`、`{"a": 1.0}` 都给出 True | 校验前要求原始值就是 `True`（`BeforeValidator`），生成的 schema 不变（`const: true`） |
 
 后续事项（B）：`provider_version` 的 `pattern` 在 Draft 2020-12 校验器里接受末尾换行；运行时（pydantic-core 的正则）拒绝，接口用例里有这一条。合同里给 `TestProviderRequest.provider_version` 与 `AIProvider.version` 加 `maxLength: 64` 要走改合同流程，记入 README 的后续事项。
+
+修复在 `775f483`（代码与用例）与 `2bcb0b9`（用例）。`tests/security/test_ai_probe_api.py` 27 个通过；`tests/unit`、`tests/contract`、`tests/integration/test_jobs.py`、`tests/security/test_ai_settings_api.py` 与它合跑 953 个通过（`775f483`）；ruff 与 mypy 通过。
+
+变异（`spec3.json`，8 个，在 `775f483` 上跑）全部被抓到：去掉同键锁、锁只按工作区、先复核凭据再等锁、不复核凭据、上限算不成金额时放行、按 28 位精度比较、remote 嵌入条目也要求上限、`allow_billable` 宽松比较。日志 `reports/runtime/t029-4a-mutants/batch3/mutants.log`（SHA-256 `9c77df3ece8e9a014a969cd601bc1cdd5f1e284e139947bb686f05a6d22fae16`）。其中“先复核凭据再等锁”是靠 900 秒超时抓到的：变异后请求先锁住会话行再等咨询锁，用例让会话过期的更新等这一行，持锁的用例又在等那条更新，于是挂住。用例给那条更新加上 5 秒 `lock_timeout`（`2bcb0b9`），再跑（`spec4.json`）10 秒内被抓到，日志 `batch4/mutants.log`（SHA-256 `e75430beeea345b6457985a9a353b8048ca4d9048873570a7b27723c556abe1b`）。
