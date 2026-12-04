@@ -335,7 +335,7 @@ FOREIGN KEY(workspace_id,ingestion_id,item_id) REFERENCES ingestion_items(worksp
 CREATE TABLE ai_runs (
 id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE RESTRICT,
-resource_id uuid, job_id uuid, provider_config_id uuid NOT NULL, purpose text NOT NULL,
+resource_id uuid, job_id uuid, provider_config_id uuid, purpose text NOT NULL,
 input_hash char(64) NOT NULL, prompt_version text NOT NULL, model_version text NOT NULL, user_revision bigint,
 state text NOT NULL CHECK(state IN ('reserved','running','succeeded','failed','unknown')),
 reserved_cost numeric NOT NULL DEFAULT 0 CHECK(reserved_cost>=0), actual_cost numeric CHECK(actual_cost>=0),
@@ -343,7 +343,7 @@ input_tokens bigint CHECK(input_tokens>=0), output_tokens bigint CHECK(output_to
 result jsonb, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(workspace_id,id),
 FOREIGN KEY(workspace_id,resource_id) REFERENCES resources(workspace_id,id),
 FOREIGN KEY(workspace_id,job_id) REFERENCES jobs(workspace_id,id),
-FOREIGN KEY(workspace_id,provider_config_id) REFERENCES provider_configs(workspace_id,id)
+FOREIGN KEY(workspace_id,provider_config_id) REFERENCES provider_configs(workspace_id,id) ON DELETE SET NULL (provider_config_id)
 );
 
 CREATE TABLE audit_events (
