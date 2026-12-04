@@ -265,16 +265,15 @@ def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None
         entry, reason = _decision(conn, call)
         if entry is None:
             raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
-        if reason is None and entry.provider_type == FAKE and fake is None:
-            reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake
+        unknown_resource = reason == "resource_not_found"
+        if entry.provider_type == FAKE and fake is None:
+            reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         run = {
             "ws": call.workspace_id,
             # the one resource of the call, if it has one and it is this workspace's
-            "resource": call.resource_ids[0]
-            if len(set(call.resource_ids)) == 1 and reason != "resource_not_found"
-            else None,
+            "resource": call.resource_ids[0] if len(set(call.resource_ids)) == 1 and not unknown_resource else None,
             "entry": call.provider_config_id,
             "purpose": call.purpose,
             "hash": _request_hash(body),
@@ -425,7 +424,13 @@ def _fake_hop(
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
         # where a request is written: under the last decision's locks
-        return fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
+        reply = fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
+    # the reply is taken as one from the network would be (outbound.post_json): not after the deadline, nor too large
+    if time.monotonic() >= end:
+        raise outbound.Unavailable("timed_out", sent=True, status=reply.status)
+    if len(reply.body) > outbound.MAX_REPLY:
+        raise outbound.Unavailable("reply_too_large", sent=True, status=reply.status)
+    return reply
 
 
 def send(

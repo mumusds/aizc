@@ -10,6 +10,7 @@ one without them still succeeds.
 """
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, localcontext
@@ -17,8 +18,9 @@ from typing import Any
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 EMBEDDING_DIMENSION = 1024  # D15; embedding_profiles.dimension
-# What PostgreSQL's numeric (ai_runs.actual_cost) holds: at most this many digits before the point and after it.
-NUMERIC_WHOLE_DIGITS, NUMERIC_FRACTION_DIGITS = 131072, 16383
+# What PostgreSQL's numeric (ai_runs.actual_cost) holds after the point; before it, it holds 131072 digits, far more
+# than any amount the API can show (a double's 309).
+NUMERIC_FRACTION_DIGITS = 16383
 EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)  # sums and products of Decimals with no rounding
 
 
@@ -38,7 +40,7 @@ class Prices:
 class Usage:
     """What a reply reports of itself, each None when it does not report it (or reports something else)."""
 
-    cost: Decimal | None  # usage.cost: finite, not negative and held exactly by the database
+    cost: Decimal | None  # usage.cost: an amount (see `amount`)
     input_tokens: int | None  # usage.prompt_tokens
     output_tokens: int | None  # usage.completion_tokens; 0 for embedding and rerank, which have no output tokens
 
@@ -90,30 +92,34 @@ def _count(value: Any) -> int | None:
     return whole if whole == value else None
 
 
-def exact(value: Decimal) -> Decimal | None:
-    """`value` as the database's numeric holds it, to its last digit (zeros that end its fraction dropped, as they do
-    not change it); None if the numeric cannot hold it."""
+def amount(value: Decimal) -> Decimal | None:
+    """`value` as an amount of dollars: the database's numeric holds it to its last digit (zeros that end its fraction
+    dropped, as they do not change it), and the API can show it, as its amounts are JSON numbers read as IEEE 754
+    doubles (ADR-030 point 1): its nearest double is finite, and not 0 unless it is 0. None if it is not such an
+    amount."""
     sign, digits, exponent = value.as_tuple()
     if not isinstance(exponent, int):  # NaN or infinity
         return None
     if value == 0:
         return Decimal(0)
+    shown = float(value)
+    if not math.isfinite(shown) or shown == 0:
+        return None
     zeros = 0
     while zeros < min(len(digits) - 1, -exponent) and digits[-1 - zeros] == 0:
         zeros += 1
     exponent += zeros
-    whole = max(0, value.adjusted() + 1)
-    if -exponent > NUMERIC_FRACTION_DIGITS or whole > NUMERIC_WHOLE_DIGITS:
+    if -exponent > NUMERIC_FRACTION_DIGITS:
         return None
     return Decimal((sign, digits[: len(digits) - zeros], exponent))
 
 
 def _cost(value: Any) -> Decimal | None:
-    """A reported cost: a finite number, not negative, that the database's numeric holds exactly; anything else
-    counts as not reported."""
+    """A reported cost: a finite number, not negative, that is an amount (`amount`); anything else counts as not
+    reported."""
     if not _number(value) or value < 0:
         return None
-    return exact(Decimal(value))
+    return amount(Decimal(value))
 
 
 def _first(items: Any) -> Any:
@@ -159,24 +165,32 @@ def usage(role: str, reply: Any) -> Usage:
 
 def priced(prices: Prices, used: Usage) -> Decimal | None:
     """What a reply cost by its token counts at `prices` (dollars per million tokens), exactly; None when either is
-    not known, or the database's numeric could not hold it."""
+    not known, or the result is not an amount (`amount`)."""
     if prices.input is None or prices.output is None or used.input_tokens is None or used.output_tokens is None:
         return None
     with localcontext(EXACT):
-        return exact((used.input_tokens * prices.input + used.output_tokens * prices.output).scaleb(-6))
+        return amount((used.input_tokens * prices.input + used.output_tokens * prices.output).scaleb(-6))
 
 
 def _strings(items: Any) -> list[str]:
     return [item for item in items if isinstance(item, str)] if isinstance(items, list) else []
 
 
+def _content(content: Any) -> list[str]:
+    """A message's text: its content when that is a string, else the text of each of its `text` parts."""
+    if isinstance(content, str):
+        return [content]
+    parts = content if isinstance(content, list) else []
+    return _strings([p.get("text") for p in parts if isinstance(p, dict) and p.get("type") == "text"])
+
+
 def texts(role: str, body: Mapping[str, Any]) -> list[str]:
-    """The pieces of text a request gives a model: each message's content, each input, the query and each document."""
+    """The pieces of text a request gives a model: each message's content (a string, or the text of its text parts),
+    each input, the query and each document."""
     if role == "generation":
         messages = body.get("messages")
-        return _strings(
-            [m.get("content") for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
-        )
+        listed = messages if isinstance(messages, list) else []
+        return [text for m in listed if isinstance(m, dict) for text in _content(m.get("content"))]
     if role == "embedding":
         given = body.get("input")
         return [given] if isinstance(given, str) else _strings(given)

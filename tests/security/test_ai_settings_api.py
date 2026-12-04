@@ -4,6 +4,7 @@ only from the instance configuration, routing rules, the entry list replaced as 
 import json
 import math
 import secrets
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -1135,6 +1136,35 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
     assert (body["daily_spent"], body["daily_spent_unknown"]) == (0.0325, True)
     stranger, _ = signed_in(ai_app, other)
     assert (stranger.get(AI).json()["daily_spent"], stranger.get(AI).json()["daily_spent_unknown"]) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("costs", "shown"),
+    [
+        (["5e-324"], 5e-324),  # the least amount a run settles at (adapter.amount): still more than nothing
+        (["1.7976931348623157e308"], sys.float_info.max),  # the largest
+        (["1.7976931348623157e308", "1.7976931348623157e308"], sys.float_info.max),  # more: the most a double says
+    ],
+)
+def test_today_s_spend_is_always_a_finite_amount(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract,
+    costs: list[str], shown: float,
+) -> None:  # fmt: skip
+    """ADR-030 point 1: the API's amounts are JSON numbers read as doubles. Each run's cost is one, and a day's sum
+    past the largest double is shown as that, so the response is always a finite, non-negative number."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    with live_db.admin() as su:
+        for cost in costs:
+            su.execute(
+                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                " model_version, state, reserved_cost, actual_cost) VALUES (%s, %s, 'probe', %s, 'v1', 'v1',"
+                " 'succeeded', 0, %s)",
+                (account.workspace_id, entry["id"], "0" * 64, cost),
+            )
+    body = contract.check("getAISettings", page.get(AI))
+    assert (body["daily_spent"], body["daily_spent_unknown"]) == (shown, False)
 
 
 def test_an_entry_written_without_an_id_is_matched_with_its_prices_too(

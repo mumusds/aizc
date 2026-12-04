@@ -8,8 +8,10 @@ go on the run and into the month's usage counter for where the entry is.
 import json
 import math
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
@@ -17,10 +19,11 @@ import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine
+from test_ai_policy import add_resource
 from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
 from test_outbound import Recorder, allow
 
-from app.ai import adapter
+from app.ai import adapter, outbound
 from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake, vector
 from app.config import AppConfig, HostModel
@@ -134,6 +137,25 @@ def test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake(
     entry = add_entry(live_db, account, "remote", "")
     assert blocked(engine, live_config, made(account, entry)) == "fake_unavailable"
     assert runs(live_db, account) == [("failed", {"error": "fake_unavailable"})]
+    # ADR-036 point 10: whatever else would refuse it (a fake entry kept, switched off, where a route still points)
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (entry,))
+    assert blocked(engine, live_config, made(account, entry)) == "fake_unavailable"
+    settings(live_db, account, enabled=False)
+    assert blocked(engine, live_config, made(account, entry)) == "fake_unavailable"
+    assert blocked(engine, live_config, made(account, entry), Fake()) == "workspace_ai_disabled"  # registered
+    settings(live_db, account)
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (entry,))
+    # a resource of another workspace: refused as the fake's all the same, and the run does not name that resource
+    elsewhere = add_resource(live_db, make_account(), "article")
+    assert blocked(engine, live_config, replace(made(account, entry), resource_ids=(elsewhere,))) == "fake_unavailable"
+    with live_db.admin() as su:
+        named = su.execute(
+            "SELECT resource_id FROM ai_runs WHERE workspace_id = %s ORDER BY created_at DESC, id DESC LIMIT 1",
+            (account.workspace_id,),
+        ).fetchone()
+    assert named == (None,)
     fake = Fake()
     reply = send(engine, live_config, made(account, entry), fake=fake)
     assert answered(reply)["choices"][0]["message"]["content"] == json.dumps({"fake": True, "purpose": "summarize"})
@@ -214,6 +236,41 @@ def test_the_fake_takes_the_request_under_the_last_decisions_locks(
         other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,))
 
 
+class Slow(Fake):
+    """A fake that takes `delay` seconds to answer."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def answer(self, *args: Any) -> Any:
+        time.sleep(self.delay)
+        return super().answer(*args)
+
+
+def test_a_fake_reply_is_taken_as_one_from_the_network(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-031 point 4, as for a model on the network: a reply that comes after the call's deadline, or one larger than
+    the last hop takes, is not taken; the request was written, so the run is unknown."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    with pytest.raises(Blocked, match="timed_out"):
+        send(engine, live_config, made(account, entry), timeout=1, fake=Slow(1.5))
+    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+    send(engine, live_config, made(account, entry), timeout=3, fake=Slow(0.5))  # positive control: in time
+    assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+    large = Fake()
+    large.reply_for("summarize", "x" * outbound.MAX_REPLY)
+    assert blocked(engine, live_config, made(account, entry), large) == "reply_too_large"
+    assert settled(live_db, account) == ("unknown", None, None, None)
+    fits = Fake()
+    fits.reply_for("summarize", "x" * (outbound.MAX_REPLY - 1024))  # positive control: the reply's JSON fits
+    assert send(engine, live_config, made(account, entry), fake=fits).status == 200
+
+
 def test_the_fake_answers_each_role_by_its_fixed_rules(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
@@ -227,6 +284,11 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
     assert reply["choices"][0]["message"]["content"] == '{"tags": ["rust"]}'
     # tokens: the request's text in UTF-8 bytes (héllo is 6), the reply's for output; the cost at the entry's prices
     assert reply["usage"] == {"prompt_tokens": 6, "completion_tokens": 18, "cost": Decimal("0.0000525")}
+    parts = [{"type": "text", "text": "你好"}, {"type": "image_url", "image_url": {"url": "x"}}]  # 6 bytes of text
+    in_parts = answered(
+        send(engine, live_config, made(account, priced, messages=[{"role": "user", "content": parts}]), fake=fake)
+    )
+    assert in_parts["usage"]["prompt_tokens"] == 6
     unpriced = add_entry(live_db, account, "remote", "", model="fake-u")
     assert "cost" not in answered(send(engine, live_config, made(account, unpriced), fake=fake))["usage"]
     # embedding and rerank run on the host only (docs/12 section 4): host fakes the instance lists
@@ -367,18 +429,26 @@ def usage_reply(**usage: Any) -> bytes:
         # whole numbers written with a fraction or an exponent are counted
         (usage_reply(prompt_tokens="4.0", completion_tokens="1e0"), PRICES, Decimal("0.0000075"), (4, 1)),
         (usage_reply(prompt_tokens="4.5", completion_tokens=1), PRICES, None, (None, 1)),  # not a whole number
-        # a reported cost is taken to its last digit whenever the database's numeric holds it, ending zeros or not
-        # (more ending zeros than the numeric has places: dropped, as they do not change the number)
+        # a reported cost is taken to its last digit whenever it is an amount: the database's numeric holds it, ending
+        # zeros or not (more of them than the numeric has places are dropped, as they do not change the number), and
+        # the API can show it as a double, finite and not 0 unless it is 0
         (usage_reply(cost="0.25" + "0" * 16400, prompt_tokens=1, completion_tokens=1), PRICES, Decimal("0.25"), (1, 1)),
         (usage_reply(cost="0e-20000", prompt_tokens=10, completion_tokens=0), PRICES, Decimal(0), (10, 0)),
         (usage_reply(cost="0." + "1" * 41), None, Decimal("0." + "1" * 41), (None, None)),
         (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("1e-50"), (10, 0)),
-        (usage_reply(cost="1e-16383"), None, Decimal("1e-16383"), (None, None)),
-        (usage_reply(cost="1e131071"), None, Decimal("1e131071"), (None, None)),
-        # a number the numeric (a cost) or a bigint (a count) cannot hold, or no Decimal can: not reported, and the
+        (usage_reply(cost="0.1" + "0" * 16381 + "1"), None, Decimal("0.1" + "0" * 16381 + "1"), (None, None)),
+        (usage_reply(cost="5e-324"), None, Decimal("5e-324"), (None, None)),  # the least double above 0
+        (usage_reply(cost="1.7976931348623157e308"), None, Decimal("1.7976931348623157e308"), (None, None)),
+        # a number that is not an amount, or a bigint (a count) cannot hold, or no Decimal can: not reported, and the
         # reply still succeeds
-        (usage_reply(cost="1e-16384", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
-        (usage_reply(cost="1e131072", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
+        (
+            usage_reply(cost="0.1" + "0" * 16400 + "1", prompt_tokens=10, completion_tokens=0),
+            PRICES,
+            Decimal("0.0000125"),
+            (10, 0),
+        ),
+        (usage_reply(cost="2e-324", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
+        (usage_reply(cost="1.8e308", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
         (usage_reply(prompt_tokens=2**63, completion_tokens=1), PRICES, None, (None, 1)),
         (usage_reply(prompt_tokens="9" * 5000, completion_tokens=1), PRICES, None, (None, 1)),
         (

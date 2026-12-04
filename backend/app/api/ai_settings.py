@@ -50,6 +50,7 @@ adapters (T029). Until then a non-null api_key is refused rather than dropped.
 
 import hashlib
 import json
+import sys
 from collections.abc import Mapping
 from decimal import Decimal
 from types import SimpleNamespace
@@ -165,7 +166,9 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
             )
             for e in row.providers
         ],
-        daily_spent=float(row.daily_spent),
+        # ADR-030 point 1: the API's amounts are JSON numbers read as doubles; each run's cost is one (adapter.amount),
+        # and a day's sum past the largest double is shown as that, the most a JSON number here can say
+        daily_spent=min(float(row.daily_spent), sys.float_info.max),
         daily_spent_unknown=row.daily_spent_unknown,
     )
 
