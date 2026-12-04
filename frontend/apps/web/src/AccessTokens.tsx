@@ -369,7 +369,11 @@ export function AccessTokens() {
           onCreated={(made, token, started) =>
             answered('tokens', started, () => {
               touch(made.id);
-              setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
+              // a listing answered first may already show it, revoked from elsewhere: revocation is not undone
+              setTokens((list) => [
+                ...(list ?? []).filter((each) => each.id !== made.id),
+                list?.find((each) => each.id === made.id)?.revoked ? { ...made, revoked: true } : made,
+              ]);
               setSecret(token);
             })
           }

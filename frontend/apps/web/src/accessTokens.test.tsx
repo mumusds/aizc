@@ -488,6 +488,36 @@ test('a token a listing already shows when its creation is answered is listed on
   );
 });
 
+test('a token a listing already shows revoked when its creation is answered stays revoked', async () => {
+  const made = { ...ACTIVE, id: '00000000-0000-4000-8000-00000000000e', name: 'agent', expires_at: at(90 * DAY) };
+  let listed = () => {};
+  let answered = () => {};
+  server({
+    // read after the token was made and revoked from another session, answered before its creation was
+    'GET /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        listed = () => done(json(200, { items: [ACTIVE, { ...made, revoked: true }] }));
+      }),
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+    'POST /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        answered = () => done(json(201, { token: 'zct_new', info: made }));
+      }),
+  });
+  await open();
+  await make('agent');
+  listed();
+  await settle();
+  answered();
+  await settle();
+  await click(button(zh['settings.tokens.saved']));
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['mcp', 'agent'],
+  );
+  assert.equal(cells(rows(0)[1])[3], zh['settings.tokens.revoked']);
+});
+
 test('expiry and how long ago are worked out again while the section is open, and at once when it is shown again', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
   const soon = { ...ACTIVE, expires_at: at(10_000) };
