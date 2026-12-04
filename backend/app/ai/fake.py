@@ -1,0 +1,104 @@
+"""The fake model (ADR-036 point 10): what tests use in place of a real model, never production.
+
+Only test code makes one and hands it to the egress (`egress.send(..., fake=...)`); no production entry point (the
+`techvault` command, the API and worker processes) makes one or has a setting that would. An entry is the fake's when
+its provider_type is `fake`; without a registered fake the egress refuses it (`fake_unavailable`). The egress makes
+every decision for it as for any entry (switches, policy, prices, the run it records) and its last decision too; the
+fake then answers in place of the network, with no connection made.
+
+It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
+as many output tokens as its reply's; it reports the cost those tokens make at the entry's prices when both are
+known. By role: generation gives a fixed JSON naming the purpose, or what the test registered for that purpose;
+embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the documents in the
+order they came. The model name makes the exceptions:
+
+- `fake-cost-<amount>`: reports that cost, which may be more than the call's ceiling (to check an overrun);
+- `fake-cost-unknown`: reports neither usage nor cost;
+- `fake-down`: always 503;
+- `fake-flaky`: 503 the first time an entry is called, then answers;
+- `fake-lost`: the request was written and its reply lost (the run's state is then `unknown`).
+
+It records each call that reached it (the entry and the purpose), for tests to count.
+"""
+
+import hashlib
+import json
+import math
+import re
+import threading
+from collections.abc import Mapping
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+from app.ai import adapter, outbound
+
+PROVIDER_TYPE = "fake"
+STATED_COST = re.compile(r"fake-cost-(\d{1,9}(?:\.\d{1,12})?)")
+
+
+def vector(text: str) -> list[float]:
+    """A unit vector of EMBEDDING_DIMENSION numbers fixed by the text's SHA-256."""
+    seed = hashlib.sha256(text.encode("utf-8")).digest()
+    values: list[float] = []
+    for block in range(adapter.EMBEDDING_DIMENSION // 8):  # eight 32-bit numbers per SHA-256 block
+        digest = hashlib.sha256(seed + block.to_bytes(4, "big")).digest()
+        values.extend(int.from_bytes(digest[i : i + 4], "big") / 2**31 - 1 for i in range(0, 32, 4))
+    norm = math.sqrt(sum(v * v for v in values))
+    return [v / norm for v in values]
+
+
+def _usage_json(fields: Mapping[str, int | Decimal]) -> str:
+    """A usage object whose numbers are written exactly as given (a Decimal as its own digits, never a float)."""
+    return "{" + ", ".join(f"{json.dumps(name)}: {value}" for name, value in fields.items()) + "}"
+
+
+class Fake:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.calls: list[tuple[UUID, str]] = []  # (entry, purpose) of each call that reached the fake, in order
+        self._replies: dict[str, str] = {}
+        self._answered: set[UUID] = set()  # entries called before (fake-flaky)
+
+    def reply_for(self, purpose: str, content: str) -> None:
+        """What generation calls for `purpose` get back from now on, in place of the fixed JSON."""
+        with self._lock:
+            self._replies[purpose] = content
+
+    def answer(
+        self, entry: UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
+    ) -> outbound.Reply:
+        """The reply to a request the egress has written to a fake entry; raises Unavailable for `fake-lost`."""
+        with self._lock:
+            self.calls.append((entry, purpose))
+            first = entry not in self._answered
+            self._answered.add(entry)
+            registered = self._replies.get(purpose)
+        if model == "fake-down" or (model == "fake-flaky" and first):
+            return outbound.Reply(503, b'{"error": "the fake model is down"}')
+        if model == "fake-lost":
+            raise outbound.Unavailable("connection_failed", sent=True)
+        reply: dict[str, Any]
+        outputs = 0
+        if role == "generation":
+            content = registered if registered is not None else json.dumps({"fake": True, "purpose": purpose})
+            reply = {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
+            outputs = len(content.encode("utf-8"))
+        elif role == "embedding":
+            reply = {"data": [{"index": i, "embedding": vector(t)} for i, t in enumerate(adapter.texts(role, body))]}
+        else:  # rerank: the documents keep the order they came in
+            given = body.get("documents")
+            documents = [d for d in given if isinstance(d, str)] if isinstance(given, list) else []
+            reply = {
+                "results": [{"index": i, "relevance_score": 1 - i / len(documents)} for i in range(len(documents))]
+            }
+        text = json.dumps(reply)
+        if model == "fake-cost-unknown":
+            return outbound.Reply(200, text.encode("utf-8"))
+        inputs = sum(len(t.encode("utf-8")) for t in adapter.texts(role, body))
+        stated = STATED_COST.fullmatch(model)
+        cost = Decimal(stated.group(1)) if stated else adapter.priced(prices, adapter.Usage(None, inputs, outputs))
+        fields: dict[str, int | Decimal] = {"prompt_tokens": inputs, "completion_tokens": outputs}
+        if cost is not None:
+            fields["cost"] = cost
+        return outbound.Reply(200, (text[:-1] + ', "usage": ' + _usage_json(fields) + "}").encode("utf-8"))

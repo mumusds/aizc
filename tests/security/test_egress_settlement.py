@@ -1,0 +1,369 @@
+"""T029 slice 1 through the egress, on the real database (ADR-036 points 4, 9 and 10): the fake model answers only
+when a test registered it and only after every decision, the last one included; a 2xx reply succeeds only if it
+carries what its role must give back; and each run is settled: 0 when nothing was written or the entry is not remote,
+else what the reply reports, else its tokens at the prices recorded with the run, else unknown, never 0. Token counts
+go on the run and into the month's usage counter for where the entry is.
+"""
+
+import json
+import math
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from decimal import Decimal
+from typing import Any
+
+import psycopg
+import pytest
+from conftest import Account, LiveDatabase
+from sqlalchemy import Engine
+from test_egress import VALID, cfg, runs, settings, url, waiting_on_a_lock
+from test_outbound import Recorder, allow
+
+from app.ai.egress import Blocked, Call, send
+from app.ai.fake import Fake, vector
+from app.config import AppConfig, HostModel
+from app.db import create_db_engine
+
+PRICES = {"input": 1.25, "output": 2.5}  # dollars per million tokens
+NOWHERE = "http://127.0.0.1:9/v1"  # a host fake's listed address: nothing connects to it
+
+
+@pytest.fixture
+def engine(live_config: AppConfig) -> Iterator[Engine]:
+    engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the API and worker
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def recorders() -> Iterator[Callable[..., Recorder]]:
+    made: list[Recorder] = []
+
+    def make(address: str = "127.0.0.1", **reply: Any) -> Recorder:
+        made.append(Recorder(address, **({"body": VALID} | reply)).start())
+        return made[-1]
+
+    yield make
+    for recorder in made:
+        recorder.close()
+
+
+@pytest.fixture
+def remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
+    """The instance switch allow_remote_providers, on for one test."""
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')"
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        )
+    yield
+    with live_db.admin() as su:
+        su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+
+
+def add_entry(
+    live_db: LiveDatabase, account: Account, location: str, base_url: str, *, adapter: str = "fake",
+    role: str = "generation", model: str = "fake-m", prices: dict[str, Any] | None = None,
+) -> uuid.UUID:  # fmt: skip
+    capabilities = {"prices": prices} if prices is not None else {}
+    with live_db.admin() as su:
+        row = su.execute(
+            "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+            " capabilities, enabled) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true) RETURNING id",
+            (account.workspace_id, model, location, role, adapter, base_url, model, json.dumps(capabilities)),
+        ).fetchone()
+    assert row is not None
+    return uuid.UUID(str(row[0]))
+
+
+def made(account: Account, entry: uuid.UUID, purpose: str = "summarize", **payload: Any) -> Call:
+    body = payload or {"messages": [{"role": "user", "content": "héllo"}]}  # 6 bytes in UTF-8
+    return Call(account.workspace_id, account.user_id, entry, (), purpose, "p1", body)
+
+
+def settled(live_db: LiveDatabase, account: Account) -> tuple[str, Decimal | None, int | None, int | None]:
+    """The last run's state, actual cost and token counts."""
+    with live_db.admin() as su:
+        row = su.execute(
+            "SELECT state, actual_cost, input_tokens, output_tokens FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            (account.workspace_id,),
+        ).fetchone()
+    assert row is not None
+    return row[0], row[1], row[2], row[3]
+
+
+def counters(live_db: LiveDatabase, account: Account) -> dict[str, Decimal]:
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT metric, value FROM usage_counters WHERE workspace_id = %s"
+            " AND period = date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date",
+            (account.workspace_id,),
+        ).fetchall()
+    return {metric: value for metric, value in rows}
+
+
+def answered(reply: Any) -> Any:
+    """A reply's body, its fractions read as Decimal: a reported cost as the digits the fake wrote."""
+    return json.loads(reply.body, parse_float=Decimal)
+
+
+def blocked(engine: Engine, config: AppConfig, call: Call, fake: Fake | None = None) -> str:
+    with pytest.raises(Blocked) as caught:
+        send(engine, config, call, timeout=5, fake=fake)
+    return caught.value.reason
+
+
+def test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "")
+    assert blocked(engine, live_config, made(account, entry)) == "fake_unavailable"
+    assert runs(live_db, account) == [("failed", {"error": "fake_unavailable"})]
+    fake = Fake()
+    reply = send(engine, live_config, made(account, entry), fake=fake)
+    assert answered(reply)["choices"][0]["message"]["content"] == json.dumps({"fake": True, "purpose": "summarize"})
+    assert fake.calls == [(entry, "summarize")]
+    assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+
+
+def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The fake gets nothing the egress would not send to a real model: the workspace switched off, the entry off,
+    a host fake the instance does not list, or a last decision that cannot lock the settings row in time."""
+    fake = Fake()
+    account = make_account()
+    entry = add_entry(live_db, account, "remote", "")
+    settings(live_db, account, enabled=False)
+    assert blocked(engine, live_config, made(account, entry), fake) == "workspace_ai_disabled"
+    settings(live_db, account)
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (entry,))
+    assert blocked(engine, live_config, made(account, entry), fake) == "entry_disabled"
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (entry,))
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+        with pytest.raises(Blocked, match="timed_out"):
+            send(engine, live_config, made(account, entry), timeout=1, fake=fake)
+    on_host = add_entry(live_db, account, "host", NOWHERE, model="fake-h")
+    assert blocked(engine, live_config, made(account, on_host), fake) == "host_model_not_configured"
+    assert fake.calls == []
+    listed = live_config.model_copy(
+        update={
+            "host_models": (HostModel(base_url=NOWHERE, provider_type="fake", role="generation", model_name="fake-h"),)
+        }
+    )
+    send(engine, listed, made(account, on_host), fake=fake)
+    send(engine, live_config, made(account, entry), fake=fake)  # positive control: the same remote entry, let go
+    assert fake.calls == [(on_host, "summarize"), (entry, "summarize")]
+
+
+def test_the_fake_answers_each_role_by_its_fixed_rules(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    fake = Fake()
+    account = make_account()
+    settings(live_db, account)
+    priced = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake.reply_for("intent", '{"tags": ["rust"]}')
+    reply = answered(send(engine, live_config, made(account, priced, "intent"), fake=fake))
+    assert reply["choices"][0]["message"]["content"] == '{"tags": ["rust"]}'
+    # tokens: the request's text in UTF-8 bytes (héllo is 6), the reply's for output; the cost at the entry's prices
+    assert reply["usage"] == {"prompt_tokens": 6, "completion_tokens": 18, "cost": Decimal("0.0000525")}
+    unpriced = add_entry(live_db, account, "remote", "", model="fake-u")
+    assert "cost" not in answered(send(engine, live_config, made(account, unpriced), fake=fake))["usage"]
+    # embedding and rerank run on the host only (docs/12 section 4): host fakes the instance lists
+    listed = live_config.model_copy(
+        update={
+            "host_models": tuple(
+                HostModel(base_url=NOWHERE, provider_type="fake", role=role, model_name=name)  # type: ignore[arg-type]
+                for role, name in (("embedding", "fake-e"), ("rerank", "fake-r"))
+            )
+        }
+    )
+    embedder = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    data = answered(send(engine, listed, made(account, embedder, input=["a", "b"]), fake=fake))["data"]
+    assert settled(live_db, account) == ("succeeded", Decimal(0), 2, 0)  # an embedding has no output tokens
+    assert [[float(v) for v in item["embedding"]] for item in data] == [vector("a"), vector("b")]
+    assert vector("a") != vector("b")
+    assert len(vector("a")) == 1024 and math.isclose(math.fsum(v * v for v in vector("a")), 1.0)
+    ranker = add_entry(live_db, account, "host", NOWHERE, role="rerank", model="fake-r")
+    ranked = answered(send(engine, listed, made(account, ranker, query="q", documents=["x", "y"]), fake=fake))
+    assert ranked["results"] == [{"index": 0, "relevance_score": 1.0}, {"index": 1, "relevance_score": 0.5}]
+    assert ranked["usage"] == {"prompt_tokens": 3, "completion_tokens": 0}
+
+
+def test_the_fake_model_names_make_their_exceptions(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    fake = Fake()
+    account = make_account()
+    settings(live_db, account)
+
+    def entry(model: str) -> uuid.UUID:
+        return add_entry(live_db, account, "remote", "", model=model, prices=PRICES)
+
+    down = entry("fake-down")
+    assert blocked(engine, live_config, made(account, down), fake) == "http_status"
+    assert runs(live_db, account)[-1] == ("failed", {"error": "http_status", "status": 503})
+    flaky = entry("fake-flaky")
+    assert blocked(engine, live_config, made(account, flaky), fake) == "http_status"
+    assert send(engine, live_config, made(account, flaky), fake=fake).status == 200
+    lost = entry("fake-lost")
+    assert blocked(engine, live_config, made(account, lost), fake) == "connection_failed"
+    assert settled(live_db, account) == ("unknown", None, None, None)  # it may have run: its cost is not known
+    stated = entry("fake-cost-0.75")
+    send(engine, live_config, made(account, stated), fake=fake)
+    assert settled(live_db, account) == ("succeeded", Decimal("0.75"), 6, 38)  # what it said, not its tokens' price
+    unstated = entry("fake-cost-unknown")
+    send(engine, live_config, made(account, unstated), fake=fake)
+    assert settled(live_db, account) == ("succeeded", None, None, None)
+    assert [e for e, _ in fake.calls] == [down, flaky, flaky, lost, stated, unstated]
+
+
+ROLE_REPLIES = [
+    ("generation", {"choices": [{"message": {"content": None}}]}),
+    ("generation", {"choices": [{"message": {"content": 5}}]}),
+    # NaN is not JSON (json.dumps writes it anyway): the reply as a whole is not one
+    ("generation", {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": float("nan")}}),
+    ("generation", {"choices": []}),
+    ("generation", {"message": {"content": "ok"}}),
+    ("embedding", {"data": [{"embedding": [0.5] * 1023}]}),
+    ("embedding", {"data": [{"embedding": [0.5] * 1023 + ["0.5"]}]}),
+    ("rerank", {"results": []}),
+    ("rerank", {"results": [{"index": 0}]}),
+    ("rerank", {"results": [{"index": -1, "relevance_score": 0.5}]}),
+]
+
+
+@pytest.mark.parametrize(("role", "reply"), ROLE_REPLIES)
+def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], role: str, reply: dict[str, Any],
+) -> None:  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    bad, good = recorders(body=json.dumps(reply).encode()), recorders()
+    config = cfg(
+        live_config,
+        HostModel(base_url=url(bad), provider_type="ollama", role=role, model_name="bad"),  # type: ignore[arg-type]
+        HostModel(base_url=url(good), provider_type="ollama", role=role, model_name="good"),  # type: ignore[arg-type]
+    )
+    payload: dict[str, dict[str, Any]] = {
+        "generation": {"messages": [{"role": "user", "content": "t"}]},
+        "embedding": {"input": "t"},
+    }
+    body = payload.get(role, {"query": "q", "documents": ["d"]})
+    to_bad = add_entry(live_db, account, "host", url(bad), adapter="ollama", role=role, model="bad")
+    to_good = add_entry(live_db, account, "host", url(good), adapter="ollama", role=role, model="good")
+    assert blocked(engine, config, made(account, to_bad, **body)) == "bad_reply"
+    assert runs(live_db, account)[-1] == ("failed", {"error": "bad_reply", "status": 200})
+    assert send(engine, config, made(account, to_good, **body)).status == 200  # positive control
+    assert len(bad.requests) == 1
+
+
+def usage_reply(**usage: Any) -> bytes:
+    """A valid generation reply whose usage object is written as given (numbers in their own digits)."""
+    fields = ", ".join(f'"{name}": {value}' for name, value in usage.items())
+    return b'{"choices": [{"message": {"content": "ok"}}], "usage": {' + fields.encode() + b"}}"
+
+
+@pytest.mark.parametrize(
+    ("reply", "prices", "cost", "tokens"),
+    [
+        (usage_reply(cost="0.000123456789012345678"), PRICES, Decimal("0.000123456789012345678"), (None, None)),
+        (usage_reply(prompt_tokens=1000, completion_tokens=500), PRICES, Decimal("0.0025"), (1000, 500)),
+        (usage_reply(prompt_tokens=1000, completion_tokens=500), None, None, (1000, 500)),
+        (usage_reply(prompt_tokens=1000), PRICES, None, (1000, None)),  # a generation's output tokens are needed
+        (b'{"choices": [{"message": {"content": "ok"}}]}', PRICES, None, (None, None)),
+        (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
+        (usage_reply(cost="-1", prompt_tokens=10, completion_tokens=0), None, None, (10, 0)),
+        (usage_reply(cost="true", prompt_tokens="true", completion_tokens=2), PRICES, None, (None, 2)),
+        # more than a bigint holds, more digits than a reported cost may have: not reported
+        (usage_reply(prompt_tokens=2**63, completion_tokens=1), PRICES, None, (None, 1)),
+        (usage_reply(cost="0." + "1" * 41), None, None, (None, None)),
+        (usage_reply(cost="0." + "1" * 40), None, Decimal("0." + "1" * 40), (None, None)),
+    ],
+)
+def test_a_remote_run_is_settled_by_what_its_reply_reports(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, reply: bytes, prices: dict[str, Any] | None,
+    cost: Decimal | None, tokens: tuple[int | None, int | None],
+) -> None:  # fmt: skip
+    """Its reported cost, else its tokens at the prices recorded with the run (exactly), else unknown."""
+    account = make_account()
+    settings(live_db, account)
+    model = recorders(body=reply)
+    entry = add_entry(live_db, account, "remote", url(model), adapter="ollama", model="m", prices=prices)
+    send(engine, cfg(live_config, allowed=allow(model)), made(account, entry))
+    assert settled(live_db, account) == ("succeeded", cost, *tokens)
+    counted = sum(t for t in tokens if t)
+    assert counters(live_db, account) == ({"ai_remote_tokens": counted} if counted else {})
+
+
+def test_a_reply_that_fails_is_still_settled_and_counted(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """A 2xx without its role's output, and a refusal status, still cost what they report; whether a call
+    succeeded and what it cost are judged apart."""
+    account = make_account()
+    settings(live_db, account)
+    without = recorders(body=b'{"usage": {"cost": 0.5, "prompt_tokens": 4, "completion_tokens": 1}}')
+    refusing = recorders(status=429, body=b'{"usage": {"cost": 0.25}}')
+    config = cfg(live_config, allowed=(*allow(without), *allow(refusing)))
+    first = add_entry(live_db, account, "remote", url(without), adapter="ollama", model="a")
+    assert blocked(engine, config, made(account, first)) == "bad_reply"
+    assert settled(live_db, account) == ("failed", Decimal("0.5"), 4, 1)
+    second = add_entry(live_db, account, "remote", url(refusing), adapter="ollama", model="b")
+    assert blocked(engine, config, made(account, second)) == "http_status"
+    assert settled(live_db, account) == ("failed", Decimal("0.25"), None, None)
+    assert counters(live_db, account) == {"ai_remote_tokens": 5}
+
+
+def test_a_host_run_costs_nothing_and_counts_its_tokens_as_local(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder],
+) -> None:  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    model = recorders(body=usage_reply(cost=9, prompt_tokens=7, completion_tokens=3))
+    config = cfg(live_config, HostModel(base_url=url(model), provider_type="ollama", role="generation", model_name="m"))
+    entry = add_entry(live_db, account, "host", url(model), adapter="ollama", model="m", prices=PRICES)
+    send(engine, config, made(account, entry))
+    assert settled(live_db, account) == ("succeeded", Decimal(0), 7, 3)
+    assert counters(live_db, account) == {"ai_local_tokens": 10}
+
+
+def test_settling_a_remote_run_waits_for_the_settings_row(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The settlement takes the workspace's settings row FOR NO KEY UPDATE, the lock the budget's checks are ordered
+    by: while another transaction holds it FOR SHARE (as a last decision does), the run stays running."""
+    fake = Fake()
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", model="fake-cost-0.5")
+    outcome: list[int] = []
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+        sender = threading.Thread(
+            target=lambda: outcome.append(send(engine, live_config, made(account, entry), fake=fake).status)
+        )
+        sender.start()
+        assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+        assert fake.calls == [(entry, "summarize")]  # the request was answered; its settlement waits
+        assert settled(live_db, account) == ("running", None, None, None)
+    sender.join(10)
+    assert outcome == [200]
+    assert settled(live_db, account) == ("succeeded", Decimal("0.5"), 6, 38)

@@ -33,7 +33,8 @@ OTHER_LOOPBACK = "127.0.0.2"  # loopback, yet outside a host_networks of 127.0.0
 
 
 class Recorder:
-    """A local HTTP(S) endpoint that records the requests it receives and answers with a fixed status."""
+    """A local HTTP(S) endpoint that records the requests it receives and answers with a fixed status and body; its
+    Content-Length is the body's, unless `announce` says otherwise."""
 
     def __init__(
         self,
@@ -43,7 +44,8 @@ class Recorder:
         status: int = 200,
         location: str = "",
         trickle: bool = False,
-        announce: int = 2,
+        announce: int | None = None,
+        body: bytes = b"{}",
         chunks: int = 0,
         chunk: int = 1,
     ) -> None:
@@ -66,10 +68,11 @@ class Recorder:
                 self.send_response(status)
                 if location:
                     self.send_header("Location", location)
-                self.send_header("Content-Length", "1000" if trickle else str(announce))
+                length = len(body) if announce is None else announce
+                self.send_header("Content-Length", "1000" if trickle else str(length))
                 self.end_headers()
                 if not trickle:
-                    self.wfile.write(b"{}")
+                    self.wfile.write(body)
                     return
                 for _ in range(30):  # one byte every 0.2 s: each read is quick, the whole reply is not
                     time.sleep(0.2)

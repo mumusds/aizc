@@ -44,6 +44,18 @@ nothing was written: refused, or the connection could not be made) or `unknown` 
 was written, and no usable 2xx reply came back: the model may have run). A row holds codes, the request's hash and
 the HTTP status, never the request or the reply.
 
+A 2xx reply succeeds only if it carries what its role must give back (`adapter.conforms`, ADR-036 point 9); one
+that does not fails as `bad_reply`. Each run is settled when it ends (ADR-036 point 4): a run that wrote nothing, and
+any run of a host or connector entry, costs 0; a remote run costs what its reply reports (`usage.cost`), else its token
+counts at the prices recorded with the run, else it stays unknown (null), never 0. The token counts a reply gives are
+recorded on the run and added to this month's usage counter for where the entry is (remote, or local). Settling a
+remote run that wrote something can raise the day's spending, so it first takes the workspace's settings row FOR NO
+KEY UPDATE.
+
+An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
+after the same decisions and the same last decision, in place of the network; without one it is refused
+(`fake_unavailable`) and recorded.
+
 A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
 whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
 committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
@@ -57,6 +69,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -64,11 +77,11 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
-from app.ai import outbound, policy
+from app.ai import adapter, outbound, policy
+from app.ai.fake import PROVIDER_TYPE as FAKE
+from app.ai.fake import Fake
 from app.config import AppConfig, shown_url
 from app.db import set_context
-
-PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
 # nothing but the key share of its resource.
@@ -89,6 +102,16 @@ INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_rem
 # first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
 POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
+# Settling a remote run changes the day's spending: it is ordered by the settings row, as the budget's checks are.
+SETTINGS_FOR_SETTLING = "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR NO KEY UPDATE"
+SETTLE = """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb), actual_cost = :cost,
+                               input_tokens = :inputs, output_tokens = :outputs
+            WHERE id = :id AND workspace_id = :ws"""
+# This month's (UTC) usage counter for where the entry is.
+COUNT_TOKENS = """INSERT INTO usage_counters(workspace_id, period, metric, value)
+                  VALUES (:ws, date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date, :metric, :tokens)
+                  ON CONFLICT (workspace_id, period, metric)
+                  DO UPDATE SET value = usage_counters.value + EXCLUDED.value, updated_at = now()"""
 LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "23503"
 # Both decisions lock, then read: each statement must see what was committed before its lock came (ADR-031 point 2),
 # whatever the server's or role's default isolation is. The first statement of the transaction.
@@ -96,6 +119,8 @@ READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
 READ_DECISION = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled, e.connector_id,
+           e.capabilities->'prices'->>'input' AS input_price,  -- ADR-036 point 3: null when not known
+           e.capabilities->'prices'->>'output' AS output_price,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
@@ -143,6 +168,22 @@ def _identity(entry: Any) -> dict[str, Any]:
 
 def _target(row: Any) -> outbound.Target:
     return outbound.Target(row.location, row.base_url, row.provider_type, row.role, row.model_name)
+
+
+def _prices(entry: Any) -> adapter.Prices:
+    """The entry's prices as stored, exactly (the JSON number's own digits)."""
+    return adapter.Prices(
+        None if entry.input_price is None else Decimal(entry.input_price),
+        None if entry.output_price is None else Decimal(entry.output_price),
+    )
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    run_id: UUID
+    target: outbound.Target
+    body: Mapping[str, Any]
+    prices: adapter.Prices  # what the run is settled at
 
 
 class _OutOfTime(Exception):
@@ -197,10 +238,10 @@ def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
     return row, _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources)
 
 
-def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
-    """Decides and records the call in one transaction; returns its ai_runs id, where it goes and the body."""
+def _prepare(engine: Engine, call: Call, end: float, fake: Fake | None) -> _Prepared:
+    """Decides and records the call in one transaction; returns its ai_runs id, where it goes, the body and prices."""
     try:
-        return _decide_and_record(engine, call, end)
+        return _decide_and_record(engine, call, end, fake)
     except (_OutOfTime, PoolTimeout):
         raise Blocked("timed_out") from None
     except DBAPIError as exc:
@@ -209,7 +250,7 @@ def _prepare(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Tar
         raise Blocked("timed_out") from None  # the entry could not be read or referenced in time: no run
 
 
-def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, outbound.Target, Mapping[str, Any]]:
+def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None) -> _Prepared:
     with engine.begin() as conn:
         conn.execute(text(READ_COMMITTED))
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
@@ -219,6 +260,9 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
         entry, reason = _decision(conn, call)
         if entry is None:
             raise Blocked("entry_not_found")  # ai_runs needs an entry, so nothing is recorded
+        if reason is None and entry.provider_type == FAKE and fake is None:
+            reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake
+        prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         run = {
             "ws": call.workspace_id,
@@ -236,13 +280,19 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             # the entry; ending the run adds to this, never replaces it.
             # A remote call's cost ceiling is not worked out before T029 (it needs prices), so it is unknown: a day
             # with such a run, its cost still unknown, stops a budget set later that day (ADR-036, spend_unknown).
+            # A remote run is settled at the prices it was recorded with (ADR-036 point 4).
             "result": json.dumps(
                 {"model": _identity(entry)}
                 | ({"ceiling_unknown": True} if entry.location == "remote" else {})
+                | (
+                    {"prices": {"input": entry.input_price, "output": entry.output_price}}
+                    if entry.location == "remote"
+                    else {}
+                )
                 | ({"error": reason} if reason else {})
             ),
             # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
-            # refusal, which writes nothing; a remote call's cost stays unknown (null) until T029 reads replies.
+            # refusal, which writes nothing; a remote call's cost stays unknown (null) until it ends (_finish).
             "actual": 0 if reason or entry.location != "remote" else None,
         }
         try:
@@ -262,7 +312,7 @@ def _decide_and_record(engine: Engine, call: Call, end: float) -> tuple[UUID, ou
             run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
     if reason is not None:
         raise Blocked(reason)  # after the commit, so the failed row stays
-    return run_id, _target(entry), body
+    return _Prepared(run_id, _target(entry), body, prices)
 
 
 def _decided_again(
@@ -319,23 +369,62 @@ def _decided_again(
 
 
 def _finish(
-    engine: Engine, call: Call, run_id: UUID, state: str, result: Mapping[str, Any], *, unsent: bool = False
-) -> None:
-    """Records how the run ended; `unsent`: nothing was written, so it cost nothing (ADR-036 point 4)."""
+    engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], *, reply: Any = None,
+    unsent: bool = False,
+) -> None:  # fmt: skip
+    """Records how the run ended and settles it (ADR-036 point 4). `reply` is the parsed reply, if one came;
+    `unsent`: nothing was written, so it cost nothing."""
+    remote = run.target.location == "remote"
+    used = adapter.NOTHING if unsent else adapter.usage(run.target.role, reply)
+    cost: Decimal | None = Decimal(0)  # nothing written, or a host or connector entry
+    if remote and not unsent:
+        cost = used.cost if used.cost is not None else adapter.priced(run.prices, used)  # else unknown
+    tokens = (used.input_tokens or 0) + (used.output_tokens or 0)
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+        if remote and not unsent:
+            # A run that wrote something may cost more than it reserved: its settlement is ordered with the budget's
+            # checks by the settings row. One that wrote nothing only falls to 0, which a check that misses it reads
+            # as more spent, never less; it does not wait for the row, so a call refused at its deadline (the row
+            # held, say) still ends then (ADR-031).
+            conn.execute(text(SETTINGS_FOR_SETTLING), {"ws": call.workspace_id})
         conn.execute(
-            text(
-                """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb),
-                          actual_cost = CASE WHEN :unsent THEN 0 ELSE actual_cost END
-                   WHERE id = :id AND workspace_id = :ws"""
-            ),
-            {"state": state, "result": json.dumps(result), "id": run_id, "ws": call.workspace_id, "unsent": unsent},
-        )
+            text(SETTLE),
+            {
+                "state": state, "result": json.dumps(result), "cost": cost, "inputs": used.input_tokens,
+                "outputs": used.output_tokens, "id": run.run_id, "ws": call.workspace_id,
+            },
+        )  # fmt: skip
+        if tokens:
+            metric = "ai_remote_tokens" if remote else "ai_local_tokens"
+            conn.execute(text(COUNT_TOKENS), {"ws": call.workspace_id, "metric": metric, "tokens": tokens})
 
 
-def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0) -> outbound.Reply:
-    """Checks, records and sends one model call; returns a 2xx reply. Raises Blocked otherwise."""
+def _fake_hop(
+    config: AppConfig, fake: Fake | None, call: Call, run: _Prepared, end: float,
+    sending: Callable[[float], AbstractContextManager[None]],
+) -> outbound.Reply:  # fmt: skip
+    """The last hop to a fake entry: where it may go and the last decision as for any entry, then the fake answers in
+    place of the network (ADR-036 point 10)."""
+    target = run.target
+    if fake is None:
+        raise outbound.Refused("fake_unavailable")
+    if target.location == "host":
+        if not outbound.host_listed(config, target):
+            raise outbound.Refused("host_model_not_configured")
+    elif target.location != "remote":
+        raise outbound.Refused("not_a_direct_target")
+    with sending(end):
+        if time.monotonic() >= end:  # checked right before anything is written
+            raise outbound.Unavailable("timed_out", sent=False)
+    return fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
+
+
+def send(
+    engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None
+) -> outbound.Reply:
+    """Checks, records and sends one model call; returns a 2xx reply that carries what its role must give back.
+    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10)."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
     # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
     # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
@@ -350,26 +439,32 @@ def send(engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0
     if tuple(call.resource_ids) != resource_ids:
         raise Blocked("call_changed")
     call = replace(call, resource_ids=resource_ids, payload=payload)
-    run_id, target, body = _prepare(engine, call, end)
+    run = _prepare(engine, call, end, fake)
+    target = run.target
+    deciding = _decided_again(engine, call, target)
     try:
-        reply = outbound.post_json(
-            config, target, PATHS[target.role], body, end=end,
-            sending=_decided_again(engine, call, target),
-        )  # fmt: skip
+        if target.provider_type == FAKE:
+            reply = _fake_hop(config, fake, call, run, end, deciding)
+        else:
+            reply = outbound.post_json(config, target, adapter.PATHS[target.role], run.body, end=end, sending=deciding)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        _finish(engine, call, run_id, "failed", {"error": exc.reason}, unsent=True)
+        _finish(engine, call, run, "failed", {"error": exc.reason}, unsent=True)
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
-            _finish(engine, call, run_id, "failed", {"error": "http_status", "status": exc.status})
+            _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status})
             raise Blocked("http_status") from None
-        _finish(engine, call, run_id, "unknown" if exc.sent else "failed", {"error": exc.reason}, unsent=not exc.sent)
+        _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unsent=not exc.sent)
         raise Blocked(exc.reason) from None
     except BaseException:
-        _finish(engine, call, run_id, "unknown", {"error": "interrupted"})
+        _finish(engine, call, run, "unknown", {"error": "interrupted"})
         raise
+    parsed = adapter.parse(reply.body)
     if not 200 <= reply.status < 300:  # a redirect included: it is never followed
-        _finish(engine, call, run_id, "failed", {"error": "http_status", "status": reply.status})
+        _finish(engine, call, run, "failed", {"error": "http_status", "status": reply.status}, reply=parsed)
         raise Blocked("http_status")
-    _finish(engine, call, run_id, "succeeded", {"status": reply.status})
+    if not adapter.conforms(target.role, parsed):  # what its role must give back is missing or of the wrong kind
+        _finish(engine, call, run, "failed", {"error": "bad_reply", "status": reply.status}, reply=parsed)
+        raise Blocked("bad_reply")
+    _finish(engine, call, run, "succeeded", {"status": reply.status}, reply=parsed)
     return reply
