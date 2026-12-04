@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx2 as httpx
 import nacl.bindings
 import pytest
 from conftest import Account, LiveDatabase
@@ -372,6 +373,8 @@ class Repeated(Mapping[str, str]):
 
 
 TWICE = Repeated(("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer {OTHER}"))
+# A multi-value header dict whose items() joins one name's values into one (closing re-check C-01)
+JOINED = httpx.Headers([("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer {OTHER}")])
 
 
 @pytest.mark.parametrize(
@@ -389,6 +392,8 @@ TWICE = Repeated(("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer 
         ({"Authorization": f"Bearer {KEY}", "Host": "other.test"}, {}, False, "bad_header"),
         (TWICE, {}, True, "bad_header"),
         ({}, TWICE, True, "bad_header"),
+        (JOINED, {}, True, "bad_header"),
+        ({}, JOINED, True, "bad_header"),
     ],
     ids=[
         "http",
@@ -403,6 +408,8 @@ TWICE = Repeated(("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer 
         "Host given over http",
         "one name twice, given",
         "one name twice, from the caller",
+        "values joined, given",
+        "values joined, from the caller",
     ],
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
@@ -412,7 +419,7 @@ def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
     """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run).
     The headers that frame the request and name its destination are the transport's: one given, from either side,
     sends nothing (R4-02), and is bad_header over http too (R5-03). One side naming a header twice sends nothing
-    (R5-02), a mapping that holds the name twice included (closing check C-01)."""
+    (R5-02), a mapping that holds the name twice included: only a plain dict is taken (closing check C-01)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
     try:
         scheme = "https" if tls else "http"

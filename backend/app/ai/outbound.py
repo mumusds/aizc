@@ -165,13 +165,17 @@ HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 TRANSPORT_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "content-type"})
 
 
-def _copied(headers: Mapping[str, str] | None) -> dict[str, str]:
-    """One side's headers, copied item by item and checked as they are copied: each well formed and named once,
-    whatever its case, so two Authorization headers never leave the receiver to pick one (R5-02). A mapping that
-    holds a name twice (a multi-value header dict) gives it twice here, where dict() would join the two values into
-    one that passes. Raises Refused("bad_header") otherwise."""
+def _copied(headers: dict[str, str] | None) -> dict[str, str]:
+    """One side's headers, copied and checked: a plain dict, each header well formed and named once, whatever its
+    case, so two Authorization headers never leave the receiver to pick one (R5-02). Only a plain dict holds each key
+    once and gives its items as they are: another mapping (a multi-value header dict) may give a name twice, or join
+    two values into one that passes (closing check C-01), so it is refused. Raises Refused("bad_header") otherwise."""
+    if headers is None:
+        return {}
+    if type(headers) is not dict:
+        raise Refused("bad_header")
     copied: dict[str, str] = {}
-    for name, value in (headers or {}).items():
+    for name, value in headers.items():
         if not (isinstance(name, str) and isinstance(value, str) and _header_ok(name, value)):
             raise Refused("bad_header")
         if any(name.lower() == seen.lower() for seen in copied):
@@ -413,11 +417,11 @@ def post_json(
     path: str,
     payload: Mapping[str, Any],
     *,
-    headers: Mapping[str, str] | None = None,
+    headers: dict[str, str] | None = None,
     timeout: float = 60.0,
     end: float | None = None,
     trust: Path | None = None,
-    sending: Callable[[float], AbstractContextManager[Mapping[str, str] | None]] | None = None,
+    sending: Callable[[float], AbstractContextManager[dict[str, str] | None]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
