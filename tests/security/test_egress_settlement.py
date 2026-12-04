@@ -432,9 +432,9 @@ ROLE_REPLIES = [
     ("rerank", {"results": [{"index": 0}]}),
     ("rerank", {"results": [{"index": -1, "relevance_score": 0.5}]}),
     ("rerank", {"results": [{"index": 1, "relevance_score": 0.5}]}),  # one document was sent: index 1 names none
-    # not UTF-8 (an encoded surrogate, which json.loads would let through), and a lone surrogate JSON escapes
-    ("generation", b'{"choices": [{"message": {"content": "\xed\xa0\x80"}}]}'),
-    ("generation", {"choices": [{"message": {"content": "\ud800"}}]}),
+    # not UTF-8, though its content is: an encoded surrogate, which json.loads would let through, makes it not JSON
+    ("generation", b'{"choices": [{"message": {"content": "ok"}}], "id": "\xed\xa0\x80"}'),
+    ("generation", {"choices": [{"message": {"content": "\ud800"}}]}),  # a lone surrogate JSON escapes: not text
 ]
 
 
