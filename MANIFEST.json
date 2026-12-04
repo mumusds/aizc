@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-04T04:32:12Z",
+  "created_at": "2026-12-04T04:39:52Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14420458,
+  "total_bytes": 14422605,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 15444,
-      "sha256": "67381924f853c20af429bf2b78220b38bca231d842d82d32082302431ba64abe"
+      "bytes": 15489,
+      "sha256": "061e4391a5be677882e16f231d44aac4f43a1da43e1c38309f4cc288ce4118cf"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 15233,
-      "sha256": "b51ab7f3bbbcfcf390aa865f985de941ff245ad1eaa4dd1ea87a4f9bb525a4ff"
+      "bytes": 15272,
+      "sha256": "3f780831ecc37f02821e385bf74bb8f19f04456708e90256d37b2187b7ee8fa2"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 25641,
-      "sha256": "1831486795c4ce9021624ecc9fed77ca6aef4b240b09161e3a87c65076d1f8f1"
+      "bytes": 25698,
+      "sha256": "0a036432491b05d9833c43565f24bef6207c3dea1a14b84c3ac12b59bbcd6ba9"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -689,8 +689,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 6141,
-      "sha256": "235e4ed3b2cea491be799a19932cc03a8e23804c3141c8944368871a2558fc60"
+      "bytes": 6297,
+      "sha256": "28352a90fa2cc4522b08354f986b818130bc42c54ed06916e0de83379f87457f"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 141239,
-      "sha256": "5531040b8ba0566236cf8e15987e01a2941dca2662d109ff39a8a956f026be6d"
+      "bytes": 143021,
+      "sha256": "92d1d8773149d54e61692cbbcab683306a317a69bfefb05be55ab1e01c191bc9"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 19295,
-      "sha256": "1f84a61d1edb0698f1f4949e7579f31801fdadfe4747f4d01489b8933dd9cc8c"
+      "bytes": 19363,
+      "sha256": "25af4483af09e69c4d2a1d05b05ac1af797038d5c59c0b13cb837f3a78854d45"
     },
     {
       "path": "docs/30_SOURCES.md",
