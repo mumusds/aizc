@@ -258,6 +258,13 @@ def _unknown_spending(live_db: LiveDatabase, account: Account, entry: uuid.UUID)
     spent(live_db, account, entry, None, no_ceiling=True)
 
 
+def _budget_over_unknown_spending(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> None:
+    """ADR-036's acceptance: after a call whose price and cost are not known, a budget set while another call (its
+    price known, its ceiling reserved) resolves its address stops that one."""
+    _unknown_spending(live_db, account, entry)
+    budget(live_db, account, "1.00")
+
+
 def _yesterday(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> None:
     with live_db.admin() as su:
         su.execute(
@@ -277,6 +284,7 @@ def _yesterday(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> Non
         (None, _rebudget("0.00"), "budget_exhausted"),  # a budget set meanwhile, with no room
         ("1.00", _rebudget("0.01"), None),  # room for this call exactly: its reservation counts once
         ("1.00", _unknown_spending, "spend_unknown"),
+        (None, _budget_over_unknown_spending, "spend_unknown"),
         (None, _yesterday, "day_changed"),
     ],
 )
