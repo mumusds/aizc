@@ -36,7 +36,6 @@ import contextlib
 import functools
 import http.client
 import ipaddress
-import json
 import re
 import socket
 import ssl
@@ -48,6 +47,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
+from app.ai import adapter
 from app.config import AppConfig, plain_http_url
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -407,7 +407,7 @@ def post_json(
         if scheme == "https"
         else _PinnedHTTP(host, port, checked, end)
     )
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = adapter.encoded(payload)  # what the cost ceiling counts (ADR-036 point 3)
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
         conn.connect()
     except OSError:  # TimeoutError and ssl errors included; nothing has been written

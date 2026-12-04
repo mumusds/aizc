@@ -23,7 +23,7 @@ from test_ai_policy import add_resource
 from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
 from test_outbound import Recorder, allow
 
-from app.ai import adapter, outbound
+from app.ai import adapter, egress, outbound
 from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake, vector
 from app.config import AppConfig, HostModel
@@ -86,7 +86,8 @@ def add_entry(
 
 
 def made(account: Account, entry: uuid.UUID, purpose: str = "summarize", **payload: Any) -> Call:
-    body = payload or {"messages": [{"role": "user", "content": "héllo"}]}  # 6 bytes in UTF-8
+    # 6 bytes of text in UTF-8; a remote generation says the most tokens it may write (ADR-036 point 3)
+    body = payload or {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 16}
     return Call(account.workspace_id, account.user_id, entry, (), purpose, "p1", body)
 
 
@@ -422,11 +423,6 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
     assert reply["choices"][0]["message"]["content"] == '{"tags": ["rust"]}'
     # tokens: the request's text in UTF-8 bytes (héllo is 6), the reply's for output; the cost at the entry's prices
     assert reply["usage"] == {"prompt_tokens": 6, "completion_tokens": 18, "cost": Decimal("0.0000525")}
-    parts = [{"type": "text", "text": "你好"}, {"type": "image_url", "image_url": {"url": "x"}}]  # 6 bytes of text
-    in_parts = answered(
-        send(engine, live_config, made(account, priced, messages=[{"role": "user", "content": parts}]), fake=fake)
-    )
-    assert in_parts["usage"]["prompt_tokens"] == 6
     unpriced = add_entry(live_db, account, "remote", "", model="fake-u")
     assert "cost" not in answered(send(engine, live_config, made(account, unpriced), fake=fake))["usage"]
     # embedding and rerank run on the host only (docs/12 section 4): host fakes the instance lists
@@ -434,7 +430,7 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
         update={
             "host_models": tuple(
                 HostModel(base_url=NOWHERE, provider_type="fake", role=role, model_name=name)  # type: ignore[arg-type]
-                for role, name in (("embedding", "fake-e"), ("rerank", "fake-r"))
+                for role, name in (("embedding", "fake-e"), ("rerank", "fake-r"), ("generation", "fake-g"))
             )
         }
     )
@@ -448,6 +444,14 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
     ranked = answered(send(engine, listed, made(account, ranker, query="q", documents=["x", "y"]), fake=fake))
     assert ranked["results"] == [{"index": 0, "relevance_score": 1.0}, {"index": 1, "relevance_score": 0.5}]
     assert ranked["usage"] == {"prompt_tokens": 3, "completion_tokens": 0}
+    # the text of a message's parts counts, whatever else it has; a remote entry takes no part but text (ADR-036
+    # point 3), so this goes to a host fake
+    parts = [{"type": "text", "text": "你好"}, {"type": "image_url", "image_url": {"url": "x"}}]  # 6 bytes of text
+    on_host = add_entry(live_db, account, "host", NOWHERE, model="fake-g")
+    in_parts = answered(
+        send(engine, listed, made(account, on_host, messages=[{"role": "user", "content": parts}]), fake=fake)
+    )
+    assert in_parts["usage"]["prompt_tokens"] == 6
 
 
 def test_the_fake_model_names_make_their_exceptions(
@@ -737,9 +741,28 @@ def test_an_embedding_wrote_no_output_tokens_unless_it_counts_some(
     assert settled(live_db, account) == ("succeeded", Decimal(0), *tokens)
 
 
+def held_before_settling(
+    monkeypatch: pytest.MonkeyPatch, live_db: LiveDatabase, workspace: uuid.UUID
+) -> list[psycopg.Connection[Any]]:
+    """Takes the workspace's settings row FOR SHARE, as a last decision does, right before the first run is settled,
+    in a connection the test closes to let it go: recording a run takes the row too, so it cannot be held before."""
+    held: list[psycopg.Connection[Any]] = []
+    finish = egress._finish
+
+    def holding_first(*args: Any) -> None:
+        if not held:
+            holder = psycopg.connect(live_db.admin_url)
+            holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (workspace,))
+            held.append(holder)
+        finish(*args)
+
+    monkeypatch.setattr(egress, "_finish", holding_first)
+    return held
+
+
 def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs_month(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None,
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """The settlement takes the workspace's settings row FOR NO KEY UPDATE, the lock the budget's checks are ordered
     by: while another transaction holds it FOR SHARE (as a last decision does), the run stays running. Its tokens
@@ -750,12 +773,12 @@ def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", model="fake-cost-0.5")
     outcome: list[int] = []
-    with psycopg.connect(live_db.admin_url) as holder:
-        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
-        sender = threading.Thread(
-            target=lambda: outcome.append(send(engine, live_config, made(account, entry), fake=fake).status)
-        )
-        sender.start()
+    held = held_before_settling(monkeypatch, live_db, account.workspace_id)
+    sender = threading.Thread(
+        target=lambda: outcome.append(send(engine, live_config, made(account, entry), fake=fake).status)
+    )
+    sender.start()
+    try:
         assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
         assert fake.calls == [(entry, "summarize")]  # the request was answered; its settlement waits
         assert settled(live_db, account) == ("running", None, None, None)
@@ -765,6 +788,8 @@ def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs
                 " AT TIME ZONE 'UTC' WHERE workspace_id = %s",
                 (account.workspace_id,),
             )
+    finally:
+        held[0].close()
     sender.join(10)
     assert outcome == [200]
     assert settled(live_db, account) == ("succeeded", Decimal("0.5"), 6, 38)
@@ -780,7 +805,7 @@ def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs
 @pytest.mark.parametrize("failure", ["address_not_allowed", "connection_failed"])
 def test_settling_a_remote_run_that_wrote_nothing_waits_for_the_settings_row_too(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, failure: str,
+    recorders: Callable[..., Recorder], remote_allowed: None, failure: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """ADR-036 point 5 orders every remote settlement by the settings row, one that only takes the run to 0 too: a
     request the last hop refused, and one whose connection could not be made, wait while the row is held."""
@@ -798,12 +823,14 @@ def test_settling_a_remote_run_that_wrote_nothing_waits_for_the_settings_row_too
             send(engine, cfg(live_config, allowed=allowed), made(account, entry), timeout=5)
         outcome.append(caught.value.reason)
 
+    held = held_before_settling(monkeypatch, live_db, account.workspace_id)
     sender = threading.Thread(target=calling)
-    with psycopg.connect(live_db.admin_url) as holder:
-        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
-        sender.start()
+    sender.start()
+    try:
         assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
         assert settled(live_db, account) == ("running", None, None, None)
+    finally:
+        held[0].close()
     sender.join(10)
     assert outcome == [failure]
     assert settled(live_db, account) == ("failed", Decimal(0), None, None)

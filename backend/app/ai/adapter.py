@@ -23,6 +23,8 @@ NUMERIC_WHOLE_DIGITS, NUMERIC_FRACTION_DIGITS = 131072, 16383
 # in size rounds to infinity, which it refuses (half a unit in the last place above the largest float).
 VECTOR_LIMIT = 2**128 - 2**103
 EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)  # sums and products of Decimals with no rounding
+# ADR-036 point 3: input tokens a server may add to what a request sends, for each message or input and for each call
+PER_PIECE_TOKENS, PER_CALL_TOKENS = 16, 1024
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,70 @@ def _content(content: Any) -> list[str]:
         return [content]
     parts = content if isinstance(content, list) else []
     return _strings([p.get("text") for p in parts if isinstance(p, dict)])
+
+
+def encoded(body: Mapping[str, Any]) -> bytes:
+    """The body as the last hop writes it: JSON in UTF-8."""
+    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+
+def _whole(value: Any) -> bool:
+    """A whole JSON number, not negative, that a bigint holds (true and false are not numbers)."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63
+
+
+def _one_candidate(value: Any) -> bool:
+    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 1)
+
+
+def bounded(role: str, body: Mapping[str, Any]) -> bool:
+    """Whether a request's cost ceiling (`ceiling`) bounds what it can cost (ADR-036 point 3). A generation request
+    asks for one candidate (`n` and `best_of` left out or 1), says the most tokens it may write (`max_tokens`, and
+    `max_completion_tokens` if it gives that too, each a whole number) and sends no message part other than text,
+    as an image or a sound costs tokens its bytes do not bound."""
+    if role != "generation":
+        return True
+    messages = body.get("messages")
+    contents = [m.get("content") for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    parts = [part for content in contents if isinstance(content, list) for part in content]
+    return (
+        _one_candidate(body.get("n"))
+        and _one_candidate(body.get("best_of"))
+        and _whole(body.get("max_tokens"))
+        and ("max_completion_tokens" not in body or _whole(body["max_completion_tokens"]))
+        and all(isinstance(part, dict) and part.get("type") == "text" for part in parts)
+    )
+
+
+def _pieces(role: str, body: Mapping[str, Any]) -> int:
+    """How many messages (generation) or inputs (the input of an embedding; the query and each document of a rerank)
+    a request sends; a list counts by its length."""
+
+    def count(value: Any) -> int:
+        return len(value) if isinstance(value, list) else 0 if value is None else 1
+
+    if role == "generation":
+        return count(body.get("messages"))
+    if role == "embedding":
+        return count(body.get("input"))
+    return count(body.get("query")) + count(body.get("documents"))
+
+
+def ceiling(role: str, body: Mapping[str, Any], prices: Prices) -> Decimal | None:
+    """The most a request `bounded` lets through can cost at `prices` (ADR-036 point 3), exactly; None when a price is
+    not known, or the result is not an amount (`amount`: only prices stored other than by setAISettings, which takes
+    none above 10,000 or with more than four decimals, make one). Its input tokens are at most the bytes it sends, as
+    a token is at least a byte and every piece of text it gives the model is among them (so are a generation's tools
+    or response format, which the server turns into tokens too), plus 16 for each message or input and 1,024 for the
+    call; its output tokens at most what it says it may write (generation; an embedding or a rerank writes none)."""
+    if prices.input is None or prices.output is None:
+        return None
+    inputs = len(encoded(body)) + PER_PIECE_TOKENS * _pieces(role, body) + PER_CALL_TOKENS
+    outputs = 0
+    if role == "generation":
+        outputs = max(body["max_tokens"], body.get("max_completion_tokens") or 0)
+    with localcontext(EXACT):
+        return amount((inputs * prices.input + outputs * prices.output).scaleb(-6))
 
 
 def texts(role: str, body: Mapping[str, Any]) -> list[str]:

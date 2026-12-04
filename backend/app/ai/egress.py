@@ -54,6 +54,19 @@ takes the workspace's settings row FOR NO KEY UPDATE (ADR-036 point 5), whether 
 any write-back, this wait is not part of the call's deadline (ADR-031 point 3). Anything that goes wrong between the
 reply and its settlement leaves the run `unknown`, never `running`.
 
+A call to a remote entry has a cost ceiling (`adapter.ceiling`, ADR-036 point 3), worked out at the entry's prices
+when the call is recorded and reserved on its run (reserved_cost); when a price is not known it is 0 and the run is
+marked `ceiling_unknown`. A request the ceiling would not bound (more than one candidate, no `max_tokens`, a message
+part other than text) is refused (`bad_payload`). Recording any run takes the workspace's settings row first (FOR NO
+KEY UPDATE, before the entry, as setAISettings), so a workspace's budget checks and reservations come one at a time
+(ADR-036 point 5). With a daily budget a call is refused when a price is not known (`price_unknown`), when the day's
+spending (UTC, each run at its actual cost, else its reservation) leaves no room for its ceiling or is spent already
+(`budget_exhausted`), or when a run of the day that went with no ceiling still costs an unknown amount
+(`spend_unknown`). The last decision checks again on what its locks return, the settings row among them: the entry's
+prices are still those the call reserved at (`price_changed`; `price_unknown` when none is known and there is a
+budget), the budget as it is now still has room for it with its reservation counted once (the reasons above), and
+the day it was recorded on has not ended (`day_changed`). A call stopped by any of these costs 0.
+
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
 after the same decisions, in place of the network: it takes the request under the last decision's locks, where a
 request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
@@ -74,7 +87,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 from uuid import UUID
 
@@ -94,23 +107,23 @@ from app.db import set_context
 LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.workspace_id
                 WHERE p.workspace_id = :ws AND p.id = :id FOR KEY SHARE"""
 RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, provider_config_id, purpose, input_hash, prompt_version,
-                                   model_version, state, result, actual_cost)
+                                   model_version, state, result, reserved_cost, actual_cost)
                 VALUES (:ws, :resource, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb),
-                        :actual)
+                        :reserved, :actual)
                 RETURNING id"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
-SETTINGS_FOR_SHARE = "SELECT enabled, remote_content_policy FROM ai_settings WHERE workspace_id = :ws FOR SHARE"
-ENTRY_FOR_SHARE = """SELECT location, role, provider_type, base_url, model_name, enabled FROM provider_configs
-                     WHERE workspace_id = :ws AND id = :id FOR SHARE"""
+SETTINGS_FOR_SHARE = """SELECT enabled, remote_content_policy, daily_budget FROM ai_settings
+                        WHERE workspace_id = :ws FOR SHARE"""
 INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE"
 # Generation also holds the workspace row and the call's resources (ADR-031 point 2): a resource's own ai_policy is
 # ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
 # first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
 POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
-# Settling a remote run changes the day's spending: it is ordered by the settings row, as the budget's checks are
-# (ADR-036 point 5).
-SETTINGS_FOR_SETTLING = "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR NO KEY UPDATE"
+# What changes the day's spending, or checks it, is ordered by the workspace's settings row (ADR-036 point 5): recording
+# a run (its budget checked and its ceiling reserved), taking it before the entry as setAISettings does, and settling
+# a remote run. The last decision holds it FOR SHARE while the request is written, so neither comes in between.
+SETTINGS_FOR_SPENDING = "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR NO KEY UPDATE"
 SETTLE = """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb), actual_cost = :cost,
                                input_tokens = :inputs, output_tokens = :outputs
             WHERE id = :id AND workspace_id = :ws"""
@@ -143,11 +156,31 @@ READ_DECISION = f"""
            {_stored_price("output")} AS output_price,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
+           s.daily_budget,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
             FROM ({policy.READ_POLICIES}) r) AS resources
     FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id
     WHERE e.workspace_id = :ws AND e.id = :id"""  # noqa: S608
+ENTRY_FOR_SHARE = f"""
+    SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
+           {_stored_price("input")} AS input_price,
+           {_stored_price("output")} AS output_price
+    FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id FOR SHARE"""  # noqa: S608
+# The day's spending (ADR-036 point 5), the day being the one (UTC) the statement runs in, besides the run :run (none
+# when a call is recorded): what the rest of the day spent, each run counted at no more than a dollar over the largest
+# budget, so the sum stays within numeric while every comparison with a budget comes out as with the whole amounts;
+# whether another run of it with no ceiling still costs an unknown amount; and whether :run is of this day.
+MOST_BUDGET = Decimal(1_000_000)  # ai_settings.daily_budget's largest (database/001_initial.sql)
+TODAY = """
+    SELECT COALESCE(sum(LEAST(COALESCE(r.actual_cost, r.reserved_cost), :most))
+                    FILTER (WHERE r.id IS DISTINCT FROM CAST(:run AS uuid)), 0) AS spent,
+           COALESCE(bool_or(r.result -> 'ceiling_unknown' = 'true'::jsonb AND r.actual_cost IS NULL)
+                    FILTER (WHERE r.id IS DISTINCT FROM CAST(:run AS uuid)), false) AS unknown,
+           COALESCE(bool_or(r.id = CAST(:run AS uuid)), false) AS today
+    FROM ai_runs r
+    WHERE r.workspace_id = :ws AND r.created_at >= date_trunc('day', statement_timestamp(), 'UTC')
+          AND r.created_at < date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours'"""
 
 
 class Blocked(Exception):
@@ -203,7 +236,8 @@ class _Prepared:
     run_id: UUID
     target: outbound.Target
     body: Mapping[str, Any]
-    prices: adapter.Prices  # what the run is settled at
+    prices: adapter.Prices  # what the run is settled at, and its ceiling was worked out at
+    reserved: Decimal  # the run's reserved_cost: its ceiling, 0 when not known
 
 
 class _OutOfTime(Exception):
@@ -258,6 +292,33 @@ def _decision(conn: Connection, call: Call) -> tuple[Any, str | None]:
     return row, _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources)
 
 
+def _over_budget(budget: Decimal, day: Any, ceiling: Decimal) -> str | None:
+    """Why a call with this ceiling does not fit the day's budget, `day` the rest of the day (TODAY); None if it fits
+    (ADR-036 point 5). The budget being spent already stops even a call whose ceiling is 0."""
+    with localcontext(adapter.EXACT):
+        if day.spent >= budget or day.spent + ceiling > budget:
+            return "budget_exhausted"
+    return "spend_unknown" if day.unknown else None
+
+
+def _reservation(
+    conn: Connection, call: Call, entry: Any, body: Mapping[str, Any], prices: adapter.Prices, end: float
+) -> tuple[Decimal | None, str | None]:
+    """A call to a remote entry, recorded under the settings row's lock: its cost ceiling (None when not known), and
+    why it may not go (ADR-036 points 3 and 5): a request whose ceiling would not bound what it can cost; with a daily
+    budget, a ceiling not known, or one the day's budget has no room for."""
+    if not adapter.bounded(entry.role, body):
+        return None, "bad_payload"
+    ceiling = adapter.ceiling(entry.role, body, prices)
+    if entry.daily_budget is None:
+        return ceiling, None
+    if ceiling is None:
+        return None, "price_unknown"
+    _bound(conn, end)
+    day = conn.execute(text(TODAY), {"ws": call.workspace_id, "run": None, "most": MOST_BUDGET + 1}).one()
+    return ceiling, _over_budget(entry.daily_budget, day, ceiling)
+
+
 def _prepare(engine: Engine, call: Call, end: float, fake: Fake | None) -> _Prepared:
     """Decides and records the call in one transaction; returns its ai_runs id, where it goes, the body and prices."""
     try:
@@ -275,6 +336,8 @@ def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None
         conn.execute(text(READ_COMMITTED))
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
         _bound(conn, end)
+        conn.execute(text(SETTINGS_FOR_SPENDING), {"ws": call.workspace_id})  # before the entry, as setAISettings
+        _bound(conn, end)
         conn.execute(text(LOCK_ENTRY), {"ws": call.workspace_id, "id": call.provider_config_id})
         _bound(conn, end)
         entry, reason = _decision(conn, call)
@@ -285,6 +348,11 @@ def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
+        remote = entry.location == "remote"
+        ceiling = None
+        if remote and reason is None:
+            ceiling, reason = _reservation(conn, call, entry, body, prices, end)
+        reserved = ceiling if ceiling is not None and reason is None else Decimal(0)
         run = {
             "ws": call.workspace_id,
             # the one resource of the call, if it has one and it is this workspace's
@@ -297,22 +365,21 @@ def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None
             "state": "failed" if reason else "running",
             # ADR-036 point 7: the run names the model it used itself, so it stays true whatever later becomes of
             # the entry; ending the run adds to this, never replaces it.
-            # A remote call's cost ceiling is not worked out before T029 (it needs prices), so it is unknown: a day
-            # with such a run, its cost still unknown, stops a budget set later that day (ADR-036, spend_unknown).
-            # A remote run is settled at the prices it was recorded with (ADR-036 point 4).
+            # A remote call that goes with no ceiling (a price not known, and no budget) is marked: a day with such
+            # a run, its cost still unknown, stops a budget set later that day (ADR-036 point 5, spend_unknown).
+            # A remote run is settled at the prices it was recorded with (ADR-036 point 4), which its ceiling was
+            # worked out at and the last decision compares with the entry's.
             "result": json.dumps(
                 {"model": _identity(entry)}
-                | ({"ceiling_unknown": True} if entry.location == "remote" else {})
-                | (
-                    {"prices": {"input": entry.input_price, "output": entry.output_price}}
-                    if entry.location == "remote"
-                    else {}
-                )
+                | ({"ceiling_unknown": True} if remote and reason is None and ceiling is None else {})
+                | ({"prices": {"input": entry.input_price, "output": entry.output_price}} if remote else {})
                 | ({"error": reason} if reason else {})
             ),
-            # ADR-036 point 4: settled at 0 when it is known to cost nothing: a host or connector entry, or a
-            # refusal, which writes nothing; a remote call's cost stays unknown (null) until it ends (_finish).
-            "actual": 0 if reason or entry.location != "remote" else None,
+            # ADR-036 points 4 and 5: reserved at its ceiling (0 when not known); settled at 0 when it is known to
+            # cost nothing: a host or connector entry, or a refusal, which writes nothing (and reserves nothing); a
+            # remote call's cost stays unknown (null) until it ends (_finish).
+            "reserved": reserved,
+            "actual": 0 if reason or not remote else None,
         }
         try:
             with conn.begin_nested():
@@ -331,14 +398,30 @@ def _decide_and_record(engine: Engine, call: Call, end: float, fake: Fake | None
             run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
     if reason is not None:
         raise Blocked(reason)  # after the commit, so the failed row stays
-    return _Prepared(run_id, _target(entry), body, prices)
+    return _Prepared(run_id, _target(entry), body, prices, reserved)
 
 
-def _decided_again(
-    engine: Engine, call: Call, target: outbound.Target
-) -> Callable[[float], AbstractContextManager[None]]:
+def _still_affordable(run: _Prepared, entry: Any, settings: Any, day: Any) -> str | None:
+    """Why the last decision stops a call to a remote entry on its prices and the day's budget, as they are now
+    (ADR-036 point 5); None if it may go. `day` is the rest of the day (TODAY), with this run's reservation counted
+    once, as its ceiling."""
+    budget = None if settings is None else settings.daily_budget
+    prices = _prices(entry)
+    if budget is not None and not prices.known:
+        return "price_unknown"
+    if prices != run.prices:  # compared as numbers: 1.5 and 1.50 are one price
+        return "price_changed"
+    if budget is not None:
+        over = _over_budget(budget, day, run.reserved)
+        if over is not None:
+            return over
+    return None if day.today else "day_changed"
+
+
+def _decided_again(engine: Engine, call: Call, run: _Prepared) -> Callable[[float], AbstractContextManager[None]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
     which stay locked while the request is written."""
+    target = run.target
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
 
@@ -364,6 +447,11 @@ def _decided_again(
                     conn.execute(text(WORKSPACE_FOR_SHARE), params)
                 _bound(conn, end)
                 resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_POLICIES), ids).all()
+                day = None
+                if remote:  # under the settings row, so no reservation or settlement comes in between
+                    _bound(conn, end)
+                    today = {"ws": call.workspace_id, "run": run.run_id, "most": MOST_BUDGET + 1}
+                    day = conn.execute(text(TODAY), today).one()
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
@@ -380,6 +468,8 @@ def _decided_again(
                 )
                 rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
                 reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
+                if reason is None and remote:
+                    reason = _still_affordable(run, entry, settings, day)
             if reason is not None:
                 raise outbound.Refused(reason)
             yield  # the request is written here, under the locks
@@ -421,7 +511,7 @@ def _finish(
             # row (ADR-036 point 5). It waits for it with no time limit: writing the result back is not part of the
             # call's deadline (ADR-031 point 3), so a call refused at its deadline because the row was held ends once
             # the row is let go.
-            conn.execute(text(SETTINGS_FOR_SETTLING), {"ws": call.workspace_id})
+            conn.execute(text(SETTINGS_FOR_SPENDING), {"ws": call.workspace_id})
         conn.execute(
             text(SETTLE),
             {
@@ -523,7 +613,7 @@ def send(
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target
-    deciding = _decided_again(engine, call, target)
+    deciding = _decided_again(engine, call, run)
     try:
         if target.provider_type == FAKE:
             reply = _fake_hop(config, fake, call, run, end, deciding)
