@@ -149,8 +149,8 @@ const shown = ({ r, g, b, a }: Rgba) =>
 
 const SURFACES = ['bg', 'bg-raised', 'bg-sunken', 'bg-hover'].map((name) => `var(--${name})`);
 const NOT_A_COLOUR = /^(inherit|currentcolor|unset|initial|revert|none)$/i;
-// Shapes that hold no text: the status dots.
-const TEXTLESS = /^\.dot\b/;
+// Shapes that hold no text: the status dots, and the shade behind a dialog (the dialog on it has its own background).
+const TEXTLESS = /^(\.dot\b|\.shade$)/;
 /** Controls found by their border alone when empty (WCAG 1.4.11): inputs and the command bar, however the selector
  * reaches them (.input, .field .input, .cmd:focus-within). */
 export const bounded = (selector: string) => {
@@ -257,11 +257,15 @@ export function pairsOf(sheet: Rule[]): Pair[] {
     entries.find((e) => e.selector === selector && !e.context);
   // The entries that apply to the same element under fewer conditions (.btn and .btn--primary for
   // .btn.btn--primary:hover), each once, as seen from the context.
+  // A rule applies to the same element under fewer conditions when its last compound is part of this one's and it
+  // asks nothing of the ancestors, or asks the same (.toast .btn for .toast .btn:focus-visible).
+  const ancestry = (selector: string) => splitTop(selector, ' ').slice(0, -1).join(' ');
   const basesOf = (entry: Entry) => {
     const mine = compoundOf(entry.selector);
+    const above = ancestry(entry.selector);
     const selectors = new Set(
       entries
-        .filter((b) => b.selector !== entry.selector && splitTop(b.selector, ' ').length === 1)
+        .filter((b) => b.selector !== entry.selector && (ancestry(b.selector) === '' || ancestry(b.selector) === above))
         .filter((b) => [...compoundOf(b.selector)].every((simple) => mine.has(simple)))
         .map((b) => b.selector),
     );
@@ -312,10 +316,13 @@ export function pairsOf(sheet: Rule[]): Pair[] {
       .filter((value): value is string => value !== undefined);
     const candidates: [string, string | undefined, string[], number][] = [];
     if (!TEXTLESS.test(entry.selector)) candidates.push([textOf, background, chain, 4.5]);
+    // The focus ring is drawn around the element, on what is under it: its containers' background, or the page's.
     const outline = winner(onElement, 'outline', 'outline-color');
     if (outline && !/^(none|0)\b/.test(outline)) {
-      const ring = splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p));
-      if (ring) for (const surface of SURFACES) candidates.push([ring, surface, [], 3]);
+      const ring = asText(
+        splitTop(outline, ' ').find((p) => !/^(\d*\.?\d+[a-z]*|solid|dashed|dotted|double|auto)$/i.test(p)),
+      );
+      if (ring) candidates.push([ring, undefined, chain, 3]);
     }
     const edge = bounded(entry.selector) ? asText(borderOf(entry).colour) : undefined;
     if (edge && !NOT_A_COLOUR.test(edge)) for (const surface of SURFACES) candidates.push([edge, surface, [], 3]);

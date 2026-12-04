@@ -54,6 +54,7 @@ test('the check fails what a reader could not read', () => {
     '.btn { color: var(--line); } .btn:hover { background: var(--bg-hover); }',
     '[data-mode="x"] { --m: var(--bg); --ms: var(--bg-raised); } .label { color: var(--m); background: var(--ms); }',
     '.a { outline: 2px solid var(--line); }',
+    '.toast { background: var(--text); color: var(--bg); } .toast .btn:focus-visible { outline: 2px solid var(--text); }', // ring on the toast
     'body { color: var(--text); } .input { border: 1px solid var(--text-3); background: var(--text); }', // inherited text
     '.input { border: 1px solid var(--line-strong); background: var(--bg-raised); }', // an empty input fades away
     // A later rule for the same selector, a group, a modifier: the cascade decides.
@@ -152,6 +153,7 @@ test('the check passes what a reader can read', () => {
     '.input { border: 1px solid var(--text-3); } .input:hover { border-color: var(--text-2); }',
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border-color: var(--danger); }",
     '.tag { background: var(--bg-sunken); } .tag--on { color: var(--accent); background: transparent; }',
+    '.toast { background: var(--text); color: var(--bg); } .toast .btn { color: inherit; } .toast .btn:focus-visible { outline: 2px solid currentColor; }',
     '.toast { color: var(--bg); background: var(--text); } .toast .wrap { color: inherit; background: transparent; } .toast .wrap .label { color: inherit; background: transparent; }',
     '.a { background: var(--text); color: var(--bg); } .a .b { background: var(--bg); color: var(--text); } .a .b .c { color: var(--text-2); }', // the nearest container
     '.btn { color: var(--text); background: var(--bg-raised); } .toast { color: var(--bg); background: var(--text); } .toast .btn { color: inherit; background: transparent; }',
