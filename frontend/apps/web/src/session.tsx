@@ -128,6 +128,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const recheck = useCallback(
     (from: number) =>
       oneTurn(async (signal) => {
+        if (epoch.current !== from) return; // taken on already (another check, a sign-in or a sign-out): not asked
         try {
           const user = await api<User>('GET', '/auth/me', undefined, signal);
           if (epoch.current === from) start(user);

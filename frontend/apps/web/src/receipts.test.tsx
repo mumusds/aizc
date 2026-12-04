@@ -139,6 +139,7 @@ async function home(
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
   let started = false;
   let checksOut = 0; // GET /auth/me requests the page has not had answered nor given up
+  let checks = 0; // GET /auth/me requests once the page is up
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
@@ -153,6 +154,7 @@ async function home(
           init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
         );
         checksOut += 1;
+        checks += 1;
         try {
           await Promise.race([meWait?.(), given]);
         } finally {
@@ -308,6 +310,7 @@ async function home(
     jobGets,
     retries: () => retries,
     checksOut: () => checksOut,
+    checks: () => checks,
   };
 }
 
@@ -1770,6 +1773,18 @@ test('a retry is offered a day from the first try: then the save can be put back
   assert.ok(page.button(zh['receipt.restore']));
 });
 
+test('a save whose items all failed for their own data can be put back while its job cannot be read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed('ITEM_FAILED'))],
+    jobs: ['fail'],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 1, 'read, not answered');
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED], 'no job of its makes them: put back');
+});
+
 test('a save whose items all failed for their own data has no retry (its job is done): it can be put back', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed('ITEM_FAILED'))],
@@ -2263,6 +2278,43 @@ test('a retry refused (403) whose error body never came whole has the session ch
   assert.equal(page.gets.length, asked, 'not done: the save is not read');
   assert.ok(page.button(zh['error.retry']) === null, 'the session checked again: not retried in it (ADR-037)');
   assert.ok(page.button(zh['receipt.restore']));
+});
+
+test('a retry refused for its CSRF token (403 csrf_failed) has the session checked once', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job()],
+    retried: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  const asked = page.checks();
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.retries(), 1);
+  // before the retry is sent (inThisSession); after its 403, once, not once more for the retry (recheck); then the home
+  // page's own check of the session it has now
+  assert.equal(page.checks() - asked, 3);
+  assert.ok(page.button(zh['receipt.restore']));
+});
+
+test('a retry queued (202) whose answer’s body did not come whole is followed at once, its job not read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), status('completed', made())],
+    jobs: [job(), 'fail'],
+    retried: () => new Response('{"job_id": ', { status: 202, headers: { 'Content-Type': 'application/json' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.retries(), 1);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [1, 2], 'the save read at once');
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
 });
 
 test('a retry answered once the same user is signed in again and checked is followed at once', async (t) => {
