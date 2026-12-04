@@ -792,7 +792,7 @@ test('two rows are signed out each in its own time: each button waits for its ow
   assert.equal(signOutOf('Safari · iOS')?.disabled, true, 'still on its way');
   answers.get(third.id)?.();
   await settle();
-  assert.equal(signOutOf('Chrome · Windows'), undefined);
+  assert.ok(signOutOf('Chrome · Windows') === undefined, 'signed out: its row is gone'); // not assert.equal on an element
   assert.equal(signOutOf('Safari · iOS')?.disabled, true, 'the other answer does not free it');
   answers.get(OTHER)?.();
   await settle();
