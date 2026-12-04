@@ -163,6 +163,8 @@ def test_a_key_goes_only_to_an_https_address(
     page, csrf = signed_in(keyed_app, account)
     plain = REMOTE | {"base_url": "http://llm.example.com/v1"}
     assert refused(put(page, csrf, settings([plain | {"api_key": KEY}])), contract) == ["body.providers.0.base_url"]
+    legacy = REMOTE | {"base_url": LEGACY, "api_key": KEY}  # refused by two rules, named once
+    assert refused(put(page, csrf, settings([legacy])), contract) == ["body.providers.0.base_url"]
     (entry,) = saved(page, csrf, contract, plain)  # no key: http stays allowed
     (keyed,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
     response = put(page, csrf, settings([as_written(keyed, base_url=plain["base_url"], api_key=KEY)]))
