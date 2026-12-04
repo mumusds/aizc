@@ -165,12 +165,19 @@ HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 TRANSPORT_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "content-type"})
 
 
-def _headers_ok(headers: Mapping[str, str]) -> bool:
-    """Each header well formed and named once, whatever its case: two Authorization headers would leave the receiver
-    to pick one (R5-02)."""
-    return all(_header_ok(name, value) for name, value in headers.items()) and len(
-        {name.lower() for name in headers}
-    ) == len(headers)
+def _copied(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """One side's headers, copied item by item and checked as they are copied: each well formed and named once,
+    whatever its case, so two Authorization headers never leave the receiver to pick one (R5-02). A mapping that
+    holds a name twice (a multi-value header dict) gives it twice here, where dict() would join the two values into
+    one that passes. Raises Refused("bad_header") otherwise."""
+    copied: dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        if not (isinstance(name, str) and isinstance(value, str) and _header_ok(name, value)):
+            raise Refused("bad_header")
+        if any(name.lower() == seen.lower() for seen in copied):
+            raise Refused("bad_header")
+        copied[name] = value
+    return copied
 
 
 def _header_ok(name: str, value: str) -> bool:
@@ -426,10 +433,8 @@ def post_json(
     certificates a test trusts, in place of the system's) is the only thing a caller can set (R3-03). One that cannot
     be loaded ends the call before anything is connected to: Unavailable, connection_failed, nothing sent (R4-03)."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
-    headers = dict(headers or {})
     scheme, host, port, request_path = _url(config, target, path)
-    if not _headers_ok(headers):
-        raise Refused("bad_header")
+    headers = _copied(headers)  # before anything reads them
     verified = scheme == "https"
     if not verified and any(name.lower() == "authorization" for name in headers):
         raise Refused("insecure_transport")
@@ -458,9 +463,7 @@ def post_json(
     try:
         with deadline:
             with sending(end) if sending is not None else contextlib.nullcontext() as given:
-                credentials = dict(given or {})
-                if not _headers_ok(credentials):  # first, as for the caller's headers (R5-03)
-                    raise Refused("bad_header")
+                credentials = _copied(given)  # checked first, as the caller's headers are (R5-03)
                 if credentials and not verified:
                     raise Refused("insecure_transport")
                 given_names = {name.lower() for name in credentials}

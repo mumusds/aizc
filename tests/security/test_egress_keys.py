@@ -10,7 +10,7 @@ import logging
 import socket
 import subprocess
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -354,6 +354,26 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
     assert stored(live_db, entry["id"]) == (None, {"prices": {"input": None, "output": None}})
 
 
+class Repeated(Mapping[str, str]):
+    """A header mapping that holds one name twice, as a multi-value header dict does: iterating it gives the name
+    twice, and reading the name gives the values joined, as dict() of it would keep them (closing check C-01)."""
+
+    def __init__(self, *pairs: tuple[str, str]) -> None:
+        self._pairs = pairs
+
+    def __getitem__(self, name: str) -> str:
+        return ", ".join(value for given, value in self._pairs if given.lower() == name.lower())
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name, _ in self._pairs)
+
+    def __len__(self) -> int:
+        return len(self._pairs)
+
+
+TWICE = Repeated(("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer {OTHER}"))
+
+
 @pytest.mark.parametrize(
     ("given", "headers", "tls", "reason"),
     [
@@ -367,6 +387,8 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
         ({"Authorization": f"Bearer {KEY}", "authorization": f"Bearer {OTHER}"}, {}, True, "bad_header"),
         ({}, {"Authorization": f"Bearer {KEY}", "authorization": f"Bearer {OTHER}"}, True, "bad_header"),
         ({"Authorization": f"Bearer {KEY}", "Host": "other.test"}, {}, False, "bad_header"),
+        (TWICE, {}, True, "bad_header"),
+        ({}, TWICE, True, "bad_header"),
     ],
     ids=[
         "http",
@@ -379,16 +401,18 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
         "two given",
         "two from the caller",
         "Host given over http",
+        "one name twice, given",
+        "one name twice, from the caller",
     ],
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
-    given: dict[str, str], headers: dict[str, str], tls: bool, reason: str | None, offline_config: AppConfig,
+    given: Mapping[str, str], headers: Mapping[str, str], tls: bool, reason: str | None, offline_config: AppConfig,
     trust: Path, request: pytest.FixtureRequest,
 ) -> None:  # fmt: skip
     """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run).
     The headers that frame the request and name its destination are the transport's: one given, from either side,
     sends nothing (R4-02), and is bad_header over http too (R5-03). One side naming a header twice sends nothing
-    (R5-02)."""
+    (R5-02), a mapping that holds the name twice included (closing check C-01)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
     try:
         scheme = "https" if tls else "http"
@@ -396,7 +420,7 @@ def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
                                  "generation", "m")  # fmt: skip
 
         @contextmanager
-        def sending(end: float) -> Iterator[dict[str, str]]:
+        def sending(end: float) -> Iterator[Mapping[str, str]]:
             yield given
 
         cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
