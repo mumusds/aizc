@@ -1,9 +1,20 @@
 """The real API for the end-to-end tests (G4): a new database built the way the live tests build one
-(tests/conftest.py, docs/21: roles, migrations, grants), the accounts the tests sign in with, and the API on
-127.0.0.1 behind the web app's preview server. The database is dropped when the process is stopped.
+(tests/conftest.py, docs/21: roles, migrations, grants), the accounts the tests sign in with, the API on 127.0.0.1
+behind the web app's preview server, and the worker running the pipeline's jobs beside it (T001: the saves' first
+jobs). The database is dropped when the process is stopped.
 
 usage: TV_E2E_ACCOUNTS=<accounts file> uv run --frozen python tests/e2e/backend.py <port> <public origin>
-Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do.
+Needs TECHVAULT_TEST_DATABASE_URL, as the live tests do. A test can hold the worker back to see a save's job queued
+first: while the directory TV_E2E_WORKER_PAUSE names holds a file <pid>-<id>.hold of a live process, the worker takes
+no job, and it answers each with <pid>-<id>.held, made between cycles, so the test knows no cycle is under way. Each
+test lets go of its own hold only; a hold whose process is gone (killed before it let go) is dropped; the worker goes
+on once none is left.
+
+The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
+202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
+the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
+keep it, its connection and statements bounded (build_database's drop_within); a drop that does not end in time
+says what it left, and the exit is not 0.
 """
 
 import json
@@ -11,6 +22,8 @@ import os
 import secrets
 import signal
 import sys
+import threading
+import traceback
 import uuid
 from pathlib import Path
 
@@ -19,12 +32,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conf
 import uvicorn
 from conftest import LiveDatabase, build_database
 
+from app import jobs, pipeline, worker
 from app.config import AppConfig
 from app.main import create_app
 from app.security.passwords import hash_password
 
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
-ACCOUNTS = ("signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo")
+ACCOUNTS = (
+    "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
+    "ingest", "ingest_en",
+)  # fmt: skip
+LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
 # input it was saved from alone, in each language, and the preferences each search account has (weak signals, short
 # text).
@@ -40,6 +58,10 @@ SEARCH_PREFERENCES = {
     "search_memo": ("prompt", "memo"),
 }
 ENGINES = ("chromium", "firefox", "webkit")
+READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
+API_STOP_S = 5  # requests still open when the API stops
+WORKER_STOP_S = 10  # the worker's cycle
+DROP_S = 12  # the drop; with the two above, within Playwright's grace (30 s)
 
 
 def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
@@ -52,6 +74,8 @@ def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
         ).fetchone()
         assert workspace and user
         su.execute("INSERT INTO memberships VALUES (%s, %s, 'owner')", (workspace[0], user[0]))
+        if name in LOCALES:
+            su.execute("UPDATE users SET locale = %s WHERE id = %s", (LOCALES[name], user[0]))
         if name in SEARCH_PREFERENCES:
             su.execute(
                 "INSERT INTO user_settings(workspace_id, user_id, auto_encrypt_weak, short_text_enter)"
@@ -74,23 +98,103 @@ def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
     return {"username": username, "password": password}
 
 
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # there, another user's
+    return True
+
+
+def holding(holds: Path) -> bool:
+    """Whether a test holds the worker back now: each hold of a live process is answered (.held); one whose process is
+    gone is dropped with its answer, so it cannot hold the worker for the rest of the run."""
+    held = False
+    for hold in sorted(holds.glob("*.hold")):
+        pid = hold.name.split("-", 1)[0]
+        if pid.isdigit() and int(pid) > 0 and alive(int(pid)):
+            hold.with_suffix(".held").touch()
+            held = True
+        else:
+            hold.unlink(missing_ok=True)
+            hold.with_suffix(".held").unlink(missing_ok=True)
+    if not held:
+        for answered in holds.glob("*.held"):
+            answered.unlink(missing_ok=True)
+    return held
+
+
+def work(database_url: str, stop: threading.Event, ready: threading.Event, failed: list[BaseException]) -> None:
+    """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
+    the API stops (before its database is dropped). `ready` once a first cycle is done; a failure goes into `failed`
+    and stops the process (SIGTERM: the API shuts down, the database is dropped, the exit is not 0)."""
+    holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
+    try:
+        engine = worker.worker_engine(database_url, jobs.LEASE)
+        try:
+            while not stop.is_set():
+                if ready.is_set() and holds and holding(holds):
+                    stop.wait(0.1)
+                    continue
+                ran = worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE)
+                ready.set()
+                if not ran:
+                    stop.wait(0.2)
+        finally:
+            engine.dispose()
+    except BaseException as error:
+        if stop.is_set():
+            return  # stopping: its database may be going under it
+        failed.append(error)
+        traceback.print_exc()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
 def main() -> None:
     # The accounts file comes in the environment, not the command line: its path goes through no shell.
     port, origin, accounts_file = int(sys.argv[1]), sys.argv[2], Path(os.environ["TV_E2E_ACCOUNTS"])
-    # Playwright stops this process with SIGTERM. uvicorn shuts down, then raises the signal again with the handler it
-    # found: this one turns it into SystemExit, so the database below is dropped instead of the process just dying.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    with build_database() as db:
-        accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
-        # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
-        handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # Playwright stops this process with SIGTERM, and so does a failing worker. uvicorn shuts down, then raises the
+    # signal again with the handler it found: this one turns it into SystemExit, so the database is dropped (however
+    # far it got: build_database guards it from before it is made) instead of the process just dying; not 0 when the
+    # worker failed. A drop that does not end within DROP_S fails, saying what may be left.
+    failed: list[BaseException] = []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1 if failed else 0))
+    with build_database(drop_within=DROP_S) as db:
+        serve(db, port, origin, accounts_file, failed)
+
+
+def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
+    accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
+    # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
+    handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(accounts, out)
+        app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
+        stop, ready = threading.Event(), threading.Event()
+        thread = threading.Thread(target=work, args=(db.app_url, stop, ready, failed), daemon=True, name="worker")
+        thread.start()
         try:
-            with os.fdopen(handle, "w", encoding="utf-8") as out:
-                json.dump(accounts, out)
-            app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
-            uvicorn.run(app, host="127.0.0.1", port=port, server_header=False, log_level="warning")
+            if not ready.wait(READY_S):
+                raise RuntimeError(f"the worker did no first cycle in {READY_S} s")
+            uvicorn.run(
+                app,
+                host="127.0.0.1",
+                port=port,
+                server_header=False,
+                log_level="warning",
+                timeout_graceful_shutdown=API_STOP_S,
+            )
         finally:
-            accounts_file.unlink(missing_ok=True)
+            stop.set()
+            thread.join(WORKER_STOP_S)
+            # still in a cycle: its connection goes with the database (WITH (FORCE)), the thread with the process
+            if thread.is_alive():
+                print(f"the worker did not stop in {WORKER_STOP_S} s", file=sys.stderr)
+    finally:
+        accounts_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
