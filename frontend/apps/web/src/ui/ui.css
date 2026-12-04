@@ -1,0 +1,359 @@
+/* Base components (docs/39 §5). The visual reference is design/app.css; every colour, font size, spacing, radius and
+   duration here is a token from design/tokens.css (docs/39 §4). Where the prototype uses a spacing between two steps
+   of the scale, the nearest step is used; sizes (heights, widths) follow the prototype. */
+:root {
+  /* What sits behind a dialog: dark in both themes, as in the prototype (light-dark follows the theme's color-scheme). */
+  --shade: light-dark(var(--text), var(--bg-sunken));
+}
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: var(--fs-md) / var(--lh-ui) var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+/* Every focusable element shows the keyboard focus (docs/14 §4, docs/39 §8). */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+/* Motion only answers an action, and none at all when the system asks for less (docs/39 §8). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The colour of each input mode: the command bar's border and glow, and the mode label. */
+[data-mode='save'] {
+  --mode: var(--mode-save);
+  --mode-soft: var(--mode-save-soft);
+}
+[data-mode='search'] {
+  --mode: var(--mode-search);
+  --mode-soft: var(--mode-search-soft);
+}
+[data-mode='ask'] {
+  --mode: var(--mode-ask);
+  --mode-soft: var(--mode-ask-soft);
+}
+[data-mode='memo'] {
+  --mode: var(--mode-memo);
+  --mode-soft: var(--mode-memo-soft);
+}
+[data-mode='secret'] {
+  --mode: var(--mode-secret);
+  --mode-soft: var(--mode-secret-soft);
+}
+[data-mode='remind'] {
+  --mode: var(--mode-remind);
+  --mode-soft: var(--mode-remind-soft);
+}
+[data-mode='import'] {
+  --mode: var(--mode-import);
+  --mode-soft: var(--mode-import-soft);
+}
+[data-mode='browse'] {
+  --mode: var(--mode-browse);
+  --mode-soft: var(--mode-browse-soft);
+}
+.mode-label {
+  flex: none;
+  min-width: 52px;
+  padding: var(--s-1) var(--s-3);
+  border-radius: var(--r-chip);
+  background: var(--mode-soft);
+  color: var(--mode);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  line-height: 20px;
+  text-align: center;
+}
+
+/* Type mark: one character, its colour the type. */
+.mark {
+  --c: var(--hue-slate);
+  --cs: var(--hue-slate-soft);
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-chip);
+  background: var(--cs);
+  color: var(--c);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: middle;
+}
+.mark--sm {
+  width: 22px;
+  height: 22px;
+  font-size: var(--fs-xs);
+}
+.mark--project {
+  --c: var(--type-project);
+  --cs: var(--type-project-soft);
+}
+.mark--article {
+  --c: var(--type-article);
+  --cs: var(--type-article-soft);
+}
+.mark--website {
+  --c: var(--type-website);
+  --cs: var(--type-website-soft);
+}
+.mark--document {
+  --c: var(--type-document);
+  --cs: var(--type-document-soft);
+}
+.mark--note {
+  --c: var(--type-note);
+  --cs: var(--type-note-soft);
+}
+.mark--image {
+  --c: var(--type-image);
+  --cs: var(--type-image-soft);
+}
+.mark--secret {
+  --c: var(--type-secret);
+  --cs: var(--type-secret-soft);
+}
+
+/* Tag: a solid border when the user added it, a dashed one when AI did. */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-chip);
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.tag--ai {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background: transparent;
+}
+.tag--on {
+  border-color: var(--accent);
+  background: transparent;
+  color: var(--accent);
+}
+
+/* Buttons and inputs. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  height: 34px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-control);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.btn:hover {
+  background: var(--bg-hover);
+}
+.btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.btn--primary,
+.btn--primary:hover {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+/* As the prototype: the primary button brightens a little under the pointer. */
+.btn--primary:hover {
+  filter: brightness(1.08);
+}
+.btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+}
+.btn--danger {
+  color: var(--danger);
+}
+.btn--sm {
+  height: 28px;
+  padding: 0 var(--s-2);
+  font-size: var(--fs-xs);
+}
+.btn--block {
+  width: 100%;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.field > label {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.field__help {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.field__error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--fs-sm);
+}
+/* An empty input is found by its border alone, so the border keeps 3:1 against every surface (WCAG 1.4.11); the
+   prototype's --line-strong does not, in either theme. */
+.input {
+  width: 100%;
+  height: 36px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--text-3);
+  border-radius: var(--r-control);
+  background: var(--bg-raised);
+}
+.input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+.input--mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+/* docs/14 §6: a touch target is at least 44px. Wherever touch is possible, controls get --s-7 (48px) both ways; the
+   prototype's sizes stay for mouse-only screens. */
+@media (any-pointer: coarse) {
+  .btn,
+  .input {
+    min-height: var(--s-7);
+  }
+  .btn {
+    min-width: var(--s-7);
+  }
+}
+
+/* Status bar: fixed to the bottom, one segment per fact; the dot repeats in colour what the words say. */
+.statusbar {
+  overflow: hidden;
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  height: var(--statusbar-h);
+  padding: 0 var(--s-3);
+  border-top: 1px solid var(--line);
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+.statusbar__item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  height: 100%;
+  padding: 0 var(--s-3);
+  border-right: 1px solid var(--line);
+  white-space: nowrap;
+}
+.statusbar__item:last-child {
+  border-right: 0;
+}
+.statusbar__item--grow {
+  flex: 1;
+  border-right: 0;
+}
+/* On touch screens the bar is as high as a touch target, so a button in it is not cut (docs/14 §6). */
+@media (any-pointer: coarse) {
+  :root {
+    --statusbar-h: var(--s-7);
+  }
+}
+/* A button in the bar (the prototype's language and theme buttons) reads as part of the bar: no box of its own, the
+   bar's text and colour, the full text colour under the pointer. */
+.statusbar__item button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.statusbar__item button:hover {
+  color: var(--text);
+}
+/* On touch screens it is a full touch target itself, not only the bar around it. */
+@media (any-pointer: coarse) {
+  .statusbar__item button {
+    min-width: var(--s-7);
+    min-height: var(--s-7);
+  }
+}
+/* The bar is fixed over the page: a page that shows it keeps the same room at its foot, so its end is never hidden. */
+body:has(.statusbar) {
+  padding-bottom: var(--statusbar-h);
+}
+/* Below 760px only the first facts stay; the secondary ones fold away, as in the prototype (docs/39 §8). */
+@media (max-width: 760px) {
+  .statusbar__item--secondary {
+    display: none;
+  }
+}
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.dot--ok {
+  background: var(--ok);
+}
+.dot--warn {
+  background: var(--warn);
+}
+.dot--danger {
+  background: var(--danger);
+}
+.dot--info {
+  background: var(--info);
+}
