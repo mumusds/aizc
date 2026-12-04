@@ -1202,3 +1202,79 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **测试。** `validation/test_contracts.py` 的需求与任务表检查（R001 与 T001 的验收逐字相同）。四档验证与生成文档检查的记录在 `reports/evidence/ADR-038/review.md`。回执行内容的比对是 T001 第 3 片要交付的端到端测试，随那个 PR 审核，届时在它的记录里写明用例、提交号与三种引擎的结果。
 
 **影响的文件。** `contracts/requirements.json`（R001 的验收）、`tasks/BACKLOG.json`（T001 与 T099 的验收，T061 与 T007 的步骤）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-038/review.md`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-039｜T015：生成的文章在 M1 怎么存，引用资源的归属；访问令牌与已登录设备的文案键｜接受
+
+**背景。** T015 的验收：外部程序用带 `ingest:write` 的令牌提交 Markdown 得到 202，来源标为 `ai_generated`；只读令牌得到 403；引用的资源不属于本工作区时拒绝；设置的“访问令牌”分区能创建令牌（明文只显示一次）、列出与撤销令牌、列出与撤销已登录的设备。步骤：`generated_content` 走与手动存入相同的管线，版本作者标为 ai；校验 `source_resource_ids` 的归属。合同在这里有几处没有说清或做不到：
+
+1. M1 没有把 Markdown 变成正文版本的解析阶段：`content_versions` 要规范 AST（`contracts/content.schema.json`），建立正文版本的是 T007（M2，正文清洗与保真）与 T033（M2，文档转成清洁正文）。手动存入在 M1 也只有资源与原始输入，没有正文版本。`content_versions.author_kind` 只能是 `parser` 或 `user`（`database/001_initial.sql`），没有 `ai`，步骤里的“版本作者标为 ai”现在写不进去。
+2. 生成的内容做成什么资源、在资源建成之前回执的标题与类型是什么，没有写（ADR-037 把它们留给 T015）；Markdown 存在哪里也没有写。AGENTS.md 要求原件、清洁正文、用户写的、AI 生成的四样分开存。
+3. `source_resource_ids` 不属于本工作区时用哪个错误码，没有写；docs/11 只说 AI 文章与原文“由 derived_from 关联”。
+4. 生成的文章由引用的资源导出，引用的资源是私人的（`local_only`、`disabled`）时，文章按 `article` 的出厂默认是 `remote_allowed`，会让私人内容的派生物发往第三方模型（D14）。
+5. 设置页“访问令牌”分区的文字不在 `contracts/i18n` 里（D19：界面文案只来自目录）。原型（`design/web/app2.js` 的 `tokens()`）有令牌与已登录设备两块。
+
+**决定。**
+
+- `createIngestion` 收下 `generated_content`（OpenAPI 已要求它配 `source_kind=ai_generated`）。T001 现在按字段拒收它，T015 接上：
+  - 一次存入只有一项，没有链接；请求里的 `input_text`（可以没有）原样存为这次存入来源的原始输入（`resource_sources.raw_input`），不另拆出链接项。
+  - Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为 AI 生成内容的原件，M1 不复制到别处。
+  - 这一项的资源：`type` 为 `article`，`subtype` 为 null，标题是 `generated_content.title`，`source_kind` 为 `ai_generated`，`original_url` 为 null，`processing_state` 为 `partial`（正文版本还没有）。`user_note` 是请求的 `hints.note`（结构化提示是调用方的明确意图，docs/07 第 2 节），没有时为空。
+  - `getIngestion` 里这一项的 `resource_type` 为 `article`、`resource_subtype` 为 null；标题按 ADR-037 的规则，资源建好之前也是 `generated_content.title`，只给浏览器会话。
+  - 生成的内容没有链接身份，不按 T011 去重：每次提交都是一个新资源。
+  - 请求的边界：生成的内容总是一篇文章，不拆链接项。带 `generated_content` 的请求，以下情形在写入之前得到 422 `invalid_request`，字段是冲突或出错的那一个；OpenAPI 的 `IngestionRequest` 条件与 `GeneratedContent` 的 `pattern` 写明这些，`contracts/examples.json` 加九个反例，每个只违反一条（含 U+0000 的三个字段各一个）：
+    - `options.link_extract` 是 `any` 或 `github`（字段 `body.options.link_extract`）；没有或是默认的 `none` 都不拆项，同键重发时省略与显式写 `none` 是同一份载荷；
+    - `options.fetch_content` 是 `false`，或 `options.archive_policy` 是 `link_only`（字段 `body.options.fetch_content`、`body.options.archive_policy`）：这两个都表示只收藏网址（R039），与保存整篇文章冲突；没有或是默认值都可以；
+    - `hints.type_hint` 不是 `article`，或带 `hints.subtype`（字段 `body.hints.type_hint`、`body.hints.subtype`）；
+    - `title`、`markdown`、`producer` 含 U+0000（字段 `body.generated_content.title` 等）：存入记录的原始载荷是 jsonb，存不下这个字符；
+    - `asset_ids` 不为空（字段 `body.asset_ids`）：这次存入只有一项，没有位置交代附件的结果（R003 要求附件逐项给结果）；没有或是空数组都可以。
+  - 明文密钥：生成的内容也按 docs/32 第 5 节检查，用 `input_text` 现在用的同一个检测（参考实现 `validation/reference_v2.py` 的 `detect_secret`，后端是同一套规则），口径不变。
+    - `generated_content.title` 与 `generated_content.markdown` 各自检查：先除去 PEM 私钥块，再按剩下的文字算行数与字符数，短的（不超过 5 行且不超过 300 个字符）才查，PEM 块本身是强信号。所以正文只有 PEM 块的要拒，块外的文字已经超过范围的不拒，与 `input_text` 一样。
+    - 命中强信号时整次请求 422 `secret_in_plaintext`：不保存、不入队、不在日志里留正文。弱信号不拒绝；`input_text` 照旧检查。
+- 归属：`source_resource_ids` 去重以后，每一个都必须是调用方所在工作区的资源（回收站里的也算），而且不是密文（`type` 为 `secret`）：服务器只有密文的密文，生成的内容不可能出自它的明文，引用它与引用别处的资源一样拒绝。
+  - 这个检查排在幂等判定之后（docs/07 第 2 节、J07）：同键同载荷在保留期内照样返回原收据，同键不同载荷照样 409；只有首次提交才检查归属，引用的资源后来被永久删除，原样重发仍得到原收据。
+  - 并发时只由赢得（工作区，幂等键）的那个事务检查：它先写下存入记录、占住这个键，再检查归属，不合就整体回滚（不留存入记录与任务，这个键可以再用）。同键同载荷并发的另一个请求等胜者提交后读它的收据，不自己检查；胜者回滚了，它再按首次提交处理。
+  - 首次提交有一个不是本工作区的，整次请求在写入之前得到 422 `invalid_request`，`details.fields` 为 `["body.generated_content.source_resource_ids"]`；不说是哪一个，也不说它在别处是否存在（与 `not_found` 一样不确认别的工作区的东西）。
+- 关系：worker 建这篇文章时，在同一个事务里为每个引用的资源写一条 `relations`：`source_resource_id` 是生成的文章，`target_resource_id` 是引用的资源，`relation_type` 为 `derived_from`。
+  - 这个事务先按 id 的顺序以 `FOR KEY SHARE` 锁住仍在的来源，再建文、写关系：锁住以前已经消失的来源不写关系；锁住以后的永久删除，等这个事务提交再进行。所以建文不会因为来源在中途被删而失败。
+  - 202 之后、worker 建文之前有引用的资源被永久删除：文章照样建，只对还在的资源写关系；它引用过资源，`ai_policy` 仍是显式的 `disabled`。这一项不失败，原件留在存入记录里，与其他存入一样（R035）。
+- AI 策略：引用了资源的生成文章，`ai_policy` 一律写成显式的 `disabled`。
+  - 按 ADR-028 与 docs/12，`disabled` 的内容不交给任何生成模型（本机、第三方、连接器）；与其他非密文资源一样，它仍在本机做嵌入与重排（D15，内容不出实例）。
+  - 不放开时，它的生成权限不比任何来源宽：来源现在是什么、以后收紧或放宽、偏好怎么变，都一样；出口（ADR-028、ADR-031）不需要沿着关系追溯来源。
+  - 要让生成模型处理它，由使用者在这个资源上明确改它的策略（资源的编辑接口，`updateResource`、`batchUpdateResources`，要 `resource:write`）。这是使用者对这篇文章本身的授权，与来源各自的策略独立：放开以后来源再收紧，不回头约束这篇文章；要收回，同样在文章上改。
+  - 没有引用资源的生成文章，`ai_policy` 取请求的 `options.ai_policy`（默认 `inherit`），与手动存入相同。
+- 正文版本与作者：生成内容的正文版本（Markdown 转成规范 AST）由建立正文版本的阶段（T007、T033）从这份原件做出，作者记为 AI。到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`。T015 的步骤“版本作者标为 ai”改为说明这一点。补建 M1 里已经存下的生成文章的首个正文版本归 T007，写进 R007 与 T007 的验收。
+- 两份目录各加 31 个键。30 个放在 `settings.pref.weak_encrypt.prompt` 之后，前 24 个是访问令牌一块，取原型原句的有 21 个：
+  - `settings.section.tokens`：访问令牌 / Access tokens；
+  - `settings.tokens.note`：给浏览器扩展、命令行工具、MCP 用。令牌只在创建时显示一次。/ For the browser extension, the command-line tool and MCP. A token is shown once, when created.；
+  - 列表的表头：`settings.tokens.name`：名称 / Name；`settings.tokens.scopes`：权限 / Scopes；`settings.tokens.expires`：到期 / Expires；
+  - `settings.tokens.create`：创建令牌 / Create a token；`settings.tokens.revoke`：吊销 / Revoke；
+  - 创建对话框：`settings.tokens.dialog_title`：创建访问令牌 / Create an access token；`settings.tokens.valid_for`：有效期 / Valid for；`settings.tokens.days_30`：30 天 / 30 days；`settings.tokens.days_90`：90 天 / 90 days；`settings.tokens.days_365`：一年 / One year；`settings.tokens.submit`：创建 / Create；`settings.tokens.need_name`：起个名字 / Give it a name；`settings.tokens.need_scope`：至少选一个权限 / Pick at least one scope；
+  - 创建以后：`settings.tokens.created`：令牌已创建 / Token created；`settings.tokens.shown_once`：只显示这一次，请现在复制。/ Shown only once. Copy it now.；`settings.tokens.copy`：复制令牌 / Copy token；`settings.tokens.saved`：我已保存 / Saved it；
+  - 吊销的确认：`settings.tokens.revoke_title`：吊销这个令牌 / Revoke this token；`settings.tokens.revoke_note`：用它的程序将立即无法访问。/ Anything using it loses access at once.
+
+  接上真实接口才有的 3 个是新写的：`listTokens` 也列出已吊销与已过期的令牌，原型只有有效的。
+  - `settings.tokens.revoked`：已吊销 / Revoked；
+  - `settings.tokens.expired`：已过期 / Expired；
+  - `settings.tokens.none`：还没有访问令牌 / No access tokens yet。
+
+  后 6 个是已登录设备一块，全取原型原句：
+  - `settings.devices.title`：已登录的设备 / Signed-in devices；
+  - `settings.devices.device`：设备 / Device；`settings.devices.last_used`：最近使用 / Last used；
+  - `settings.devices.current`：当前 / This one；
+  - `settings.devices.sign_out`：让它下线 / Sign out；`settings.devices.signed_out`：已让它下线 / Signed out。
+
+  还有 1 个共用的放在 `common.theme` 之后，取原型原句（`design/core.js` 的 `copy()`）：`common.clipboard_blocked`：这个环境不允许写剪贴板，请手动选中复制 / The clipboard is blocked here; select the text and copy it yourself，一次性令牌复制失败时提示，令牌留在对话框里可以手动复制。
+
+  权限名（如 `ingest:write`）原样显示，不翻译；到期日与“最近使用”按界面语言格式化日期与相对时间，不另设键。
+
+**代价。**
+- M1 里生成的文章只有标题与原件，读不到正文版本，搜索只能按标题与原始输入找到它，要等 T007、T033。T007 要给 M1 里已经存下的生成文章补建首个正文版本（从存入记录的原件读），不只处理解析阶段上线以后的新提交，重跑不多建版本（R007、T007 的验收）。
+- 引用了资源的生成文章默认不交给任何生成模型，即使所有来源都允许外发，也要使用者自己放开；这是为了不让派生物的权限比任何来源宽。放开以后，它与来源的策略各管各的，来源再收紧也不会自动收紧它。
+- Markdown 原件在存入记录里，删除资源会级联删除它的来源记录，但不会删除存入记录。永久删除出自带 `generated_content` 的那次存入的文章（T031；那次存入只有这一项）时，在同一个事务里清掉那次存入记录原始载荷里的全部内容（`generated_content`、`input_text`、`hints` 的备注与标签），只留重放与读状态要用的非内容字段，同键同载荷仍得到原收据；没有 `generated_content` 的 `ai_generated` 存入可能有多项，照常处理，不清整批。R031 与 T031 的验收加上这一句。
+- 两份目录各多 31 个键。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的九个反例（`test_examples`，各自只违反一条）、一个把允许的可选字段都显式写出、并引用一个来源的正例（没有被多拒：显式写出的合法字段，任何一个被禁止，这个正例都会失败）与目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。生成内容的存入、归属检查（排在幂等判定之后）、worker 的复核、`derived_from` 关系、策略、备注与回执的标题与类型，由 T015 第 1 片的接口与集成测试按 OpenAPI 校验，其中有一例：两个来源，worker 建文时另一个事务永久删除其中一个，结果只有一篇显式 `disabled` 的文章、原件完整、仍在的来源恰有一条关系；并发一例写进 R015 与 T015 的验收：两个同键同载荷的请求都还没有找到已有的键，第一个提交并得到 202，随后引用的资源被永久删除，第二个仍得到同一收据（`ingestion_id` 与 `job_id` 相同），只有一个初始任务；明文密钥至少有两例：正文只有多行 PEM 私钥块的得到 422 且没有存入记录与任务，PEM 块外的文字已超过范围的照常存入；用到这些键的设置页在 T015 第 2 片，各自随那个 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/examples.json`（九个反例与一个把允许的字段都写出来的正例）、`contracts/requirements.json` 与 `tasks/BACKLOG.json`（R015、T015 的验收加上并发重放一句，R031、T031 的验收加上生成文章的永久删除一句，R007、T007 的验收加上补建正文版本一句）、`tasks/TASKS.md`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/07_API.md`（第 2 节生成内容一句）、`docs/32_VAULT_ENCRYPTION.md`（第 5 节明文密钥一句）、`docs/29_REVIEW_CHANGELOG.md`、`tasks/BACKLOG.json`（T015 的步骤）、`MANIFEST.json`。`IngestionRequest` 的条件与 `GeneratedContent` 的三个 `pattern` 收紧请求；不新增接口、表、列、命令、类型、枚举值。
