@@ -50,6 +50,8 @@ adapters (T029). Until then a non-null api_key is refused rather than dropped.
 
 import hashlib
 import json
+import math
+import sys
 from collections.abc import Mapping
 from decimal import Decimal
 from types import SimpleNamespace
@@ -110,8 +112,9 @@ READ_SETTINGS = """
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
            -- reservation while in flight or of unknown cost. Runs of host and connector entries are 0 by rule, so
-           -- the sum does not depend on where an entry is now, nor on whether it still exists.
-           (SELECT COALESCE(sum(COALESCE(r.actual_cost, r.reserved_cost)), 0) FROM ai_runs r
+           -- the sum does not depend on where an entry is now, nor on whether it still exists. Each run counts at
+           -- most :most_shown, the largest amount shown (_spent_shown), so no day's sum is past what numeric holds.
+           (SELECT COALESCE(sum(LEAST(COALESCE(r.actual_cost, r.reserved_cost), :most_shown)), 0) FROM ai_runs r
             WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next) AS daily_spent,
            EXISTS (SELECT 1 FROM ai_runs r
                    WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
@@ -144,8 +147,19 @@ def version(entry: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
+
+
+def _spent_shown(spent: Decimal) -> float:
+    """A day's spend as the response's JSON number, read as a double (ADR-030 point 1): the nearest double, except that
+    an amount spent is never shown as nothing and one past the largest double is shown as that. The runs keep their
+    exact costs; only what is shown is rounded."""
+    shown = min(float(spent), sys.float_info.max)
+    return shown if shown > 0 or spent == 0 else math.ulp(0.0)
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
-    row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
+    row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
     return schemas.AISettings(
         enabled=s["enabled"],
@@ -165,7 +179,7 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
             )
             for e in row.providers
         ],
-        daily_spent=float(row.daily_spent),
+        daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
     )
 
