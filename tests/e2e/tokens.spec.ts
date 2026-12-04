@@ -9,7 +9,15 @@ import { copy } from './copy.ts';
 
 const zh = copy('zh-CN');
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
-test.use({ locale: 'zh-CN' });
+// The section shows each token's secret once, and a program sends it with each request: a trace (the page's DOM, each
+// request's headers) or a screenshot taken then would carry an API key, which no screenshot or log may (docs/18 §6).
+// This file keeps neither; its log and junit name no secret either (each check of one says only whether it held).
+test.use({ locale: 'zh-CN', trace: 'off', screenshot: 'off' });
+
+/** Whether `secret` is anywhere on the page, its markup included: a yes or a no, never the secret itself. */
+async function shows(page: Page, secret: string): Promise<boolean> {
+  return (await page.content()).includes(secret);
+}
 
 async function signIn(page: Page, name: Name) {
   const { username, password } = account(name);
@@ -43,11 +51,11 @@ async function makeToken(page: Page, name: string, scopes: string[]): Promise<st
   const shown = made.locator('code.token');
   await expect(shown).toBeVisible();
   const secret = (await shown.innerText()).trim();
-  expect(secret).not.toBe('');
+  expect(secret.length > 0, 'a secret is shown').toBe(true);
   await made.getByRole('button', { name: zh('settings.tokens.saved') }).click();
   await expect(made).toBeHidden();
   await expect(page.locator('code.token')).toHaveCount(0);
-  await expect(page.getByText(secret)).toHaveCount(0);
+  expect(await shows(page, secret), 'the secret is on the page no more').toBe(false);
   return secret;
 }
 
@@ -78,6 +86,9 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
   const writerRow = rows.filter({ hasText: 'e2e writer' });
   await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
   await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope')).toHaveText(['resource:read']);
+  await expect(page.locator('code.token')).toHaveCount(0);
+  expect(await shows(page, writer), 'listed again, the writer’s secret is not shown again').toBe(false);
+  expect(await shows(page, reader), 'listed again, the reader’s secret is not shown again').toBe(false);
 
   // The writer's save is taken (202) and followed with the same token until its article is made.
   const title = `e2e article ${randomUUID()}`;
