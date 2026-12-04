@@ -17,7 +17,7 @@ from typing import Any
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, text
 from test_egress import cfg, runs, settings, waiting_on_a_lock
 from test_egress_settlement import NOWHERE, PRICES, add_entry, settled
 
@@ -86,17 +86,20 @@ def budget(live_db: LiveDatabase, account: Account, amount: str | None) -> None:
 
 def spent(
     live_db: LiveDatabase, account: Account, entry: uuid.UUID, actual: str | None, *, reserved: str = "0",
-    no_ceiling: bool = False, days_ago: int = 0,
+    no_ceiling: bool = False, days_ago: int = 0, at: str = "",
 ) -> None:  # fmt: skip
-    """A run of the workspace recorded `days_ago` days ago, at this actual cost (None: not known) and reservation."""
+    """A run of the workspace recorded `days_ago` days ago, at this actual cost (None: not known) and reservation; or
+    `at` "midnight" (today's, UTC) or "before_midnight" (a microsecond before it)."""
     with live_db.admin() as su:
         su.execute(
             "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version, model_version,"
             " state, result, reserved_cost, actual_cost, created_at) VALUES (%s, %s, 'summarize', repeat('0', 64),"
-            " 'p1', 'm', %s, %s, %s, %s, now() - make_interval(days => %s))",
+            " 'p1', 'm', %s, %s, %s, %s, CASE %s WHEN 'midnight' THEN date_trunc('day', now(), 'UTC')"
+            " WHEN 'before_midnight' THEN date_trunc('day', now(), 'UTC') - interval '1 microsecond'"
+            " ELSE now() - make_interval(days => %s) END)",
             (
                 account.workspace_id, entry, "running" if actual is None else "succeeded",
-                json.dumps({"ceiling_unknown": True} if no_ceiling else {}), reserved, actual, days_ago,
+                json.dumps({"ceiling_unknown": True} if no_ceiling else {}), reserved, actual, at, days_ago,
             ),
         )  # fmt: skip
 
@@ -134,6 +137,13 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
             },
             # 5 + 3; type json_schema, json_schema, name n, schema, type object, maxProperties 3, strict false
             5 + 3 + (4 + 11) + 11 + (4 + 1) + 6 + (4 + 6) + (13 + 1) + (6 + 5), 1, 7,
+        ),
+        (  # the function a tool choice names is given again: its name counts once more
+            {
+                "messages": [{"role": "developer", "content": "d"}], "max_tokens": 3, "tools": [FUNCTION],
+                "tool_choice": {"type": "function", "function": {"name": "f"}},
+            },
+            1 + 25 + 1, 1, 3,
         ),
     ],
 )  # fmt: skip
@@ -214,6 +224,10 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"messages": [{"role": "user", "content": "x", "audio": {"id": "audio_1"}}]},  # an earlier reply's audio
         {"messages": [{"role": "user", "content": None}]},
         {"messages": [{"role": "user", "content": "x", "name": 7}]},
+        {"messages": [{"content": "x"}]},  # no role
+        {"messages": [{"role": "narrator", "content": "x"}]},  # a role a template may write out as text
+        {"messages": [{"role": "tool", "content": "x"}]},
+        {"messages": [{"role": ["user"], "content": "x"}]},
         {"messages": "x"},
         {"messages": DROP},
         {"web_search_options": {}},  # a search the server runs, priced by the search
@@ -225,9 +239,12 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"tools": [{"type": "function", "function": {"name": "f", "cache_control": {"type": "ephemeral"}}}]},
         {"tools": [{"type": "function", "function": {"description": "a function with no name"}}]},
         {"tools": [{"type": "function"}]},
+        {"tools": [{"type": "web_search", "function": {"name": "f"}}]},
         {"response_format": "json"},
         {"response_format": {"type": "text", "cache_control": {"type": "ephemeral"}}},
         {"response_format": {"type": "grammar"}},
+        {"response_format": {"type": ["json_object"]}},  # not a name: refused, not an error
+        {"response_format": {"type": {"json_object": True}}},
         {"response_format": {"type": "json_schema"}},
         {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "cache_control": {}}}},
         {"response_format": {"type": "text", "json_schema": {"name": "n"}}},
@@ -296,6 +313,8 @@ def test_a_host_call_needs_no_ceiling_and_is_not_held_to_the_budget(
         ("1.00", [{"actual": "1.00"}], {"input": 0, "output": 0}, "budget_exhausted"),
         ("1.00", [{"actual": None, "reserved": "0.995"}], CENT_A_10K, "budget_exhausted"),  # a reservation counts
         ("1.00", [{"actual": "5", "days_ago": 1}], CENT_A_10K, None),  # yesterday's spending does not
+        ("1.00", [{"actual": "5", "at": "before_midnight"}], CENT_A_10K, None),  # the UTC day, not the last 24 hours
+        ("1.00", [{"actual": "0.991", "at": "midnight"}], CENT_A_10K, "budget_exhausted"),
         ("1.00", [{"actual": None, "no_ceiling": True}], CENT_A_10K, "spend_unknown"),
         ("1.00", [{"actual": None, "no_ceiling": True, "days_ago": 1}], CENT_A_10K, None),
         ("1.00", [{"actual": "0.5", "no_ceiling": True}], CENT_A_10K, None),  # its cost is known now
@@ -308,9 +327,14 @@ def test_a_host_call_needs_no_ceiling_and_is_not_held_to_the_budget(
 )
 def test_a_remote_call_is_reserved_only_within_the_day_s_budget(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None, amount: str, earlier: list[dict[str, Any]], prices: dict[str, Any] | str,
-    reason: str | None,
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch, amount: str, earlier: list[dict[str, Any]],
+    prices: dict[str, Any] | str, reason: str | None,
 ) -> None:  # fmt: skip
+    """The day is the UTC one whatever the session's time zone (here 14 hours ahead of UTC, so its day and the UTC
+    day never match)."""
+    monkeypatch.setenv("PGTZ", "Pacific/Kiritimati")  # libpq sends it as the session's TimeZone
+    with engine.connect() as conn:
+        assert conn.execute(text("SHOW TimeZone")).scalar_one() == "Pacific/Kiritimati"
     account = make_account()
     settings(live_db, account)
     budget(live_db, account, amount)
@@ -376,6 +400,7 @@ def _yesterday(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> Non
         ("1.00", _unknown_spending, "spend_unknown"),
         (None, _budget_over_unknown_spending, "spend_unknown"),
         (None, _yesterday, "day_changed"),
+        ("1.00", _yesterday, "day_changed"),
     ],
 )
 def test_the_last_decision_checks_the_prices_and_the_budget_again(
@@ -616,3 +641,52 @@ def test_a_call_to_an_entry_that_became_remote_meanwhile_waits_for_the_settings_
     assert fake.calls == [(entry, "summarize")]
     assert len(taken) == 3
     assert last_run(live_db, account)[0] == ceiling(PRICES, sent=6, messages=1, outputs=100)
+
+
+def test_with_no_budget_the_last_decision_does_not_add_up_the_day(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The day's spending is added up only to check a budget: with none, a remote call's last decision (which holds
+    the settings row) checks only that its run is of the day, so it does not grow with the day's runs."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    statements: list[str] = []
+
+    def seen(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", seen)
+    send(engine, live_config, ask(account, entry, ASK), fake=Fake())
+    assert [s for s in statements if "sum(LEAST" in s] == []
+    assert len([s for s in statements if "AS today" in s]) == 1  # its day is still checked
+    budget(live_db, account, "1.00")
+    statements.clear()
+    send(engine, live_config, ask(account, entry, ASK), fake=Fake())
+    assert len([s for s in statements if "sum(LEAST" in s]) == 2  # positive control: recording and the last decision
+
+
+def test_a_statement_cut_short_reading_the_day_leaves_the_refusal_recorded(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The day's spending is read once the entry is held and read; another session holds ai_runs past the call's
+    deadline, so PostgreSQL cancels that read (lock_timeout). The transaction goes on from before it (a savepoint) and
+    records the refusal (`timed_out`, ADR-031 point 4), waiting for ai_runs as a write-back does; nothing is sent."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "1.00")
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake, outcome = Fake(), list[str]()
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("LOCK TABLE ai_runs IN ACCESS EXCLUSIVE MODE")
+        sender = calling(engine, live_config, ask(account, entry, ASK), fake, outcome, timeout=1)
+        sender.start()
+        assert waiting_on_a_lock(live_db, "INSERT INTO ai_runs")  # the read gave up; the refusal waits to be written
+        holder.rollback()
+        sender.join(15)
+    assert outcome == ["timed_out"]
+    assert fake.calls == []
+    assert runs(live_db, account) == [("failed", {"error": "timed_out"})]
+    assert last_run(live_db, account)[:2] == (Decimal(0), Decimal(0))

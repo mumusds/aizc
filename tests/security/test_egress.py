@@ -517,19 +517,19 @@ def test_a_model_change_saved_while_a_call_is_decided_is_waited_for(
 
 def test_one_decision_reads_one_snapshot(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """The workspace is off and the entry on. Right after the egress's decision has read the entry, one transaction
-    turns the workspace on and the entry off. That decision must be the old state's own (workspace off), never the old
-    entry and the new workspace switch side by side, which would let the call through to the last hop: the last hop
-    is never even reached. Recording a call holds the workspace's settings row (ADR-036 point 5), so that transaction
-    commits once the call is recorded, from a thread of its own. The positive control shows the same call does go
+    """The workspace is off and the entry on. Right after the egress's decision has read the entry, one commit turns
+    the workspace on and the entry off. That decision must be the old state's own (workspace off), never the old entry
+    and the new workspace switch side by side, which would let the call through to the last hop: the last hop is
+    never even reached. A host entry: recording a call to it takes no settings row (ADR-036 point 5), so the commit
+    lands between any two reads a decision split in two would make. The positive control shows the same call does go
     once both are on."""
     account = make_account()
     settings(live_db, account, enabled=False)
-    remote = recorders()
-    config = cfg(live_config, allowed=allow(remote))
-    to_remote = entry(live_db, account, "remote", url(remote))
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
     flipped: list[bool] = []
     reached: list[bool] = []
     post_json = outbound.post_json
@@ -540,31 +540,22 @@ def test_one_decision_reads_one_snapshot(
 
     monkeypatch.setattr(outbound, "post_json", counted)
 
-    def flip() -> None:
-        with live_db.admin() as su:  # one transaction
-            su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_remote,))
-            su.execute("UPDATE ai_settings SET enabled = true WHERE workspace_id = %s", (account.workspace_id,))
-        flipped.append(True)
-
-    flipper = threading.Thread(target=flip)
-    started: list[bool] = []
-
     def flip_after_the_lock(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        if "FROM provider_configs e" in statement and not started:
-            started.append(True)
-            flipper.start()
-            assert waiting_on_a_lock(live_db, "UPDATE ai_settings")  # the entry is changed, the switch waits
+        if "FROM provider_configs e" in statement and not flipped:
+            flipped.append(True)
+            with live_db.admin() as su:  # one transaction, committed here
+                su.execute("UPDATE ai_settings SET enabled = true WHERE workspace_id = %s", (account.workspace_id,))
+                su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_host,))
 
     event.listen(engine, "after_cursor_execute", flip_after_the_lock)
     try:
-        assert refused(engine, config, call(account, to_remote)) == "workspace_ai_disabled"
+        assert refused(engine, config, call(account, to_host)) == "workspace_ai_disabled"
     finally:
         event.remove(engine, "after_cursor_execute", flip_after_the_lock)
-    flipper.join(10)
-    assert flipped == [True] and reached == [] and remote.requests == []
+    assert flipped == [True] and reached == [] and local.requests == []
     with live_db.admin() as su:
-        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (to_remote,))
-    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (to_host,))
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
     assert [state for state, _ in runs(live_db, account)] == ["failed", "succeeded"]
 
 

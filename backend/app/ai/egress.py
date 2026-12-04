@@ -191,6 +191,12 @@ TODAY = """
     FROM ai_runs r
     WHERE r.workspace_id = :ws AND r.created_at >= date_trunc('day', statement_timestamp(), 'UTC')
           AND r.created_at < date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours'"""
+# With no budget to check, the last decision needs only to know whether the run :run is of the day (UTC) the statement
+# runs in: it does not add up the day under the settings row's lock.
+RUN_TODAY = """
+    SELECT created_at >= date_trunc('day', statement_timestamp(), 'UTC')
+           AND created_at < date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours' AS today
+    FROM ai_runs WHERE id = :run AND workspace_id = :ws"""
 
 
 class Blocked(Exception):
@@ -501,8 +507,11 @@ def _decided_again(engine: Engine, call: Call, run: _Prepared) -> Callable[[floa
                 day = None
                 if remote:  # under the settings row, so no reservation or settlement comes in between
                     _bound(conn, end)
-                    today = {"ws": call.workspace_id, "run": run.run_id, "most": MOST_BUDGET + 1}
-                    day = conn.execute(text(TODAY), today).one()
+                    if settings is not None and settings.daily_budget is not None:
+                        today = {"ws": call.workspace_id, "run": run.run_id, "most": MOST_BUDGET + 1}
+                        day = conn.execute(text(TODAY), today).one()
+                    else:
+                        day = conn.execute(text(RUN_TODAY), {"ws": call.workspace_id, "run": run.run_id}).one()
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:

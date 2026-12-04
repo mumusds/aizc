@@ -219,6 +219,9 @@ GENERATION_FIELDS = frozenset(
     }
 )  # fmt: skip
 MESSAGE_FIELDS = frozenset({"role", "content", "name"})
+# A message's role is one of these, a word the server's template knows (within the 16 tokens a message is allowed);
+# none takes other text. `tool` is not among them: a message that answers a tool call carries its id.
+ROLES = frozenset({"system", "developer", "user", "assistant"})
 TEXT_PART_FIELDS = frozenset({"type", "text"})
 TOOL_FIELDS = frozenset({"type", "function"})
 FUNCTION_FIELDS = frozenset({"name", "description", "parameters", "strict"})  # parameters: a schema, given as text
@@ -249,10 +252,13 @@ def _text_part(part: Any) -> bool:
 
 
 def _message(message: Any) -> bool:
-    """A message of text only: its content a string or a list of text parts, its name (if any) a string."""
+    """A message of text only: its role one of ROLES, its content a string or a list of text parts, its name (if any)
+    a string."""
     if not isinstance(message, dict) or not message.keys() <= MESSAGE_FIELDS:
         return False
-    content = message.get("content")
+    role, content = message.get("role"), message.get("content")
+    if not (isinstance(role, str) and role in ROLES):
+        return False
     return (isinstance(content, str) or (isinstance(content, list) and all(_text_part(p) for p in content))) and (
         "name" not in message or isinstance(message["name"], str)
     )
@@ -280,7 +286,7 @@ def _response_format(value: Any) -> bool:
     kind, schema = value.get("type"), value.get("json_schema")
     if kind == "json_schema":
         return _named_function(schema, JSON_SCHEMA_FIELDS)
-    return kind in RESPONSE_FORMATS and "json_schema" not in value
+    return isinstance(kind, str) and kind in RESPONSE_FORMATS and "json_schema" not in value
 
 
 def _tool_choice(value: Any) -> bool:
@@ -341,9 +347,12 @@ def _structure(value: Any) -> int:
 
 def sent_bytes(body: Mapping[str, Any]) -> int:
     """The bytes (UTF-8) of all the text a generation request `bounded` lets through gives the model: each message's
-    content and name, and its tools and response format (`_structure`)."""
-    messages = body["messages"]
-    named = [m["name"] for m in messages if "name" in m]
+    content and name, the name of the function its tool choice names, and its tools and response format
+    (`_structure`)."""
+    messages, choice = body["messages"], body.get("tool_choice")
+    named = [m["name"] for m in messages if "name" in m] + (
+        [choice["function"]["name"]] if isinstance(choice, dict) else []
+    )
     return (
         sum(_utf8(text) for text in texts("generation", body) + named)
         + _structure(body.get("tools", []))
