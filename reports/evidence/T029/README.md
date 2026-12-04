@@ -15,17 +15,19 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 
 ## 第 1 片做了什么
 
-- `backend/app/ai/adapter.py`：每个角色的路径与必须有的输出（第 9 条）；读回复里的 `usage`（`cost`、`prompt_tokens`、`completion_tokens`），数字按回复写的十进制原样读。NaN 与 Infinity 不是 JSON。数据库存不下的数（超过 bigint 的词元数，超过 40 位有效数字或不在 10^-40 到 10^15 美元之间的费用）当作没有报。
+- `backend/app/ai/adapter.py`：每个角色的路径与必须有的输出（第 9 条）；读回复里的 `usage`（`cost`、`prompt_tokens`、`completion_tokens`），每个数都按回复写的十进制原样读成 Decimal，4.0 与 4 是同一个整数；Decimal 装不下的数只让它所在的字段算没有。NaN 与 Infinity 不是 JSON。数据库存不下的数（超过 bigint 的词元数，PostgreSQL 的 numeric 不能精确存下的费用）当作没有报。价格乘词元不舍入。
 - `backend/app/ai/fake.py`：替身（第 10 条），只由测试代码创建、交给出口；按固定规则回复，按 UTF-8 字节数报词元，价格已知时按价格报费用，模型名的例外按第 10 条；记下每次调用。
 - `backend/app/ai/egress.py`：
   - remote 运行在记录时写下价格，结算按它算；
   - 替身条目没有注册替身时以 `fake_unavailable` 拒绝，注册了就照常经过全部判定（含最后一跳）再由替身作答；
   - 2xx 回复缺少本角色必须有的输出，运行 `failed`、`bad_reply`；
-  - 结算：没写出的、host 与 connector 的记 0；remote 按回复的 `cost`，否则按价格乘词元，否则 null；词元记进运行，并按条目位置累加到本月的 `usage_counters`；
-  - 写出过请求的 remote 运行，结算前先锁设置行（`FOR NO KEY UPDATE`）。什么都没写出的不锁：它的结算只会从预留降到 0，锁它会让一个在时限到时被拒绝的调用等到设置行放开才返回（ADR-031）。
+  - 结算：没写出的、host 与 connector 的记 0；remote 按回复的 `cost`，否则按价格乘词元，否则 null；词元记进运行，并按条目位置累加到运行所在月份（`created_at`，UTC）的 `usage_counters`；收到回复以后出了异常，按 `unknown` 结算，不停在 `running`；
+  - 每条 remote 运行（什么都没写出的也算）结算前先锁设置行（`FOR NO KEY UPDATE`，第 5 条）。等这把锁不受调用的时限约束（ADR-031 第 3 条、docs/12 第 4 节：时限不含写回结果），所以最后一跳因设置行被占着而按时放弃的调用，要等设置行放开、结算写完才返回；
+  - 替身在最后一跳的锁内收下请求，与真实请求在锁内写出一致。
 
 ## 已知边界与后续
 
 - 本片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
 - 预算还没有拦截：第 2 片之前，remote 运行照旧记 `ceiling_unknown`，预留为 0。
 - setAISettings 还不知道替身有没有注册，对替身条目的 422 在第 4 片。
+- ADR-031 第 4 条旧的验收文字把完整的空 200 与 204 写成 `succeeded`；ADR-036 第 9 条以后它们是 `bad_reply`（本片的测试按后者）。那段是合同文档，留给人在下一次改合同时一并改（第 1 轮审核的跟进意见）。
