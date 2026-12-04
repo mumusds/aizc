@@ -90,7 +90,6 @@
   "receipt.encrypted": "已加密",
   "receipt.encrypted.detail": "内容已在本机加密，服务器只保存密文。",
   "receipt.undo_encrypt": "撤销加密",
-  "receipt.keep_link": "只留链接",
   "receipt.reminder_set": "已设提醒",
   "receipt.reminder_at": "将于 {time} 提醒。",
   "receipt.change_time": "改时间",
