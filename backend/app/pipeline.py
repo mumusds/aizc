@@ -1,0 +1,243 @@
+"""What the worker does with a saved input (docs/09, docs/02 section 2): in M1, the first job of an ingestion turns each
+of its items into a resource. The later stages (fetching, cleaning, metadata, tags, de-duplication) belong to the
+tasks that add them, each a stage of its own after this one (T002, T004, T006, T007, T009, T011, T060).
+
+An item with a link becomes a resource of the link's kind (classify_url; a type the request names first):
+- a code repository: project;
+- a video page: website, subtype video (D09: the link, title and summary only);
+- a site's root: website, subtype bookmark;
+- anything else: article, to be fetched by T006 and T007; until then it is the link.
+Its title is the link until a later stage reads the real one (docs/31 section 5: "the link first, then the title");
+its note is the text written around the links, with hints.note after it. Its processing state is partial: the link is
+saved, what the later stages make of it is not yet there.
+
+An item without a link is the text itself: a note, subtype snippet (docs/02 section 2.2); its title is its first line
+(at most TITLE_MAX characters), and its text is the raw input the search reads (T037). It is ready.
+
+Every resource keeps the raw input it came from (resource_sources.raw_input) and the request's AI policy (applied the
+first time any model could read it, docs/12 section 3), and goes into Later when options.read_later asks. Its item
+then succeeds; the ingestion completes once every item has.
+"""
+
+import threading
+import uuid
+from collections.abc import Mapping
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.exc import DataError, IntegrityError
+
+from app import jobs, links, worker
+
+INGEST = "ingest"
+ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
+
+
+def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """The first job failed for good (its retries spent, its last lease lost): the ingestion and its unfinished items
+    say so, with the job's error code, so the receipt stays true after the job is cleaned away (R2-02). A retry the
+    job failed again after, before it ran (its run and its end are one transaction), finds them failed still: they
+    take this failure's code (R5-03). An explicit retry (retryJob, not served yet) puts them back to processing when
+    it queues the job again."""
+    ingestion = UUID(str(payload["ingestion_id"]))
+    # the ingestion's row first, then its items: the order the job itself takes them in (_make; closing check F2)
+    w.execute(
+        text("SELECT 1 FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"), {"ws": ws, "id": ingestion}
+    )
+    w.execute(
+        text(
+            """UPDATE ingestion_items SET state = 'failed', error_code = :code
+               WHERE workspace_id = :ws AND ingestion_id = :id
+                 AND (state IN ('queued', 'processing') OR (state = 'failed' AND resource_id IS NULL))"""
+        ),
+        {"ws": ws, "id": ingestion, "code": code},
+    )
+    w.execute(
+        text(
+            """UPDATE ingestions SET state = 'failed', updated_at = now()
+               WHERE workspace_id = :ws AND id = :id AND state IN ('accepted', 'processing')"""
+        ),
+        {"ws": ws, "id": ingestion},
+    )
+
+
+jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
+TITLE_MAX = 500  # resources.title's CHECK
+CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
+DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
+KINDS = {  # classify_url's kind: (type, subtype)
+    "project": ("project", None),
+    "video": ("website", "video"),
+    "website": ("website", "bookmark"),
+    "article": ("article", None),
+}
+
+
+FIRST_JOB = uuid.UUID("5d0d1e9a-0b7e-4c3e-9d0b-6f1a2a3b4c5d")  # the namespace of first jobs' ids (uuid5)
+
+
+def first_job_key(ingestion: UUID) -> str:
+    """The dedupe key of an ingestion's first job: one per ingestion (docs/09 section 3)."""
+    return f"{INGEST}:{ingestion}"
+
+
+def first_job_id(ingestion: UUID) -> UUID:
+    """The id of an ingestion's first job, derived from the ingestion: a receipt replayed after the retention cleanup
+    removed the job still names it (docs/07: receipts are kept for 30 days, jobs may be cleaned after 7; F08)."""
+    return uuid.uuid5(FIRST_JOB, str(ingestion))
+
+
+def _title(value: str) -> str:
+    """At most TITLE_MAX characters; a longer one is cut and ends with an ellipsis."""
+    return value if len(value) <= TITLE_MAX else value[: TITLE_MAX - 1] + "…"
+
+
+def _first_line(value: str) -> str:
+    return next((line.strip() for line in value.splitlines() if line.strip()), value.strip())
+
+
+def _resource(raw: Mapping[str, Any], link: str | None, around: str) -> dict[str, Any]:
+    """The resource an item makes: type, subtype, title, link, note, state. `around` is the text around the links,
+    worked out once for the ingestion."""
+    text_in = str(raw.get("input_text") or "")
+    hints = raw.get("hints") or {}
+    options = raw.get("options") or {}
+    if link is None:
+        kind: tuple[str, str | None] = ("note", "snippet")
+        title, note, state = _first_line(text_in), "", "ready"
+    else:
+        kind = KINDS[links.classify_url(link)]
+        if options.get("fetch_content") is False:  # only the link is kept, whatever it is (R039; R2-04)
+            kind = ("website", "bookmark")
+        title, note, state = link, around, "partial"
+    if hints.get("type_hint"):
+        # the type the request names; its subtype when it names one, else the one already found for that same type
+        # (a link-only save of a website stays a bookmark: R3-04)
+        named = hints["type_hint"]
+        kind = (named, hints.get("subtype") or (kind[1] if kind[0] == named else None))
+    if kind[1] is None and kind[0] in DEFAULT_SUBTYPE:
+        # a website is a video or else a bookmark (R4-05); a note, a memo or else a snippet (R5-04)
+        kind = (kind[0], DEFAULT_SUBTYPE[kind[0]])
+    # the text around the links as it was written, then the request's own note, whole: neither is cut (F05)
+    extra = hints.get("note") or ""
+    note = "\n\n".join(part for part in (note, extra) if part)
+    url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
+    return {"type": kind[0], "subtype": kind[1], "title": _title(title or link or "…"), "url": url, "note": note,
+            "state": state}  # fmt: skip
+
+
+def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
+    head = w.execute(
+        text("SELECT raw_payload, state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
+        {"ws": ws, "id": ingestion},
+    ).one_or_none()
+    if head is not None and head.state == "failed":
+        # An administrator retried the first job after it failed for good (admin_job_action): the items its failure
+        # marked are queued again, and the ingestion with them (R3-02). A failed first job wrote nothing else, as its
+        # writes and its end are one transaction, so every failed item of this ingestion is one its failure marked.
+        w.execute(
+            text(
+                """UPDATE ingestion_items SET state = 'queued', error_code = NULL
+                   WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'failed' AND resource_id IS NULL"""
+            ),
+            {"ws": ws, "id": ingestion},
+        )
+        head = w.execute(
+            text(
+                """UPDATE ingestions SET state = 'processing' WHERE workspace_id = :ws AND id = :id
+                   RETURNING raw_payload, state"""
+            ),
+            {"ws": ws, "id": ingestion},
+        ).one()
+    if head is None or head.state not in ("accepted", "processing"):
+        return  # gone, cancelled, or done already: a repeat changes nothing
+    raw: Mapping[str, Any] = head.raw_payload
+    capture = CAPTURE.get(str(raw.get("client")), "api" if raw.get("source_kind") == "api" else "command_bar")
+    items = w.execute(
+        text(
+            """SELECT id, input_url FROM ingestion_items
+               WHERE workspace_id = :ws AND ingestion_id = :id AND state = 'queued' ORDER BY ordinal FOR UPDATE"""
+        ),
+        {"ws": ws, "id": ingestion},
+    ).all()
+    around = links.note_of(str(raw.get("input_text") or ""))  # once for every item (R2-03)
+    for item in items:
+        # Each item in a savepoint of its own: one whose data cannot be made into a resource (a value a column refuses,
+        # an address no reading can take) fails on its own, with its error code, and the others are made (F01).
+        # Anything else (a timeout, a lost connection) still ends the job, to be retried.
+        w.execute(text("SAVEPOINT item"))
+        try:
+            _make_item(w, ws, ingestion, raw, capture, item, around)
+        except (IntegrityError, DataError, ValueError):
+            w.execute(text("ROLLBACK TO SAVEPOINT item"))
+            w.execute(
+                text("UPDATE ingestion_items SET state = 'failed', error_code = :code WHERE id = :id"),
+                {"code": ITEM_FAILED, "id": item.id},
+            )
+        w.execute(text("RELEASE SAVEPOINT item"))
+    w.execute(
+        text(
+            """UPDATE ingestions SET updated_at = now(),
+                      state = CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
+                                                AND i.ingestion_id = :id AND i.state = 'failed')
+                                   THEN CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
+                                                          AND i.ingestion_id = :id AND i.state = 'succeeded')
+                                             THEN 'partial' ELSE 'failed' END
+                                   ELSE 'completed' END
+               WHERE workspace_id = :ws AND id = :id"""
+        ),
+        {"ws": ws, "id": ingestion},
+    )
+
+
+def _make_item(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, around: str
+) -> None:
+    """One item made into its resource, its source recorded, the item marked succeeded."""
+    options = raw.get("options") or {}
+    made = _resource(raw, item.input_url, around)
+    resource: UUID = w.execute(
+        text(
+            """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
+                                     original_url, user_note, ai_policy, read_later_at)
+               VALUES (:ws, :type, :subtype, :title, :source_kind, :state, :url, :note, :ai_policy,
+                       CASE WHEN :later THEN now() END)
+               RETURNING id"""
+        ),
+        {
+            "ws": ws,
+            **made,
+            "source_kind": raw.get("source_kind", "manual"),
+            "ai_policy": options.get("ai_policy", "inherit"),
+            "later": bool(options.get("read_later", False)),
+        },
+    ).scalar_one()
+    w.execute(
+        text(
+            """INSERT INTO resource_sources(workspace_id, resource_id, ingestion_id, source_url, capture_method,
+                                            raw_input)
+               VALUES (:ws, :resource, :ingestion, :url, :capture, :raw_input)"""
+        ),
+        {
+            "ws": ws,
+            "resource": resource,
+            "ingestion": ingestion,
+            # the page it was captured from when the request names one, else the item's link (F09)
+            "url": raw.get("source_url") or item.input_url,
+            "capture": capture,
+            "raw_input": str(raw.get("input_text") or ""),
+        },
+    )
+    w.execute(
+        text("UPDATE ingestion_items SET state = 'succeeded', resource_id = :resource WHERE id = :id"),
+        {"resource": resource, "id": item.id},
+    )
+
+
+def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+    ingestion = UUID(str(job.payload["ingestion_id"]))
+    return worker.Done(write=lambda w: _make(w, job.workspace_id, ingestion))
+
+
+HANDLERS: Mapping[str, worker.Handler] = {INGEST: worker.Handler(_ingest)}

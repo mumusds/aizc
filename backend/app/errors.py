@@ -121,6 +121,11 @@ def _response(request: Request, error: ApiError) -> JSONResponse:
     return _body(request, error.status, error.code, error.message, error.retryable, error.details, error.headers)
 
 
+def error_response(request: Request, error: ApiError) -> JSONResponse:
+    """The error body the handlers give, for code that answers before a route runs (an ASGI middleware)."""
+    return _response(request, error)
+
+
 def _body(
     request: Request,
     status: int,
