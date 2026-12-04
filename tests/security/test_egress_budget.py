@@ -772,7 +772,11 @@ def test_what_an_entry_spent_today_stays_in_the_day_whatever_becomes_of_it(
     send(engine, live_config, ask(account, spender, TEN_K), fake=fake)
     with live_db.admin() as su:
         if then == "made host":
-            su.execute("UPDATE provider_configs SET location = 'host' WHERE id = %s", (spender,))
+            su.execute(  # a host entry has no prices (ADR-036 point 3)
+                "UPDATE provider_configs SET location = 'host',"
+                """ capabilities = capabilities || '{"prices": {"input": null, "output": null}}' WHERE id = %s""",
+                (spender,),
+            )
         else:
             su.execute("DELETE FROM provider_configs WHERE id = %s", (spender,))
     with pytest.raises(Blocked, match="budget_exhausted"):
@@ -814,8 +818,9 @@ def test_a_call_that_waits_past_midnight_is_checked_against_the_new_day(
 ) -> None:  # fmt: skip
     """ADR-036 point 5: "today" is the day of the statement that reads it (statement_timestamp()), not of the
     transaction's start, so a call that waits past UTC midnight for the settings row is checked against the new day
-    and recorded in it. The clock runs ahead so that midnight comes while the call waits. The day before has spent the
-    whole budget; the new day nothing: the call goes, recorded after midnight."""
+    and recorded in it. While the call waits, the clock is set so that midnight falls between its transaction's start
+    and that moment. The day before has spent the whole budget; the new day nothing: the call goes, recorded after
+    midnight."""
     shifted = create_db_engine(
         live_config.database_url, pool_size=2, connect_args={"options": "-c search_path=clock,pg_catalog,public"}
     )
@@ -824,19 +829,6 @@ def test_a_call_that_waits_past_midnight_is_checked_against_the_new_day(
         settings(live_db, account)
         budget(live_db, account, "1.00")
         entry = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
-        with live_db.admin() as su:
-            real = su.execute("SELECT clock_timestamp()").fetchone()
-            assert real is not None
-            started: datetime = real[0]
-            midnight = datetime.combine(started.astimezone(UTC).date() + timedelta(days=1), datetime.min.time(), UTC)
-            shift = midnight - (started + timedelta(seconds=2))  # midnight, on that clock, 2 seconds from now
-            su.execute("INSERT INTO clock.shift(by) VALUES (%s)", (shift,))
-            su.execute(  # the day before, a minute before midnight: the whole budget
-                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
-                " model_version, state, result, reserved_cost, actual_cost, created_at) VALUES (%s, %s, 'summarize',"
-                " repeat('0', 64), 'p1', 'm', 'succeeded', '{}', 0, 1.00, %s)",
-                (account.workspace_id, entry, midnight - timedelta(minutes=1)),
-            )
         fake = Fake()
         outcome: list[str] = []
         caller = calling(shifted, live_config, ask(account, entry, TEN_K), fake, outcome, timeout=15)
@@ -845,12 +837,25 @@ def test_a_call_that_waits_past_midnight_is_checked_against_the_new_day(
             caller.start()
             assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
             with live_db.admin() as su:
-                waited = su.execute("SELECT clock_timestamp()").fetchone()
-                assert waited is not None and waited[0] + shift < midnight  # its transaction began the day before
-                while (now := su.execute("SELECT clock_timestamp()").fetchone()) and now[0] + shift < midnight + (
-                    timedelta(seconds=0.5)
-                ):
-                    time.sleep(0.05)
+                blocked = su.execute(
+                    "SELECT a.xact_start, clock_timestamp() FROM pg_stat_activity a"
+                    " WHERE %s = ANY(pg_blocking_pids(a.pid))",
+                    (holder.info.backend_pid,),
+                ).fetchall()
+                assert len(blocked) == 1  # the call, its transaction begun, waiting for the settings row
+                began, now = (moment.astimezone(UTC) for moment in blocked[0])  # in UTC: no daylight saving
+                halfway = began + (now - began) / 2  # midnight on the shifted clock
+                midnight = datetime.combine(halfway.date() + timedelta(days=1), datetime.min.time(), UTC)
+                shift = midnight - halfway
+                assert began + shift < midnight < now + shift
+                su.execute("INSERT INTO clock.shift(by) VALUES (%s)", (shift,))
+                su.execute(  # the day before, a minute before midnight: the whole budget
+                    "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                    " model_version, state, result, reserved_cost, actual_cost, created_at) VALUES (%s, %s,"
+                    " 'summarize', repeat('0', 64), 'p1', 'm', 'succeeded', '{}', 0, 1.00, %s)",
+                    (account.workspace_id, entry, midnight - timedelta(minutes=1)),
+                )
+        # `holder` ends and lets the row go: the call's next statements read the shifted clock, past midnight
         caller.join(15)
         assert outcome == ["sent"]
         assert fake.calls == [(entry, "summarize")]
