@@ -1,12 +1,14 @@
 """T029 slice 2: a remote call's cost ceiling, its reservation and the day's budget (ADR-036 points 3 and 5).
 
-The ceiling is checked by its own arithmetic here: the bytes (UTF-8) of the text the request gives the model, counted
-by hand for each case (each message's content and name; its tools and response format key by key and value by value,
-not the JSON around them), 16 tokens for each message and 1,024 for the call, at the input price; the most tokens it
-may write at the output price; exactly, in dollars per million tokens.
+The ceiling is checked by its own arithmetic here: the bytes (UTF-8) of the text the request sends, counted by hand
+for each case (each message's content and name, a named tool choice's name and the stop sequences as text, not as
+JSON escapes them; its tools and response format as compact JSON, written out by hand), 16 tokens for each message and
+1,024 for the call, at the input price; the most tokens it may write at the output price; exactly, in dollars per
+million tokens.
 """
 
 import json
+import socket
 import threading
 import time
 import uuid
@@ -18,8 +20,9 @@ import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, event, text
-from test_egress import cfg, runs, settings, waiting_on_a_lock
+from test_egress import ADAPTER, VALID, cfg, runs, settings, waiting_on_a_lock
 from test_egress_settlement import NOWHERE, PRICES, add_entry, settled
+from test_outbound import Recorder, allow
 
 from app.ai import adapter, egress
 from app.ai.egress import Blocked, Call, send
@@ -31,7 +34,8 @@ ASK = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 100}
 CENT_A_10K = {"input": 0, "output": 1}  # $1 per million output tokens: 10,000 of them cost $0.01; input is free
 TEXT_PART = {"type": "text", "text": "t"}
 TEN_K = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 10_000}  # a ceiling of $0.01 at CENT_A_10K
-FUNCTION = {"type": "function", "function": {"name": "f"}}  # 25 bytes of text: type, function, function, name, f
+FUNCTION = {"type": "function", "function": {"name": "f"}}
+FUNCTIONS = len('[{"type":"function","function":{"name":"f"}}]')  # [FUNCTION] as compact JSON, in bytes
 DROP = object()  # a field left out of the request
 
 
@@ -45,6 +49,20 @@ def nested(depth: int) -> dict[str, Any]:
 
 
 DEEP = 3000
+
+
+@pytest.fixture
+def recorders() -> Iterator[Callable[..., Recorder]]:
+    """Endpoints that record each request and answer as a model would (test_egress's)."""
+    made: list[Recorder] = []
+
+    def make(address: str = "127.0.0.1", **reply: Any) -> Recorder:
+        made.append(Recorder(address, **({"body": VALID} | reply)).start())
+        return made[-1]
+
+    yield make
+    for recorder in made:
+        recorder.close()
 
 
 @pytest.fixture
@@ -137,7 +155,7 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
                 "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": [TEXT_PART]}],
                 "max_tokens": 100, "max_completion_tokens": 50, "tools": [FUNCTION], "tool_choice": "auto",
             },
-            1 + 1 + 25, 2, 100,
+            1 + 1 + FUNCTIONS, 2, 100,
         ),
         (  # a newline and quotes count as the text has them, not as JSON escapes them; a name; a response format
             {
@@ -147,27 +165,31 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
                     "json_schema": {"name": "n", "schema": {"type": "object", "maxProperties": 3, "strict": False}},
                 },
             },
-            # 5 + 3; type json_schema, json_schema, name n, schema, type object, maxProperties 3, strict false
-            5 + 3 + (4 + 11) + 11 + (4 + 1) + 6 + (4 + 6) + (13 + 1) + (6 + 5), 1, 7,
+            # 5 + 3, and the response format as compact JSON
+            5 + 3 + len('{"type":"json_schema","json_schema":{"name":"n","schema":{"type":"object","maxProperties":3,'
+                        '"strict":false}}}'),
+            1, 7,
         ),
         (  # the function a tool choice names is given again: its name counts once more
             {
                 "messages": [{"role": "developer", "content": "d"}], "max_tokens": 3, "tools": [FUNCTION],
                 "tool_choice": {"type": "function", "function": {"name": "f"}},
             },
-            1 + 25 + 1, 1, 3,
+            1 + FUNCTIONS + 1, 1, 3,
         ),
         (  # stop sequences are text the request sends (ADR-036 point 3), counted as given
             {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, "stop": ["ab", "é"]},
             1 + 2 + 2, 1, 3,
         ),
         ({"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, "stop": "ab"}, 1 + 2, 1, 3),
-        (  # a schema nested deep: counted to its last key, the run recorded
+        (  # a schema nested deep: counted to its last brace, the run recorded
             {
                 "messages": [{"role": "user", "content": "x"}], "max_tokens": 3,
                 "tools": [{"type": "function", "function": {"name": "f", "parameters": nested(DEEP)}}],
             },
-            1 + 25 + 10 + DEEP, 1, 3,
+            1 + len('[{"type":"function","function":{"name":"f","parameters":') + len('{"p":') * DEEP + len("{}")
+            + len("}") * DEEP + len("}}]"),
+            1, 3,
         ),
     ],
 )  # fmt: skip
@@ -197,6 +219,47 @@ def test_a_ceiling_counts_the_text_a_request_gives_not_its_json(
     entry = add_entry(live_db, account, "remote", "", prices={"input": 1, "output": 0})
     fake = Fake()
     body = {"messages": [{"role": "user", "content": "\n" * newlines}], "max_tokens": 1}
+    if reason is None:
+        send(engine, live_config, ask(account, entry, body), fake=fake)
+        assert last_run(live_db, account)[0] == Decimal("0.01")
+        assert fake.calls == [(entry, "summarize")]
+        return
+    with pytest.raises(Blocked, match=reason):
+        send(engine, live_config, ask(account, entry, body), fake=fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {}, [], [{}, {}], "x", 0, -2.5, None, nested(40),
+        {"a": [1, 2.5, True, False, None, 'é\n"q"\u2028'], "ключ": {"b": [], "c": {}}, "": "\u0000"},
+    ],
+)  # fmt: skip
+def test_a_structure_counts_as_the_bytes_of_its_compact_json(value: Any) -> None:
+    assert adapter._json_bytes(value) == len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+EMPTY_EXAMPLES = len('[{"type":"function","function":{"name":"f","parameters":{"examples":[]}}}]')
+
+
+@pytest.mark.parametrize(("examples", "reason"), [(1000, None), (1001, "budget_exhausted")])
+def test_a_schema_s_brackets_and_commas_count_toward_the_ceiling(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, examples: int, reason: str | None,
+) -> None:  # fmt: skip
+    """ADR-036 point 3, for a tool's schema: a template gives it to the model as JSON text, so an empty object added
+    to it ({} and a comma, 3 bytes) counts, though it has no key or string. Input at $1 a million and a budget of
+    $0.01: 10,000 tokens, 1,040 of them the margins, so 8,960 bytes; with 1,000 empty objects the request is exactly
+    that, with one more it is over."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    entry = add_entry(live_db, account, "remote", "", prices={"input": 1, "output": 0})
+    schema = EMPTY_EXAMPLES + 3 * 1000 - 1  # 1,000 empty objects: 2 bytes each, 999 commas between them
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"examples": [{}] * examples}}}]
+    body = {"messages": [{"role": "user", "content": "x" * (8960 - schema)}], "max_tokens": 1, "tools": tools}
+    fake = Fake()
     if reason is None:
         send(engine, live_config, ask(account, entry, body), fake=fake)
         assert last_run(live_db, account)[0] == Decimal("0.01")
@@ -471,6 +534,119 @@ def _reserved_run(live_db: LiveDatabase, account: Account) -> tuple[str, str, De
         ).fetchall()
     assert len(rows) == 1
     return rows[0][0], rows[0][1], rows[0][2], rows[0][3]
+
+
+def _by_entry(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]:
+    """Each run's entry, state, error, reservation and actual cost, in the order recorded."""
+    with live_db.admin() as su:
+        return su.execute(
+            "SELECT provider_config_id, state, result->>'error', reserved_cost, actual_cost FROM ai_runs"
+            " WHERE workspace_id = %s ORDER BY created_at",
+            (account.workspace_id,),
+        ).fetchall()
+
+
+@pytest.mark.parametrize(("dear", "reason"), [("fake-cost-0.015", "budget_exhausted"), ("fake-cost-0.01", None)])
+def test_a_run_settled_above_its_reservation_meanwhile_counts_at_the_last_decision(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch, dear: str, reason: str | None,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: the last decision checks the day as it is then. The budget is $0.02. A call (ceiling $0.01)
+    is recorded and reserves; before it goes, another call (ceiling $0.01: room exactly) is recorded, sent and settled
+    at what its fake reports, which may be more than its ceiling (ADR-036 point 3). At $0.015 the day besides the
+    first call is $0.015, with its $0.01 over the budget: the first is refused, nothing sent, its reservation kept on
+    record and settled at 0. At $0.01 (positive control) it goes."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.02")
+    first = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    other = add_entry(live_db, account, "remote", "", model=dear, prices=CENT_A_10K)
+    fake = Fake()
+    hop = egress._fake_hop
+
+    def the_other_settled_first(*args: Any) -> Any:
+        if args[2].provider_config_id == first:
+            send(engine, live_config, ask(account, other, TEN_K), fake=fake)
+        return hop(*args)
+
+    monkeypatch.setattr(egress, "_fake_hop", the_other_settled_first)
+    cost = Decimal(dear.removeprefix("fake-cost-"))
+    settled_other = (other, "succeeded", None, Decimal("0.01"), cost)
+    if reason is None:
+        send(engine, live_config, ask(account, first, TEN_K), fake=fake)
+        assert fake.calls == [(other, "summarize"), (first, "summarize")]
+        assert _by_entry(live_db, account)[1] == settled_other
+        return
+    with pytest.raises(Blocked, match=reason):
+        send(engine, live_config, ask(account, first, TEN_K), fake=fake)
+    assert fake.calls == [(other, "summarize")]
+    assert _by_entry(live_db, account) == [(first, "failed", reason, Decimal("0.01"), Decimal(0)), settled_other]
+
+
+def _set_budget_after_a_call_of_unknown_cost(
+    engine: Engine, config: AppConfig, live_db: LiveDatabase, account: Account
+) -> Callable[[], None]:
+    unknown = add_entry(live_db, account, "remote", "", model="fake-cost-unknown")
+    send(engine, config, ask(account, unknown, ASK), fake=Fake())
+    return lambda: budget(live_db, account, "1.00")
+
+
+@pytest.mark.parametrize(
+    ("prices", "before", "during", "reason"),
+    [
+        (CENT_A_10K, "1.00", "budget 0", "budget_exhausted"),
+        (None, None, "budget 1.00", "price_unknown"),  # recorded with no budget, its ceiling not known
+        (CENT_A_10K, None, "reprice", "price_changed"),
+        (CENT_A_10K, None, "after unknown", "spend_unknown"),
+        (CENT_A_10K, None, "budget 1.00", None),  # positive control: a budget with room
+    ],
+)  # fmt: skip
+def test_what_changes_while_the_address_is_looked_up_stops_the_request_before_it_is_written(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch, recorders: Callable[..., Recorder],
+    prices: dict[str, Any] | None, before: str | None, during: str, reason: str | None,
+) -> None:  # fmt: skip
+    """ADR-036's acceptance, through the adapter that writes to a model, not the fake: the call is recorded (and
+    reserves), then while the remote entry's name is looked up the budget is lowered to 0, or set (prices not known),
+    or the entry repriced, or a budget set after an earlier call of unknown cost. The endpoint records no request and
+    the reservation is settled at 0. The positive control sets a budget with room: the endpoint gets the request."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, before)
+    model = recorders()
+    config = cfg(live_config, allowed=allow(model))
+    to_model = add_entry(
+        live_db, account, "remote", f"http://models.test:{model.port}/v1", adapter=ADAPTER, model="m", prices=prices
+    )
+    changes: dict[str, Callable[[], None]] = {
+        "budget 0": lambda: budget(live_db, account, "0"),
+        "budget 1.00": lambda: budget(live_db, account, "1.00"),
+        "reprice": lambda: _reprice('{"input": 0, "output": 2}')(live_db, account, to_model),
+    }
+    if during == "after unknown":
+        changes[during] = _set_budget_after_a_call_of_unknown_cost(engine, live_config, live_db, account)
+    looked_up: list[str] = []
+    real = socket.getaddrinfo
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host != "models.test":
+            return real(host, port, *args, **kwargs)
+        if not looked_up:
+            changes[during]()
+        looked_up.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    made = ask(account, to_model, TEN_K)
+    if reason is None:
+        send(engine, config, made, timeout=5)
+        assert looked_up != [] and len(model.requests) == 1
+        return
+    with pytest.raises(Blocked, match=reason):
+        send(engine, config, made, timeout=5)
+    assert looked_up != [] and model.requests == []
+    reserved = Decimal("0.01") if prices is not None else Decimal(0)
+    assert _by_entry(live_db, account)[-1] == (to_model, "failed", reason, reserved, Decimal(0))
 
 
 def test_recording_a_call_waits_for_the_settings_row(

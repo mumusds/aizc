@@ -357,29 +357,30 @@ def _utf8(value: str) -> int:
     return len(value.encode("utf-8"))
 
 
-def _structure(value: Any) -> int:
-    """The bytes of the text a structure gives the model (a tool or a response format's schema): each key and each
-    string in UTF-8, any other value as JSON writes it; not the JSON around them. Walked with a stack of its own, not
-    by recursion: a schema nested as deep as JSON copies it is counted, not cut short by Python's recursion limit."""
+def _json_bytes(value: Any) -> int:
+    """The bytes (UTF-8) of `value` written as compact JSON, as `json.dumps(value, ensure_ascii=False,
+    separators=(",", ":"))` writes it: braces, brackets, commas, colons, quotes and escapes included. Walked with a
+    stack of its own, not by recursion: a value nested as deep as JSON copies it is counted, not cut short by Python's
+    recursion limit."""
     total, pending = 0, [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, dict):
-            total += sum(_utf8(key) for key in item)
+        if isinstance(item, dict):  # {}, a comma between members, each key and its colon
+            total += 2 + max(len(item) - 1, 0) + sum(_utf8(json.dumps(key, ensure_ascii=False)) + 1 for key in item)
             pending.extend(item.values())
-        elif isinstance(item, list):
+        elif isinstance(item, list):  # [], a comma between items
+            total += 2 + max(len(item) - 1, 0)
             pending.extend(item)
-        elif isinstance(item, str):
-            total += _utf8(item)
-        else:
-            total += len(json.dumps(item))  # a number, true, false or null
+        else:  # a string (quoted and escaped), a number, true, false or null
+            total += _utf8(json.dumps(item, ensure_ascii=False))
     return total
 
 
 def sent_bytes(body: Mapping[str, Any]) -> int:
-    """The bytes (UTF-8) of all the text a generation request `bounded` lets through sends: each message's content and
-    name, the name of the function its tool choice names, its stop sequences (ADR-036 point 3 counts all the text a
-    request sends), and its tools and response format (`_structure`)."""
+    """The bytes (UTF-8) of all the text a generation request `bounded` lets through sends (ADR-036 point 3): each
+    message's content and name, the name of the function its tool choice names and its stop sequences, as text; its
+    tools and response format as compact JSON (`_json_bytes`), as a server's template gives a schema to the model as
+    JSON text, its braces, brackets, quotes and commas text the model reads."""
     messages, choice, stop = body["messages"], body.get("tool_choice"), body.get("stop", [])
     named = (
         [m["name"] for m in messages if "name" in m]
@@ -388,8 +389,8 @@ def sent_bytes(body: Mapping[str, Any]) -> int:
     )
     return (
         sum(_utf8(text) for text in texts("generation", body) + named)
-        + _structure(body.get("tools", []))
-        + _structure(body.get("response_format", {}))
+        + (_json_bytes(body["tools"]) if "tools" in body else 0)
+        + (_json_bytes(body["response_format"]) if "response_format" in body else 0)
     )
 
 
