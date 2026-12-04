@@ -173,15 +173,16 @@ def conforms(role: str, reply: Any, request: Mapping[str, Any]) -> bool:
 
 
 def usage(role: str, reply: Any) -> Usage:
-    """What a parsed reply reports of its usage and cost (ADR-036 point 4)."""
-    reported = reply.get("usage") if isinstance(reply, dict) else None
-    if not isinstance(reported, dict):
+    """What a parsed reply reports of its usage and cost (ADR-036 point 4). An embedding or a rerank writes no output
+    tokens (ADR-036 point 3): a reply of one that does not give a count of them, whatever else it gives, wrote 0."""
+    if not isinstance(reply, dict):
         return NOTHING
-    inputs = _count(reported.get("prompt_tokens"))
-    outputs = _count(reported.get("completion_tokens"))
-    if role != "generation" and "completion_tokens" not in reported and inputs is not None:
-        outputs = 0  # an embedding or a rerank produces no output tokens (ADR-036 point 3)
-    return Usage(_cost(reported.get("cost")), inputs, outputs)
+    reported = reply.get("usage")
+    fields = reported if isinstance(reported, dict) else {}
+    outputs = _count(fields.get("completion_tokens"))
+    if role != "generation" and outputs is None:
+        outputs = 0
+    return Usage(_cost(fields.get("cost")), _count(fields.get("prompt_tokens")), outputs)
 
 
 def priced(prices: Prices, used: Usage) -> Decimal | None:

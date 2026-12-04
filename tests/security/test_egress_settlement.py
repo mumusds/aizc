@@ -290,32 +290,83 @@ def test_a_fake_that_does_not_answer_ends_the_call_at_its_deadline(
     assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
 
 
-class LateTaker(Fake):
-    """A fake that takes `delay` seconds to take a request, under the last decision's locks."""
+class BlockedTaker(Fake):
+    """A fake that, taking a request, waits until the test lets it go, then takes it as a fake does."""
 
-    def __init__(self, delay: float) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.delay = delay
+        self.let_go, self.returned = threading.Event(), threading.Event()
+        self.outcome: list[str] = []
 
     def receive(self, *args: Any) -> Any:
-        time.sleep(self.delay)
-        return super().receive(*args)
+        try:
+            self.let_go.wait(10)
+            taken = super().receive(*args)
+            self.outcome.append("taken")
+            return taken
+        except outbound.Unavailable as exc:
+            self.outcome.append(exc.reason)
+            raise
+        finally:
+            self.returned.set()
 
 
-def test_a_fake_that_took_the_request_past_the_deadline_is_not_waited_for(
+def test_a_fake_still_taking_the_request_at_the_deadline_lets_the_locks_go_and_takes_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
 ) -> None:  # fmt: skip
-    """The deadline passed while the request was being taken (written): however fast the answer, it is not taken,
-    as outbound takes no reply read after the deadline; the run is unknown."""
+    """As outbound's timer ends a request still being written at the deadline: the call ends then (timed_out; the run
+    unknown, as the request was being written), the last decision's locks go with it, so the workspace's settings can
+    be changed while the fake is still taking the request, and a fake that gets to it afterwards does not take it."""
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
-    late = LateTaker(1.2)
-    with pytest.raises(Blocked, match="timed_out"):
-        send(engine, live_config, made(account, entry), timeout=1, fake=late)
-    assert late.calls == [(entry, "summarize")]
+    blocked_taker = BlockedTaker()
+    started = time.monotonic()
+    try:
+        with pytest.raises(Blocked, match="timed_out"):
+            send(engine, live_config, made(account, entry), timeout=1, fake=blocked_taker)
+        assert time.monotonic() - started < 3
+        assert not blocked_taker.returned.is_set()  # still taking it
+        with psycopg.connect(live_db.admin_url) as other:  # the locks were let go: NOWAIT gets the row
+            other.execute(
+                "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,)
+            )
+    finally:
+        blocked_taker.let_go.set()
+    assert blocked_taker.returned.wait(5)
+    assert blocked_taker.outcome == ["timed_out"]
+    assert blocked_taker.calls == []
     assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+
+
+def test_a_fake_result_that_comes_as_the_deadline_passes_is_not_taken(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Starting the thread that waits for the fake's answer takes the rest of the call's time (it is slowed down
+    here): the answer is ready at once, but only after the deadline, so it is not taken; the run is unknown."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake = Fake()
+    fake.reply_for("summarize", "late")
+    deadline: list[float] = []
+    start = threading.Thread.start
+
+    def slow_start(thread: threading.Thread) -> None:
+        start(thread)
+        if fake.calls:  # the thread of the answer: the request was taken
+            time.sleep(max(0.0, deadline[0] - time.monotonic()) + 0.2)
+
+    monkeypatch.setattr(threading.Thread, "start", slow_start)
+    deadline.append(time.monotonic() + 1)
+    with pytest.raises(Blocked, match="timed_out"):
+        send(engine, live_config, made(account, entry), timeout=1, fake=fake)
+    monkeypatch.undo()
+    assert fake.calls == [(entry, "summarize")]
+    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+    send(engine, live_config, made(account, entry), fake=fake)  # positive control: the same call, in time
 
 
 def test_a_fake_reply_is_taken_as_one_from_the_network(
@@ -468,7 +519,7 @@ def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
     ("role", "reply"),
     [
         ("generation", b'{"choices": [{"message": {"content": "ok"}}]}'),
-        ("generation", '{"choices": [{"message": {"content": "知藏 ✓ 𝄞"}}]}'.encode()),  # UTF-8 of 2, 3 and 4 bytes
+        ("generation", '{"choices": [{"message": {"content": "é 知藏 ✓ 𝄞"}}]}'.encode()),  # UTF-8 of 2, 3 and 4 bytes
         ("rerank", b'{"results": [{"index": 0.0, "relevance_score": 1}, {"index": 1e0, "relevance_score": 0.5}]}'),
         ("embedding", b'{"data": [{"embedding": [' + b", ".join([b"1"] * 1024) + b"]}]}"),
         # the largest single-precision float and what rounds to it, in size
@@ -639,6 +690,34 @@ def test_a_host_run_costs_nothing_and_counts_its_tokens_as_local(
     send(engine, config, made(account, to_embedder, input="t"))
     assert settled(live_db, account) == ("succeeded", Decimal(0), 5, 0)  # an embedding has no output tokens
     assert counters(live_db, account) == {"ai_local_tokens": 15}
+
+
+@pytest.mark.parametrize(
+    ("usage", "tokens"),
+    [
+        (b', "usage": {"prompt_tokens": 5, "completion_tokens": null}', (5, 0)),
+        (b', "usage": {"prompt_tokens": 5, "completion_tokens": "1"}', (5, 0)),
+        (b', "usage": {"cost": 0.5}', (None, 0)),
+        (b', "usage": null', (None, 0)),
+        (b"", (None, 0)),
+        (b', "usage": {"prompt_tokens": "5", "completion_tokens": 2}', (None, 2)),  # a count it gives is kept
+    ],
+)
+def test_an_embedding_wrote_no_output_tokens_unless_it_counts_some(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], usage: bytes, tokens: tuple[int | None, int],
+) -> None:  # fmt: skip
+    """ADR-036 point 3: an embedding has no output tokens, so a reply of one that gives no count of them (none, not a
+    count, no usage at all) wrote 0, whether or not its input tokens can be read."""
+    account = make_account()
+    settings(live_db, account)
+    embedder = recorders(body=VALID[:-1] + usage + b"}")
+    config = cfg(
+        live_config, HostModel(base_url=url(embedder), provider_type="ollama", role="embedding", model_name="e")
+    )
+    entry = add_entry(live_db, account, "host", url(embedder), adapter="ollama", role="embedding", model="e")
+    send(engine, config, made(account, entry, input="t"))
+    assert settled(live_db, account) == ("succeeded", Decimal(0), *tokens)
 
 
 def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs_month(

@@ -436,27 +436,30 @@ def _finish(
             )
 
 
-def _answered(fake: Fake, taken: FakeRequest, end: float) -> outbound.Reply:
-    """The fake's answer, waited for until the call's deadline and no longer, as outbound's timer ends a reply being
-    read: a fake still answering then is left to finish on its own, and the call ends `timed_out`, the request
-    written."""
-    done: queue.Queue[outbound.Reply | BaseException] = queue.Queue(maxsize=1)
+def _by_deadline(work: Callable[[], Any], end: float) -> Any:
+    """What `work` gives, done in a thread of its own and waited for until the call's deadline and no longer, as
+    outbound's timer ends a request being written or a reply being read: work still going on then is left to finish
+    on its own, and the call ends `timed_out` with the request written (`unknown`). So does a result that comes as the
+    deadline passes, as outbound takes nothing read after it."""
+    done: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
-    def answering() -> None:
+    def doing() -> None:
         try:
-            done.put(fake.answer(taken))
+            done.put((True, work()))
         except BaseException as exc:  # handed to the caller below, which raises it
-            done.put(exc)
+            done.put((False, exc))
 
-    left = end - time.monotonic()
-    if left <= 0:  # the deadline passed while the request was being taken: no reply is waited for
+    if time.monotonic() >= end:
         raise outbound.Unavailable("timed_out", sent=True)
-    threading.Thread(target=answering, name="fake-answer", daemon=True).start()
+    threading.Thread(target=doing, name="fake", daemon=True).start()
     try:
-        got = done.get(timeout=left)  # one that comes later than this is not taken
+        # what is left from now: starting the thread took time too
+        finished, got = done.get(timeout=max(0.0, end - time.monotonic()))
     except queue.Empty:
         raise outbound.Unavailable("timed_out", sent=True) from None
-    if isinstance(got, BaseException):
+    if time.monotonic() >= end:
+        raise outbound.Unavailable("timed_out", sent=True)
+    if not finished:
         raise got
     return got
 
@@ -478,12 +481,16 @@ def _fake_hop(
     with sending(end):
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
-        # where a request is written: under the last decision's locks
-        taken = fake.receive(
-            call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
+        # where a request is written: under the last decision's locks, which a fake still taking it at the deadline
+        # does not keep, as it is no longer waited for; nor does it take the request after that (Fake.receive)
+        taken: FakeRequest = _by_deadline(
+            lambda: fake.receive(
+                call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices, end
+            ),
+            end,
         )
-    reply = _answered(fake, taken, end)  # where a reply is read: the locks let go
-    # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_answered),
+    reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end)  # where a reply is read: the locks let go
+    # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_by_deadline),
     # nor larger than the last hop takes
     if len(reply.body) > outbound.MAX_REPLY:
         raise outbound.Unavailable("reply_too_large", sent=True, status=reply.status)
@@ -534,9 +541,7 @@ def send(
         parsed = adapter.parse(reply.body)
         if not 200 <= reply.status < 300:  # a redirect included: it is never followed
             state, result = "failed", {"error": "http_status", "status": reply.status}
-        elif not adapter.conforms(
-            target.role, parsed, run.body
-        ):  # what its role must give back is missing or of the wrong kind
+        elif not adapter.conforms(target.role, parsed, run.body):  # what its role must give back is missing or wrong
             state, result = "failed", {"error": "bad_reply", "status": reply.status}
         else:
             state, result = "succeeded", {"status": reply.status}

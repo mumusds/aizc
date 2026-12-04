@@ -21,7 +21,8 @@ order they came. The model name makes the exceptions:
 - `fake-flaky`: 503 the first time an entry is called, then answers;
 - `fake-lost`: the request was written and its reply lost (the run's state is then `unknown`).
 
-It records each call that reached it (the entry and the purpose), for tests to count.
+It records each call it took (the entry and the purpose), for tests to count: only one taken before the call's
+deadline, as the egress waits for nothing after it.
 """
 
 import hashlib
@@ -29,6 +30,7 @@ import json
 import math
 import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -84,10 +86,21 @@ class Fake:
             self._replies[purpose] = content
 
     def receive(
-        self, entry: UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
+        self,
+        entry: UUID,
+        purpose: str,
+        role: str,
+        model: str,
+        body: Mapping[str, Any],
+        prices: adapter.Prices,
+        end: float,
     ) -> Request:
-        """Takes a request the egress writes to a fake entry, under the last decision's locks."""
-        with self._lock:
+        """Takes a request the egress writes to a fake entry, under the last decision's locks, if it comes before
+        `end`, the call's deadline (time.monotonic): after it the egress no longer waits and has let the locks go, so
+        the request is not taken (raises Unavailable, `timed_out`)."""
+        with self._lock:  # the egress waits for this in another thread, until the deadline only (egress._by_deadline)
+            if time.monotonic() >= end:
+                raise outbound.Unavailable("timed_out", sent=True)
             self.calls.append((entry, purpose))
             first = entry not in self._answered
             self._answered.add(entry)
