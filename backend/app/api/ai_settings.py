@@ -124,6 +124,10 @@ READ_SETTINGS = """
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
+                                  -- what version hashes: the stored values to their last digit, not as doubles;
+                                  -- JSON null is no price, as a missing one
+                                  NULLIF((capabilities->'prices'->'input')::text, 'null') AS input_price_stored,
+                                  NULLIF((capabilities->'prices'->'output')::text, 'null') AS output_price_stored,
                                   base_url AS stored_base_url,
                                   capabilities->>'key_mac' AS key_digest  -- ADR-036: never decrypted here
                            FROM provider_configs WHERE workspace_id = w.id) p),
@@ -149,18 +153,22 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
+NOT_SHOWN = ("created_at", "base_url", "stored_base_url", "key_digest", "input_price_stored", "output_price_stored")
+
+
 def version(entry: Mapping[str, Any]) -> str:
     """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
     digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
     version. The address counts as getAISettings shows it, with whether the stored one is plain: a stored address that
     is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must
-    not hash it (R3-06). A connector's address is the connector's own, so it does not count."""
+    not hash it (R3-06). A connector's address is the connector's own, so it does not count. The prices count as
+    stored, each JSON value's text: read as doubles, two prices could differ and hash alike (T029 slice 4a R2-01)."""
     stored = entry["stored_base_url"]
     address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
     canonical = [
         entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
         None if entry["connector_id"] is None else str(entry["connector_id"]),
-        entry["input_price"], entry["output_price"], entry["key_digest"],
+        entry["input_price_stored"], entry["output_price_stored"], entry["key_digest"],
     ]  # fmt: skip
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -189,7 +197,7 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         providers=[
             # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
             schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in ("created_at", "base_url", "stored_base_url", "key_digest")},
+                **{k: v for k, v in e.items() if k not in NOT_SHOWN},
                 base_url=shown_url(e["base_url"]),
                 version=version(e),
                 healthy=None,

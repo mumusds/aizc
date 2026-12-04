@@ -15,7 +15,7 @@ from conftest import Account, Contract, LiveDatabase, bearer, browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from test_ai_settings_api import EMBED, LOCAL_GEN, REMOTE, add_connector, host, put, settings, signed_in
+from test_ai_settings_api import AI, EMBED, LOCAL_GEN, REMOTE, add_connector, host, put, settings, signed_in
 
 from app.ai import probe
 from app.api import ai_probe
@@ -254,6 +254,29 @@ def test_a_changed_entry_is_409_and_one_elsewhere_or_gone_is_404(
         assert contract.check("testAIProvider", missing)["error"]["code"] == "not_found"
     assert probe_jobs(live_db, account) == probe_jobs(live_db, stranger) == []
     assert ask(page, csrf, confirm(now)).status_code == 202
+
+
+def test_a_price_changed_past_a_double_s_precision_is_another_version(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """Prices stored around setAISettings that read as the same double are still other prices: the version confirmed
+    before is 409 provider_changed (R2-01), though getAISettings shows the same numbers."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = save(page, csrf, PRICED)
+    shown = []
+    for input_price in ("100.0", "100.000000000000001"):
+        priced_around_the_api(live_db, entry, f'{{"prices": {{"input": {input_price}, "output": 100.0}}}}')
+        (now,) = contract.check("getAISettings", page.get(AI))["providers"]
+        shown.append(now)
+    before, after = shown
+    assert (before["input_price"], after["input_price"]) == (100.0, 100.0)
+    assert before["version"] != after["version"]
+    changed = ask(page, csrf, confirm(before))
+    assert changed.status_code == 409, changed.text
+    assert contract.check("testAIProvider", changed)["error"]["code"] == "provider_changed"
+    assert probe_jobs(live_db, account) == []
+    assert ask(page, csrf, confirm(after)).status_code == 202
 
 
 @pytest.mark.parametrize(

@@ -52,9 +52,10 @@ ENTRY = text(
     f"""SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.connector_id, e.enabled,
                CASE WHEN e.location = 'connector' THEN '' ELSE e.base_url END AS shown_base_url,
                e.base_url AS stored_base_url,
-               e.capabilities->'prices'->'input' AS input_price, e.capabilities->'prices'->'output' AS output_price,
+               NULLIF((e.capabilities->'prices'->'input')::text, 'null') AS input_price_stored,
+               NULLIF((e.capabilities->'prices'->'output')::text, 'null') AS output_price_stored,
                e.capabilities->>'key_mac' AS key_digest,
-               {_stored_price("input")} AS stored_input_price, {_stored_price("output")} AS stored_output_price,
+               {_stored_price("input")} AS egress_input_price, {_stored_price("output")} AS egress_output_price,
                COALESCE(s.enabled, false) AS workspace_enabled
         FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id
         WHERE e.workspace_id = :ws AND e.id = :id"""  # noqa: S608  # the price expressions are the egress's constants
@@ -94,13 +95,13 @@ def _entry_refused(entry: Any, ctx: AuthContext) -> bool:
     if entry.location == "host":
         hosts = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
         return (entry.base_url, entry.provider_type, entry.role, entry.model_name) not in hosts
-    if entry.stored_input_price is None or entry.stored_output_price is None:
+    if entry.egress_input_price is None or entry.egress_output_price is None:
         return True
     return entry.role == "generation" and _ceiling(entry) is None
 
 
 def _ceiling(entry: Any) -> Decimal | None:
-    prices = adapter.Prices(Decimal(entry.stored_input_price), Decimal(entry.stored_output_price))
+    prices = adapter.Prices(Decimal(entry.egress_input_price), Decimal(entry.egress_output_price))
     return probe.attempt_ceiling(entry.role, prices)
 
 
