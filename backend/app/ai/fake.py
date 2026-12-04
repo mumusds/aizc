@@ -4,7 +4,8 @@ Only test code makes one and hands it to the egress (`egress.send(..., fake=...)
 `techvault` command, the API and worker processes) makes one or has a setting that would. An entry is the fake's when
 its provider_type is `fake`; without a registered fake the egress refuses it (`fake_unavailable`). The egress makes
 every decision for it as for any entry (switches, policy, prices, the run it records) and its last decision too; the
-fake then answers in place of the network, with no connection made.
+fake then takes the request while that decision's locks are held, where a real request is written, and answers in
+place of the network, with no connection made.
 
 It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
 as many output tokens as its reply's; it reports the cost those tokens make at the entry's prices when both are
@@ -12,7 +13,8 @@ known. By role: generation gives a fixed JSON naming the purpose, or what the te
 embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the documents in the
 order they came. The model name makes the exceptions:
 
-- `fake-cost-<amount>`: reports that cost, which may be more than the call's ceiling (to check an overrun);
+- `fake-cost-<amount>`: reports that cost (digits, with or without a fraction, written as they are), which may be more
+  than the call's ceiling (to check an overrun);
 - `fake-cost-unknown`: reports neither usage nor cost;
 - `fake-down`: always 503;
 - `fake-flaky`: 503 the first time an entry is called, then answers;
@@ -34,7 +36,7 @@ from uuid import UUID
 from app.ai import adapter, outbound
 
 PROVIDER_TYPE = "fake"
-STATED_COST = re.compile(r"fake-cost-(\d{1,9}(?:\.\d{1,12})?)")
+STATED_COST = re.compile(r"fake-cost-(\d+(?:\.\d+)?)")
 
 
 def vector(text: str) -> list[float]:
@@ -68,7 +70,8 @@ class Fake:
     def answer(
         self, entry: UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
     ) -> outbound.Reply:
-        """The reply to a request the egress has written to a fake entry; raises Unavailable for `fake-lost`."""
+        """The reply to a request the egress writes to a fake entry, under the last decision's locks; raises
+        Unavailable for `fake-lost`."""
         with self._lock:
             self.calls.append((entry, purpose))
             first = entry not in self._answered

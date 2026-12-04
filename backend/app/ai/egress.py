@@ -48,13 +48,15 @@ A 2xx reply succeeds only if it carries what its role must give back (`adapter.c
 that does not fails as `bad_reply`. Each run is settled when it ends (ADR-036 point 4): a run that wrote nothing, and
 any run of a host or connector entry, costs 0; a remote run costs what its reply reports (`usage.cost`), else its token
 counts at the prices recorded with the run, else it stays unknown (null), never 0. The token counts a reply gives are
-recorded on the run and added to this month's usage counter for where the entry is (remote, or local). Settling a
-remote run that wrote something can raise the day's spending, so it first takes the workspace's settings row FOR NO
-KEY UPDATE.
+recorded on the run and added to the usage counter of the run's month (UTC, by when it was recorded, as the day's
+spending is) for where the entry is (remote, or local). Settling a remote run changes the day's spending, so it first
+takes the workspace's settings row FOR NO KEY UPDATE (ADR-036 point 5), whether or not the run wrote anything; like
+any write-back, this wait is not part of the call's deadline (ADR-031 point 3). Anything that goes wrong between the
+reply and its settlement leaves the run `unknown`, never `running`.
 
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
-after the same decisions and the same last decision, in place of the network; without one it is refused
-(`fake_unavailable`) and recorded.
+after the same decisions; it takes the request under the last decision's locks, where a request is written, in place
+of the network. Without one the entry is refused (`fake_unavailable`) and recorded.
 
 A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
 whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
@@ -102,14 +104,17 @@ INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_rem
 # first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
 POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
-# Settling a remote run changes the day's spending: it is ordered by the settings row, as the budget's checks are.
+# Settling a remote run changes the day's spending: it is ordered by the settings row, as the budget's checks are
+# (ADR-036 point 5).
 SETTINGS_FOR_SETTLING = "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR NO KEY UPDATE"
 SETTLE = """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb), actual_cost = :cost,
                                input_tokens = :inputs, output_tokens = :outputs
             WHERE id = :id AND workspace_id = :ws"""
-# This month's (UTC) usage counter for where the entry is.
+# The usage counter for where the entry is, of the month (UTC) the run was recorded in: however long the settlement
+# waits, tokens count where the run happened.
 COUNT_TOKENS = """INSERT INTO usage_counters(workspace_id, period, metric, value)
-                  VALUES (:ws, date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')::date, :metric, :tokens)
+                  SELECT workspace_id, date_trunc('month', created_at AT TIME ZONE 'UTC')::date, :metric, :tokens
+                  FROM ai_runs WHERE id = :id AND workspace_id = :ws
                   ON CONFLICT (workspace_id, period, metric)
                   DO UPDATE SET value = usage_counters.value + EXCLUDED.value, updated_at = now()"""
 LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "23503"
@@ -382,11 +387,11 @@ def _finish(
     tokens = (used.input_tokens or 0) + (used.output_tokens or 0)
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
-        if remote and not unsent:
-            # A run that wrote something may cost more than it reserved: its settlement is ordered with the budget's
-            # checks by the settings row. One that wrote nothing only falls to 0, which a check that misses it reads
-            # as more spent, never less; it does not wait for the row, so a call refused at its deadline (the row
-            # held, say) still ends then (ADR-031).
+        if remote:
+            # Every remote settlement, one that wrote nothing too, is ordered with the budget's checks by the settings
+            # row (ADR-036 point 5). It waits for it with no time limit: writing the result back is not part of the
+            # call's deadline (ADR-031 point 3), so a call refused at its deadline because the row was held ends once
+            # the row is let go.
             conn.execute(text(SETTINGS_FOR_SETTLING), {"ws": call.workspace_id})
         conn.execute(
             text(SETTLE),
@@ -397,7 +402,9 @@ def _finish(
         )  # fmt: skip
         if tokens:
             metric = "ai_remote_tokens" if remote else "ai_local_tokens"
-            conn.execute(text(COUNT_TOKENS), {"ws": call.workspace_id, "metric": metric, "tokens": tokens})
+            conn.execute(
+                text(COUNT_TOKENS), {"ws": call.workspace_id, "id": run.run_id, "metric": metric, "tokens": tokens}
+            )
 
 
 def _fake_hop(
@@ -417,7 +424,8 @@ def _fake_hop(
     with sending(end):
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
-    return fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
+        # where a request is written: under the last decision's locks
+        return fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
 
 
 def send(
@@ -459,12 +467,18 @@ def send(
     except BaseException:
         _finish(engine, call, run, "unknown", {"error": "interrupted"})
         raise
-    parsed = adapter.parse(reply.body)
-    if not 200 <= reply.status < 300:  # a redirect included: it is never followed
-        _finish(engine, call, run, "failed", {"error": "http_status", "status": reply.status}, reply=parsed)
-        raise Blocked("http_status")
-    if not adapter.conforms(target.role, parsed):  # what its role must give back is missing or of the wrong kind
-        _finish(engine, call, run, "failed", {"error": "bad_reply", "status": reply.status}, reply=parsed)
-        raise Blocked("bad_reply")
-    _finish(engine, call, run, "succeeded", {"status": reply.status}, reply=parsed)
+    try:
+        parsed = adapter.parse(reply.body)
+        if not 200 <= reply.status < 300:  # a redirect included: it is never followed
+            state, result = "failed", {"error": "http_status", "status": reply.status}
+        elif not adapter.conforms(target.role, parsed):  # what its role must give back is missing or of the wrong kind
+            state, result = "failed", {"error": "bad_reply", "status": reply.status}
+        else:
+            state, result = "succeeded", {"status": reply.status}
+    except BaseException:  # the reply could not be read: no usable reply, so the model may have run
+        _finish(engine, call, run, "unknown", {"error": "interrupted"})
+        raise
+    _finish(engine, call, run, state, result, reply=parsed)
+    if state != "succeeded":
+        raise Blocked(str(result["error"]))
     return reply

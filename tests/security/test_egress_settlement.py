@@ -17,9 +17,10 @@ import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine
-from test_egress import VALID, cfg, runs, settings, url, waiting_on_a_lock
+from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
 from test_outbound import Recorder, allow
 
+from app.ai import adapter
 from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake, vector
 from app.config import AppConfig, HostModel
@@ -64,14 +65,18 @@ def remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
 
 def add_entry(
     live_db: LiveDatabase, account: Account, location: str, base_url: str, *, adapter: str = "fake",
-    role: str = "generation", model: str = "fake-m", prices: dict[str, Any] | None = None,
+    role: str = "generation", model: str = "fake-m", prices: dict[str, Any] | str | None = None,
 ) -> uuid.UUID:  # fmt: skip
-    capabilities = {"prices": prices} if prices is not None else {}
+    """`prices` as a dict, or as JSON text written as it is (numbers in their own digits)."""
+    if isinstance(prices, str):
+        capabilities = '{"prices": ' + prices + "}"
+    else:
+        capabilities = json.dumps({"prices": prices} if prices is not None else {})
     with live_db.admin() as su:
         row = su.execute(
             "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
             " capabilities, enabled) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true) RETURNING id",
-            (account.workspace_id, model, location, role, adapter, base_url, model, json.dumps(capabilities)),
+            (account.workspace_id, model, location, role, adapter, base_url, model, capabilities),
         ).fetchone()
     assert row is not None
     return uuid.UUID(str(row[0]))
@@ -92,6 +97,11 @@ def settled(live_db: LiveDatabase, account: Account) -> tuple[str, Decimal | Non
         ).fetchone()
     assert row is not None
     return row[0], row[1], row[2], row[3]
+
+
+def recorded_prices(live_db: LiveDatabase, account: Account) -> Any:
+    """The prices the last run was recorded with, as its row holds them."""
+    return _runs(live_db, account)[-1][1].get("prices", "none recorded")
 
 
 def counters(live_db: LiveDatabase, account: Account) -> dict[str, Decimal]:
@@ -170,6 +180,40 @@ def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
     assert fake.calls == [(on_host, "summarize"), (entry, "summarize")]
 
 
+class Probing(Fake):
+    """A fake that, as it takes each request, tries to lock the workspace's settings row as a change of it does."""
+
+    def __init__(self, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
+        super().__init__()
+        self.live_db, self.workspace = live_db, workspace
+        self.settings_free: list[bool] = []
+
+    def answer(self, *args: Any) -> Any:
+        with psycopg.connect(self.live_db.admin_url) as other:
+            try:
+                other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (self.workspace,))
+                self.settings_free.append(True)
+            except psycopg.errors.LockNotAvailable:
+                self.settings_free.append(False)
+        return super().answer(*args)
+
+
+def test_the_fake_takes_the_request_under_the_last_decisions_locks(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """As a real request is written while the last decision's locks are held, so the fake takes it then: switching
+    the workspace off meanwhile waits until it has the request."""
+    account = make_account()
+    settings(live_db, account)
+    fake = Probing(live_db, account.workspace_id)
+    entry = add_entry(live_db, account, "remote", "")
+    send(engine, live_config, made(account, entry), fake=fake)
+    assert fake.settings_free == [False]
+    with psycopg.connect(live_db.admin_url) as other:  # positive control: once the call is over, the row is free
+        other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,))
+
+
 def test_the_fake_answers_each_role_by_its_fixed_rules(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
@@ -232,7 +276,12 @@ def test_the_fake_model_names_make_their_exceptions(
     unstated = entry("fake-cost-unknown")
     send(engine, live_config, made(account, unstated), fake=fake)
     assert settled(live_db, account) == ("succeeded", None, None, None)
-    assert [e for e, _ in fake.calls] == [down, flaky, flaky, lost, stated, unstated]
+    # any digits, as written: a fraction ending in zeros, a whole number of many digits
+    for model, cost in (("fake-cost-1.0000000000000", "1"), ("fake-cost-12345678901234567890", "12345678901234567890")):
+        send(engine, live_config, made(account, entry(model)), fake=fake)
+        assert settled(live_db, account) == ("succeeded", Decimal(cost), 6, 38)
+    assert [e for e, _ in fake.calls][:6] == [down, flaky, flaky, lost, stated, unstated]
+    assert len(fake.calls) == 8
 
 
 ROLE_REPLIES = [
@@ -276,6 +325,29 @@ def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
     assert len(bad.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("role", "reply"),
+    [
+        ("rerank", b'{"results": [{"index": 0.0, "relevance_score": 1}, {"index": 1e0, "relevance_score": 0.5}]}'),
+        ("embedding", b'{"data": [{"embedding": [' + b", ".join([b"1"] * 1024) + b"]}]}"),
+    ],
+)
+def test_a_2xx_reply_with_what_its_role_must_give_back_succeeds_whatever_digits_its_numbers_have(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], role: str, reply: bytes,
+) -> None:  # fmt: skip
+    """A whole number written with a fraction or an exponent (0.0, 1e0) is still a whole number; a number written
+    without one is still a number."""
+    account = make_account()
+    settings(live_db, account)
+    model = recorders(body=reply)
+    config = cfg(live_config, HostModel(base_url=url(model), provider_type="ollama", role=role, model_name="m"))  # type: ignore[arg-type]
+    body: dict[str, Any] = {"input": "t"} if role == "embedding" else {"query": "q", "documents": ["a", "b"]}
+    to_model = add_entry(live_db, account, "host", url(model), adapter="ollama", role=role, model="m")
+    assert send(engine, config, made(account, to_model, **body)).status == 200
+    assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+
+
 def usage_reply(**usage: Any) -> bytes:
     """A valid generation reply whose usage object is written as given (numbers in their own digits)."""
     fields = ", ".join(f'"{name}": {value}' for name, value in usage.items())
@@ -290,27 +362,54 @@ def usage_reply(**usage: Any) -> bytes:
         (usage_reply(prompt_tokens=1000, completion_tokens=500), None, None, (1000, 500)),
         (usage_reply(prompt_tokens=1000), PRICES, None, (1000, None)),  # a generation's output tokens are needed
         (b'{"choices": [{"message": {"content": "ok"}}]}', PRICES, None, (None, None)),
-        (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
         (usage_reply(cost="-1", prompt_tokens=10, completion_tokens=0), None, None, (10, 0)),
         (usage_reply(cost="true", prompt_tokens="true", completion_tokens=2), PRICES, None, (None, 2)),
-        # more than a bigint holds, more digits than a reported cost may have: not reported
+        # whole numbers written with a fraction or an exponent are counted
+        (usage_reply(prompt_tokens="4.0", completion_tokens="1e0"), PRICES, Decimal("0.0000075"), (4, 1)),
+        # a reported cost is taken to its last digit whenever the database's numeric holds it, ending zeros or not
+        (usage_reply(cost="0.25" + "0" * 40, prompt_tokens=1, completion_tokens=1), PRICES, Decimal("0.25"), (1, 1)),
+        (usage_reply(cost="0." + "1" * 41), None, Decimal("0." + "1" * 41), (None, None)),
+        (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("1e-50"), (10, 0)),
+        (usage_reply(cost="1e-16383"), None, Decimal("1e-16383"), (None, None)),
+        (usage_reply(cost="1e131071"), None, Decimal("1e131071"), (None, None)),
+        # a number the numeric (a cost) or a bigint (a count) cannot hold, or no Decimal can: not reported, and the
+        # reply still succeeds
+        (usage_reply(cost="1e-16384", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
+        (usage_reply(cost="1e131072", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
         (usage_reply(prompt_tokens=2**63, completion_tokens=1), PRICES, None, (None, 1)),
-        (usage_reply(cost="0." + "1" * 41), None, None, (None, None)),
-        (usage_reply(cost="0." + "1" * 40), None, Decimal("0." + "1" * 40), (None, None)),
+        (usage_reply(prompt_tokens="9" * 5000, completion_tokens=1), PRICES, None, (None, 1)),
+        (
+            usage_reply(cost="1e9999999999999999999", prompt_tokens=10, completion_tokens=0),
+            PRICES,
+            Decimal("0.0000125"),
+            (10, 0),
+        ),
+        # tokens at the prices, with no rounding however many digits they take
+        (
+            usage_reply(prompt_tokens=2**63 - 1, completion_tokens=2**63 - 1),
+            '{"input": 1.0000000000000000000001, "output": 0}',
+            Decimal("9223372036854.7758070009223372036854775807"),
+            (2**63 - 1, 2**63 - 1),
+        ),
     ],
 )
 def test_a_remote_run_is_settled_by_what_its_reply_reports(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, reply: bytes, prices: dict[str, Any] | None,
+    recorders: Callable[..., Recorder], remote_allowed: None, reply: bytes, prices: dict[str, Any] | str | None,
     cost: Decimal | None, tokens: tuple[int | None, int | None],
 ) -> None:  # fmt: skip
-    """Its reported cost, else its tokens at the prices recorded with the run (exactly), else unknown."""
+    """Its reported cost, else its tokens at the prices recorded with the run (exactly), else unknown. The run's row
+    keeps the prices it was recorded with, as the entry wrote them."""
     account = make_account()
     settings(live_db, account)
     model = recorders(body=reply)
     entry = add_entry(live_db, account, "remote", url(model), adapter="ollama", model="m", prices=prices)
     send(engine, cfg(live_config, allowed=allow(model)), made(account, entry))
     assert settled(live_db, account) == ("succeeded", cost, *tokens)
+    written = {"input": None, "output": None} if prices is None else {"input": "1.25", "output": "2.5"}
+    if isinstance(prices, str):
+        written = {"input": "1.0000000000000000000001", "output": "0"}
+    assert recorded_prices(live_db, account) == written
     counted = sum(t for t in tokens if t)
     assert counters(live_db, account) == ({"ai_remote_tokens": counted} if counted else {})
 
@@ -357,12 +456,14 @@ def test_a_host_run_costs_nothing_and_counts_its_tokens_as_local(
     assert counters(live_db, account) == {"ai_local_tokens": 15}
 
 
-def test_settling_a_remote_run_waits_for_the_settings_row(
+def test_settling_a_remote_run_waits_for_the_settings_row_and_counts_in_the_runs_month(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
 ) -> None:  # fmt: skip
     """The settlement takes the workspace's settings row FOR NO KEY UPDATE, the lock the budget's checks are ordered
-    by: while another transaction holds it FOR SHARE (as a last decision does), the run stays running."""
+    by: while another transaction holds it FOR SHARE (as a last decision does), the run stays running. Its tokens
+    count in the month the run was recorded in, however long that wait: here the run is moved to the last hour of the
+    month before while its settlement waits."""
     fake = Fake()
     account = make_account()
     settings(live_db, account)
@@ -377,6 +478,72 @@ def test_settling_a_remote_run_waits_for_the_settings_row(
         assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
         assert fake.calls == [(entry, "summarize")]  # the request was answered; its settlement waits
         assert settled(live_db, account) == ("running", None, None, None)
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE ai_runs SET created_at = (date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 hour')"
+                " AT TIME ZONE 'UTC' WHERE workspace_id = %s",
+                (account.workspace_id,),
+            )
     sender.join(10)
     assert outcome == [200]
     assert settled(live_db, account) == ("succeeded", Decimal("0.5"), 6, 38)
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT period = (date_trunc('month', now() AT TIME ZONE 'UTC') - interval '1 month')::date, metric, value"
+            " FROM usage_counters WHERE workspace_id = %s",
+            (account.workspace_id,),
+        ).fetchall()
+    assert rows == [(True, "ai_remote_tokens", 44)]  # the month before, not this one
+
+
+@pytest.mark.parametrize("failure", ["address_not_allowed", "connection_failed"])
+def test_settling_a_remote_run_that_wrote_nothing_waits_for_the_settings_row_too(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, failure: str,
+) -> None:  # fmt: skip
+    """ADR-036 point 5 orders every remote settlement by the settings row, one that only takes the run to 0 too: a
+    request the last hop refused, and one whose connection could not be made, wait while the row is held."""
+    account = make_account()
+    settings(live_db, account)
+    model = recorders()
+    allowed = allow(model) if failure == "connection_failed" else ()  # else a loopback address no remote may reach
+    if failure == "connection_failed":
+        model.close()  # nothing listens at its port any more
+    entry = add_entry(live_db, account, "remote", url(model), adapter="ollama", model="m", prices=PRICES)
+    outcome: list[str] = []
+
+    def calling() -> None:
+        with pytest.raises(Blocked) as caught:
+            send(engine, cfg(live_config, allowed=allowed), made(account, entry), timeout=5)
+        outcome.append(caught.value.reason)
+
+    sender = threading.Thread(target=calling)
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+        sender.start()
+        assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+        assert settled(live_db, account) == ("running", None, None, None)
+    sender.join(10)
+    assert outcome == [failure]
+    assert settled(live_db, account) == ("failed", Decimal(0), None, None)
+    assert model.requests == []
+
+
+def test_a_reply_that_cannot_be_read_leaves_the_run_unknown_not_running(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Whatever goes wrong between the reply and its settlement (here reading it fails), the run is settled as one
+    with no usable reply: the model may have run, so its cost is not known."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+
+    def unreadable(body: bytes) -> Any:
+        raise RuntimeError("the reply could not be read")
+
+    monkeypatch.setattr(adapter, "parse", unreadable)
+    with pytest.raises(RuntimeError):
+        send(engine, live_config, made(account, entry), fake=Fake())
+    assert settled(live_db, account) == ("unknown", None, None, None)
+    assert runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})

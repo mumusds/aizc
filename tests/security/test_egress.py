@@ -1127,24 +1127,38 @@ def test_the_last_decision_keeps_to_the_call_deadline(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
-    """While another transaction holds the workspace's settings row, the last decision cannot lock it: the call ends
-    at its deadline with nothing written and a failed run, not whenever the database lets go."""
+    """While another transaction holds the workspace's settings row, the last decision cannot lock it: it gives up at
+    the call's deadline with nothing written, not whenever the database lets go. Settling the run then waits for the
+    same row with no time limit (ADR-036 point 5; writing the result back is not part of the deadline, ADR-031 point
+    3), so the call ends, refused and recorded as failed, once the row is let go."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
     to_remote = entry(live_db, account, "remote", url(remote))
+    outcome: list[str] = []
+
+    def calling() -> None:
+        with pytest.raises(Blocked) as caught:
+            send(engine, config, call(account, to_remote, text="held"), timeout=1)
+        outcome.append(caught.value.reason)
+
+    sender = threading.Thread(target=calling)
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
-        let_go = threading.Timer(4.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go = threading.Timer(6.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
         let_go.start()
         started = time.monotonic()
+        sender.start()
         try:
-            with pytest.raises(Blocked, match="timed_out"):
-                send(engine, config, call(account, to_remote, text="held"), timeout=1)
+            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")  # the settlement: the last decision has given up
             assert time.monotonic() - started < 3
+            assert remote.requests == []
+            assert runs(live_db, account)[-1] == ("running", {})
         finally:
             let_go.cancel()
+    sender.join(10)
+    assert outcome == ["timed_out"]
     assert remote.requests == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control

@@ -1,21 +1,25 @@
 """What a call sends to each role on the OpenAI-compatible interface and what it must get back (docs/12 section 2;
 ADR-036 point 9), and what a reply says of what it cost (ADR-036 point 4).
 
-A reply is read as JSON with every number that has a fraction or an exponent kept as a Decimal, so a reported cost is
-the decimal the model wrote, never a binary approximation of it; NaN and infinity are not JSON and make a reply that
-is not one. What a role must give back decides whether the call succeeded; the usage and its cost are optional and
-read apart from it, so a reply that has them but not its output still fails, and one without them still succeeds.
+A reply is read as JSON with every number kept as a Decimal, so a reported cost is the decimal the model wrote, never a
+binary approximation of it, and 4.0 is the same whole number as 4; NaN and infinity are not JSON and make a reply that
+is not one. A number no Decimal can hold (an exponent past its range) is read as not a number, so only the field it
+is in counts as missing, never the whole reply. What a role must give back decides whether the call succeeded; the
+usage and its cost are optional and read apart from it, so a reply that has them but not its output still fails, and
+one without them still succeeds.
 """
 
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, localcontext
 from typing import Any
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 EMBEDDING_DIMENSION = 1024  # D15; embedding_profiles.dimension
-MILLION = Decimal(1_000_000)  # prices are dollars per million tokens (ADR-036 point 3)
+# What PostgreSQL's numeric (ai_runs.actual_cost) holds: at most this many digits before the point and after it.
+NUMERIC_WHOLE_DIGITS, NUMERIC_FRACTION_DIGITS = 131072, 16383
+EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)  # sums and products of Decimals with no rounding
 
 
 @dataclass(frozen=True)
@@ -34,7 +38,7 @@ class Prices:
 class Usage:
     """What a reply reports of itself, each None when it does not report it (or reports something else)."""
 
-    cost: Decimal | None  # usage.cost: finite and not negative
+    cost: Decimal | None  # usage.cost: finite, not negative and held exactly by the database
     input_tokens: int | None  # usage.prompt_tokens
     output_tokens: int | None  # usage.completion_tokens; 0 for embedding and rerank, which have no output tokens
 
@@ -46,10 +50,27 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"not a JSON number: {name}")
 
 
-def parse(body: bytes) -> Any:
-    """The reply as JSON (fractions and exponents as Decimal); None if it is not JSON."""
+class _Unreadable:
+    """A JSON number no Decimal can hold: not a number to any check."""
+
+    def __repr__(self) -> str:
+        return "<unreadable number>"
+
+
+UNREADABLE = _Unreadable()
+
+
+def _decimal(literal: str) -> Decimal | _Unreadable:
     try:
-        return json.loads(body, parse_float=Decimal, parse_constant=_no_constant)
+        return Decimal(literal)  # exact: a string becomes a Decimal with no rounding
+    except ArithmeticError:  # decimal.InvalidOperation: an exponent past what a Decimal holds
+        return UNREADABLE
+
+
+def parse(body: bytes) -> Any:
+    """The reply as JSON, every number a Decimal (or UNREADABLE); None if it is not JSON."""
+    try:
+        return json.loads(body, parse_int=_decimal, parse_float=_decimal, parse_constant=_no_constant)
     except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         return None
 
@@ -62,19 +83,37 @@ def _number(value: Any) -> bool:
 
 
 def _count(value: Any) -> int | None:
-    """A token count or an index: a whole number, not negative, that a bigint column holds."""
-    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63 else None
+    """A token count or an index: a whole number (4 and 4.0 alike), not negative, that a bigint column holds."""
+    if not _number(value) or not 0 <= value < 2**63:
+        return None
+    whole = int(value)  # exact, as the value is below 2**63
+    return whole if whole == value else None
+
+
+def exact(value: Decimal) -> Decimal | None:
+    """`value` as the database's numeric holds it, to its last digit (zeros that end its fraction dropped, as they do
+    not change it); None if the numeric cannot hold it."""
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):  # NaN or infinity
+        return None
+    if value == 0:
+        return Decimal(0)
+    zeros = 0
+    while zeros < min(len(digits) - 1, -exponent) and digits[-1 - zeros] == 0:
+        zeros += 1
+    exponent += zeros
+    whole = max(0, value.adjusted() + 1)
+    if -exponent > NUMERIC_FRACTION_DIGITS or whole > NUMERIC_WHOLE_DIGITS:
+        return None
+    return Decimal((sign, digits[: len(digits) - zeros], exponent))
 
 
 def _cost(value: Any) -> Decimal | None:
-    """A reported cost: a finite number, not negative, of at most 40 digits between 10^-40 and 10^15 dollars; anything
-    else (a number the database's numeric could not hold, say) counts as not reported."""
+    """A reported cost: a finite number, not negative, that the database's numeric holds exactly; anything else
+    counts as not reported."""
     if not _number(value) or value < 0:
         return None
-    cost = Decimal(value)
-    if cost == 0:
-        return cost
-    return cost if len(cost.as_tuple().digits) <= 40 and -40 <= cost.adjusted() <= 15 else None
+    return exact(Decimal(value))
 
 
 def _first(items: Any) -> Any:
@@ -119,10 +158,12 @@ def usage(role: str, reply: Any) -> Usage:
 
 
 def priced(prices: Prices, used: Usage) -> Decimal | None:
-    """What a reply cost by its token counts at `prices`, exactly; None when either is not known."""
+    """What a reply cost by its token counts at `prices` (dollars per million tokens), exactly; None when either is
+    not known, or the database's numeric could not hold it."""
     if prices.input is None or prices.output is None or used.input_tokens is None or used.output_tokens is None:
         return None
-    return (used.input_tokens * prices.input + used.output_tokens * prices.output) / MILLION
+    with localcontext(EXACT):
+        return exact((used.input_tokens * prices.input + used.output_tokens * prices.output).scaleb(-6))
 
 
 def _strings(items: Any) -> list[str]:
