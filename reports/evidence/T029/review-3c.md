@@ -154,3 +154,24 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 测试（`3fcf789`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，332 个通过。
 
 高、中级条数：3（第 3 轮 3，第 2 轮 4）。第 4 轮没有减少；第 5 轮也不减少就停审，做收口复核。
+
+## 第 5 轮
+
+- 审核的提交：`b2d1b05...a086760`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T222118Z-r5.mTkk1c/review.json`，SHA-256 `327a4c7697c44c6859d9c62cc378b59f2913390649869b1acd9a01adaabf15de`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`ade99d9`） |
+|---|---|---|---|---|
+| R5-01 | 高 | `_host` 做完 UTS #46 映射就直接 Punycode 编码，不查标签：`model.example` 的 `o` 与 `d` 之间夹一个 U+200C（零宽不连字），`plain_http_url` 收下（IDNA 2003 编码丢掉它），`ascii_host` 得到 `xn--model-st3b.example`，浏览器拒绝这个名字。能解析、证书有效时，出口就向它发出密钥 | 成立：在本机复现（idna 3.20） | `links.ascii_host`（只有出口用）在 `_host` 之后再按 IDNA 2008 检查每个 `xn--` 标签（`idna.ulabel`：上下文规则、双向文字、码位），不合规的没有主机名，`bad_url`。表情符号的名字浏览器收、这里也拒绝：出口宁可不发。收藏链接用的 `_host` 不变。用例：夹着 U+200C 的名字，以及直接写成 `xn--model-st3b` 的名字，都是 `bad_url`、零次查询、不解密、零次发出；第 4 轮的两个合法 IDN 用例照常通过 |
+| R5-02 | 中 | 同一方（`sending` 或调用方）给出 `Authorization` 与 `authorization` 两个头时，两个都会发出，接收方自己挑一个 | 成立 | 同一方给的头按不分大小写的名字只能各出现一次，否则 `bad_header`（`_headers_ok`，两方都用）。用例：两方各自给两个，零次发出 |
+| R5-03 | 中 | 目标是 http 时，`sending` 给的 `Host` 先因“有凭据而不是 https”报 `insecure_transport`，没有按第 4 轮的约定报 `bad_header` | 成立：两条路径都没发出，只是原因不同 | `sending` 给的头先查是否合规，再查 https。用例：http 上 `sending` 给 `Host`，`bad_header`，零次发出 |
+
+跟进意见（`review-3c.md` 说已经记进 README 的两项后续事项，目标提交的 README 里还没有）：README 的本小片一节在开 PR 之前写，两项一并写进去。
+
+
+变异（`spec6.json`，3 个，在 `ade99d9` 上跑）全部被抓到：不查 `xn--` 标签；同一方的同名头放过；先判 https 再查头。日志 `reports/runtime/t029-3c-mutants/batch6/mutants.log`，SHA-256 `90e1fdf20cf828aa71bd1cace6bb650d0b680efd245264e8150ae48ff712d512`。
+
+测试（`ade99d9`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，337 个通过。
+
+第 5 轮的高、中级条数是 3，第 4 轮 3，第 3 轮 3：连续两轮没有减少，按审核规则停审，修完第 5 轮以后对修复差异做收口复核。
