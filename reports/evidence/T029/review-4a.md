@@ -56,3 +56,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片新增一个带费用�
 修复在 `8e95af6`。`tests/security/test_ai_probe_api.py` 28 个通过；第 1 轮同一条命令退出码 0，954 个通过（日志 `reports/runtime/t029-4a-mutants/regress-r2.log`，SHA-256 `4690bc6459cb7b0b6d595f135cef326ef301133eac4963e46c2481081a87cc0d`；跑的是 `6113b8e` 加上随后提交为 `8e95af6` 的改动）；ruff 与 mypy 退出码 0。
 
 变异（`spec5.json`，6 个，在 `8e95af6` 上跑）全部被抓到：testAIProvider 或 getAISettings 一方仍按双精度取指纹、一方把 JSON null 当成文本、指纹不含输入价、两方都按双精度（原来的缺陷）。日志 `batch5/mutants.log`（SHA-256 `8b25dd59885a4ac822ca2015c39c157bcd1945c0318dede5d59d21e6787a8fd0`）。
+
+## 第 3 轮
+
+审核 `b2d1b05..f3a0642`，合同 `contract-3.txt`。结果 `reports/runtime/codex-review-20261204T234346Z-r3.GuYF87/review.json`（SHA-256 `335d7aa31a62a01a82c7f93ad55f65aafb9054508030e0df6193a35bfb221552`）：0 高 1 中。
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R3-01 | 中 | 第 2 轮改为对价格的 JSON 文本取指纹之后，同一金额的不同写法（`1.50` 与 `1.5`）是不同的 version：设置接口每次保存都按 `json.dumps` 重写价格，只改条目名称也会让确认框里的 version 变成 409；出口按 Decimal 比较价格，把两者当作同价 | 成立：这是第 2 轮修复带来的回归 | `version` 对每个已存的数字取精确金额的规范写法（`Decimal` 在不舍入的上下文里 `normalize`：去掉小数末尾的零，保留全部有效数字），其他 JSON 值仍取文本。新用例：绕过设置接口存 `1.50` 与 `1e2`，只改名保存后库里是 `1.5` 与 `100.0`，version 不变，原来的确认照常入队；第 2 轮的用例把差别放到第 29 位有效数字之后，同时排除双精度与 Decimal 默认 28 位精度两种舍入 |
+
+修复在 `c53f967`。`tests/security/test_ai_probe_api.py` 29 个通过；同一条回归命令退出码 0，955 个通过（日志 `reports/runtime/t029-4a-mutants/regress-r3.log`，SHA-256 `d07b4f81612f3fa5907b9fdc371b880833b784cf1f7d67950546afe822517a99`；跑的是 `f3a0642` 加上随后提交为 `c53f967` 的改动）；ruff 与 mypy 退出码 0。
+
+变异（`spec6.json`，4 个，在 `c53f967` 上跑）抓到 3 个：不规范化、按 28 位精度规范化、按双精度取指纹。没抓到的是“非数字的价格当作没有价格”：这在接口上看不出来。`AIProvider.input_price` 是 StrictFloat，存着非数字价格的工作区 getAISettings 给不出这个条目，使用者拿不到它的 version；remote 条目的这种价格在比较 version 之前就按价格未知 422。所以保留“取文本”（任何改动都是新 version），不另加用例。日志 `batch6/mutants.log`（SHA-256 `2b8ecac34d6a924bbe67934b451a052d754293c4ffc118d1808fe830f76f7687`）。
+
+收敛：第 1 轮 5 个（两次合并），第 2 轮 2 个，第 3 轮 1 个，在减少。
