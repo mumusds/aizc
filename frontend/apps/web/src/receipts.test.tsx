@@ -17,6 +17,7 @@ import {
   type IngestionItem,
   type IngestionStatus,
   POLL_FOR_MS,
+  POLL_LATER_MS,
   SAVE_WAIT_MS,
 } from './ingest.ts';
 import { readFileSync } from 'node:fs';
@@ -1755,11 +1756,35 @@ test('a retry whose answer is lost reads the save again: queued, it is followed;
   await page.wait(0);
   await act(async () => page.button(zh['error.retry'])?.click());
   await settle();
+  assert.equal(page.retries(), 1);
+  assert.equal(page.button(zh['error.retry']), null, 'while the retry is asked, no retry');
+  assert.equal(page.button(zh['receipt.restore']), null, 'nor the bar: the job may be queued again');
   await page.wait(SAVE_WAIT_MS); // given up
   await page.wait(0);
   assert.deepEqual(metas(page), [zh['state.processing.queued']], 'the job was queued after all');
   await page.wait(1000);
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a failed save whose job is queued again (a retry from another page) has no remedy: it is followed to its end', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]),
+      status('completed', made()),
+    ],
+    jobs: [job({ state: 'queued', error_code: null })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job (queued)
+  assert.equal(page.jobGets.length, 1);
+  assert.deepEqual(metas(page), [FAILED, FAILED], 'neither a retry nor the bar while the job runs again');
+  await page.wait(POLL_LATER_MS);
+  assert.deepEqual(metas(page), [zh['state.processing.queued']], 'read again: processing');
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+  assert.equal(page.retries(), 0);
 });
 
 test('a retry refused (409) or failed reads the job again: what it says now decides the remedy', async (t) => {
