@@ -87,14 +87,17 @@ const answeredYes = (failure: unknown) =>
   failure instanceof ApiFailure && failure.status >= 200 && failure.status < 300;
 
 /**
- * A listing as listTokens gives it, with what this page did while it was on its way: tokens made since (kept, after the
- * listing's) and revocations (a revoked token stays revoked). Neither is undone by an older listing.
+ * A listing as listTokens gives it, with what this page did while it was on its way (`recent`): tokens made since
+ * (kept, after the listing's) and revocations (a revoked token stays revoked), which it may not show yet. Anything
+ * else the page had is the listing's to say: an older row it lacks is gone.
  */
-function merged(items: Token[], list: Token[] | null): Token[] {
+function merged(items: Token[], list: Token[] | null, recent: (id: string) => boolean): Token[] {
   const seen = new Map((list ?? []).map((each) => [each.id, each]));
-  const listed = items.map((each) => (seen.get(each.id)?.revoked ? { ...each, revoked: true } : each));
+  const listed = items.map((each) =>
+    recent(each.id) && seen.get(each.id)?.revoked ? { ...each, revoked: true } : each,
+  );
   const ids = new Set(items.map((each) => each.id));
-  return [...listed, ...(list ?? []).filter((each) => !ids.has(each.id))];
+  return [...listed, ...(list ?? []).filter((each) => !ids.has(each.id) && recent(each.id))];
 }
 
 /** The time now, worked out again every TICK_MS and as soon as the page is shown again. */
@@ -152,19 +155,26 @@ export function AccessTokens() {
   const opening = useRef(0);
   const gone = useRef(new Set<string>()); // devices signed out from here: an older listing does not bring them back
   const asked = useRef({ tokens: 0, devices: 0 }); // the latest listing asked for: an earlier one answered later is old
-  const read = <T,>(list: 'tokens' | 'devices', path: string, keep: (items: T[]) => void) => {
+  // Token id → the latest token listing asked for when this page made or revoked it: a listing asked for before then
+  // may not show it yet.
+  const touched = useRef(new Map<string, number>());
+  const touch = (id: string) => touched.current.set(id, asked.current.tokens);
+  const read = <T,>(list: 'tokens' | 'devices', path: string, keep: (items: T[], mine: number) => void) => {
     const closed = shown.current.signal;
     const mine = ++asked.current[list];
     return waited((signal) => call<{ items: T[] }>('GET', path, undefined, { signal }), closed).then(
       (answer) => {
-        if (mine === asked.current[list]) keep(answer.items);
+        if (mine === asked.current[list]) keep(answer.items, mine);
       },
       (failure: unknown) => {
         if (!closed.aborted) failed(failure);
       },
     );
   };
-  const readTokens = () => read<Token>('tokens', '/tokens', (items) => setTokens((list) => merged(items, list)));
+  const readTokens = () =>
+    read<Token>('tokens', '/tokens', (items, mine) =>
+      setTokens((list) => merged(items, list, (id) => (touched.current.get(id) ?? -1) >= mine)),
+    );
   const readDevices = () =>
     read<Device>('devices', '/auth/sessions', (items) =>
       setDevices(items.filter((each) => !gone.current.has(each.id))),
@@ -221,9 +231,10 @@ export function AccessTokens() {
     start(`token ${token.id}`);
     try {
       await done(`/tokens/${token.id}`);
-      answered('tokens', started, () =>
-        setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list),
-      );
+      answered('tokens', started, () => {
+        touch(token.id);
+        setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list);
+      });
     } catch (failure) {
       failed(failure);
       if (doubtful(failure)) answered('tokens', started, () => void readTokens());
@@ -357,6 +368,7 @@ export function AccessTokens() {
           opening={() => opening.current}
           onCreated={(made, token, started) =>
             answered('tokens', started, () => {
+              touch(made.id);
               setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
               setSecret(token);
             })

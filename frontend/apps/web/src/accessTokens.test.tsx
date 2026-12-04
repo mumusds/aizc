@@ -186,6 +186,7 @@ test('the section lists the tokens, revoked and expired ones too, and the signed
     // expired by this device's clock, which may run ahead of the server's: it can still be revoked
     ['cli', 'resource:read', date.format(Date.parse(EXPIRED.expires_at)), zh['settings.tokens.expired'] + REVOKE_TEXT],
   ]);
+  assert.equal(rows(0)[2]?.querySelector('button')?.disabled, false, 'an expired token can still be revoked');
   const words = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' });
   assert.deepEqual(rows(1).map(cells), [
     [`Firefox · Linux${zh['settings.devices.current']}`, words.format(-30, 'minute'), ''],
@@ -458,6 +459,35 @@ test('a listing that comes after a token was made keeps that token, once, and it
   assert.equal(cells(rows(0)[1])[3], zh['settings.tokens.revoked']);
 });
 
+test('a token a listing already shows when its creation is answered is listed once', async () => {
+  const made = { ...ACTIVE, id: '00000000-0000-4000-8000-00000000000d', name: 'agent', expires_at: at(90 * DAY) };
+  let listed = () => {};
+  let answered = () => {};
+  server({
+    // read after the token was made, answered before its creation was
+    'GET /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        listed = () => done(json(200, { items: [ACTIVE, made] }));
+      }),
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+    'POST /api/v1/tokens': () =>
+      new Promise<Response>((done) => {
+        answered = () => done(json(201, { token: 'zct_new', info: made }));
+      }),
+  });
+  await open();
+  await make('agent');
+  listed();
+  await settle();
+  answered();
+  await settle();
+  await click(button(zh['settings.tokens.saved']));
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['mcp', 'agent'],
+  );
+});
+
 test('expiry and how long ago are worked out again while the section is open, and at once when it is shown again', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
   const soon = { ...ACTIVE, expires_at: at(10_000) };
@@ -716,9 +746,12 @@ test('leaving the page closes the secret, and answers to what was sent before ar
   await open();
   await make('first');
   assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_first');
-  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
-  assert.ok(dialog() === null, 'gone as the page is left: the back-forward cache keeps the page as it is');
-  assert.ok(!document.body.textContent?.includes('zct_first'));
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true }));
+    // at once, before pagehide is over: the back-forward cache keeps the page as it is then
+    assert.ok(dialog() === null, 'gone as the page is left');
+    assert.ok(!document.body.textContent?.includes('zct_first'));
+  });
   await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
   await settle();
   assert.equal(asked.filter((each) => each.call === 'GET /api/v1/tokens').length, 2, 'read again once back');
@@ -732,6 +765,49 @@ test('leaving the page closes the secret, and answers to what was sent before ar
     rows(0).map((row) => cells(row)[0]),
     ['first', 'later'],
   );
+});
+
+test('back from the back-forward cache, the token list is the listing read then: rows it lacks are gone', async () => {
+  const theirs = { ...ACTIVE, id: '00000000-0000-4000-8000-00000000000f', name: 'another account' };
+  server({
+    'GET /api/v1/tokens': [() => json(200, { items: [ACTIVE] }), () => json(200, { items: [theirs] })],
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+  });
+  await open();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await settle();
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['another account'],
+  );
+});
+
+test('a listing asked before a revocation and answered after it keeps the token revoked', async () => {
+  let release = () => {};
+  const asked = server({
+    ...listing([ACTIVE]),
+    'GET /api/v1/tokens': [
+      () => json(200, { items: [ACTIVE] }),
+      () =>
+        new Promise<Response>((done) => {
+          release = () => done(json(200, { items: [ACTIVE] })); // read before the revocation
+        }),
+    ],
+    'POST /api/v1/tokens': () => {
+      throw new TypeError('the network is down'); // no answer: the listing is read again
+    },
+    [`DELETE /api/v1/tokens/${TOKEN.id}`]: () => json(200, { ok: true }),
+  });
+  await open();
+  await make('maybe');
+  await click(button(zh['common.cancel']));
+  assert.equal(asked.filter((each) => each.call === 'GET /api/v1/tokens').length, 2, 'read again, not answered yet');
+  await click(button(zh['settings.tokens.revoke']));
+  await click(dialog()?.querySelector('.btn--danger'));
+  release();
+  await settle();
+  assert.equal(cells(rows(0)[0])[3], zh['settings.tokens.revoked']);
 });
 
 test('a device listing asked before another is not taken when it comes after it', async () => {
