@@ -21,9 +21,8 @@ test.afterEach(async ({ page }) => {
   await page.goto('about:blank');
 });
 
-// Seen, not only laid out: not hidden by visibility, nor transparent (an ancestor's opacity counts too), which
-// Playwright's own visibility does not look at; each option under both its names, as the three engines took them up at
-// different times.
+// Not hidden by visibility, nor transparent (an ancestor's opacity counts too), which Playwright's own visibility does
+// not look at; each option under both its names, as the three engines took them up at different times.
 const SEEN: CheckVisibilityOptions = {
   opacityProperty: true,
   checkOpacity: true,
@@ -31,15 +30,27 @@ const SEEN: CheckVisibilityOptions = {
   checkVisibilityCSS: true,
 };
 
-/** The text of each of `elements` that one can see (SEEN), in order. */
-function seen(elements: Locator): Promise<string[]> {
+/**
+ * Each of `elements`, in order: whether one sees it and its text. Seen is what Playwright counts as visible (a box with
+ * an area, a shrunk one not; not hidden by visibility) and also not transparent (SEEN).
+ */
+function looks(elements: Locator): Promise<{ seen: boolean; text: string }[]> {
   return elements.evaluateAll(
     (all, options) =>
-      all
-        .filter((element) => element.checkVisibility(options))
-        .map((element) => (element as HTMLElement).innerText.trim()),
+      all.map((element) => {
+        const box = element.getBoundingClientRect();
+        return {
+          seen: box.width > 0 && box.height > 0 && element.checkVisibility(options),
+          text: (element as HTMLElement).innerText.trim(),
+        };
+      }),
     SEEN,
   );
+}
+
+/** The text of each of `elements` that one sees (looks), in order. */
+async function seen(elements: Locator): Promise<string[]> {
+  return (await looks(elements)).filter((one) => one.seen).map((one) => one.text);
 }
 
 /**
@@ -106,18 +117,11 @@ async function makeToken(page: Page, name: string, scopes: string[], secrets: st
   await form.getByRole('button', { name: zh('settings.tokens.submit') }).click();
   const made = page.getByRole('dialog', { name: zh('settings.tokens.created') });
   await expect(made.getByText(zh('settings.tokens.shown_once'))).toBeVisible();
-  // Read in the page and checked by count and visibility alone: no locator's account of the element (a strict-mode
-  // error lists what it found) can carry the secret into the log.
-  const found = await page.evaluate(
-    (options) =>
-      [...document.querySelectorAll<HTMLElement>('[role="dialog"] code.token')].map((code) => ({
-        visible: code.checkVisibility(options), // seen (SEEN), not only laid out
-        text: code.innerText.trim(),
-      })),
-    SEEN,
-  );
+  // Read in the page and checked by count and whether each is seen alone: no locator's account of the element (a
+  // strict-mode error lists what it found) can carry the secret into the log.
+  const found = await looks(page.locator('[role="dialog"] code.token'));
   expect(
-    found.map((code) => code.visible),
+    found.map((code) => code.seen),
     'one secret, shown',
   ).toEqual([true]);
   const secret = found[0]?.text ?? '';
