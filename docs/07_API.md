@@ -31,7 +31,7 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。
 
-`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源，只回退本次存入新建、没有其他来源指向的产物（M1 里没有已提交的，ADR-040）。
+`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源，只回退本次存入新建、没有其他来源指向、使用者也没有动过的产物，而且调用方要有 `resource:delete`（M1 里没有已提交的，ADR-040）。
 
 ## 3. 文件上传与媒体
 
