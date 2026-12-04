@@ -4,9 +4,9 @@
 - **依据**：ADR-039（生成的文章在 M1 怎么存、引用资源的归属、关系与 AI 策略），docs/07 第 2 节，docs/32 第 5 节，ADR-037（回执的标题与类型）。
 - **分片**：
   1. 接口与 worker（本片，分支 `agent/t015-api`，叠在 T011 的 `agent/t011-identity` 上，并入了 ADR-039 的 `agent/t015-adr`）；
-  2. 设置页“访问令牌”分区（令牌与已登录设备），用 ADR-039 的 31 个文案键；
+  2. 设置页“访问令牌”分区（令牌与已登录设备），用 ADR-039 的 31 个文案键（分支 `agent/t015-settings`）；
   3. 端到端。
-- **审核记录**：`reports/evidence/T015/review-api.md`。
+- **审核记录**：第 1 片 `reports/evidence/T015/review-api.md`，第 2 片 `reports/evidence/T015/review-ui.md`。
 
 ## 第 1 片做了什么
 
@@ -46,9 +46,47 @@
 | 合同测试覆盖 examples.json 的相关样例 | `tests/unit/test_generated_request.py`（每个带 `generated_content` 的样例按它说的收下或拒绝，拒绝时字段逐一核对；G2）；`test_each_refused_generated_example_is_refused_and_leaves_nothing`、`test_a_generated_example_with_every_allowed_field_is_saved`（G6） |
 | R015 的接口都已提供 | `tests/contract/test_auth_contract.py` 的 `SERVED` 加上 R015 |
 
+## 第 2 片做了什么
+
+分支 `agent/t015-settings`，从第 1 片的证据提交 `ef68310` 拉出。设计依据 `w18-settings`，文案用 ADR-039 的键。
+
+- **设置页的分区导航**（`Settings.tsx`、`Root.tsx`）：`/settings` 是偏好，`/settings/tokens` 是访问令牌，两者用地址互相到达。
+- **令牌**（`AccessTokens.tsx`）：
+  - 列出 `listTokens` 给的全部令牌，已吊销与已过期的也列：名称、权限范围（原样）、按界面语言写的到期日、状态。
+  - 创建（`createToken`）：名称（按码点最多 100 个，一个表情算一个）、权限范围（初始勾三项，与原型相同）、30、90 或 365 天。明文只显示一次：复制后关掉；剪贴板被拒时对话框里提示 `common.clipboard_blocked`，明文留着。
+  - 吊销（`revokeToken`）要先确认；按本机时钟已过期的令牌仍可吊销，以服务器为准。
+- **已登录设备**：`listSessions` 给的设备，本设备有标记，其他设备可以下线（`revokeSession`）；“最近使用”写成相对时间。
+- **请求的结果不确定时**（审核记录“已知边界”第 5、8 至 11 条）：
+  - 每个请求最多等 30 秒。收到过 2xx 按完成处理；没有回答或 404 时重读列表。
+  - 201 已到、明文丢失时，表单关掉、重读列表，令牌可以吊销重建；完全没有回答时表单留着，也重读列表。
+  - 明文只由发出请求、仍然打开的那个分区显示；离页（pagehide）立即关掉明文，从往返缓存回来时重读两个列表。
+  - 只用最后一次发出的列表；列表就是服务器的说法，只有本页在列表发出之后建成或吊销的令牌才保留本地的行或“已吊销”。
+- **“已过期”与“多久以前”**每 15 秒、页面重新可见时重新计算。
+- **触屏**：粗指针下权限勾选行 48px。
+- `api()` 与 `useApi` 接受 `DELETE`。
+
+## 第 2 片的验收对照
+
+用例都在 `frontend/apps/web/src/accessTokens.test.tsx`（jsdom，门禁 G1），触屏一例在 `touch.test.ts`。
+
+| 要求 | 用例 |
+|---|---|
+| 列出令牌（含已吊销、已过期）与已登录设备 | `the section lists the tokens, revoked and expired ones too, and the signed-in devices`、`no token yet says so; a list that cannot be read is a notice`、`dates and times follow the interface language` |
+| 创建令牌，选权限范围，明文只显示一次 | `a token is made with a name, its scopes and how long it is valid, and its secret is shown once`（权限范围与 `contracts/openapi.json` 的枚举核对）、`copying the secret closes it; where the clipboard is refused, the dialog says so and the secret stays`、`a name is up to 100 characters as the contract counts them: an emoji is one` |
+| 创建失败与结果不确定 | `a token that cannot be made says so in the dialog, which stays with what was filled in`、`a token made whose secret never came closes the form and is listed again, to be revoked`、`a creation that got no answer at all keeps the form, and the listing is read again in case it was made`、`a creation given up after its wait keeps the form when no answer came, and closes it when a yes came` |
+| 撤销令牌 | `a token is revoked only once confirmed, and then shows as revoked`、`a revocation that fails leaves the token as it was and says so`、`a revocation or sign-out whose yes lost its body is done`、`a revocation or sign-out answered 404 has the list read again`、`a revocation or sign-out with no whole answer within its wait: a yes is done, none has the list read again` |
+| 撤销已登录的设备 | `another device is signed out from here; this one has no such button`、`two rows are signed out each in its own time: each button waits for its own answer`、`a device listing that comes after another device was signed out does not bring that one back`、`a device listing asked before another is not taken when it comes after it` |
+| 列表与本页操作的先后 | `a listing that comes after a token was made keeps that token, once, and it can be revoked`、`a token a listing already shows when its creation is answered is listed once`、`a token a listing already shows revoked when its creation is answered stays revoked`、`a listing asked before a revocation and answered after it keeps the token revoked`、`a listing with no answer within its wait is given up and says so` |
+| 明文不给错的人看 | `a token made after its section closed is not shown, there or later: it is listed, to be revoked`、`answers that come after their section closed and another opened have the open one read its lists again`、`leaving the page closes the secret, and answers to what was sent before are not shown when it comes back`、`back from the back-forward cache, the token list is the listing read then: rows it lacks are gone` |
+| 时间随时重新计算 | `expiry and how long ago are worked out again while the section is open, and at once when it is shown again` |
+| 分区导航 | `the settings sections are reached from each other by their addresses` |
+| 触屏目标 | `touch.test.ts` 的权限勾选行（粗指针下不小于 44px） |
+
+撤销后用它的请求得到 401 的接口在 T025；端到端在第 3 片。
+
 ## 验证
 
-各项最后一次的运行见 `review-api.md`；门禁（G0 至 G6）与规格校验在开 PR 前对最终提交再跑一次，结果写在 PR 里。
+各项最后一次的运行见 `review-api.md` 与 `review-ui.md`；门禁（G0 至 G6）与规格校验在开 PR 前对最终提交再跑一次，结果写在 PR 里。
 
 ## 已知边界与后续
 
@@ -58,3 +96,4 @@
 - **capture_method**：沿用 T001 的映射，ADR-039 没有为生成内容另定，只用于统计。
 - **没有不认识生成内容的已发布 worker**：T001 与 T015 都没有发布过，第一个发布同时带两者；前提是 T015 在任何发布之前合并（与 T011 相同）。
 - **排队期间轮询要解出载荷**：PostgreSQL 取 jsonb 的任何一部分都要整份解出；全部建成以后不再读。不读需要另存一列，属于合同改动。
+- **第 2 片的已知边界**：见 `review-ui.md` 的十一条。跨标签页退出没有任务负责，记入 `tasks/IDEAS.md`。
