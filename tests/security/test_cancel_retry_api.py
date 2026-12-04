@@ -14,6 +14,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 from sqlalchemy import text as sql
 from test_ingestions_api import PATH, Saver
 
@@ -51,22 +52,44 @@ def run_jobs(engine: Any) -> Callable[[], None]:
     return run
 
 
-def cancel(saver: Saver, ingestion_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
-    response = saver.page.post(f"{PATH}/{ingestion_id}/cancel", headers=headers or writes(saver.csrf))
-    saver.contract.check("cancelIngestion", response)
+def id_schema(contract: Contract, operation_id: str) -> dict[str, Any]:
+    """The operation's one path parameter, as the contract declares it; nothing else is asked of the request (no other
+    required parameter, no body)."""
+    _, _, op = contract.operations[operation_id]
+    parameters = op.get("parameters", [])
+    assert {(p["in"], p["name"]) for p in parameters if p.get("required")} == {("path", "id")}, parameters
+    assert not op.get("requestBody", {}).get("required", False)
+    (schema,) = [p["schema"] for p in parameters if (p["in"], p["name"]) == ("path", "id")]
+    return dict(schema)
+
+
+def call(
+    saver: Saver, operation_id: str, ident: str, headers: dict[str, str] | None = None, *, valid: bool = True
+) -> httpx.Response:
+    """The operation at the contract's own method and path, its request checked against the contract (the id in its
+    format) unless `valid` is False, its answer always."""
+    method, path, _ = saver.contract.operations[operation_id]
+    checker = Draft202012Validator(id_schema(saver.contract, operation_id), format_checker=FormatChecker())
+    assert checker.is_valid(ident) == valid, ident
+    if headers is None and method != "get":
+        headers = writes(saver.csrf)
+    response = saver.page.request(method.upper(), path.replace("{id}", ident), headers=headers)
+    saver.contract.check(operation_id, response)
     return response
+
+
+def cancel(saver: Saver, ingestion_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
+    return call(saver, "cancelIngestion", ingestion_id, headers)
 
 
 def retry(saver: Saver, job_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
-    response = saver.page.post(f"{JOBS}/{job_id}/retry", headers=headers or writes(saver.csrf))
-    saver.contract.check("retryJob", response)
-    return response
+    return call(saver, "retryJob", job_id, headers)
 
 
 def job(saver: Saver, job_id: str) -> dict[str, Any]:
-    response = saver.page.get(f"{JOBS}/{job_id}")
+    response = call(saver, "getJob", job_id)
     assert response.status_code == 200, response.text
-    found: dict[str, Any] = saver.contract.check("getJob", response)
+    found: dict[str, Any] = response.json()
     return found
 
 
@@ -313,6 +336,32 @@ def test_a_failed_save_retried_can_be_cancelled_before_the_worker_takes_it(
     assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")  # cancelled: not failed
 
 
+@pytest.mark.parametrize(
+    ("state", "after"),
+    [
+        ("queued", "cancelled"),
+        ("retry_wait", "cancelled"),
+        ("running", "cancelled"),
+        ("blocked", "cancelled"),
+        ("succeeded", "succeeded"),
+        ("failed", "failed"),
+        ("cancelled", "cancelled"),
+    ],
+)
+def test_a_cancel_ends_each_job_of_the_save_not_yet_ended_and_leaves_the_others(
+    saver: Saver, state: str, after: str
+) -> None:
+    """Every job of the save still to run (queued, waiting to retry, running, blocked) is cancelled with its lease
+    cleared, so no worker takes it again; one already ended keeps its state."""
+    receipt = saver.save(REPO)
+    other = another_job(saver, receipt["ingestion_id"], state)
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    rows = saver.rows("SELECT state, lease_token, lease_expires_at FROM jobs WHERE id = %s", other)
+    assert rows == [(after, None, None)]
+    assert job(saver, str(other))["state"] == after
+    assert job(saver, receipt["job_id"])["state"] == "cancelled"
+
+
 @pytest.mark.parametrize("ended", ["completed", "failed"])
 def test_another_job_of_an_ended_save_does_not_make_it_cancellable(
     saver: Saver, run_jobs: Callable[[], None], engine: Any, ended: str
@@ -365,11 +414,13 @@ def test_a_cancel_keeps_each_item_s_result_already_committed(saver: Saver) -> No
 def another_job(saver: Saver, ingestion_id: str, state: str = "queued") -> uuid.UUID:
     """Another job of the save, of a type no handler here takes: no worker of another test runs it."""
     other = uuid.uuid4()
+    running = state == "running"  # a running job holds a lease
     with saver.db.admin() as su:
         su.execute(
-            "INSERT INTO jobs(id, workspace_id, ingestion_id, type, payload, dedupe_key, state)"
-            " VALUES (%s, %s, %s, 'usage_rollup', '{}', %s, %s)",
-            (other, saver.account.workspace_id, ingestion_id, f"another:{other}", state),
+            "INSERT INTO jobs(id, workspace_id, ingestion_id, type, payload, dedupe_key, state, attempt,"
+            " lease_token, lease_expires_at) VALUES (%s, %s, %s, 'usage_rollup', '{}', %s, %s, 1,"
+            " CASE WHEN %s THEN gen_random_uuid() END, CASE WHEN %s THEN now() + interval '5 minutes' END)",
+            (other, saver.account.workspace_id, ingestion_id, f"another:{other}", state, running, running),
         )
     return other
 
@@ -685,17 +736,10 @@ def test_another_workspace_s_save_and_job_are_not_found(
     ],
 )
 def test_an_id_in_the_path_is_a_hyphenated_uuid(saver: Saver, operation: str, value: str) -> None:
-    """The path's id is the contract's (format uuid, hyphenated): anything else is refused 422 before any lookup; a
-    hyphenated one in capitals is a uuid, here of nothing (404)."""
-    send = {
-        "cancelIngestion": lambda ident: saver.page.post(f"{PATH}/{ident}/cancel", headers=writes(saver.csrf)),
-        "retryJob": lambda ident: saver.page.post(f"{JOBS}/{ident}/retry", headers=writes(saver.csrf)),
-        "getJob": lambda ident: saver.page.get(f"{JOBS}/{ident}"),
-    }[operation]
-    refused = send(value)
-    assert code(refused) == (422, "invalid_request")
-    saver.contract.check(operation, refused)
-    assert code(send("01234567-89AB-CDEF-0123-456789ABCDEF")) == (404, "not_found")
+    """The path's id is the contract's (format uuid, hyphenated): what its schema refuses the server refuses too, 422
+    before any lookup; a hyphenated one in capitals is a uuid, here of nothing (404)."""
+    assert code(call(saver, operation, value, valid=False)) == (422, "invalid_request")
+    assert code(call(saver, operation, "01234567-89AB-CDEF-0123-456789ABCDEF")) == (404, "not_found")
 
 
 def test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read(
