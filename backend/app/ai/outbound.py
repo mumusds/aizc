@@ -340,11 +340,16 @@ def _read_capped(response: http.client.HTTPResponse) -> bytes:
     return bytes(data)
 
 
+def host_listed(config: AppConfig, target: Target) -> bool:
+    """Whether a host target equals, in address, adapter, role and model name, a model the instance runs now."""
+    key = (target.base_url, target.provider_type, target.role, target.model_name)
+    return key in {(m.base_url, m.provider_type, m.role, m.model_name) for m in config.host_models}
+
+
 def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, str]:
     """Scheme, host name, port and request path, refusing what the target may not use."""
     if target.location == "host":
-        key = (target.base_url, target.provider_type, target.role, target.model_name)
-        if key not in {(m.base_url, m.provider_type, m.role, m.model_name) for m in config.host_models}:
+        if not host_listed(config, target):
             raise Refused("host_model_not_configured")
     elif target.location != "remote":
         raise Refused("not_a_direct_target")

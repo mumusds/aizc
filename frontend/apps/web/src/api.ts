@@ -24,7 +24,7 @@ export const rememberCsrfToken = (token: string) => {
  * answers (createIngestion's 202): any other 2xx fails as `unexpected_status`.
  */
 export async function api<T>(
-  method: 'GET' | 'POST' | 'PUT',
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
   signal?: AbortSignal,

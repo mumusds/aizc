@@ -148,6 +148,10 @@
     min-width: var(--s-7);
     min-height: var(--s-7);
   }
+  /* A scope's whole row is its checkbox's target (createToken's dialog). */
+  .checks label {
+    min-height: var(--s-7);
+  }
 }
 @media (max-width: 1100px) {
   .auth {
@@ -260,4 +264,84 @@
     text-align: left;
     white-space: normal;
   }
+}
+
+/* Settings → Access tokens (T015): tables in panels, as the prototype's tbl() and panel() */
+.panel__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border-bottom: 1px solid var(--line);
+}
+.panel__bar > h2 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: 650;
+}
+.panel__foot {
+  margin: 0;
+  padding: var(--s-2) var(--s-4);
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.table-wrap {
+  overflow-x: auto;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+}
+.table th {
+  padding: var(--s-2) var(--s-3);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  text-align: start;
+  white-space: nowrap;
+}
+.table td {
+  padding: var(--s-2) var(--s-3);
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.table tr:last-child td {
+  border-bottom: 0;
+}
+.table__end {
+  text-align: end;
+}
+.muted {
+  color: var(--text-2);
+}
+.scope {
+  font-family: var(--font-mono);
+}
+.checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-1) var(--s-3);
+  font-size: var(--fs-sm);
+}
+.checks label {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.token {
+  display: block;
+  padding: var(--s-2) var(--s-3);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-control);
+  background: var(--bg-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
 }

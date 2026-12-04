@@ -4,6 +4,7 @@ only from the instance configuration, routing rules, the entry list replaced as 
 import json
 import math
 import secrets
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -1135,6 +1136,40 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
     assert (body["daily_spent"], body["daily_spent_unknown"]) == (0.0325, True)
     stranger, _ = signed_in(ai_app, other)
     assert (stranger.get(AI).json()["daily_spent"], stranger.get(AI).json()["daily_spent_unknown"]) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("costs", "shown"),
+    [
+        (["0.0125", "0.02"], 0.0325),  # the nearest double
+        (["2e-324"], 5e-324),  # nearest to 0, but more than nothing was spent: the least double above 0
+        (["2e-324", "2e-324"], 5e-324),
+        (["1.7976931348623157e308"], sys.float_info.max),
+        (["1.7976931348623157e308", "1.7976931348623157e308"], sys.float_info.max),  # past the largest double
+        (["1e131071"], sys.float_info.max),
+        (["9e131071", "9e131071"], sys.float_info.max),  # each held by numeric, their sum not: each counts at most that
+    ],
+)
+def test_today_s_spend_is_always_a_finite_amount(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract,
+    costs: list[str], shown: float,
+) -> None:  # fmt: skip
+    """ADR-030 point 1: the API's amounts are JSON numbers read as doubles. The runs keep their exact costs; the day's
+    sum is shown as its nearest double, except that an amount spent is never shown as nothing and one past the
+    largest double is shown as that, so the response is always a finite, non-negative number."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    with live_db.admin() as su:
+        for cost in costs:
+            su.execute(
+                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                " model_version, state, reserved_cost, actual_cost) VALUES (%s, %s, 'probe', %s, 'v1', 'v1',"
+                " 'succeeded', 0, %s)",
+                (account.workspace_id, entry["id"], "0" * 64, cost),
+            )
+    body = contract.check("getAISettings", page.get(AI))
+    assert (body["daily_spent"], body["daily_spent_unknown"]) == (shown, False)
 
 
 def test_an_entry_written_without_an_id_is_matched_with_its_prices_too(
