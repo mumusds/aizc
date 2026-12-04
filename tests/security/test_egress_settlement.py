@@ -224,10 +224,10 @@ class Probing(Fake):
         self._probe("receive")
         return super().receive(*args)
 
-    def take(self, request: Any) -> Any:
+    def take(self, request: Any, end: float) -> Any:
         self._probe("take")
         self.taken_in.append(threading.current_thread())
-        return super().take(request)
+        return super().take(request, end)
 
     def answer(self, request: Any) -> Any:
         self._probe("answer")
@@ -342,6 +342,46 @@ def test_a_fake_still_receiving_the_request_at_the_deadline_lets_the_locks_go_an
     assert blocked_taker.calls == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
     assert settled(live_db, account) == ("failed", Decimal(0), None, None)
+
+
+def test_a_fake_whose_own_lock_is_held_past_the_deadline_takes_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """Taking the request waits for the fake's own lock (another call to it, or a test registering a reply, holds it)
+    until the deadline only: the call ends then (timed_out), the last decision's locks go with it, and once the fake's
+    lock is let go nothing is taken. Nothing was written, so the run failed and costs 0."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake = Fake()
+    held, let_go = threading.Event(), threading.Event()
+
+    def holding() -> None:
+        with fake._lock:
+            held.set()
+            let_go.wait(10)
+
+    holder = threading.Thread(target=holding)
+    holder.start()
+    assert held.wait(5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(Blocked, match="timed_out"):
+            send(engine, live_config, made(account, entry), timeout=1, fake=fake)
+        assert time.monotonic() - started < 3
+        with psycopg.connect(live_db.admin_url) as other:  # the locks were let go while the fake's is still held
+            other.execute(
+                "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,)
+            )
+    finally:
+        let_go.set()
+        holder.join(5)
+    assert fake.calls == []
+    assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
+    assert settled(live_db, account) == ("failed", Decimal(0), None, None)
+    send(engine, live_config, made(account, entry), fake=fake)  # positive control: the lock free
+    assert fake.calls == [(entry, "summarize")]
 
 
 @pytest.mark.parametrize(

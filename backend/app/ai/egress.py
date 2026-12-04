@@ -493,7 +493,7 @@ def _fake_hop(
             end,
             written=False,
         )
-        taken = fake.take(received)
+        taken = fake.take(received, end)
     reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end, written=True)  # the locks let go
     # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_by_deadline),
     # nor larger than the last hop takes

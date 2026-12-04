@@ -30,6 +30,7 @@ import json
 import math
 import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -92,14 +93,22 @@ class Fake:
         yet (`take`)."""
         return Request(entry, purpose, role, model, body, prices)
 
-    def take(self, request: Request) -> Request:
+    def take(self, request: Request, end: float) -> Request:
         """Takes a request received in time: the egress calls this itself, still under the last decision's locks, so
-        a request is taken while they are held or not at all. Records the call."""
-        with self._lock:
+        a request is taken while they are held or not at all. Records the call. It waits for the fake's own lock
+        until `end` (the call's deadline, time.monotonic) only, and takes nothing after it: the request was then not
+        written (raises Unavailable, `timed_out`)."""
+        if not self._lock.acquire(timeout=max(0.0, end - time.monotonic())):
+            raise outbound.Unavailable("timed_out", sent=False)
+        try:
+            if time.monotonic() >= end:
+                raise outbound.Unavailable("timed_out", sent=False)
             self.calls.append((request.entry, request.purpose))
             first = request.entry not in self._answered
             self._answered.add(request.entry)
             registered = self._replies.get(request.purpose)
+        finally:
+            self._lock.release()
         return replace(request, first=first, registered=registered)
 
     def answer(self, request: Request) -> outbound.Reply:
