@@ -543,7 +543,9 @@ def test_one_decision_reads_one_snapshot(
     def flip_after_the_lock(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if "FROM provider_configs e" in statement and not flipped:
             flipped.append(True)
-            with live_db.admin() as su:  # one transaction, committed here
+            # one transaction, committed here (admin() autocommits each statement unless in a transaction): the
+            # workspace and the entry are never both on
+            with live_db.admin() as su, su.transaction():
                 su.execute("UPDATE ai_settings SET enabled = true WHERE workspace_id = %s", (account.workspace_id,))
                 su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_host,))
 

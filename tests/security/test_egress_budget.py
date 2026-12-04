@@ -35,6 +35,18 @@ FUNCTION = {"type": "function", "function": {"name": "f"}}  # 25 bytes of text: 
 DROP = object()  # a field left out of the request
 
 
+def nested(depth: int) -> dict[str, Any]:
+    """{"p": {"p": ... {}}}, `depth` deep: `depth` bytes of text (each key), nested deeper than Python's recursion
+    limit allows a recursive walk, not deeper than JSON copies it."""
+    value: dict[str, Any] = {}
+    for _ in range(depth):
+        value = {"p": value}
+    return value
+
+
+DEEP = 3000
+
+
 @pytest.fixture
 def engine(live_config: AppConfig) -> Iterator[Engine]:
     engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the API and worker
@@ -145,6 +157,18 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
             },
             1 + 25 + 1, 1, 3,
         ),
+        (  # stop sequences are text the request sends (ADR-036 point 3), counted as given
+            {"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, "stop": ["ab", "é"]},
+            1 + 2 + 2, 1, 3,
+        ),
+        ({"messages": [{"role": "user", "content": "x"}], "max_tokens": 3, "stop": "ab"}, 1 + 2, 1, 3),
+        (  # a schema nested deep: counted to its last key, the run recorded
+            {
+                "messages": [{"role": "user", "content": "x"}], "max_tokens": 3,
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": nested(DEEP)}}],
+            },
+            1 + 25 + 10 + DEEP, 1, 3,
+        ),
     ],
 )  # fmt: skip
 def test_a_remote_call_reserves_its_ceiling_at_the_entry_s_prices(
@@ -252,6 +276,18 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"tool_choice": {"type": "web_search"}},
         {"tool_choice": {"type": "function", "function": {"name": "f", "strict": True}}},
         {"user": "someone@example.com"},  # no one's identity goes with a request (docs/12 section 4)
+        {"temperature": {"note": "text that is not a number"}},  # would ride to the server, counted nowhere
+        {"temperature": "0.2"},
+        {"top_p": True},
+        {"presence_penalty": [0]},
+        {"frequency_penalty": None},
+        {"seed": 1.5},
+        {"seed": "7"},
+        {"seed": False},
+        {"stop": 7},
+        {"stop": ["\n", 7]},
+        {"stop": {"text": "x"}},
+        {"stop": None},
     ],
 )
 def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
@@ -275,7 +311,7 @@ def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
     fine = ASK | {
         "messages": [{"role": "user", "content": [TEXT_PART], "name": "ann"}],
         "n": 1, "best_of": 1, "max_completion_tokens": 100, "temperature": 0.2, "top_p": 1, "stop": ["\n"],
-        "seed": 7, "presence_penalty": 0, "frequency_penalty": 0,
+        "seed": -7, "presence_penalty": 0, "frequency_penalty": -0.5,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "n", "description": "d", "schema": {"type": "object"}, "strict": True},
@@ -372,13 +408,6 @@ def _unknown_spending(live_db: LiveDatabase, account: Account, entry: uuid.UUID)
     spent(live_db, account, entry, None, no_ceiling=True)
 
 
-def _budget_over_unknown_spending(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> None:
-    """ADR-036's acceptance: after a call whose price and cost are not known, a budget set while another call (its
-    price known, its ceiling reserved) resolves its address stops that one."""
-    _unknown_spending(live_db, account, entry)
-    budget(live_db, account, "1.00")
-
-
 def _yesterday(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> None:
     with live_db.admin() as su:
         su.execute(
@@ -398,7 +427,6 @@ def _yesterday(live_db: LiveDatabase, account: Account, entry: uuid.UUID) -> Non
         (None, _rebudget("0.00"), "budget_exhausted"),  # a budget set meanwhile, with no room
         ("1.00", _rebudget("0.01"), None),  # room for this call exactly: its reservation counts once
         ("1.00", _unknown_spending, "spend_unknown"),
-        (None, _budget_over_unknown_spending, "spend_unknown"),
         (None, _yesterday, "day_changed"),
         ("1.00", _yesterday, "day_changed"),
     ],
@@ -474,6 +502,87 @@ def test_recording_a_call_waits_for_the_settings_row(
     assert runs(live_db, account) == []
     send(engine, live_config, ask(account, entry, ASK), fake=Fake())  # positive control: the row let go
     assert settled(live_db, account)[0] == "succeeded"
+
+
+def test_after_a_call_of_unknown_cost_a_budget_set_as_the_next_one_goes_stops_it(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-036's acceptance, in its order: a call whose price and cost are not known is made first (with no budget,
+    so it goes); then another, its price known, is recorded and reserves its ceiling; a budget set before it goes stops
+    it (`spend_unknown`): nothing is sent, its reservation is settled at 0. The unknown run is the earlier one, so a
+    last decision that looked only at runs recorded after its own would let the call go."""
+    account = make_account()
+    settings(live_db, account)
+    unknown = add_entry(live_db, account, "remote", "", model="fake-cost-unknown")  # no prices
+    known = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    first = Fake()
+    send(engine, live_config, ask(account, unknown, ASK), fake=first)
+    assert first.calls == [(unknown, "summarize")]
+    reserved, actual, result = last_run(live_db, account)
+    assert (reserved, actual, result["ceiling_unknown"]) == (Decimal(0), None, True)
+    hop = egress._fake_hop
+
+    def budgeted_first(*args: Any) -> Any:
+        budget(live_db, account, "1.00")
+        return hop(*args)
+
+    monkeypatch.setattr(egress, "_fake_hop", budgeted_first)
+    fake = Fake()
+    with pytest.raises(Blocked, match="spend_unknown"):
+        send(engine, live_config, ask(account, known, TEN_K), fake=fake)
+    assert fake.calls == []
+    assert _reserved_run(live_db, account) == ("failed", "spend_unknown", Decimal("0.01"), Decimal(0))
+
+
+def test_two_entries_of_a_workspace_reserve_from_one_budget_one_at_a_time(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: the day's budget is the workspace's, whichever entry spends it, and reservations come one at a
+    time. The budget is $0.01 and each call's ceiling $0.01, the calls to two remote entries. The second starts once
+    the first has read the day and before the first's reservation commits: it waits on the settings row, then finds
+    that reservation (the first, held before its last hop till the second is decided, is not settled) and is refused.
+    One reservation, one call to the fake."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    one = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    other = add_entry(live_db, account, "remote", "", model="fake-other", prices=CENT_A_10K)
+    fake = Fake()
+    outcome: list[str] = []
+    rival = calling(engine, live_config, ask(account, other, TEN_K), fake, outcome, timeout=10)
+    started: list[bool] = []
+
+    def raced(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "sum(LEAST" in statement and not started:  # the first call has read the day, under the settings row
+            started.append(True)
+            rival.start()
+            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+
+    hop = egress._fake_hop
+
+    def held(*args: Any) -> Any:
+        if args[2].provider_config_id == one:
+            rival.join(15)  # the first's reservation stays unsettled till the second is decided
+        return hop(*args)
+
+    monkeypatch.setattr(egress, "_fake_hop", held)
+    event.listen(engine, "after_cursor_execute", raced)
+    try:
+        send(engine, live_config, ask(account, one, TEN_K), timeout=20, fake=fake)
+    finally:
+        event.remove(engine, "after_cursor_execute", raced)
+    assert started == [True] and not rival.is_alive()
+    assert outcome == ["budget_exhausted"]
+    assert fake.calls == [(one, "summarize")]
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT provider_config_id, state, result->>'error', reserved_cost FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at",
+            (account.workspace_id,),
+        ).fetchall()
+    assert rows == [(one, "succeeded", None, Decimal("0.01")), (other, "failed", "budget_exhausted", Decimal(0))]
 
 
 def test_a_call_whose_ceiling_is_not_an_amount_is_stopped_by_a_budget_set_before_it_goes(

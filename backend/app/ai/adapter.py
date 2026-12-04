@@ -229,11 +229,33 @@ RESPONSE_FORMATS = frozenset({"text", "json_object", "json_schema"})
 RESPONSE_FORMAT_FIELDS = frozenset({"type", "json_schema"})
 JSON_SCHEMA_FIELDS = frozenset({"name", "description", "schema", "strict"})  # schema: given as text
 TOOL_CHOICES = frozenset({"none", "auto", "required"})
+SAMPLING_NUMBERS = ("temperature", "top_p", "presence_penalty", "frequency_penalty")
 
 
 def _whole(value: Any) -> TypeGuard[int]:
     """A whole JSON number, not negative, that a bigint holds (true and false are not numbers)."""
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63
+
+
+def _request_number(value: Any) -> bool:
+    """A number in a request body (copied by `json.loads`: int or float; true and false are not numbers)."""
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _stop(value: Any) -> bool:
+    """A stop sequence, or a list of them: text only."""
+    return isinstance(value, str) or (isinstance(value, list) and all(isinstance(s, str) for s in value))
+
+
+def _sampling(body: Mapping[str, Any]) -> bool:
+    """How to sample, each as it may be when given: SAMPLING_NUMBERS numbers, `seed` a whole number, `stop` text
+    (`_stop`); null is not left out. Nothing else rides in them to the server."""
+    seed = body.get("seed")
+    return (
+        all(field not in body or _request_number(body[field]) for field in SAMPLING_NUMBERS)
+        and ("seed" not in body or (isinstance(seed, int) and not isinstance(seed, bool)))
+        and ("stop" not in body or _stop(body["stop"]))
+    )
 
 
 def _one_candidate(body: Mapping[str, Any], field: str) -> bool:
@@ -310,9 +332,10 @@ def _output_bound(body: Mapping[str, Any]) -> bool:
 def bounded(role: str, body: Mapping[str, Any]) -> bool:
     """Whether a request's cost ceiling (`ceiling`) bounds what it can cost (ADR-036 point 3). Only a generation has
     one (a remote entry only generates: policy.refusal); it holds nothing but GENERATION_FIELDS, its messages are text
-    (`_message`), its tools functions (`_function_tool`), its response format and tool choice as they may be, it asks
-    for one candidate (`n` and `best_of` left out or 1) and says the most tokens it may write (`max_tokens`, a whole
-    number, the bound of the whole request: a `max_completion_tokens` it may give too is a whole number no larger)."""
+    (`_message`), its tools functions (`_function_tool`), its response format, tool choice and sampling as they may be
+    (`_sampling`), it asks for one candidate (`n` and `best_of` left out or 1) and says the most tokens it may write
+    (`max_tokens`, a whole number, the bound of the whole request: a `max_completion_tokens` it may give too is a whole
+    number no larger)."""
     if role != "generation":
         return False
     messages, tools = body.get("messages"), body.get("tools")
@@ -323,6 +346,7 @@ def bounded(role: str, body: Mapping[str, Any]) -> bool:
         and ("tools" not in body or (isinstance(tools, list) and all(_function_tool(t) for t in tools)))
         and ("response_format" not in body or _response_format(body["response_format"]))
         and ("tool_choice" not in body or _tool_choice(body["tool_choice"]))
+        and _sampling(body)
         and _one_candidate(body, "n")
         and _one_candidate(body, "best_of")
         and _output_bound(body)
@@ -335,23 +359,32 @@ def _utf8(value: str) -> int:
 
 def _structure(value: Any) -> int:
     """The bytes of the text a structure gives the model (a tool or a response format's schema): each key and each
-    string in UTF-8, any other value as JSON writes it; not the JSON around them."""
-    if isinstance(value, dict):
-        return sum(_utf8(key) + _structure(item) for key, item in value.items())
-    if isinstance(value, list):
-        return sum(_structure(item) for item in value)
-    if isinstance(value, str):
-        return _utf8(value)
-    return len(json.dumps(value))  # a number, true, false or null
+    string in UTF-8, any other value as JSON writes it; not the JSON around them. Walked with a stack of its own, not
+    by recursion: a schema nested as deep as JSON copies it is counted, not cut short by Python's recursion limit."""
+    total, pending = 0, [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            total += sum(_utf8(key) for key in item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            total += _utf8(item)
+        else:
+            total += len(json.dumps(item))  # a number, true, false or null
+    return total
 
 
 def sent_bytes(body: Mapping[str, Any]) -> int:
-    """The bytes (UTF-8) of all the text a generation request `bounded` lets through gives the model: each message's
-    content and name, the name of the function its tool choice names, and its tools and response format
-    (`_structure`)."""
-    messages, choice = body["messages"], body.get("tool_choice")
-    named = [m["name"] for m in messages if "name" in m] + (
-        [choice["function"]["name"]] if isinstance(choice, dict) else []
+    """The bytes (UTF-8) of all the text a generation request `bounded` lets through sends: each message's content and
+    name, the name of the function its tool choice names, its stop sequences (ADR-036 point 3 counts all the text a
+    request sends), and its tools and response format (`_structure`)."""
+    messages, choice, stop = body["messages"], body.get("tool_choice"), body.get("stop", [])
+    named = (
+        [m["name"] for m in messages if "name" in m]
+        + ([choice["function"]["name"]] if isinstance(choice, dict) else [])
+        + ([stop] if isinstance(stop, str) else stop)
     )
     return (
         sum(_utf8(text) for text in texts("generation", body) + named)
