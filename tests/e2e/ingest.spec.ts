@@ -4,12 +4,11 @@
 // long text, in Chinese and in English; offline nothing is sent and the input stays; after a refresh the command bar's
 // search finds what was saved; and the row says what the prototype's says for the same save (ADR-038).
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
 import { expect, type Page, type Request, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
 import { DESIGN } from './playwright.config.ts';
+import { holdWorker } from './worker.ts';
 
 type Locale = 'zh-CN' | 'en';
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
@@ -143,25 +142,6 @@ async function current(page: Page, locale: Locale) {
     field: page.getByRole('textbox', { name: text('command.label') }),
     receipts: page.locator('section.receipts'),
   };
-}
-
-/**
- * Holds the worker back (tests/e2e/backend.py takes no job while a hold of a live process is there), once it answers
- * this hold between two cycles; the function returned lets go of this hold only (another test's stays).
- */
-async function holdWorker(): Promise<() => void> {
-  const holds = process.env.TV_E2E_WORKER_PAUSE;
-  if (!holds) throw new Error('TV_E2E_WORKER_PAUSE is not set (tests/e2e/playwright.config.ts)');
-  const hold = path.join(holds, `${process.pid}-${randomUUID()}.hold`); // the worker drops it if this process dies
-  const go = () => rmSync(hold, { force: true });
-  writeFileSync(hold, '');
-  try {
-    await expect.poll(() => existsSync(hold.replace(/\.hold$/, '.held')), { timeout: 5_000 }).toBe(true);
-  } catch (error) {
-    go();
-    throw error;
-  }
-  return go;
 }
 
 /** An ingestion as getIngestion gives it: its status and its items' (contracts/openapi.yaml). */
