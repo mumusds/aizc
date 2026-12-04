@@ -56,3 +56,11 @@ test('on touch screens the links between pages are touch targets: the home link 
   assert.ok(links, 'no touch-screen size for the links between pages');
   assert.ok(size(links[1] ?? '') >= 44 && size(links[2] ?? '') >= 44, `${links[1]}, ${links[2]}`);
 });
+
+test('on touch screens each command in the command menu is a touch target high', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const rule = /@media \(any-pointer: coarse\) \{\s*\.menu__item \{\s*min-height: var\(--([\w-]+)\);/.exec(ui);
+  assert.ok(rule, 'no touch-screen height for the menu rows');
+  const value = new RegExp(`--${rule[1]}:\\s*(\\d+)px`).exec(tokens);
+  assert.ok(Number(value?.[1]) >= 44, `--${rule[1]} is ${value?.[1]}px`);
+});

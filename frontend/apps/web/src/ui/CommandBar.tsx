@@ -1,7 +1,26 @@
-import { type KeyboardEvent, type ReactNode, useId, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import { useText } from '../I18nProvider.tsx';
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import {
+  type Command,
+  commandWord,
+  keysOf,
+  matchCommands,
+  normalise,
+  TRIGGER,
+} from '../../../../packages/command-core/src/commands.ts';
+import { useLocale, useText } from '../I18nProvider.tsx';
 import { classes, composing, shows } from './classes.ts';
+import { CommandMenu, nameOf, optionId } from './CommandMenu.tsx';
 import { type InputMode, ModeLabel } from './ModeLabel.tsx';
+import { afterMainRelease } from './press.ts';
 
 // The prototype's narrow layout (design/app.css): at 760px and below the bar gives the short hint.
 const NARROW = '(max-width: 760px)';
@@ -17,7 +36,7 @@ interface Props {
   mode: InputMode;
   value: string;
   onChange: (value: string) => void;
-  onSubmit: () => void;
+  onSubmit: (text: string) => void; // what to run: the text, or `/name` when Enter runs a command chosen exactly
   hint?: ReactNode;
   hero?: boolean; // the home page's large bar
 }
@@ -25,11 +44,48 @@ interface Props {
 /**
  * docs/39 §5 command bar: the mode label, the input and the main action, the border and glow in the mode's colour.
  * Enter submits and Shift+Enter starts a new line; while an input method is composing, no key does anything
- * (docs/14 §4). Which mode the text means, and the command menu, are the command bar's own tasks (T037, T038).
+ * (docs/14 §4). Which mode the text means is T037's.
+ *
+ * The command menu (docs/31 §2.1, T038) is open while the text is `/` and a word with no space yet. Up and Down move;
+ * Enter, Tab and Space choose the active command, writing `/name ` for its content, except that Enter on a word that is
+ * exactly one of the command's keys runs it with nothing after it. With no command for the word, Enter submits the
+ * text as it is. Escape closes the menu and keeps the text; Escape again clears it. Leaving the field closes it too.
  */
 export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false }: Props) {
   const text = useText();
+  const { locale } = useLocale();
   const hintId = useId();
+  const menuId = useId();
+  const word = commandWord(value);
+  const commands = useMemo(() => (word === null ? [] : matchCommands(word)), [word]);
+  // Closed by Escape, or by leaving the field, until the text changes.
+  const [closedFor, setClosedFor] = useState<string | null>(null);
+  const open = word !== null && closedFor !== value;
+  // The active option, moved on this text: any change of the text starts again at the first command.
+  const [cursor, setCursor] = useState<{ text: string; index: number }>({ text: '', index: 0 });
+  const active = cursor.text === value ? Math.min(cursor.index, Math.max(commands.length - 1, 0)) : 0;
+  // Between compositionstart and compositionend an input method is composing: a press on the menu chooses nothing
+  // then, as no key does (docs/14 §4).
+  const composingNow = useRef(false);
+  // A press on the main button begun while composing submits nothing, even if composing ends before the release.
+  const pressBegunComposing = useRef(false);
+  /** The bar changes the text: the menu opens again (if the text is a command word) at its first command. */
+  const edit = (next: string) => {
+    setClosedFor(null);
+    setCursor({ text: '', index: 0 });
+    onChange(next);
+  };
+  const choose = (command: Command, run: boolean) => {
+    const chosen = `${TRIGGER}${nameOf(command, locale)}`;
+    if (run) onSubmit(chosen);
+    else edit(`${chosen} `);
+  };
+  // The active option stays in sight as Up and Down move it through a list taller than its box.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const option = document.getElementById(optionId(menuId, active));
+    if (option && typeof option.scrollIntoView === 'function') option.scrollIntoView({ block: 'nearest' });
+  }, [open, menuId, active]);
   const narrow = useSyncExternalStore(onNarrowChange, narrowNow, () => false);
   // The field grows with what is typed, wrapped lines included, as the prototype's does (design/core.js); the bar's
   // max-height (180px) then lets it scroll. Measured again when the text or the field's width changes.
@@ -58,10 +114,41 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
     return () => observer.disconnect();
   }, [value]);
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composing(event)) return;
+    // Composing: the key says so, or it comes between compositionstart and compositionend without saying so.
+    if (composing(event) || composingNow.current) return;
+    // A key held down repeats: Escape's and Enter's repeats do nothing, so one press is one step (Escape closes the
+    // menu and keeps the text; Enter chooses a command, or submits, once).
+    if ((event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) && event.repeat) {
+      event.preventDefault();
+      return;
+    }
+    if (open && word !== null) {
+      if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && commands.length > 0) {
+        event.preventDefault();
+        const step = event.key === 'ArrowDown' ? 1 : commands.length - 1;
+        setCursor({ text: value, index: (active + step) % commands.length });
+        return;
+      }
+      const command = commands[active];
+      const chooses = (event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab' || event.key === ' ';
+      if (chooses && command) {
+        event.preventDefault();
+        choose(command, event.key === 'Enter' && keysOf(command).includes(normalise(word)));
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setClosedFor(value);
+        return;
+      }
+    } else if (event.key === 'Escape' && value !== '') {
+      event.preventDefault();
+      edit('');
+      return;
+    }
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      onSubmit();
+      onSubmit(value);
     }
   };
   return (
@@ -76,8 +163,18 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           aria-describedby={shows(hint) ? hintId : undefined}
           placeholder={text(narrow ? 'command.placeholder.short' : 'command.placeholder')}
           spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => edit(event.target.value)}
           onKeyDown={onKeyDown}
+          onBlur={() => setClosedFor(value)}
+          onCompositionStart={() => {
+            composingNow.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingNow.current = false;
+          }}
+          aria-autocomplete="list"
+          aria-controls={open ? menuId : undefined}
+          aria-activedescendant={open && commands.length > 0 ? optionId(menuId, active) : undefined}
         />
         {shows(hint) && (
           <p id={hintId} className="cmd__hint">
@@ -85,10 +182,40 @@ export function CommandBar({ mode, value, onChange, onSubmit, hint, hero = false
           </p>
         )}
       </div>
-      <button type="button" className="cmd__go" onClick={onSubmit}>
+      <button
+        type="button"
+        className="cmd__go"
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          pressBegunComposing.current = composingNow.current;
+          // The note goes once the main button is released (press.ts), just after the click that release makes.
+          afterMainRelease(() => {
+            pressBegunComposing.current = false;
+          });
+        }}
+        onClick={() => {
+          // Nothing is submitted while an input method composes, nor by a press that began while it did.
+          if (!composingNow.current && !pressBegunComposing.current) onSubmit(value);
+        }}
+        // Enter held on the button repeats its activation: the repeats do nothing, so one press submits once.
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && event.repeat) event.preventDefault();
+        }}
+      >
         {text(`command.action.${mode}`)}
         <kbd className="kbd">{text('key.enter')}</kbd>
       </button>
+      {open && word !== null && (
+        <CommandMenu
+          id={menuId}
+          word={word}
+          commands={commands}
+          active={active}
+          onPick={(command) => {
+            if (!composingNow.current) choose(command, false);
+          }}
+        />
+      )}
     </div>
   );
 }

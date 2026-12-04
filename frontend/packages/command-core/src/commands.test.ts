@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { COMMANDS, emptyActionOf, exactCommand, keysOf, matchCommands, parseCommand } from './commands.ts';
+import { COMMANDS, commandWord, emptyActionOf, exactCommand, keysOf, matchCommands, parseCommand } from './commands.ts';
 import { GENERATED, generated } from './generate.ts';
 
 interface Vectors {
@@ -102,6 +102,16 @@ test('a word folds by NFKC as Unicode 15.0 has it, the same file the API folds b
 test('trimming keeps the space inside: a long run of it, then more text', () => {
   const inside = ' '.repeat(100_000);
   assert.deepEqual(parseCommand(`/s a${inside}b `), { command: 'search', unknown: false, rest: `a${inside}b` });
+});
+
+test('the command word is being typed while the text is the trigger and a word with no space yet', () => {
+  assert.equal(commandWord('/'), '');
+  assert.equal(commandWord('/ky'), 'ky');
+  assert.equal(commandWord('/开源'), '开源');
+  assert.equal(commandWord('/ky '), null, 'a space chooses');
+  assert.equal(commandWord('/ky\ufeff'), null, 'any of the one space set');
+  assert.equal(commandWord('ky'), null);
+  assert.equal(commandWord(' /ky'), null, 'the trigger begins the text');
 });
 
 test('a word longer than any key calls up nothing at once, and the whole text stays', () => {
