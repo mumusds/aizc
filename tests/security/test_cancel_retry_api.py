@@ -179,12 +179,16 @@ def test_cancelling_a_save_deletes_nothing_another_save_points_to(saver: Saver, 
     ((resource, _),) = resources(saver)
     alias = saver.rows("SELECT normalized_url FROM resource_aliases WHERE resource_id = %s", resource)
     tagged = saver.rows("SELECT count(*) FROM resource_tags WHERE resource_id = %s", resource)
+    shown = "SELECT library_state, deleted_at, revision, updated_at FROM resources WHERE id = %s"
+    before = saver.rows(shown, resource)
+    assert before[0][:2] == ("saved", None)
 
     second = saver.save(f"又一次 {REPO} https://e.org/new")
     assert cancel(saver, second["ingestion_id"]).status_code == 200
     run_jobs()
     assert [row[0] for row in resources(saver)] == [resource]  # the new link not made, the shared one there
     assert sources(saver, resource) == [first["ingestion_id"]]
+    assert saver.rows(shown, resource) == before  # in the library as it was: not trashed, not touched at all
 
     third = saver.save(REPO)
     run_jobs()
@@ -213,6 +217,35 @@ def test_a_cancel_after_the_worker_took_the_job_rolls_its_write_back_back(saver:
     status = saver.status(receipt["ingestion_id"])
     assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled", "cancelled"])
     assert job(saver, receipt["job_id"])["state"] == "cancelled"
+
+
+def test_a_cancel_that_commits_while_the_worker_s_write_back_runs_rolls_it_back_at_its_final_check(
+    saver: Saver, engine: Any
+) -> None:
+    """The worker has checked its lease and begun its write-back, not yet holding the save's row; the cancel commits
+    then. The write-back finds the save cancelled, and its final check, under the job's row lock, finds the job
+    cancelled: the whole of it is rolled back (LeaseLost), and the job stays cancelled."""
+    receipt = saver.save(f"{REPO} https://e.org/a")
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+    assert claimed is not None
+    begun, go_on = threading.Event(), threading.Event()
+    ingestion = uuid.UUID(receipt["ingestion_id"])
+
+    def write(w: jobs.Writes) -> None:
+        begun.set()  # past the first lease check
+        assert go_on.wait(30)
+        pipeline._make(w, saver.account.workspace_id, ingestion)
+
+    done = Background(lambda: jobs.complete(engine, claimed, write))
+    assert begun.wait(30)
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200  # nothing of the worker's in its way
+    go_on.set()
+    with pytest.raises(jobs.LeaseLost):
+        done.finish()
+    assert resources(saver) == []
+    assert saver.rows("SELECT state, lease_token FROM jobs WHERE id = %s", receipt["job_id"]) == [("cancelled", None)]
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled", "cancelled"])
 
 
 def test_a_cancel_that_comes_while_the_worker_writes_waits_for_it_and_finds_the_save_done(
