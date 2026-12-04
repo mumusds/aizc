@@ -79,3 +79,10 @@ PDF/DOCX/HTML 解析在有资源限制的子进程，禁止网络，超时终止
 管理接口没有工作区上下文，也不直接改 `jobs`。`adminRetryJob`、`adminCancelJob` 调用数据库函数 `admin_job_action(job_id, action)`：重试只接受 failed 的任务，改回 queued、次数清零、立即可领；取消接受 queued、retry_wait、running、blocked，清空租约。找不到任务返回空（接口回 404），状态不允许时报错（接口回 409）。正在运行的任务被取消后，旧 worker 的心跳与写回因租约令牌不符而失败。
 
 worker 入队时在 `payload.stage` 写管线阶段名，管理后台的任务列表只读这一个键（`admin_jobs.stage`，没有时用任务类型）。
+
+## 使用者的重试与撤销（ADR-040）
+
+使用者的两个操作都走接口，不经 `admin_job_action`：
+
+- `cancelIngestion`（撤销一次还在进行的存入）：一个事务里先锁存入记录、再锁它的全部任务（与 worker 写回的顺序相同），存入记录与还没有结束的任务改为 `cancelled`（任务清空租约），还有工作要做的项改为 `cancelled`；已经提交的逐项结果保留。正在运行的任务的写回因租约令牌不符整体回滚。M1 里存入的写入与任务结束是一个事务，没有已提交的新产物要回退；分阶段提交以后，调用方有 `resource:delete` 时才把本次存入新建、没有其他来源指向、使用者也没有动过的产物移到回收站，其余保留。
+- `retryJob`：只接受状态为 `failed` 的存入任务，改回 `queued`、立即可领；`attempt` 不清零，`max_attempts` 改为 `attempt + 3` 与 12 中较小的一个，一个任务一共最多做 12 次。存入记录与因任务失败的项在 worker 重新领到任务时改回处理中。
