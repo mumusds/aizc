@@ -1736,6 +1736,7 @@ test('a failed save put back comes with the mode Tab chose; its button is back o
   assert.equal(page.label(), zh['command.mode.save'], 'the mode it was saved in');
   assert.equal(page.button(zh['receipt.restore']), null);
   await page.type('');
+  assert.equal(page.button(zh['receipt.restore']), null, 'emptied, nothing saved: not yet (ADR-037 as T001 does it)');
   await page.type('https://e.org/else');
   await page.enter();
   await page.wait(0);
