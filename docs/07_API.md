@@ -27,11 +27,11 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 }
 ```
 
-`source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
+`source_kind=ai_generated` 时可提供 `generated_content`，包含 title、markdown、producer、source_resource_ids。输入文字原样保留；generated_content 不能声称为第三方原文。生成的内容总是一篇文章：同时带要拆项的 `options.link_extract`（`any`、`github`）、只收藏网址的 `options.fetch_content=false` 或 `options.archive_policy=link_only`、非 `article` 的 `hints.type_hint` 或 `hints.subtype`、不为空的 `asset_ids`，或文本含 U+0000 的，422（字段为出错的那一个）；标题与正文也按明文密钥的强信号规则检查。首次提交时引用的 `source_resource_ids` 都必须是本工作区的资源且不是密文，否则整次请求 422（`invalid_request`，字段 `body.generated_content.source_resource_ids`，不说是哪一个）；这个检查排在幂等判定之后，并发时只由占住幂等键的那个请求检查，不合就整体回滚。生成的文章到 worker 建文时仍在的每个引用资源各有一条 `derived_from` 关系（来源在那之前被永久删除，文章照样建、原件保留）；引用了资源的文章 AI 策略是显式的 `disabled`，由使用者自己放开（ADR-039）。结构化 hints 是显式用户/调用方意图，优先级高于自由文本推断。
 
 返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。
 
-`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源。
+`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源，只回退本次存入新建、没有其他来源指向、使用者也没有动过的产物，而且调用方要有 `resource:delete`（M1 里没有已提交的，ADR-040）。
 
 ## 3. 文件上传与媒体
 
@@ -70,13 +70,13 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 ## 6. 维护与配置
 
-`GET /jobs/{id}`、`POST /jobs/{id}/retry` 可见任务状态；retry 不绕开次数/预算。`POST /resources/{id}/refresh` 更新外部信息，与重做正文/AI区分。`POST /exports` 返回耐久任务，`GET /exports/{id}` 返回私有产物。
+`GET /jobs/{id}`、`POST /jobs/{id}/retry` 可见任务状态；retry 不绕开次数/预算：使用者的重试只接受失败的存入任务，已做的次数不清零，一个任务一共最多做 12 次（ADR-040）。`POST /resources/{id}/refresh` 更新外部信息，与重做正文/AI区分。`POST /exports` 返回耐久任务，`GET /exports/{id}` 返回私有产物。
 
 `GET/PUT /settings/ai` 和 `POST /settings/ai/test` 仅 settings:admin；GET 从不返回明文 Key。`POST/GET/DELETE /tokens` 用于管理令牌。初始化/登录/登出/当前用户为独立 auth 接口，不允许第三方 AI 调用初始化取得管理员权限。
 
 ## 7. 稳定性与可演进性
 
-响应添加可选字段为兼容变化；重命名、枚举含义改变或 required 字段增加必须发布新版本。未知输入字段默认拒绝，防止客户端拼错后静默丢数据。分页游标需签名并绑定查询/权限快照，过期返回 CURSOR_EXPIRED。搜索结果游标可在短 TTL 内使用稳定结果 ID 快照，排序字段动态变化不能重复/漏页而不说明。
+响应添加可选字段为兼容变化；重命名、枚举含义改变或 required 字段增加必须发布新版本。第一次发布之前（版本号带 `-spec`），合同按 ADR 在原版本上修订，服务端与客户端在同一个 PR 里一起升级（ADR-037）。未知输入字段默认拒绝，防止客户端拼错后静默丢数据。分页游标需签名并绑定查询/权限快照，过期返回 CURSOR_EXPIRED。搜索结果游标可在短 TTL 内使用稳定结果 ID 快照，排序字段动态变化不能重复/漏页而不说明。
 
 
 ## 8. 审核补充：首次采集隐私与字段边界
