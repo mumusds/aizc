@@ -96,6 +96,7 @@
   "receipt.encrypted": "Encrypted",
   "receipt.encrypted.detail": "Encrypted on this device. The server stores only ciphertext.",
   "receipt.undo_encrypt": "Undo encryption",
+  "receipt.keep_link": "Keep the link only",
   "receipt.reminder_set": "Reminder set",
   "receipt.reminder_at": "You will be reminded at {time}.",
   "receipt.change_time": "Change time",
