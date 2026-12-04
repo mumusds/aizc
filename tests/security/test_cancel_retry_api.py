@@ -387,10 +387,11 @@ def end(saver: Saver, who: str) -> None:
         su.execute(statement, (getattr(saver.account, whose),))
 
 
-@pytest.mark.parametrize("who", ["session", "token", "user", "workspace"])
+@pytest.mark.parametrize("ended", ["revoked", "user", "workspace"])
+@pytest.mark.parametrize("via", ["session", "token"])
 @pytest.mark.parametrize("what", ["cancel", "retry"])
 def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
-    saver: Saver, engine: Any, what: str, who: str
+    saver: Saver, engine: Any, what: str, via: str, ended: str
 ) -> None:
     """The request waits on the save's row (cancel) or the job's (retry), held by someone else; its browser session,
     or its access token, is revoked meanwhile, or its user or workspace is disabled: once the lock is let go the
@@ -398,7 +399,7 @@ def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
     receipt = saver.save(REPO)
     if what == "retry":
         fail_for_good(engine, saver, receipt["job_id"])
-    headers = issue(saver, ["ingest:write"])[1] if who == "token" else None
+    headers = issue(saver, ["ingest:write", "jobs:read"])[1] if via == "token" else None
     held = ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", receipt["ingestion_id"])
     if what == "retry":
         held = ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", receipt["job_id"])
@@ -414,7 +415,7 @@ def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
                 else retry(saver, receipt["job_id"], headers)
             ),
         )
-        end(saver, who)
+        end(saver, via if ended == "revoked" else ended)
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [
@@ -423,7 +424,7 @@ def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
         ("accepted" if what == "cancel" else "failed",)
     ]
-    agent = saver.page if who != "token" else TestClient(saver.page.app)
+    agent = saver.page if via == "session" else TestClient(saver.page.app)
     assert agent.get(f"{JOBS}/{receipt['job_id']}", headers=headers or {}).status_code == 401  # as a new request
 
 
