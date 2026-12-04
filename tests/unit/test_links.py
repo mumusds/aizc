@@ -226,7 +226,7 @@ def test_an_absolute_uri_is_read_by_rfc_3986_s_grammar(value: str, uri: bool) ->
         # one (U+03C2) instead (T029 slice 3 round 4 follow-up)
         ("https://ΟΣ-model.example/", "https://xn---model-h0e6a.example/"),
         ("https://u@ΟΣ-model.example:8443/x", "https://u@xn---model-h0e6a.example:8443/x"),
-        ("https://ΣΑΣ.example/", "https://xn--mxa9ab.example/"),
+        ("https://ΣΑΣ.123.example/", "https://xn--mxa9ab.123.example/"),  # str.lower looks past the dot to "1"
         ("https://ος-model.example/", "https://xn---model-h0ey.example/"),  # a final sigma written stays one
         ("https://u@[::1]:8080/a b", "https://u@[::1]:8080/a%20b"),  # an IP literal as it is
         ("https://例子\uff0e测试/x", "https://xn--fsqu00a.xn--0zwm56d/x"),  # a full-width dot divides labels (R5-02)
