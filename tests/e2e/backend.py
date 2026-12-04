@@ -10,6 +10,11 @@ no job, and it answers each with <pid>-<id>.held, made between cycles, so the te
 test lets go of its own hold only; a hold whose process is gone (killed before it let go) is dropped; the worker goes
 on once none is left.
 
+The retry tests' accounts (FAILING) have their saves fail (T035, ADR-040): in their workspaces a save's job fails for
+good (handler_error, as a handler's failure with no retry of its own) until the test lets them go, in the same
+directory, with a file <pid>-<username>.release of a live process; then their jobs run as anywhere. The double lives
+here, not in the product's code (backend/app).
+
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
 the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
@@ -25,7 +30,9 @@ import sys
 import threading
 import traceback
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
 
@@ -40,7 +47,7 @@ from app.security.passwords import hash_password
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en",
+    "ingest", "ingest_en", "retry",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -57,6 +64,8 @@ SEARCH_PREFERENCES = {
     "search_prompt": ("prompt", "search"),
     "search_memo": ("prompt", "memo"),
 }
+FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
+FAILED = "handler_error"  # the code their jobs fail with
 ENGINES = ("chromium", "firefox", "webkit")
 READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
 API_STOP_S = 5  # requests still open when the API stops
@@ -98,6 +107,15 @@ def add_account(db: LiveDatabase, engine: str, name: str) -> dict[str, str]:
     return {"username": username, "password": password}
 
 
+def workspaces_of(db: LiveDatabase, usernames: list[str]) -> dict[UUID, str]:
+    """Each account's workspace (add_account names it after its user), by its id."""
+    with db.admin() as su:
+        rows = su.execute("SELECT id, name FROM workspaces WHERE name = ANY(%s)", (usernames,)).fetchall()
+    found = {row[0]: row[1] for row in rows}
+    assert sorted(found.values()) == sorted(usernames), "a failing account has no workspace"
+    return found
+
+
 def alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -126,11 +144,45 @@ def holding(holds: Path) -> bool:
     return held
 
 
-def work(database_url: str, stop: threading.Event, ready: threading.Event, failed: list[BaseException]) -> None:
+def released(holds: Path | None, username: str) -> bool:
+    """Whether the retry test of `username` has let its saves' jobs go: a <pid>-<username>.release of a live process
+    (one left by a process that is gone lets nothing go)."""
+    if holds is None:
+        return False
+    for release in holds.glob(f"*-{username}.release"):
+        pid = release.name.split("-", 1)[0]
+        if pid.isdigit() and int(pid) > 0 and alive(int(pid)):
+            return True
+    return False
+
+
+def handlers(failing: Mapping[UUID, str], holds: Path | None) -> Mapping[str, worker.Handler]:
+    """The pipeline's handlers, but a save's job (ingest) in a failing account's workspace fails for good until its
+    test lets it go (released); then it runs as the pipeline's own does."""
+    ingest = pipeline.HANDLERS[pipeline.INGEST]
+
+    def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        username = failing.get(job.workspace_id)
+        if username is not None and not released(holds, username):
+            return worker.Fail(FAILED)
+        return ingest.run(job, lost)
+
+    return {**pipeline.HANDLERS, pipeline.INGEST: worker.Handler(run, ingest.step)}
+
+
+def work(
+    database_url: str,
+    failing: Mapping[UUID, str],
+    stop: threading.Event,
+    ready: threading.Event,
+    failed: list[BaseException],
+) -> None:
     """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
-    the API stops (before its database is dropped). `ready` once a first cycle is done; a failure goes into `failed`
-    and stops the process (SIGTERM: the API shuts down, the database is dropped, the exit is not 0)."""
+    the API stops (before its database is dropped); the failing accounts' saves fail until let go (handlers). `ready`
+    once a first cycle is done; a failure goes into `failed` and stops the process (SIGTERM: the API shuts down, the
+    database is dropped, the exit is not 0)."""
     holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
+    run = handlers(failing, holds)
     try:
         engine = worker.worker_engine(database_url, jobs.LEASE)
         try:
@@ -138,7 +190,7 @@ def work(database_url: str, stop: threading.Event, ready: threading.Event, faile
                 if ready.is_set() and holds and holding(holds):
                     stop.wait(0.1)
                     continue
-                ran = worker.cycle(engine, pipeline.HANDLERS, jobs.LEASE)
+                ran = worker.cycle(engine, run, jobs.LEASE)
                 ready.set()
                 if not ran:
                     stop.wait(0.2)
@@ -167,6 +219,7 @@ def main() -> None:
 
 def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
     accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
+    failing = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in FAILING])
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -174,7 +227,9 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
             json.dump(accounts, out)
         app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
         stop, ready = threading.Event(), threading.Event()
-        thread = threading.Thread(target=work, args=(db.app_url, stop, ready, failed), daemon=True, name="worker")
+        thread = threading.Thread(
+            target=work, args=(db.app_url, failing, stop, ready, failed), daemon=True, name="worker"
+        )
         thread.start()
         try:
             if not ready.wait(READY_S):

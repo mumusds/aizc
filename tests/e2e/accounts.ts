@@ -19,7 +19,8 @@ export type Name =
   | 'search_prompt'
   | 'search_memo'
   | 'ingest'
-  | 'ingest_en';
+  | 'ingest_en'
+  | 'retry';
 
 export function account(name: Name): Account {
   const file = process.env.TV_E2E_ACCOUNTS;
