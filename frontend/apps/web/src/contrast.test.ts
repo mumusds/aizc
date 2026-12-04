@@ -79,6 +79,7 @@ test('the check fails what a reader could not read', () => {
     '.side { background: var(--brand); color: var(--brand-on); } .side ~ .note { color: var(--brand-on); }',
     '.a { color: rgb(0 0 0); }', // nor a colour the check cannot work out
     '.a { color: var(--nowhere); }',
+    '.side { background: var(--brand); color: var(--brand-on); } .side .note { color: color-mix(in srgb, var(--brand-on) 10%, var(--brand)); }',
     '.btn { color: var(--text); background: var(--bg-raised); } .toast { color: var(--text); background: var(--text); } .toast .btn { color: inherit; background: transparent; }',
     // Borders an empty input is found by.
     '.input { border: 0 solid var(--text-3); }',
@@ -151,6 +152,7 @@ test('the check passes what a reader can read', () => {
     '.a { color: light-dark(var(--text), var(--text)); }',
     '.a { color: color-mix(in srgb, var(--text) 90%, var(--text-2)); }',
     '.input { border: 1px solid var(--text-3); } .input:hover { border-color: var(--text-2); }',
+    '.side { background: var(--brand); color: var(--brand-on); } .side .note { color: color-mix(in srgb, var(--brand-on) 70%, var(--brand)); }',
     ".input { border: 1px solid var(--text-3); } .input[aria-invalid='true'] { border-color: var(--danger); }",
     '.tag { background: var(--bg-sunken); } .tag--on { color: var(--accent); background: transparent; }',
     '.toast { background: var(--text); color: var(--bg); } .toast .btn { color: inherit; } .toast .btn:focus-visible { outline: 2px solid currentColor; }',

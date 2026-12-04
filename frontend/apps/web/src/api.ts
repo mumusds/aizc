@@ -1,0 +1,55 @@
+// The API on the same origin (docs/07): the session cookie goes with every request, and a write carries the CSRF
+// token the session gave (X-CSRF-Token, docs/07 §9.1).
+
+/** A request the API refused (its Error code), or one that never reached it (code "unreachable", status 0). */
+export class ApiFailure extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string) {
+    super(code);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+let csrfToken = '';
+export const rememberCsrfToken = (token: string) => {
+  csrfToken = token;
+};
+
+/**
+ * `signal` gives the request up (the answer's body included): it then fails as unreachable, or, when the answer's
+ * status had come and was a yes, as `incomplete` with that status (its cookies have taken effect).
+ */
+export async function api<T>(
+  method: 'GET' | 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET') headers['X-CSRF-Token'] = csrfToken;
+  let response: Response;
+  try {
+    response = await fetch(`/api/v1${path}`, {
+      method,
+      credentials: 'same-origin',
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    throw new ApiFailure(0, 'unreachable');
+  }
+  if (response.ok) {
+    try {
+      return (await response.json()) as T;
+    } catch {
+      // The answer was yes (its status, and any cookie it set, have taken effect) but its body never came whole.
+      throw new ApiFailure(response.status, 'incomplete');
+    }
+  }
+  const failure = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
+  throw new ApiFailure(response.status, failure?.error?.code ?? 'unknown');
+}

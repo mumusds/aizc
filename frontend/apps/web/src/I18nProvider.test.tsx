@@ -5,7 +5,8 @@ import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useIntl } from 'react-intl';
 import { App } from './App.tsx';
-import { I18nProvider, useText } from './I18nProvider.tsx';
+import { Providers } from './Providers.tsx';
+import { useText } from './I18nProvider.tsx';
 import { catalogs } from './i18n.ts';
 
 const WHEN = new Date(Date.UTC(2026, 11, 2, 8, 30));
@@ -53,10 +54,10 @@ test('switching the language re-renders in place: no reload, nothing remounted, 
   const root = createRoot(container);
   await act(async () => {
     root.render(
-      <I18nProvider initial="zh-CN">
+      <Providers locale="zh-CN">
         <App />
         <Probe />
-      </I18nProvider>,
+      </Providers>,
     );
   });
   const heading = container.querySelector('h1');

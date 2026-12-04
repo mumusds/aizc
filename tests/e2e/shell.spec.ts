@@ -2,6 +2,7 @@
 // language re-renders the page in place, without a reload.
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { account } from './accounts.ts';
 
 const catalog = (name: string) =>
   JSON.parse(readFileSync(new URL(`../../contracts/i18n/${name}.json`, import.meta.url), 'utf8')) as Record<
@@ -19,7 +20,15 @@ for (const [browser, first, second, firstLocale, secondLocale] of [
     test.use({ locale: browser });
 
     test('opens in its language and switches both ways in place', async ({ page }) => {
-      await page.goto('/');
+      // The shell is the signed-in app. This account's language is its default (users.locale, zh-CN), so an English
+      // browser shows English only until sign-in: the shell is checked after it, from the account's language.
+      const { username, password } = account('shell');
+      await page.goto('/login');
+      await page.locator('input[name="username"]').fill(username);
+      await page.locator('input[name="password"]').fill(password);
+      await page.locator('button[type="submit"]').click();
+      await expect(page).toHaveURL(/\/$/);
+      if (firstLocale === 'en') await page.locator('button[lang="en"]').click();
       const heading = page.getByRole('heading', { level: 1 });
       await expect(heading).toHaveText(first['app.full_name'] ?? '');
       await expect(page.locator('html')).toHaveAttribute('lang', firstLocale);
