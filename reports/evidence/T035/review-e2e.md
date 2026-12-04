@@ -61,3 +61,19 @@ Codex（GPT-6.2-Astra，只读，effort high：本片只改测试）审核 `agen
 端到端（`964436c`，三个引擎，`retry.spec.ts`）：同一命令，退出码 0，3 通过；日志 `reports/runtime/t035-e2e-mutants/e2e-r3.out`，SHA-256 `3a916849c5fe347ac0b2754ca7b9590445f11b8af26045d61b385ee1e91bd38c`。
 
 高、中级条数：2、2、2。连续两轮没有减少，按收敛检查停审，对第 3 轮的修复差异（`6c40d82...`）做收口复核。
+
+## 收口复核
+
+- 审核的提交：`6c40d82...0838f96`（第 3 轮的修复与记录）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T081844Z-rclosing.pA9VaO/review.json`，SHA-256 `17c8c7f36dc10610bd5748159fc5f92767cf7a40e46ec98a15d29facf1264aac`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`dcb07bb`） |
+|---|---|---|---|---|
+| R3-02（复核） | 中 | 读任务按回答计数：最后断言时已经发出、还没有回答的 `getJob` 两个数组都看不到 | 成立 | 读任务在发出时就计数（`request` 事件），最后断言只发出过重试之前那一次 |
+
+变异（chromium）：第 6 批 1 个，存入完成以后再读一次任务，抓到：`batch6/mutants.log`，SHA-256 `14496c517d96a2c5903c6623e8ada9f129ec8e4dd6d972736ed28dc611f0ca07`。
+
+端到端（`dcb07bb`，三个引擎，`retry.spec.ts`）：同一命令，退出码 0，3 通过；日志 `reports/runtime/t035-e2e-mutants/e2e-c1.out`，SHA-256 `281785fb1aeb0c01f46ee41c90c3961bd39c6cb4b020753b06fc93b86dd85c36`。
+
+收口复核没有通过，只对修复差异（`0838f96...`）再复核。
