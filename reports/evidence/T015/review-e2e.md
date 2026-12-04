@@ -30,3 +30,22 @@ Codex（GPT-6.2-Astra，只读，effort high：本片只改测试）审核 `agen
 端到端（`529f369`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-2.out`，SHA-256 `08a9b5bbcad85dc7441b2bd5c2754cd2c04b35400a326b3827601441f903c15d`。
 
 高、中级条数：2。
+
+## 第 2 轮
+
+- 审核的提交：`f13f6f4...927575b`（effort high）
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T084426Z-r2.dyw1Pm/review.json`，SHA-256 `961e018afac2560546b7d4cdf69508f168ca2fb57418d81dc59011a8ad49e6b6`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`0c9d869`） |
+|---|---|---|---|---|
+| R2-01 | 中 | 令牌明文会进入 Playwright 证据：`getByText(secret)` 失败时把明文写进日志与 junit；G4 的 `trace: 'on'` 记下显示明文时的页面与带 `Authorization` 的请求，CI 上传 `reports/runtime/` 保留 30 天；违反 docs/18 第 6 节“截图和日志不得带 API Key” | 成立 | 本文件 `trace: 'off'`、`screenshot: 'off'`（其余用例照旧保留）；凡是检查明文的断言只给“是否成立”与说明，不打印明文 |
+| R2-02 | 中 | 刷新以后只核对权限范围，没有复查明文：重新打开分区时再次显示明文，用例照样通过 | 成立 | 刷新以后断言页面（含标记）里没有两个令牌的明文，也没有 `code.token` |
+
+清理：本片此前各次运行（含变异）都开着 trace 与截图，运行目录 `reports/runtime/e2e-20261204T08…` 里有明文（只对已删除的临时测试库有效）。这些目录都是本片自己生成的，已全部删除；之后对 `reports/runtime/` 与临时目录按令牌的前缀（`tvp_` 加至少 20 个字符）扫描，没有命中。新的运行目录只有 `junit.xml` 与 `.last-run.json`。
+
+R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强的变异，没有做；断言在上表说明。
+
+端到端（`0c9d869`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-3.out`，SHA-256 `831391c93eba44ea2c4e1596820561daa9a684beb1ca6326b0f2d0f4cfd6bf38`。
+
+高、中级条数：2、2。
