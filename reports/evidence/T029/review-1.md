@@ -32,3 +32,20 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 第 1 轮的变异：第 3 批 16 个（`26696c2`，同一命令），全部抓到，每个在 60 秒内：结算只锁写出过的、月份按语句时刻、替身在锁外作答、读回复不设保护、不存价格快照、整数按 int 读、Decimal 不接异常、不查整数值、bigint 边界、不去结尾的零、零不特殊处理、小数位与整数位的边界、价格乘词元舍入、费用不查 numeric、替身金额的位数。`reports/runtime/t029-1-mutants/batch3/mutants.log`，SHA-256 `870afdd2b4363f6bd7a8587bdda7ace957074918ce48556fa947d54b11498bcb`。
 
 高、中级条数：8。
+
+## 第 2 轮
+
+- 审核的提交：`4640824...f85b6fe`（effort xhigh）
+- 结论：changes_requested；高 1、中 3、低 0；跟进意见 1（同第 1 轮）
+- 原始结果：`reports/runtime/codex-review-20261204T112309Z-r2.3IDcLc/review.json`，SHA-256 `5c48fa89f2a26cf4367b1a8fdd359638375c8c5c6f6f1f1f29ac8369a1b52c7f`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`ee8492b`、`dcad3de`） |
+|---|---|---|---|---|
+| R2-01 | 高 | 能精确入库的费用读不回来：`read_settings` 把当日之和转成 `float`，1e-16383 变成 0，1e131071 变成 inf | 成立 | 费用还要是接口能显示的金额：接口的金额是 JSON 数，按 ADR-030 第 1 条读成双精度，所以最近的双精度要有限、不是 0 时不能变成 0；`daily_spent` 的和超过最大双精度时显示最大双精度。新测试覆盖 5e-324、2e-324、最大双精度、1.8e308、小数点后 16383 位与 16403 位，接口一侧三例 |
+| R2-02 | 中 | 替身的回复不查截止时间与 8 MiB 上限 | 成立 | 按 `outbound.post_json` 的规矩收：截止以后到的、超过 `MAX_REPLY` 的都记 `unknown`；测试含正对照 |
+| R2-03 | 中 | 生成消息用内容块时，替身把输入词元记成 0 | 成立 | 内容块的 `text` 都算进去（不论块的类型，多算不会让第 2 片的上限偏低） |
+| R2-04 | 中 | 未注册替身、条目又停用时，原因是 `entry_disabled` 而不是 `fake_unavailable` | 成立：第 10 条“出口拒绝替身条目，原因 `fake_unavailable`” | 未注册时 `fake_unavailable` 优先；运行照旧不引用别的工作区的资源 |
+
+第 2 轮的变异：第 4 批 7 个（`dcad3de`，命令加上 `test_ai_settings_api.py::test_today_s_spend_is_always_a_finite_amount`），全部抓到：允许显示成 0、允许显示成无穷、不截到最大双精度、收截止以后的替身回复、收超大的替身回复、忽略内容块、`fake_unavailable` 排在其他原因之后。`reports/runtime/t029-1-mutants/batch4/mutants.log`，SHA-256 `24ba3358ed292c6466ba829d41bd3872b15a4b7ed3a8f8f76c75d31616747e88`。另有一个等价的变异没有列入：把“运行不引用的资源”改回按改写后的原因判断，别的工作区的资源会因复合外键失败、走不带资源重写的那条路，结果相同。
+
+高、中级条数：4。
