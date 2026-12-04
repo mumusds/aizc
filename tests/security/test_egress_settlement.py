@@ -345,18 +345,21 @@ def test_a_fake_result_that_comes_as_the_deadline_passes_is_not_taken(
     remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """Starting the thread that waits for the fake's answer takes the rest of the call's time (it is slowed down
-    here): the answer is ready at once, but only after the deadline, so it is not taken; the run is unknown."""
+    here): the answer is ready at once, but only after the deadline, so it is not taken; the run is unknown. The fake
+    hop starts two threads, the one taking the request, then the one answering it; only the second is slowed."""
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
     fake = Fake()
     fake.reply_for("summarize", "late")
     deadline: list[float] = []
+    started: list[str] = []
     start = threading.Thread.start
 
     def slow_start(thread: threading.Thread) -> None:
         start(thread)
-        if fake.calls:  # the thread of the answer: the request was taken
+        started.append(thread.name)
+        if len(started) == 2:  # the thread of the answer
             time.sleep(max(0.0, deadline[0] - time.monotonic()) + 0.2)
 
     monkeypatch.setattr(threading.Thread, "start", slow_start)
@@ -364,6 +367,7 @@ def test_a_fake_result_that_comes_as_the_deadline_passes_is_not_taken(
     with pytest.raises(Blocked, match="timed_out"):
         send(engine, live_config, made(account, entry), timeout=1, fake=fake)
     monkeypatch.undo()
+    assert started == ["fake", "fake"]
     assert fake.calls == [(entry, "summarize")]
     assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
     send(engine, live_config, made(account, entry), fake=fake)  # positive control: the same call, in time
