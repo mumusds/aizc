@@ -50,6 +50,7 @@ adapters (T029). Until then a non-null api_key is refused rather than dropped.
 
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Mapping
 from decimal import Decimal
@@ -145,6 +146,14 @@ def version(entry: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _spent_shown(spent: Decimal) -> float:
+    """A day's spend as the response's JSON number, read as a double (ADR-030 point 1): the nearest double, except that
+    an amount spent is never shown as nothing and one past the largest double is shown as that. The runs keep their
+    exact costs; only what is shown is rounded."""
+    shown = min(float(spent), sys.float_info.max)
+    return shown if shown > 0 or spent == 0 else math.ulp(0.0)
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws}).one()
     s = row._mapping if row.stored else DEFAULTS
@@ -166,9 +175,7 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
             )
             for e in row.providers
         ],
-        # ADR-030 point 1: the API's amounts are JSON numbers read as doubles; each run's cost is one (adapter.amount),
-        # and a day's sum past the largest double is shown as that, the most a JSON number here can say
-        daily_spent=min(float(row.daily_spent), sys.float_info.max),
+        daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
     )
 

@@ -203,35 +203,44 @@ def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
 
 
 class Probing(Fake):
-    """A fake that, as it takes each request, tries to lock the workspace's settings row as a change of it does."""
+    """A fake that, as it takes each request and as it answers it, tries to lock the workspace's settings row as a
+    change of it does, and notes whether it could."""
 
     def __init__(self, live_db: LiveDatabase, workspace: uuid.UUID) -> None:
         super().__init__()
         self.live_db, self.workspace = live_db, workspace
-        self.settings_free: list[bool] = []
+        self.settings_free: list[tuple[str, bool]] = []
 
-    def answer(self, *args: Any) -> Any:
+    def _probe(self, phase: str) -> None:
         with psycopg.connect(self.live_db.admin_url) as other:
             try:
                 other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (self.workspace,))
-                self.settings_free.append(True)
+                self.settings_free.append((phase, True))
             except psycopg.errors.LockNotAvailable:
-                self.settings_free.append(False)
-        return super().answer(*args)
+                self.settings_free.append((phase, False))
+
+    def receive(self, *args: Any) -> Any:
+        self._probe("receive")
+        return super().receive(*args)
+
+    def answer(self, request: Any) -> Any:
+        self._probe("answer")
+        return super().answer(request)
 
 
-def test_the_fake_takes_the_request_under_the_last_decisions_locks(
+def test_the_fake_takes_the_request_under_the_last_decisions_locks_and_answers_after_them(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
 ) -> None:  # fmt: skip
     """As a real request is written while the last decision's locks are held, so the fake takes it then: switching
-    the workspace off meanwhile waits until it has the request."""
+    the workspace off meanwhile waits until it has the request. As a real reply is read once they are let go, so the
+    fake answers then: however long it takes, nothing waits for it."""
     account = make_account()
     settings(live_db, account)
     fake = Probing(live_db, account.workspace_id)
     entry = add_entry(live_db, account, "remote", "")
     send(engine, live_config, made(account, entry), fake=fake)
-    assert fake.settings_free == [False]
+    assert fake.settings_free == [("receive", False), ("answer", True)]
     with psycopg.connect(live_db.admin_url) as other:  # positive control: once the call is over, the row is free
         other.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE NOWAIT", (account.workspace_id,))
 
@@ -243,9 +252,9 @@ class Slow(Fake):
         super().__init__()
         self.delay = delay
 
-    def answer(self, *args: Any) -> Any:
+    def answer(self, request: Any) -> Any:
         time.sleep(self.delay)
-        return super().answer(*args)
+        return super().answer(request)
 
 
 def test_a_fake_reply_is_taken_as_one_from_the_network(
@@ -355,6 +364,9 @@ ROLE_REPLIES = [
     ("generation", {"message": {"content": "ok"}}),
     ("embedding", {"data": [{"embedding": [0.5] * 1023}]}),
     ("embedding", {"data": [{"embedding": [0.5] * 1023 + ["0.5"]}]}),
+    # pgvector's vector(1024) holds single-precision floats: one that would round to infinity is not a float it holds
+    ("embedding", {"data": [{"embedding": [0] * 1023 + [2**128 - 2**103]}]}),
+    ("embedding", {"data": [{"embedding": [0] * 1023 + [-1e40]}]}),
     ("rerank", {"results": []}),
     ("rerank", {"results": [{"index": 0}]}),
     ("rerank", {"results": [{"index": -1, "relevance_score": 0.5}]}),
@@ -390,8 +402,16 @@ def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
 @pytest.mark.parametrize(
     ("role", "reply"),
     [
+        ("generation", b'{"choices": [{"message": {"content": "ok"}}]}'),
         ("rerank", b'{"results": [{"index": 0.0, "relevance_score": 1}, {"index": 1e0, "relevance_score": 0.5}]}'),
         ("embedding", b'{"data": [{"embedding": [' + b", ".join([b"1"] * 1024) + b"]}]}"),
+        # the largest single-precision float and what rounds to it, in size
+        (
+            "embedding",
+            b'{"data": [{"embedding": ['
+            + b", ".join([b"0"] * 1022 + [b"-340282356779733661637539395458142568447", b"3.4028234663852886e38"])
+            + b"]}]}",
+        ),
     ],
 )
 def test_a_2xx_reply_with_what_its_role_must_give_back_succeeds_whatever_digits_its_numbers_have(
@@ -399,15 +419,21 @@ def test_a_2xx_reply_with_what_its_role_must_give_back_succeeds_whatever_digits_
     recorders: Callable[..., Recorder], role: str, reply: bytes,
 ) -> None:  # fmt: skip
     """A whole number written with a fraction or an exponent (0.0, 1e0) is still a whole number; a number written
-    without one is still a number."""
+    without one is still a number. Each role's request goes to its own path (docs/12 section 2)."""
     account = make_account()
     settings(live_db, account)
     model = recorders(body=reply)
     config = cfg(live_config, HostModel(base_url=url(model), provider_type="ollama", role=role, model_name="m"))  # type: ignore[arg-type]
-    body: dict[str, Any] = {"input": "t"} if role == "embedding" else {"query": "q", "documents": ["a", "b"]}
+    bodies: dict[str, dict[str, Any]] = {
+        "generation": {},  # made()'s own messages
+        "embedding": {"input": "t"},
+        "rerank": {"query": "q", "documents": ["a", "b"]},
+    }
+    paths = {"generation": "/v1/chat/completions", "embedding": "/v1/embeddings", "rerank": "/v1/rerank"}
     to_model = add_entry(live_db, account, "host", url(model), adapter="ollama", role=role, model="m")
-    assert send(engine, config, made(account, to_model, **body)).status == 200
+    assert send(engine, config, made(account, to_model, **bodies[role])).status == 200
     assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+    assert [path for path, _ in model.requests] == [paths[role]]
 
 
 def usage_reply(**usage: Any) -> bytes:
@@ -429,17 +455,18 @@ def usage_reply(**usage: Any) -> bytes:
         # whole numbers written with a fraction or an exponent are counted
         (usage_reply(prompt_tokens="4.0", completion_tokens="1e0"), PRICES, Decimal("0.0000075"), (4, 1)),
         (usage_reply(prompt_tokens="4.5", completion_tokens=1), PRICES, None, (None, 1)),  # not a whole number
-        # a reported cost is taken to its last digit whenever it is an amount: the database's numeric holds it, ending
-        # zeros or not (more of them than the numeric has places are dropped, as they do not change the number), and
-        # the API can show it as a double, finite and not 0 unless it is 0
+        # a reported cost is taken to its last digit whenever the database's numeric holds it, ending zeros or not
+        # (more of them than the numeric has places are dropped, as they do not change the number), however small or
+        # large a double would make it (what the API shows is rounded there, not here)
         (usage_reply(cost="0.25" + "0" * 16400, prompt_tokens=1, completion_tokens=1), PRICES, Decimal("0.25"), (1, 1)),
         (usage_reply(cost="0e-20000", prompt_tokens=10, completion_tokens=0), PRICES, Decimal(0), (10, 0)),
         (usage_reply(cost="0." + "1" * 41), None, Decimal("0." + "1" * 41), (None, None)),
         (usage_reply(cost="1e-50", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("1e-50"), (10, 0)),
         (usage_reply(cost="0.1" + "0" * 16381 + "1"), None, Decimal("0.1" + "0" * 16381 + "1"), (None, None)),
-        (usage_reply(cost="5e-324"), None, Decimal("5e-324"), (None, None)),  # the least double above 0
-        (usage_reply(cost="1.7976931348623157e308"), None, Decimal("1.7976931348623157e308"), (None, None)),
-        # a number that is not an amount, or a bigint (a count) cannot hold, or no Decimal can: not reported, and the
+        (usage_reply(cost="2e-324"), None, Decimal("2e-324"), (None, None)),  # a double would make it 0
+        (usage_reply(cost="1.8e308"), None, Decimal("1.8e308"), (None, None)),  # a double would make it infinite
+        (usage_reply(cost="1e131071"), None, Decimal("1e131071"), (None, None)),
+        # a number the numeric (a cost) or a bigint (a count) cannot hold, or no Decimal can: not reported, and the
         # reply still succeeds
         (
             usage_reply(cost="0.1" + "0" * 16400 + "1", prompt_tokens=10, completion_tokens=0),
@@ -447,8 +474,7 @@ def usage_reply(**usage: Any) -> bytes:
             Decimal("0.0000125"),
             (10, 0),
         ),
-        (usage_reply(cost="2e-324", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
-        (usage_reply(cost="1.8e308", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
+        (usage_reply(cost="1e131072", prompt_tokens=10, completion_tokens=0), PRICES, Decimal("0.0000125"), (10, 0)),
         (usage_reply(prompt_tokens=2**63, completion_tokens=1), PRICES, None, (None, 1)),
         (usage_reply(prompt_tokens="9" * 5000, completion_tokens=1), PRICES, None, (None, 1)),
         (
@@ -602,20 +628,22 @@ def test_settling_a_remote_run_that_wrote_nothing_waits_for_the_settings_row_too
     assert model.requests == []
 
 
+@pytest.mark.parametrize("failing", ["parse", "conforms", "usage", "priced"])
 def test_a_reply_that_cannot_be_read_leaves_the_run_unknown_not_running(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch, failing: str,
 ) -> None:  # fmt: skip
-    """Whatever goes wrong between the reply and its settlement (here reading it fails), the run is settled as one
-    with no usable reply: the model may have run, so its cost is not known."""
+    """Whatever goes wrong between the reply and writing its settlement (reading it, judging it, reading its usage,
+    pricing its tokens), the run is settled as one with no usable reply: the model may have run, so its cost is not
+    known. The reply reports no cost, so its tokens are priced."""
     account = make_account()
     settings(live_db, account)
-    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    entry = add_entry(live_db, account, "remote", "", model="fake-cost-unknown", prices=PRICES)
 
-    def unreadable(body: bytes) -> Any:
+    def unreadable(*args: Any) -> Any:
         raise RuntimeError("the reply could not be read")
 
-    monkeypatch.setattr(adapter, "parse", unreadable)
+    monkeypatch.setattr(adapter, failing, unreadable)
     with pytest.raises(RuntimeError):
         send(engine, live_config, made(account, entry), fake=Fake())
     assert settled(live_db, account) == ("unknown", None, None, None)

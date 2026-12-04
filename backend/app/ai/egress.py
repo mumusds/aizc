@@ -55,8 +55,9 @@ any write-back, this wait is not part of the call's deadline (ADR-031 point 3). 
 reply and its settlement leaves the run `unknown`, never `running`.
 
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
-after the same decisions; it takes the request under the last decision's locks, where a request is written, in place
-of the network. Without one the entry is refused (`fake_unavailable`) and recorded.
+after the same decisions, in place of the network: it takes the request under the last decision's locks, where a
+request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
+(`fake_unavailable`) and recorded, whatever else would refuse it.
 
 A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
 whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
@@ -372,17 +373,32 @@ def _decided_again(
     return deciding
 
 
+@dataclass(frozen=True)
+class _Settlement:
+    cost: Decimal | None  # actual_cost: None when not known
+    used: adapter.Usage  # the token counts recorded on the run and counted
+
+
+def _settlement(run: _Prepared, used: adapter.Usage) -> _Settlement:
+    """What a run whose reply was read is settled at (ADR-036 point 4): 0 when its entry is not remote; else the cost
+    its reply reports, else its tokens at the prices recorded with the run, else not known."""
+    if run.target.location != "remote":
+        return _Settlement(Decimal(0), used)
+    return _Settlement(used.cost if used.cost is not None else adapter.priced(run.prices, used), used)
+
+
+def _unread(run: _Prepared, *, written: bool) -> _Settlement:
+    """What a run with no usable reply is settled at: 0 when nothing was written or its entry is not remote, else not
+    known (ADR-036 point 4)."""
+    return _Settlement(None if written and run.target.location == "remote" else Decimal(0), adapter.NOTHING)
+
+
 def _finish(
-    engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], *, reply: Any = None,
-    unsent: bool = False,
-) -> None:  # fmt: skip
-    """Records how the run ended and settles it (ADR-036 point 4). `reply` is the parsed reply, if one came;
-    `unsent`: nothing was written, so it cost nothing."""
+    engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], settled: _Settlement
+) -> None:
+    """Records how the run ended and what it is settled at, and counts its tokens."""
     remote = run.target.location == "remote"
-    used = adapter.NOTHING if unsent else adapter.usage(run.target.role, reply)
-    cost: Decimal | None = Decimal(0)  # nothing written, or a host or connector entry
-    if remote and not unsent:
-        cost = used.cost if used.cost is not None else adapter.priced(run.prices, used)  # else unknown
+    used = settled.used
     tokens = (used.input_tokens or 0) + (used.output_tokens or 0)
     with engine.begin() as conn:
         set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
@@ -395,7 +411,7 @@ def _finish(
         conn.execute(
             text(SETTLE),
             {
-                "state": state, "result": json.dumps(result), "cost": cost, "inputs": used.input_tokens,
+                "state": state, "result": json.dumps(result), "cost": settled.cost, "inputs": used.input_tokens,
                 "outputs": used.output_tokens, "id": run.run_id, "ws": call.workspace_id,
             },
         )  # fmt: skip
@@ -424,7 +440,10 @@ def _fake_hop(
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
         # where a request is written: under the last decision's locks
-        reply = fake.answer(call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices)
+        taken = fake.receive(
+            call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
+        )
+    reply = fake.answer(taken)  # where a reply is read: the locks let go
     # the reply is taken as one from the network would be (outbound.post_json): not after the deadline, nor too large
     if time.monotonic() >= end:
         raise outbound.Unavailable("timed_out", sent=True, status=reply.status)
@@ -461,18 +480,19 @@ def send(
         else:
             reply = outbound.post_json(config, target, adapter.PATHS[target.role], run.body, end=end, sending=deciding)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        _finish(engine, call, run, "failed", {"error": exc.reason}, unsent=True)
+        _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False))
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
+        unread = _unread(run, written=exc.sent)  # no usable reply
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
-            _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status})
+            _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)
             raise Blocked("http_status") from None
-        _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unsent=not exc.sent)
+        _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unread)
         raise Blocked(exc.reason) from None
     except BaseException:
-        _finish(engine, call, run, "unknown", {"error": "interrupted"})
+        _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise
-    try:
+    try:  # everything read from the reply, its settlement included, before anything is written back
         parsed = adapter.parse(reply.body)
         if not 200 <= reply.status < 300:  # a redirect included: it is never followed
             state, result = "failed", {"error": "http_status", "status": reply.status}
@@ -480,10 +500,11 @@ def send(
             state, result = "failed", {"error": "bad_reply", "status": reply.status}
         else:
             state, result = "succeeded", {"status": reply.status}
+        settled = _settlement(run, adapter.usage(target.role, parsed))
     except BaseException:  # the reply could not be read: no usable reply, so the model may have run
-        _finish(engine, call, run, "unknown", {"error": "interrupted"})
+        _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise
-    _finish(engine, call, run, state, result, reply=parsed)
+    _finish(engine, call, run, state, result, settled)
     if state != "succeeded":
         raise Blocked(str(result["error"]))
     return reply

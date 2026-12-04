@@ -1141,17 +1141,21 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
 @pytest.mark.parametrize(
     ("costs", "shown"),
     [
-        (["5e-324"], 5e-324),  # the least amount a run settles at (adapter.amount): still more than nothing
-        (["1.7976931348623157e308"], sys.float_info.max),  # the largest
-        (["1.7976931348623157e308", "1.7976931348623157e308"], sys.float_info.max),  # more: the most a double says
+        (["0.0125", "0.02"], 0.0325),  # the nearest double
+        (["2e-324"], 5e-324),  # nearest to 0, but more than nothing was spent: the least double above 0
+        (["2e-324", "2e-324"], 5e-324),
+        (["1.7976931348623157e308"], sys.float_info.max),
+        (["1.7976931348623157e308", "1.7976931348623157e308"], sys.float_info.max),  # past the largest double
+        (["1e131071"], sys.float_info.max),
     ],
 )
 def test_today_s_spend_is_always_a_finite_amount(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract,
     costs: list[str], shown: float,
 ) -> None:  # fmt: skip
-    """ADR-030 point 1: the API's amounts are JSON numbers read as doubles. Each run's cost is one, and a day's sum
-    past the largest double is shown as that, so the response is always a finite, non-negative number."""
+    """ADR-030 point 1: the API's amounts are JSON numbers read as doubles. The runs keep their exact costs; the day's
+    sum is shown as its nearest double, except that an amount spent is never shown as nothing and one past the
+    largest double is shown as that, so the response is always a finite, non-negative number."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]

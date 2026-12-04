@@ -10,7 +10,6 @@ one without them still succeeds.
 """
 
 import json
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal, localcontext
@@ -18,9 +17,11 @@ from typing import Any
 
 PATHS = {"generation": "/chat/completions", "embedding": "/embeddings", "rerank": "/rerank"}  # appended to base_url
 EMBEDDING_DIMENSION = 1024  # D15; embedding_profiles.dimension
-# What PostgreSQL's numeric (ai_runs.actual_cost) holds after the point; before it, it holds 131072 digits, far more
-# than any amount the API can show (a double's 309).
-NUMERIC_FRACTION_DIGITS = 16383
+# What PostgreSQL's numeric (ai_runs.actual_cost) holds: at most this many digits before the point and after it.
+NUMERIC_WHOLE_DIGITS, NUMERIC_FRACTION_DIGITS = 131072, 16383
+# pgvector's vector (embedding_profiles, 1024 dimensions) holds single-precision floats: a number this large or more
+# in size rounds to infinity, which it refuses (half a unit in the last place above the largest float).
+VECTOR_LIMIT = 2**128 - 2**103
 EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)  # sums and products of Decimals with no rounding
 
 
@@ -93,23 +94,19 @@ def _count(value: Any) -> int | None:
 
 
 def amount(value: Decimal) -> Decimal | None:
-    """`value` as an amount of dollars: the database's numeric holds it to its last digit (zeros that end its fraction
-    dropped, as they do not change it), and the API can show it, as its amounts are JSON numbers read as IEEE 754
-    doubles (ADR-030 point 1): its nearest double is finite, and not 0 unless it is 0. None if it is not such an
-    amount."""
+    """`value` as an amount of dollars the database's numeric holds to its last digit (zeros that end its fraction
+    dropped, as they do not change it); None if the numeric cannot hold it."""
     sign, digits, exponent = value.as_tuple()
     if not isinstance(exponent, int):  # NaN or infinity
         return None
     if value == 0:
         return Decimal(0)
-    shown = float(value)
-    if not math.isfinite(shown) or shown == 0:
-        return None
     zeros = 0
     while zeros < min(len(digits) - 1, -exponent) and digits[-1 - zeros] == 0:
         zeros += 1
     exponent += zeros
-    if -exponent > NUMERIC_FRACTION_DIGITS:
+    whole = max(0, value.adjusted() + 1)
+    if -exponent > NUMERIC_FRACTION_DIGITS or whole > NUMERIC_WHOLE_DIGITS:
         return None
     return Decimal((sign, digits[: len(digits) - zeros], exponent))
 
@@ -137,7 +134,12 @@ def conforms(role: str, reply: Any) -> bool:
     if role == "embedding":
         item = _first(reply.get("data"))
         vector = item.get("embedding") if isinstance(item, dict) else None
-        return isinstance(vector, list) and len(vector) == EMBEDDING_DIMENSION and all(_number(v) for v in vector)
+        return (
+            isinstance(vector, list)
+            and len(vector) == EMBEDDING_DIMENSION
+            # each one a float the column holds (compared as written: abs() would round a Decimal to 28 digits)
+            and all(_number(v) and -VECTOR_LIMIT < v < VECTOR_LIMIT for v in vector)
+        )
     if role == "rerank":
         results = reply.get("results")
         return (

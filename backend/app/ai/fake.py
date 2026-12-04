@@ -3,9 +3,10 @@
 Only test code makes one and hands it to the egress (`egress.send(..., fake=...)`); no production entry point (the
 `techvault` command, the API and worker processes) makes one or has a setting that would. An entry is the fake's when
 its provider_type is `fake`; without a registered fake the egress refuses it (`fake_unavailable`). The egress makes
-every decision for it as for any entry (switches, policy, prices, the run it records) and its last decision too; the
-fake then takes the request while that decision's locks are held, where a real request is written, and answers in
-place of the network, with no connection made.
+every decision for it as for any entry (switches, policy, prices, the run it records) and its last decision too. The
+fake then takes the request (`receive`) while that decision's locks are held, where a real request is written, and
+answers it (`answer`) once they are let go, where a real reply is read, in place of the network, with no connection
+made.
 
 It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
 as many output tokens as its reply's; it reports the cost those tokens make at the entry's prices when both are
@@ -29,6 +30,7 @@ import math
 import re
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -55,6 +57,20 @@ def _usage_json(fields: Mapping[str, int | Decimal]) -> str:
     return "{" + ", ".join(f"{json.dumps(name)}: {value}" for name, value in fields.items()) + "}"
 
 
+@dataclass(frozen=True)
+class Request:
+    """A request the fake took, with what it knew when it took it."""
+
+    entry: UUID
+    purpose: str
+    role: str
+    model: str
+    body: Mapping[str, Any]
+    prices: adapter.Prices
+    first: bool  # the first call to its entry (fake-flaky)
+    registered: str | None  # the generation reply registered for its purpose, if any
+
+
 class Fake:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -67,24 +83,29 @@ class Fake:
         with self._lock:
             self._replies[purpose] = content
 
-    def answer(
+    def receive(
         self, entry: UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
-    ) -> outbound.Reply:
-        """The reply to a request the egress writes to a fake entry, under the last decision's locks; raises
-        Unavailable for `fake-lost`."""
+    ) -> Request:
+        """Takes a request the egress writes to a fake entry, under the last decision's locks."""
         with self._lock:
             self.calls.append((entry, purpose))
             first = entry not in self._answered
             self._answered.add(entry)
             registered = self._replies.get(purpose)
-        if model == "fake-down" or (model == "fake-flaky" and first):
+        return Request(entry, purpose, role, model, body, prices, first, registered)
+
+    def answer(self, request: Request) -> outbound.Reply:
+        """The reply to a request taken, read once the locks are let go; raises Unavailable for `fake-lost`."""
+        role, model, body = request.role, request.model, request.body
+        if model == "fake-down" or (model == "fake-flaky" and request.first):
             return outbound.Reply(503, b'{"error": "the fake model is down"}')
         if model == "fake-lost":
             raise outbound.Unavailable("connection_failed", sent=True)
         reply: dict[str, Any]
         outputs = 0
         if role == "generation":
-            content = registered if registered is not None else json.dumps({"fake": True, "purpose": purpose})
+            registered = request.registered
+            content = registered if registered is not None else json.dumps({"fake": True, "purpose": request.purpose})
             reply = {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
             outputs = len(content.encode("utf-8"))
         elif role == "embedding":
@@ -100,7 +121,9 @@ class Fake:
             return outbound.Reply(200, text.encode("utf-8"))
         inputs = sum(len(t.encode("utf-8")) for t in adapter.texts(role, body))
         stated = STATED_COST.fullmatch(model)
-        cost = Decimal(stated.group(1)) if stated else adapter.priced(prices, adapter.Usage(None, inputs, outputs))
+        cost = (
+            Decimal(stated.group(1)) if stated else adapter.priced(request.prices, adapter.Usage(None, inputs, outputs))
+        )
         fields: dict[str, int | Decimal] = {"prompt_tokens": inputs, "completion_tokens": outputs}
         if cost is not None:
             fields["cost"] = cost
