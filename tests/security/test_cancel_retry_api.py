@@ -182,6 +182,8 @@ def test_a_cancel_after_the_worker_took_the_job_rolls_its_write_back_back(saver:
     assert claimed is not None
     assert job(saver, receipt["job_id"])["state"] == "running"
     assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    held = saver.rows("SELECT state, lease_token, lease_expires_at FROM jobs WHERE id = %s", receipt["job_id"])
+    assert held == [("cancelled", None, None)]  # its lease cleared, as an administrator's cancel does
     ingestion = uuid.UUID(receipt["ingestion_id"])
     with pytest.raises(jobs.LeaseLost):
         jobs.complete(engine, claimed, lambda w: pipeline._make(w, saver.account.workspace_id, ingestion))
@@ -452,7 +454,21 @@ def test_a_failed_job_of_another_type_is_not_the_user_s_to_retry(saver: Saver) -
             (other, saver.account.workspace_id, f"usage_rollup:{other}"),
         )
     assert code(retry(saver, str(other))) == (409, "invalid_state")
-    assert job(saver, str(other))["stage"] == "usage_rollup"
+    assert job(saver, str(other))["stage"] == "usage_rollup"  # no stage of its own: its type
+
+
+def test_a_job_s_stage_is_its_payload_s_when_it_has_one(saver: Saver) -> None:
+    """getJob gives the stage as admin_jobs does: the payload's own, then the type; never the rest of the payload."""
+    staged = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            "INSERT INTO jobs(id, workspace_id, type, payload, dedupe_key, state)"
+            " VALUES (%s, %s, 'usage_rollup', jsonb_build_object('stage', 'fetch', 'secret', %s::text), %s, 'queued')",
+            (staged, saver.account.workspace_id, "payload-only", f"usage_rollup:{staged}"),
+        )
+    found = job(saver, str(staged))
+    assert (found["stage"], found["state"], found["attempt"]) == ("fetch", "queued", 0)
+    assert "payload" not in found and "payload-only" not in found.values()
 
 
 # ---------------------------------------------------------------- who may
