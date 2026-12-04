@@ -135,7 +135,7 @@ def cfg(live_config: AppConfig, *models: HostModel, allowed: Any = ()) -> AppCon
 def call(
     account: Account, entry_id: uuid.UUID, *resources: uuid.UUID, text: str = "synthetic text", **body: Any
 ) -> Call:
-    payload = {"messages": [{"role": "user", "content": text}], **body}
+    payload = {"messages": [{"role": "user", "content": text}], "max_tokens": 16, **body}  # ADR-036 point 3
     return Call(account.workspace_id, account.user_id, entry_id, resources, "summarize", "p1", payload)
 
 
@@ -182,7 +182,7 @@ def received(endpoint: Recorder) -> list[Any]:
 
 def sent(text: str, model: str = "m") -> dict[str, Any]:
     """The whole body the egress sends for `call(..., text=text)`: nothing else rides along."""
-    return {"messages": [{"role": "user", "content": text}], "model": model}
+    return {"messages": [{"role": "user", "content": text}], "max_tokens": 16, "model": model}
 
 
 def set_policy(live_db: LiveDatabase, resource: uuid.UUID, ai_policy: str) -> None:
@@ -517,17 +517,19 @@ def test_a_model_change_saved_while_a_call_is_decided_is_waited_for(
 
 def test_one_decision_reads_one_snapshot(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """The workspace is off and the entry on. Right after the egress's decision has read the entry, one commit turns
     the workspace on and the entry off. That decision must be the old state's own (workspace off), never the old entry
     and the new workspace switch side by side, which would let the call through to the last hop: the last hop is
-    never even reached. The positive control shows the same call does go once both are on."""
+    never even reached. A host entry: recording a call to it takes no settings row (ADR-036 point 5), so the commit
+    lands between any two reads a decision split in two would make. The positive control shows the same call does go
+    once both are on."""
     account = make_account()
     settings(live_db, account, enabled=False)
-    remote = recorders()
-    config = cfg(live_config, allowed=allow(remote))
-    to_remote = entry(live_db, account, "remote", url(remote))
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
     flipped: list[bool] = []
     reached: list[bool] = []
     post_json = outbound.post_json
@@ -541,19 +543,21 @@ def test_one_decision_reads_one_snapshot(
     def flip_after_the_lock(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if "FROM provider_configs e" in statement and not flipped:
             flipped.append(True)
-            with live_db.admin() as su:  # one transaction, committed here
+            # one transaction, committed here (admin() autocommits each statement unless in a transaction): the
+            # workspace and the entry are never both on
+            with live_db.admin() as su, su.transaction():
                 su.execute("UPDATE ai_settings SET enabled = true WHERE workspace_id = %s", (account.workspace_id,))
-                su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_remote,))
+                su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (to_host,))
 
     event.listen(engine, "after_cursor_execute", flip_after_the_lock)
     try:
-        assert refused(engine, config, call(account, to_remote)) == "workspace_ai_disabled"
+        assert refused(engine, config, call(account, to_host)) == "workspace_ai_disabled"
     finally:
         event.remove(engine, "after_cursor_execute", flip_after_the_lock)
-    assert flipped == [True] and reached == [] and remote.requests == []
+    assert flipped == [True] and reached == [] and local.requests == []
     with live_db.admin() as su:
-        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (to_remote,))
-    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+        su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (to_host,))
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
     assert [state for state, _ in runs(live_db, account)] == ["failed", "succeeded"]
 
 
@@ -583,10 +587,11 @@ def test_the_call_is_decided_again_right_before_it_is_written(
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     messages = [{"role": "user", "content": "checked"}]
-    handed = Call(account.workspace_id, account.user_id, to_remote, [], "summarize", "p1", {"messages": messages})
+    body = {"messages": messages, "max_tokens": 16}
+    handed = Call(account.workspace_id, account.user_id, to_remote, [], "summarize", "p1", body)
     during.append(lambda: messages.append({"role": "user", "content": "added later"}))
     assert send(engine, config, handed, timeout=5).status == 200
-    expected = {"messages": [{"role": "user", "content": "checked"}], "model": "m"}
+    expected = {"messages": [{"role": "user", "content": "checked"}], "max_tokens": 16, "model": "m"}
     assert [json.loads(body) for _, body in remote.requests] == [expected]
     canonical = json.dumps(expected, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     with live_db.admin() as su:
@@ -811,7 +816,7 @@ def test_resources_changed_while_the_call_is_handed_over_are_refused(
     messages = [{"role": "user", "content": "PRIVATE" if change == "cleared" else "public"}]
     resources = [document] if change == "cleared" else []
     handed = Call(account.workspace_id, account.user_id, to_remote, resources, "summarize", "p1",
-                  {"messages": messages})  # fmt: skip
+                  {"messages": messages, "max_tokens": 16})  # fmt: skip
     copies: list[str] = []
 
     def dumps(value: Any, **kwargs: Any) -> str:
@@ -1125,12 +1130,13 @@ def test_a_connection_the_pool_cannot_give_at_the_last_decision_is_a_refusal(
 
 def test_the_last_decision_keeps_to_the_call_deadline(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None,
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """While another transaction holds the workspace's settings row, the last decision cannot lock it: it gives up at
     the call's deadline with nothing written, not whenever the database lets go. Settling the run then waits for the
     same row with no time limit (ADR-036 point 5; writing the result back is not part of the deadline, ADR-031 point
-    3), so the call ends, refused and recorded as failed, once the row is let go."""
+    3), so the call ends, refused and recorded as failed, once the row is let go. Recording the call takes the row
+    too, so it is taken once the call is recorded, right before the last hop."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -1143,21 +1149,32 @@ def test_the_last_decision_keeps_to_the_call_deadline(
             send(engine, config, call(account, to_remote, text="held"), timeout=1)
         outcome.append(caught.value.reason)
 
-    sender = threading.Thread(target=calling)
-    with psycopg.connect(live_db.admin_url) as holder:
+    held: list[tuple[psycopg.Connection[Any], threading.Timer]] = []
+    post_json = outbound.post_json
+
+    def held_first(*args: Any, **kwargs: Any) -> Any:
+        holder = psycopg.connect(live_db.admin_url)
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
-        let_go = threading.Timer(6.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go = threading.Timer(6.0, holder.close)  # past the limit below, so a missing bound fails, not hangs
         let_go.start()
-        started = time.monotonic()
-        sender.start()
-        try:
-            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")  # the settlement: the last decision has given up
-            assert time.monotonic() - started < 3
-            assert remote.requests == []
-            assert runs(live_db, account)[-1] == ("running", {})
-        finally:
+        held.append((holder, let_go))
+        return post_json(*args, **kwargs)
+
+    monkeypatch.setattr(outbound, "post_json", held_first)
+    sender = threading.Thread(target=calling)
+    started = time.monotonic()
+    sender.start()
+    try:
+        assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")  # the settlement: the last decision has given up
+        assert time.monotonic() - started < 3
+        assert remote.requests == []
+        assert runs(live_db, account)[-1] == ("running", {})
+    finally:
+        for holder, let_go in held:
             let_go.cancel()
+            holder.close()
     sender.join(10)
+    monkeypatch.undo()
     assert outcome == ["timed_out"]
     assert remote.requests == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
@@ -1443,8 +1460,9 @@ def test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cos
         remote_model | {"location": "host", "base_url": url(local)}, remote_model, remote_model,
     ]  # fmt: skip
     assert [result.get("error") for _, result in runs(live_db, account)] == [None, None, "entry_disabled"]
-    # ADR-036: a remote run's ceiling is unknown until T029 works it out; the refusal wrote nothing and costs 0
-    assert [result.get("ceiling_unknown") for _, result in _runs(live_db, account)] == [None, True, True]
+    # ADR-036 point 3: a remote run that goes with no ceiling (its entry has no prices) is marked; the refusal is
+    # not, as it wrote nothing and costs 0
+    assert [result.get("ceiling_unknown") for _, result in _runs(live_db, account)] == [None, True, None]
 
 
 def test_an_address_the_settings_would_not_take_gets_nothing(

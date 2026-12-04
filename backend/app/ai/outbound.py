@@ -407,7 +407,8 @@ def post_json(
         if scheme == "https"
         else _PinnedHTTP(host, port, checked, end)
     )
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    # compact, as the egress counts a request's tools and response format toward its cost ceiling (ADR-036 point 3)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     try:  # connect before the timer starts, so the timer never fires while there is no socket to shut down
         conn.connect()
     except OSError:  # TimeoutError and ssl errors included; nothing has been written
