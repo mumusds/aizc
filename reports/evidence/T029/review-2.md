@@ -199,3 +199,23 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`0f404fd`，tv-pg17）：五个测试文件 465 个通过，`reports/runtime/t029-2-mutants/five-8.out` SHA-256 `389e617a773df09120c807c638961fe852411be35a6663bf2e2c32030a62cf1a`。
 
 高、中级条数：7、5、6、5、3、2、3。第 7 轮没有比第 6 轮少；第 8 轮是最后一轮，没有通过就停审，做收口复核。
+
+## 第 8 轮
+
+- 审核的提交：`334a23e...4872086`（effort xhigh）
+- 结论：changes_requested；高 0、中 3、低 0；没有跟进意见
+- 原始结果：`reports/runtime/codex-review-20261204T175627Z-r8.UZC2bC/review.json`，SHA-256 `9d5f0e0b7fd494f46174c1c64c312ae5bdfbe9dd36bcdf1f85e1f718678099e1`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`757e29a`） |
+|---|---|---|---|---|
+| R8-01 | 中 | 等锁用例分不出预算按哪一天核对：把 `TODAY` 的日期条件改成 `now()`，同一天里照样通过 | 成立：第 5 条原文“读取与核对时的‘当天’取执行那条语句的时刻（`statement_timestamp()`），不是事务开始的时刻：等锁跨过午夜的请求，看到的是新的一天”；现有的午夜用例挪的是历史运行，不是请求自己的时刻 | 新用例用可控的时钟：测试库的 `clock` schema 里有 `now()` 与 `statement_timestamp()`，返回真实时间加 `clock.shift` 的偏移；只有测试专用引擎的连接把 `clock` 排在 `pg_catalog` 前面（启动参数 `search_path`，`RESET ALL` 之后仍在）。偏移让午夜落在 2 秒以后；前一天一分钟前的运行花光了 1.00 的预算，新的一天什么都没花。调用的事务在午夜之前开始（断言），等设置行到午夜以后 0.5 秒才放开：调用发出，记在新的一天 |
+| R8-02 | 中 | 没有用例验证条目改成 host 或被删除以后，它当天花掉的仍算在当日已花里 | 成立：第 5 条原文“条目后来改成 host、改了身份或被删除，它当天已经花掉的都不变” | 新用例（参数化）：预算 0.01，一个条目按 `fake-cost-0.01` 花光；把它改成 host，或删除（运行留下，条目为 null）；另一个 remote 条目的调用 `budget_exhausted`，预留与结算 0，替身没有新增调用 |
+| R8-03 | 中 | 结算用例的默认 `max_tokens` 是 16，却要替身报 18 个输出词元；替身以后遵守上限时这些用例会失败 | 成立 | `made()` 的默认 `max_tokens` 改为 64（替身的固定回复至多 38 字节）；8 MiB 回复边界的两个用例显式申请 `max_tokens` 为 8 MiB |
+
+用例：`tests/security/test_egress_budget.py`（R8-01、R8-02），`tests/security/test_egress_settlement.py`（R8-03）。
+
+变异（`spec10.json`，3 个，在 `757e29a` 上跑）：3 个全部被抓到。当日已花按事务开始的日子筛选（`now()`），以及运行记成事务开始的时刻，被跨午夜的用例抓到；当日已花只算现在仍是 remote 的条目的运行，被 R8-02 的新用例抓到。日志 `reports/runtime/t029-2-mutants/batch8/mutants.log`，SHA-256 `aac38587a0d523359680503114d9bb7269dcbad8dc14b97e83bb367c31062ace`。
+
+回归（`757e29a`，tv-pg17）：五个测试文件 468 个通过，`reports/runtime/t029-2-mutants/five-9.out` SHA-256 `cc1bf188aa97a4a8e699868b2e28cd9ad494a45eb6035942f037c5bb58309e44`。
+
+高、中级条数：7、5、6、5、3、2、3、3。八轮用完，按规则停审，对第 8 轮之后的修复（`4872086...757e29a`）做收口复核。
