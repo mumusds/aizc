@@ -479,19 +479,20 @@ def end(saver: Saver, who: str) -> None:
 
 @pytest.mark.parametrize("ended", ["revoked", "user", "workspace"])
 @pytest.mark.parametrize("via", ["session", "token"])
-@pytest.mark.parametrize("what", ["cancel", "retry"])
+@pytest.mark.parametrize("what", ["cancel", "cancel at the jobs", "retry"])
 def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
     saver: Saver, engine: Any, what: str, via: str, ended: str
 ) -> None:
-    """The request waits on the save's row (cancel) or the job's (retry), held by someone else; its browser session,
-    or its access token, is revoked meanwhile, or its user or workspace is disabled: once the lock is let go the
-    request is refused 401, as a new one would be, and nothing changed."""
+    """The request waits on a lock someone else holds: a cancel on the save's row, or on its job's (the second it
+    takes, as a worker's heartbeat may hold it), a retry on the job's. Its browser session, or its access token, is
+    revoked meanwhile, or its user or workspace is disabled: once the lock is let go the request is refused 401, as a
+    new one would be, and nothing changed."""
     receipt = saver.save(REPO)
     if what == "retry":
         fail_for_good(engine, saver, receipt["job_id"])
     headers = issue(saver, ["ingest:write", "jobs:read"])[1] if via == "token" else None
     held = ("SELECT 1 FROM ingestions WHERE id = %s FOR UPDATE", receipt["ingestion_id"])
-    if what == "retry":
+    if what != "cancel":
         held = ("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", receipt["job_id"])
     with saver.db.admin() as holder:
         holder.autocommit = False
@@ -500,19 +501,19 @@ def test_a_credential_ended_while_its_request_waited_for_a_lock_writes_nothing(
             saver,
             holder,
             lambda: (
-                cancel(saver, receipt["ingestion_id"], headers)
-                if what == "cancel"
-                else retry(saver, receipt["job_id"], headers)
+                retry(saver, receipt["job_id"], headers)
+                if what == "retry"
+                else cancel(saver, receipt["ingestion_id"], headers)
             ),
         )
         end(saver, via if ended == "revoked" else ended)
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
     assert saver.rows("SELECT state FROM jobs WHERE id = %s", receipt["job_id"]) == [
-        ("queued" if what == "cancel" else "failed",)
+        ("failed" if what == "retry" else "queued",)
     ]
     assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [
-        ("accepted" if what == "cancel" else "failed",)
+        ("failed" if what == "retry" else "accepted",)
     ]
     agent = saver.page if via == "session" else TestClient(saver.page.app)
     assert agent.get(f"{JOBS}/{receipt['job_id']}", headers=headers or {}).status_code == 401  # as a new request
@@ -612,6 +613,9 @@ def test_a_failed_save_job_is_retried_and_makes_its_items_once(
         1,
         "handler_error",
     )
+    bystander = saver.save("https://e.org/other")  # another failed save of the workspace: not this retry's
+    fail_for_good(engine, saver, bystander["job_id"])
+    its_job = job(saver, bystander["job_id"])
 
     response = retry(saver, receipt["job_id"])
     assert response.status_code == 202
@@ -637,6 +641,8 @@ def test_a_failed_save_job_is_retried_and_makes_its_items_once(
     ((resource, _),) = resources(saver)
     assert saver.rows(payload, receipt["ingestion_id"]) == asked
     assert saver.rows("SELECT raw_input FROM resource_sources WHERE resource_id = %s", resource) == [(words,)]
+    assert job(saver, bystander["job_id"]) == its_job  # neither queued again nor run
+    assert saver.status(bystander["ingestion_id"])["status"] == "failed"
     after = job(saver, receipt["job_id"])
     assert (after["state"], after["attempt"]) == ("succeeded", 2)
     assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")  # succeeded: nothing to retry
