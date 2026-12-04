@@ -2571,3 +2571,20 @@ test('a job read 404 whose session check gets no answer is read again in its ten
   assert.equal(page.jobGets.length, 2);
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
 });
+
+test('a failed job read with a save whose items all failed for their own data has no retry, the job not read yet', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed()), status('failed', failed('ITEM_FAILED'))],
+    jobs: [job(), job({ attempt: 6 }), 'fail'], // the job read again gets no answer
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3);
+  assert.equal(page.button(zh['error.retry']), null, 'what was read of the job does not fit the save: no retry');
+});
