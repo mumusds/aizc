@@ -377,6 +377,17 @@ TWICE = Repeated(("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer 
 JOINED = httpx.Headers([("Authorization", f"Bearer {KEY}"), ("Authorization", f"Bearer {OTHER}")])
 
 
+class Joining(dict[str, str]):
+    """A dict subclass whose items() joins two keys' values into one header: only a plain dict is taken, so loosening
+    the check to isinstance would let it through (the second re-check's follow-up)."""
+
+    def items(self) -> Any:
+        return [("Authorization", ", ".join(self.values()))]
+
+
+SUBCLASSED = Joining({"Authorization": f"Bearer {KEY}", "authorization": f"Bearer {OTHER}"})
+
+
 @pytest.mark.parametrize(
     ("given", "headers", "tls", "reason"),
     [
@@ -394,6 +405,8 @@ JOINED = httpx.Headers([("Authorization", f"Bearer {KEY}"), ("Authorization", f"
         ({}, TWICE, True, "bad_header"),
         (JOINED, {}, True, "bad_header"),
         ({}, JOINED, True, "bad_header"),
+        (SUBCLASSED, {}, True, "bad_header"),
+        ({}, SUBCLASSED, True, "bad_header"),
     ],
     ids=[
         "http",
@@ -410,6 +423,8 @@ JOINED = httpx.Headers([("Authorization", f"Bearer {KEY}"), ("Authorization", f"
         "one name twice, from the caller",
         "values joined, given",
         "values joined, from the caller",
+        "a dict subclass, given",
+        "a dict subclass, from the caller",
     ],
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
