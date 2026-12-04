@@ -238,3 +238,22 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`9965488`，tv-pg17）：五个测试文件 468 个通过，`reports/runtime/t029-2-mutants/five-10.out` SHA-256 `163a0a00960aa8726924c0f64d2f201ad2cc02132dcd5486e49f2c1eebc44a84`。
 
 按停审以后的做法，修复后只复核修复差异（`757e29a` 之后），最多 5 次。
+
+## 收口复核之后的复核，第 1 次：没有通过
+
+- 审核的提交：收口之后的修复差异（`757e29a...31a4a11`，effort xhigh）
+- 结论：changes_requested；高 0、中 1、低 0；没有跟进意见
+- 原始结果：`reports/runtime/codex-review-20261204T184534Z-rclosing.aY8vVp/review.json`，SHA-256 `8c6a6502f9aaa7bc4e37463b716c13a6512fd6e8a020fb263ab643cee0881c6a`
+- 复核认可的：改成 host 时清空两项价格的修复（R8-02-C）；跨午夜用例不再受夏令时与固定 2 秒的影响。
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`c285bde`） |
+|---|---|---|---|---|
+| R8-01-C-1 | 中 | 跨午夜用例先用 `waiting_on_a_lock` 在整个 `pg_stat_activity` 里找等锁且语句含 `FOR NO KEY UPDATE` 的会话，再按持锁连接的 PID 只查一次：同一实例上别的会话正等这种锁时，前者提前返回，后者查到零行，正确的实现也会失败 | 成立：`waiting_on_a_lock`（`tests/security/test_egress.py`）不分会话 | 两次检查合成一次带时限的轮询（至多 10 秒）：同一条查询只取等锁（`wait_event_type = 'Lock'`）、语句含 `FOR NO KEY UPDATE`、被持锁连接的 PID 挡住（`pg_blocking_pids`）的会话，查到为止；断言恰好一个，偏移用同一行的 `xact_start` 与 `clock_timestamp()` 算 |
+
+变异（`spec12.json`，2 个，在 `c285bde` 上跑）：2 个全部被抓到：当日已花按事务开始的日子筛选（`now()`），以及运行记成事务开始的时刻，都被改写后的跨午夜用例抓到（只跑这一条）。日志 `reports/runtime/t029-2-mutants/batch10/mutants.log`，SHA-256 `d8106430c643c14c697ffa6fa77f3d5ec0076ed0c4f337d908a3cfd3cd38acf4`。
+
+回归（`c285bde`，tv-pg17）：五个测试文件 468 个通过，`reports/runtime/t029-2-mutants/five-11.out` SHA-256 `199a292b2757f303d2ed2007c5756b8fba6bfb5b3d8b7ee1b6b3ef67f8841a2a`。
+
+干扰核对（`c285bde`）：另一个会话先持有咨询锁，第二个会话等它，语句里带着 `FOR NO KEY UPDATE`（原来的 `waiting_on_a_lock` 会把它当成调用已经就位）；这时跑跨午夜用例，通过。脚本 `reports/runtime/t029-2-mutants/decoy.py`，输出 `decoy.out` SHA-256 `ab9d78d9ac9cf6cd62d9d9f30b25ae086e1966e54e14e970ddcb8dc629f61a08`；结束后库里没有留下那两个会话与咨询锁。
+
+修复后只复核这次的修复差异（`31a4a11` 之后），这是第 2 次（至多 5 次）。
