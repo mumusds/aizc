@@ -84,3 +84,21 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口、结算与用�
 第 4 轮的变异：第 6 批 4 个（`8bf2325`，同前的命令），全部抓到：和不设上限、价格不查类型、价格不查负数、一直等替身。`reports/runtime/t029-1-mutants/batch6/mutants.log`，SHA-256 `acca3fe1043c4648cabad5289a3811693fdde2db53cdbeeef4d1721a88803e0a`。
 
 高、中级条数：3。
+
+## 第 5 轮
+
+- 审核的提交：`4640824...5ae3fac`（effort xhigh）
+- 结论：changes_requested；高 0、中 3、低 0；跟进意见 1（同前）
+- 原始结果：`reports/runtime/codex-review-20261204T125343Z-r5.gUaTaE/review.json`，SHA-256 `ade932ca62154cc8efd0fb0c9e7fd1b841af276c9a1d7acf9c476d2574beaad2`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`0b3081e`、`3d35f9e`、`4fc34f0`） |
+|---|---|---|---|---|
+| R5-01 | 中 | 替身收下请求时截止时间已过，立即作答的替身仍被收下：`done.get(timeout=0)` 取得到已放进队列的回答 | 成立 | `_answered` 先算剩余时间，已到截止就以 `timed_out` 结束（请求已写出，`unknown`），不再起作答的线程；之后的有界等待只收截止之前放进队列的回答。新测试让替身收请求用 1.2 秒、期限 1 秒 |
+| R5-02 | 中 | 重排结果的序号可以超出这次请求的文档数 | 成立 | `conforms` 带上实际发出的请求体，每个序号要小于其中的文档数；新反例：一个文档、序号 1（序号 0 的正例原有） |
+| R5-03 | 中 | 回复含不是 UTF-8 的字节（编码的代理码点）也过得了生成的校验 | 成立：`json.loads` 读字节时用 surrogatepass | 先按严格 UTF-8 解码再读 JSON；生成的内容还要是 UTF-8 表示得了的文本（JSON 转义的单独代理码点 `\ud800` 也不算）。两条反例分开核对这两处：内容合法、别的字段里有编码的代理码点；内容是转义的代理码点。正例加上 2、3、4 字节的 UTF-8 |
+
+第 5 轮的变异：第 7 批 4 个（`3d35f9e`，命令 `uv run --frozen python -m pytest -q -rf -p no:cacheprovider tests/security/test_egress_settlement.py`），全部抓到，各由针对它的用例抓到：序号边界含等号、按字节直接读 JSON、内容只查是字符串、截止已过仍等替身作答。`reports/runtime/t029-1-mutants/batch7/mutants.log`，SHA-256 `131924b34f1ddd74e79a42f0a05f8283895bc14caf396718ab5d3e9576e7ade2`。
+
+受影响的三个测试文件（`0b3081e`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider tests/security/test_egress_settlement.py tests/security/test_egress.py tests/security/test_ai_settings_api.py` 退出码 0，231 个通过。
+
+高、中级条数：3。各轮 8、4、6、3、3：第 5 轮没有比第 4 轮少，第 6 轮若仍不少于 3 就停审，做收口复核。
