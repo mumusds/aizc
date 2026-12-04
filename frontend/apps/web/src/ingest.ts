@@ -119,7 +119,7 @@ const store = {
   putBack: null as ((receipt: Receipt) => boolean) | null, // the home page's bar, while it shows
   dropBar: null as (() => void) | null, // empties the home page's bar, while it shows
   // runs `go` once the server says the browser is still this session's (inThisSession), while the home page shows
-  confirm: null as ((go: () => void, not: () => void) => void) | null,
+  confirm: null as ((go: () => void, not: (unanswered: boolean) => void) => void) | null,
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
@@ -236,8 +236,21 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
         (failure: unknown) => {
           if (!mine()) return;
           store.reads.delete(id);
-          // the session ended: following stops until the same user signs in again (resume); else, ask again
-          if (!(failure instanceof ApiFailure && failure.status === 401)) again();
+          // the session ended: following stops until the same user signs in again (resume)
+          if (failure instanceof ApiFailure && failure.status === 401) return;
+          if (failure instanceof ApiFailure && failure.status === 404) {
+            // No such save for the browser's session: the browser is another account's now (signed in in another
+            // tab), or its record is gone. The session is checked: another account's, this account's receipts go;
+            // this one's, following stops; no answer, it is read again in its ten minutes.
+            store.confirm?.(
+              () => {},
+              (unanswered) => {
+                if (unanswered) again();
+              },
+            );
+            return;
+          }
+          again();
         },
       )
       .finally(() => clearTimeout(limit));
@@ -245,8 +258,15 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
   store.timers.set(id, { timer, session });
 }
 
-/** What was read of a failed save's job still holds: it failed for good, or it is no longer there. */
-const jobRead = (r: Receipt | undefined) => r?.jobState?.state === 'failed' || r?.jobState?.state === GONE;
+/** Of a failed save, an item its job's failure marked (not one that failed for its own data). */
+const markedByJob = (r: Receipt | undefined) =>
+  r?.status?.items.some((item) => item.status === 'failed' && !item.warnings.includes(OWN_FAILURE)) ?? false;
+/**
+ * What was read of a failed save's job still holds: it is no longer there, or it failed for good and the save's items
+ * say so (every failed item failed for its own data says the job ran again since, and ended).
+ */
+const jobRead = (r: Receipt | undefined) =>
+  r?.jobState?.state === GONE || (r?.jobState?.state === 'failed' && markedByJob(r));
 
 /**
  * A failed save's job (getJob): retried while it failed with attempts left; one queued again elsewhere is followed.
@@ -279,10 +299,22 @@ function readJob(id: number, session: number, andSave = false) {
         // asked again while the receipt is followed (else when the home page shows again); a 401 ends the session
         const now = find(id);
         if (failure instanceof ApiFailure && failure.status === 401) return;
+        const askAgain = () => {
+          const kept = find(id);
+          if (!kept || Date.now() + POLL_LATER_MS >= kept.deadline) return;
+          const timer = setTimeout(() => {
+            store.timers.delete(id);
+            const still = find(id);
+            // not past its ten minutes (a page held asleep meanwhile reads nothing): else when the home page shows
+            if (still && Date.now() < still.deadline) readJob(id, session, andSave);
+          }, POLL_LATER_MS);
+          store.timers.set(id, { timer, session });
+        };
         if (failure instanceof ApiFailure && failure.status === 404) {
           // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
           // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
-          // is still this session's; else the page catches up and this account's receipts go.
+          // is still this session's; another account's, the page catches up and this account's receipts go; no
+          // answer, the job is read again in its ten minutes.
           store.confirm?.(
             () => {
               const kept = find(id);
@@ -290,18 +322,13 @@ function readJob(id: number, session: number, andSave = false) {
               update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
               if (andSave && kept.ingestion) follow(id, kept.ingestion, 0);
             },
-            () => {},
+            (unanswered) => {
+              if (unanswered) askAgain();
+            },
           );
           return;
         }
-        if (!now || Date.now() + POLL_LATER_MS >= now.deadline) return;
-        const timer = setTimeout(() => {
-          store.timers.delete(id);
-          const kept = find(id);
-          // not past its ten minutes (a page held asleep meanwhile reads nothing): else when the home page shows again
-          if (kept && Date.now() < kept.deadline) readJob(id, session, andSave);
-        }, POLL_LATER_MS);
-        store.timers.set(id, { timer, session });
+        if (now) askAgain();
       },
     )
     .finally(() => clearTimeout(limit));
@@ -557,6 +584,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       receipt.status?.status === 'failed' &&
       receipt.jobState?.state === 'failed' &&
       receipt.jobState.attempt < ATTEMPTS_MAX &&
+      markedByJob(receipt) &&
       !receipt.retrying &&
       receipt.session === current() &&
       Date.now() - receipt.first < RETRY_FOR_MS,
@@ -601,7 +629,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
    * gives no answer within CHECK_AGAIN_MS.
    */
   const inThisSession = useCallback(
-    (go: () => void, not: () => void) => {
+    (go: () => void, not: (unanswered: boolean) => void) => {
       const from = current();
       // in a turn of the sign-ins and sign-outs (session.tsx): no other tab signs in or out between the answer and `go`
       void turn(async (signal) => {
@@ -612,27 +640,29 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         let me: { id?: unknown; workspace_id?: unknown; csrf_token?: unknown };
         try {
           me = await call<typeof me>('GET', '/auth/me', undefined, { signal: given.signal });
-        } catch {
-          return not(); // not asked: nothing sent (a 401 ends the session, and the receipt stays in the store)
+        } catch (failure) {
+          // not answered (offline, a server error, no answer in time), or a 401 that ends the session: nothing sent,
+          // and the receipt stays in the store
+          return not(!(failure instanceof ApiFailure && failure.status === 401));
         } finally {
           clearTimeout(limit);
           signal.removeEventListener('abort', giveUp);
         }
-        if (current() !== from || store.owner !== owner) return not(); // the page has moved on since it asked
+        if (current() !== from || store.owner !== owner) return not(false); // the page has moved on since it asked
         if (`${String(me.id)}:${String(me.workspace_id)}` !== owner) {
           // someone else's browser now: this account's receipts, drafts and bar go at once (shown or kept for another
           // page), and the page catches up
           forget();
           store.dropBar?.();
           void recheck(from);
-          return not();
+          return not(false);
         }
         if (me.csrf_token !== token) {
           // the same user, another session: this session's unknown receipts are retried no more, at once (their
           // drafts can be put back), whether or not the page manages to catch up now
           change(store.receipts.map((r) => (r.session === from ? { ...r, session: -1 } : r)));
           void recheck(from);
-          return not();
+          return not(false);
         }
         go();
       });
