@@ -25,7 +25,8 @@ Header names must be tokens and values printable Latin-1 (tab allowed); anything
 with a fixed reason that never repeats the value (an API key copied with a trailing newline, say). The headers that
 frame the request and name its destination (Host, Content-Length, Transfer-Encoding, Connection, Content-Type) are
 the transport's own, made from the checked address and the body, and refused the same way: a Host given otherwise
-could send the request, a key with it, to another site behind the verified one (R4-02).
+could send the request, a key with it, to another site behind the verified one (R4-02). A header named twice by one
+side, whatever its case, is refused too (R5-02).
 
 `timeout` starts before the lookup. An IP literal needs no lookup. A name is looked up on a small pool of resolver
 threads and the caller waits only for
@@ -162,6 +163,14 @@ def _address_allowed(config: AppConfig, target: Target, candidate: Candidate, po
 
 HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 TRANSPORT_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection", "content-type"})
+
+
+def _headers_ok(headers: Mapping[str, str]) -> bool:
+    """Each header well formed and named once, whatever its case: two Authorization headers would leave the receiver
+    to pick one (R5-02)."""
+    return all(_header_ok(name, value) for name, value in headers.items()) and len(
+        {name.lower() for name in headers}
+    ) == len(headers)
 
 
 def _header_ok(name: str, value: str) -> bool:
@@ -419,7 +428,7 @@ def post_json(
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     headers = dict(headers or {})
     scheme, host, port, request_path = _url(config, target, path)
-    if not all(_header_ok(name, value) for name, value in headers.items()):
+    if not _headers_ok(headers):
         raise Refused("bad_header")
     verified = scheme == "https"
     if not verified and any(name.lower() == "authorization" for name in headers):
@@ -450,10 +459,10 @@ def post_json(
         with deadline:
             with sending(end) if sending is not None else contextlib.nullcontext() as given:
                 credentials = dict(given or {})
+                if not _headers_ok(credentials):  # first, as for the caller's headers (R5-03)
+                    raise Refused("bad_header")
                 if credentials and not verified:
                     raise Refused("insecure_transport")
-                if not all(_header_ok(name, value) for name, value in credentials.items()):
-                    raise Refused("bad_header")
                 given_names = {name.lower() for name in credentials}
                 kept = {name: value for name, value in headers.items() if name.lower() not in given_names}
                 if deadline.passed():  # checked right before anything is written

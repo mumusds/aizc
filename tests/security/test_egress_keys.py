@@ -364,6 +364,9 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
         ({"Authorization": f"Bearer {KEY}", "Host": "other.test"}, {}, True, "bad_header"),
         ({"Authorization": f"Bearer {KEY}"}, {"host": "other.test"}, True, "bad_header"),
         ({"Authorization": f"Bearer {KEY}"}, {"Content-Length": "0"}, True, "bad_header"),
+        ({"Authorization": f"Bearer {KEY}", "authorization": f"Bearer {OTHER}"}, {}, True, "bad_header"),
+        ({}, {"Authorization": f"Bearer {KEY}", "authorization": f"Bearer {OTHER}"}, True, "bad_header"),
+        ({"Authorization": f"Bearer {KEY}", "Host": "other.test"}, {}, False, "bad_header"),
     ],
     ids=[
         "http",
@@ -373,6 +376,9 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
         "Host given",
         "Host from the caller",
         "Content-Length from the caller",
+        "two given",
+        "two from the caller",
+        "Host given over http",
     ],
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
@@ -381,7 +387,8 @@ def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
 ) -> None:  # fmt: skip
     """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run).
     The headers that frame the request and name its destination are the transport's: one given, from either side,
-    sends nothing (R4-02)."""
+    sends nothing (R4-02), and is bad_header over http too (R5-03). One side naming a header twice sends nothing
+    (R5-02)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
     try:
         scheme = "https" if tls else "http"
@@ -545,3 +552,35 @@ def test_a_trust_file_that_cannot_be_loaded_sends_nothing_and_costs_nothing(
         assert outbound.post_json(cfg, to, "/chat/completions", PAYLOAD, trust=missing).status == 200
     finally:
         plain.close()
+
+
+@pytest.mark.parametrize("written", ["mo\u200cdel.test", "xn--model-st3b.test"], ids=["a joiner", "its punycode"])
+def test_a_name_a_browser_refuses_is_never_looked_up(
+    written: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    endpoint: Recorder, trust: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """A zero-width non-joiner out of context, written as such or punycoded: the settings take the address (Python's
+    IDNA 2003 codec drops the joiner), a browser does not (IDNA 2008's context rule), and the egress sends nowhere:
+    bad_url before any lookup, nothing decrypted (R5-01)."""
+    looked_up: list[str] = []
+    lookup = socket.getaddrinfo
+
+    def recording(host: Any, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return lookup(host, *args, **kwargs)
+
+    opened: list[bytes] = []
+
+    def unseal(master: bytes, stored: bytes, associated: bytes) -> str:
+        opened.append(stored)
+        return KEY
+
+    account = make_account()
+    base_url = f"https://{written}:{endpoint.port}/v1"
+    (entry,) = saved(live_config, account, REMOTE | {"base_url": base_url, "api_key": KEY})
+    monkeypatch.setattr(socket, "getaddrinfo", recording)
+    monkeypatch.setattr(keys, "unseal", unseal)
+    made = call(account, uuid.UUID(entry["id"]))
+    assert refused(engine, config(live_config, endpoint), made, trust) == "bad_url"
+    assert (looked_up, opened, endpoint.requests) == ([], [], [])
+    assert runs(live_db, account) == [("failed", {"error": "bad_url"})]

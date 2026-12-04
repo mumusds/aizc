@@ -353,8 +353,21 @@ def _host(host: str) -> str | None:
 def ascii_host(host: str) -> str | None:
     """A host name as a browser reaches it (`_host`): the one name the model egress looks up, verifies the
     certificate against and sends as Host, so an internationalized name does not reach another host (faß.example is
-    xn--fa-hia.example, which Python's own IDNA codec would make fass.example; T029 R3-01)."""
-    return _host(host)
+    xn--fa-hia.example, which Python's own IDNA codec would make fass.example; T029 R3-01). Stricter than `_host`:
+    each punycoded label must also be a valid IDNA 2008 label (joiners and other characters in their context, bidi,
+    code points), so a name a browser refuses, such as one with a zero-width non-joiner out of context, is no host
+    here either (R5-01). An emoji name, which a browser takes, is refused too: the egress sends nowhere rather than
+    somewhere unsure."""
+    reached = _host(host)
+    if reached is None:
+        return None
+    for label in reached.split("."):
+        if label.startswith("xn--"):
+            try:
+                idna.ulabel(label)
+            except (idna.IDNAError, UnicodeError):
+                return None
+    return reached
 
 
 def _escaped(part: str) -> str:
