@@ -37,6 +37,13 @@ test('the built manifest is MV3 and every visible string comes from contracts/i1
   }
 });
 
+test('the extension ships design/tokens.css itself, the tokens the web app uses', async (t) => {
+  const outDir = await tempDir(t);
+  await build({ outDir });
+  const shipped = await readFile(path.join(outDir, 'tokens.css'), 'utf8');
+  assert.equal(shipped, await readFile(path.join(repoRoot, 'design/tokens.css'), 'utf8'));
+});
+
 test('a manifest placeholder with no catalog entry fails the build', async (t) => {
   const dir = await tempDir(t);
   const manifestFile = path.join(dir, 'manifest.json');
