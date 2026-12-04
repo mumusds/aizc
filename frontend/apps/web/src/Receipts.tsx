@@ -1,6 +1,7 @@
 // The receipts under the command bar (docs/31 §5, w03-receipts, ADR-037): one row for each item of a save, its type
 // mark, its title and its state; one row for a save that has no items yet (sending, or not saved), titled by the first
-// line of what was typed. The latest save first.
+// line of what was typed. The latest save first. A save that ended with items it did not make shows its one remedy
+// (ADR-040) on the first of them: its job's retry, or its draft put back into the bar.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
 import { type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi, unsettled } from './ingest.ts';
@@ -75,19 +76,34 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
       if (!receipt.status || receipt.status.items.length === 0) {
         return [one(text('receipt.saved_processing'), <Pill>{text('state.processing.queued')}</Pill>)];
       }
-      return receipt.status.items.map((item) => {
-        const mark = markFor(item.resource_type, item.resource_subtype);
-        const { sub, pill, tone } = stateOf(item, text);
-        return (
-          <Row
-            key={`${receipt.id}-${item.id}`}
-            mark={mark && <TypeMark type={mark} />}
-            title={item.title ?? title}
-            sub={sub ?? false}
-            meta={<Pill tone={tone}>{pill}</Pill>}
-          />
+      {
+        const remedy = api.jobRetryable(receipt) ? (
+          <button type="button" className="linkish" onClick={() => api.retryJob(receipt.id)}>
+            {text('error.retry')}
+          </button>
+        ) : (
+          restore
         );
-      });
+        const first = receipt.status.items.find((item) => item.status === 'failed');
+        return receipt.status.items.map((item) => {
+          const mark = markFor(item.resource_type, item.resource_subtype);
+          const { sub, pill, tone } = stateOf(item, text);
+          return (
+            <Row
+              key={`${receipt.id}-${item.id}`}
+              mark={mark && <TypeMark type={mark} />}
+              title={item.title ?? title}
+              sub={sub ?? false}
+              meta={
+                <>
+                  <Pill tone={tone}>{pill}</Pill>
+                  {item === first && remedy}
+                </>
+              }
+            />
+          );
+        });
+      }
   }
 }
 

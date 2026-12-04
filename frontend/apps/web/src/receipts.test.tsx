@@ -10,7 +10,15 @@ import { createRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
-import { firstLine, forgetReceipts, type IngestionItem, type IngestionStatus } from './ingest.ts';
+import {
+  ATTEMPTS_MAX,
+  firstLine,
+  forgetReceipts,
+  type IngestionItem,
+  type IngestionStatus,
+  POLL_FOR_MS,
+  SAVE_WAIT_MS,
+} from './ingest.ts';
 import { readFileSync } from 'node:fs';
 import { rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
@@ -39,6 +47,27 @@ const RECEIPT = {
   status_url: `/api/v1/ingestions/${ID}`,
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+const JOB = RECEIPT.job_id;
+/** The contract's Job (getJob), every field. */
+interface Job {
+  id: string;
+  state: 'queued' | 'running' | 'retry_wait' | 'succeeded' | 'failed' | 'cancelled' | 'blocked';
+  stage: string;
+  attempt: number;
+  max_attempts: number;
+  error_code: string | null;
+  updated_at: string;
+}
+const job = (over: Partial<Job> = {}): Job => ({
+  id: JOB,
+  state: 'failed',
+  stage: 'ingest',
+  attempt: 3,
+  max_attempts: 3,
+  error_code: 'handler_error',
+  updated_at: '2026-12-03T00:00:00Z',
+  ...over,
+});
 
 let mounted: (() => Promise<void>) | null = null;
 afterEach(async () => {
@@ -91,6 +120,8 @@ async function home(
     preferences,
     me,
     meWait,
+    jobs = [],
+    retried,
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
@@ -99,6 +130,8 @@ async function home(
     preferences?: Promise<void>; // the preferences are answered once this settles
     me?: () => typeof LIN; // who GET /auth/me says is signed in, once the page is up (another tab may change it)
     meWait?: () => Promise<void>; // GET /auth/me answers once this settles, once the page is up
+    jobs?: (Job | 'fail')[]; // each GET of the save's job, the next of these (the last one again when they run out)
+    retried?: (n: number) => Promise<Response> | Response; // each POST of its retry (202 with its JobReceipt by default)
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
@@ -107,6 +140,8 @@ async function home(
   let hangReads = false; // status reads that never answer (until given up)
   const posts: Sent[] = [];
   const gets: string[] = [];
+  const jobGets: string[] = [];
+  let retries = 0;
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -157,6 +192,20 @@ async function home(
       const next = statuses[Math.min(gets.length, statuses.length) - 1];
       if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
       return json(200, next);
+    }
+    if (path === `/jobs/${JOB}` && method === 'GET') {
+      jobGets.push(path);
+      const next = jobs[Math.min(jobGets.length, jobs.length) - 1];
+      if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
+      return json(200, next);
+    }
+    if (path === `/jobs/${JOB}/retry` && method === 'POST') {
+      retries += 1;
+      const answer = retried ? retried(retries) : json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` });
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
+        Promise.resolve(answer).then(resolve, reject);
+      });
     }
     throw new Error(`unexpected ${method} ${url}`);
   }) as typeof fetch;
@@ -247,6 +296,8 @@ async function home(
     bar,
     posts,
     gets,
+    jobGets,
+    retries: () => retries,
     checksOut: () => checksOut,
   };
 }
@@ -328,7 +379,7 @@ test('each item is a row with its type, title and state, a text a snippet, a fai
       mark: zh['type.article'],
       title: 'https://e.org/a',
       sub: zh['receipt.failed'],
-      meta: zh['state.processing.failed'],
+      meta: zh['state.processing.failed'] + zh['receipt.restore'], // failed for its own data: the bar (ADR-040)
     },
     { mark: zh['type.website.bookmark'], title: 'https://e/', sub: null, meta: zh['receipt.cancelled'] },
   ]);
@@ -1603,4 +1654,179 @@ test('in English the receipt is in English', async (t) => {
     },
   ]);
   assert.equal(page.section()?.querySelector('.section-title span')?.textContent, en['receipt.title']);
+});
+
+// ---------------------------------------------------------------- the remedies of a failed save (T035, ADR-040)
+
+const LINKS = 'https://github.com/xxx/xxx https://e.org/b';
+/** Both items of a save of LINKS, failed: with their job (its code), or for their own data (ITEM_FAILED). */
+const failed = (code = 'handler_error') => [
+  item({ id: 'a', status: 'failed', warnings: [code] }),
+  item({ id: 'b', status: 'failed', resource_type: 'website', title: 'https://e.org/b', warnings: [code] }),
+];
+const made = () => [
+  item({ id: 'a', status: 'succeeded' }),
+  item({ id: 'b', status: 'succeeded', resource_type: 'website', title: 'https://e.org/b' }),
+];
+const metas = (page: Awaited<ReturnType<typeof home>>) => page.rows().map((row) => row.meta);
+const FAILED = zh['state.processing.failed'];
+
+test('a save whose job failed for good has one retry, on its first failed item; retried, it is followed to its end', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]),
+      status('completed', made()),
+    ],
+    jobs: [job()],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0); // the save (failed), then its job
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+  assert.equal(page.jobGets.length, 1);
+  assert.equal(page.button(zh['receipt.restore']), null, 'one remedy at a time: the retry');
+  assert.ok(!page.container.textContent?.includes(zh['error.fetch.keep_link']), 'no keep-the-link-only in M1');
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.retries(), 1);
+  assert.equal(page.button(zh['error.retry']), null, 'asked once: it goes');
+  assert.equal(page.button(zh['receipt.restore']), null, 'nor is the bar offered meanwhile');
+  await page.wait(0); // read again at once
+  assert.deepEqual(metas(page), [zh['state.processing.queued']]);
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+  assert.equal(page.retries(), 1);
+});
+
+test('a job whose attempts are spent has no retry: the save can be put back into the bar, when it is empty', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job({ attempt: ATTEMPTS_MAX })] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
+  assert.equal(page.button(zh['error.retry']), null);
+  await page.type('next');
+  assert.ok(page.button(zh['receipt.restore'])?.disabled, 'the bar holds another draft');
+  await page.type('');
+  await act(async () => page.button(zh['receipt.restore'])?.click());
+  await settle();
+  assert.equal(page.bar()?.value, LINKS, 'what was typed is back in the bar, to be changed and saved anew');
+  assert.equal(page.button(zh['receipt.restore']), null, 'put back: the button goes');
+  assert.equal(page.retries(), 0);
+});
+
+test('a retry is offered a day from the first try: then the save can be put back instead', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job()] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.ok(page.button(zh['error.retry']));
+  await page.later(DAY_MS - 1000);
+  assert.ok(page.button(zh['error.retry']), 'still in its day');
+  await page.wait(2000); // the page redraws when the day is over, nothing else asked of it
+  assert.equal(page.button(zh['error.retry']), null);
+  assert.ok(page.button(zh['receipt.restore']));
+});
+
+test('a save whose items all failed for their own data has no retry (its job is done): it can be put back', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed('ITEM_FAILED'))],
+    jobs: [job({ state: 'succeeded', attempt: 1, error_code: null })],
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
+});
+
+test('a retry whose answer is lost reads the save again: queued, it is followed; still failed, the retry is back', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]),
+      status('completed', made()),
+    ],
+    jobs: [job()],
+    retried: () => new Promise<Response>(() => {}), // no answer
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(SAVE_WAIT_MS); // given up
+  await page.wait(0);
+  assert.deepEqual(metas(page), [zh['state.processing.queued']], 'the job was queued after all');
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+});
+
+test('a retry refused (409) or failed reads the job again: what it says now decides the remedy', async (t) => {
+  for (const [answer, now, remedy] of [
+    [json(409, { error: { code: 'invalid_state' } }), job({ attempt: ATTEMPTS_MAX }), zh['receipt.restore']],
+    [json(503, { error: { code: 'unavailable' } }), job(), zh['error.retry']],
+  ] as const) {
+    forgetReceipts();
+    const page = await home(t, {
+      statuses: [status('failed', failed())],
+      jobs: [job(), now],
+      retried: () => answer.clone(),
+    });
+    await page.type(LINKS);
+    await page.enter();
+    await page.wait(0);
+    await act(async () => page.button(zh['error.retry'])?.click());
+    await settle();
+    await page.wait(0);
+    assert.equal(page.jobGets.length, 2);
+    assert.deepEqual(metas(page), [FAILED + remedy, FAILED]);
+    await mounted?.();
+    mounted = null;
+  }
+});
+
+test('a job not read (no answer) is asked again while the save is followed', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: ['fail', job()] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED, FAILED], 'no remedy before the job is known');
+  await page.wait(3000);
+  assert.equal(page.jobGets.length, 2);
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+});
+
+test('a save still in progress after its ten minutes is read again, ten minutes more, when the home page shows again', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await page.wait(POLL_FOR_MS);
+  const stopped = page.gets.length;
+  await page.wait(60_000);
+  assert.equal(page.gets.length, stopped, 'followed ten minutes, then not');
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, stopped + 1, 'read again when the home page shows');
+  await page.wait(1000);
+  assert.equal(page.gets.length, stopped + 2, 'and followed');
+  await page.wait(POLL_FOR_MS);
+  const again = page.gets.length;
+  await page.wait(60_000);
+  assert.equal(page.gets.length, again, 'ten minutes more');
+});
+
+test('a retry asked once the browser is signed in as another account sends nothing, and the receipts go', async (t) => {
+  const page = await home(t, { statuses: [status('failed', failed())], jobs: [job()], me: () => lin() });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.retries(), 0);
+  assert.equal(page.section(), null);
 });
