@@ -3,7 +3,7 @@
 // save, read again and again while the job waits, until the worker has made it. The worker's double
 // (tests/e2e/backend.py) fails the retry account's saves' jobs until this test lets them go.
 import { randomUUID } from 'node:crypto';
-import { expect, test } from '@playwright/test';
+import { expect, type Response, test } from '@playwright/test';
 import { account } from './accounts.ts';
 import { copy } from './copy.ts';
 import { holdWorker, release } from './worker.ts';
@@ -25,6 +25,33 @@ interface Ingestion {
   items: { status: string }[];
 }
 
+const READING = 'reading'; // a read whose answer is still being taken in
+
+/**
+ * A read as the page got it: its status and its items' when it is a 200 with a body that is one; else what it was
+ * instead (another status, or a body that did not read), so that an assertion on the reads sees it.
+ */
+async function readOf(response: Response): Promise<Ingestion> {
+  if (response.status() !== 200) return { status: `HTTP ${response.status()}`, items: [] };
+  try {
+    const body = (await response.json()) as Ingestion;
+    return { status: body.status, items: body.items.map((item) => ({ status: item.status })) };
+  } catch (error) {
+    return { status: `unreadable: ${String(error)}`, items: [] };
+  }
+}
+
+/** A job read as the page got it, the same way (readOf). */
+async function jobOf(response: Response): Promise<Job> {
+  if (response.status() !== 200) return { state: `HTTP ${response.status()}`, attempt: -1 };
+  try {
+    const body = (await response.json()) as Job;
+    return { state: body.state, attempt: body.attempt };
+  } catch (error) {
+    return { state: `unreadable: ${String(error)}`, attempt: -1 };
+  }
+}
+
 test.use({ locale: 'zh-CN' });
 
 test('a save whose job failed for good is retried from its receipt and followed until it is made', async ({ page }) => {
@@ -36,7 +63,7 @@ test('a save whose job failed for good is retried from its receipt and followed 
   await page.getByRole('button', { name: text('auth.login') }).click();
   await expect(page).toHaveURL(/\/$/);
   // What the page reads of the save (getIngestion) and of its job (getJob), and what its retries (retryJob) are
-  // answered, in order.
+  // answered, each in the order the answers came (a slot taken at once, filled once its body is in).
   const reads: Ingestion[] = [];
   const jobReads: Job[] = [];
   const retried: number[] = [];
@@ -46,13 +73,14 @@ test('a save whose job failed for good is retried from its receipt and followed 
     if (method === 'POST' && RETRY.test(at)) retried.push(response.status());
     if (method !== 'GET') return;
     if (JOB.test(at)) {
-      const body = (await response.json().catch(() => null)) as Job | null;
-      if (body) jobReads.push({ state: body.state, attempt: body.attempt });
+      const slot = jobReads.push({ state: READING, attempt: -1 }) - 1;
+      jobReads[slot] = await jobOf(response);
     } else if (at.startsWith(`${SAVES}/`)) {
-      const body = (await response.json().catch(() => null)) as Ingestion | null;
-      if (body) reads.push({ status: body.status, items: body.items.map((item) => ({ status: item.status })) });
+      const slot = reads.push({ status: READING, items: [] }) - 1;
+      reads[slot] = await readOf(response);
     }
   });
+  const taken = (list: Ingestion[]) => list.every((read) => read.status !== READING);
   const shown = (read: Ingestion) => [read.status, read.items.map((item) => item.status)];
   const field = page.getByRole('textbox', { name: text('command.label') });
   const row = page.locator('section.receipts .row');
@@ -71,13 +99,18 @@ test('a save whose job failed for good is retried from its receipt and followed 
   const { job_id: job } = (await answer.json()) as { job_id: string };
   await expect(field).toHaveValue('');
 
-  // Failed for good, its attempts not spent: the receipt shows so and offers the retry, not the draft back.
-  await expect(pill).toBeVisible({ timeout: WORKER_MS });
+  // Failed for good, its attempts not spent: the receipt shows so (each mark seen once it says so, not an earlier
+  // one) and offers the retry, not the draft back. Every read of the save was a whole answer.
   await expect(pill).toHaveText(text('state.processing.failed'), { timeout: WORKER_MS });
-  await expect(row.locator('.row__sub')).toBeVisible();
+  await expect(pill).toBeVisible();
   await expect(row.locator('.row__sub')).toHaveText(text('receipt.failed'));
+  await expect(row.locator('.row__sub')).toBeVisible();
   await expect(retry).toBeVisible();
   await expect(restore).toHaveCount(0);
+  await expect.poll(() => taken(reads)).toBe(true);
+  expect(
+    reads.map((read) => read.status).filter((status) => !['accepted', 'processing', 'failed'].includes(status)),
+  ).toEqual([]);
   expect(shown(reads.at(-1) ?? { status: '', items: [] })).toEqual(['failed', ['failed']]);
   await expect.poll(() => jobReads).toEqual([{ state: 'failed', attempt: 1 }]);
 
@@ -91,10 +124,11 @@ test('a save whose job failed for good is retried from its receipt and followed 
     try {
       await retry.click();
       await expect.poll(() => retried).toEqual([202]);
-      await expect.poll(() => since().length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
-      expect(since().map(shown)).toEqual(since().map(() => ['processing', ['queued']]));
-      await expect(pill).toBeVisible();
+      await expect.poll(() => (taken(since()) ? since().length : 0), { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+      const held = since().filter((read) => read.status !== READING); // a read under way now is not one of these
+      expect(held.map(shown)).toEqual(held.map(() => ['processing', ['queued']]));
       await expect(pill).toHaveText(text('state.processing.queued'));
+      await expect(pill).toBeVisible();
       await expect(retry).toHaveCount(0);
       await expect(restore).toHaveCount(0);
     } finally {
@@ -102,6 +136,11 @@ test('a save whose job failed for good is retried from its receipt and followed 
     }
     await expect.poll(() => reads.at(-1)?.status, { timeout: WORKER_MS }).toBe('completed');
     expect(shown(reads.at(-1) ?? { status: '', items: [] })).toEqual(['completed', ['succeeded']]);
+    expect(
+      since()
+        .map((read) => read.status)
+        .filter((status) => !['processing', 'completed'].includes(status)),
+    ).toEqual([]);
     await expect(pill).toHaveText(text('receipt.done'), { timeout: WORKER_MS });
     await expect(pill).toBeVisible();
     await expect(retry).toHaveCount(0);
