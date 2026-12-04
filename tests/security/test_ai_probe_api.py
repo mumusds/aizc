@@ -3,8 +3,10 @@ replays its receipt; the refusals queue nothing; 422s before 409s."""
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx2 as httpx
@@ -12,8 +14,11 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, bearer, browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from test_ai_settings_api import EMBED, LOCAL_GEN, REMOTE, add_connector, host, put, settings, signed_in
 
+from app.ai import probe
+from app.api import ai_probe
 from app.config import AppConfig
 from app.main import create_app
 
@@ -55,6 +60,49 @@ def probe_jobs(live_db: LiveDatabase, account: Account) -> list[tuple[Any, ...]]
             "SELECT id, type, state, dedupe_key, payload, max_attempts FROM jobs WHERE workspace_id = %s ORDER BY id",
             (account.workspace_id,),
         ).fetchall()
+
+
+def priced_around_the_api(live_db: LiveDatabase, entry: dict[str, Any], prices: str) -> None:
+    """Stores prices setAISettings would not take (those it takes have at most four decimals)."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE provider_configs SET capabilities = capabilities || %s::jsonb WHERE id = %s", (prices, entry["id"])
+        )
+
+
+@contextmanager
+def same_key_held(ai_app: FastAPI, account: Account, key: str = "probe-1") -> Iterator[Any]:
+    """A transaction of the app's that holds the lock a probe request with `key` takes; yields the connection."""
+    with ai_app.state.engine.connect() as holder:
+        ai_probe.same_key(holder, account.workspace_id, probe.dedupe_key(key))
+        yield holder
+        holder.rollback()
+
+
+def blocked_behind(live_db: LiveDatabase, holder: Any) -> None:
+    """Returns once some session waits for a lock the holder has; fails after 10 s."""
+    pid = holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    deadline = time.monotonic() + 10
+    with live_db.admin() as su:
+        while time.monotonic() < deadline:
+            waiting = su.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (pid,)
+            ).fetchone()
+            if waiting and waiting[0] > 0:
+                return
+            time.sleep(0.02)
+    pytest.fail("nothing started waiting for the held lock")
+
+
+def queue_held(live_db: LiveDatabase, account: Account, payload: dict[str, Any], key: str = "probe-1") -> uuid.UUID:
+    """A probe job with the key, committed as a request holding the key's lock would."""
+    with live_db.admin() as su:
+        job = su.execute(
+            "INSERT INTO jobs(workspace_id, type, payload, dedupe_key) VALUES (%s, 'ai_probe', %s, %s) RETURNING id",
+            (account.workspace_id, json.dumps(payload), probe.dedupe_key(key)),
+        ).fetchone()
+    assert job is not None
+    return uuid.UUID(str(job[0]))
 
 
 def fields(response: httpx.Response, contract: Contract) -> list[str]:
@@ -116,15 +164,17 @@ def test_the_same_key_replays_its_receipt_whatever_the_entry_is_now(
 
 @pytest.mark.parametrize(
     "case",
-    ["switched off", "workspace AI off", "connector", "withdrawn host", "price unknown", "max_cost short",
-     "switched off and changed"],
+    ["switched off", "workspace AI off", "connector", "withdrawn host", "price unknown", "no ceiling amount",
+     "max_cost short", "a hair over max_cost", "switched off and changed"],
 )  # fmt: skip
 def test_an_entry_that_cannot_be_probed_now_is_refused_and_nothing_is_queued(
     case: str, ai_app: FastAPI, live_config: AppConfig, make_account: Callable[..., Account],
     live_db: LiveDatabase, contract: Contract,
 ) -> None:  # fmt: skip
     """422 on body.provider_id for the entry, on body.max_cost when it does not cover one attempt's ceiling (0.1045
-    at these prices); a 422 comes before a changed version's 409."""
+    at these prices); a 422 comes before a changed version's 409. Prices stored around setAISettings: an input price
+    of 1e-16383 makes the ceiling no amount (one more decimal than the numeric holds), so it is not known; 1e-27 makes
+    it 0.010000000000000000000000000001044, over a cent, which a product rounded to 28 digits would let through."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     app, max_cost, where = ai_app, 0.29, "body.provider_id"
@@ -135,21 +185,24 @@ def test_an_entry_that_cannot_be_probed_now_is_refused_and_nothing_is_queued(
     elif case == "connector":
         lan = add_connector(live_db, account)
         (entry,) = save(page, csrf, REMOTE | {"location": "connector", "base_url": "", "connector_id": lan})
-        with (
-            live_db.admin() as su
-        ):  # priced around setAISettings (which takes no price for it): its location refuses it
-            su.execute(
-                "UPDATE provider_configs SET capabilities = capabilities || %s::jsonb WHERE id = %s",
-                ('{"prices": {"input": 100, "output": 100}}', entry["id"]),
-            )
+        # priced around setAISettings (which takes no price for it): its location refuses it
+        priced_around_the_api(live_db, entry, '{"prices": {"input": 100, "output": 100}}')
     elif case == "withdrawn host":
         (entry,) = save(page, csrf, host(LOCAL_GEN))
         app = create_app(live_config)  # the instance no longer runs it
     elif case == "price unknown":
         (entry,) = save(page, csrf, REMOTE | {"input_price": 100})
+    elif case == "no ceiling amount":
+        (entry,) = save(page, csrf, PRICED)
+        priced_around_the_api(live_db, entry, '{"prices": {"input": 1e-16383, "output": 10000}}')
+        max_cost = 1
     elif case == "max_cost short":
         (entry,) = save(page, csrf, PRICED)
         max_cost, where = 0.1, "body.max_cost"
+    elif case == "a hair over max_cost":
+        (entry,) = save(page, csrf, PRICED)
+        priced_around_the_api(live_db, entry, '{"prices": {"input": 1e-27, "output": 10000}}')
+        max_cost, where = 0.01, "body.max_cost"
     else:
         (entry,) = save(page, csrf, PRICED | {"enabled": False})
         entry = entry | {"version": "0" * 64}
@@ -168,7 +221,8 @@ def test_max_cost_covers_one_attempt_when_it_equals_the_ceiling(
 ) -> None:
     """At an output price of 10,000 dollars per million tokens and no input price, one attempt (max_tokens 1) costs at
     most a cent: max_cost 0.01 covers it, 0 does not. Switched off workspace AI refuses a generation entry only: a
-    host embedding entry is probed all the same."""
+    host embedding entry is probed all the same. A remote entry that does not generate has no ceiling to check, so it
+    is queued (the egress refuses its calls: its probe fails)."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = save(page, csrf, REMOTE | {"input_price": 0, "output_price": 10_000})
@@ -176,7 +230,9 @@ def test_max_cost_covers_one_attempt_when_it_equals_the_ceiling(
     assert ask(page, csrf, confirm(entry, max_cost=0.01)).status_code == 202
     (embedding,) = save(page, csrf, host(EMBED), enabled=False)
     assert ask(page, csrf, confirm(embedding, max_cost=0), key="probe-2").status_code == 202
-    assert len(probe_jobs(live_db, account)) == 2
+    (remote_embedding,) = save(page, csrf, PRICED | {"role": "embedding"})
+    assert ask(page, csrf, confirm(remote_embedding, max_cost=0), key="probe-3").status_code == 202
+    assert len(probe_jobs(live_db, account)) == 3
 
 
 def test_a_changed_entry_is_409_and_one_elsewhere_or_gone_is_404(
@@ -204,6 +260,8 @@ def test_a_changed_entry_is_409_and_one_elsewhere_or_gone_is_404(
     ("change", "where"),
     [
         ({"allow_billable": False}, "body.allow_billable"),
+        ({"allow_billable": 1}, "body.allow_billable"),
+        ({"allow_billable": 1.0}, "body.allow_billable"),
         ({"max_cost": 0.001}, "body.max_cost"),
         ({"max_cost": 1.01}, "body.max_cost"),
         ({"max_cost": "0.29"}, "body.max_cost"),
@@ -211,7 +269,17 @@ def test_a_changed_entry_is_409_and_one_elsewhere_or_gone_is_404(
         ({"provider_version": "a" * 64 + "\n"}, "body.provider_version"),
         (None, "header.idempotency-key"),
     ],
-    ids=["not billable", "three decimals", "over a dollar", "a string", "upper case", "a trailing newline", "no key"],
+    ids=[
+        "not billable",
+        "billable as 1",
+        "billable as 1.0",
+        "three decimals",
+        "over a dollar",
+        "a string",
+        "upper case",
+        "a trailing newline",
+        "no key",
+    ],
 )
 def test_a_malformed_request_is_422_and_queues_nothing(
     change: dict[str, Any] | None, where: str, ai_app: FastAPI, make_account: Callable[..., Account],
@@ -248,13 +316,15 @@ def test_the_operation_needs_the_settings_admin_scope(
 
 
 @pytest.mark.parametrize("held", ["the same request", "another user", "another request"])
-def test_a_request_racing_one_with_the_same_key_gets_its_receipt_or_409(
+def test_a_request_waits_for_one_with_the_same_key_then_gets_its_receipt_or_409(
     held: str, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
-    """A probe job with the key, queued by a transaction not yet committed when this request looks: the request waits
-    on it, then gets its receipt when it is the same request (whoever asked) and 409 when it is another."""
+    """A request with a key another request is handling waits for it before it looks, so it finds the job that one
+    queued: its receipt when it is the same request (whoever asked), even though the entry was switched off or removed
+    while it waited; 409 when it is another. A request with another key does not wait."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
+    other, other_csrf = signed_in(ai_app, account)
     (entry,) = save(page, csrf, PRICED)
     asker = account.user_id if held == "the same request" else make_account().user_id
     payload = {
@@ -262,19 +332,22 @@ def test_a_request_racing_one_with_the_same_key_gets_its_receipt_or_409(
         "max_cost_cents": 30 if held == "another request" else 29, "requested_by": str(asker),
     }  # fmt: skip
     answer: list[httpx.Response] = []
-    with live_db.admin() as su:
-        su.execute("BEGIN")
-        job = su.execute(
-            "INSERT INTO jobs(workspace_id, type, payload, dedupe_key) VALUES (%s, 'ai_probe', %s, 'ai_probe:probe-1')"
-            " RETURNING id",
-            (account.workspace_id, json.dumps(payload)),
-        ).fetchone()
-        assert job is not None
-        racing = threading.Thread(target=lambda: answer.append(ask(page, csrf, confirm(entry))))
+    racing = threading.Thread(target=lambda: answer.append(ask(page, csrf, confirm(entry))))
+    with same_key_held(ai_app, account) as holder:
         racing.start()
-        racing.join(1.0)
-        assert racing.is_alive()  # waiting on the uncommitted job
-        su.execute("COMMIT")
+        blocked_behind(live_db, holder)
+        elsewhere: list[httpx.Response] = []
+        body = confirm(entry)
+        another_key = threading.Thread(target=lambda: elsewhere.append(ask(other, other_csrf, body, "probe-2")))
+        another_key.start()
+        another_key.join(10)
+        assert [r.status_code for r in elsewhere] == [202]  # it did not wait for probe-1's turn
+        job = queue_held(live_db, account, payload)
+        with live_db.admin() as su:
+            if held == "another user":
+                su.execute("DELETE FROM provider_configs WHERE id = %s", (entry["id"],))
+            else:
+                su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (entry["id"],))
     racing.join(10)
     (response,) = answer
     if held == "another request":
@@ -282,5 +355,32 @@ def test_a_request_racing_one_with_the_same_key_gets_its_receipt_or_409(
             "idempotency_conflict"
         )
     else:
-        assert response.status_code == 202 and contract.check("testAIProvider", response)["job_id"] == str(job[0])
-    assert len(probe_jobs(live_db, account)) == 1
+        assert response.status_code == 202 and contract.check("testAIProvider", response)["job_id"] == str(job)
+    assert len(probe_jobs(live_db, account)) == 2  # the held one and probe-2's
+
+
+def test_a_request_whose_session_ran_out_while_it_waited_is_401(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """What the request finds after the wait is not answered once its credential is gone: not even that the key is
+    taken (409), and nothing is queued."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = save(page, csrf, PRICED)
+    payload = {
+        "provider_config_id": entry["id"], "provider_version": entry["version"], "max_cost_cents": 30,
+        "requested_by": str(account.user_id),
+    }  # fmt: skip
+    answer: list[httpx.Response] = []
+    racing = threading.Thread(target=lambda: answer.append(ask(page, csrf, confirm(entry))))
+    with same_key_held(ai_app, account) as holder:
+        racing.start()
+        blocked_behind(live_db, holder)
+        job = queue_held(live_db, account, payload)
+        with live_db.admin() as su:
+            su.execute("UPDATE sessions SET expires_at = clock_timestamp() WHERE user_id = %s", (account.user_id,))
+    racing.join(10)
+    (response,) = answer
+    assert response.status_code == 401, response.text
+    assert contract.check("testAIProvider", response)["error"]["code"] == "unauthenticated"
+    assert [row[0] for row in probe_jobs(live_db, account)] == [job]

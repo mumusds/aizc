@@ -630,12 +630,19 @@ class Job(Body):
     updated_at: datetime
 
 
+def _json_true(value: object) -> object:
+    """JSON Schema's const: true is the JSON literal true; lax parsing would also read 1 and 1.0 as it."""
+    if value is not True:
+        raise ValueError("true is required")
+    return value
+
+
 class TestProviderRequest(Body):
     """testAIProvider's body (ADR-036 point 6)."""
 
     __test__ = False  # not a pytest test class, whatever imports it
 
-    allow_billable: Literal[True]
+    allow_billable: Annotated[Literal[True], BeforeValidator(_json_true)]
     max_cost: MaxCost
     provider_id: Uuid
     provider_version: str = Field(pattern=r"^[0-9a-f]{64}$")
