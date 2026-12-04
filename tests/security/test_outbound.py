@@ -275,12 +275,11 @@ def test_tls_checks_the_certificate_against_the_name_while_connecting_to_the_che
     endpoint = recorders(tls=certificate)
     outside = recorders(OTHER_LOOPBACK, endpoint.port, tls=certificate)  # same name and certificate, not allowed
     cfg = config(offline_config, egress_test_allow=allow(endpoint))
-    trusting = ssl.create_default_context(cafile=str(cert))
     dns["models.test"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
-    assert post(cfg, target(f"https://models.test:{endpoint.port}/v1", "remote"), tls=trusting).status == 200
+    assert post(cfg, target(f"https://models.test:{endpoint.port}/v1", "remote"), trust=cert).status == 200
     dns["elsewhere.test"] = [["127.0.0.1"]]  # same address, a name the certificate does not cover
     with pytest.raises(Unavailable):
-        post(cfg, target(f"https://elsewhere.test:{endpoint.port}/v1", "remote"), tls=trusting)
+        post(cfg, target(f"https://elsewhere.test:{endpoint.port}/v1", "remote"), trust=cert)
     assert (len(endpoint.requests), len(outside.requests)) == (1, 0)
 
 

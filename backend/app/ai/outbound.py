@@ -45,10 +45,12 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from app.config import AppConfig, plain_http_url
+from app.links import ascii_host
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -371,8 +373,13 @@ def _url(config: AppConfig, target: Target, path: str) -> tuple[str, str, int, s
         raise Refused("bad_url")
     if "%" in parts.hostname:
         raise Refused("bad_url")
+    # The name looked up, verified and sent as Host is the one a browser reaches (UTS #46, non-transitional), not
+    # what Python's IDNA 2003 codec would make of a name in another script (R3-01). An IP literal is kept.
+    host = parts.hostname if ":" in parts.hostname else ascii_host(parts.hostname)
+    if not host:
+        raise Refused("bad_url")
     # http.client writes the request line as ASCII; existing %-escapes are kept.
-    return parts.scheme, parts.hostname, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
+    return parts.scheme, host, port, quote(parts.path, safe="/%:@!$&'()*+,;=~")
 
 
 def post_json(
@@ -384,7 +391,7 @@ def post_json(
     headers: Mapping[str, str] | None = None,
     timeout: float = 60.0,
     end: float | None = None,
-    tls: ssl.SSLContext | None = None,
+    trust: Path | None = None,
     sending: Callable[[float], AbstractContextManager[Mapping[str, str] | None]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
@@ -394,18 +401,18 @@ def post_json(
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
     entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
-    request in place of any `headers` of the same name, whatever its case. Credentials go only over https whose
-    certificate and host name are checked: headers `sending` gives, and an Authorization header among `headers`, are
-    refused otherwise (`insecure_transport`), the latter before connecting. `headers` is copied once, on entry, so
-    what is checked is what is sent."""
+    request in place of any `headers` of the same name, whatever its case. Credentials go only over https: headers
+    `sending` gives, and an Authorization header among `headers`, are refused otherwise (`insecure_transport`), the
+    latter before connecting. `headers` is copied once, on entry, so what is checked is what is sent. The TLS context
+    is made here, for this call alone, checking the certificate and the host name; `trust` (a PEM file of the
+    certificates a test trusts, in place of the system's) is the only thing a caller can set (R3-03)."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     headers = dict(headers or {})
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in headers.items()):
         raise Refused("bad_header")
-    context = tls or ssl.create_default_context()
-    # check_hostname cannot be on with verify_mode CERT_NONE (ssl raises ValueError), so it means both are checked
-    verified = scheme == "https" and context.check_hostname
+    context = ssl.create_default_context(cafile=None if trust is None else str(trust))  # nobody else holds it
+    verified = scheme == "https"
     if not verified and any(name.lower() == "authorization" for name in headers):
         raise Refused("insecure_transport")
     candidates = resolve(host, port, end, "host" if target.location == "host" else "remote")

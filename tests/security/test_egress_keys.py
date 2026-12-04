@@ -7,7 +7,8 @@ the key reaches no run and no log."""
 import base64
 import hashlib
 import logging
-import ssl
+import socket
+import subprocess
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ from sqlalchemy import Engine, event
 from test_ai_settings_api import REMOTE, as_written, put, signed_in
 from test_ai_settings_api import settings as settings_body
 from test_egress import VALID, call, remote_allowed, runs  # noqa: F401  (remote_allowed: a fixture, used by name)
-from test_outbound import PAYLOAD, Recorder, allow, certificate, dns  # noqa: F401  (fixtures, asked for by name)
+from test_outbound import OPENSSL, PAYLOAD, Recorder, allow, certificate, dns  # noqa: F401  (fixtures, asked for by name)
 
 from app.ai import egress as egress_module
 from app.ai import keys, outbound
@@ -64,8 +65,9 @@ def endpoint(request: pytest.FixtureRequest) -> Iterator[Recorder]:
 
 
 @pytest.fixture
-def trusting(request: pytest.FixtureRequest) -> ssl.SSLContext:
-    return ssl.create_default_context(cafile=str(models_test(request)[0]))
+def trust(request: pytest.FixtureRequest) -> Path:
+    """The test certificate, trusted in place of the system's."""
+    return models_test(request)[0]
 
 
 def config(live_config: AppConfig, *endpoints: Recorder, master: bytes | None = MASTER) -> AppConfig:
@@ -97,9 +99,9 @@ def authorizations(endpoint: Recorder) -> list[list[str]]:
     return [[value for name, value in headers if name.lower() == "authorization"] for headers in endpoint.seen_headers]
 
 
-def refused(engine: Engine, config: AppConfig, made: egress_module.Call, tls: ssl.SSLContext) -> str:
+def refused(engine: Engine, config: AppConfig, made: egress_module.Call, trust: Path) -> str:
     with pytest.raises(egress_module.Blocked) as caught:
-        send(engine, config, made, timeout=5, tls=tls)
+        send(engine, config, made, timeout=5, trust=trust)
     return caught.value.reason
 
 
@@ -111,8 +113,8 @@ def stored(live_db: LiveDatabase, entry: str) -> tuple[bytes | None, dict[str, A
     return (None if row[0] is None else bytes(row[0])), row[1]
 
 
-def plant(live_db: LiveDatabase, entry: str, sealed: bytes | None, mac: str) -> None:
-    """A ciphertext and its key_mac written around setAISettings."""
+def plant(live_db: LiveDatabase, entry: str, sealed: bytes | None, mac: str | None) -> None:
+    """A ciphertext and its key_mac (None: a JSON null) written around setAISettings."""
     with live_db.admin() as su:
         su.execute(
             "UPDATE provider_configs SET secret_ciphertext = %s,"
@@ -129,7 +131,7 @@ def change(live_db: LiveDatabase, entry: str, **columns: Any) -> None:
 
 def test_a_key_goes_as_a_bearer_header_to_its_entry_s_https_address(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    endpoint: Recorder, trusting: ssl.SSLContext, caplog: pytest.LogCaptureFixture,
+    endpoint: Recorder, trust: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:  # fmt: skip
     """The key entered through setAISettings opens at the last hop and goes as the Authorization header; an entry
     without one sends none (control). The key reaches no run and no log."""
@@ -141,7 +143,7 @@ def test_a_key_goes_as_a_bearer_header_to_its_entry_s_https_address(
     )  # fmt: skip
     cfg = config(live_config, endpoint)
     for entry in (keyed, keyless):
-        assert send(engine, cfg, call(account, uuid.UUID(entry["id"])), timeout=5, tls=trusting).status == 200
+        assert send(engine, cfg, call(account, uuid.UUID(entry["id"])), timeout=5, trust=trust).status == 200
     assert [path for path, _ in endpoint.requests] == ["/v1/chat/completions", "/v2/chat/completions"]
     assert authorizations(endpoint) == [[f"Bearer {KEY}"], []]
     assert [state for state, _ in runs(live_db, account)] == ["succeeded", "succeeded"]
@@ -153,7 +155,7 @@ def test_a_key_goes_as_a_bearer_header_to_its_entry_s_https_address(
 
 def test_a_ciphertext_swapped_back_to_the_one_before_the_key_changed_sends_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    endpoint: Recorder, trusting: ssl.SSLContext,
+    endpoint: Recorder, trust: Path,
 ) -> None:  # fmt: skip
     """It opens (same entry, same address) to the old key, whose digest is not the entry's key_mac: nothing is sent,
     the run fails as key_unreadable and the entry is marked, with the three pooled connections a call takes (ADR-031
@@ -166,18 +168,18 @@ def test_a_ciphertext_swapped_back_to_the_one_before_the_key_changed_sends_nothi
     cfg, made = config(live_config, endpoint), call(account, uuid.UUID(entry["id"]))
     taken: list[object] = []
     event.listen(engine, "checkout", lambda *_: taken.append(None))
-    assert refused(engine, cfg, made, trusting) == "key_unreadable" and len(taken) == 3
+    assert refused(engine, cfg, made, trust) == "key_unreadable" and len(taken) == 3
     assert endpoint.requests == [] and stored(live_db, entry["id"])[1]["key_unreadable"] is True
     assert runs(live_db, account) == [("failed", {"error": "key_unreadable"})]
     saved(live_config, account, as_written(entry, api_key=OTHER))  # the same key, marked: sealed again
     assert "key_unreadable" not in stored(live_db, entry["id"])[1]
-    assert send(engine, cfg, made, timeout=5, tls=trusting).status == 200
+    assert send(engine, cfg, made, timeout=5, trust=trust).status == 200
     assert authorizations(endpoint) == [[f"Bearer {OTHER}"]]
 
 
 def test_a_key_entered_again_after_the_call_was_recorded_is_the_one_sent(
     engine: Engine, live_config: AppConfig, make_account: Callable[..., Account], endpoint: Recorder,
-    trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
+    trust: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """R1-06: the key is read where the request is written, under the entry's lock: one replaced through
     setAISettings after the call was recorded (here, while the name is looked up) is the one sent."""
@@ -190,25 +192,24 @@ def test_a_key_entered_again_after_the_call_was_recorded_is_the_one_sent(
         return real(*args, **kwargs)
 
     monkeypatch.setattr(outbound, "resolve", resolve)
-    assert (
-        send(engine, config(live_config, endpoint), call(account, uuid.UUID(entry["id"])), tls=trusting).status == 200
-    )
+    assert send(engine, config(live_config, endpoint), call(account, uuid.UUID(entry["id"])), trust=trust).status == 200
     assert authorizations(endpoint) == [[f"Bearer {OTHER}"]]
 
 
 @pytest.mark.parametrize(
     "moved", ["address", "adapter", "another entry", "another secret_key", "no secret_key", "key_mac",
               "ciphertext gone", "too long", "key_mac too long", "ciphertext gone, key_mac too long",
-              "not an object"]
+              "ciphertext gone, key_mac null", "not an object"]
 )  # fmt: skip
 def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
     moved: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
+    endpoint: Recorder, trust: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """Changed around setAISettings: the address or the adapter, the ciphertext and its key_mac copied to another
     entry, the instance's secret_key changed or gone, a key_mac that is not hex, the ciphertext gone with its key_mac
     left (R1-01), a ciphertext longer than any key seals to or a key_mac longer than a digest (neither read in full,
-    R2-04; the latter with no ciphertext still a key that is gone), or capabilities that are not a JSON object.
+    R2-04; the latter with no ciphertext still a key that is gone, as is a key_mac that is a JSON null, R3-02), or
+    capabilities that are not a JSON object.
     Nothing reaches the endpoint, the new destination included; the run fails as key_unreadable, not as interrupted,
     and the entry is marked, a non-object replaced rather than added to."""
     account = make_account()
@@ -229,6 +230,8 @@ def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
         plant(live_db, target, stored(live_db, target)[0], "не hex")
     elif moved in ("ciphertext gone", "too long"):
         change(live_db, target, secret_ciphertext=None if moved == "ciphertext gone" else b"\x01" + bytes(1 << 20))
+    elif moved == "ciphertext gone, key_mac null":
+        plant(live_db, target, None, None)
     elif moved.endswith("key_mac too long"):
         plant(live_db, target, None if moved.startswith("ciphertext gone") else stored(live_db, target)[0], "a" * 65)
     elif moved == "not an object":
@@ -244,7 +247,7 @@ def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
     real = egress_module._credentials
     monkeypatch.setattr(egress_module, "_credentials", credentials)
     made = call(account, uuid.UUID(target))
-    assert refused(engine, config(live_config, endpoint, master=master), made, trusting) == "key_unreadable"
+    assert refused(engine, config(live_config, endpoint, master=master), made, trust) == "key_unreadable"
     assert endpoint.requests == [] and stored(live_db, target)[1]["key_unreadable"] is True
     assert len(read) == 1 and read[0][0] <= keys.SEALED[-1] and read[0][1] <= 2 * keys.MAC_BYTES
 
@@ -252,7 +255,7 @@ def test_a_key_does_not_open_once_its_destination_or_its_owner_changes(
 @pytest.mark.parametrize("opened", ["", "sk test"], ids=["empty", "a space"])
 def test_a_key_that_opens_but_breaks_the_key_rule_sends_nothing(
     opened: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
-    make_account: Callable[..., Account], endpoint: Recorder, trusting: ssl.SSLContext,
+    make_account: Callable[..., Account], endpoint: Recorder, trust: Path,
 ) -> None:  # fmt: skip
     """Sealed around setAISettings for the right entry, with a key_mac that matches it: still not sent."""
     account = make_account()
@@ -265,7 +268,7 @@ def test_a_key_that_opens_but_breaks_the_key_rule_sends_nothing(
     mac = nacl.bindings.crypto_generichash_blake2b_salt_personal(raw, digest_size=32, key=keys._mac_subkey(MASTER))
     plant(live_db, entry["id"], sealed, mac.hex())
     made = call(account, uuid.UUID(entry["id"]))
-    assert refused(engine, config(live_config, endpoint), made, trusting) == "key_unreadable"
+    assert refused(engine, config(live_config, endpoint), made, trust) == "key_unreadable"
     assert endpoint.requests == []
 
 
@@ -276,16 +279,18 @@ def test_a_key_that_opens_but_breaks_the_key_rule_sends_nothing(
         ("nothing listening", "insecure_transport"),
         ("keyed after the call was recorded", "insecure_transport"),
         ("at an address the settings would not take", "bad_url"),
+        ("only a null key_mac, nothing listening", "insecure_transport"),
     ],
 )
 def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
     when: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
-    make_account: Callable[..., Account], endpoint: Recorder, trusting: ssl.SSLContext, monkeypatch: pytest.MonkeyPatch,
+    make_account: Callable[..., Account], endpoint: Recorder, trust: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """A key on an http entry, written around setAISettings (which refuses it, 422): insecure_transport. Refused when
     the call is recorded, before anything is connected to, so not a connection failure where nothing listens (R1-02);
     and at the last hop for a key that came after the call was recorded. One whose address the settings would not
-    take is bad_url, as any entry there is (R2-03). Never decrypted; the entry is not marked."""
+    take is bad_url, as any entry there is (R2-03). A key_mac that is a JSON null is key material too (R3-02). Never
+    decrypted; the entry is not marked."""
     plain = Recorder("127.0.0.1", body=VALID).start()
     try:
         account = make_account()
@@ -308,14 +313,16 @@ def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
         real = outbound.resolve
         if when == "keyed after the call was recorded":
             monkeypatch.setattr(outbound, "resolve", resolve)
+        elif when.startswith("only a null key_mac"):
+            plant(live_db, target["id"], None, None)
         else:
             plant(live_db, target["id"], sealed, capabilities["key_mac"])
-        if when == "nothing listening":
+        if when.endswith("nothing listening"):
             plain.close()
         elif when == "at an address the settings would not take":
             change(live_db, target["id"], base_url=f"http://127.0.0.1:{plain.port}/v 1")
         made = call(account, uuid.UUID(target["id"]))
-        assert refused(engine, config(live_config, endpoint, plain), made, trusting) == reason
+        assert refused(engine, config(live_config, endpoint, plain), made, trust) == reason
         assert (plain.requests, opened) == ([], [])
         assert "key_unreadable" not in stored(live_db, target["id"])[1]
     finally:
@@ -359,7 +366,7 @@ def test_the_mark_spares_a_key_entered_again_meanwhile(
 )
 def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
     given: dict[str, str], headers: dict[str, str], tls: bool, reason: str | None, offline_config: AppConfig,
-    trusting: ssl.SSLContext, request: pytest.FixtureRequest,
+    trust: Path, request: pytest.FixtureRequest,
 ) -> None:  # fmt: skip
     """What `sending` gives replaces a caller's header of the same name whatever its case (R1-04, the first run)."""
     recorder = (Recorder("127.0.0.1").tls(*models_test(request)) if tls else Recorder("127.0.0.1")).start()
@@ -373,7 +380,7 @@ def test_outbound_sends_credentials_only_over_https_well_formed_and_once(
             yield given
 
         cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
-        post = {"headers": headers, "sending": sending, "tls": trusting}
+        post = {"headers": headers, "sending": sending, "trust": trust}
         if reason is None:
             assert outbound.post_json(cfg, target, "/chat/completions", PAYLOAD, **post).status == 200  # type: ignore[arg-type]
             assert authorizations(recorder) == [[f"Bearer {OTHER}"]]
@@ -408,28 +415,78 @@ def test_outbound_sends_the_caller_s_headers_as_they_were_checked(offline_config
 
 
 @pytest.mark.parametrize("source", ["sending", "the caller"])
-def test_outbound_sends_credentials_only_where_the_host_name_is_checked(
-    source: str, offline_config: AppConfig, trusting: ssl.SSLContext, request: pytest.FixtureRequest
+def test_outbound_sends_credentials_only_to_the_name_its_certificate_holds(
+    source: str, offline_config: AppConfig, trust: Path, request: pytest.FixtureRequest
 ) -> None:
-    """A TLS context that does not check the host name (and so may not check the certificate either) is not trusted
-    with credentials: insecure_transport, nothing sent (R2-02). The same context checking it sends (the last case of
-    the test above)."""
+    """The TLS context is outbound's own, checking the certificate and the host name; a caller gives only the
+    certificates to trust, so nothing it holds can turn the checks off (R2-02, R3-03). A name the certificate does not
+    hold, at the same address, receives nothing: credentials from `sending` or from the caller."""
+    request.getfixturevalue("dns")["elsewhere.test"] = [["127.0.0.1"]]
     recorder = Recorder("127.0.0.1").tls(*models_test(request)).start()
     try:
-        target = outbound.Target("remote", address(recorder), "openai_compatible", "generation", "m")
         credentials = {"Authorization": f"Bearer {KEY}"}
 
         @contextmanager
         def sending(end: float) -> Iterator[dict[str, str]]:
             yield credentials if source == "sending" else {}
 
-        trusting.check_hostname = False
         cfg = offline_config.model_copy(update={"egress_test_allow": allow(recorder)})
         headers = {} if source == "sending" else credentials
-        with pytest.raises(outbound.Refused, match=r"^insecure_transport$"):
-            outbound.post_json(
-                cfg, target, "/chat/completions", PAYLOAD, headers=headers, sending=sending, tls=trusting
-            )
-        assert recorder.requests == []
+        for name, sent in (("elsewhere.test", 0), ("models.test", 1)):  # the second, the positive control
+            to = outbound.Target("remote", f"https://{name}:{recorder.port}/v1", "openai_compatible", "generation", "m")
+            post = {"headers": headers, "sending": sending, "trust": trust}
+            if sent:
+                assert outbound.post_json(cfg, to, "/chat/completions", PAYLOAD, **post).status == 200  # type: ignore[arg-type]
+            else:
+                with pytest.raises(outbound.Unavailable, match=r"^connection_failed$"):
+                    outbound.post_json(cfg, to, "/chat/completions", PAYLOAD, **post)  # type: ignore[arg-type]
+            assert authorizations(recorder) == [[f"Bearer {KEY}"]] * sent
     finally:
         recorder.close()
+
+
+@pytest.fixture(scope="session")
+def idn_certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A throwaway certificate for xn--fa-hia.test, faß.test as a browser reaches it."""
+    assert OPENSSL, "openssl is needed to make a test certificate"
+    where = tmp_path_factory.mktemp("tls-idn")
+    cert, key = where / "cert.pem", where / "key.pem"
+    subprocess.run(
+        [OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=xn--fa-hia.test",
+         "-addext", "subjectAltName=DNS:xn--fa-hia.test"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return cert, key
+
+
+def test_a_key_goes_to_an_internationalized_name_as_a_browser_reaches_it(
+    engine: Engine, live_config: AppConfig, make_account: Callable[..., Account], idn_certificate: tuple[Path, Path],
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """faß.test is xn--fa-hia.test to a browser (UTS #46, non-transitional) and fass.test to Python's IDNA 2003 codec.
+    The name looked up, verified against the certificate and sent as Host is the browser's, so the key goes to the
+    host the user saw (R3-01); fass.test, were it reached, holds a certificate as valid for its own name."""
+    names = request.getfixturevalue("dns")
+    names.update({"xn--fa-hia.test": [["127.0.0.1"]], "fass.test": [["127.0.0.1"]]})
+    looked_up: list[str] = []
+    lookup = socket.getaddrinfo
+
+    def recording(host: Any, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return lookup(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", recording)
+    cert, key = idn_certificate
+    endpoint = Recorder("127.0.0.1", body=VALID).tls(cert, key).start()
+    try:
+        account = make_account()
+        base_url = f"https://faß.test:{endpoint.port}/v1"
+        (entry,) = saved(live_config, account, REMOTE | {"base_url": base_url, "api_key": KEY})
+        made = call(account, uuid.UUID(entry["id"]))
+        assert send(engine, config(live_config, endpoint), made, timeout=5, trust=cert).status == 200
+        hosts = [value for name, value in endpoint.seen_headers[0] if name.lower() == "host"]
+        assert (looked_up, hosts) == (["xn--fa-hia.test"], [f"xn--fa-hia.test:{endpoint.port}"])
+        assert authorizations(endpoint) == [[f"Bearer {KEY}"]]
+    finally:
+        endpoint.close()

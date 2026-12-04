@@ -350,6 +350,13 @@ def _host(host: str) -> str | None:
     return ".".join(labels)
 
 
+def ascii_host(host: str) -> str | None:
+    """A host name as a browser reaches it (`_host`): the one name the model egress looks up, verifies the
+    certificate against and sends as Host, so an internationalized name does not reach another host (faß.example is
+    xn--fa-hia.example, which Python's own IDNA codec would make fass.example; T029 R3-01)."""
+    return _host(host)
+
+
 def _escaped(part: str) -> str:
     return quote(BARE_PERCENT.sub("%25", part), safe=URI_SAFE)
 

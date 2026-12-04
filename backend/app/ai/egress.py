@@ -80,9 +80,10 @@ request is written, and answers once they are let go, where a reply is read. Wit
 An entry's API key (ADR-036 point 1) is decrypted here, in the last decision, under the entry's lock, and nowhere
 else: with the locked entry's own workspace, id, location, adapter and address as associated data, so a ciphertext
 moved to another entry or left on one whose destination has changed does not open. It goes only to an https address,
-as `Authorization: Bearer <key>`: an entry holding a key (a ciphertext or a key_mac) at an http address is refused
-(`insecure_transport`) when the call is recorded, before anything is connected to, and again at the last hop before
-decrypting; `outbound` sends credentials over https only. A key that cannot be had sends nothing (`key_unreadable`):
+as `Authorization: Bearer <key>`: an entry holding a key (a ciphertext or a key_mac, even a JSON null one, as only
+the API's delete removes it) at an http address is refused (`insecure_transport`) when the call is recorded, before
+anything is connected to, and again at the last hop before decrypting; `outbound` sends credentials over https only.
+A key that cannot be had sends nothing (`key_unreadable`):
 a ciphertext that does not open (no secret_key, another one, damaged, moved, or longer than any key seals to, which
 is never read in full, nor is a key_mac longer than a digest), a key_mac whose ciphertext is gone, or a key that
 opens empty, breaks the key rule or is not the one the entry's key_mac was taken of (a ciphertext swapped back to one
@@ -103,13 +104,13 @@ import hashlib
 import hmac
 import json
 import queue
-import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -183,7 +184,7 @@ READ_DECISION = f"""
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            s.daily_budget,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
-           (e.secret_ciphertext IS NOT NULL OR e.capabilities->>'key_mac' IS NOT NULL) AS keyed,
+           (e.secret_ciphertext IS NOT NULL OR e.capabilities->'key_mac' IS NOT NULL) AS keyed,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
             FROM ({policy.READ_POLICIES}) r) AS resources
     -- :settings false: the settings row was to be locked and there was none, so a row saved since does not count
@@ -196,7 +197,7 @@ ENTRY_FOR_SHARE = f"""
            -- a ciphertext longer than any key seals to is not read: it cannot open
            CASE WHEN octet_length(e.secret_ciphertext) <= {keys.SEALED[-1]} THEN e.secret_ciphertext END
                AS secret_ciphertext,
-           sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->>'key_mac' IS NOT NULL AS has_mac,
+           sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->'key_mac' IS NOT NULL AS has_mac,
            -- nor a key_mac longer than a digest: it cannot match
            CASE WHEN length(e.capabilities->>'key_mac') <= {keys.MAC_BYTES * 2} THEN e.capabilities->>'key_mac' END
                AS key_mac
@@ -548,7 +549,7 @@ MARK_UNREADABLE = """
                        || jsonb_build_object('key_unreadable', true)
     WHERE workspace_id = :ws AND id = :id
       AND sha256(secret_ciphertext) IS NOT DISTINCT FROM CAST(:seen AS bytea)
-      AND (secret_ciphertext IS NOT NULL OR capabilities->>'key_mac' IS NOT NULL)"""
+      AND (secret_ciphertext IS NOT NULL OR capabilities->'key_mac' IS NOT NULL)"""
 
 
 def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
@@ -743,11 +744,11 @@ def _fake_hop(
 
 def send(
     engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None,
-    tls: ssl.SSLContext | None = None,
+    trust: Path | None = None,
 ) -> outbound.Reply:  # fmt: skip
     """Checks, records and sends one model call; returns a 2xx reply that carries what its role must give back.
-    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10). `tls`: the
-    certificates a test trusts; otherwise the system's."""
+    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10). `trust`: a
+    PEM file of the certificates a test trusts; otherwise the system's."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
     # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
     # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
@@ -770,7 +771,7 @@ def send(
             reply = _fake_hop(config, fake, call, run, end, deciding)
         else:
             path = adapter.PATHS[target.role]
-            reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, tls=tls)
+            reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, trust=trust)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
         unreadable = exc if isinstance(exc, _KeyUnreadable) else None
         _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
