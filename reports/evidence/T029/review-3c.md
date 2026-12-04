@@ -175,3 +175,21 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 测试（`ade99d9`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，337 个通过。
 
 第 5 轮的高、中级条数是 3，第 4 轮 3，第 3 轮 3：连续两轮没有减少，按审核规则停审，修完第 5 轮以后对修复差异做收口复核。
+
+## 收口复核
+
+- 审核的提交：`a086760...5e27040`，只审第 5 轮之后的修复差异（effort xhigh）
+- 结论：changes_requested；高 0、中 1、低 0；跟进意见 1。R5-01 与 R5-03 的修复认可
+- 原始结果：`reports/runtime/codex-review-20261204T223407Z-rclosing.38zlx7/review.json`，SHA-256 `8d8a235b3060a79641cce93576ddbc412358f309359a4be4533c9650f3bfe61c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`eea0652`） |
+|---|---|---|---|---|
+| C-01 | 中 | R5-02 的修复在 `dict()` 之后才查重名：符合 `Mapping[str, str]` 的多值请求头映射（同名两项）被 `dict()` 合并成一个以逗号连接的值，通过检查，两份凭据随一个 `Authorization` 发出 | 成立（生产出口只给普通字典） | 两方的头都按 `.items()` 逐项复制（`_copied`），复制时就查每项是否合规，按不分大小写的名字见到第二项就 `bad_header`；原来的 `_headers_ok` 去掉。调用方的头仍在 `_url` 之后、任何读取之前复制。用例：同名出现两次的多值映射，分别由 `sending` 与调用方给出，都 `bad_header`、零次发出 |
+
+跟进意见（README 补记两项后续事项）在开 PR 之前的 README 一节里做。
+
+变异（`spec7.json`，2 个，在 `eea0652` 上跑）全部被抓到：用 `dict()` 复制映射；不查重名。日志 `reports/runtime/t029-3c-mutants/batch7/mutants.log`，SHA-256 `921a40fb7a7630164521f812e21cc84703db8ae4de6865303e47dfb6615c73cf`。
+
+测试（`eea0652`，tv-pg17）：`uv run --frozen python -m pytest tests/security/test_egress_keys.py tests/security/test_outbound.py tests/security/test_egress.py tests/unit/test_links.py -W error -q -p no:cacheprovider` 退出码 0，339 个通过。
+
+收口复核没通过，按审核规则只再复核修复差异，至多 5 次。
