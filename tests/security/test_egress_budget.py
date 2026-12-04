@@ -20,7 +20,7 @@ import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, event, text
-from test_egress import ADAPTER, VALID, cfg, runs, settings, waiting_on_a_lock
+from test_egress import ADAPTER, VALID, cfg, runs, settings, url, waiting_on_a_lock
 from test_egress_settlement import NOWHERE, PRICES, add_entry, settled
 from test_outbound import Recorder, allow
 
@@ -268,6 +268,39 @@ def test_a_schema_s_brackets_and_commas_count_toward_the_ceiling(
     with pytest.raises(Blocked, match=reason):
         send(engine, live_config, ask(account, entry, body), fake=fake)
     assert fake.calls == []
+
+
+@pytest.mark.parametrize(("examples", "written"), [(2000, True), (2001, False)])
+def test_what_is_written_is_the_json_the_ceiling_counted(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, recorders: Callable[..., Recorder], examples: int, written: bool,
+) -> None:  # fmt: skip
+    """ADR-036 point 3, through the adapter that writes to a model: the request is written as the compact JSON the
+    ceiling counts (no space after a comma or a colon), so a request counted at exactly the budget is exactly what is
+    written. Input at $1 a million and a budget of $0.01: 8,960 bytes; 2,000 empty objects in a tool's examples, with
+    the message padded to that, fit; 2,001 do not, and nothing is written."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    model = recorders()
+    config = cfg(live_config, allowed=allow(model))
+    entry = add_entry(
+        live_db, account, "remote", url(model), adapter=ADAPTER, model="m", prices={"input": 1, "output": 0}
+    )
+    schema = EMPTY_EXAMPLES + 3 * 2000 - 1
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"examples": [{}] * examples}}}]
+    body = {"messages": [{"role": "user", "content": "x" * (8960 - schema)}], "max_tokens": 1, "tools": tools}
+    if not written:
+        with pytest.raises(Blocked, match="budget_exhausted"):
+            send(engine, config, ask(account, entry, body), timeout=5)
+        assert model.requests == []
+        return
+    send(engine, config, ask(account, entry, body), timeout=5)
+    [(_, sent)] = model.requests
+    assert b'"tools":[{"type":"function","function":{"name":"f","parameters":{"examples":[{},{},' in sent
+    assert b", " not in sent and b": " not in sent
+    assert sent == json.dumps(body | {"model": "m"}, ensure_ascii=False, separators=(",", ":")).encode()
+    assert last_run(live_db, account)[0] == Decimal("0.01")
 
 
 def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and_is_marked(
@@ -675,6 +708,49 @@ def test_a_call_whose_reply_was_lost_keeps_its_reservation_in_the_day(
         send(engine, live_config, ask(account, other, TEN_K), fake=fake)
     assert fake.calls == [(lost, "summarize")]
     assert _by_entry(live_db, account)[1] == (other, "failed", "budget_exhausted", Decimal(0), Decimal(0))
+
+
+def test_a_call_settled_below_its_reservation_leaves_the_rest_of_the_budget(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: the day counts a settled run at its actual cost, not its reservation. With a budget of $0.02,
+    a call reserving $0.02 is settled at $0.005; the next, its ceiling $0.015, fits exactly and goes."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.02")
+    cheap = add_entry(live_db, account, "remote", "", model="fake-cost-0.005", prices=CENT_A_10K)
+    other = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    fake = Fake()
+    send(engine, live_config, ask(account, cheap, TEN_K | {"max_tokens": 20_000}), fake=fake)
+    send(engine, live_config, ask(account, other, TEN_K | {"max_tokens": 15_000}), fake=fake)
+    assert fake.calls == [(cheap, "summarize"), (other, "summarize")]
+    rows = _by_entry(live_db, account)
+    assert rows[0] == (cheap, "succeeded", None, Decimal("0.02"), Decimal("0.005"))
+    assert rows[1][:4] == (other, "succeeded", None, Decimal("0.015"))
+
+
+def test_with_the_day_over_a_lowered_budget_a_host_embedding_still_goes(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036's acceptance: once the day's spending is over a budget lowered beneath it, remote calls stop, and a
+    host embedding still goes: its vector comes back, and it reserves and is settled at 0."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "1.00")
+    remote = add_entry(live_db, account, "remote", "", model="fake-cost-0.05", prices=CENT_A_10K)
+    fake = Fake()
+    send(engine, live_config, ask(account, remote, TEN_K), fake=fake)
+    budget(live_db, account, "0.01")  # beneath the $0.05 spent
+    with pytest.raises(Blocked, match="budget_exhausted"):
+        send(engine, live_config, ask(account, remote, TEN_K), fake=fake)
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="embedding", model_name="fake-e"))
+    embedder = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    reply = send(engine, config, ask(account, embedder, {"input": ["a"]}), fake=fake)
+    assert [len(item["embedding"]) for item in json.loads(reply.body)["data"]] == [1024]
+    assert fake.calls == [(remote, "summarize"), (embedder, "summarize")]
+    assert _by_entry(live_db, account)[-1] == (embedder, "succeeded", None, Decimal(0), Decimal(0))
 
 
 def test_recording_a_call_waits_for_the_settings_row(
