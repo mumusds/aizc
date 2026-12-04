@@ -219,7 +219,7 @@ test('a token is made with a name, its scopes and how long it is valid, and its 
     ['agent'],
   );
   await click(button(zh['settings.tokens.saved']));
-  assert.equal(dialog(), null);
+  assert.ok(dialog() === null, 'closed once saved'); // not assert.equal: a failing one prints the whole DOM
   assert.ok(!document.body.textContent?.includes('zct_secret'), 'shown once: gone once closed');
 });
 
@@ -246,7 +246,7 @@ test('copying the secret closes it; where the clipboard is refused, a notice say
   await make();
   await click(button(zh['settings.tokens.copy']));
   assert.deepEqual(copied, ['zct_one']);
-  assert.equal(dialog(), null);
+  assert.ok(dialog() === null, 'closed once copied');
   Object.defineProperty(dom.window.navigator, 'clipboard', {
     configurable: true,
     value: { writeText: () => Promise.reject(new Error('NotAllowedError')) },
@@ -299,7 +299,7 @@ test('another device is signed out from here; this one has no such button', asyn
   const other = devices()[1].id;
   const asked = server({ ...listing(), [`DELETE /api/v1/auth/sessions/${other}`]: () => json(200, { ok: true }) });
   await open();
-  assert.equal(rows(1)[0].querySelector('button'), null);
+  assert.ok(rows(1)[0].querySelector('button') === null, 'no sign-out button for this device');
   await click(button(zh['settings.devices.sign_out']));
   assert.deepEqual(
     asked.filter((each) => each.call.startsWith('DELETE')).map((each) => each.call),
