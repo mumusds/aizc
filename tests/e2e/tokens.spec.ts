@@ -1,0 +1,136 @@
+// T015 in a real browser against the real API and worker: Settings > Access tokens makes a token whose secret is shown
+// once; a program holding a token with ingest:write saves generated Markdown (202) and follows it until the worker has
+// made its article, while one with a read scope alone is refused (403); revoked here, the token is refused (401).
+// Another signed-in device is listed and signed out from here, and that device's session ends.
+import { randomUUID } from 'node:crypto';
+import { type APIRequestContext, expect, type Page, test } from '@playwright/test';
+import { account, type Name } from './accounts.ts';
+import { copy } from './copy.ts';
+
+const zh = copy('zh-CN');
+const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
+test.use({ locale: 'zh-CN' });
+
+async function signIn(page: Page, name: Name) {
+  const { username, password } = account(name);
+  await page.goto('/login');
+  await page.getByLabel(zh('auth.username')).fill(username);
+  await page.getByLabel(zh('auth.password'), { exact: true }).fill(password);
+  await page.getByRole('button', { name: zh('auth.login') }).click();
+  await expect(page).toHaveURL(/\/$/);
+}
+
+async function openTokens(page: Page) {
+  await page.goto('/settings/tokens');
+  await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
+}
+
+/**
+ * Makes a token in the section with `name` and exactly `scopes` (the form starts with some checked, as the prototype),
+ * and gives its secret as the dialog shows it once; closed, the secret is on the page no more.
+ */
+async function makeToken(page: Page, name: string, scopes: string[]): Promise<string> {
+  await page.getByRole('button', { name: zh('settings.tokens.create') }).click();
+  const form = page.getByRole('dialog', { name: zh('settings.tokens.dialog_title') });
+  await form.getByLabel(zh('settings.tokens.name')).fill(name);
+  for (const box of await form.getByRole('checkbox').all()) {
+    const scope = (await box.locator('xpath=..').innerText()).trim();
+    await box.setChecked(scopes.includes(scope));
+  }
+  await form.getByRole('button', { name: zh('settings.tokens.submit') }).click();
+  const made = page.getByRole('dialog', { name: zh('settings.tokens.created') });
+  await expect(made.getByText(zh('settings.tokens.shown_once'))).toBeVisible();
+  const shown = made.locator('code.token');
+  await expect(shown).toBeVisible();
+  const secret = (await shown.innerText()).trim();
+  expect(secret).not.toBe('');
+  await made.getByRole('button', { name: zh('settings.tokens.saved') }).click();
+  await expect(made).toBeHidden();
+  await expect(page.locator('code.token')).toHaveCount(0);
+  await expect(page.getByText(secret)).toHaveCount(0);
+  return secret;
+}
+
+/** Saves generated Markdown the way a program does, with the token as its only credential. */
+function saveArticle(request: APIRequestContext, secret: string, title: string) {
+  return request.post('/api/v1/ingestions', {
+    headers: { Authorization: `Bearer ${secret}`, 'Idempotency-Key': randomUUID() },
+    data: {
+      source_kind: 'ai_generated',
+      client: 'cli',
+      generated_content: { title, markdown: `# ${title}\n\nWritten by a program.`, producer: 'e2e' },
+    },
+  });
+}
+
+test('a token made here saves a program’s Markdown while it has ingest:write, and is refused once revoked', async ({
+  page,
+  request,
+}) => {
+  await signIn(page, 'tokens');
+  await openTokens(page);
+  const writer = await makeToken(page, 'e2e writer', ['ingest:write', 'jobs:read']);
+  const reader = await makeToken(page, 'e2e reader', ['resource:read']);
+  const rows = page.locator('table tbody tr');
+  const writerRow = rows.filter({ hasText: 'e2e writer' });
+  await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
+  await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope')).toHaveText(['resource:read']);
+
+  // The writer's save is taken (202) and followed with the same token until its article is made.
+  const title = `e2e article ${randomUUID()}`;
+  const saved = await saveArticle(request, writer, title);
+  expect(saved.status()).toBe(202);
+  const { ingestion_id: ingestion } = (await saved.json()) as { ingestion_id: string };
+  const read = () => request.get(`/api/v1/ingestions/${ingestion}`, { headers: { Authorization: `Bearer ${writer}` } });
+  await expect
+    .poll(async () => ((await (await read()).json()) as { status: string }).status, { timeout: WORKER_MS })
+    .toBe('completed');
+  const done = (await (await read()).json()) as { items: { status: string; resource_type: string }[] };
+  expect(done.items.map((item) => [item.status, item.resource_type])).toEqual([['succeeded', 'article']]);
+
+  // A token without ingest:write is refused, and nothing is saved with it.
+  const refused = await saveArticle(request, reader, `e2e refused ${randomUUID()}`);
+  expect(refused.status()).toBe(403);
+
+  // Revoked here, after it is confirmed: the row says so, and the token is refused from then on.
+  await writerRow.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
+  const confirm = page.getByRole('dialog', { name: zh('settings.tokens.revoke_title') });
+  await confirm.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
+  await expect(confirm).toBeHidden();
+  await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
+  await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
+  expect((await saveArticle(request, writer, `e2e revoked ${randomUUID()}`)).status()).toBe(401);
+  expect((await read()).status()).toBe(401);
+});
+
+test('another signed-in device is listed and signed out from here, and its session ends', async ({ page, browser }) => {
+  const other = await browser.newContext({ locale: 'zh-CN' });
+  try {
+    const away = await other.newPage();
+    await signIn(away, 'devices');
+    await signIn(page, 'devices');
+    await openTokens(page);
+    const devices = page
+      .locator('section.panel')
+      .filter({ has: page.getByRole('heading', { name: zh('settings.devices.title') }) })
+      .locator('tbody tr');
+    await expect(devices).toHaveCount(2);
+    const here = devices.filter({ hasText: zh('settings.devices.current') });
+    await expect(here).toHaveCount(1);
+    await expect(here.getByRole('button', { name: zh('settings.devices.sign_out') })).toHaveCount(0);
+    const there = devices.filter({ hasNotText: zh('settings.devices.current') });
+    await there.getByRole('button', { name: zh('settings.devices.sign_out') }).click();
+    await expect(page.getByRole('status')).toContainText(zh('settings.devices.signed_out'));
+    await expect(devices).toHaveCount(1);
+    await expect(devices.filter({ hasText: zh('settings.devices.current') })).toHaveCount(1);
+
+    // The other device's session is over: the server no longer knows it, and its page goes back to signing in.
+    expect((await away.request.get('/api/v1/auth/me')).status()).toBe(401);
+    await away.reload();
+    await expect(away).toHaveURL(/\/login$/);
+    // This one is still signed in.
+    expect((await page.request.get('/api/v1/auth/me')).status()).toBe(200);
+  } finally {
+    await other.close();
+  }
+});
