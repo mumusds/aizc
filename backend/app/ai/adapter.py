@@ -23,7 +23,7 @@ NUMERIC_WHOLE_DIGITS, NUMERIC_FRACTION_DIGITS = 131072, 16383
 # in size rounds to infinity, which it refuses (half a unit in the last place above the largest float).
 VECTOR_LIMIT = 2**128 - 2**103
 EXACT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)  # sums and products of Decimals with no rounding
-# ADR-036 point 3: input tokens a server may add to what a request sends, for each message or input and for each call
+# ADR-036 point 3: input tokens a server may add to the text a request sends, for each message and for each call
 PER_PIECE_TOKENS, PER_CALL_TOKENS = 16, 1024
 
 
@@ -208,9 +208,17 @@ def _content(content: Any) -> list[str]:
     return _strings([p.get("text") for p in parts if isinstance(p, dict)])
 
 
-def encoded(body: Mapping[str, Any]) -> bytes:
-    """The body as the last hop writes it: JSON in UTF-8."""
-    return json.dumps(body, ensure_ascii=False).encode("utf-8")
+# What a generation request sent to a remote entry may hold (ADR-036 point 3): only what costs no more than the text it
+# gives the model and the tokens it may write, so its ceiling bounds it. Anything else (a search, an audio part or
+# reference, a priced service tier, a tool the server runs) is refused before it is sent (`bad_payload`).
+GENERATION_FIELDS = frozenset(
+    {
+        "model", "messages", "max_tokens", "max_completion_tokens", "n", "best_of", "temperature", "top_p", "stop",
+        "seed", "presence_penalty", "frequency_penalty", "response_format", "tools", "tool_choice", "user",
+    }
+)  # fmt: skip
+MESSAGE_FIELDS = frozenset({"role", "content", "name"})
+TEXT_PART_FIELDS = frozenset({"type", "text"})
 
 
 def _whole(value: Any) -> bool:
@@ -218,56 +226,95 @@ def _whole(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 2**63
 
 
-def _one_candidate(value: Any) -> bool:
-    return value is None or (isinstance(value, int) and not isinstance(value, bool) and value == 1)
+def _one_candidate(body: Mapping[str, Any], field: str) -> bool:
+    """`field` left out, or 1: written as anything else (null included), it is not one candidate."""
+    value = body.get(field)
+    return field not in body or (isinstance(value, int) and not isinstance(value, bool) and value == 1)
 
 
-def bounded(role: str, body: Mapping[str, Any]) -> bool:
-    """Whether a request's cost ceiling (`ceiling`) bounds what it can cost (ADR-036 point 3). A generation request
-    asks for one candidate (`n` and `best_of` left out or 1), says the most tokens it may write (`max_tokens`, and
-    `max_completion_tokens` if it gives that too, each a whole number) and sends no message part other than text,
-    as an image or a sound costs tokens its bytes do not bound."""
-    if role != "generation":
-        return True
-    messages = body.get("messages")
-    contents = [m.get("content") for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
-    parts = [part for content in contents if isinstance(content, list) for part in content]
+def _text_part(part: Any) -> bool:
     return (
-        _one_candidate(body.get("n"))
-        and _one_candidate(body.get("best_of"))
-        and _whole(body.get("max_tokens"))
-        and ("max_completion_tokens" not in body or _whole(body["max_completion_tokens"]))
-        and all(isinstance(part, dict) and part.get("type") == "text" for part in parts)
+        isinstance(part, dict)
+        and part.keys() <= TEXT_PART_FIELDS
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
     )
 
 
-def _pieces(role: str, body: Mapping[str, Any]) -> int:
-    """How many messages (generation) or inputs (the input of an embedding; the query and each document of a rerank)
-    a request sends; a list counts by its length."""
-
-    def count(value: Any) -> int:
-        return len(value) if isinstance(value, list) else 0 if value is None else 1
-
-    if role == "generation":
-        return count(body.get("messages"))
-    if role == "embedding":
-        return count(body.get("input"))
-    return count(body.get("query")) + count(body.get("documents"))
+def _message(message: Any) -> bool:
+    """A message of text only: its content a string or a list of text parts, its name (if any) a string."""
+    if not isinstance(message, dict) or not message.keys() <= MESSAGE_FIELDS:
+        return False
+    content = message.get("content")
+    return (isinstance(content, str) or (isinstance(content, list) and all(_text_part(p) for p in content))) and (
+        "name" not in message or isinstance(message["name"], str)
+    )
 
 
-def ceiling(role: str, body: Mapping[str, Any], prices: Prices) -> Decimal | None:
-    """The most a request `bounded` lets through can cost at `prices` (ADR-036 point 3), exactly; None when a price is
-    not known, or the result is not an amount (`amount`: only prices stored other than by setAISettings, which takes
-    none above 10,000 or with more than four decimals, make one). Its input tokens are at most the bytes it sends, as
-    a token is at least a byte and every piece of text it gives the model is among them (so are a generation's tools
-    or response format, which the server turns into tokens too), plus 16 for each message or input and 1,024 for the
-    call; its output tokens at most what it says it may write (generation; an embedding or a rerank writes none)."""
+def _function_tool(tool: Any) -> bool:
+    return isinstance(tool, dict) and tool.get("type") == "function"
+
+
+def bounded(role: str, body: Mapping[str, Any]) -> bool:
+    """Whether a request's cost ceiling (`ceiling`) bounds what it can cost (ADR-036 point 3). Only a generation has
+    one (a remote entry only generates: policy.refusal); it holds nothing but GENERATION_FIELDS, its messages are text
+    (`_message`), its tools functions and its response format an object, it asks for one candidate (`n` and `best_of`
+    left out or 1) and says the most tokens it may write (`max_tokens`, and `max_completion_tokens` if it gives that
+    too, each a whole number)."""
+    if role != "generation":
+        return False
+    messages, tools = body.get("messages"), body.get("tools")
+    return (
+        body.keys() <= GENERATION_FIELDS
+        and isinstance(messages, list)
+        and all(_message(m) for m in messages)
+        and ("tools" not in body or (isinstance(tools, list) and all(_function_tool(t) for t in tools)))
+        and ("response_format" not in body or isinstance(body["response_format"], dict))
+        and _one_candidate(body, "n")
+        and _one_candidate(body, "best_of")
+        and _whole(body.get("max_tokens"))
+        and ("max_completion_tokens" not in body or _whole(body["max_completion_tokens"]))
+    )
+
+
+def _utf8(value: str) -> int:
+    return len(value.encode("utf-8"))
+
+
+def _structure(value: Any) -> int:
+    """The bytes of the text a structure gives the model (a tool or a response format's schema): each key and each
+    string in UTF-8, any other value as JSON writes it; not the JSON around them."""
+    if isinstance(value, dict):
+        return sum(_utf8(key) + _structure(item) for key, item in value.items())
+    if isinstance(value, list):
+        return sum(_structure(item) for item in value)
+    if isinstance(value, str):
+        return _utf8(value)
+    return len(json.dumps(value))  # a number, true, false or null
+
+
+def sent_bytes(body: Mapping[str, Any]) -> int:
+    """The bytes (UTF-8) of all the text a generation request `bounded` lets through gives the model: each message's
+    content and name, and its tools and response format (`_structure`)."""
+    messages = body["messages"]
+    named = [m["name"] for m in messages if "name" in m]
+    return (
+        sum(_utf8(text) for text in texts("generation", body) + named)
+        + _structure(body.get("tools", []))
+        + _structure(body.get("response_format", {}))
+    )
+
+
+def ceiling(body: Mapping[str, Any], prices: Prices) -> Decimal | None:
+    """The most a generation request `bounded` lets through can cost at `prices` (ADR-036 point 3), exactly; None when
+    a price is not known, or the result is not an amount (`amount`: only prices stored other than by setAISettings,
+    which takes none above 10,000 or with more than four decimals, make one). Its input tokens are at most the bytes
+    of the text it gives the model (`sent_bytes`), as a token is at least a byte, plus 16 for each message and 1,024
+    for the call; its output tokens at most the larger of `max_tokens` and `max_completion_tokens`."""
     if prices.input is None or prices.output is None:
         return None
-    inputs = len(encoded(body)) + PER_PIECE_TOKENS * _pieces(role, body) + PER_CALL_TOKENS
-    outputs = 0
-    if role == "generation":
-        outputs = max(body["max_tokens"], body.get("max_completion_tokens") or 0)
+    inputs = sent_bytes(body) + PER_PIECE_TOKENS * len(body["messages"]) + PER_CALL_TOKENS
+    outputs = max(body["max_tokens"], body.get("max_completion_tokens", 0))
     with localcontext(EXACT):
         return amount((inputs * prices.input + outputs * prices.output).scaleb(-6))
 

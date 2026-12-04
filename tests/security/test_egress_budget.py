@@ -1,12 +1,14 @@
 """T029 slice 2: a remote call's cost ceiling, its reservation and the day's budget (ADR-036 points 3 and 5).
 
-The ceiling is checked by its own arithmetic here: the bytes the request sends (the body with the entry's model, as
-JSON in UTF-8), 16 tokens for each message and 1,024 for the call, at the input price; the most tokens it may write at
-the output price; exactly, in dollars per million tokens.
+The ceiling is checked by its own arithmetic here: the bytes (UTF-8) of the text the request gives the model, counted
+by hand for each case (each message's content and name; its tools and response format key by key and value by value,
+not the JSON around them), 16 tokens for each message and 1,024 for the call, at the input price; the most tokens it
+may write at the output price; exactly, in dollars per million tokens.
 """
 
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from decimal import Decimal
@@ -29,6 +31,8 @@ ASK = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 100}
 CENT_A_10K = {"input": 0, "output": 1}  # $1 per million output tokens: 10,000 of them cost $0.01; input is free
 TEXT_PART = {"type": "text", "text": "t"}
 TEN_K = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 10_000}  # a ceiling of $0.01 at CENT_A_10K
+FUNCTION = {"type": "function", "function": {"name": "f"}}  # 25 bytes of text: type, function, function, name, f
+DROP = object()  # a field left out of the request
 
 
 @pytest.fixture
@@ -55,10 +59,24 @@ def ask(account: Account, entry: uuid.UUID, body: dict[str, Any]) -> Call:
     return Call(account.workspace_id, account.user_id, entry, (), "summarize", "p1", body)
 
 
-def ceiling(body: dict[str, Any], prices: dict[str, Any], *, messages: int, outputs: int) -> Decimal:
-    sent = len(json.dumps(body | {"model": "fake-m"}, ensure_ascii=False).encode("utf-8"))
+def ceiling(prices: dict[str, Any], *, sent: int, messages: int, outputs: int) -> Decimal:
     inputs = sent + 16 * messages + 1024
     return (inputs * Decimal(str(prices["input"])) + outputs * Decimal(str(prices["output"]))).scaleb(-6)
+
+
+def calling(
+    engine: Engine, config: AppConfig, made: Call, fake: Fake, outcome: list[str], timeout: float
+) -> threading.Thread:
+    """A thread that sends `made` and records how it ended: "sent", or the reason it was refused."""
+
+    def run() -> None:
+        try:
+            send(engine, config, made, timeout=timeout, fake=fake)
+            outcome.append("sent")
+        except Blocked as exc:
+            outcome.append(exc.reason)
+
+    return threading.Thread(target=run)
 
 
 def budget(live_db: LiveDatabase, account: Account, amount: str | None) -> None:
@@ -96,30 +114,63 @@ def last_run(live_db: LiveDatabase, account: Account) -> tuple[Decimal, Decimal 
 
 
 @pytest.mark.parametrize(
-    ("body", "messages", "outputs"),
+    ("body", "sent", "messages", "outputs"),
     [
-        (ASK, 1, 100),
-        (  # two messages; the larger of max_tokens and max_completion_tokens; tools are sent, so counted
+        (ASK, 6, 1, 100),  # héllo: é is two bytes
+        (  # two messages; the larger of max_tokens and max_completion_tokens; a tool's text is given, so counted
             {
                 "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": [TEXT_PART]}],
-                "max_tokens": 100, "max_completion_tokens": 300,
-                "tools": [{"type": "function", "function": {"name": "f"}}],
+                "max_tokens": 100, "max_completion_tokens": 300, "tools": [FUNCTION],
             },
-            2, 300,
+            1 + 1 + 25, 2, 300,
+        ),
+        (  # a newline and quotes count as the text has them, not as JSON escapes them; a name; a response format
+            {
+                "messages": [{"role": "user", "content": 'a\n"b"', "name": "ann"}], "max_tokens": 7,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "n", "schema": {"type": "object", "maxProperties": 3, "strict": False}},
+                },
+            },
+            # 5 + 3; type json_schema, json_schema, name n, schema, type object, maxProperties 3, strict false
+            5 + 3 + (4 + 11) + 11 + (4 + 1) + 6 + (4 + 6) + (13 + 1) + (6 + 5), 1, 7,
         ),
     ],
 )  # fmt: skip
 def test_a_remote_call_reserves_its_ceiling_at_the_entry_s_prices(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None, body: dict[str, Any], messages: int, outputs: int,
+    remote_allowed: None, body: dict[str, Any], sent: int, messages: int, outputs: int,
 ) -> None:  # fmt: skip
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
     send(engine, live_config, ask(account, entry, body), fake=Fake())
     reserved, _, result = last_run(live_db, account)
-    assert reserved == ceiling(body, PRICES, messages=messages, outputs=outputs)
+    assert reserved == ceiling(PRICES, sent=sent, messages=messages, outputs=outputs)
     assert "ceiling_unknown" not in result
+
+
+@pytest.mark.parametrize(("newlines", "reason"), [(8960, None), (8961, "budget_exhausted")])
+def test_a_ceiling_counts_the_text_a_request_gives_not_its_json(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, newlines: int, reason: str | None,
+) -> None:  # fmt: skip
+    """ADR-036 point 3: 8,960 newlines are 8,960 bytes of text (JSON writes each as two characters); with 16 for the
+    message and 1,024 for the call that is 10,000 tokens at most, $0.01 at $1 a million: the budget exactly."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    entry = add_entry(live_db, account, "remote", "", prices={"input": 1, "output": 0})
+    fake = Fake()
+    body = {"messages": [{"role": "user", "content": "\n" * newlines}], "max_tokens": 1}
+    if reason is None:
+        send(engine, live_config, ask(account, entry, body), fake=fake)
+        assert last_run(live_db, account)[0] == Decimal("0.01")
+        assert fake.calls == [(entry, "summarize")]
+        return
+    with pytest.raises(Blocked, match=reason):
+        send(engine, live_config, ask(account, entry, body), fake=fake)
+    assert fake.calls == []
 
 
 def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and_is_marked(
@@ -138,6 +189,7 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
 @pytest.mark.parametrize(
     "change",
     [
+        {"max_tokens": DROP},
         {"max_tokens": None},
         {"max_tokens": "100"},
         {"max_tokens": True},
@@ -146,14 +198,29 @@ def test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and
         {"max_tokens": 2**63},
         {"n": 2},
         {"n": True},
+        {"n": None},  # written, as null: not left out
         {"best_of": 2},
+        {"best_of": None},
         {"max_completion_tokens": "300"},
+        {"max_completion_tokens": None},
         {
             "messages": [
                 {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]}
             ]
         },
         {"messages": [{"role": "user", "content": [{"text": "a part with no type"}]}]},
+        {"messages": [{"role": "user", "content": [TEXT_PART | {"cache_control": {"type": "ephemeral"}}]}]},
+        {"messages": [{"role": "user", "content": "x", "audio": {"id": "audio_1"}}]},  # an earlier reply's audio
+        {"messages": [{"role": "user", "content": None}]},
+        {"messages": [{"role": "user", "content": "x", "name": 7}]},
+        {"messages": "x"},
+        {"messages": DROP},
+        {"web_search_options": {}},  # a search the server runs, priced by the search
+        {"service_tier": "priority"},  # a dearer tier than the prices
+        {"modalities": ["text", "audio"]},
+        {"tools": [{"type": "web_search"}]},
+        {"tools": FUNCTION},
+        {"response_format": "json"},
     ],
 )
 def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
@@ -161,25 +228,25 @@ def test_a_remote_request_its_ceiling_would_not_bound_is_refused(
     remote_allowed: None, change: dict[str, Any],
 ) -> None:  # fmt: skip
     """ADR-036 point 3: one candidate only, the most tokens it may write given, and nothing a ceiling counted in
-    bytes cannot bound (an image costs tokens its URL's bytes do not)."""
+    bytes of text cannot bound (an image costs tokens its URL's bytes do not; a search costs by the search)."""
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
     fake = Fake()
-    body = {k: v for k, v in (ASK | change).items() if v is not None}
+    body = {k: v for k, v in (ASK | change).items() if v is not DROP}
     with pytest.raises(Blocked, match="bad_payload"):
         send(engine, live_config, ask(account, entry, body), fake=fake)
     assert fake.calls == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "bad_payload"})
     assert last_run(live_db, account)[:2] == (Decimal(0), Decimal(0))
-    # positive controls: one candidate said outright, text parts, a smaller max_completion_tokens
-    fine = ASK | {"n": 1, "best_of": 1, "max_completion_tokens": 5}
-    send(
-        engine,
-        live_config,
-        ask(account, entry, fine | {"messages": [{"role": "user", "content": [TEXT_PART]}]}),
-        fake=fake,
-    )
+    # positive control: every field a request may hold, one candidate said outright, a named message of text parts
+    fine = ASK | {
+        "messages": [{"role": "user", "content": [TEXT_PART], "name": "ann"}],
+        "n": 1, "best_of": 1, "max_completion_tokens": 5, "temperature": 0.2, "top_p": 1, "stop": ["\n"], "seed": 7,
+        "presence_penalty": 0, "frequency_penalty": 0, "response_format": {"type": "text"}, "tools": [FUNCTION],
+        "tool_choice": "auto", "user": "u",
+    }  # fmt: skip
+    send(engine, live_config, ask(account, entry, fine), fake=fake)
     assert fake.calls == [(entry, "summarize")]
 
 
@@ -359,3 +426,130 @@ def test_recording_a_call_waits_for_the_settings_row(
     assert runs(live_db, account) == []
     send(engine, live_config, ask(account, entry, ASK), fake=Fake())  # positive control: the row let go
     assert settled(live_db, account)[0] == "succeeded"
+
+
+def test_a_call_whose_ceiling_is_not_an_amount_is_stopped_by_a_budget_set_before_it_goes(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Prices known, but a ceiling numeric cannot hold (a price stored other than by setAISettings): with no budget
+    the call reserves nothing and is marked; a budget set before it goes stops it as one whose ceiling is not known,
+    as it would have been stopped had the budget been there when it was recorded."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices='{"input": 1e-16383, "output": 1}')
+    hop = egress._fake_hop
+
+    def budgeted_first(*args: Any) -> Any:
+        budget(live_db, account, "1.00")
+        return hop(*args)
+
+    monkeypatch.setattr(egress, "_fake_hop", budgeted_first)
+    fake = Fake()
+    with pytest.raises(Blocked, match="price_unknown"):
+        send(engine, live_config, ask(account, entry, TEN_K), fake=fake)
+    assert fake.calls == []
+    reserved, actual, result = last_run(live_db, account)
+    assert (reserved, actual) == (Decimal(0), Decimal(0))
+    assert (result["error"], result["ceiling_unknown"]) == ("price_unknown", True)
+
+
+def test_a_call_that_found_no_settings_row_to_lock_is_decided_on_the_defaults(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """A workspace with an entry and no settings row yet: a call that found no row to lock comes before the first
+    save, so a save committed while it waits for its entry is not what it is decided on (it could not be held to that
+    save's budget one call at a time). It is refused as the defaults have it; the next call is decided on the save."""
+    account = make_account()
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake, outcome = Fake(), list[str]()
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (entry,))
+        sender = calling(engine, live_config, ask(account, entry, ASK), fake, outcome, timeout=10)
+        sender.start()
+        assert waiting_on_a_lock(live_db, "FOR KEY SHARE")
+        settings(live_db, account)  # the first save, committed while the call waits for its entry
+        budget(live_db, account, "1.00")
+        holder.rollback()
+        sender.join(15)
+    assert outcome == ["workspace_ai_disabled"]
+    assert fake.calls == []
+    send(engine, live_config, ask(account, entry, ASK), fake=fake)  # positive control: decided on the save
+    assert fake.calls == [(entry, "summarize")]
+
+
+def test_a_call_is_recorded_at_the_time_its_budget_is_checked(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: the day a call is checked against is the one its statement runs in, and the run counts on it:
+    a call that waited for the settings row is recorded once it had it, not when its transaction began (so one that
+    waits across midnight is checked against, and counts on, the new day)."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "1.00")
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    fake, outcome = Fake(), list[str]()
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+        sender = calling(engine, live_config, ask(account, entry, ASK), fake, outcome, timeout=10)
+        sender.start()
+        assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+        time.sleep(1)
+        row = holder.execute("SELECT clock_timestamp()").fetchone()
+        assert row is not None
+        holder.rollback()
+        sender.join(15)
+    assert outcome == ["sent"]
+    with live_db.admin() as su:
+        recorded = su.execute("SELECT created_at FROM ai_runs WHERE workspace_id = %s", (account.workspace_id,))
+        assert [r[0] >= row[0] for r in recorded.fetchall()] == [True]
+
+
+def test_a_host_call_does_not_wait_for_the_settings_row(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+) -> None:  # fmt: skip
+    """Only a remote call checks the budget, so only it takes the settings row to record: while another call's last
+    decision holds the row (FOR SHARE, as a request is written), a host call is recorded and answered in time."""
+    account = make_account()
+    settings(live_db, account)
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="generation", model_name="fake-m"))
+    entry = add_entry(live_db, account, "host", NOWHERE)
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+        send(engine, config, ask(account, entry, {"messages": ASK["messages"]}), timeout=2, fake=Fake())
+        holder.rollback()
+    assert settled(live_db, account)[0] == "succeeded"
+
+
+def test_a_call_to_an_entry_that_became_remote_meanwhile_waits_for_the_settings_row(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The entry is read as host before any lock, so the call does not take the settings row and waits for its entry;
+    the entry is made remote meanwhile. The call is then decided again, taking the settings row first: it waits while
+    another call holds it, and goes, reserving its ceiling, once it is let go."""
+    account = make_account()
+    settings(live_db, account)
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="generation", model_name="fake-m"))
+    entry = add_entry(live_db, account, "host", NOWHERE)
+    fake, outcome = Fake(), list[str]()
+    with psycopg.connect(live_db.admin_url) as shared, psycopg.connect(live_db.admin_url) as holder:
+        shared.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+        holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR UPDATE", (entry,))
+        sender = calling(engine, config, ask(account, entry, ASK), fake, outcome, timeout=10)
+        sender.start()
+        assert waiting_on_a_lock(live_db, "FOR KEY SHARE")
+        holder.execute(
+            "UPDATE provider_configs SET location = 'remote', base_url = '', capabilities = %s WHERE id = %s",
+            (json.dumps({"prices": PRICES}), entry),
+        )
+        holder.commit()
+        assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+        assert fake.calls == []
+        shared.rollback()
+        sender.join(15)
+    assert outcome == ["sent"]
+    assert fake.calls == [(entry, "summarize")]
+    assert last_run(live_db, account)[0] == ceiling(PRICES, sent=6, messages=1, outputs=100)
