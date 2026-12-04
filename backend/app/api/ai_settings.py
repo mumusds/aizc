@@ -71,6 +71,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -390,12 +391,13 @@ def _check_entries(
 
 def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
     """The fields a non-empty key refuses, whatever stored entry the item is taken for: only a remote entry takes a
-    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1), so any other scheme too
-    (R4-01)."""
+    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take and
+    whose scheme is https, so not another scheme (R4-01) nor a string that only looks like one (R5-01). The rest of
+    the check refuses such an address too, whatever entry the item is taken for."""
     if not item.api_key:
         return []
     fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
-    https = item.base_url.split(":", 1)[0].lower() == "https"
+    https = plain_http_url(item.base_url) and urlsplit(item.base_url).scheme == "https"
     return [*fields, "base_url"] if item.location == "remote" and not https else fields
 
 
