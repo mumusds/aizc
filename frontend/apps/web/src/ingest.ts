@@ -82,7 +82,9 @@ export interface Receipt {
   job: string | null; // its job (the 202's job_id), once saved
   jobState: JobState | null; // getJob's latest answer, read once the save ended failed
   retrying: boolean; // its job's retry asked, not answered yet
-  recheck: boolean; // its retry refused or not answered: its job, then its save, are read before any remedy (ADR-040)
+  // After a retry, read before any remedy (ADR-040): 'job', its job and then its save (the retry refused or not
+  // answered); 'save', its save (queued again). A save read begun at 'save' ends it.
+  recheck: 'job' | 'save' | null;
 }
 
 /** What getJob says of a save's job that the receipt needs. */
@@ -159,12 +161,18 @@ function resume() {
     const reading = store.reads.get(receipt.id) ?? store.timers.get(receipt.id);
     if (reading && reading.session !== session) stop(receipt.id);
     if (receipt.phase !== 'saved' || !ingestion) continue;
+    if (receipt.recheck) {
+      // after a retry, what was read of it before may be old by now: its job, then its save, read afresh first
+      stop(receipt.id);
+      update(receipt.id, () => ({ recheck: 'job', deadline: Math.max(receipt.deadline, Date.now() + POLL_FOR_MS) }));
+      readJob(receipt.id, session);
+      continue;
+    }
     const ended = receipt.status !== null && ENDED.has(receipt.status.status);
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const failedButQueued = receipt.status?.status === 'failed' && AGAIN.has(receipt.jobState?.state ?? '');
     const goingOn = !ended || failedButQueued || stale(receipt);
-    // its job not known yet, or its job and then its save to be read again after a retry refused or not answered
-    const unread = receipt.status?.status === 'failed' && (receipt.jobState === null || receipt.recheck);
+    const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
     if (!goingOn && !unread) continue;
     // ten minutes more from now for one past them, a read or a timer of this session still to come included (it goes
     // on then); its job, if read now and queued again, is followed
@@ -206,6 +214,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     store.timers.delete(id);
     const receipt = find(id);
     if (!receipt || Date.now() >= receipt.deadline || !store.call) return;
+    const stage = receipt.recheck; // a read begun once its job was read after a retry ends the recheck
     // the session it was following in has ended (a 401 anywhere, a sign-out): nothing is asked until the same user is
     // back in the same workspace, when the home page resumes it
     if (store.current?.() !== session) return;
@@ -230,10 +239,10 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
           store.reads.delete(id);
           // in progress again: what was read of its job before is no longer so (read again if it ends failed)
-          // read: a recheck after a retry is done
-          update(id, () =>
-            ENDED.has(status.status) ? { status, recheck: false } : { status, recheck: false, jobState: null },
-          );
+          update(id, (r) => {
+            const recheck = stage === 'save' && r.recheck === 'save' ? null : r.recheck;
+            return ENDED.has(status.status) ? { status, recheck } : { status, recheck, jobState: null };
+          });
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -275,7 +284,7 @@ const jobRead = (r: Receipt | undefined) =>
 
 /**
  * A failed save's job (getJob): retried while it failed with attempts left; one queued again elsewhere is followed.
- * A receipt to recheck (its retry refused or not answered) has its save read after it whatever the job says (ADR-040).
+ * A receipt to recheck after a retry has its save read after it whatever the job says (ADR-040).
  */
 function readJob(id: number, session: number) {
   const job = find(id)?.job;
@@ -292,7 +301,7 @@ function readJob(id: number, session: number) {
         store.reads.delete(id);
         if (typeof answer.state !== 'string' || typeof answer.attempt !== 'number') return;
         const jobState = { state: answer.state, attempt: answer.attempt };
-        update(id, () => ({ jobState }));
+        update(id, (r) => ({ jobState, recheck: r.recheck ? 'save' : null }));
         const now = find(id);
         // queued again elsewhere, or done since the save was read: the save is read again
         if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
@@ -324,7 +333,7 @@ function readJob(id: number, session: number) {
             () => {
               const kept = find(id);
               if (!kept) return;
-              update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
+              update(id, (r) => ({ jobState: { state: GONE, attempt: 0 }, recheck: r.recheck ? 'save' : null }));
               if (kept.recheck && kept.ingestion) follow(id, kept.ingestion, 0);
             },
             (unanswered) => {
@@ -565,7 +574,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         job: null,
         jobState: null,
         retrying: false,
-        recheck: false,
+        recheck: null,
       };
       // the latest twelve, and every one not settled however far back (its draft or its outcome waits)
       const next = [receipt, ...store.receipts];
@@ -704,13 +713,18 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       const from = current();
       update(id, () => ({ retrying: true }));
       // Queued (202): the save is followed again, ten minutes (ADR-040). A 409, a server error or no answer in time:
-      // the job is read again, and the save with it if the job is queued again or done since (readJob), as a retry whose
-      // answer was lost may have queued it and a 409 may say another page did. Either in the session that asked, or one
+      // the job is read again, then the save (readJob), as a retry whose answer was lost may have queued it and a 409
+      // may say another page did. No remedy either way until the save is read after that (recheck). Either in the session that asked, or one
       // the server has since said these receipts belong to (the same user signed in again); else once the same user is
       // back (resume).
       const again = (queued: boolean) => {
         if (!find(id)) return;
-        update(id, () => ({ retrying: false, recheck: !queued, jobState: null, deadline: Date.now() + POLL_FOR_MS }));
+        update(id, () => ({
+          retrying: false,
+          recheck: queued ? 'save' : 'job',
+          jobState: null,
+          deadline: Date.now() + POLL_FOR_MS,
+        }));
         const session = store.current?.() ?? -1;
         if (session !== from && store.verified !== session) return;
         if (queued) follow(id, ingestion, 0, session);
@@ -732,9 +746,10 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
               (failure: unknown) => {
                 const status = failure instanceof ApiFailure ? failure.status : -1;
                 if (status === 401 || status === 403) {
-                  // not done: the session ended, or the browser's is another (the page catches up); the job is read
-                  // when the same user is back
+                  // not done: the session ended, or the browser's is another; the job is read when the same user is
+                  // back. A 403 has the session checked whatever its body said (csrf_failed, or none that came whole).
                   update(id, () => ({ retrying: false }));
+                  if (status === 403) void recheck(from);
                 } else if (status === 404) {
                   update(id, () => ({ retrying: false, jobState: { state: GONE, attempt: 0 } })); // its row cleared
                 } else again(false);
@@ -745,7 +760,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         () => update(id, () => ({ retrying: false })),
       );
     },
-    [jobRetryable, inThisSession, call, current],
+    [jobRetryable, inThisSession, call, current, recheck],
   );
   const restore = useCallback(
     (id: number) => {
