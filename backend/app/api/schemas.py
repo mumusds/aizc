@@ -612,3 +612,21 @@ class IngestionStatus(Body):
     status: Literal["accepted", "processing", "completed", "partial", "failed", "cancelled"]
     items: list[IngestionItem]
     total: int = Field(ge=0)
+
+
+# ---------------------------------------------------------------- jobs (getJob, retryJob; R019, ADR-040)
+
+
+class Job(Body):
+    id: UUID
+    state: Literal["queued", "running", "retry_wait", "succeeded", "failed", "cancelled", "blocked"]
+    stage: str
+    attempt: int = Field(ge=0)
+    max_attempts: int = Field(ge=1)
+    error_code: str | None
+    updated_at: datetime
+
+
+class JobReceipt(Body):
+    job_id: UUID
+    status_url: str

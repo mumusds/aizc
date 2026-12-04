@@ -217,17 +217,47 @@ def authenticated_transaction(rule: Policy) -> Callable[[Request], Iterator[Auth
     return dependency
 
 
+# The credential's row, held until the request commits (still_signed_in). Taken in a statement of its own: a statement
+# that waits for a row lock does not check its conditions again when the holder rolls back, so a credential that ran
+# out during the wait would still pass a check made in the waiting statement (as the jobs' LOCK, app.jobs).
+SESSION_ROW = text("SELECT 1 FROM sessions WHERE id = :id FOR NO KEY UPDATE")
+TOKEN_ROW = text("SELECT 1 FROM api_tokens WHERE id = :id FOR NO KEY UPDATE")
+# What authentication asked of the credential, asked again on the clock once its row is held: not revoked, not run
+# out, its user and workspace not disabled.
 SESSION_STILL_VALID = text(
-    "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = :id AND revoked_at IS NULL AND expires_at > clock_timestamp())"
+    """SELECT EXISTS (SELECT 1 FROM sessions s
+                      JOIN users u ON u.id = s.user_id
+                      JOIN workspaces w ON w.id = s.workspace_id
+                      WHERE s.id = :id AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()
+                        AND u.disabled_at IS NULL AND w.disabled_at IS NULL)"""
+)
+TOKEN_STILL_VALID = text(
+    """SELECT EXISTS (SELECT 1 FROM api_tokens t
+                      JOIN users u ON u.id = t.user_id
+                      JOIN workspaces w ON w.id = t.workspace_id
+                      WHERE t.id = :id AND t.revoked_at IS NULL AND t.expires_at > clock_timestamp()
+                        AND u.disabled_at IS NULL AND w.disabled_at IS NULL)"""
 )
 
 
 def still_signed_in(conn: Connection, principal: Principal) -> None:
-    """For a request that waited on a lock after it was authenticated: 401 if its session was revoked meanwhile, or
-    ran out (on the clock, not the transaction's start). A writer that waited checks this before it writes."""
-    if principal.session_id is None:
+    """For a request that waited on a lock after it was authenticated: 401 if its session, or its access token, was
+    revoked meanwhile, or ran out (on the clock, not the transaction's start), or its user or workspace was disabled. A
+    writer that waited checks this before it writes, and before it answers anything it found under the lock.
+
+    The credential's row is taken first and held until the request commits: a revocation already under way is waited
+    for, and the check, a statement of its own after it, sees it, or sees the credential ran out during the wait; a
+    revocation that comes after waits for this request. So nothing is written after a revocation that came first, and
+    the session's use, recorded last (touch_session), no longer waits for one. Its user's row is not taken: a request
+    that takes it (a password change, the language preference) takes it before any session row."""
+    if principal.session_id is not None:
+        row, still, ident = SESSION_ROW, SESSION_STILL_VALID, principal.session_id
+    elif principal.token_id is not None:
+        row, still, ident = TOKEN_ROW, TOKEN_STILL_VALID, principal.token_id
+    else:
         return
-    if not conn.execute(SESSION_STILL_VALID, {"id": principal.session_id}).scalar_one():
+    conn.execute(row, {"id": ident})
+    if not conn.execute(still, {"id": ident}).scalar_one():
         raise unauthenticated()
 
 
