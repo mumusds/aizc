@@ -99,3 +99,19 @@ R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强�
 端到端（`21d2452`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-7.out`，SHA-256 `dd72ab33356afbf9ef3d856f9ce16795b642ee6a0d525ebd4d203617eec5bda4`；之后对 `reports/runtime/` 与临时目录扫描，没有命中。
 
 高、中级条数：2、2、1、2、2。第 4、5 两轮都没有比前一轮少，按收敛检查停审，对修复差异（`21868af...21d2452`）做收口复核。
+
+## 收口复核
+
+- 复核的差异：`21868af...5002160`（第 5 轮的修复，effort high）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T091021Z-rclosing.ZVxSny/review.json`，SHA-256 `614ccdc12592d5ab8964dea9407f7bd1c45e4d679e8e15e1cafbb1eed4e95242`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`a02bf43`） |
+|---|---|---|---|---|
+| R5-C01 | 中 | 完全透明的权限标签仍能通过可见性断言：Playwright 的 `filter({ visible: true })` 保留有布局框、`opacity: 0` 的元素，`toHaveText()` 照样读出文字；第 5 轮的 `visibility: hidden` 变体覆盖不到 | 成立，实测：刷新以后把权限标签的容器设为 `opacity: 0`，改前通过 | 权限范围与明文用同一个可见性（`SEEN`：`checkVisibility` 同时看 opacity（祖先的也算）与 visibility），在页面里取看得见的权限标签的文字，要正好是所勾的那些 |
+
+实测（chromium，只跑第一个测试，各变体跑完还原）：权限标签透明改前通过、改后失败；改后再跑第 5 轮的“权限标签隐藏”与第 4 轮的“明文透明”，都失败；四次运行都没有命中。记录 `reports/runtime/t015-e2e-mutants/failpath6.log`，SHA-256 `12b2780737c91a38ae7b049663b9159d7dd451f0a02abfabf7cb9b8694057a5e`。
+
+端到端（`a02bf43`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-8.out`，SHA-256 `c85153e86da7f8782c2824a19171c87fe0d6095a11d25c9c333764216d554e5d`；之后扫描没有命中。
+
+收口复核没有通过，按约定只复核修复差异（`5002160...a02bf43`），至多 5 次，连续两次不减就停。
