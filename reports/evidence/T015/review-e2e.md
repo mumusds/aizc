@@ -65,3 +65,20 @@ R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强�
 端到端（`7e3a6f6`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-5.out`，SHA-256 `efeae8392c68243028e6397ec0889d284ccd2248aa4c6abd269cebe921b2601a`；之后对 `reports/runtime/` 与临时目录扫描，没有命中。
 
 高、中级条数：2、2、1。
+
+## 第 4 轮
+
+- 审核的提交：`f13f6f4...3466829`（effort high）
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T085425Z-r4.4OpK2X/review.json`，SHA-256 `5ceb473206af159da06068b4f4c44178fda804797a927ddb7940cb52d05ae152`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`1bf8b48`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 整例超时可能绕过令牌脱敏：明文已显示而“已保存”按钮缺失或一直禁用时，`click()` 一直等；G4 没有单独的 actionTimeout，整例先超时进入清理，`keepingNoSecret` 只在 `steps()` 抛错时才清空页面 | 成立，实测：让“已保存”永远找不到（整例 30 秒超时），改前的 `error-context.md` 有页面快照，里面是明文。原因：超时以后测试体还在等，Playwright 在关闭上下文时给页面拍快照，这时 `keepingNoSecret` 还没轮到 | `test.afterEach` 每个用例结束都把页面换成空白：它在关闭上下文之前执行，超时也一样；`keepingNoSecret` 只管把错误换成去掉明文的消息与调用栈（超时以后、上下文关闭才到的错误也经过它） |
+| R4-02 | 中 | `checkVisibility()` 默认不看 opacity：明文透明时元素仍有布局框，`innerText` 照样读到，用例通过，用户却看不到唯一一次显示的明文 | 成立，实测：给 `code.token` 加 `opacity: 0`，改前通过 | `checkVisibility` 同时检查 opacity 与 visibility（每个选项两个名字都给：三个引擎接受的名字先后不同） |
+
+实测（chromium，只跑第一个测试，各变体跑完还原）：改前超时 → 失败，运行目录有明文（1 个文件，就是 `error-context.md` 的页面快照）；改后超时 → 失败，没有命中，没有页面快照；改前透明 → 通过；改后透明 → 失败（“one secret, shown”），没有命中。另加一个：把写入者的提交发到不可达的地址，整例超时以后请求上下文关闭，迟到的错误带着请求的调用日志，其中 `Authorization: Bearer [secret]` 已换掉，没有命中。记录 `reports/runtime/t015-e2e-mutants/failpath4.log`，SHA-256 `f42b673f2d9cf7254175bfc4923fceada49bd1d6a398b567fc7b930a455b70a0`。改前超时那次运行的目录（有明文）已删除，之后对 `reports/runtime/` 与临时目录扫描，没有命中。
+
+端到端（`1bf8b48`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-6.out`，SHA-256 `ee57cae4fb4ac2ff6a91ff27bbc84e71259709b94016100c79a1214c39247da8`；之后扫描没有命中。
+
+高、中级条数：2、2、1、2。没有连续三轮不减（第 4 轮比第 3 轮多），继续第 5 轮。
