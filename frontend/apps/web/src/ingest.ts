@@ -714,9 +714,9 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       update(id, () => ({ retrying: true }));
       // Queued (202): the save is followed again, ten minutes (ADR-040). A 409, a server error or no answer in time:
       // the job is read again, then the save (readJob), as a retry whose answer was lost may have queued it and a 409
-      // may say another page did. No remedy either way until the save is read after that (recheck). Either in the session that asked, or one
-      // the server has since said these receipts belong to (the same user signed in again); else once the same user is
-      // back (resume).
+      // may say another page did. No remedy either way until the save is read after that (recheck). Either in the
+      // session that asked, or one the server has since said these receipts belong to (the same user signed in again);
+      // else once the same user is back (resume).
       const again = (queued: boolean) => {
         if (!find(id)) return;
         update(id, () => ({
