@@ -32,3 +32,42 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片在出口最后一跳�
 没抓到的“去掉没有主密钥时的显式判断”是等价变异：PyNaCl 拿到空密钥时抛的 `nacl.exceptions.TypeError` 是 `CryptoError` 的子类，`keys.unseal` 照样把它变成 `Unreadable`，结果相同。显式判断保留，不依赖 PyNaCl 的异常层次。
 
 日志 `reports/runtime/t029-3c-mutants/batch1/mutants.log`，SHA-256 `cafaad7782597e41ad96ecbaa742a09e6ca22925c1fa85bbced54f0864f60d1e`。
+
+## 第 1 轮
+
+第 1 轮同时跑两次互相独立的审核，各报高 1、中 5，其中 5 条是同一个问题，两次各有 1 条独有。按捕获—再捕获估计，问题总数约 7.2（6 × 6 ÷ 5），两次都没发现的约 0.2。
+
+- 审核的提交：`1200b46...03315c7`（effort xhigh）
+- 结论（两次相同）：changes_requested；高 1、中 5、低 0；跟进意见各 2
+- 原始结果：`reports/runtime/codex-review-20261204T211214Z-r1.0btqc9/review.json`，SHA-256 `64ef2348bd00efc64cd3e4a477451f1a9624913ec6bd3599e0512774d9ad64cb`（下称 A）；`reports/runtime/codex-review-20261204T211300Z-r1.xiqVG7/review.json`，SHA-256 `13fd5843bc4fa7511d3f97fba107a18bc85d31cd941d8dbee03c2d6182cd0a3d`（下称 B）
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`a3643f7`） |
+|---|---|---|---|---|
+| A/B R1-01 | 高 | 密文丢失而 `key_mac` 还在（第 2 小片当作可修复的损坏），最后一跳当作没有密钥，不带凭据把正文发出 | 成立 | 条目有密文或 `key_mac` 就算持有密钥；只有 `key_mac` 没有密文的，`key_unreadable`，零次发出 |
+| A R1-02 / B R1-03 | 中 | http 的检查在建连之后：端口不通的带密钥 http 条目报 `connection_failed`，盖住 `insecure_transport` | 成立 | 记录调用时（`_prepare`）就判：持有密钥而地址是 http，`insecure_transport`，什么都不连；最后一跳在解密之前再判一次，覆盖记录之后才放进去的密钥。用例分三种：端点在听、端点不在、记录之后（查名字时）才放进密钥；都不解密、不记标记 |
+| A R1-03 / B R1-02 | 中 | 记标记另开事务，是一次调用第四次从连接池取连接，超过 ADR-031 第 3 条的三次 | 成立 | 标记写在结算的事务里（同一事务里先取设置行，与其他写条目的一方顺序相同）。用例数连接池的取用：解不开的调用共取 3 次 |
+| B R1-04 | 中 | 最后一跳把没有长度上限的损坏密文整块读进 worker，失败时再整块传回数据库 | 成立 | 超过任何密钥能封出的长度（4137 字节）的密文不读出，只读它的 SHA-256；标记按 SHA-256 比对。用例：1 MiB 的密文，`key_unreadable` 并记下标记 |
+| A/B R1-05 | 中 | `capabilities` 不是 JSON 对象（数组）时，标记被拼进数组，查不到，每次还多一项 | 成立：列只约束非空 | 不是对象就换成只有标记的对象（程序读的键都在对象里，非对象里没有程序用的东西）。用例：`capabilities` 为 `[1]`，标记后是对象 |
+| A/B R1-06 | 中 | 轮换用例在调用之前就换好了密钥，验证不了“写出时用的是锁住时的密钥” | 成立 | 新用例：调用记下以后、查名字时经 setAISettings 换成新密钥，发出的是新密钥 |
+| A R1-04 | 中 | 调用方的 `headers` 与 `sending` 给的凭据按区分大小写的键合并，可能发出两个 `Authorization` | 成立（当前只有 `sending` 用） | `sending` 给的头替换调用方同名的头，不论大小写。跟进意见一并做了：调用方 `headers` 里的 `Authorization` 也只走 https，在连接之前就拒绝。`test_outbound.py` 里畸形头用例的阳性对照原来用 http 上的 `Authorization`，改为不带凭据的头 |
+
+另外补了两处：
+- 标记只在条目仍持有被试的东西时写：同一份密文（按 SHA-256），或者没有密文但有 `key_mac`。期间密钥被删掉的条目不记标记。
+- 两份审核的另一条跟进意见（`tests/security` 与 `tests/integration` 合跑时，实例级计数的用例受共享数据影响）记进 README 的已知边界。
+
+测试（`8685a86`，已合入 main，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_egress_keys.py tests/security/test_egress.py tests/security/test_outbound.py tests/security/test_egress_budget.py tests/security/test_egress_settlement.py tests/unit/test_provider_keys.py` 退出码 0，418 个通过；`reports/runtime/t029-3c-mutants/tests-1.out` SHA-256 `e161e21324fbb6adccf537debcd130b2a0dc0452a594e80ad6c525786ec564e2`。
+
+变异（`spec2.json`，9 个，在 `a3643f7` 上跑）全部被抓到：
+- 只有 `key_mac` 时不带凭据发出；
+- 记录时不判 http；
+- 最后一跳不判 http；
+- 标记另开事务（取 4 次连接）；
+- 标记拼进非对象；
+- 不论被试的是什么都记标记；
+- 没有密钥也记标记；
+- 发出两个 `Authorization`；
+- 调用方的 `Authorization` 走 http。
+
+日志 `reports/runtime/t029-3c-mutants/batch2/mutants.log`，SHA-256 `f0be0c8945896a52017fdbeb6ac9155b6531ce900999b8055cc7796d8e6a55c4`。没有测“超长密文不读出”的变异：去掉以后行为相同（`keys.unseal` 照样按长度拒绝），只是多读多传，测试看不出来。
+
+高、中级条数：6（两次相同的 5 条，加各自独有的 1 条，共 7 条，全部处理）。
