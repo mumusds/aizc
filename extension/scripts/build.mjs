@@ -1,6 +1,7 @@
 // Builds the WebExtension into dist/: the manifest plus _locales generated from contracts/i18n,
-// so no user-visible text lives in the extension source (D19, docs/37).
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+// so no user-visible text lives in the extension source (D19, docs/37), and design/tokens.css itself,
+// the one set of tokens the web app uses too (docs/39 §4).
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -45,6 +46,7 @@ export async function build({
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
   await writeFile(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  await copyFile(path.join(repoRoot, 'design/tokens.css'), path.join(outDir, 'tokens.css'));
   for (const [folder, messages] of Object.entries(locales)) {
     await mkdir(path.join(outDir, '_locales', folder), { recursive: true });
     await writeFile(path.join(outDir, '_locales', folder, 'messages.json'), JSON.stringify(messages, null, 2) + '\n');

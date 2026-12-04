@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-03T14:29:38Z",
+  "created_at": "2026-12-04T03:17:59Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14419675,
+  "total_bytes": 14428811,
   "files": [
     {
       "path": ".gitignore",
@@ -79,8 +79,8 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 13950,
-      "sha256": "3d4f5e1aa19e565193635075db1034a26501492c290e280c672dc32c791d716d"
+      "bytes": 16143,
+      "sha256": "eb782e1c1ea417d5c9654919a10c84bbe701bf6dcfa1870dc8a7608f3e1443ed"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 13726,
-      "sha256": "cfc9e1241a3acd91e526d4f0991f2596bba159d75a4ab6f7b59de8d8840e1bbd"
+      "bytes": 15904,
+      "sha256": "2147415d08f882f71a2b17702bda078953a6574f11883498fdaa2ad190acfc8a"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 139119,
-      "sha256": "90d95020f16d714a08af113c8764eab26ab1364cd06dbe67e5e6885fb562cb51"
+      "bytes": 143285,
+      "sha256": "bf3c0712094d8db7c1161bf6fca4a9348f9c5cc54f3d6ce3c3dda9baa082e81f"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 19634,
-      "sha256": "4ee8304813204e6cc619f78e75f48a3ffd050e755f9f0b41afa0fc4ca5910dca"
+      "bytes": 20229,
+      "sha256": "75d7837c73f0e6a25d1caf57ffaec0367a9b71c5c844727f6b43fedb00042390"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1329,8 +1329,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 77557,
-      "sha256": "118999664b42477b393151617bf08693f8924b1ce45388dbc37cd6ad728092a3"
+      "bytes": 77561,
+      "sha256": "7a0573d43769c55887df1f93ac6d2eb60cafb79d9ceabb19e7d87c75a7e30d86"
     },
     {
       "path": "tasks/IDEAS.md",
