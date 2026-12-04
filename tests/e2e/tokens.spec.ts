@@ -19,6 +19,32 @@ async function shows(page: Page, secret: string): Promise<boolean> {
   return (await page.content()).includes(secret);
 }
 
+/**
+ * Runs `steps`; should one fail, what Playwright keeps of the failure holds no secret. An assertion's error carries the
+ * page as it was when it failed (its matcher result's snapshot, written to error-context.md), and its message may name
+ * what it found: the failure goes on as its message and stack alone, each of `secrets` taken out, and the page is left
+ * blank first (Playwright snapshots the page once more after a failure).
+ */
+async function keepingNoSecret(page: Page, secrets: string[], steps: () => Promise<void>) {
+  try {
+    await steps();
+  } catch (failure) {
+    const redact = (told: string) =>
+      secrets.reduce((out, secret) => (secret === '' ? out : out.split(secret).join('[secret]')), told);
+    const caught = failure instanceof Error ? failure : new Error(String(failure));
+    const failed = new Error(redact(caught.message));
+    failed.stack = redact(caught.stack ?? caught.message);
+    await page.goto('about:blank').then(
+      () => {
+        throw failed;
+      },
+      (blanking: unknown) => {
+        throw new AggregateError([failed, blanking], 'the test failed, and its page could not be left blank');
+      },
+    );
+  }
+}
+
 async function signIn(page: Page, name: Name) {
   const { username, password } = account(name);
   await page.goto('/login');
@@ -37,7 +63,7 @@ async function openTokens(page: Page) {
  * Makes a token in the section with `name` and exactly `scopes` (the form starts with some checked, as the prototype),
  * and gives its secret as the dialog shows it once; closed, the secret is on the page no more.
  */
-async function makeToken(page: Page, name: string, scopes: string[]): Promise<string> {
+async function makeToken(page: Page, name: string, scopes: string[], secrets: string[]): Promise<string> {
   await page.getByRole('button', { name: zh('settings.tokens.create') }).click();
   const form = page.getByRole('dialog', { name: zh('settings.tokens.dialog_title') });
   await form.getByLabel(zh('settings.tokens.name')).fill(name);
@@ -48,13 +74,24 @@ async function makeToken(page: Page, name: string, scopes: string[]): Promise<st
   await form.getByRole('button', { name: zh('settings.tokens.submit') }).click();
   const made = page.getByRole('dialog', { name: zh('settings.tokens.created') });
   await expect(made.getByText(zh('settings.tokens.shown_once'))).toBeVisible();
-  const shown = made.locator('code.token');
-  await expect(shown).toBeVisible();
-  const secret = (await shown.innerText()).trim();
+  // Read in the page and checked by count and visibility alone: no locator's account of the element (a strict-mode
+  // error lists what it found) can carry the secret into the log.
+  const found = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>('[role="dialog"] code.token')].map((code) => ({
+      visible: code.checkVisibility(),
+      text: code.innerText.trim(),
+    })),
+  );
+  expect(
+    found.map((code) => code.visible),
+    'one secret, shown',
+  ).toEqual([true]);
+  const secret = found[0]?.text ?? '';
+  secrets.push(secret); // taken out of what a failure from here on keeps
   expect(secret.length > 0, 'a secret is shown').toBe(true);
   await made.getByRole('button', { name: zh('settings.tokens.saved') }).click();
   await expect(made).toBeHidden();
-  await expect(page.locator('code.token')).toHaveCount(0);
+  expect(await page.locator('code.token').count(), 'no secret element left').toBe(0);
   expect(await shows(page, secret), 'the secret is on the page no more').toBe(false);
   return secret;
 }
@@ -77,54 +114,58 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
 }) => {
   await signIn(page, 'tokens');
   await openTokens(page);
-  const writer = await makeToken(page, 'e2e writer', ['ingest:write', 'jobs:read']);
-  const reader = await makeToken(page, 'e2e reader', ['resource:read']);
-  // Listed by the server, not only by the page that made them: the section read again shows both, scope by scope.
-  await page.reload();
-  await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
-  const rows = page.locator('table tbody tr');
-  const writerRow = rows.filter({ hasText: 'e2e writer' });
-  await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
-  await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope')).toHaveText(['resource:read']);
-  await expect(page.locator('code.token')).toHaveCount(0);
-  expect(await shows(page, writer), 'listed again, the writer’s secret is not shown again').toBe(false);
-  expect(await shows(page, reader), 'listed again, the reader’s secret is not shown again').toBe(false);
+  const secrets: string[] = [];
+  await keepingNoSecret(page, secrets, async () => {
+    const writer = await makeToken(page, 'e2e writer', ['ingest:write', 'jobs:read'], secrets);
+    const reader = await makeToken(page, 'e2e reader', ['resource:read'], secrets);
+    // Listed by the server, not only by the page that made them: the section read again shows both, scope by scope.
+    await page.reload();
+    await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
+    const rows = page.locator('table tbody tr');
+    const writerRow = rows.filter({ hasText: 'e2e writer' });
+    await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
+    await expect(rows.filter({ hasText: 'e2e reader' }).locator('.scope')).toHaveText(['resource:read']);
+    expect(await page.locator('code.token').count(), 'no secret element').toBe(0);
+    expect(await shows(page, writer), 'listed again, the writer’s secret is not shown again').toBe(false);
+    expect(await shows(page, reader), 'listed again, the reader’s secret is not shown again').toBe(false);
 
-  // The writer's save is taken (202) and followed with the same token until its article is made.
-  const title = `e2e article ${randomUUID()}`;
-  const saved = await saveArticle(request, writer, title);
-  expect(saved.status()).toBe(202);
-  const { ingestion_id: ingestion } = (await saved.json()) as { ingestion_id: string };
-  const read = () => request.get(`/api/v1/ingestions/${ingestion}`, { headers: { Authorization: `Bearer ${writer}` } });
-  await expect
-    .poll(async () => ((await (await read()).json()) as { status: string }).status, { timeout: WORKER_MS })
-    .toBe('completed');
-  // Made: the item names the article it became (a resource_id), not only the type the request implies.
-  const done = (await (await read()).json()) as {
-    items: { status: string; resource_type: string; resource_id: string | null }[];
-  };
-  expect(done.items.map((item) => [item.status, item.resource_type])).toEqual([['succeeded', 'article']]);
-  expect(done.items[0]?.resource_id ?? '').toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    // The writer's save is taken (202) and followed with the same token until its article is made.
+    const title = `e2e article ${randomUUID()}`;
+    const saved = await saveArticle(request, writer, title);
+    expect(saved.status()).toBe(202);
+    const { ingestion_id: ingestion } = (await saved.json()) as { ingestion_id: string };
+    const read = () =>
+      request.get(`/api/v1/ingestions/${ingestion}`, { headers: { Authorization: `Bearer ${writer}` } });
+    await expect
+      .poll(async () => ((await (await read()).json()) as { status: string }).status, { timeout: WORKER_MS })
+      .toBe('completed');
+    // Made: the item names the article it became (a resource_id), not only the type the request implies.
+    const done = (await (await read()).json()) as {
+      items: { status: string; resource_type: string; resource_id: string | null }[];
+    };
+    expect(done.items.map((item) => [item.status, item.resource_type])).toEqual([['succeeded', 'article']]);
+    expect(done.items[0]?.resource_id ?? '').toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
-  // A token without ingest:write is refused, and nothing is saved with it.
-  const refused = await saveArticle(request, reader, `e2e refused ${randomUUID()}`);
-  expect(refused.status()).toBe(403);
+    // A token without ingest:write is refused, and nothing is saved with it.
+    const refused = await saveArticle(request, reader, `e2e refused ${randomUUID()}`);
+    expect(refused.status()).toBe(403);
 
-  // Revoked here, after it is confirmed: the row says so, and the token is refused from then on.
-  await writerRow.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
-  const confirm = page.getByRole('dialog', { name: zh('settings.tokens.revoke_title') });
-  await confirm.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
-  await expect(confirm).toBeHidden();
-  await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
-  await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
-  await page.reload(); // the server says so too
-  await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
-  await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
-  await expect(
-    rows.filter({ hasText: 'e2e reader' }).getByRole('button', { name: zh('settings.tokens.revoke') }),
-  ).toBeVisible();
-  expect((await saveArticle(request, writer, `e2e revoked ${randomUUID()}`)).status()).toBe(401);
-  expect((await read()).status()).toBe(401);
+    // Revoked here, after it is confirmed: the row says so, and the token is refused from then on.
+    await writerRow.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
+    const confirm = page.getByRole('dialog', { name: zh('settings.tokens.revoke_title') });
+    await confirm.getByRole('button', { name: zh('settings.tokens.revoke') }).click();
+    await expect(confirm).toBeHidden();
+    await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
+    await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
+    await page.reload(); // the server says so too
+    await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
+    await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
+    await expect(
+      rows.filter({ hasText: 'e2e reader' }).getByRole('button', { name: zh('settings.tokens.revoke') }),
+    ).toBeVisible();
+    expect((await saveArticle(request, writer, `e2e revoked ${randomUUID()}`)).status()).toBe(401);
+    expect((await read()).status()).toBe(401);
+  });
 });
 
 test('another signed-in device is listed and signed out from here, and its session ends', async ({ page, browser }) => {
