@@ -116,3 +116,11 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片改设置接口里模�
 测试（`677083c`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_ai_settings_keys.py tests/security/test_ai_settings_api.py tests/contract` 退出码 0，263 个通过；`reports/runtime/t029-3b-mutants/tests-6.out` SHA-256 `15ec96143a0d25d6ecf1e53f8bfd297786f7be358428edbe451c980dba6ab776`。变异日志 `reports/runtime/t029-3b-mutants/batch7/mutants.log`，SHA-256 `f5e9b54e59188a5e63543151cdf4c8e644fba175bec52e1cb81556c3f2ce08d0`。
 
 高、中级条数：1（第 4、5 轮各 1）。第 4、5、6 轮连续两轮没有减少，按 codex-review 第 5 条停审，对 `1b38ab9` 之后的修复做收口复核。
+
+## 收口复核（通过）
+
+- 审核的提交：`1b38ab9..4a932e9`（第 6 轮之后的修复 `677083c` 与第 6 轮的记录；effort xhigh）
+- 结论：pass；高 0、中 0、低 0；跟进意见 1（与第 6 轮的跟进意见相同：`plain_http_url` 与最后一跳 `_url` 对路径里反斜杠的处理不一致，记进 README 的已知边界）
+- 原始结果：`reports/runtime/codex-review-20261204T210917Z-rclosing.5WEeUT/review.json`，SHA-256 `c3036a7c4ab54c6e18e25c1402e10f9bb53845bb5d42219482d319e9d943c935`
+
+**收口复核通过。** 共六轮：高、中级条数 6、5、2、1、1、1，然后收口复核 0。没有低级问题要统一修改。受审的最后一个代码提交是 `677083c`；之后只有审核记录、README 与 `.ai/state.json` 的提交，以及合并 main。
