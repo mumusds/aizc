@@ -150,8 +150,13 @@ def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
         su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (entry,))
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
-        with pytest.raises(Blocked, match="timed_out"):
-            send(engine, live_config, made(account, entry), timeout=1, fake=fake)
+        let_go = threading.Timer(3.0, holder.rollback)  # past the call's second: a call that does not wait fails
+        let_go.start()
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, live_config, made(account, entry), timeout=1, fake=fake)
+        finally:
+            let_go.cancel()
     on_host = add_entry(live_db, account, "host", NOWHERE, model="fake-h")
     assert blocked(engine, live_config, made(account, on_host), fake) == "host_model_not_configured"
     assert fake.calls == []
@@ -337,11 +342,19 @@ def test_a_host_run_costs_nothing_and_counts_its_tokens_as_local(
     account = make_account()
     settings(live_db, account)
     model = recorders(body=usage_reply(cost=9, prompt_tokens=7, completion_tokens=3))
-    config = cfg(live_config, HostModel(base_url=url(model), provider_type="ollama", role="generation", model_name="m"))
+    embedder = recorders(body=VALID[:-1] + b', "usage": {"prompt_tokens": 5}}')  # no completion_tokens
+    config = cfg(
+        live_config,
+        HostModel(base_url=url(model), provider_type="ollama", role="generation", model_name="m"),
+        HostModel(base_url=url(embedder), provider_type="ollama", role="embedding", model_name="e"),
+    )
     entry = add_entry(live_db, account, "host", url(model), adapter="ollama", model="m", prices=PRICES)
     send(engine, config, made(account, entry))
     assert settled(live_db, account) == ("succeeded", Decimal(0), 7, 3)
-    assert counters(live_db, account) == {"ai_local_tokens": 10}
+    to_embedder = add_entry(live_db, account, "host", url(embedder), adapter="ollama", role="embedding", model="e")
+    send(engine, config, made(account, to_embedder, input="t"))
+    assert settled(live_db, account) == ("succeeded", Decimal(0), 5, 0)  # an embedding has no output tokens
+    assert counters(live_db, account) == {"ai_local_tokens": 15}
 
 
 def test_settling_a_remote_run_waits_for_the_settings_row(

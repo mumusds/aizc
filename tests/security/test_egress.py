@@ -1136,10 +1136,15 @@ def test_the_last_decision_keeps_to_the_call_deadline(
     to_remote = entry(live_db, account, "remote", url(remote))
     with psycopg.connect(live_db.admin_url) as holder:
         holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+        let_go = threading.Timer(4.0, holder.rollback)  # past the limit below, so a missing bound fails, not hangs
+        let_go.start()
         started = time.monotonic()
-        with pytest.raises(Blocked, match="timed_out"):
-            send(engine, config, call(account, to_remote, text="held"), timeout=1)
-        assert time.monotonic() - started < 3
+        try:
+            with pytest.raises(Blocked, match="timed_out"):
+                send(engine, config, call(account, to_remote, text="held"), timeout=1)
+            assert time.monotonic() - started < 3
+        finally:
+            let_go.cancel()
     assert remote.requests == []
     assert runs(live_db, account)[-1] == ("failed", {"error": "timed_out"})
     assert send(engine, config, call(account, to_remote), timeout=5).status == 200  # positive control
