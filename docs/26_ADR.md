@@ -727,3 +727,49 @@ Markdown-only容易丢复杂表格与锚点，HTML-only不安全且阅读不统�
 **测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。T054 第 2 片（PR #34）的前端测试 `frontend/apps/web/src/i18n.test.ts` 还会用国际化库格式化两份目录的每一条；它合并之前，main 上的 `i18n.test.ts` 只核对 `app.full_name`。界面里每种语言用它自己的名字（中文、English）称呼，取自平台的 CLDR 数据（T054 第 2 片的 `ownName`），不进目录。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-033｜T038：命令菜单页脚的按键名｜接受
+
+**背景。** T038 做命令菜单（`w02-command-menu`）。原型的菜单页脚是三组按键说明：`↑ ↓ 移动`、`Enter Tab 选中`、`Esc 关闭`（`design/core.js` 的 `cmdbarHTML`）。说明文字已有键（`command.menu.move`、`.select`、`.close`），按键名只有 `key.enter`（ADR-032）。界面文案只来自 `contracts/i18n`（D19），lint 拒绝写在源码里的任何可见文字，箭头符号也不例外；改目录是改合同。
+
+**决定。** 两份目录在 `key.enter` 之后同时加 4 个键，取原型的按键名，两种语言相同：`key.up`（↑）、`key.down`（↓）、`key.tab`（Tab）、`key.escape`（Esc）。
+
+**代价。** 目录从 332 个键增加到 336 个。按键名不随语言变化，两份目录写同样的值。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用国际化库格式化两份目录每一条的前端测试来自 T054 第 2 片（PR #34，已合并进 main）；本分支叠在 ADR-032 上、早于它，分支上的 `frontend/apps/web/src/i18n.test.ts` 只核对 `app.full_name`，合并进 main 以后这四个键才经过那项逐条格式化。命令菜单的界面用例在 T038 第 2 片。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-034｜T037：首页与命令菜单的整页截图比对并入 T099｜接受
+
+**背景。** R037 与 T037 的验收要求首页（`w01-home`）与命令菜单（`w02-command-menu`）两页和 `design/web` 的对应页面做截图比对，差异在 docs/39 第 9 节的阈值内（差异像素不超过 2%；T061 的比对设施按 `design/pages.json` 的视口整页比较，两页是 1440×900 与 1440×1100）。ADR-023 把这两页的比对归给 T037，T061 的步骤也这样写。两页的基线除了命令栏与命令菜单，还有：左侧导航（11 个入口，待看与提醒带数字）、右上角的通知与头像、五个可以点的示例、“最近存入”列表（种子数据的星标数、标签、相对时间）、底部状态栏（模型在线状态、保险箱状态）。其中通知中心归 T042（docs/33 第 3 节“通知通道”的“应用内”一行，入口在网页右上角），状态栏组件归 T061，状态栏上的模型与保险箱状态由各自的任务提供；左侧导航、五个示例、“最近存入”列表，以及首页把通知与状态栏接进来，没有任务实现，示例与“最近存入”的文案在 `contracts/i18n` 里也没有键；星标数要来自 GitHub 的真实采样（T004，M3），不能为截图编造。
+
+只比命令栏一块也过不了：原型首页的命令栏用了令牌表里没有的数值（`design/app.css` 的 `.cmd--hero`：外框内边距 14px、圆角 18px、输入字号 18px；`.cmd--hero .cmd__mode` 上下内边距 7px），界面只能用 `design/tokens.css` 的令牌（D24），T061 取了最近的令牌（`--s-3` 12px、`--r-bar` 14px、`--fs-xl` 20px、`--s-2` 8px）。在 T037 第 3 片的分支（`agent/t037-bar`，`7505187`）上，用 Playwright（Chromium）在同一个浏览器里把两边的首页命令栏各自截图：原型是 760×70，界面是 1392×62（首页还没有 760px 的栏宽）；记录见 `reports/evidence/ADR-034/review.md`。
+
+**选项。** 一、T037 补齐导航、示例、最近存入与首页外壳，并造种子数据：超出任务，要新文案，星标不能编造。二、只比命令栏区域，或放宽阈值：docs/39 不许放宽，而命令栏区域在令牌定下之前也比不过。三、两页的整页比对并入 T099：它已负责存入回执页 `w03-receipts` 的整页比对，到那时三页的内容都已实现。
+
+**决定。** 取第三种。T037 不做页面截图比对，它的验收（R037 与任务表）把这一句改为指向 T099；T099 的整页截图比对从存入回执页扩为首页、命令菜单与存入回执页三页；T061 的步骤相应改写。ADR-023 关于“首页与命令菜单两页归 T037”的一点由本条取代。另有两件事要人决定，在实现首页外观的任务开工前按 ADR 定下：左侧导航、五个示例、“最近存入”列表，以及首页接入通知中心（T042）与状态栏（T061 的组件）由哪个任务实现（示例与“最近存入”要先加文案键）；原型 hero 命令栏的四个数值（外框内边距、圆角、输入字号、模式标签的上下内边距）是补进令牌表，还是把原型改用现有令牌。
+
+**代价。** M1 出关时首页与命令菜单没有截图比对。T037 合并以后，它的命令栏行为由组件测试（`frontend/apps/web/src/home.test.tsx`）与三种浏览器引擎的端到端测试（`tests/e2e/search.spec.ts`）覆盖：回车前的模式标签、Tab 切换、边输边搜的防抖与不发送、回车按模式执行、`/` 与 Ctrl/⌘+K、切换语言后文字仍在、首页只有一个主输入框；这些测试在 `agent/t037-bar`（`7505187`）上，本分支没有。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的需求与任务表检查；四档验证与生成文档检查的记录在 `reports/evidence/ADR-034/review.md`；三页的整页比对在 T099 的入口里。
+
+**影响的文件。** `contracts/requirements.json`（R037 的验收）、`tasks/BACKLOG.json`（T037 与 T099 的验收、T061 的步骤）、`tasks/TASKS.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`、`reports/evidence/ADR-034/review.md`。不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-035｜T037：命令栏附件的“移除”与搜索过长的提示｜接受
+
+**背景。** T037 的步骤要求命令栏接受粘贴与拖入的图片和文件（docs/31 第 1 节：“显示为输入框下方的附件条”），附件参与模式识别（D06：显式命令优先；没有命令、也没有触发自动加密时，带附件的输入识别为存入，`mode_detect.json` 的 `has_files` 用例）。原型的附件条每一项带一个移除按钮，按钮的可读名称是“移除 / Remove”（`design/core.js` 的 `mountCmd`）；`contracts/i18n` 里没有这个键（`later.remove` 是“移出”待看，含义不同）。另外，`SearchRequest.query` 最多 4,000 个字符，命令栏用 `/搜` 或 Tab 切到搜索时可能交出更长的文字，界面要在不发请求的同时说明原因，目录里也没有这句话。界面文案只来自 `contracts/i18n`（D19）。
+
+**决定。** 两份目录各加 2 个键：`command.attachment.remove`（“移除” / “Remove”，取原型的写法），放在 `command.label` 之后；`search.too_long`（“要找的文字太长：最多 {limit} 个字。” / “Too long to search: {limit} characters at most.”），放在 `search.empty` 之后，`{limit}` 是 `SearchRequest.query` 的上限。
+
+**代价。** 目录从 336 个键增加到 338 个。
+
+**迁移方式。** 不涉及数据。
+
+**测试。** `validation/test_contracts.py` 的目录检查（两份键与顺序一致、键名合乎命名规则、值不为空、占位符一致、英文里没有中文）。用到这两个键的界面用例在 T037 第 3 片（分支 `agent/t037-bar`，提交 `e285ac5`）的 `frontend/apps/web/src/home.test.tsx`：粘贴与拖入的附件、移除按钮的可读名称、过长时的提示与不发送；这些用例随第 3 片的 PR 审核，不在本合同的验证范围内。
+
+**影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值。
