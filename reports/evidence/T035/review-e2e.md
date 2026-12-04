@@ -44,3 +44,20 @@ Codex（GPT-6.2-Astra，只读，effort high：本片只改测试）审核 `agen
 端到端（`0a5e968`，三个引擎，`retry.spec.ts`）：同一命令只跑 `retry.spec.ts`，退出码 0，3 通过；日志 `reports/runtime/t035-e2e-mutants/e2e-r2.out`，SHA-256 `8c0d4cb6fd6cbdb47971c65692060b5a2210fde3f4323ab88beb2a9ef95fd537`。
 
 高、中级条数：2、2。
+
+## 第 3 轮
+
+- 审核的提交：`363fa2f...6c40d82`（effort high）
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T081457Z-r3.S1Q9yW/review.json`，SHA-256 `15e6891c48592ec7f7a91e6c03cac5bc8f76e8b8db41ca521d6443443694a964`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`964436c`） |
+|---|---|---|---|---|
+| R3-01 | 中 | 回答到达之前就断开的读取只有 `requestfailed`，监听器只听 `response`，记录里没有它；页面再读一次，后面正常就通过 | 成立 | 也听 `requestfailed`：读存入或读任务没有得到任何回答的都记下，最后断言一个也没有 |
+| R3-02 | 中 | 重试之后的读任务没有断言：202 若被当作没有回答，页面先读任务（可能先 500、再成功），用例照样通过 | 成立 | 202 以后页面只跟随存入、不读任务：最后断言读任务仍只有重试之前那一次（failed、attempt 1） |
+
+第 3 轮的变异（chromium）：第 5 批 1 个，把 202 当作没有回答（先读任务），抓到：`batch5/mutants.log`，SHA-256 `92e15f27ac690f35f62294f767b0b811d3bc56631d62117a72b221b51c67248b`。
+
+端到端（`964436c`，三个引擎，`retry.spec.ts`）：同一命令，退出码 0，3 通过；日志 `reports/runtime/t035-e2e-mutants/e2e-r3.out`，SHA-256 `3a916849c5fe347ac0b2754ca7b9590445f11b8af26045d61b385ee1e91bd38c`。
+
+高、中级条数：2、2、2。连续两轮没有减少，按收敛检查停审，对第 3 轮的修复差异（`6c40d82...`）做收口复核。
