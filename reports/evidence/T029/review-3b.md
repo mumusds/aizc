@@ -67,3 +67,20 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片改设置接口里模�
 变异（`spec4.json`，4 个，在 `907d08f` 上跑）全部被抓到：改址时只在有密文时才清、没有密钥自身的 422、密钥自身的 422 不查 https、同一字段报两次。日志 `reports/runtime/t029-3b-mutants/batch4/mutants.log`，SHA-256 `2d1193151ca042c13977de1cdde220b5a8c37fa27f5766a16a47bc6cdc34013b`。
 
 高、中级条数：2（第 2 轮 5）。
+
+## 第 4 轮
+
+- 审核的提交：`cfeedb7...aae15a4`（effort xhigh；上一轮之后的修复 `109910a..aae15a4`）
+- 结论：changes_requested；高 0、中 1、低 1
+- 原始结果：`reports/runtime/codex-review-20261204T204853Z-r4.uLACGI/review.json`，SHA-256 `e794e028877565a5dc74dbcde090aedd833f3da7899ff104505b5345a3bcbaed`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`09478e0`） |
+|---|---|---|---|---|
+| R4-01 | 中 | 没有主密钥时，密钥自身的 https 检查只认 `http://`：带密钥、地址是 `ftp://model.example/v1` 的 remote 条目得到 503，看不到 `base_url` | 成立：带密钥只走 https，凡不是 https 的地址都不合规，不论条目怎么对应 | `_key_problems` 对带非空密钥的 remote 条目，地址不是 `https` 就报 `base_url`。完整检查里同一字段只报一次。用例：没有主密钥时，host 带密钥、http 与 ftp 地址带密钥一起提交，依次得到 `0.api_key`、`1.base_url`、`2.base_url` |
+| R4-02 | 低 | 撤下的 host 条目用例的说明仍写着“没有主密钥时先 503” | 成立 | 改为：有主密钥才判全部规则；没有主密钥时只有密钥自身的 422 排在 503 之前 |
+
+测试（`09478e0`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_ai_settings_keys.py tests/security/test_ai_settings_api.py tests/contract` 退出码 0，263 个通过；`reports/runtime/t029-3b-mutants/tests-4.out` SHA-256 `fc1747c605895e34844ed65d54888ee546e5e6b03a43b5b6bcba52acba95ef80`。
+
+变异（`spec5.json`，1 个，在 `09478e0` 上跑）被抓到：https 规则只认 http。日志 `reports/runtime/t029-3b-mutants/batch5/mutants.log`，SHA-256 `834b91d8019e0221aa83d1f2e31350488f2a53d3e7cf3cee6ce83f7402c982c7`。
+
+高、中级条数：1（第 3 轮 2）。
