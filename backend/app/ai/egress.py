@@ -448,9 +448,12 @@ def _answered(fake: Fake, taken: FakeRequest, end: float) -> outbound.Reply:
         except BaseException as exc:  # handed to the caller below, which raises it
             done.put(exc)
 
+    left = end - time.monotonic()
+    if left <= 0:  # the deadline passed while the request was being taken: no reply is waited for
+        raise outbound.Unavailable("timed_out", sent=True)
     threading.Thread(target=answering, name="fake-answer", daemon=True).start()
     try:
-        got = done.get(timeout=max(0.0, end - time.monotonic()))
+        got = done.get(timeout=left)  # one that comes later than this is not taken
     except queue.Empty:
         raise outbound.Unavailable("timed_out", sent=True) from None
     if isinstance(got, BaseException):
@@ -531,7 +534,9 @@ def send(
         parsed = adapter.parse(reply.body)
         if not 200 <= reply.status < 300:  # a redirect included: it is never followed
             state, result = "failed", {"error": "http_status", "status": reply.status}
-        elif not adapter.conforms(target.role, parsed):  # what its role must give back is missing or of the wrong kind
+        elif not adapter.conforms(
+            target.role, parsed, run.body
+        ):  # what its role must give back is missing or of the wrong kind
             state, result = "failed", {"error": "bad_reply", "status": reply.status}
         else:
             state, result = "succeeded", {"status": reply.status}

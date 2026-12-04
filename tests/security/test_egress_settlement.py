@@ -290,6 +290,34 @@ def test_a_fake_that_does_not_answer_ends_the_call_at_its_deadline(
     assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
 
 
+class LateTaker(Fake):
+    """A fake that takes `delay` seconds to take a request, under the last decision's locks."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__()
+        self.delay = delay
+
+    def receive(self, *args: Any) -> Any:
+        time.sleep(self.delay)
+        return super().receive(*args)
+
+
+def test_a_fake_that_took_the_request_past_the_deadline_is_not_waited_for(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """The deadline passed while the request was being taken (written): however fast the answer, it is not taken,
+    as outbound takes no reply read after the deadline; the run is unknown."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    late = LateTaker(1.2)
+    with pytest.raises(Blocked, match="timed_out"):
+        send(engine, live_config, made(account, entry), timeout=1, fake=late)
+    assert late.calls == [(entry, "summarize")]
+    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+
+
 def test_a_fake_reply_is_taken_as_one_from_the_network(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
@@ -403,17 +431,21 @@ ROLE_REPLIES = [
     ("rerank", {"results": []}),
     ("rerank", {"results": [{"index": 0}]}),
     ("rerank", {"results": [{"index": -1, "relevance_score": 0.5}]}),
+    ("rerank", {"results": [{"index": 1, "relevance_score": 0.5}]}),  # one document was sent: index 1 names none
+    # not UTF-8 (an encoded surrogate, which json.loads would let through), and a lone surrogate JSON escapes
+    ("generation", b'{"choices": [{"message": {"content": "\xed\xa0\x80"}}]}'),
+    ("generation", {"choices": [{"message": {"content": "\ud800"}}]}),
 ]
 
 
 @pytest.mark.parametrize(("role", "reply"), ROLE_REPLIES)
 def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], role: str, reply: dict[str, Any],
+    recorders: Callable[..., Recorder], role: str, reply: dict[str, Any] | bytes,
 ) -> None:  # fmt: skip
     account = make_account()
     settings(live_db, account)
-    bad, good = recorders(body=json.dumps(reply).encode()), recorders()
+    bad, good = recorders(body=reply if isinstance(reply, bytes) else json.dumps(reply).encode()), recorders()
     config = cfg(
         live_config,
         HostModel(base_url=url(bad), provider_type="ollama", role=role, model_name="bad"),  # type: ignore[arg-type]

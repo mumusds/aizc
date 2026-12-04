@@ -71,11 +71,23 @@ def _decimal(literal: str) -> Decimal | _Unreadable:
 
 
 def parse(body: bytes) -> Any:
-    """The reply as JSON, every number a Decimal (or UNREADABLE); None if it is not JSON."""
+    """The reply as JSON, every number a Decimal (or UNREADABLE); None if it is not JSON in UTF-8 (RFC 8259 section
+    8.1). The bytes are decoded strictly first: json.loads would let encoded surrogates through."""
     try:
-        return json.loads(body, parse_int=_decimal, parse_float=_decimal, parse_constant=_no_constant)
+        return json.loads(body.decode("utf-8"), parse_int=_decimal, parse_float=_decimal, parse_constant=_no_constant)
     except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         return None
+
+
+def _text(value: Any) -> bool:
+    """A string that UTF-8 can carry: none of JSON's escaped lone surrogates (\\ud800, say)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _number(value: Any) -> bool:
@@ -123,14 +135,15 @@ def _first(items: Any) -> Any:
     return items[0] if isinstance(items, list) and items else None
 
 
-def conforms(role: str, reply: Any) -> bool:
-    """Whether a parsed reply carries what its role must give back (ADR-036 point 9)."""
+def conforms(role: str, reply: Any, request: Mapping[str, Any]) -> bool:
+    """Whether a parsed reply carries what its role must give back (ADR-036 point 9) for `request`, the body sent:
+    a rerank result's index names one of the documents it sent."""
     if not isinstance(reply, dict):
         return False
     if role == "generation":
         choice = _first(reply.get("choices"))
         message = choice.get("message") if isinstance(choice, dict) else None
-        return isinstance(message, dict) and isinstance(message.get("content"), str)
+        return isinstance(message, dict) and _text(message.get("content"))
     if role == "embedding":
         item = _first(reply.get("data"))
         vector = item.get("embedding") if isinstance(item, dict) else None
@@ -142,11 +155,17 @@ def conforms(role: str, reply: Any) -> bool:
         )
     if role == "rerank":
         results = reply.get("results")
+        sent = request.get("documents")
+        documents = len(sent) if isinstance(sent, list) else 0
+
+        def names_a_document(index: int | None) -> bool:
+            return index is not None and index < documents
+
         return (
             isinstance(results, list)
             and bool(results)
             and all(
-                isinstance(r, dict) and _count(r.get("index")) is not None and _number(r.get("relevance_score"))
+                isinstance(r, dict) and names_a_document(_count(r.get("index"))) and _number(r.get("relevance_score"))
                 for r in results
             )
         )
