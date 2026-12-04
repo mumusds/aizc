@@ -11,15 +11,17 @@
   ],
   "scripts": {
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run build && npm run check:py",
-    "lint": "eslint frontend extension",
-    "format:check": "prettier --check frontend extension eslint.config.mjs .prettierrc.json",
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint frontend extension tests/e2e",
+    "format:check": "prettier --check frontend extension tests/e2e eslint.config.mjs .prettierrc.json",
+    "typecheck": "npm run typecheck --workspaces --if-present && tsc -p tests/e2e",
     "build": "npm run build --workspaces --if-present",
     "check:py": "uv run --frozen ruff check backend tests && uv run --frozen ruff format --check backend tests && uv run --frozen mypy",
-    "test": "npm run test --workspaces --if-present"
+    "test": "npm run test --workspaces --if-present",
+    "test:e2e": "playwright test -c tests/e2e/playwright.config.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.63.0",
     "@types/node": "^24.19.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
