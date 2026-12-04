@@ -71,6 +71,9 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
   await openTokens(page);
   const writer = await makeToken(page, 'e2e writer', ['ingest:write', 'jobs:read']);
   const reader = await makeToken(page, 'e2e reader', ['resource:read']);
+  // Listed by the server, not only by the page that made them: the section read again shows both, scope by scope.
+  await page.reload();
+  await expect(page.getByRole('heading', { name: zh('settings.section.tokens') })).toBeVisible();
   const rows = page.locator('table tbody tr');
   const writerRow = rows.filter({ hasText: 'e2e writer' });
   await expect(writerRow.locator('.scope')).toHaveText(['ingest:write', 'jobs:read']);
@@ -85,8 +88,12 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
   await expect
     .poll(async () => ((await (await read()).json()) as { status: string }).status, { timeout: WORKER_MS })
     .toBe('completed');
-  const done = (await (await read()).json()) as { items: { status: string; resource_type: string }[] };
+  // Made: the item names the article it became (a resource_id), not only the type the request implies.
+  const done = (await (await read()).json()) as {
+    items: { status: string; resource_type: string; resource_id: string | null }[];
+  };
   expect(done.items.map((item) => [item.status, item.resource_type])).toEqual([['succeeded', 'article']]);
+  expect(done.items[0]?.resource_id ?? '').toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
   // A token without ingest:write is refused, and nothing is saved with it.
   const refused = await saveArticle(request, reader, `e2e refused ${randomUUID()}`);
@@ -99,6 +106,12 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
   await expect(confirm).toBeHidden();
   await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
   await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
+  await page.reload(); // the server says so too
+  await expect(writerRow.getByText(zh('settings.tokens.revoked'))).toBeVisible();
+  await expect(writerRow.getByRole('button', { name: zh('settings.tokens.revoke') })).toHaveCount(0);
+  await expect(
+    rows.filter({ hasText: 'e2e reader' }).getByRole('button', { name: zh('settings.tokens.revoke') }),
+  ).toBeVisible();
   expect((await saveArticle(request, writer, `e2e revoked ${randomUUID()}`)).status()).toBe(401);
   expect((await read()).status()).toBe(401);
 });
@@ -123,6 +136,9 @@ test('another signed-in device is listed and signed out from here, and its sessi
     await expect(page.getByRole('status')).toContainText(zh('settings.devices.signed_out'));
     await expect(devices).toHaveCount(1);
     await expect(devices.filter({ hasText: zh('settings.devices.current') })).toHaveCount(1);
+    await page.reload(); // the server lists this device alone too
+    await expect(devices.filter({ hasText: zh('settings.devices.current') })).toHaveCount(1);
+    await expect(devices).toHaveCount(1);
 
     // The other device's session is over: the server no longer knows it, and its page goes back to signing in.
     expect((await away.request.get('/api/v1/auth/me')).status()).toBe(401);
