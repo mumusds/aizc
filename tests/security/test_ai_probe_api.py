@@ -377,7 +377,8 @@ def test_a_request_whose_session_ran_out_while_it_waited_is_401(
         racing.start()
         blocked_behind(live_db, holder)
         job = queue_held(live_db, account, payload)
-        with live_db.admin() as su:
+        with live_db.admin() as su:  # the request holds no session row while it waits; if it did, fail, not hang
+            su.execute("SET lock_timeout = '5s'")
             su.execute("UPDATE sessions SET expires_at = clock_timestamp() WHERE user_id = %s", (account.user_id,))
     racing.join(10)
     (response,) = answer
