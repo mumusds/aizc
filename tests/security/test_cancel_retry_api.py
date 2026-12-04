@@ -1,0 +1,466 @@
+"""cancelIngestion, retryJob and getJob against the live database (R035, R019, T035, ADR-040): a cancel stops what is
+not yet committed and deletes nothing, another save's resources least of all; a failed save job is retried within its
+bound and makes its items once; neither reaches another workspace."""
+
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from typing import Any
+
+import httpx2 as httpx
+import pytest
+from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import text as sql
+from test_ingestions_api import PATH, Saver
+
+from app import jobs, pipeline, worker
+from app.api.jobs import ATTEMPTS_MAX
+from app.db import create_db_engine
+
+REPO = "https://github.com/acme/tool"
+JOBS = "/api/v1/jobs"
+PID = sql("SELECT pg_backend_pid()")
+
+
+@pytest.fixture
+def saver(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., Account], contract: Contract) -> Saver:
+    account = make_account()
+    page = browser(live_app)
+    return Saver(page, sign_in(page, account), account, live_db, contract)
+
+
+@pytest.fixture
+def engine(live_db: LiveDatabase) -> Iterator[Any]:
+    made = create_db_engine(live_db.app_url, pool_size=2)
+    yield made
+    made.dispose()
+
+
+@pytest.fixture
+def run_jobs(engine: Any) -> Callable[[], None]:
+    """Runs the worker's pipeline handlers until no job is left to take."""
+
+    def run() -> None:
+        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+            pass
+
+    return run
+
+
+def cancel(saver: Saver, ingestion_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
+    response = saver.page.post(f"{PATH}/{ingestion_id}/cancel", headers=headers or writes(saver.csrf))
+    saver.contract.check("cancelIngestion", response)
+    return response
+
+
+def retry(saver: Saver, job_id: str, headers: dict[str, str] | None = None) -> httpx.Response:
+    response = saver.page.post(f"{JOBS}/{job_id}/retry", headers=headers or writes(saver.csrf))
+    saver.contract.check("retryJob", response)
+    return response
+
+
+def job(saver: Saver, job_id: str) -> dict[str, Any]:
+    response = saver.page.get(f"{JOBS}/{job_id}")
+    assert response.status_code == 200, response.text
+    found: dict[str, Any] = saver.contract.check("getJob", response)
+    return found
+
+
+def code(response: httpx.Response) -> tuple[int, str]:
+    return response.status_code, response.json()["error"]["code"]
+
+
+def fail_for_good(engine: Any, saver: Saver, job_id: str) -> None:
+    """The save's first job taken and failed for good, as a handler that cannot go on would (the test double)."""
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+    assert claimed is not None and str(claimed.id) == job_id
+    jobs.fail(engine, claimed, "handler_error", retryable=False)
+
+
+def resources(saver: Saver) -> list[tuple[Any, ...]]:
+    return saver.rows(
+        "SELECT id, original_url FROM resources WHERE workspace_id = %s ORDER BY original_url",
+        saver.account.workspace_id,
+    )
+
+
+def sources(saver: Saver, resource: Any) -> list[Any]:
+    rows = saver.rows("SELECT ingestion_id FROM resource_sources WHERE resource_id = %s ORDER BY captured_at", resource)
+    return [str(row[0]) for row in rows]
+
+
+def blockers(saver: Saver, pid: int) -> list[int]:
+    return [int(row[0]) for row in saver.rows("SELECT unnest(pg_blocking_pids(%s))", pid)]
+
+
+def waiting(saver: Saver) -> list[int]:
+    """The backends of this database waiting on a lock."""
+    rows = saver.rows(
+        "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+    )
+    return [int(row[0]) for row in rows]
+
+
+class Background(threading.Thread):
+    """A call in a thread of its own, whose exception the test sees when it joins."""
+
+    def __init__(self, call: Callable[[], Any]) -> None:
+        super().__init__(daemon=True)
+        self.call = call
+        self.error: BaseException | None = None
+        self.result: Any = None
+        self.start()
+
+    def run(self) -> None:
+        try:
+            self.result = self.call()
+        except BaseException as exc:  # re-raised in the test's own thread
+            self.error = exc
+
+    def finish(self, timeout: float = 30) -> Any:
+        self.join(timeout)
+        assert not self.is_alive(), "still running"
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+# ---------------------------------------------------------------- cancelling a save
+
+
+def test_a_save_cancelled_before_the_worker_makes_nothing_and_shows_cancelled(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    receipt = saver.save(f"两个链接 {REPO} https://e.org/a")
+    response = cancel(saver, receipt["ingestion_id"])
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled", "cancelled"])
+    assert saver.rows("SELECT state, lease_token FROM jobs WHERE id = %s", receipt["job_id"]) == [("cancelled", None)]
+    run_jobs()
+    assert resources(saver) == []
+    assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"
+    # a repeat (an answer lost on the way) is answered the same, and changes nothing
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("cancelled",)]
+
+
+def test_cancelling_a_save_deletes_nothing_another_save_points_to(saver: Saver, run_jobs: Callable[[], None]) -> None:
+    """R035: a resource another save made stays, with its source, its alias and its tags, whether the cancel comes
+    before the second save is made or after (then 409: nothing is in progress)."""
+    first = saver.save(REPO, hints={"tags": ["工具"]})
+    run_jobs()
+    ((resource, _),) = resources(saver)
+    alias = saver.rows("SELECT normalized_url FROM resource_aliases WHERE resource_id = %s", resource)
+    tagged = saver.rows("SELECT count(*) FROM resource_tags WHERE resource_id = %s", resource)
+
+    second = saver.save(f"又一次 {REPO} https://e.org/new")
+    assert cancel(saver, second["ingestion_id"]).status_code == 200
+    run_jobs()
+    assert [row[0] for row in resources(saver)] == [resource]  # the new link not made, the shared one there
+    assert sources(saver, resource) == [first["ingestion_id"]]
+
+    third = saver.save(REPO)
+    run_jobs()
+    assert saver.status(third["ingestion_id"])["items"][0]["status"] == "duplicate"
+    assert code(cancel(saver, third["ingestion_id"])) == (409, "invalid_state")
+    assert [row[0] for row in resources(saver)] == [resource]
+    assert sources(saver, resource) == [first["ingestion_id"], third["ingestion_id"]]
+    assert saver.rows("SELECT normalized_url FROM resource_aliases WHERE resource_id = %s", resource) == alias
+    assert saver.rows("SELECT count(*) FROM resource_tags WHERE resource_id = %s", resource) == tagged
+    assert saver.status(third["ingestion_id"])["status"] == "completed"
+
+
+def test_a_cancel_after_the_worker_took_the_job_rolls_its_write_back_back(saver: Saver, engine: Any) -> None:
+    """The cancel commits first: the job's lease is cleared, so its write-back, made after, is rolled back whole."""
+    receipt = saver.save(f"{REPO} https://e.org/a")
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+    assert claimed is not None
+    assert job(saver, receipt["job_id"])["state"] == "running"
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    ingestion = uuid.UUID(receipt["ingestion_id"])
+    with pytest.raises(jobs.LeaseLost):
+        jobs.complete(engine, claimed, lambda w: pipeline._make(w, saver.account.workspace_id, ingestion))
+    assert resources(saver) == []
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("cancelled", ["cancelled", "cancelled"])
+    assert job(saver, receipt["job_id"])["state"] == "cancelled"
+
+
+def test_a_cancel_that_comes_while_the_worker_writes_waits_for_it_and_finds_the_save_done(
+    saver: Saver, engine: Any
+) -> None:
+    """The worker's write-back holds the save's row: the cancel waits for it, then finds the save completed (409),
+    and everything the worker made stays."""
+    receipt = saver.save(f"{REPO} https://e.org/a")
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+    assert claimed is not None
+    written, go_on = threading.Event(), threading.Event()
+    ingestion = uuid.UUID(receipt["ingestion_id"])
+    worker_pid: list[int] = []
+
+    def write(w: jobs.Writes) -> None:
+        worker_pid.append(int(w.execute(PID).scalar_one()))
+        pipeline._make(w, saver.account.workspace_id, ingestion)
+        written.set()
+        assert go_on.wait(30)
+
+    done = Background(lambda: jobs.complete(engine, claimed, write))
+    assert written.wait(30)
+    asked = Background(lambda: cancel(saver, receipt["ingestion_id"]))
+    deadline = time.monotonic() + 10
+    while not any(worker_pid[0] in blockers(saver, pid) for pid in waiting(saver)):
+        assert time.monotonic() < deadline, "the cancel never waited for the worker"
+        time.sleep(0.05)
+    go_on.set()
+    done.finish()
+    assert code(asked.finish()) == (409, "invalid_state")
+    assert len(resources(saver)) == 2
+    assert saver.status(receipt["ingestion_id"])["status"] == "completed"
+    assert job(saver, receipt["job_id"])["state"] == "succeeded"
+
+
+def test_a_save_that_ended_cannot_be_cancelled(saver: Saver, run_jobs: Callable[[], None], engine: Any) -> None:
+    done = saver.save(REPO)
+    run_jobs()
+    assert code(cancel(saver, done["ingestion_id"])) == (409, "invalid_state")
+    failed = saver.save("https://e.org/failed")
+    fail_for_good(engine, saver, failed["job_id"])
+    assert saver.status(failed["ingestion_id"])["status"] == "failed"
+    assert code(cancel(saver, failed["ingestion_id"])) == (409, "invalid_state")
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", failed["ingestion_id"]) == [("failed",)]
+
+
+def test_a_failed_save_retried_can_be_cancelled_before_the_worker_takes_it(
+    saver: Saver, run_jobs: Callable[[], None], engine: Any
+) -> None:
+    receipt = saver.save("https://e.org/again")
+    fail_for_good(engine, saver, receipt["job_id"])
+    assert retry(saver, receipt["job_id"]).status_code == 202
+    assert saver.status(receipt["ingestion_id"])["status"] == "processing"
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "cancelled",
+        [("cancelled", [])],
+    )
+    assert saver.rows(
+        "SELECT state, error_code FROM ingestion_items WHERE ingestion_id = %s", receipt["ingestion_id"]
+    ) == [("cancelled", None)]
+    run_jobs()
+    assert resources(saver) == []
+    assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")  # cancelled: not failed
+
+
+def test_a_cancel_keeps_each_item_s_result_already_committed(saver: Saver) -> None:
+    """Only the items with work left are cancelled: one whose data could not be made into a resource (ITEM_FAILED)
+    keeps its state and code, as a staged pipeline (M2) may commit it before the rest; one failed with its job, waiting
+    for the job queued again, is cancelled with it."""
+    receipt = saver.save("https://e.org/a https://e.org/b https://e.org/c")
+    first, second, third = (item["id"] for item in saver.status(receipt["ingestion_id"])["items"])
+    with saver.db.admin() as su:
+        su.execute("UPDATE ingestions SET state = 'processing' WHERE id = %s", (receipt["ingestion_id"],))
+        su.execute(
+            "UPDATE ingestion_items SET state = 'failed', error_code = %s WHERE id = %s", (pipeline.ITEM_FAILED, first)
+        )
+        su.execute("UPDATE ingestion_items SET state = 'failed', error_code = 'handler_error' WHERE id = %s", (second,))
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+    rows = saver.rows(
+        "SELECT id, state, error_code FROM ingestion_items WHERE ingestion_id = %s ORDER BY ordinal",
+        receipt["ingestion_id"],
+    )
+    assert [(str(row[0]), row[1], row[2]) for row in rows] == [
+        (first, "failed", pipeline.ITEM_FAILED),
+        (second, "cancelled", None),
+        (third, "cancelled", None),
+    ]
+    status = saver.status(receipt["ingestion_id"])  # as getIngestion shows them: each item by its own result
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "cancelled",
+        [("failed", [pipeline.ITEM_FAILED]), ("cancelled", []), ("cancelled", [])],
+    )
+
+
+def test_a_job_an_administrator_cancelled_is_cancelled_already(saver: Saver) -> None:
+    receipt = saver.save(REPO)
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+        su.execute("SELECT * FROM admin_job_action(%s, 'cancel')", (receipt["job_id"],))
+    assert saver.status(receipt["ingestion_id"])["status"] == "cancelled"
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200
+
+
+# ---------------------------------------------------------------- retrying a failed save job
+
+
+def test_a_failed_save_job_is_retried_and_makes_its_items_once(
+    saver: Saver, run_jobs: Callable[[], None], engine: Any
+) -> None:
+    """R035: the raw input is kept, field by field, when the processing fails, and the retry makes it from that input:
+    the source holds the whole text. The count is not reset."""
+    words = f"第一行备注\n重试 {REPO} 第二行\n  第三行，原样  "
+    receipt = saver.save(words, hints={"tags": ["重试"], "note": "给自己的话"}, options={"read_later": True})
+    payload = "SELECT raw_payload FROM ingestions WHERE id = %s"
+    asked = saver.rows(payload, receipt["ingestion_id"])
+    assert asked[0][0]["input_text"] == words
+    fail_for_good(engine, saver, receipt["job_id"])
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("failed", ["failed"])
+    assert saver.rows(payload, receipt["ingestion_id"]) == asked
+    before = job(saver, receipt["job_id"])
+    assert (before["state"], before["stage"], before["attempt"], before["error_code"]) == (
+        "failed",
+        "ingest",
+        1,
+        "handler_error",
+    )
+
+    response = retry(saver, receipt["job_id"])
+    assert response.status_code == 202
+    assert response.json() == {"job_id": receipt["job_id"], "status_url": f"{JOBS}/{receipt['job_id']}"}
+    queued = saver.page.get(response.json()["status_url"])
+    assert queued.status_code == 200
+    queued_job = saver.contract.check("getJob", queued)
+    assert (queued_job["state"], queued_job["attempt"], queued_job["max_attempts"], queued_job["error_code"]) == (
+        "queued",
+        1,
+        4,
+        None,
+    )
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("processing", ["queued"])
+
+    run_jobs()
+    status = saver.status(receipt["ingestion_id"])
+    assert (status["status"], [(i["status"], i["warnings"]) for i in status["items"]]) == (
+        "completed",
+        [("succeeded", [])],
+    )
+    ((resource, _),) = resources(saver)
+    assert saver.rows(payload, receipt["ingestion_id"]) == asked
+    assert saver.rows("SELECT raw_input FROM resource_sources WHERE resource_id = %s", resource) == [(words,)]
+    after = job(saver, receipt["job_id"])
+    assert (after["state"], after["attempt"]) == ("succeeded", 2)
+    assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")  # succeeded: nothing to retry
+
+
+def test_a_job_runs_at_most_twelve_times_however_many_retries_are_asked(saver: Saver, engine: Any) -> None:
+    receipt = saver.save("https://e.org/stubborn")
+    fail_for_good(engine, saver, receipt["job_id"])
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = %s, max_attempts = %s WHERE id = %s", (10, 10, receipt["job_id"]))
+    assert retry(saver, receipt["job_id"]).status_code == 202
+    assert job(saver, receipt["job_id"])["max_attempts"] == ATTEMPTS_MAX  # 10 + 3, cut to 12
+    with saver.db.admin() as su:  # one try left after the eleventh: a twelfth, and no thirteenth
+        su.execute("UPDATE jobs SET state = 'failed', attempt = 11 WHERE id = %s", (receipt["job_id"],))
+    assert retry(saver, receipt["job_id"]).status_code == 202
+    assert job(saver, receipt["job_id"])["max_attempts"] == ATTEMPTS_MAX
+    claimed = jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST])
+    assert claimed is not None and claimed.attempt == ATTEMPTS_MAX
+    assert jobs.fail(engine, claimed, "temporary", retryable=True) == "failed"  # no attempt left for a retry_wait
+    assert jobs.claim(engine, saver.account.workspace_id, [pipeline.INGEST]) is None
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET state = 'failed', attempt = %s WHERE id = %s", (ATTEMPTS_MAX, receipt["job_id"]))
+    assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")
+    assert (job(saver, receipt["job_id"])["state"], job(saver, receipt["job_id"])["attempt"]) == ("failed", 12)
+    # an administrator's retry starts the count again (ADR-011); the user's never does
+    with saver.db.admin() as su:
+        su.execute("SELECT set_config('app.instance_admin', 'on', false)")
+        su.execute("SELECT * FROM admin_job_action(%s, 'retry')", (receipt["job_id"],))
+    assert job(saver, receipt["job_id"])["attempt"] == 0
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "retry_wait", "blocked", "succeeded", "cancelled"])
+def test_only_a_failed_job_is_retried(saver: Saver, state: str) -> None:
+    receipt = saver.save(REPO)
+    held = state == "running"  # a running job holds a lease (the table's CHECK)
+    with saver.db.admin() as su:
+        su.execute(
+            "UPDATE jobs SET state = %s,"
+            " lease_token = CASE WHEN %s THEN gen_random_uuid() END,"
+            " lease_expires_at = CASE WHEN %s THEN now() + interval '1 minute' END WHERE id = %s",
+            (state, held, held, receipt["job_id"]),
+        )
+    assert code(retry(saver, receipt["job_id"])) == (409, "invalid_state")
+    assert job(saver, receipt["job_id"])["state"] == state
+
+
+def test_a_failed_job_of_another_type_is_not_the_user_s_to_retry(saver: Saver) -> None:
+    other = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            "INSERT INTO jobs(id, workspace_id, type, payload, dedupe_key, state, attempt)"
+            " VALUES (%s, %s, 'usage_rollup', '{}', %s, 'failed', 1)",
+            (other, saver.account.workspace_id, f"usage_rollup:{other}"),
+        )
+    assert code(retry(saver, str(other))) == (409, "invalid_state")
+    assert job(saver, str(other))["stage"] == "usage_rollup"
+
+
+# ---------------------------------------------------------------- who may
+
+
+def test_another_workspace_s_save_and_job_are_not_found(
+    saver: Saver, live_app: FastAPI, make_account: Callable[..., Account], contract: Contract, engine: Any
+) -> None:
+    receipt = saver.save(REPO)
+    fail_for_good(engine, saver, receipt["job_id"])
+    other_page, someone = browser(live_app), make_account()
+    other = Saver(other_page, sign_in(other_page, someone), someone, saver.db, contract)
+    assert code(cancel(other, receipt["ingestion_id"])) == (404, "not_found")
+    assert code(retry(other, receipt["job_id"])) == (404, "not_found")
+    response = other.page.get(f"{JOBS}/{receipt['job_id']}")
+    assert code(response) == (404, "not_found")
+    contract.check("getJob", response)
+    missing = str(uuid.uuid4())
+    assert code(cancel(saver, missing)) == (404, "not_found")
+    assert code(retry(saver, missing)) == (404, "not_found")
+    assert job(saver, receipt["job_id"])["state"] == "failed"
+    assert saver.rows("SELECT state FROM ingestions WHERE id = %s", receipt["ingestion_id"]) == [("failed",)]
+
+
+def test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read(
+    saver: Saver, live_app: FastAPI, engine: Any
+) -> None:
+    def token(scopes: list[str]) -> dict[str, str]:
+        issued = saver.page.post(
+            "/api/v1/tokens",
+            json={"name": "agent", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
+            headers=writes(saver.csrf),
+        )
+        assert issued.status_code == 201, issued.text
+        return bearer(issued.json()["token"])
+
+    agent = TestClient(live_app)
+    reader, writer = token(["jobs:read"]), token(["ingest:write"])
+    failed = saver.save("https://e.org/failed")
+    fail_for_good(engine, saver, failed["job_id"])
+    waiting_save = saver.save(REPO)
+
+    assert code(agent.post(f"{PATH}/{waiting_save['ingestion_id']}/cancel", headers=reader)) == (
+        403,
+        "insufficient_scope",
+    )
+    assert code(agent.post(f"{JOBS}/{failed['job_id']}/retry", headers=reader)) == (403, "insufficient_scope")
+    assert code(agent.get(f"{JOBS}/{failed['job_id']}", headers=writer)) == (403, "insufficient_scope")
+    assert agent.get(f"{JOBS}/{failed['job_id']}", headers=reader).status_code == 200
+
+    assert agent.post(f"{PATH}/{waiting_save['ingestion_id']}/cancel", headers=writer).status_code == 200
+    assert agent.post(f"{JOBS}/{failed['job_id']}/retry", headers=writer).status_code == 202
+    assert saver.status(waiting_save["ingestion_id"])["status"] == "cancelled"
+    assert saver.status(failed["ingestion_id"])["status"] == "processing"
+
+
+def test_a_browser_write_without_its_csrf_token_is_refused(saver: Saver, engine: Any) -> None:
+    receipt = saver.save(REPO)
+    fail_for_good(engine, saver, receipt["job_id"])
+    origin_only = {"Origin": writes(saver.csrf)["Origin"]}
+    assert code(saver.page.post(f"{JOBS}/{receipt['job_id']}/retry", headers=origin_only))[0] == 403
+    queued = saver.save("https://e.org/queued")
+    assert code(saver.page.post(f"{PATH}/{queued['ingestion_id']}/cancel", headers=origin_only))[0] == 403
+    assert job(saver, receipt["job_id"])["state"] == "failed"
+    assert saver.status(queued["ingestion_id"])["status"] == "accepted"

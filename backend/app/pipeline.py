@@ -49,8 +49,8 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
     """The first job failed for good (its retries spent, its last lease lost): the ingestion and its unfinished items
     say so, with the job's error code, so the receipt stays true after the job is cleaned away (R2-02). A retry the
     job failed again after, before it ran (its run and its end are one transaction), finds them failed still: they
-    take this failure's code (R5-03). An explicit retry (retryJob, not served yet) puts them back to processing when
-    it queues the job again."""
+    take this failure's code (R5-03). A retry (an administrator's, or the user's retryJob) puts them back to processing
+    when the worker takes the job again (_make)."""
     ingestion = UUID(str(payload["ingestion_id"]))
     # the ingestion's row first, then its items: the order the job itself takes them in (_make; closing check F2)
     w.execute(
@@ -165,9 +165,10 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         {"ws": ws, "id": ingestion},
     ).one_or_none()
     if head is not None and head.state == "failed":
-        # An administrator retried the first job after it failed for good (admin_job_action): the items its failure
-        # marked are queued again, and the ingestion with them (R3-02). A failed first job wrote nothing else, as its
-        # writes and its end are one transaction, so every failed item of this ingestion is one its failure marked.
+        # The first job was retried after it failed for good (admin_job_action, or the user's retryJob): the items
+        # its failure marked are queued again, and the ingestion with them (R3-02). A failed first job wrote nothing
+        # else, as its writes and its end are one transaction, so every failed item of this ingestion is one its
+        # failure marked.
         w.execute(
             text(
                 """UPDATE ingestion_items SET state = 'queued', error_code = NULL

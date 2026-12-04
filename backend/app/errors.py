@@ -46,6 +46,9 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "method_not_allowed": Code(405, "不支持这个请求方法。"),
         "already_initialized": Code(409, "已经初始化过了。"),
         "provider_in_use": Code(409, "模型条目已有使用记录。"),
+        # A save that is no longer in progress cancelled, or a job that is not a failed save job retried, or one that
+        # has used its attempts (ADR-040).
+        "invalid_state": Code(409, "现在的状态不能这样操作。"),
         "idempotency_conflict": Code(409, "这个幂等键已经用于另一份不同的请求。"),
         "precondition_failed": Code(412, "内容已被修改，请刷新后重试。"),
         "payload_too_large": Code(413, "内容超出大小限制。"),
