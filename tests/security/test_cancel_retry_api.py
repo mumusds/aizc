@@ -355,11 +355,17 @@ def test_a_cancel_ends_each_job_of_the_save_not_yet_ended_and_leaves_the_others(
     cleared, so no worker takes it again; one already ended keeps its state."""
     receipt = saver.save(REPO)
     other = another_job(saver, receipt["ingestion_id"], state)
+    bystander = saver.save("https://e.org/b")  # another save of the workspace, in progress too: not this cancel's
+    its_job = another_job(saver, bystander["ingestion_id"], state)
     assert cancel(saver, receipt["ingestion_id"]).status_code == 200
     rows = saver.rows("SELECT state, lease_token, lease_expires_at FROM jobs WHERE id = %s", other)
     assert rows == [(after, None, None)]
     assert job(saver, str(other))["state"] == after
     assert job(saver, receipt["job_id"])["state"] == "cancelled"
+    assert job(saver, bystander["job_id"])["state"] == "queued"
+    assert job(saver, str(its_job))["state"] == state
+    status = saver.status(bystander["ingestion_id"])
+    assert (status["status"], [i["status"] for i in status["items"]]) == ("accepted", ["queued"])
 
 
 @pytest.mark.parametrize("ended", ["completed", "failed"])
