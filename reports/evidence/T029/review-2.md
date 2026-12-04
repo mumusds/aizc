@@ -126,3 +126,30 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`d8179cb`，tv-pg17）：五个测试文件 436 个通过，`reports/runtime/t029-2-mutants/five-5.out` SHA-256 `8eea8e6bd90a1ed6ea3d0e6849bb1a09d6267db3cbe03c245b2906457ade25f9`。
 
 高、中级条数：7、5、6、5。第 4 轮比第 3 轮少，继续审。
+
+## 第 5 轮
+
+- 审核的提交：`334a23e...576a987`（effort xhigh）
+- 结论：changes_requested；高 1、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T165108Z-r5.va7taE/review.json`，SHA-256 `cce78cc0c693a4671a8b05c0ac16eab777582d48b77ff25e19243d392a16385a`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`f554762`） |
+|---|---|---|---|---|
+| R5-01 | 高 | 工具的 schema 可以只加容器（比如 `examples` 里的空对象），预留不变 | 成立：只计键与标量，`{}` 与逗号计 0；兼容服务常以 JSON 文本把 schema 交给模型 | `tools` 与 `response_format` 按紧凑 JSON（`ensure_ascii=False`，分隔符 `,` 与 `:`）的 UTF-8 字节数计，括号、引号、逗号、冒号与转义都算；仍用显式的栈，不递归。消息正文、`name`、按名字指定的函数名与 `stop` 仍按文字计（第 1 轮 R1-05） |
+| R5-02 | 中 | 最后一跳的 `budget_exhausted` 用例把预算降成 0，最后一跳不计别的运行也能过 | 成立 | 新用例：预算 0.02，第一笔（上限 0.01）预留以后、发出之前，另一笔（上限 0.01，正好够）发出并按替身报的费用结算：0.015 时第一笔 `budget_exhausted`、替身只有另一笔、第一笔预留 0.01 结算 0；0.01 时（正对照）第一笔发出 |
+| R5-03 | 中 | 预算与改价的验收只走替身，没走正式适配器的解析地址与写出 | 成立：ADR-036 验收原文“解析地址期间把预算降为 0，记录端点收到零次”“解析地址期间启用预算（价格未知）或改价，普通的 remote 调用零次写出” | 新用例走正式适配器与本地记录端点：记录（与预留）之后，在解析条目的主机名时把预算降为 0、设预算（价格未知）、改价，或在一笔费用未知的调用之后设预算：端点零次请求，原因分别是 `budget_exhausted`、`price_unknown`、`price_changed`、`spend_unknown`，预留留在记录上、结算 0；正对照设一个够用的预算，端点收到一次 |
+
+跟进意见：替身的普通回答不受 `max_tokens` 限制，同第 2、4 轮，探测一片处理。
+
+用例（`tests/security/test_egress_budget.py`）：
+
+- `_json_bytes` 与 `json.dumps(..., ensure_ascii=False, separators=(",", ":"))` 的字节数逐一相等：空对象、空列表、空对象的列表、字符串、整数、负小数、null、嵌套 40 层、带转义与非 ASCII 键的对象。
+- 预留的参数化用例改按紧凑 JSON 手写：`[FUNCTION]` 是 `len('[{"type":"function","function":{"name":"f"}}]')`；回复格式、按名字指定函数、嵌套 3,000 层的工具同样写出 JSON 原文再取长度。
+- 成对的边界用例：输入每百万 1 美元、预算 0.01，`examples` 里 1,000 个空对象时请求正好 8,960 字节，发出、预留 0.01；1,001 个时 `budget_exhausted`。
+- R5-02、R5-03 的新用例，见上表。
+
+变异（`spec7.json`，6 个，在 `f554762` 上跑）：6 个全部被抓到。只计键与标量（不计容器）、字符串不计引号，被预留用例抓到；不计逗号，被 `_json_bytes` 与 JSON 相等的用例抓到；最后一跳把别的运行的已花当 0，或只按预留计，被 R5-02 的新用例（0.015）抓到；在解析主机名之前就做最后一次判定，被 R5-03 的新用例抓到。日志 `reports/runtime/t029-2-mutants/batch5/mutants.log`，SHA-256 `8124cf4d5ae34375ea82dbfcd11cdd269b93ef54e856e6770f969705c5e5190f`。
+
+回归（`f554762`，tv-pg17）：五个测试文件 454 个通过，`reports/runtime/t029-2-mutants/five-6.out` SHA-256 `75c570a0acc9c0d33fe584160879772954c8770ad02364563b48c88f65ce0480`。
+
+高、中级条数：7、5、6、5、3。继续审。
