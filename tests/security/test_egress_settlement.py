@@ -86,8 +86,9 @@ def add_entry(
 
 
 def made(account: Account, entry: uuid.UUID, purpose: str = "summarize", **payload: Any) -> Call:
-    # 6 bytes of text in UTF-8; a remote generation says the most tokens it may write (ADR-036 point 3)
-    body = payload or {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 16}
+    # 6 bytes of text in UTF-8; a remote generation says the most tokens it may write (ADR-036 point 3): room for the
+    # fake's fixed replies (at most 38 bytes, a token each)
+    body = payload or {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 64}
     return Call(account.workspace_id, account.user_id, entry, (), purpose, "p1", body)
 
 
@@ -441,13 +442,15 @@ def test_a_fake_reply_is_taken_as_one_from_the_network(
     assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
     send(engine, live_config, made(account, entry), timeout=3, fake=Slow(0.5))  # positive control: in time
     assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+    # replies as long as the request allows: as many tokens as the reply has bytes
+    long = made(account, entry, messages=[{"role": "user", "content": "héllo"}], max_tokens=outbound.MAX_REPLY)
     large = Fake()
     large.reply_for("summarize", "x" * outbound.MAX_REPLY)
-    assert blocked(engine, live_config, made(account, entry), large) == "reply_too_large"
+    assert blocked(engine, live_config, long, large) == "reply_too_large"
     assert settled(live_db, account) == ("unknown", None, None, None)
     fits = Fake()
     fits.reply_for("summarize", "x" * (outbound.MAX_REPLY - 1024))  # positive control: the reply's JSON fits
-    assert send(engine, live_config, made(account, entry), fake=fits).status == 200
+    assert send(engine, live_config, long, fake=fits).status == 200
 
 
 def test_the_fake_answers_each_role_by_its_fixed_rules(

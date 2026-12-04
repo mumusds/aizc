@@ -13,12 +13,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
+from psycopg import sql
 from sqlalchemy import Engine, event, text
 from test_egress import ADAPTER, VALID, cfg, runs, settings, url, waiting_on_a_lock
 from test_egress_settlement import NOWHERE, PRICES, add_entry, settled
@@ -751,6 +753,115 @@ def test_with_the_day_over_a_lowered_budget_a_host_embedding_still_goes(
     assert [len(item["embedding"]) for item in json.loads(reply.body)["data"]] == [1024]
     assert fake.calls == [(remote, "summarize"), (embedder, "summarize")]
     assert _by_entry(live_db, account)[-1] == (embedder, "succeeded", None, Decimal(0), Decimal(0))
+
+
+@pytest.mark.parametrize("then", ["made host", "deleted"])
+def test_what_an_entry_spent_today_stays_in_the_day_whatever_becomes_of_it(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None, then: str,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: the day's spending is every run of the workspace that day, whatever its entry is now. An entry
+    that spent the whole budget and is then made host, or deleted (its runs stay, their entry null), still leaves no
+    room for a call to another entry."""
+    account = make_account()
+    settings(live_db, account)
+    budget(live_db, account, "0.01")
+    spender = add_entry(live_db, account, "remote", "", model="fake-cost-0.01", prices=CENT_A_10K)
+    other = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+    fake = Fake()
+    send(engine, live_config, ask(account, spender, TEN_K), fake=fake)
+    with live_db.admin() as su:
+        if then == "made host":
+            su.execute("UPDATE provider_configs SET location = 'host' WHERE id = %s", (spender,))
+        else:
+            su.execute("DELETE FROM provider_configs WHERE id = %s", (spender,))
+    with pytest.raises(Blocked, match="budget_exhausted"):
+        send(engine, live_config, ask(account, other, TEN_K), fake=fake)
+    assert fake.calls == [(spender, "summarize")]
+    first, refused = _by_entry(live_db, account)
+    assert first == (spender if then == "made host" else None, "succeeded", None, Decimal("0.01"), Decimal("0.01"))
+    assert refused == (other, "failed", "budget_exhausted", Decimal(0), Decimal(0))
+
+
+@pytest.fixture
+def clock(live_db: LiveDatabase, engine: Engine) -> Iterator[None]:
+    """A clock the egress's SQL can read in place of PostgreSQL's: schema `clock` holds now() and statement_timestamp(),
+    the real ones plus the interval in clock.shift (none: 0). Only a session whose search_path puts `clock` before
+    pg_catalog calls them."""
+    with engine.connect() as conn:
+        runtime = conn.execute(text("SELECT current_user")).scalar_one()
+    with live_db.admin() as su:
+        su.execute("DROP SCHEMA IF EXISTS clock CASCADE")
+        su.execute("CREATE SCHEMA clock")
+        su.execute("CREATE TABLE clock.shift (by interval NOT NULL)")
+        for name in ("now", "statement_timestamp"):
+            su.execute(
+                sql.SQL(
+                    "CREATE FUNCTION clock.{name}() RETURNS timestamptz LANGUAGE sql STABLE"
+                    " AS $$ SELECT pg_catalog.{name}() + COALESCE((SELECT max(by) FROM clock.shift), interval '0') $$"
+                ).format(name=sql.Identifier(name))
+            )
+        su.execute(sql.SQL("GRANT USAGE ON SCHEMA clock TO {}").format(sql.Identifier(runtime)))
+        su.execute(sql.SQL("GRANT SELECT ON clock.shift TO {}").format(sql.Identifier(runtime)))
+    yield
+    with live_db.admin() as su:
+        su.execute("DROP SCHEMA clock CASCADE")
+
+
+def test_a_call_that_waits_past_midnight_is_checked_against_the_new_day(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], remote_allowed: None,
+    clock: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 5: "today" is the day of the statement that reads it (statement_timestamp()), not of the
+    transaction's start, so a call that waits past UTC midnight for the settings row is checked against the new day
+    and recorded in it. The clock runs ahead so that midnight comes while the call waits. The day before has spent the
+    whole budget; the new day nothing: the call goes, recorded after midnight."""
+    shifted = create_db_engine(
+        live_config.database_url, pool_size=2, connect_args={"options": "-c search_path=clock,pg_catalog,public"}
+    )
+    try:
+        account = make_account()
+        settings(live_db, account)
+        budget(live_db, account, "1.00")
+        entry = add_entry(live_db, account, "remote", "", prices=CENT_A_10K)
+        with live_db.admin() as su:
+            real = su.execute("SELECT clock_timestamp()").fetchone()
+            assert real is not None
+            started: datetime = real[0]
+            midnight = datetime.combine(started.astimezone(UTC).date() + timedelta(days=1), datetime.min.time(), UTC)
+            shift = midnight - (started + timedelta(seconds=2))  # midnight, on that clock, 2 seconds from now
+            su.execute("INSERT INTO clock.shift(by) VALUES (%s)", (shift,))
+            su.execute(  # the day before, a minute before midnight: the whole budget
+                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                " model_version, state, result, reserved_cost, actual_cost, created_at) VALUES (%s, %s, 'summarize',"
+                " repeat('0', 64), 'p1', 'm', 'succeeded', '{}', 0, 1.00, %s)",
+                (account.workspace_id, entry, midnight - timedelta(minutes=1)),
+            )
+        fake = Fake()
+        outcome: list[str] = []
+        caller = calling(shifted, live_config, ask(account, entry, TEN_K), fake, outcome, timeout=15)
+        with psycopg.connect(live_db.admin_url) as holder:
+            holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR SHARE", (account.workspace_id,))
+            caller.start()
+            assert waiting_on_a_lock(live_db, "FOR NO KEY UPDATE")
+            with live_db.admin() as su:
+                waited = su.execute("SELECT clock_timestamp()").fetchone()
+                assert waited is not None and waited[0] + shift < midnight  # its transaction began the day before
+                while (now := su.execute("SELECT clock_timestamp()").fetchone()) and now[0] + shift < midnight + (
+                    timedelta(seconds=0.5)
+                ):
+                    time.sleep(0.05)
+        caller.join(15)
+        assert outcome == ["sent"]
+        assert fake.calls == [(entry, "summarize")]
+        with live_db.admin() as su:
+            row = su.execute(
+                "SELECT reserved_cost, created_at FROM ai_runs WHERE workspace_id = %s AND reserved_cost > 0",
+                (account.workspace_id,),
+            ).fetchone()
+        assert row is not None and row[0] == Decimal("0.01") and row[1] >= midnight  # recorded in the new day
+    finally:
+        shifted.dispose()
 
 
 def test_recording_a_call_waits_for_the_settings_row(
