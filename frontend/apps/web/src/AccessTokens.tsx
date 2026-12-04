@@ -1,4 +1,5 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
@@ -33,7 +34,7 @@ const VALID_FOR: [number, MessageKey][] = [
   [365, 'settings.tokens.days_365'],
 ];
 const DAY_MS = 86_400_000;
-const NAME_MAX = 100; // TokenRequest.name's maxLength
+const NAME_MAX = 100; // TokenRequest.name's maxLength, in code points (an emoji is one, not two as for maxlength)
 const TICK_MS = 15_000; // how often "expired" and "how long ago" are worked out again while the section is open
 const WAIT_MS = 30_000; // a request with no whole answer by then, its body included, is given up (as ingest's saves)
 
@@ -129,7 +130,14 @@ export function AccessTokens() {
   const [creating, setCreating] = useState(false);
   const [secret, setSecret] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<Token | null>(null);
-  const [busy, setBusy] = useState<string | null>(null); // the row whose revocation or sign-out is on its way
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set()); // rows whose revocation or sign-out is on its way
+  const start = (row: string) => setBusy((rows) => new Set(rows).add(row));
+  const end = (row: string) =>
+    setBusy((rows) => {
+      const left = new Set(rows);
+      left.delete(row);
+      return left;
+    });
   const now = useNow();
 
   // A failure the sign-in page does not already answer: the server could not be reached or could not do it.
@@ -139,19 +147,28 @@ export function AccessTokens() {
 
   const shown = useRef(new AbortController()); // one per opening of the section, aborted when it closes
   const alive = useRef(false); // the section is open: an answer may still change what it shows
+  // Bumped when the page is hidden (left, maybe kept in the back-forward cache): an answer to a request sent before
+  // is not shown, only has its list read again; the account may have changed by the time the page comes back.
+  const opening = useRef(0);
   const gone = useRef(new Set<string>()); // devices signed out from here: an older listing does not bring them back
-  const read = <T,>(path: string, keep: (items: T[]) => void) => {
+  const asked = useRef({ tokens: 0, devices: 0 }); // the latest listing asked for: an earlier one answered later is old
+  const read = <T,>(list: 'tokens' | 'devices', path: string, keep: (items: T[]) => void) => {
     const closed = shown.current.signal;
+    const mine = ++asked.current[list];
     return waited((signal) => call<{ items: T[] }>('GET', path, undefined, { signal }), closed).then(
-      (answer) => keep(answer.items),
+      (answer) => {
+        if (mine === asked.current[list]) keep(answer.items);
+      },
       (failure: unknown) => {
         if (!closed.aborted) failed(failure);
       },
     );
   };
-  const readTokens = () => read<Token>('/tokens', (items) => setTokens((list) => merged(items, list)));
+  const readTokens = () => read<Token>('tokens', '/tokens', (items) => setTokens((list) => merged(items, list)));
   const readDevices = () =>
-    read<Device>('/auth/sessions', (items) => setDevices(items.filter((each) => !gone.current.has(each.id))));
+    read<Device>('devices', '/auth/sessions', (items) =>
+      setDevices(items.filter((each) => !gone.current.has(each.id))),
+    );
 
   useEffect(() => {
     const opened = new AbortController();
@@ -161,16 +178,32 @@ export function AccessTokens() {
     openSection = here;
     void readTokens();
     void readDevices();
+    const hidden = () => {
+      opening.current += 1;
+      flushSync(() => setSecret(null)); // now: a page kept in the back-forward cache is kept as it is
+    };
+    const back = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      void readTokens();
+      void readDevices();
+    };
+    window.addEventListener('pagehide', hidden);
+    window.addEventListener('pageshow', back);
     return () => {
       opened.abort();
       alive.current = false;
       if (openSection === here) openSection = null;
+      window.removeEventListener('pagehide', hidden);
+      window.removeEventListener('pageshow', back);
     };
   }, []); // read when the section opens
 
-  /** After an answer: `show` it here while the section is open, or else the section open now reads `list` again. */
-  const answered = (list: 'tokens' | 'devices', show: () => void) => {
-    if (alive.current) show();
+  /**
+   * After an answer to a request sent at `started` (opening.current then): `show` it here while the section is open and
+   * the page was not hidden since, or else the section open now, if any, reads `list` again.
+   */
+  const answered = (list: 'tokens' | 'devices', started: number, show: () => void) => {
+    if (alive.current && started === opening.current) show();
     else openSection?.[list]();
   };
 
@@ -183,35 +216,37 @@ export function AccessTokens() {
     failure instanceof ApiFailure && (failure.status === 404 || failure.status === 0);
 
   const revoke = async (token: Token) => {
+    const started = opening.current;
     setRevoking(null);
-    setBusy(token.id);
+    start(`token ${token.id}`);
     try {
       await done(`/tokens/${token.id}`);
-      answered('tokens', () =>
+      answered('tokens', started, () =>
         setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list),
       );
     } catch (failure) {
       failed(failure);
-      if (doubtful(failure)) answered('tokens', () => void readTokens());
+      if (doubtful(failure)) answered('tokens', started, () => void readTokens());
     } finally {
-      setBusy(null);
+      end(`token ${token.id}`);
     }
   };
 
   const signOut = async (device: Device) => {
-    setBusy(device.id);
+    const started = opening.current;
+    start(`device ${device.id}`);
     try {
       await done(`/auth/sessions/${device.id}`);
-      answered('devices', () => {
+      answered('devices', started, () => {
         gone.current.add(device.id);
         setDevices((list) => list?.filter((each) => each.id !== device.id) ?? list);
       });
       notify('settings.devices.signed_out');
     } catch (failure) {
       failed(failure);
-      if (doubtful(failure)) answered('devices', () => void readDevices());
+      if (doubtful(failure)) answered('devices', started, () => void readDevices());
     } finally {
-      setBusy(null);
+      end(`device ${device.id}`);
     }
   };
 
@@ -223,7 +258,7 @@ export function AccessTokens() {
     ) : (
       <span className="inline">
         {Date.parse(token.expires_at) <= now && <Pill tone="warn">{text('settings.tokens.expired')}</Pill>}
-        <Button small variant="danger" disabled={busy === token.id} onClick={() => setRevoking(token)}>
+        <Button small variant="danger" disabled={busy.has(`token ${token.id}`)} onClick={() => setRevoking(token)}>
           {text('settings.tokens.revoke')}
         </Button>
       </span>
@@ -302,7 +337,7 @@ export function AccessTokens() {
                   <td>{ago(locale, device.last_seen_at, now)}</td>
                   <td className="table__end">
                     {!device.current && (
-                      <Button small disabled={busy === device.id} onClick={() => void signOut(device)}>
+                      <Button small disabled={busy.has(`device ${device.id}`)} onClick={() => void signOut(device)}>
                         {text('settings.devices.sign_out')}
                       </Button>
                     )}
@@ -319,13 +354,14 @@ export function AccessTokens() {
           // The secret is shown only by the section that asked. Once that closed, this page cannot tell, without
           // asking the server, whether it is still the account that asked (another tab may have changed it): the
           // token is listed, to be revoked.
-          onCreated={(made, token) =>
-            answered('tokens', () => {
+          opening={() => opening.current}
+          onCreated={(made, token, started) =>
+            answered('tokens', started, () => {
               setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
               setSecret(token);
             })
           }
-          onUnsure={() => answered('tokens', () => void readTokens())}
+          onUnsure={(started) => answered('tokens', started, () => void readTokens())}
         />
       )}
       {secret !== null && (
@@ -364,13 +400,15 @@ type Problem = 'name' | 'scope' | 'form';
  * again. After a yes the form closes, so the same token is not asked for twice.
  */
 function CreateToken({
+  opening,
   onClose,
   onCreated,
   onUnsure,
 }: {
+  opening: () => number;
   onClose: () => void;
-  onCreated: (made: Token, token: string) => void;
-  onUnsure: () => void;
+  onCreated: (made: Token, token: string, started: number) => void;
+  onUnsure: (started: number) => void;
 }) {
   const text = useText();
   const call = useApi();
@@ -396,6 +434,7 @@ function CreateToken({
     if (!name.trim()) return setProblem('name');
     if (scopes.size === 0) return setProblem('scope');
     setBusy(true);
+    const started = opening();
     try {
       const made = await waited((signal) =>
         call<{ token: string; info: Token }>(
@@ -410,16 +449,16 @@ function CreateToken({
         ),
       );
       onClose(); // this form is done (not `close`, which waits for the answer)
-      onCreated(made.info, made.token);
+      onCreated(made.info, made.token, started);
     } catch (failure) {
       setBusy(false);
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
       if (answeredYes(failure)) {
         onClose();
         notify('auth.unavailable', 'warn');
-        return onUnsure();
+        return onUnsure(started);
       }
-      if (failure instanceof ApiFailure && failure.status === 0) onUnsure();
+      if (failure instanceof ApiFailure && failure.status === 0) onUnsure(started);
       setProblem('form');
     }
   };
@@ -444,10 +483,9 @@ function CreateToken({
         <Field
           label={text('settings.tokens.name')}
           value={name}
-          maxLength={NAME_MAX}
           readOnly={busy}
           error={problem === 'name' && text('settings.tokens.need_name')}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => setName([...event.target.value].slice(0, NAME_MAX).join(''))}
         />
         <fieldset
           className="field"

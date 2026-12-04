@@ -91,6 +91,7 @@ function server(routes: Record<string, Answer | Answer[]>, locale: Locale = 'zh-
   }) as typeof fetch;
   return asked;
 }
+type Token = (typeof LISTED)[number];
 const listing = (tokens = LISTED, signedIn = devices()) => ({
   'GET /api/v1/tokens': () => json(200, { items: tokens }),
   'GET /api/v1/auth/sessions': () => json(200, { items: signedIn }),
@@ -682,6 +683,140 @@ test('answers that come after their section closed and another opened have the o
     rows(1).map((row) => cells(row)[0]),
     [`Firefox · Linux${zh['settings.devices.current']}`],
   );
+});
+
+test('leaving the page closes the secret, and answers to what was sent before are not shown when it comes back', async () => {
+  let answer = () => {};
+  const made: Token[] = [];
+  const first = { ...ACTIVE, name: 'first' };
+  const info = {
+    ...TOKEN,
+    id: '00000000-0000-4000-8000-000000000009',
+    name: 'later',
+    expires_at: at(90 * DAY),
+    revoked: false,
+  };
+  const asked = server({
+    'GET /api/v1/tokens': () => json(200, { items: made }),
+    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
+    'POST /api/v1/tokens': [
+      () => {
+        made.push(first);
+        return json(201, { token: 'zct_first', info: first });
+      },
+      () =>
+        new Promise<Response>((done) => {
+          answer = () => {
+            made.push(info);
+            done(json(201, { token: 'zct_later', info }));
+          };
+        }),
+    ],
+  });
+  await open();
+  await make('first');
+  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_first');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  assert.ok(dialog() === null, 'gone as the page is left: the back-forward cache keeps the page as it is');
+  assert.ok(!document.body.textContent?.includes('zct_first'));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await settle();
+  assert.equal(asked.filter((each) => each.call === 'GET /api/v1/tokens').length, 2, 'read again once back');
+  await make('later');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  answer(); // comes while the page is away
+  await settle();
+  assert.ok(dialog() === null, 'not shown: the account may have changed meanwhile');
+  assert.ok(!document.body.textContent?.includes('zct_later'));
+  assert.deepEqual(
+    rows(0).map((row) => cells(row)[0]),
+    ['first', 'later'],
+  );
+});
+
+test('a device listing asked before another is not taken when it comes after it', async () => {
+  const answers: (() => void)[] = [];
+  let signedOut = false;
+  const later = (then: () => Response) => () =>
+    new Promise<Response>((done) => {
+      answers.push(() => done(then()));
+    });
+  server({
+    ...listing([]),
+    'GET /api/v1/auth/sessions': [
+      () => json(200, { items: devices() }),
+      later(() => json(200, { items: devices() })), // the next section's first listing: before the sign-out
+      () => json(200, { items: devices().slice(0, 1) }),
+    ],
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: later(() => {
+      signedOut = true;
+      return json(200, { ok: true });
+    }),
+  });
+  await open();
+  await click(button(zh['settings.devices.sign_out']));
+  await act(async () => navigate('/settings'));
+  await act(async () => navigate('/settings/tokens'));
+  const [out, listed] = answers.splice(0);
+  out?.(); // the sign-out ends: the open section reads its devices again, and that comes at once
+  await settle();
+  assert.ok(signedOut);
+  listed?.(); // then the first listing, from before
+  await settle();
+  assert.deepEqual(
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
+  );
+});
+
+test('two rows are signed out each in its own time: each button waits for its own answer', async () => {
+  const third = { ...devices()[1], id: '00000000-0000-4000-8000-00000000000c', client: 'Chrome · Windows' };
+  const answers = new Map<string, () => void>();
+  const later = (id: string) => () =>
+    new Promise<Response>((done) => {
+      answers.set(id, () => done(json(200, { ok: true })));
+    });
+  server({
+    ...listing([]),
+    'GET /api/v1/auth/sessions': () => json(200, { items: [...devices(), third] }),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: later(OTHER),
+    [`DELETE /api/v1/auth/sessions/${third.id}`]: later(third.id),
+  });
+  await open();
+  const signOutOf = (client: string) =>
+    rows(1)
+      .find((row) => cells(row)[0] === client)
+      ?.querySelector('button');
+  await click(signOutOf('Safari · iOS'));
+  await click(signOutOf('Chrome · Windows'));
+  assert.equal(signOutOf('Safari · iOS')?.disabled, true, 'still on its way');
+  answers.get(third.id)?.();
+  await settle();
+  assert.equal(signOutOf('Chrome · Windows'), undefined);
+  assert.equal(signOutOf('Safari · iOS')?.disabled, true, 'the other answer does not free it');
+  answers.get(OTHER)?.();
+  await settle();
+  assert.deepEqual(
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
+  );
+});
+
+test('a name is up to 100 characters as the contract counts them: an emoji is one', async () => {
+  const asked = server({
+    ...listing([]),
+    'POST /api/v1/tokens': () => json(201, { token: 'zct_name', info: { ...ACTIVE, name: 'x' } }),
+  });
+  await open();
+  await click(button(zh['settings.tokens.create']));
+  const input = () => dialog()?.querySelector('input:not([type="checkbox"])') as HTMLInputElement;
+  await type(input(), 'a'.repeat(101));
+  assert.equal(input().value, 'a'.repeat(100), 'cut at 100');
+  const compass = '\u{1F9ED}'.repeat(51); // 51 characters, 102 UTF-16 units
+  await type(input(), compass);
+  assert.equal(input().value, compass, 'kept whole');
+  await submit();
+  assert.equal((asked.find((each) => each.call === 'POST /api/v1/tokens')?.body as { name: string }).name, compass);
 });
 
 test('a revocation that fails leaves the token as it was and says so', async () => {
