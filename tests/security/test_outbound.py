@@ -50,12 +50,14 @@ class Recorder:
         chunk: int = 1,
     ) -> None:
         self.requests: list[tuple[str, bytes]] = []
+        self.seen_headers: list[dict[str, str]] = []  # each request's headers, as received
         recorder = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1" if chunks else "HTTP/1.0"
 
             def do_POST(self) -> None:
+                recorder.seen_headers.append(dict(self.headers.items()))
                 recorder.requests.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
                 if chunks:  # a chunked reply of `chunks` one-byte chunks
                     self.send_response(status)

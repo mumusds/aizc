@@ -385,7 +385,7 @@ def post_json(
     timeout: float = 60.0,
     end: float | None = None,
     tls: ssl.SSLContext | None = None,
-    sending: Callable[[float], AbstractContextManager[object]] | None = None,
+    sending: Callable[[float], AbstractContextManager[Mapping[str, str] | None]] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
@@ -393,7 +393,8 @@ def post_json(
     point 4). The exchange ends at `end`, the caller's monotonic deadline, if given, so time spent before this call
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
-    entry (Refused, say) ends the call with nothing sent."""
+    entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
+    request, and only over https: otherwise nothing is sent (`insecure_transport`)."""
     end = time.monotonic() + timeout if end is None else end  # a caller's own deadline is kept as it is
     scheme, host, port, request_path = _url(config, target, path)
     if not all(_header_ok(name, value) for name, value in (headers or {}).items()):
@@ -418,7 +419,12 @@ def post_json(
     writing = False
     try:
         with deadline:
-            with sending(end) if sending is not None else contextlib.nullcontext():
+            with sending(end) if sending is not None else contextlib.nullcontext() as given:
+                credentials = dict(given or {})
+                if credentials and scheme != "https":
+                    raise Refused("insecure_transport")
+                if not all(_header_ok(name, value) for name, value in credentials.items()):
+                    raise Refused("bad_header")
                 if deadline.passed():  # checked right before anything is written
                     raise TimeoutError("timed out before anything was written")
                 writing = True
@@ -426,8 +432,10 @@ def post_json(
                     "POST",
                     request_path,
                     body=body,
-                    headers={**(headers or {}), "Content-Type": "application/json", "Connection": "close"},
-                )
+                    headers={
+                        **(headers or {}), **credentials, "Content-Type": "application/json", "Connection": "close"
+                    },
+                )  # fmt: skip
             # The response owns the socket once a Connection: close reply takes it over; closing it here also ends
             # a reply cut off at MAX_REPLY, so no socket outlives the call (an exception's traceback included).
             with conn.getresponse() as response:
