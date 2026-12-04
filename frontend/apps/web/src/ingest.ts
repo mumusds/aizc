@@ -82,6 +82,7 @@ export interface Receipt {
   job: string | null; // its job (the 202's job_id), once saved
   jobState: JobState | null; // getJob's latest answer, read once the save ended failed
   retrying: boolean; // its job's retry asked, not answered yet
+  recheck: boolean; // its retry refused or not answered: its job, then its save, are read before any remedy (ADR-040)
 }
 
 /** What getJob says of a save's job that the receipt needs. */
@@ -162,7 +163,8 @@ function resume() {
     // in progress, or failed while its job runs again (or what was read of it is older than its job's end)
     const failedButQueued = receipt.status?.status === 'failed' && AGAIN.has(receipt.jobState?.state ?? '');
     const goingOn = !ended || failedButQueued || stale(receipt);
-    const unread = receipt.status?.status === 'failed' && receipt.jobState === null; // its job not known yet
+    // its job not known yet, or its job and then its save to be read again after a retry refused or not answered
+    const unread = receipt.status?.status === 'failed' && (receipt.jobState === null || receipt.recheck);
     if (!goingOn && !unread) continue;
     // ten minutes more from now for one past them, a read or a timer of this session still to come included (it goes
     // on then); its job, if read now and queued again, is followed
@@ -228,7 +230,10 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
           if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
           store.reads.delete(id);
           // in progress again: what was read of its job before is no longer so (read again if it ends failed)
-          update(id, () => (ENDED.has(status.status) ? { status } : { status, jobState: null }));
+          // read: a recheck after a retry is done
+          update(id, () =>
+            ENDED.has(status.status) ? { status, recheck: false } : { status, recheck: false, jobState: null },
+          );
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -270,9 +275,9 @@ const jobRead = (r: Receipt | undefined) =>
 
 /**
  * A failed save's job (getJob): retried while it failed with attempts left; one queued again elsewhere is followed.
- * With `andSave`, the save is read after it whatever the job says (a retry refused or not answered: ADR-040).
+ * A receipt to recheck (its retry refused or not answered) has its save read after it whatever the job says (ADR-040).
  */
-function readJob(id: number, session: number, andSave = false) {
+function readJob(id: number, session: number) {
   const job = find(id)?.job;
   if (!job || !store.call || store.current?.() !== session) return;
   const read = new AbortController();
@@ -290,8 +295,8 @@ function readJob(id: number, session: number, andSave = false) {
         update(id, () => ({ jobState }));
         const now = find(id);
         // queued again elsewhere, or done since the save was read: the save is read again
-        if (now?.ingestion && (andSave || AGAIN.has(jobState.state) || stale(now)))
-          follow(id, now.ingestion, andSave ? 0 : POLL_LATER_MS, session);
+        if (now?.ingestion && (now.recheck || AGAIN.has(jobState.state) || stale(now)))
+          follow(id, now.ingestion, now.recheck ? 0 : POLL_LATER_MS, session);
       },
       (failure: unknown) => {
         if (!mine()) return;
@@ -306,7 +311,7 @@ function readJob(id: number, session: number, andSave = false) {
             store.timers.delete(id);
             const still = find(id);
             // not past its ten minutes (a page held asleep meanwhile reads nothing): else when the home page shows
-            if (still && Date.now() < still.deadline) readJob(id, session, andSave);
+            if (still && Date.now() < still.deadline) readJob(id, session);
           }, POLL_LATER_MS);
           store.timers.set(id, { timer, session });
         };
@@ -320,7 +325,7 @@ function readJob(id: number, session: number, andSave = false) {
               const kept = find(id);
               if (!kept) return;
               update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
-              if (andSave && kept.ingestion) follow(id, kept.ingestion, 0);
+              if (kept.recheck && kept.ingestion) follow(id, kept.ingestion, 0);
             },
             (unanswered) => {
               if (unanswered) askAgain();
@@ -560,6 +565,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
         job: null,
         jobState: null,
         retrying: false,
+        recheck: false,
       };
       // the latest twelve, and every one not settled however far back (its draft or its outcome waits)
       const next = [receipt, ...store.receipts];
@@ -586,6 +592,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       receipt.jobState.attempt < ATTEMPTS_MAX &&
       markedByJob(receipt) &&
       !receipt.retrying &&
+      !receipt.recheck &&
       receipt.session === current() &&
       Date.now() - receipt.first < RETRY_FOR_MS,
     [current],
@@ -595,7 +602,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   // job is no longer there (ADR-040).
   const undone = useCallback(
     (receipt: Receipt) => {
-      if (receipt.phase !== 'saved' || receipt.retrying) return false;
+      if (receipt.phase !== 'saved' || receipt.retrying || receipt.recheck) return false;
       if (receipt.status?.status === 'partial') return true;
       if (receipt.status?.status !== 'failed' || receipt.jobState === null) return false;
       const { state } = receipt.jobState;
@@ -703,11 +710,11 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
       // back (resume).
       const again = (queued: boolean) => {
         if (!find(id)) return;
-        update(id, () => ({ retrying: false, jobState: null, deadline: Date.now() + POLL_FOR_MS }));
+        update(id, () => ({ retrying: false, recheck: !queued, jobState: null, deadline: Date.now() + POLL_FOR_MS }));
         const session = store.current?.() ?? -1;
         if (session !== from && store.verified !== session) return;
         if (queued) follow(id, ingestion, 0, session);
-        else readJob(id, session, true);
+        else readJob(id, session);
       };
       inThisSession(
         () => {
