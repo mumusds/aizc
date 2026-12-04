@@ -140,6 +140,23 @@ test('copy from the catalogs, and plain markup, pass', async () => {
   }
 });
 
+test('styles live in CSS with the tokens: no style attribute, no style written from code, no hex colour', async () => {
+  const cases: [string, number][] = [
+    ["export const S = () => <p style={{ color: 'red' }} />;\n", 1],
+    ['declare const el: HTMLElement; el.style.color = `var(--text)`;\n', 1],
+    ["declare const el: HTMLElement; el.style = 'gap: 3px';\n", 1],
+    ["declare const el: HTMLElement; el.style.setProperty('--gap', '3px');\n", 1],
+    ["export const accent = '#1f3a6e';\n", 1],
+    ['export const accent = `#FFF`;\n', 1],
+    ['export const S = () => <p className="note" data-state={\'on\'} />;\n', 0],
+    ["export const route = '#/login';\n", 0], // a route, not a colour
+    ['declare const el: HTMLElement; export const shown = el.style.display;\n', 0], // reading is not styling
+  ];
+  for (const [code, count] of cases) {
+    assert.equal(await refusals(code, 'frontend/apps/web/src/Fixture.tsx'), count, code);
+  }
+});
+
 test('tests may hold literal copy (docs/37 §1)', async () => {
   assert.equal(await refusals(wrap('<p>存入 Save</p>'), 'frontend/apps/web/src/Fixture.test.tsx'), 0);
 });
