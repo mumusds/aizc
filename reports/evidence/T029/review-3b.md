@@ -84,3 +84,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片改设置接口里模�
 变异（`spec5.json`，1 个，在 `09478e0` 上跑）被抓到：https 规则只认 http。日志 `reports/runtime/t029-3b-mutants/batch5/mutants.log`，SHA-256 `834b91d8019e0221aa83d1f2e31350488f2a53d3e7cf3cee6ce83f7402c982c7`。
 
 高、中级条数：1（第 3 轮 2）。
+
+## 第 5 轮
+
+- 审核的提交：`cfeedb7...0f8518c`（effort xhigh；上一轮之后的修复 `aae15a4..0f8518c`）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T205432Z-r5.FFXORT/review.json`，SHA-256 `982daff3fb19cd91b61a6a92a6094224d064df3a4f14d13ee807613b48d0fb71`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`c68e743`） |
+|---|---|---|---|---|
+| R5-01 | 中 | 密钥自身的 https 检查按冒号切出协议，没有冒号的 `https` 也算 https：没有主密钥时得到 503，看不到 `base_url` | 成立 | 带密钥的 remote 条目，地址要是设置接口收得下的（`plain_http_url`）而且协议是 https。完整检查对别的地址本来也报 `base_url`，不论条目怎么对应。用例：没有主密钥时再加一条带密钥、地址为 `https` 的条目，得到它的 `base_url` |
+
+测试（`c68e743`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_ai_settings_keys.py tests/security/test_ai_settings_api.py tests/contract` 退出码 0，263 个通过；`reports/runtime/t029-3b-mutants/tests-5.out` SHA-256 `2dfbd1cc62e02d8f8d0498d2c06213285ced8c4186ed25bc65567e4d0416d99f`。
+
+变异（`spec6.json`，1 个，在 `c68e743` 上跑）被抓到：按冒号切出协议。日志 `reports/runtime/t029-3b-mutants/batch6/mutants.log`，SHA-256 `4418672fc44a12c3baeef416f5be7df3d8da46725ae55fbd48da9f0aecdf28c6`。
+
+高、中级条数：1（第 4 轮 1；与上一轮持平一次，还没到连续两轮不减少）。
