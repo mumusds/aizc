@@ -2520,6 +2520,36 @@ test('after a 409, the job and the save still to read past the ten minutes are r
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
+test('after a 409, the job read but the save not answered past the ten minutes: both read on the way back', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job(), job({ attempt: 6 })],
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  page.hang(true);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'the job read, the save read not answered');
+  await page.later(POLL_FOR_MS);
+  await page.wait(READ_WAIT_MS);
+  await page.wait(POLL_LATER_MS);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'past the ten minutes: not asked again here');
+  assert.deepEqual(metas(page), [FAILED, FAILED], 'nor a remedy offered on the job alone');
+  page.hang(false);
+  await act(async () => navigate('/settings'));
+  await settle();
+  await act(async () => navigate('/'));
+  await settle();
+  await page.wait(0);
+  await page.wait(0);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [3, 3], 'the job, then the save');
+  assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
+});
+
 test('after a 409, a job no longer there leaves the draft to put back, and the save is read after it', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
