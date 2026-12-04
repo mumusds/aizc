@@ -62,6 +62,8 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "rate_limited": Code(429, "尝试次数过多，请稍后再试。", retryable=True),
         "internal_error": Code(500, "服务出错了。", retryable=True),
         "unavailable": Code(503, "服务暂不可用。", retryable=True),
+        # No secret_key in app_config.json: a model key cannot be stored (ADR-036 point 1).
+        "encryption_unavailable": Code(503, "服务端没有配置加密密钥，暂时不能保存模型密钥。"),
     }
 )
 HTTP_ERROR = "http_error"  # any other status the framework itself raises; its status is the framework's

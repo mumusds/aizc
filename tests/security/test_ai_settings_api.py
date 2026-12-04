@@ -1,6 +1,7 @@
 """Workspace AI settings (R018; ADR-028 points 2 and 5): defaults without a row, a full round trip, host entries
 only from the instance configuration, routing rules, the entry list replaced as a whole, and other workspaces."""
 
+import base64
 import json
 import math
 import secrets
@@ -17,7 +18,7 @@ import pytest
 from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import event
 
 from app.config import AppConfig, HostModel
@@ -227,7 +228,6 @@ def test_a_host_entry_must_match_the_instance_configuration_exactly(
         (REMOTE | {"name": "nul\u0000name"}, ["name"]),
         (REMOTE | {"model_name": "model\u0000"}, ["model_name"]),
         (REMOTE | {"connector_id": str(uuid.uuid4())}, ["connector_id"]),
-        (REMOTE | {"api_key": "sk-synthetic-not-stored"}, ["api_key"]),
         (REMOTE | {"location": "connector"}, ["base_url", "connector_id"]),
         (REMOTE | {"location": "connector", "base_url": "", "role": "embedding"}, ["role", "connector_id"]),
         (REMOTE | {"id": str(uuid.uuid4())}, ["id"]),
@@ -798,11 +798,13 @@ def test_a_retired_host_entry_with_an_api_key_is_not_kept_as_stored(
     live_config: AppConfig, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
 ) -> None:
     """ADR-030 (R3-01): "unchanged" includes api_key null or absent; with a key it is a write of a host entry, refused
-    with the entry's own path. Controls: null and absent keep it."""
+    with the entry's own path. Controls: null and absent keep it. The instance has a secret_key, so every rule is
+    judged: without one only the key's own 422s come before the 503 (test_ai_settings_keys)."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(LOCAL_GEN, enabled=False)])))["providers"]
-    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,)}))
+    secret_key = SecretStr(base64.b64encode(bytes(32)).decode())
+    retired = create_app(live_config.model_copy(update={"host_models": (EMBED,), "secret_key": secret_key}))
     try:
         page, csrf = signed_in(retired, account)
         kept = as_written(entry)
@@ -1213,7 +1215,7 @@ def test_an_api_key_that_cannot_go_into_an_authorization_header_is_refused(
 ) -> None:
     """ADR-036: visible ASCII only, a final line feed included. The request model itself refuses it: with another
     field wrong in the same entry, only the bad key adds its own field to the model's errors (a well-formed key does
-    not), so this holds before T029 lets keys be saved (re-check R2)."""
+    not), so a 422 for the key comes before the 503 an instance without a secret_key answers (re-check R2)."""
     page, csrf = signed_in(ai_app, make_account())
     assert refused(put(page, csrf, settings([REMOTE | {"api_key": key}])), contract) == ["body.providers.0.api_key"]
     unnamed = REMOTE | {"name": ""}

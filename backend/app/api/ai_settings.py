@@ -44,8 +44,23 @@ that changes no model identity waits for none of them (R3-02). Saving other fiel
 foreign key check does not wait for, and removing an entry meets its references through the foreign keys. Whoever adds
 a reference must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
-API keys are not stored yet: that needs the server-side encryption key of docs/21, which comes with the provider
-adapters (T029). Until then a non-null api_key is refused rather than dropped.
+
+A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
+the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
+location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
+address it was entered for, or the entry is not remote. A non-empty key replaces it; "" deletes it. Saving never
+decrypts: a key equal to the stored one (their keyed digests, key_mac, equal) keeps its ciphertext, and so the entry's
+version, unless the stored ciphertext is missing, marked unreadable or no longer matches its SHA-256 (cipher_digest):
+then it is sealed again, which repairs it. Only remote entries take a key; one with a key, new or kept, must have an
+https address ("" deletes the key and saves the rest). The one exemption is an entry kept as stored under ADR-030
+point 2 because its address is one the settings no longer take: it can only be carried as it is, with api_key null,
+the last hop never sends to its address (bad_url), and so it does not stop a save, one that turns remote calls off
+included (R2-02). A retried save matches keyed entries by their key_mac, and a new entry is created after every entry
+of its workspace, by the clock and in (created_at, id) order alike. A request with a non-empty key on an instance
+without a secret_key meets the key's own 422 rules (where it may go, its characters, https), which hold however its
+entries are matched, and is then refused as a whole (503 encryption_unavailable) before anything that needs the key's
+digest to tell entries apart is checked; it changes nothing. A key is never returned, logged or put in an error: the
+response says only api_key_configured.
 """
 
 import hashlib
@@ -56,12 +71,14 @@ from collections.abc import Mapping
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app.ai import keys
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -91,6 +108,7 @@ DEFAULTS: Mapping[str, Any] = {
 }
 IDENTITY = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")  # which model it is
 WRITTEN = ("name", *IDENTITY, "enabled")
+WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed for these (ADR-036 point 1)
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
@@ -193,7 +211,11 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
                       CASE WHEN location = 'connector' THEN '' ELSE base_url END AS base_url,
                       model_name, connector_id, enabled,
                       CAST(capabilities->'prices'->>'input' AS float8) AS input_price,
-                      CAST(capabilities->'prices'->>'output' AS float8) AS output_price
+                      CAST(capabilities->'prices'->>'output' AS float8) AS output_price,
+                      secret_ciphertext IS NOT NULL AS has_key, capabilities->>'key_mac' AS key_mac,
+                      -- marked unreadable by the last hop, or no longer the ciphertext its digest was taken of
+                      (capabilities ? 'key_unreadable' OR encode(sha256(secret_ciphertext), 'hex')
+                          IS DISTINCT FROM capabilities->>'cipher_digest') AS key_damaged
                FROM provider_configs WHERE workspace_id = :ws ORDER BY created_at, id"""
         ),
         {"ws": ws},
@@ -206,25 +228,60 @@ def _shown(entry: SimpleNamespace, field: str) -> Any:
 
 
 def _as_stored(
-    items: list[schemas.AIProviderWrite], stored: Mapping[UUID, SimpleNamespace]
+    items: list[schemas.AIProviderWrite], stored: Mapping[UUID, SimpleNamespace], master: bytes | None
 ) -> list[schemas.AIProviderWrite]:
     """The entries as they would be stored. One without an id that equals an unclaimed stored entry, as getAISettings
-    shows it, in every written field gets that entry's id. An address sent back as shown, at the same location, is the
-    stored address (closing check C-01; re-check C2-01, C2-02)."""
+    shows it, in every written field gets that entry's id, the earliest (created_at, id) such entry. Entries with ids
+    claim theirs first, then those with a non-empty key, which also need the stored key_mac to be their key's, whether
+    or not its ciphertext is still there (R2-04), then those without one (ADR-036 point 2). An address sent back as
+    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02)."""
     claimed = {item.id for item in items if item.id is not None}
     free = [entry for entry in stored.values() if entry.id not in claimed]
-    out = []
-    for item in items:
-        if item.id is None and item.api_key is None:
-            match = next((e for e in free if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))), None)
+    ids = [item.id for item in items]
+    for keyed in (True, False):
+        for i, item in enumerate(items):
+            if ids[i] is not None or bool(item.api_key) != keyed:
+                continue
+            digest = _digest(master, item.api_key) if keyed else None
+            match = next(
+                (
+                    e
+                    for e in free
+                    if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))
+                    # a keyed entry never comes here without a secret_key (503 first), nor with a key the rules refuse
+                    and (not keyed or (digest is not None and e.key_mac == digest))
+                ),
+                None,
+            )
             if match is not None:
                 free.remove(match)
-                item = item.model_copy(update={"id": match.id})
+                ids[i] = match.id
+    out = []
+    for item, matched in zip(items, ids, strict=True):
+        if matched != item.id:
+            item = item.model_copy(update={"id": matched})
         entry = stored.get(item.id) if item.id is not None else None
         if entry is not None and item.location == entry.location and item.base_url == entry.shown_base_url:
             item = item.model_copy(update={"base_url": entry.base_url})
         out.append(item)
     return out
+
+
+def _digest(master: bytes | None, api_key: str | None) -> str | None:
+    """key_mac of a key that can be stored, None when it cannot (no secret_key, or a key the rules refuse)."""
+    return keys.key_mac(master, api_key) if master and api_key and keys.well_formed(api_key) else None
+
+
+def _key_kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2)."""
+    entry = stored.get(item.id) if item.id is not None else None
+    return (
+        item.api_key is None
+        and item.location == "remote"  # a host or connector row with a key, written around the API, loses it
+        and entry is not None
+        and entry.has_key
+        and _unchanged(item, stored, WHERE_KEY_GOES)
+    )
 
 
 def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any], fields: tuple[str, ...] = IDENTITY) -> bool:
@@ -313,8 +370,7 @@ def _check_entries(
             if item.id not in stored or item.id in seen:
                 problems.append(f"{at}.id")
             seen.add(item.id)
-        if item.api_key is not None:
-            problems.append(f"{at}.api_key")
+        problems += [f"{at}.{field}" for field in _key_problems(item)]
         if item.location != "remote":  # ADR-036: host and connector entries are not billed
             problems += [f"{at}.{price}" for price in PRICES if getattr(item, price) is not None]
         fixed, live = _entry_problems(item, hosts, connectors)
@@ -323,7 +379,30 @@ def _check_entries(
             stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
         elif live is not None:
             problems.append(f"{at}.{live}" if live else at)
-    return problems, stale
+        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept: "" deletes it and saves the
+        # rest. An entry kept as stored because the settings no longer take its address (`stale`) can only be sent
+        # back as it is, api_key null (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not
+        # refused, so it never stops a save (R2-02).
+        plain = _plain(item) and f"{at}.base_url" not in problems
+        if plain and _key_kept(item, stored) and item.id not in stale:
+            problems.append(f"{at}.base_url")
+    return list(dict.fromkeys(problems)), stale  # a field once, if two rules refuse it
+
+
+def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
+    """The fields a non-empty key refuses, whatever stored entry the item is taken for: only a remote entry takes a
+    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take and
+    whose scheme is https, so not another scheme (R4-01) nor a string that only looks like one (R5-01). The rest of
+    the check refuses such an address too, whatever entry the item is taken for."""
+    if not item.api_key:
+        return []
+    fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
+    https = plain_http_url(item.base_url) and urlsplit(item.base_url).scheme == "https"
+    return [*fields, "base_url"] if item.location == "remote" and not https else fields
+
+
+def _plain(item: schemas.AIProviderWrite) -> bool:
+    return item.location == "remote" and item.base_url.split(":", 1)[0].lower() == "http"
 
 
 def _refuse_model_changes_of_referenced(
@@ -349,16 +428,24 @@ def _refuse_model_changes_of_referenced(
         raise ApiError("provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
 
 
-def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite]) -> dict[UUID, Any]:
-    """Adds or replaces the listed entries and returns them by id."""
+def _save_entries(
+    conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any], master: bytes | None
+) -> dict[UUID, Any]:
+    """Adds or replaces the listed entries, with their keys, and returns them by id."""
     saved = {}
     for item in items:
         row = conn.execute(
             text(
+                # Created after every entry of the workspace, so a retried save maps its entries as the first did
+                # (ADR-036 point 2): when inserted, not when the transaction began, after any a writer that took the
+                # settings row first committed; and after a stored time the clock has gone back past (R2-01). The
+                # settings row, held, keeps others from adding entries meanwhile.
                 """INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url,
-                                                model_name, connector_id, enabled, capabilities)
+                                                model_name, connector_id, enabled, capabilities, created_at)
                    VALUES (:ws, :name, :location, :role, :provider_type, :base_url, :model_name, :connector_id,
-                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)))
+                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)),
+                           GREATEST(clock_timestamp(), (SELECT max(created_at) + interval '1 microsecond'
+                                                        FROM provider_configs WHERE workspace_id = :ws)))
                    RETURNING id, role, location"""
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
@@ -374,7 +461,49 @@ def _save_entries(conn: Connection, ws: UUID, items: list[schemas.AIProviderWrit
             | {"ws": ws, "prices": json.dumps({"input": item.input_price, "output": item.output_price})},
         ).one()
         saved[row.id] = row
+        _save_key(conn, ws, row.id, item, stored, master)
     return saved
+
+
+def _save_key(
+    conn: Connection, ws: UUID, entry_id: UUID, item: schemas.AIProviderWrite, stored: Mapping[UUID, Any],
+    master: bytes | None,
+) -> None:  # fmt: skip
+    """ADR-036 points 1 and 2: keeps, seals or drops the entry's key. Without a secret_key a non-empty key is not
+    sealed; the request is then refused (503) and rolled back."""
+    entry = stored.get(item.id) if item.id is not None else None
+    if item.api_key is None:
+        stays = item.location == "remote" and _unchanged(item, stored, WHERE_KEY_GOES)
+        if entry is not None and not stays and (entry.has_key or entry.key_mac is not None):
+            # not for the new address, or the entry is not remote: the key goes, and so does a key_mac left without
+            # its ciphertext, which the version would otherwise still count (R3-01)
+            conn.execute(text(DROP_KEY), {"ws": ws, "id": entry_id})
+        return  # otherwise kept as stored, a ciphertext to repair included, or none to keep
+    digest = _digest(master, item.api_key)
+    if master is None or not item.api_key or digest is None:
+        if item.api_key == "":  # deleted
+            conn.execute(text(DROP_KEY), {"ws": ws, "id": entry_id})
+        return
+    same = entry is not None and entry.has_key and not entry.key_damaged and entry.key_mac == digest
+    if same and _unchanged(item, stored, WHERE_KEY_GOES):
+        return  # the same key, readable, for the same address: its ciphertext and the version stay
+    sealed = keys.seal(
+        master, item.api_key, keys.associated_data(ws, entry_id, item.location, item.provider_type, item.base_url)
+    )
+    conn.execute(
+        text(SEAL_KEY),
+        {"ws": ws, "id": entry_id, "sealed": sealed, "mac": digest, "digest": keys.cipher_digest(sealed)},
+    )
+
+
+SEAL_KEY = """UPDATE provider_configs SET secret_ciphertext = :sealed,
+                     capabilities = (capabilities - 'key_unreadable')
+                                    || jsonb_build_object('key_mac', CAST(:mac AS text),
+                                                          'cipher_digest', CAST(:digest AS text))
+              WHERE id = :id AND workspace_id = :ws"""
+DROP_KEY = """UPDATE provider_configs SET secret_ciphertext = NULL,
+                     capabilities = capabilities - 'key_mac' - 'cipher_digest' - 'key_unreadable'
+              WHERE id = :id AND workspace_id = :ws"""
 
 
 def _routing_problems(
@@ -431,6 +560,17 @@ def set_ai_settings(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(SET_AI_SETTINGS), scope="function")],
 ) -> schemas.AISettings:
     conn, ws = ctx.conn, ctx.principal.workspace_id
+    master = ctx.config.master_key
+    if master is None and any(item.api_key for item in body.providers):
+        # ADR-036 point 1. A key's own 422s hold however the entries are matched, so they come first (R3-02); then
+        # 503, before anything is matched: a keyed entry cannot be told apart from another without its digest, so
+        # no 422 judged on a guess hides it (R2-03).
+        early = [
+            f"body.providers.{i}.{field}" for i, item in enumerate(body.providers) for field in _key_problems(item)
+        ]
+        if early:
+            raise ApiError("invalid_request", "AI 设置不符合要求。", details={"fields": early})
+        raise ApiError("encryption_unavailable")
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
     conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
     row = conn.execute(
@@ -442,13 +582,13 @@ def set_ai_settings(
     ).one()
     before = dict(row._mapping)
     stored = _stored_entries(conn, ws)
-    items = _as_stored(body.providers, stored)
+    items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
     connectors = _connector_states(conn, ws, items, stored, body.routing, before)
     problems, stale = _check_entries(items, stored, hosts, connectors)
     saved: dict[UUID, Any] = {}
     if not problems:
-        saved = _save_entries(conn, ws, items)
+        saved = _save_entries(conn, ws, items, stored, master)
         problems = _routing_problems(body.routing, saved, before, stale)
     if problems:
         # Raising rolls the whole transaction back, entries saved above included.
