@@ -1147,6 +1147,7 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
         (["1.7976931348623157e308"], sys.float_info.max),
         (["1.7976931348623157e308", "1.7976931348623157e308"], sys.float_info.max),  # past the largest double
         (["1e131071"], sys.float_info.max),
+        (["9e131071", "9e131071"], sys.float_info.max),  # each held by numeric, their sum not: each counts at most that
     ],
 )
 def test_today_s_spend_is_always_a_finite_amount(

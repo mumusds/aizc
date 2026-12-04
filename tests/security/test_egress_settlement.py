@@ -257,6 +257,39 @@ class Slow(Fake):
         return super().answer(request)
 
 
+class Stuck(Fake):
+    """A fake that does not answer until the test lets it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.let_go = threading.Event()
+
+    def answer(self, request: Any) -> Any:
+        self.let_go.wait(30)
+        return super().answer(request)
+
+
+def test_a_fake_that_does_not_answer_ends_the_call_at_its_deadline(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """As outbound's timer ends a reply being read, the call stops waiting for the fake at its deadline: the request
+    was taken, so the run is unknown, and the call does not wait for the fake to finish."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    stuck = Stuck()
+    started = time.monotonic()
+    try:
+        with pytest.raises(Blocked, match="timed_out"):
+            send(engine, live_config, made(account, entry), timeout=1, fake=stuck)
+        assert time.monotonic() - started < 3
+    finally:
+        stuck.let_go.set()
+    assert settled(live_db, account) == ("unknown", None, None, None)
+    assert runs(live_db, account)[-1] == ("unknown", {"error": "timed_out"})
+
+
 def test_a_fake_reply_is_taken_as_one_from_the_network(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
@@ -511,6 +544,26 @@ def test_a_remote_run_is_settled_by_what_its_reply_reports(
     assert recorded_prices(live_db, account) == written
     counted = sum(t for t in tokens if t)
     assert counters(live_db, account) == ({"ai_remote_tokens": counted} if counted else {})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    ['{"input": true, "output": 2.5}', '{"input": -1, "output": 2.5}', '{"input": "1.25", "output": 2.5}', '"none"'],
+)
+def test_a_price_stored_as_anything_but_a_number_not_below_0_is_not_known(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, stored: str,
+) -> None:  # fmt: skip
+    """setAISettings writes only numbers from 0 (ADR-036 point 3); a row written otherwise still records and settles
+    its run: such a price is not known, so tokens are not priced and the cost stays unknown."""
+    account = make_account()
+    settings(live_db, account)
+    model = recorders(body=usage_reply(prompt_tokens=1000, completion_tokens=500))
+    entry = add_entry(live_db, account, "remote", url(model), adapter="ollama", model="m", prices=stored)
+    send(engine, cfg(live_config, allowed=allow(model)), made(account, entry))
+    assert settled(live_db, account) == ("succeeded", None, 1000, 500)
+    written = {"input": None, "output": None} if stored == '"none"' else {"input": None, "output": "2.5"}
+    assert recorded_prices(live_db, account) == written
 
 
 def test_a_reply_that_fails_is_still_settled_and_counted(

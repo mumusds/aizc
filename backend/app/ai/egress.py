@@ -68,6 +68,8 @@ no lock is held while a model answers.
 
 import hashlib
 import json
+import queue
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -83,6 +85,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from app.ai import adapter, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import Fake
+from app.ai.fake import Request as FakeRequest
 from app.config import AppConfig, shown_url
 from app.db import set_context
 
@@ -122,11 +125,22 @@ LOCK_NOT_AVAILABLE, QUERY_CANCELED, FOREIGN_KEY_VIOLATION = "55P03", "57014", "2
 # Both decisions lock, then read: each statement must see what was committed before its lock came (ADR-031 point 2),
 # whatever the server's or role's default isolation is. The first statement of the transaction.
 READ_COMMITTED = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+
+
 # Everything a decision needs, in one statement and so from one snapshot. Built from constants only.
+# An entry's price as stored (ADR-036 point 3), its own digits: null when not known, and when it is not a JSON number
+# that is not negative (a row written other than by setAISettings, which accepts no other).
+def _stored_price(side: str) -> str:
+    stored = f"e.capabilities->'prices'->'{side}'"
+    # nested, as PostgreSQL may evaluate either side of an AND first: the cast only ever sees a number
+    number = f"CASE WHEN ({stored})::numeric >= 0 THEN {stored} #>> '{{}}' END"
+    return f"CASE WHEN jsonb_typeof({stored}) = 'number' THEN {number} END"
+
+
 READ_DECISION = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled, e.connector_id,
-           e.capabilities->'prices'->>'input' AS input_price,  -- ADR-036 point 3: null when not known
-           e.capabilities->'prices'->>'output' AS output_price,
+           {_stored_price("input")} AS input_price,
+           {_stored_price("output")} AS output_price,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
@@ -422,6 +436,28 @@ def _finish(
             )
 
 
+def _answered(fake: Fake, taken: FakeRequest, end: float) -> outbound.Reply:
+    """The fake's answer, waited for until the call's deadline and no longer, as outbound's timer ends a reply being
+    read: a fake still answering then is left to finish on its own, and the call ends `timed_out`, the request
+    written."""
+    done: queue.Queue[outbound.Reply | BaseException] = queue.Queue(maxsize=1)
+
+    def answering() -> None:
+        try:
+            done.put(fake.answer(taken))
+        except BaseException as exc:  # handed to the caller below, which raises it
+            done.put(exc)
+
+    threading.Thread(target=answering, name="fake-answer", daemon=True).start()
+    try:
+        got = done.get(timeout=max(0.0, end - time.monotonic()))
+    except queue.Empty:
+        raise outbound.Unavailable("timed_out", sent=True) from None
+    if isinstance(got, BaseException):
+        raise got
+    return got
+
+
 def _fake_hop(
     config: AppConfig, fake: Fake | None, call: Call, run: _Prepared, end: float,
     sending: Callable[[float], AbstractContextManager[None]],
@@ -443,10 +479,9 @@ def _fake_hop(
         taken = fake.receive(
             call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
         )
-    reply = fake.answer(taken)  # where a reply is read: the locks let go
-    # the reply is taken as one from the network would be (outbound.post_json): not after the deadline, nor too large
-    if time.monotonic() >= end:
-        raise outbound.Unavailable("timed_out", sent=True, status=reply.status)
+    reply = _answered(fake, taken, end)  # where a reply is read: the locks let go
+    # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_answered),
+    # nor larger than the last hop takes
     if len(reply.body) > outbound.MAX_REPLY:
         raise outbound.Unavailable("reply_too_large", sent=True, status=reply.status)
     return reply
