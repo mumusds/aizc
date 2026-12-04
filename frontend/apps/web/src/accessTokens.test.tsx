@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import { afterEach, mock, test } from 'node:test';
 import { act } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
-import { forgetCreations } from './AccessTokens.tsx';
 import { catalogs, type Locale } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
@@ -18,7 +17,6 @@ const original = globalThis.fetch;
 const mounted: ReactRoot[] = [];
 afterEach(async () => {
   mock.timers.reset();
-  forgetCreations();
   globalThis.fetch = original;
   Reflect.deleteProperty(dom.window.navigator, 'clipboard');
   await act(async () => {
@@ -602,15 +600,19 @@ test('a device listing that comes after another device was signed out does not b
   );
 });
 
-test('a token made after the page moved away is shown, once, when the section opens again', async () => {
+test('a token made after its section closed is not shown, there or later: it is listed, to be revoked', async () => {
   let answer = () => {};
-  const made = { ...TOKEN, name: 'away', expires_at: at(90 * DAY), revoked: false };
+  let made = false;
+  const info = { ...TOKEN, name: 'away', expires_at: at(90 * DAY), revoked: false };
   server({
-    'GET /api/v1/tokens': () => json(200, { items: [] }), // each listing read before the token was made
+    'GET /api/v1/tokens': () => json(200, { items: made ? [info] : [] }),
     'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
     'POST /api/v1/tokens': () =>
       new Promise<Response>((done) => {
-        answer = () => done(json(201, { token: 'zct_away', info: made }));
+        answer = () => {
+          made = true;
+          done(json(201, { token: 'zct_away', info }));
+        };
       }),
   });
   await open();
@@ -620,42 +622,66 @@ test('a token made after the page moved away is shown, once, when the section op
   await settle();
   await act(async () => navigate('/settings/tokens'));
   await settle();
-  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_away');
+  assert.ok(dialog() === null, 'not shown: this page cannot tell it is still the account that asked');
+  assert.ok(!document.body.textContent?.includes('zct_away'));
   assert.deepEqual(
     rows(0).map((row) => cells(row)[0]),
     ['away'],
   );
-  await click(button(zh['settings.tokens.saved']));
-  await act(async () => navigate('/settings'));
-  await act(async () => navigate('/settings/tokens'));
-  await settle();
-  assert.ok(dialog() === null, 'shown once');
 });
 
-test('a token made after the page moved away and back is shown in the section open now', async () => {
-  let answer = () => {};
-  const made = { ...TOKEN, name: 'back', expires_at: at(90 * DAY), revoked: false };
-  const asked = server({
-    'GET /api/v1/tokens': () => json(200, { items: [] }),
-    'GET /api/v1/auth/sessions': () => json(200, { items: devices() }),
-    'POST /api/v1/tokens': () =>
-      new Promise<Response>((done) => {
-        answer = () => done(json(201, { token: 'zct_back', info: made }));
-      }),
+test('answers that come after their section closed and another opened have the open one read its lists again', async () => {
+  const answers: (() => void)[] = [];
+  let made = false;
+  let revoked = false;
+  let signedOut = false;
+  const info = {
+    ...TOKEN,
+    id: '00000000-0000-4000-8000-000000000009',
+    name: 'back',
+    expires_at: at(90 * DAY),
+    revoked: false,
+  };
+  const later = (then: () => Response) => () =>
+    new Promise<Response>((done) => {
+      answers.push(() => done(then()));
+    });
+  server({
+    'GET /api/v1/tokens': () => json(200, { items: [{ ...ACTIVE, revoked }, ...(made ? [info] : [])] }), // each as things stand then
+    'GET /api/v1/auth/sessions': () => json(200, { items: signedOut ? devices().slice(0, 1) : devices() }),
+    'POST /api/v1/tokens': later(() => {
+      made = true;
+      return json(201, { token: 'zct_back', info });
+    }),
+    [`DELETE /api/v1/tokens/${TOKEN.id}`]: later(() => {
+      revoked = true;
+      return json(200, { ok: true });
+    }),
+    [`DELETE /api/v1/auth/sessions/${OTHER}`]: later(() => {
+      signedOut = true;
+      return json(200, { ok: true });
+    }),
   });
   await open();
+  await click(button(zh['settings.tokens.revoke']));
+  await click(dialog()?.querySelector('.btn--danger'));
+  await click(button(zh['settings.devices.sign_out']));
   await make('back');
   await act(async () => navigate('/settings'));
   await act(async () => navigate('/settings/tokens'));
   await settle();
-  answer();
+  assert.deepEqual(rows(0).map(cells), [['mcp', 'ingest:writesearch:read', cells(rows(0)[0])[2], REVOKE_TEXT]]);
+  for (const answer of answers.splice(0)) answer();
   await settle();
-  assert.equal(dialog()?.querySelector('.token')?.textContent, 'zct_back');
+  assert.ok(dialog() === null, 'the secret is not shown outside the section that asked');
+  assert.deepEqual(rows(0).map(cells), [
+    ['mcp', 'ingest:writesearch:read', cells(rows(0)[0])[2], zh['settings.tokens.revoked']],
+    ['back', 'ingest:writesearch:read', cells(rows(0)[1])[2], REVOKE_TEXT],
+  ]);
   assert.deepEqual(
-    rows(0).map((row) => cells(row)[0]),
-    ['back'],
+    rows(1).map((row) => cells(row)[0]),
+    [`Firefox · Linux${zh['settings.devices.current']}`],
   );
-  assert.equal(asked.filter((each) => each.call.startsWith('POST')).length, 1);
 });
 
 test('a revocation that fails leaves the token as it was and says so', async () => {

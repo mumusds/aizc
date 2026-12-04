@@ -3,7 +3,7 @@ import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { useNotify } from './notices.tsx';
-import { SessionEnded, useApi, useSession } from './session.tsx';
+import { SessionEnded, useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
 import { Dialog } from './ui/Dialog.tsx';
 import { Field } from './ui/Field.tsx';
@@ -76,26 +76,10 @@ async function waited<T>(ask: (signal: AbortSignal) => Promise<T>, closed?: Abor
 }
 
 /**
- * Where a creation's outcome goes: a token made, with its secret, or a creation that may have made one (`made` absent:
- * the listing is read again). The section that asked may have closed meanwhile (the page moved away while it was on
- * its way): the section open now gets it, or else the next one to open keeps the token made, once. Either shows it
- * only in the session it was asked in.
+ * The section open now, to read a list again for an answer that came after the section that asked had closed (the page
+ * moved away while it was on its way): the listing the open one read may be from before it.
  */
-interface Outcome {
-  since: number;
-  made?: { info: Token; token: string };
-}
-let receiver: ((outcome: Outcome) => void) | null = null;
-const kept: Outcome[] = [];
-const deliver = (outcome: Outcome) => {
-  if (receiver) receiver(outcome);
-  else if (outcome.made) kept.push(outcome); // a re-read needs no keeping: the next opening reads the listing anyway
-};
-/** Forgets what was kept, as a new page would (tests: each starts as one). */
-export const forgetCreations = () => {
-  kept.splice(0);
-  receiver = null;
-};
+let openSection: { tokens: () => void; devices: () => void } | null = null;
 
 /** The server said yes (a 2xx status), but the answer's body never came whole: what was asked has been done. */
 const answeredYes = (failure: unknown) =>
@@ -139,12 +123,11 @@ export function AccessTokens() {
   const text = useText();
   const { locale } = useLocale();
   const call = useApi();
-  const { current } = useSession();
   const notify = useNotify();
   const [tokens, setTokens] = useState<Token[] | null>(null);
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [creating, setCreating] = useState(false);
-  const [secrets, setSecrets] = useState<string[]>([]); // made and not yet closed, shown one at a time
+  const [secret, setSecret] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<Token | null>(null);
   const [busy, setBusy] = useState<string | null>(null); // the row whose revocation or sign-out is on its way
   const now = useNow();
@@ -155,6 +138,7 @@ export function AccessTokens() {
   };
 
   const shown = useRef(new AbortController()); // one per opening of the section, aborted when it closes
+  const alive = useRef(false); // the section is open: an answer may still change what it shows
   const gone = useRef(new Set<string>()); // devices signed out from here: an older listing does not bring them back
   const read = <T,>(path: string, keep: (items: T[]) => void) => {
     const closed = shown.current.signal;
@@ -172,22 +156,23 @@ export function AccessTokens() {
   useEffect(() => {
     const opened = new AbortController();
     shown.current = opened;
-    const receive = (outcome: Outcome) => {
-      if (outcome.since !== current()) return; // asked in another session: not this one's to show
-      const { made } = outcome;
-      if (!made) return void readTokens();
-      setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.info.id), made.info]);
-      setSecrets((list) => [...list, made.token]);
-    };
-    receiver = receive;
+    alive.current = true;
+    const here = { tokens: () => void readTokens(), devices: () => void readDevices() };
+    openSection = here;
     void readTokens();
     void readDevices();
-    for (const outcome of kept.splice(0)) receive(outcome);
     return () => {
       opened.abort();
-      if (receiver === receive) receiver = null;
+      alive.current = false;
+      if (openSection === here) openSection = null;
     };
   }, []); // read when the section opens
+
+  /** After an answer: `show` it here while the section is open, or else the section open now reads `list` again. */
+  const answered = (list: 'tokens' | 'devices', show: () => void) => {
+    if (alive.current) show();
+    else openSection?.[list]();
+  };
 
   // A yes whose body never came is a yes. A 404 (already gone) or no answer leaves the list in doubt: it is read again.
   const done = (path: string) =>
@@ -202,10 +187,12 @@ export function AccessTokens() {
     setBusy(token.id);
     try {
       await done(`/tokens/${token.id}`);
-      setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list);
+      answered('tokens', () =>
+        setTokens((list) => list?.map((each) => (each.id === token.id ? { ...each, revoked: true } : each)) ?? list),
+      );
     } catch (failure) {
       failed(failure);
-      if (doubtful(failure)) void readTokens();
+      if (doubtful(failure)) answered('tokens', () => void readTokens());
     } finally {
       setBusy(null);
     }
@@ -215,12 +202,14 @@ export function AccessTokens() {
     setBusy(device.id);
     try {
       await done(`/auth/sessions/${device.id}`);
-      gone.current.add(device.id);
-      setDevices((list) => list?.filter((each) => each.id !== device.id) ?? list);
+      answered('devices', () => {
+        gone.current.add(device.id);
+        setDevices((list) => list?.filter((each) => each.id !== device.id) ?? list);
+      });
       notify('settings.devices.signed_out');
     } catch (failure) {
       failed(failure);
-      if (doubtful(failure)) void readDevices();
+      if (doubtful(failure)) answered('devices', () => void readDevices());
     } finally {
       setBusy(null);
     }
@@ -324,13 +313,27 @@ export function AccessTokens() {
           </table>
         </div>
       </section>
-      {creating && <CreateToken onClose={() => setCreating(false)} />}
-      {secrets[0] !== undefined && (
+      {creating && (
+        <CreateToken
+          onClose={() => setCreating(false)}
+          // The secret is shown only by the section that asked. Once that closed, this page cannot tell, without
+          // asking the server, whether it is still the account that asked (another tab may have changed it): the
+          // token is listed, to be revoked.
+          onCreated={(made, token) =>
+            answered('tokens', () => {
+              setTokens((list) => [...(list ?? []).filter((each) => each.id !== made.id), made]);
+              setSecret(token);
+            })
+          }
+          onUnsure={() => answered('tokens', () => void readTokens())}
+        />
+      )}
+      {secret !== null && (
         // Closes this secret only: a copy that ends after it was closed must not close the next one.
         <ShownOnce
-          key={secrets[0]}
-          secret={secrets[0]}
-          onClose={(secret) => setSecrets((list) => list.filter((each) => each !== secret))}
+          key={secret}
+          secret={secret}
+          onClose={(closed) => setSecret((shown) => (shown === closed ? null : shown))}
         />
       )}
       {revoking && (
@@ -356,15 +359,21 @@ export function AccessTokens() {
 type Problem = 'name' | 'scope' | 'form';
 
 /**
- * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. The
- * outcome is delivered (`deliver`), not handed to the section that opened this: it may have closed meanwhile. A yes
- * whose body never came, or no answer at all (within WAIT_MS), may have made a token: the listing is read again. After
- * a yes the form closes, so the same token is not asked for twice.
+ * createToken, as the prototype's dialog: a name, the scopes (three checked at first), how long it is valid. A yes
+ * whose body never came, or no answer at all (within WAIT_MS), may have made a token: `onUnsure` has the listing read
+ * again. After a yes the form closes, so the same token is not asked for twice.
  */
-function CreateToken({ onClose }: { onClose: () => void }) {
+function CreateToken({
+  onClose,
+  onCreated,
+  onUnsure,
+}: {
+  onClose: () => void;
+  onCreated: (made: Token, token: string) => void;
+  onUnsure: () => void;
+}) {
   const text = useText();
   const call = useApi();
-  const { current } = useSession();
   const notify = useNotify();
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState(() => new Set(FIRST_CHECKED));
@@ -387,7 +396,6 @@ function CreateToken({ onClose }: { onClose: () => void }) {
     if (!name.trim()) return setProblem('name');
     if (scopes.size === 0) return setProblem('scope');
     setBusy(true);
-    const since = current();
     try {
       const made = await waited((signal) =>
         call<{ token: string; info: Token }>(
@@ -402,16 +410,16 @@ function CreateToken({ onClose }: { onClose: () => void }) {
         ),
       );
       onClose(); // this form is done (not `close`, which waits for the answer)
-      deliver({ since, made: { info: made.info, token: made.token } });
+      onCreated(made.info, made.token);
     } catch (failure) {
       setBusy(false);
       if (failure instanceof ApiFailure && failure.status === 401) return; // signed out: the sign-in page says so
       if (answeredYes(failure)) {
         onClose();
         notify('auth.unavailable', 'warn');
-        return deliver({ since });
+        return onUnsure();
       }
-      if (failure instanceof ApiFailure && failure.status === 0) deliver({ since });
+      if (failure instanceof ApiFailure && failure.status === 0) onUnsure();
       setProblem('form');
     }
   };
