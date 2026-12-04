@@ -15,6 +15,11 @@ saved, what the later stages make of it is not yet there.
 An item without a link is the text itself: a note, subtype snippet (docs/02 section 2.2); its title is its first line
 (at most TITLE_MAX characters), and its text is the raw input the search reads (T037). It is ready.
 
+Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
+ai_generated, its note the request's hints.note, partial until a later stage makes its body version from the Markdown
+the ingestion keeps (T007, T033). It has no identity: each save is a resource of its own. It gets a derived_from
+relation to each resource it cites that is still there, and, citing any, an explicit disabled AI policy.
+
 Every resource keeps the raw input it came from (resource_sources.raw_input) and the request's AI policy (applied the
 first time any model could read it, docs/12 section 3), and goes into Later when options.read_later asks. Its item
 then succeeds; the ingestion completes once every item has.
@@ -104,8 +109,11 @@ def _first_line(value: str) -> str:
 
 
 def kind_of(raw: Mapping[str, Any], link: str | None) -> tuple[str, str | None]:
-    """The type and subtype an item's resource is given: the request's type_hint first, then the link's kind (or a
-    snippet for text). getIngestion shows it before the resource is made (ADR-037)."""
+    """The type and subtype an item's resource is given: an article for generated content (ADR-039); else the
+    request's type_hint first, then the link's kind (or a snippet for text). getIngestion shows it before the resource
+    is made (ADR-037)."""
+    if raw.get("generated_content") is not None:
+        return ("article", None)
     hints = raw.get("hints") or {}
     options = raw.get("options") or {}
     if link is None:
@@ -125,8 +133,12 @@ def kind_of(raw: Mapping[str, Any], link: str | None) -> tuple[str, str | None]:
     return kind
 
 
-def title_of(input_text: str, link: str | None) -> str:
-    """The title an item's resource is given: its link, or the text's first line; "…" when there is neither."""
+def title_of(raw: Mapping[str, Any], input_text: str, link: str | None) -> str:
+    """The title an item's resource is given: generated content's own (ADR-039); else its link, or the text's first
+    line; "…" when there is neither."""
+    generated = raw.get("generated_content")
+    if generated is not None:
+        return _title(str(generated["title"]))
     return _title((link if link is not None else _first_line(input_text)) or "…")
 
 
@@ -142,8 +154,9 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
     """The resource an item makes: type, subtype, title, link, note (notes_of), state."""
     kind = kind_of(raw, link)
     url = None if link is None else links.openable(link)  # git@host:owner/repo as the https address (R2-06)
-    return {"type": kind[0], "subtype": kind[1], "title": title_of(str(raw.get("input_text") or ""), link), "url": url,
-            "note": note, "state": "ready" if link is None else "partial"}  # fmt: skip
+    ready = link is None and raw.get("generated_content") is None  # generated content waits for its body version
+    return {"type": kind[0], "subtype": kind[1], "title": title_of(raw, str(raw.get("input_text") or ""), link),
+            "url": url, "note": note, "state": "ready" if ready else "partial"}  # fmt: skip
 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
@@ -180,7 +193,9 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         ),
         {"ws": ws, "id": ingestion},
     ).all()
-    linked, unlinked = notes_of(raw, links.note_of(str(raw.get("input_text") or "")))  # once for every item (R2-03)
+    generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
+    around = "" if generated else links.note_of(str(raw.get("input_text") or ""))  # no link of it is read
+    linked, unlinked = notes_of(raw, around)  # once for every item (R2-03)
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
@@ -191,7 +206,10 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     # the order written (ordinal).
     for item in sorted(items, key=lambda item: (digests[item.id] or "", item.ordinal)):
         note = linked if item.input_url is not None else unlinked
-        found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])
+        if generated:  # its one item: an article, no alias (ADR-039)
+            found = _item(w, item, _article, w, ws, ingestion, raw, capture, item, note)
+        else:
+            found = _item(w, item, _claim, w, ws, ingestion, raw, capture, item, note, known[item.id], digests[item.id])
         if isinstance(found, UUID):
             made.append(found)
         elif found is not None:
@@ -252,25 +270,9 @@ def _claim(
     same link at the same time waits here for the other's commit, then finds it taken), nothing made: gives the
     resource the link has and what this save brings to it (_join). A hash another link's alias holds is no merge but
     an error (docs/06 section 8): the item fails."""
-    options = raw.get("options") or {}
     made = _resource(raw, item.input_url, note)
     w.execute(text("SAVEPOINT made"))
-    resource: UUID = w.execute(
-        text(
-            """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
-                                     original_url, user_note, ai_policy, read_later_at)
-               VALUES (:ws, :type, :subtype, :title, :source_kind, :state, :url, :note, :ai_policy,
-                       CASE WHEN :later THEN now() END)
-               RETURNING id"""
-        ),
-        {
-            "ws": ws,
-            **made,
-            "source_kind": raw.get("source_kind", "manual"),
-            "ai_policy": options.get("ai_policy", "inherit"),
-            "later": bool(options.get("read_later", False)),
-        },
-    ).scalar_one()
+    resource = _insert(w, ws, raw, made, (raw.get("options") or {}).get("ai_policy", "inherit"))
     if known is not None and digest is not None:
         claimed = w.execute(
             text(
@@ -294,6 +296,60 @@ def _claim(
                 raise ValueError("another link's alias holds this link's hash")
             return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
+    _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    return resource
+
+
+def _insert(w: jobs.Writes, ws: UUID, raw: Mapping[str, Any], made: Mapping[str, Any], ai_policy: str) -> UUID:
+    """The resource an item makes (_resource), with the request's source kind and Later, and this AI policy."""
+    resource: UUID = w.execute(
+        text(
+            """INSERT INTO resources(workspace_id, type, subtype, title, source_kind, processing_state,
+                                     original_url, user_note, ai_policy, read_later_at)
+               VALUES (:ws, :type, :subtype, :title, :source_kind, :state, :url, :note, :ai_policy,
+                       CASE WHEN :later THEN now() END)
+               RETURNING id"""
+        ),
+        {
+            "ws": ws,
+            **made,
+            "source_kind": raw.get("source_kind", "manual"),
+            "ai_policy": ai_policy,
+            "later": bool((raw.get("options") or {}).get("read_later", False)),
+        },
+    ).scalar_one()
+    return resource
+
+
+def _article(
+    w: jobs.Writes, ws: UUID, ingestion: UUID, raw: Mapping[str, Any], capture: str, item: Any, note: str
+) -> UUID:
+    """Generated content's item made into its article (ADR-039), its source recorded, the item marked succeeded.
+
+    The resources it cites that are still here are locked first, in their ids' order (the order every reader of
+    several resources takes them in), so that a permanent deletion of one waits for this transaction rather than fail
+    it; one gone before is left out. Each still here gets a derived_from relation from the article. An article citing
+    any (still here or not) is explicitly disabled for every model, so it is never looser than what it came from,
+    whatever they become; one citing none takes the policy asked for."""
+    cited = raw["generated_content"].get("source_resource_ids") or []
+    present = (
+        w.execute(
+            text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR KEY SHARE"),
+            {"ws": ws, "ids": cited},
+        )
+        .scalars()
+        .all()
+    )
+    asked = (raw.get("options") or {}).get("ai_policy", "inherit")
+    resource = _insert(w, ws, raw, _resource(raw, None, note), "disabled" if cited else asked)
+    for source in present:
+        w.execute(
+            text(
+                """INSERT INTO relations(workspace_id, source_resource_id, target_resource_id, relation_type)
+                   VALUES (:ws, :article, :source, 'derived_from')"""
+            ),
+            {"ws": ws, "article": resource, "source": source},
+        )
     _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
     return resource
 
