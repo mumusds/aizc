@@ -468,6 +468,7 @@ def test_a_2xx_reply_without_what_its_role_must_give_back_fails(
     ("role", "reply"),
     [
         ("generation", b'{"choices": [{"message": {"content": "ok"}}]}'),
+        ("generation", '{"choices": [{"message": {"content": "知藏 ✓ 𝄞"}}]}'.encode()),  # UTF-8 of 2, 3 and 4 bytes
         ("rerank", b'{"results": [{"index": 0.0, "relevance_score": 1}, {"index": 1e0, "relevance_score": 0.5}]}'),
         ("embedding", b'{"data": [{"embedding": [' + b", ".join([b"1"] * 1024) + b"]}]}"),
         # the largest single-precision float and what rounds to it, in size
