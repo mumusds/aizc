@@ -77,3 +77,14 @@ Codex（GPT-6.2-Astra，只读，effort high：本片只改测试）审核 `agen
 端到端（`dcb07bb`，三个引擎，`retry.spec.ts`）：同一命令，退出码 0，3 通过；日志 `reports/runtime/t035-e2e-mutants/e2e-c1.out`，SHA-256 `281785fb1aeb0c01f46ee41c90c3961bd39c6cb4b020753b06fc93b86dd85c36`。
 
 收口复核没有通过，只对修复差异（`0838f96...`）再复核。
+
+## 收口复核第 2 次：通过
+
+- 审核的提交：`0838f96...9befe6f`（收口复核的修复与记录）
+- 结论：pass；高 0、中 0、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T082053Z-rclosing.UdoHCC/review.json`，SHA-256 `76bac86b9308d4fae7b397e55d078dc907c9dc880e994f7a618d717f710cf5db`
+- 复核是只读的，没有运行端到端，也看不到日志（`reports/runtime/` 不进版本库）；结果与 SHA-256 记在上面各节。
+
+受审的最后提交是 `9befe6f`；之后只有这份记录与 `.ai/state.json`。
+
+高、中级条数：2、2、2；收口复核 1，复核第 2 次 0。
