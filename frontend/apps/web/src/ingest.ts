@@ -118,6 +118,8 @@ const store = {
   call: null as Call | null, // the latest, to follow items with whichever page shows
   putBack: null as ((receipt: Receipt) => boolean) | null, // the home page's bar, while it shows
   dropBar: null as (() => void) | null, // empties the home page's bar, while it shows
+  // runs `go` once the server says the browser is still this session's (inThisSession), while the home page shows
+  confirm: null as ((go: () => void, not: () => void) => void) | null,
   visits: 0, // the home page's visits, numbered: a receipt made in this visit shows before the check
   verified: null as number | null, // the session the server last said these receipts belong to
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
@@ -225,7 +227,8 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
         (status) => {
           if (!mine() || !find(id)) return; // a late answer for a receipt cleared, or of an earlier session
           store.reads.delete(id);
-          update(id, () => ({ status }));
+          // in progress again: what was read of its job before is no longer so (read again if it ends failed)
+          update(id, () => (ENDED.has(status.status) ? { status } : { status, jobState: null }));
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -273,18 +276,30 @@ function readJob(id: number, session: number, andSave = false) {
       (failure: unknown) => {
         if (!mine()) return;
         store.reads.delete(id);
-        // asked again while the receipt is followed (else when the home page shows again); a 401 ends the session; a
-        // job no longer there (404) leaves only saving again
+        // asked again while the receipt is followed (else when the home page shows again); a 401 ends the session
         const now = find(id);
         if (failure instanceof ApiFailure && failure.status === 401) return;
         if (failure instanceof ApiFailure && failure.status === 404) {
-          if (now) update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
+          // No such job for the browser's session: its row was cleared (only saving again is left), or the browser is
+          // another account's now (signed in in another tab). Taken as cleared only once the server says the browser
+          // is still this session's; else the page catches up and this account's receipts go.
+          store.confirm?.(
+            () => {
+              const kept = find(id);
+              if (!kept) return;
+              update(id, () => ({ jobState: { state: GONE, attempt: 0 } }));
+              if (andSave && kept.ingestion) follow(id, kept.ingestion, 0);
+            },
+            () => {},
+          );
           return;
         }
         if (!now || Date.now() + POLL_LATER_MS >= now.deadline) return;
         const timer = setTimeout(() => {
           store.timers.delete(id);
-          readJob(id, session);
+          const kept = find(id);
+          // not past its ten minutes (a page held asleep meanwhile reads nothing): else when the home page shows again
+          if (kept && Date.now() < kept.deadline) readJob(id, session, andSave);
         }, POLL_LATER_MS);
         store.timers.set(id, { timer, session });
       },
@@ -624,6 +639,12 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
     },
     [current, call, owner, token, recheck, turn],
   );
+  useEffect(() => {
+    store.confirm = inThisSession;
+    return () => {
+      if (store.confirm === inThisSession) store.confirm = null;
+    };
+  }, [inThisSession]);
   const retry = useCallback(
     (id: number) => {
       const receipt = find(id);

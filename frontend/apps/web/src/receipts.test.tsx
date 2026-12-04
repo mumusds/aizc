@@ -2281,21 +2281,21 @@ test('a failed save whose job could not be read in its ten minutes is read again
       status('processing', [item({ status: 'queued' })]),
       status('completed', made()),
     ],
-    jobs: ['fail', 'fail', job({ state: 'queued', error_code: null })],
+    jobs: ['fail', job({ state: 'queued', error_code: null })],
   });
   await page.type(LINKS);
   await page.enter();
   await page.wait(0);
-  await page.later(POLL_FOR_MS);
-  await page.wait(POLL_LATER_MS); // asked again, not answered: its ten minutes are over
+  await page.later(POLL_FOR_MS); // the page held asleep past its ten minutes
+  await page.wait(POLL_LATER_MS);
   await page.wait(60_000);
-  assert.equal(page.jobGets.length, 2);
+  assert.equal(page.jobGets.length, 1, 'nothing read past the ten minutes');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
   await settle();
   await page.wait(0);
-  assert.equal(page.jobGets.length, 3, 'read when the home page shows: queued again');
+  assert.equal(page.jobGets.length, 2, 'read when the home page shows: queued again');
   await page.wait(POLL_LATER_MS);
   await page.wait(1000);
   assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
@@ -2424,4 +2424,85 @@ test('a save completed after its job was queued again is not read again on the w
   await page.wait(0);
   await page.wait(5000);
   assert.equal(page.gets.length, asked, 'done: nothing to follow');
+});
+
+test('a job read 404 once another tab signed in as someone else is no cleared job: the first account’s receipts go', async (t) => {
+  const me = lin();
+  let who = me;
+  const page = await home(t, {
+    users: [me],
+    statuses: [status('failed', failed())],
+    jobs: [job(), 'gone'], // the second read with the other account's cookie: not that workspace's job
+    me: () => who,
+    retried: () => new Promise<Response>(() => {}), // no answer
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  assert.equal(page.retries(), 1);
+  who = lin(); // another tab signs in as someone else while the retry is out
+  await page.wait(SAVE_WAIT_MS); // given up: the job read again
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 2);
+  assert.equal(page.section(), null, 'no remedy offered on another account’s answer: the receipts go');
+  assert.equal(page.bar()?.value ?? '', '');
+});
+
+test('after a 409, a job read that fails is asked again, and the save is still read after it', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job(), 'fail', job({ attempt: 6 })],
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'the job read, not answered');
+  await page.wait(POLL_LATER_MS);
+  await page.wait(0);
+  assert.deepEqual([page.jobGets.length, page.gets.length], [3, 2], 'the job, then the save');
+});
+
+test('after a 409, a job no longer there leaves the draft to put back, and the save is read after it', async (t) => {
+  const page = await home(t, {
+    statuses: [status('failed', failed())],
+    jobs: [job(), 'gone'],
+    retried: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2, 'the save read after the job');
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED]);
+});
+
+test('a save queued again elsewhere between its job read and its read: what was read of the job is not kept', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('failed', failed()),
+      status('processing', [item({ status: 'queued' })]), // another page queued it again meanwhile
+      status('failed', failed('ITEM_FAILED')), // that run made nothing: its items' own data
+    ],
+    jobs: [job(), job({ attempt: 4 }), job({ state: 'succeeded', attempt: 5, error_code: null })],
+    retried: () => new Promise<Response>(() => {}), // no answer
+  });
+  await page.type(LINKS);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(zh['error.retry'])?.click());
+  await settle();
+  await page.wait(SAVE_WAIT_MS); // given up: the job (failed), then the save (processing)
+  await page.wait(0);
+  await page.wait(1000); // failed again: its job read again (done)
+  await page.wait(0);
+  assert.equal(page.jobGets.length, 3);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED], 'its job is done: no retry');
 });
