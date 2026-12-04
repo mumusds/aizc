@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-04T12:29:48Z",
+  "created_at": "2026-12-04T12:35:58Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14494938,
+  "total_bytes": 14502973,
   "files": [
     {
       "path": ".gitignore",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 52579,
-      "sha256": "6414ae31ea92e8de1fb34d3e7a24c4b9f4d23daa79b46da1b0900dc4ea449356"
+      "bytes": 52704,
+      "sha256": "2ee5bcf84a741b46244b26423162f952a0d8cc06f879e0bb59a142b57edbaddf"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 192749,
-      "sha256": "3c47462aa492ed65beb7325b36687e2321b703d7a793a43255fac23a1b8d002c"
+      "bytes": 198270,
+      "sha256": "44e66ec0de6ea1a2c51d28682852bc0008c4d40e74b6fdd26d9c5eb597f9d1d8"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 23200,
-      "sha256": "59fff763261328d9277fd446012719ae76e3b1af74fce48ec7e5dc4949896e34"
+      "bytes": 23971,
+      "sha256": "5f4f73d39287d472557f1778dc3a4ef66f1e1b11f5478f7b18a0afc9e4e2633e"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1329,8 +1329,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 77653,
-      "sha256": "7de0ce3958cfba76f611126da422930c381d3b159928dd0040aade63c15db640"
+      "bytes": 78705,
+      "sha256": "acbb7140a37bef5ff1a2715c03289e20a15cf00f0552bbb7494a06f04b344ff2"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 29509,
-      "sha256": "ab3566ccf647b17f968c1619d13f085944e2e28db061e49a3f4553a3c15a155d"
+      "bytes": 30075,
+      "sha256": "51db714b070cdbec2f1788123c957f6c193896f9f97fc046417876f295bb344c"
     },
     {
       "path": "validation/README.md",
