@@ -49,3 +49,19 @@ R2-02 要靠产品把明文存下来再显示才会出现，造不出不牵强�
 端到端（`0c9d869`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-3.out`，SHA-256 `831391c93eba44ea2c4e1596820561daa9a684beb1ca6326b0f2d0f4cfd6bf38`。
 
 高、中级条数：2、2。
+
+## 第 3 轮
+
+- 审核的提交：`f13f6f4...38961cf`（effort high）
+- 结论：changes_requested；高 0、中 1、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T084904Z-r3.i39ndE/review.json`，SHA-256 `ced307229fa141f7a765e6489766440223397097d77a6b74028fc1cc569b9c6c`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`7e3a6f6`） |
+|---|---|---|---|---|
+| R3-01 | 中 | 关掉 trace 与截图以后，失败的诊断仍可能带出明文：定位 `code.token` 的严格模式错误会列出元素；“已保存”失效时明文仍在页面上，失败上下文的页面快照会收进去；G4 失败后上传 `reports/runtime/` | 成立，并且比说的更直接：用两个失败的变体实测（对话框关不掉；显示两份明文），前一个的 `error-context.md` 里有明文。原因是失败的定位断言把当时的页面（`matcherResult.ariaSnapshot`）挂在错误上，Playwright 1.63 把它写进 `error-context.md` | 明文在页面里读，只按个数与可见性断言；第一个测试包在 `keepingNoSecret` 里：失败时先把页面换成空白，再只以消息与调用栈重新抛出（不带页面快照），其中每个已经读到的明文都换成 `[secret]` |
+
+实测（chromium，两个失败的变体各跑一次，跑完还原）：两次都失败（退出码 1），运行目录与输出里按令牌前缀扫描没有命中，`error-context.md` 里没有页面快照。记录 `reports/runtime/t015-e2e-mutants/failpath2.log`，SHA-256 `9b6f274ac48ad4c1d7b6fa9af8682c10283ddf6c54b3b6e8ad288d799d3cb377`。修复之前那两次运行的目录（其中一个有明文）已删除。
+
+端到端（`7e3a6f6`，三个引擎）：同一命令，退出码 0，6 通过；日志 `reports/runtime/t015-e2e-mutants/e2e-5.out`，SHA-256 `efeae8392c68243028e6397ec0889d284ccd2248aa4c6abd269cebe921b2601a`；之后对 `reports/runtime/` 与临时目录扫描，没有命中。
+
+高、中级条数：2、2、1。
