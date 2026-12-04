@@ -257,3 +257,15 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 干扰核对（`c285bde`）：另一个会话先持有咨询锁，第二个会话等它，语句里带着 `FOR NO KEY UPDATE`（原来的 `waiting_on_a_lock` 会把它当成调用已经就位）；这时跑跨午夜用例，通过。脚本 `reports/runtime/t029-2-mutants/decoy.py`，输出 `decoy.out` SHA-256 `ab9d78d9ac9cf6cd62d9d9f30b25ae086e1966e54e14e970ddcb8dc629f61a08`；结束后库里没有留下那两个会话与咨询锁。
 
 修复后只复核这次的修复差异（`31a4a11` 之后），这是第 2 次（至多 5 次）。
+
+## 收口复核之后的复核，第 2 次：通过
+
+- 审核的提交：第 1 次复核之后的修复差异（`31a4a11...b3e6f5d`：`c285bde` 的修复与本记录），effort xhigh
+- 结论：pass；高 0、中 0、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T190821Z-rclosing.H7EdJn/review.json`，SHA-256 `86232130eb033b5f86f8507fd3ebe78f7cd676ad44a4fe78435786cb9857fdf5`
+- 审核没有核对的：只读环境没有复跑 PostgreSQL 回归、变异与干扰核对（结果见上一节）。
+- 跟进意见（范围外，不在本片改）：`tests/security/test_egress_budget.py` 里先前就有的等锁用例（如“记录调用要等设置行”那一组）仍用 `waiting_on_a_lock` 匹配整个实例；同一实例上无关的锁等待可能让它提前返回。可以同样按持锁连接的 PID 筛选。记在 README 的后续待办里。
+
+高、中级条数：各轮 7、5、6、5、3、2、3、3；收口复核 2，复核第 1 次 1，第 2 次 0。
+
+第 2 片审核结束：八轮用完后停审，收口复核不通过，修复后第 2 次复核通过。受审的最后提交是 `c285bde`；之后只有这份记录、合并主分支与 `.ai/state.json`。
