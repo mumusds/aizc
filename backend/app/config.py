@@ -4,6 +4,8 @@ The API and the worker read app_config.json; the one-off migrate job reads migra
 Unknown keys are rejected so that a typo cannot silently drop a setting.
 """
 
+import base64
+import binascii
 import ipaddress
 import json
 import os
@@ -14,7 +16,16 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, IPvAnyNetwork, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    IPvAnyAddress,
+    IPvAnyNetwork,
+    SecretStr,
+    ValidationError,
+    field_validator,
+)
 
 from app.logsafe import SafeMessage
 
@@ -136,6 +147,16 @@ class RecordingEndpoint(BaseModel):
     port: int = Field(ge=1, le=65535)
 
 
+def secret_key_bytes(text: str) -> bytes | None:
+    """The 32 bytes of a secret_key (ADR-036 point 1): standard Base64 with its padding, 44 characters, written the
+    one way Base64 writes those bytes; anything else is None."""
+    try:
+        raw = base64.b64decode(text, validate=True) if len(text) == 44 else b""
+    except (binascii.Error, ValueError):
+        return None
+    return raw if len(raw) == 32 and base64.b64encode(raw).decode("ascii") == text else None
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -152,8 +173,25 @@ class AppConfig(BaseModel):
     # Recording endpoints remote entries may reach although not public. Empty in production; only for development
     # and tests (ADR-028 point 6).
     egress_test_allow: tuple[RecordingEndpoint, ...] = ()
+    # The server's encryption key for the model keys users enter (ADR-036 point 1; docs/21 section 4): 32 random
+    # bytes in standard Base64. Without it no model key can be saved. Kept apart from database backups.
+    secret_key: SecretStr | None = None
 
     _database_url = field_validator("database_url")(_check_database_url)
+
+    @field_validator("secret_key")
+    @classmethod
+    def _secret_key(cls, value: SecretStr | None) -> SecretStr | None:
+        # Left out it is None; written, even as null, it must be a key: a template that wrote null by mistake is
+        # found when the program starts, not when the first key cannot be saved.
+        if value is None or secret_key_bytes(value.get_secret_value()) is None:
+            raise ValueError("secret_key must be 32 bytes in standard Base64")  # never the value
+        return value
+
+    @property
+    def master_key(self) -> bytes | None:
+        """The encryption key's bytes, None when there is none."""
+        return None if self.secret_key is None else secret_key_bytes(self.secret_key.get_secret_value())
 
     @field_validator("public_origin")
     @classmethod
