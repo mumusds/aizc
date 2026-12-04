@@ -798,8 +798,8 @@ def test_a_retired_host_entry_with_an_api_key_is_not_kept_as_stored(
     live_config: AppConfig, ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
 ) -> None:
     """ADR-030 (R3-01): "unchanged" includes api_key null or absent; with a key it is a write of a host entry, refused
-    with the entry's own path. Controls: null and absent keep it. The instance has a secret_key: without one a key is
-    refused first (503, test_ai_settings_keys)."""
+    with the entry's own path. Controls: null and absent keep it. The instance has a secret_key, so every rule is
+    judged: without one only the key's own 422s come before the 503 (test_ai_settings_keys)."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = contract.check("setAISettings", put(page, csrf, settings([host(LOCAL_GEN, enabled=False)])))["providers"]

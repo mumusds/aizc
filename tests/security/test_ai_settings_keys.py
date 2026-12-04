@@ -163,6 +163,8 @@ def test_a_key_goes_only_to_an_https_address(
     page, csrf = signed_in(keyed_app, account)
     plain = REMOTE | {"base_url": "http://llm.example.com/v1"}
     assert refused(put(page, csrf, settings([plain | {"api_key": KEY}])), contract) == ["body.providers.0.base_url"]
+    legacy = REMOTE | {"base_url": LEGACY, "api_key": KEY}  # refused by two rules, named once
+    assert refused(put(page, csrf, settings([legacy])), contract) == ["body.providers.0.base_url"]
     (entry,) = saved(page, csrf, contract, plain)  # no key: http stays allowed
     (keyed,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
     response = put(page, csrf, settings([as_written(keyed, base_url=plain["base_url"], api_key=KEY)]))
@@ -210,8 +212,9 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
     live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract,
     caplog: pytest.LogCaptureFixture,
 ) -> None:  # fmt: skip
-    """ADR-036 point 1: 503 encryption_unavailable, before any 422 rule is judged (R2-03); the stored settings stay.
-    Deleting a key needs no secret_key."""
+    """ADR-036 point 1: 503 encryption_unavailable, the stored settings staying. A key's own 422s (where it may go,
+    https), which hold however entries are matched, come first (R3-02); no other 422 does (R2-03). Deleting a key
+    needs no secret_key."""
     app = create_app(live_config)
     try:
         account = make_account()
@@ -227,8 +230,13 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
         assert body["error"]["code"] == "encryption_unavailable" and body["error"]["retryable"] is False
         assert page.get(AI).json() == before
         assert KEY not in response.text and KEY not in caplog.text
-        response = put(page, csrf, settings([as_written(entry, location="host", api_key=KEY)]))
-        assert refused(response, contract, 503) == []  # not the 422 a host entry with a key meets with one
+        elsewhere = ("http://llm.example.com/v1", "ftp://llm.example.com/v1", "https")
+        keyed = [
+            REMOTE | {"location": "host", "api_key": KEY},
+            *(REMOTE | {"base_url": url, "api_key": KEY} for url in elsewhere),
+        ]
+        fields = ["body.providers.0.api_key", *(f"body.providers.{i}.base_url" for i in (1, 2, 3))]
+        assert refused(put(page, csrf, settings(keyed)), contract) == fields
         (deleted,) = saved(page, csrf, contract, as_written(entry, api_key=""))
         assert deleted["api_key_configured"] is False
     finally:
@@ -236,13 +244,17 @@ def test_without_a_secret_key_a_key_is_refused_and_nothing_changes(
 
 
 def _reorder(live_db: LiveDatabase, account: Account, first: str) -> None:
-    """Puts `first` before the workspace's other entries in (created_at, id) order."""
+    """Puts `first` before the workspace's other entries in (created_at, id) order, a second before the earliest."""
     with live_db.admin() as su:
         su.execute(
-            "UPDATE provider_configs SET created_at = created_at + CASE WHEN id = %s THEN interval '0'"
-            " ELSE interval '1 second' END WHERE workspace_id = %s",
-            (first, account.workspace_id),
+            "UPDATE provider_configs SET created_at = (SELECT min(created_at) - interval '1 second'"
+            " FROM provider_configs WHERE workspace_id = %s) WHERE id = %s",
+            (account.workspace_id, first),
         )
+        ordered = su.execute(
+            "SELECT id FROM provider_configs WHERE workspace_id = %s ORDER BY created_at, id", (account.workspace_id,)
+        ).fetchall()
+    assert str(ordered[0][0]) == first  # R6-01: the order is the one asked for, whatever times the rows had
 
 
 @pytest.mark.parametrize("keyed_stored_first", [True, False], ids=["keyed row first", "keyless row first"])
@@ -266,6 +278,23 @@ def test_a_retried_save_keeps_ids_keys_and_versions(
     shown = {e["id"]: (e["api_key_configured"], e["version"]) for e in again}
     assert shown == {e["id"]: (e["api_key_configured"], e["version"]) for e in first}
     assert stored(live_db, with_key["id"])[0] == sealed
+
+
+def test_a_key_mac_left_without_its_ciphertext_does_not_follow_its_entry_to_another_address(
+    keyed_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """R3-01: the ciphertext gone, its key_mac left. Moved to another address without a key, the entry drops the
+    key_mac too, so its version is that of an entry with no key, and entering the key there changes it."""
+    account = make_account()
+    page, csrf = signed_in(keyed_app, account)
+    (entry,) = saved(page, csrf, contract, REMOTE | {"api_key": KEY})
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET secret_ciphertext = NULL WHERE id = %s", (entry["id"],))
+    elsewhere = "https://other.example.com/v1"
+    (moved,) = saved(page, csrf, contract, as_written(entry, base_url=elsewhere))
+    assert not moved["api_key_configured"] and not {"key_mac", "cipher_digest"} & stored(live_db, entry["id"])[1].keys()
+    (keyed,) = saved(page, csrf, contract, as_written(entry, base_url=elsewhere, api_key=KEY))
+    assert keyed["api_key_configured"] and keyed["version"] != moved["version"]
 
 
 def test_a_retried_save_maps_its_entries_as_the_first_did_after_the_clock_went_back(

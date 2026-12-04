@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`。
 
 ## 第 1 片做了什么
 
@@ -54,6 +54,18 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - PyNaCl 1.6.2 没有绑定 `crypto_kdf`。libsodium 的 `crypto_kdf_derive_from_key` 就是一次带盐与个性化参数的 BLAKE2b（以主密钥为密钥，子密钥编号的 8 字节小端写法作盐，上下文作个性化参数，消息为空），PyNaCl 绑定了这个 BLAKE2b，所以子密钥用它算，仍是 libsodium 的函数，不自己实现密码算法。单元测试用系统 libsodium 1.0.18 自己的 `crypto_kdf_derive_from_key`、`crypto_generichash` 与 `crypto_aead_xchacha20poly1305_ietf_encrypt` 算出的已知答案核对（脚本 `reports/runtime/t029-3-mutants/sodium_vectors.py`，经 ctypes 调用系统库，不经 PyNaCl）。
 - 后端新增依赖 PyNaCl 1.6.2（ADR-036 第 1 条），按 `exclude-newer` 解析。
 
+## 第 3 片第 2 小片做了什么
+
+`setAISettings` 接受 `api_key`（ADR-036 第 1、2 条），审核记录 `reports/evidence/T029/review-3b.md`。
+
+- 四种写法：不写或为 null 保留已存的密钥；`location`、`provider_type`、`base_url` 任何一项变了而没给新的非空密钥，已存的密钥（连同 `key_mac`、`cipher_digest`、`key_unreadable`，密文已丢失而只剩 `key_mac` 的也一样）作废；非空字符串加密后替换；空字符串删除。只有 remote 条目能带密钥，host 与 connector 的行原样保存时，在接口之外写进的密钥一并清掉。
+- 加密：关联数据取保存后条目的工作区、id、`location`、`provider_type`、`base_url`；同时写 `key_mac` 与 `cipher_digest`，清掉 `key_unreadable`。请求里的密钥与已存的相同（摘要相同）、去向没变、密文完好时，保留原来的密文，`version` 不变；有标记、密文与 `cipher_digest` 不符或密文已丢失时，重新加密修复。
+- 只走 HTTPS：带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目 422（`base_url`）。例外是按 ADR-030 第 2 条原样带上、地址已不被接受的条目：它只能原样带回，最后一跳以 `bad_url` 拒绝它的地址，所以不挡保存（第 2 轮 R2-02，文档矛盾见审核记录）。
+- 没有 `secret_key` 而请求带非空密钥：先报密钥自身的 422（只有 remote 能带、字符规则、只走 https），再 503 `encryption_unavailable`，什么都不保存；依赖条目对应的 422 不在它之前（第 2 轮 R2-03、第 3 轮 R3-02）。
+- 重发同一份保存：带 id 的先占住各自的条目；带非空密钥的按写入字段（含价格）与 `key_mac` 对应到 `(created_at, id)` 最早的一条；不带密钥的再对应到剩下的。新条目的 `created_at` 取插入那一刻与本工作区最晚的 `created_at` 加 1 微秒中较大的一个，所以重发的对应与第一次相同，事务等锁、时钟回拨也一样。
+- 密钥不进响应、日志与错误：接口只给 `api_key_configured`。
+- 规模：本小片手写 Python 超过“尽量不超过 400 行”（产品代码约 150 行，测试约 475 行），写入规则、重发映射与修复路径相互依赖，没有拆（第 2 轮 R2-05）。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -64,3 +76,5 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - ADR-031 第 4 条旧的验收文字把完整的空 200 与 204 写成 `succeeded`；ADR-036 第 9 条以后它们是 `bad_reply`（本片的测试按后者）。那段是合同文档，留给人在下一次改合同时一并改（第 1 轮审核的跟进意见）。
 - `tests/security/test_egress_budget.py` 里先前就有的等锁用例仍用 `waiting_on_a_lock` 匹配整个实例，同一实例上无关的锁等待可能让它提前返回；可以像跨午夜用例那样按持锁连接的 PID 筛选（第 2 片收口后第 2 次复核的跟进意见）。
 - 出口最后一跳解密以后，除了比对 `key_mac`，还要检查解出的密钥非空且合规（`keys.well_formed`），否则按 `key_unreadable` 处理、零次发出（第 3 片第 1 小片第 2 轮审核的跟进意见，在第 3 小片做）。
+- `plain_http_url` 收下路径里带反斜杠的 https 地址，最后一跳的 `_url` 却以 `bad_url` 拒绝它：使用者能保存，调用时才发现不可用。留给以后统一地址校验时处理（第 3 片第 2 小片第 6 轮与收口复核的跟进意见）。
+- 文档矛盾，待人确认：ADR-036 第 1 条“保存时，带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目返回 422”，与第 2 条“ADR-030 第 2 条‘原样带上撤下的条目’要求 `api_key` 为 null 或不写，这一点不变”，对“带密钥、`http://`、地址已不被接受”的已有数据合起来无解。第 2 小片按第 10 条“所以关掉外发的保存不会被它挡住”的用意，豁免原样带上、地址已不被接受的条目，见 `review-3b.md` 第 2 轮 R2-02。下一次改 ADR-036（例如 T029 的界面 ADR）时写明。
