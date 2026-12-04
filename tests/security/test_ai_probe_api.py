@@ -15,7 +15,7 @@ from conftest import Account, Contract, LiveDatabase, bearer, browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from test_ai_settings_api import AI, EMBED, LOCAL_GEN, REMOTE, add_connector, host, put, settings, signed_in
+from test_ai_settings_api import AI, EMBED, LOCAL_GEN, REMOTE, add_connector, as_written, host, put, settings, signed_in
 
 from app.ai import probe
 from app.api import ai_probe
@@ -260,12 +260,13 @@ def test_a_price_changed_past_a_double_s_precision_is_another_version(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     """Prices stored around setAISettings that read as the same double are still other prices: the version confirmed
-    before is 409 provider_changed (R2-01), though getAISettings shows the same numbers."""
+    before is 409 provider_changed (R2-01), though getAISettings shows the same numbers. The difference is past 28
+    significant digits too, Decimal's default precision."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = save(page, csrf, PRICED)
     shown = []
-    for input_price in ("100.0", "100.000000000000001"):
+    for input_price in ("100.0", "100.00000000000000000000000000001"):
         priced_around_the_api(live_db, entry, f'{{"prices": {{"input": {input_price}, "output": 100.0}}}}')
         (now,) = contract.check("getAISettings", page.get(AI))["providers"]
         shown.append(now)
@@ -277,6 +278,25 @@ def test_a_price_changed_past_a_double_s_precision_is_another_version(
     assert contract.check("testAIProvider", changed)["error"]["code"] == "provider_changed"
     assert probe_jobs(live_db, account) == []
     assert ask(page, csrf, confirm(after)).status_code == 202
+
+
+def test_a_price_written_another_way_is_the_same_version(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """1.50 stored around setAISettings is the amount 1.5, and 1e2 is 100: a save that only renames the entry writes
+    them as 1.5 and 100.0, and the version confirmed before still queues (R3-01)."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = save(page, csrf, PRICED)
+    priced_around_the_api(live_db, entry, '{"prices": {"input": 1.50, "output": 1e2}}')
+    (before,) = contract.check("getAISettings", page.get(AI))["providers"]
+    prices = {"input_price": before["input_price"], "output_price": before["output_price"]}
+    (after,) = save(page, csrf, as_written(before, name="renamed") | prices)
+    with live_db.admin() as su:
+        stored = su.execute("SELECT (capabilities->'prices')::text FROM provider_configs WHERE id = %s", (entry["id"],))
+        assert stored.fetchone() == ('{"input": 1.5, "output": 100.0}',)
+    assert (after["name"], after["version"]) == ("renamed", before["version"])
+    assert ask(page, csrf, confirm(before)).status_code == 202
 
 
 @pytest.mark.parametrize(
