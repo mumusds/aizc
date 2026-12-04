@@ -14,6 +14,13 @@ const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for
 // This file keeps neither; its log and junit name no secret either (each check of one says only whether it held).
 test.use({ locale: 'zh-CN', trace: 'off', screenshot: 'off' });
 
+// However a test here ends (an assertion that failed, a wait that ran out the test's time while a secret was shown),
+// its page is left blank before Playwright looks at it: after a failure it snapshots the page for error-context.md when
+// the page's context closes, which comes after this hook.
+test.afterEach(async ({ page }) => {
+  await page.goto('about:blank');
+});
+
 /** Whether `secret` is anywhere on the page, its markup included: a yes or a no, never the secret itself. */
 async function shows(page: Page, secret: string): Promise<boolean> {
   return (await page.content()).includes(secret);
@@ -22,10 +29,11 @@ async function shows(page: Page, secret: string): Promise<boolean> {
 /**
  * Runs `steps`; should one fail, what Playwright keeps of the failure holds no secret. An assertion's error carries the
  * page as it was when it failed (its matcher result's snapshot, written to error-context.md), and its message may name
- * what it found: the failure goes on as its message and stack alone, each of `secrets` taken out, and the page is left
- * blank first (Playwright snapshots the page once more after a failure).
+ * what it found (a request's call log names its headers, a token's among them): the failure goes on as its message and
+ * stack alone, each of `secrets` taken out. One that comes after the test ran out of time (its context closing ends a
+ * wait still under way) goes the same way; the page itself is left blank by the hook above.
  */
-async function keepingNoSecret(page: Page, secrets: string[], steps: () => Promise<void>) {
+async function keepingNoSecret(secrets: string[], steps: () => Promise<void>) {
   try {
     await steps();
   } catch (failure) {
@@ -34,14 +42,7 @@ async function keepingNoSecret(page: Page, secrets: string[], steps: () => Promi
     const caught = failure instanceof Error ? failure : new Error(String(failure));
     const failed = new Error(redact(caught.message));
     failed.stack = redact(caught.stack ?? caught.message);
-    await page.goto('about:blank').then(
-      () => {
-        throw failed;
-      },
-      (blanking: unknown) => {
-        throw new AggregateError([failed, blanking], 'the test failed, and its page could not be left blank');
-      },
-    );
+    throw failed;
   }
 }
 
@@ -78,7 +79,14 @@ async function makeToken(page: Page, name: string, scopes: string[], secrets: st
   // error lists what it found) can carry the secret into the log.
   const found = await page.evaluate(() =>
     [...document.querySelectorAll<HTMLElement>('[role="dialog"] code.token')].map((code) => ({
-      visible: code.checkVisibility(),
+      // Shown, not only laid out: not hidden by visibility, nor transparent (an ancestor's opacity counts too); each
+      // option under both its names, as the three engines took them up at different times.
+      visible: code.checkVisibility({
+        opacityProperty: true,
+        checkOpacity: true,
+        visibilityProperty: true,
+        checkVisibilityCSS: true,
+      }),
       text: code.innerText.trim(),
     })),
   );
@@ -115,7 +123,7 @@ test('a token made here saves a program’s Markdown while it has ingest:write, 
   await signIn(page, 'tokens');
   await openTokens(page);
   const secrets: string[] = [];
-  await keepingNoSecret(page, secrets, async () => {
+  await keepingNoSecret(secrets, async () => {
     const writer = await makeToken(page, 'e2e writer', ['ingest:write', 'jobs:read'], secrets);
     const reader = await makeToken(page, 'e2e reader', ['resource:read'], secrets);
     // Listed by the server, not only by the page that made them: the section read again shows both, scope by scope.
