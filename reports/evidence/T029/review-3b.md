@@ -50,3 +50,20 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本小片改设置接口里模�
 变异（`spec3.json`，5 个，在 `38edecd` 上跑）全部被抓到：新条目只按时钟取时间、原样带上的 http 带密钥条目仍拒绝、凡保留的密钥都豁免、没有提前的 503、对应要求密文还在。日志 `reports/runtime/t029-3b-mutants/batch3/mutants.log`，SHA-256 `8d5f5f22dbb261e664d8b220a83040199dd6422a47308dbe0abbd1de39e58aec`。
 
 高、中级条数：5（第 1 轮 6）。
+
+## 第 3 轮
+
+- 审核的提交：`cfeedb7...109910a`（effort xhigh；上一轮之后的修复 `c4c72aa..109910a`）
+- 结论：changes_requested；高 0、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261204T204035Z-r3.EE6xBc/review.json`，SHA-256 `f4aa962deb2cf4b2e5d7b86a5800bfffbb70e68da6a4c2e7f94ed65b05489048`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`09305da`、`907d08f`） |
+|---|---|---|---|---|
+| R3-01 | 中 | 密文已丢失、`key_mac` 还在（第 2 轮 R2-04 的可修复状态）时，带 id 改成新地址并省略 `api_key`：`_save_key` 见没有密文就提前返回，旧的 `key_mac` 留在新地址上，`version` 仍计入它；之后为新地址填入同一密钥，`version` 不变 | 成立 | 不带密钥而去向变了（或条目不是 remote）时，只要还留有密文或 `key_mac`，就一并清掉。去向没变时照旧原样保留，可修复状态不受影响。用例：密文置空后改地址：`api_key_configured` 为 false，`key_mac` 与 `cipher_digest` 都没有了；再为新地址填入密钥，`version` 改变 |
+| R3-02 | 中 | 第 2 轮把 503 提到最前，确定的 422 也被盖住：host 条目填密钥看不到 `api_key`，合法的 http 地址填密钥看不到 `base_url` | 成立：这两项判断不需要摘要，不论条目怎么对应都成立 | 没有主密钥而请求带非空密钥时，先查密钥自身的 422：只有 remote 条目能带、字符规则、只走 https（`_key_problems`，保存时的完整检查也用它）。有就 422，没有再 503，然后才做对应。R2-03 的结论不变：依赖对应的 422 不会盖住 503。完整检查里同一字段被两条规则拒绝时只报一次（例如带密钥、http 且带查询串的地址）。用例：没有主密钥时，host 条目带密钥与 http 条目带密钥一起提交，得到 `body.providers.0.api_key` 与 `body.providers.1.base_url` |
+
+测试（`907d08f`，tv-pg17）：`uv run --frozen python -m pytest -q -p no:cacheprovider -W error tests/security/test_ai_settings_keys.py tests/security/test_ai_settings_api.py tests/contract` 退出码 0，263 个通过；`reports/runtime/t029-3b-mutants/tests-3.out` SHA-256 `74b816631409ee79c7fc2d2de4b805336dd733fbfbbde743f6e26f7d91c85144`。
+
+变异（`spec4.json`，4 个，在 `907d08f` 上跑）全部被抓到：改址时只在有密文时才清、没有密钥自身的 422、密钥自身的 422 不查 https、同一字段报两次。日志 `reports/runtime/t029-3b-mutants/batch4/mutants.log`，SHA-256 `2d1193151ca042c13977de1cdde220b5a8c37fa27f5766a16a47bc6cdc34013b`。
+
+高、中级条数：2（第 2 轮 5）。
