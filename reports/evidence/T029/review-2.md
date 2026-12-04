@@ -153,3 +153,24 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本片改出口的费用上限�
 回归（`f554762`，tv-pg17）：五个测试文件 454 个通过，`reports/runtime/t029-2-mutants/five-6.out` SHA-256 `75c570a0acc9c0d33fe584160879772954c8770ad02364563b48c88f65ce0480`。
 
 高、中级条数：7、5、6、5、3。继续审。
+
+## 第 6 轮
+
+- 审核的提交：`334a23e...3a87a02`（effort xhigh）
+- 结论：changes_requested；高 0、中 2、低 0；跟进意见 1
+- 原始结果：`reports/runtime/codex-review-20261204T171158Z-r6.ULnb6J/review.json`，SHA-256 `27c4f46f9aee389ef508c88302ed911c946464c1d02162937490e50b5c0408a1`
+
+| 编号 | 级别 | 问题 | 核实 | 处理（`d1d2281`） |
+|---|---|---|---|---|
+| R6-01 | 中 | 工具与回复格式的白名单只查键名与 `name`，`description` 为 `{}`、`strict` 为字符串也放行 | 成立：服务端因类型不对回一个不带用量的 400 时，结算为未知，这笔预留一直占着当日预算 | `_named_function` 加上：写了 `description` 就是字符串，`strict` 是 true 或 false，`parameters` 与 `schema` 是对象 |
+| R6-02 | 中 | 没有用例验证回复丢失的运行保留预留 | 成立：`fake-lost` 的用例只看状态、实际费用与词元数，结算若把预留清零也过 | 新用例：预算 0.01，价格已知的 `fake-lost` 条目一次上限 0.01 的调用：`connection_failed`，运行 `unknown`、预留 0.01、实际费用 null；随后同一工作区另一个条目的调用 `budget_exhausted`，预留与结算 0，替身只有第一笔 |
+
+跟进意见：替身的普通回答不受 `max_tokens` 限制，同前几轮，探测一片处理。
+
+用例（`tests/security/test_egress_budget.py`）：拒绝的写法加上函数的 `description` 为 `{}`、`strict` 为 "false"、`parameters` 为字符串，`json_schema` 的 `strict` 为 "false"、`description` 为 7、`schema` 为 `[]`；R6-02 的新用例见上表。
+
+变异（`spec8.json`，5 个，在 `d1d2281` 上跑）：5 个全部被抓到。不查 `description`、`strict`、`parameters` 与 `schema`，以及只查 `parameters`，各被对应的拒绝用例抓到；结算把状态未知的运行的预留清零，被 R6-02 的新用例抓到。日志 `reports/runtime/t029-2-mutants/batch6/mutants.log`，SHA-256 `73dc268f50b577c090c88dd08230a5be9314f09dc7819bf345a4c59141e134f5`。
+
+回归（`d1d2281`，tv-pg17）：五个测试文件 461 个通过，`reports/runtime/t029-2-mutants/five-7.out` SHA-256 `b040f41f912274c3cdeb24b4685bc4076d867f014bb127f07aca97f47cfc5867`。
+
+高、中级条数：7、5、6、5、3、2。继续审。
