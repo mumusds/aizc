@@ -80,6 +80,12 @@ test('a save whose job failed for good is retried from its receipt and followed 
       reads[slot] = await readOf(response);
     }
   });
+  // Each read of the job the page sent, counted as it goes out (an answer still to come included).
+  const jobAsked: string[] = [];
+  page.on('request', (request) => {
+    const at = new URL(request.url()).pathname;
+    if (request.method() === 'GET' && JOB.test(at)) jobAsked.push(at);
+  });
   // A read of the save or of its job that got no answer at all (the connection failed before one came).
   const lost: string[] = [];
   page.on('requestfailed', (request) => {
@@ -157,6 +163,7 @@ test('a save whose job failed for good is retried from its receipt and followed 
     takeBack();
   }
   // Queued (202): the page followed the save, not its job, and every read it made had its answer.
+  expect(jobAsked).toEqual([`/api/v1/jobs/${job}`]);
   expect(jobReads).toEqual([{ state: 'failed', attempt: 1 }]);
   expect(lost).toEqual([]);
   // The same job ran once more and was done: its count goes on from the failure (ADR-040), not from zero.
