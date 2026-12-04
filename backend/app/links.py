@@ -101,10 +101,11 @@ def classify_url(url: str) -> Kind:
         return "project"
     try:
         parts = urlsplit(url)
-        hostname, path = _written_host(parts) or "", parts.path or "/"
+        hostname, path = parts.hostname or "", parts.path or "/"
     except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
         return "article"
-    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03)
+    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03); read
+    # from hostname, lowercased: that differs from openable's only by a Greek sigma, in no host these rules name
     host = (_host(hostname) or hostname.lower()).rstrip(".")
     if github_candidate(openable(url)):  # its host as saved, its other checks as they are (R7-05)
         return "project"
