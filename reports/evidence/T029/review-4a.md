@@ -70,3 +70,11 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片新增一个带费用�
 变异（`spec6.json`，4 个，在 `c53f967` 上跑）抓到 3 个：不规范化、按 28 位精度规范化、按双精度取指纹。没抓到的是“非数字的价格当作没有价格”：这在接口上看不出来。`AIProvider.input_price` 是 StrictFloat，存着非数字价格的工作区 getAISettings 给不出这个条目，使用者拿不到它的 version；remote 条目的这种价格在比较 version 之前就按价格未知 422。所以保留“取文本”（任何改动都是新 version），不另加用例。日志 `batch6/mutants.log`（SHA-256 `2b8ecac34d6a924bbe67934b451a052d754293c4ffc118d1808fe830f76f7687`）。
 
 收敛：第 1 轮 5 个（两次合并），第 2 轮 2 个，第 3 轮 1 个，在减少。
+
+## 第 4 轮：通过
+
+审核 `b2d1b05..220b78c`，合同 `contract-4.txt`。结果 `reports/runtime/codex-review-20261204T235249Z-r4.KumbQG/review.json`（SHA-256 `4f175bd3e4b90c819b1d098947187959509e6a62f9d2833e809869e3c2b69713`）：**通过**，没有高、中、低级问题。审核者的结论：同键重放先于条目检查，422 与 409 的判定顺序符合约定，入队载荷保留了后续子片需要的授权信息；升级前拿到的带价格的 version 会变（取指纹的写法变了），跨版本提交旧确认时要重新确认一次。
+
+后续事项：getAISettings 遇到绕过设置接口写入的非数字价格时响应校验失败，整个工作区的 AI 设置读不出来（`AIProvider.input_price` 是 StrictFloat）。这是已有的行为，记入 README 的后续事项。
+
+审核在第 4 轮通过。收敛：5、2、1、0。
