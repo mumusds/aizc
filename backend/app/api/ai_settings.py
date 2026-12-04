@@ -48,10 +48,13 @@ Where a remote address actually leads is checked when something is sent, not her
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
 location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
-address it was entered for. A non-empty key replaces it; "" deletes it. Saving never decrypts: a key equal to the
+address it was entered for, or the entry is not remote. A non-empty key replaces it; "" deletes it. Saving never
+decrypts: a key equal to the
 stored one (their keyed digests, key_mac, equal) keeps its ciphertext, and so the entry's version, unless the stored
 ciphertext is marked unreadable or no longer matches its SHA-256 (cipher_digest): then it is sealed again, which
-repairs it. Only remote entries take a key; one with a key, new or kept, must have an https address. A request with a
+repairs it. Only remote entries take a key; one with a key, new or kept, must have an https address, with no exemption
+for an entry kept as stored ("" deletes the key and saves the rest). A retried save matches keyed entries by their
+key_mac, and a new entry is created at its insert, after every entry the save matched against. A request with a
 non-empty key on an instance without a secret_key is refused as a whole (503 encryption_unavailable) once it passes
 every 422 rule, and changes nothing. A key is never returned, logged or put in an error: the response says only
 api_key_configured.
@@ -241,7 +244,9 @@ def _as_stored(
                     e
                     for e in free
                     if all(_shown(e, f) == getattr(item, f) for f in (*WRITTEN, *PRICES))
-                    and (not keyed or (digest is not None and e.has_key and e.key_mac == digest))
+                    # without a secret_key the digest is unknown: matched by a stored key, to judge the rest (the
+                    # request is then refused as a whole, 503, and nothing is saved)
+                    and (not keyed or (e.has_key and (e.key_mac == digest if master else True)))
                 ),
                 None,
             )
@@ -267,7 +272,13 @@ def _digest(master: bytes | None, api_key: str | None) -> str | None:
 def _key_kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
     """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2)."""
     entry = stored.get(item.id) if item.id is not None else None
-    return item.api_key is None and entry is not None and entry.has_key and _unchanged(item, stored, WHERE_KEY_GOES)
+    return (
+        item.api_key is None
+        and item.location == "remote"  # a host or connector row with a key, written around the API, loses it
+        and entry is not None
+        and entry.has_key
+        and _unchanged(item, stored, WHERE_KEY_GOES)
+    )
 
 
 def _unchanged(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any], fields: tuple[str, ...] = IDENTITY) -> bool:
@@ -366,10 +377,12 @@ def _check_entries(
             stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
         elif live is not None:
             problems.append(f"{at}.{live}" if live else at)
+        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept; a kept entry is not exempt, as
+        # sending "" deletes the key and saves the rest.
         keyed = bool(item.api_key) or _key_kept(item, stored)
         plain = item.location == "remote" and _scheme(item.base_url) == "http" and f"{at}.base_url" not in problems
-        if plain and keyed and not _kept(item, stored):
-            problems.append(f"{at}.base_url")  # a key goes only over HTTPS (ADR-036 point 1)
+        if plain and keyed:
+            problems.append(f"{at}.base_url")
     return problems, stale
 
 
@@ -408,10 +421,12 @@ def _save_entries(
     for item in items:
         row = conn.execute(
             text(
+                # created when inserted, not when the transaction began: after every entry this save matched
+                # against, which a writer that took the settings row first may have committed (ADR-036 point 2)
                 """INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url,
-                                                model_name, connector_id, enabled, capabilities)
+                                                model_name, connector_id, enabled, capabilities, created_at)
                    VALUES (:ws, :name, :location, :role, :provider_type, :base_url, :model_name, :connector_id,
-                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)))
+                           :enabled, jsonb_build_object('prices', CAST(:prices AS jsonb)), clock_timestamp())
                    RETURNING id, role, location"""
                 if item.id is None
                 else """UPDATE provider_configs SET name = :name, location = :location, role = :role,
