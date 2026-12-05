@@ -331,20 +331,22 @@ def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "expected"),
+    ("reply", "expected"),
     [
-        (200, None, ("succeeded", 1, None)),
-        (404, None, ("failed", 1, "http_status")),  # the model said no: on the entry, no retry
-        (503, None, ("retry_wait", 1, "http_status")),  # says nothing of the entry
-        (200, b"{}", ("failed", 1, "bad_reply")),  # no generation in it
+        ({"status": 200}, ("succeeded", 1, None)),
+        ({"status": 404}, ("failed", 1, "http_status")),  # the model said no: on the entry, no retry
+        ({"status": 404, "announce": 100}, ("failed", 1, "http_status")),  # said no, its body cut short
+        ({"status": 503}, ("retry_wait", 1, "http_status")),  # says nothing of the entry
+        ({"status": 200, "body": b"{}"}, ("failed", 1, "bad_reply")),  # no generation in it
     ],
+    ids=["ok", "404", "404 cut short", "503", "no generation"],
 )
 def test_a_host_model_s_answer_through_the_adapter_decides_the_job(
-    status: int, body: bytes | None, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    reply: dict[str, Any], expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
     live_db: LiveDatabase, make_account: Callable[..., Account], recorder: Callable[..., Recorder],
 ) -> None:  # fmt: skip
     """No fake: a host entry at a local endpoint, the request written and the reply read by the real adapter."""
-    endpoint = recorder(status=status, **({"body": body} if body is not None else {}))
+    endpoint = recorder(**reply)
     url = f"http://127.0.0.1:{endpoint.port}/v1"
     config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
                                         model_name="g"))  # fmt: skip
@@ -386,3 +388,20 @@ def test_a_lease_lost_while_waiting_stops_the_attempt_at_once(
     started = time.monotonic()
     ended = probe.run(engine, live_config, job, lost, fake=Fake(), pause=30.0)
     assert ended == worker.Retry("lease_lost") and time.monotonic() - started < 10
+
+
+def test_a_refusal_by_the_last_hop_on_the_entry_fails_the_job(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
+) -> None:
+    """A host model listed at an address outside the instance's host networks: the last hop connects to nothing
+    (address_not_allowed), which concerns the entry: failed, no retry."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
+    assert outcomes(live_db, job) == [("failed", "failed")]
