@@ -85,10 +85,12 @@ def held_probe(engine: Engine, account: Account, entry: uuid.UUID, version: str,
     return claimed
 
 
-def attempt(account: Account, entry: uuid.UUID, job: jobs.Claimed, role: str = "generation") -> Call:
+def attempt(
+    account: Account, entry: uuid.UUID, job: jobs.Claimed, role: str = "generation", timeout: float = TIMEOUT
+) -> Call:
     held = egress.Probe(
         job.id, job.lease_token, str(job.payload["provider_version"]),
-        Decimal(int(job.payload["max_cost_cents"])).scaleb(-2), TIMEOUT,
+        Decimal(int(job.payload["max_cost_cents"])).scaleb(-2), timeout,
     )  # fmt: skip
     return Call(account.workspace_id, account.user_id, entry, (), "probe", "p1", probe.request(role), held)
 
@@ -420,12 +422,12 @@ def test_a_job_with_a_definite_result_sends_and_records_nothing(
         (("succeeded", "0", "0.19"), "max_cost_exhausted"),  # 0.29 - 0.19 = 0.10 < 0.1045
         (("unknown", "0.19", None), "max_cost_exhausted"),  # not known: counted at what it reserved
         (("failed", "0", "0.1855"), None),  # 0.29 - 0.1855 = 0.1045: the ceiling fits exactly
+        (("failed", "0.19", "0.005"), None),  # settled under what it reserved: 0.29 - 0.005, not less 0.19 too (R5-02)
         (("running", "0.19", None), "probe_waits"),  # still in flight: waited for, nothing recorded
         (("reserved", "0.19", None), "probe_waits"),  # reserved, not yet written: in flight too
         (("running", "0.19", None, 66), "max_cost_exhausted"),  # past its time limit (5 s) and the grace (60 s)
-        (("running", "0.19", None, 64), "probe_waits"),
     ],
-    ids=["settled", "unknown", "exactly", "in flight", "reserved", "past the grace", "within the grace"],
+    ids=["settled", "unknown", "exactly", "settled under", "in flight", "reserved", "past the grace"],
 )
 def test_an_attempt_fits_what_the_user_allowed_less_what_the_job_spent(
     earlier: tuple[Any, ...], reason: str | None, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
@@ -638,6 +640,21 @@ def test_a_run_in_flight_is_waited_for_by_its_own_time_limit(
     assert refused.value.reason == reason
 
 
+@pytest.mark.parametrize(("age", "reason"), [(75, "probe_waits"), (105, "max_cost_exhausted")])
+def test_a_run_in_flight_with_no_time_limit_of_its_own_is_waited_for_by_this_attempt_s(
+    age: int, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """This attempt allows 30 seconds: a run that does not say its own is in flight for 30 and the grace (60), so at
+    75 seconds it is waited for (the grace alone would not), and at 105 it is not. Each age is 15 seconds or more
+    from either bound, so a slow test does not cross one (R5-03)."""
+    account, entry, job = remote
+    earlier_run(live_db, account, entry, job, "running", reserved="0.19", result={"probe_outcome": "none"}, age=age)
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job, timeout=30.0), fake=Fake(), timeout=30.0)
+    assert refused.value.reason == reason
+
+
 @pytest.mark.parametrize(("outcome", "reason"), [("none", "max_cost_exhausted"), ("ok", "probe_ok")])
 def test_runs_settled_far_over_their_ceilings_still_add_up(
     outcome: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
@@ -680,9 +697,66 @@ def test_a_stored_value_written_around_the_api_is_never_read_in_full(
     assert refused.value.reason == "provider_changed"  # another key and price than the one confirmed
     digest = hashlib.sha256(huge.encode()).hexdigest()
     (row,) = seen
-    assert row.key_digest == "sha256:" + digest
-    assert row.input_price_stored == "sha256:" + hashlib.sha256(json.dumps(huge).encode()).hexdigest()
+    assert row.key_digest == {"sha256": digest}
+    assert row.input_price_stored == {"sha256": hashlib.sha256(json.dumps(huge).encode()).hexdigest()}
     assert row.output_price_stored == "100"
+
+
+# What main (37a819d, before this slice) gave these entries as version: the same entries must keep it, so a
+# confirmation made before an upgrade still holds (closing check of round 5: none read as {"sha256": null} did not).
+MAIN_VERSIONS = {
+    "remote, no key": "52ecb5316df8c79c45439c998af04bd15415a37c73dbb6dccde55256be53dcff",
+    "host, no prices": "fe0494931041d215ef5856f48898542e1d64467ff23e780aadd6039dcc465c5d",
+    "remote, keyed, 1.50": "d79a4d7a56f146f16f000468927352f9adc3382c58133929bbec422cc09f0f04",
+    "remote, input null": "35e5aeea7812113ccf330779d2c838db4d174cea42baa4347120a9fb9a649104",
+}
+
+
+@pytest.mark.parametrize(
+    ("location", "url", "prices", "key_mac"),
+    [
+        ("remote", "", '{"input": 100, "output": 100}', None),
+        ("host", NOWHERE, None, None),
+        ("remote", "", '{"input": 1.50, "output": 2}', "mac-of-a-key"),
+        ("remote", "", '{"input": null, "output": 100}', None),
+    ],
+    ids=list(MAIN_VERSIONS),
+)
+def test_an_entry_keeps_the_version_main_gave_it(
+    location: str, url: str, prices: str | None, key_mac: str | None, request: pytest.FixtureRequest,
+    live_db: LiveDatabase, make_account: Callable[..., Account],
+) -> None:  # fmt: skip
+    account = make_account()
+    entry = add_entry(live_db, account, location, url, prices=prices)
+    if key_mac is not None:
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE provider_configs SET capabilities = capabilities || jsonb_build_object('key_mac', %s::text)"
+                " WHERE id = %s",
+                (key_mac, entry),
+            )
+    assert confirmed(live_db, entry) == MAIN_VERSIONS[request.node.callspec.id]
+
+
+def test_a_long_key_mac_is_another_version_than_a_short_one_spelling_its_digest(
+    live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """R5-01: a key_mac of 100,000 characters and the 71 that spell `sha256:` and its digest are two versions, as any
+    two stored values are. (A price is read as a number or as its JSON text, quoted when a string: never such a
+    spelling.)"""
+    _, entry, _ = remote
+    huge = "k" * 100_000
+    spelled = "sha256:" + hashlib.sha256(huge.encode()).hexdigest()
+    versions = []
+    for value in (huge, spelled):
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE provider_configs SET capabilities = capabilities || jsonb_build_object('key_mac', %s::text)"
+                " WHERE id = %s",
+                (value, entry),
+            )
+        versions.append(confirmed(live_db, entry))
+    assert versions[0] != versions[1]
 
 
 @pytest.mark.parametrize(("outcome", "reason"), [("ok", "probe_ok"), ("none", "max_cost_exhausted")])
