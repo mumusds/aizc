@@ -7,6 +7,7 @@ it failed: provider_changed, max_cost_exhausted, budget_exhausted. A run of the 
 left is waited for within the same claim, no attempt used; an attempt whose lease is gone changes nothing.
 """
 
+import json
 import threading
 import time
 import uuid
@@ -18,6 +19,7 @@ from typing import Any, cast
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_probe import PRICED, confirmed, earlier_run
@@ -25,8 +27,8 @@ from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
 from app import jobs, worker
-from app.ai import egress, probe
-from app.ai.fake import Fake
+from app.ai import egress, outbound, probe
+from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
 from app.db import create_db_engine
 
@@ -543,3 +545,128 @@ def test_a_role_read_while_the_entry_was_changed_is_read_again(
     assert made == [("generation", True), ("embedding", False)]
     assert job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == [(provider, probe.PURPOSE)]
     assert outcomes(live_db, job_id) == [("failed", "none"), ("succeeded", "ok")]
+
+
+class Settling(Fake):
+    """A fake that, once a request was written and before its reply is read, lets `settle` end another run."""
+
+    def __init__(self, settle: Callable[[], None]) -> None:
+        super().__init__()
+        self.settle = settle
+
+    def answer(self, request: Request) -> outbound.Reply:
+        self.settle()
+        return super().answer(request)
+
+
+def end_earliest(live_db: LiveDatabase, job_id: uuid.UUID, state: str, result: dict[str, Any]) -> None:
+    """The job's earliest run ends as `state`, its result added to."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE ai_runs SET state = %s, actual_cost = 0, result = result || %s::jsonb WHERE id ="
+            " (SELECT id FROM ai_runs WHERE job_id = %s ORDER BY created_at, id LIMIT 1)",
+            (state, json.dumps(result), job_id),
+        )
+
+
+@pytest.mark.parametrize(
+    ("then", "last", "expected"),
+    [
+        ("ok", True, ("succeeded", 3, None)),
+        ("failed", False, ("failed", 1, "http_status")),
+        (None, True, ("failed", 3, "http_status")),  # nothing else decided: this attempt's own 503, its last
+    ],
+    ids=["ended ok", "ended failed", "still in flight"],
+)
+def test_a_run_that_ends_while_this_attempt_is_in_flight_decides_the_job(
+    then: str | None, last: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """R2-01: an earlier attempt's run is in flight, reserving nothing, so this attempt goes too. While this attempt's
+    request is in flight the earlier run ends ok (or failed on the entry); this attempt's own answer is a 503, which
+    says nothing of the entry. The job ends as the run that ended says, on the job's last attempt too."""
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    ends = {
+        "ok": ("succeeded", {"probe_outcome": "ok", "status": 200}),
+        "failed": ("failed", {"probe_outcome": "failed", "error": "http_status", "status": 404}),
+    }
+
+    def settle() -> None:
+        if then is not None:
+            end_earliest(live_db, job_id, *ends[then])
+
+    fake = Settling(settle)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and fake.calls == [(provider, probe.PURPOSE)]
+
+
+@pytest.mark.parametrize(
+    ("when", "last", "expected"),
+    [
+        ("after", False, ("succeeded", 1, None)),  # its run settled ok, the commit's reply lost
+        ("before", True, ("running", 3, None)),  # nothing settled, on the job's last attempt: left to the reaper
+        ("before", False, ("retry_wait", 1, "handler_error")),  # as any handler's exception
+    ],
+    ids=["settled, then lost", "last, nothing settled", "nothing settled"],
+)
+def test_an_attempt_the_database_failed_ends_by_the_job_s_runs(
+    when: str, last: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-02: the egress raises the database's error, after its run was settled ok (the commit's reply lost) or before
+    anything was recorded. A run that ended decides the job; else the job's last attempt writes nothing back."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    sending = egress.send
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        if when == "after":
+            sending(*args, **kwargs)
+        raise OperationalError("COMMIT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(egress, "send", send)
+    run_once(engine, live_config, account, Fake())
+    assert job_row(live_db, job_id) == expected
+
+
+def test_a_lease_seen_lost_while_the_role_is_read_sends_nothing_more(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-03: the attempt waits on a run in flight. While it reads the entry's role again, the heartbeat says the lease
+    is lost and the run in flight ends (none, at $0.01, so this attempt would now fit): nothing more is decided or
+    sent."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    lost = threading.Event()
+    making, sending, sent = probe.attempt, egress.send, []
+
+    def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+        call = making(engine, job)
+        if sent:  # the second read
+            end_earliest(live_db, job_id, "failed", {"probe_outcome": "none", "error": "http_status", "status": 503})
+            lost.set()
+        return call
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        sent.append(True)
+        return sending(*args, **kwargs)
+
+    monkeypatch.setattr(probe, "attempt", attempt)
+    monkeypatch.setattr(egress, "send", send)
+    fake = Fake()
+    ended = probe.run(engine, live_config, job, lost, fake=fake, pause=0.01)
+    assert ended == worker.Drop("lease_lost") and len(sent) == 1 and fake.calls == []
