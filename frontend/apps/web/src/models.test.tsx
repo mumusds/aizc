@@ -2874,3 +2874,28 @@ test('an entry added while the add dialog was open to 19 makes 20: what is added
   assert.deepEqual(asked, [GET, GET], 'nothing sent');
   assert.deepEqual(notices(), [zh['settings.models.full']]);
 });
+
+test('a host model is taken only by a host entry with all four of its fields: another adapter leaves it free', async () => {
+  const near = entry({ name: '近', location: 'host', ...HOST, provider_type: 'local_tei' });
+  server(() => json(200, { ...settings([near]), host_models: [HOST] }));
+  const container = await open();
+  assert.ok(barButton(container, 'settings.models.add_host') !== undefined);
+  await click(barButton(container, 'settings.models.add_host'));
+  const select = fieldOf(zh['settings.models.host_model'])?.control;
+  assert.equal(select instanceof dom.window.HTMLSelectElement ? select.options.length : 0, 1);
+});
+
+test('an address left as it was goes back exactly as stored, spaces and all', async () => {
+  const one = entry({ name: '云', base_url: 'https://api.example.com/v1 ' });
+  const read = settings([one]);
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '2' })),
+  );
+  const container = await open();
+  await click(editButton(container, 0));
+  await fill(NAME, '新名');
+  await click(dialogButton('common.save'));
+  assert.equal(saved(sends[0]).body.providers[0]?.base_url, 'https://api.example.com/v1 ');
+});
