@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`；跟进小片 `review-role.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`；跟进小片 `review-role.md`。
 
 ## 第 1 片做了什么
 
@@ -138,6 +138,15 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - `ai_probe` 的 `ends`（`probe._ends`）用出口的 `PROBE_RUNS` 读运行：有 `ok` 就成功；有 `failed` 就失败（第一条失败运行的错误码），另有调用时限加宽限期以内的在途运行时带 `under_way`，回收器等它；只有在途运行是 `waiting`。
 - 结算一条探测运行先锁任务行（4c-1），所以处理器最后一次读运行之后才结算的运行，写回看得到：4b-2 写明的那个窗口关上了。
 
+## 第 4 片第 3 子片第 2 部分后一半做了什么
+
+探测任务以确定的结果结束时，把结果写回条目的 `provider_configs.capabilities.probe`（ADR-036 第 6 条“写回”）。审核记录 `reports/evidence/T029/review-4c2b.md`：5 轮后按收敛检查停审（高、中级 4、3、2、2、3），收口复核 3 个中级，修复后第 1 次复核 1 个中级，第 2 次复核通过。
+
+- `jobs`：有 `ends` 的任务类型还可以声明 `ended`（没有 `ends` 时注册被拒绝）。任务最终结束时，在结束它的同一个事务里、持有任务行锁、任务行已写成终态之后调用：`complete` 在成功之后，`fail` 在转换结果不是重试时，回收器在确实改了任务行之后。`ended` 抛出就让这次结束整体回滚。
+- `ai_probe` 的 `ended`（`probe._record`）：任务以 `provider_changed` 结束时不写。否则取这个任务的运行里、结果与任务终态一致、`checked_at` 是固定时刻的第一条（`DECIDED`）；没有就不写，条目的健康状态保持原样。然后取条目的锁、按 `app.ai.fingerprint` 重新算指纹，不等于载荷里的 `provider_version` 就不写。`RECORD` 写入是否正常、检查时间、任务 id、运行 id、指纹五项。检查时间是运行记下的原文，只在 PostgreSQL 里转成 `timestamptz` 比先后，因为有的时刻放不进 Python 的 `datetime`。只在已存的 `(checked_at, run_id)` 更小时覆盖；已存的不是这里写的形状就算更旧；`capabilities` 本身不是对象时换成 `{}`。
+- 取锁在等待上限内轮询：上限是调用时限加 5 秒，事务里已经设了更短的 `lock_timeout`（回收器的 200ms）就用它。每次先试 `LOCK TABLE provider_configs IN ROW EXCLUSIVE MODE NOWAIT`，再试锁条目行 `FOR NO KEY UPDATE NOWAIT`。只有锁被占用（`55P03`）且没到截止时间才回到保存点（同一个保存点，放掉这次取到的锁）、退避后再试；退避醒来已过截止时间就不再尝试，所以没有一次尝试在截止时间之后开始；到了截止时间，最后一次的 `55P03` 原样抛出，这次结束回滚，worker 再写回一次，之后交给租约与回收器。其他错误（包括取消与语句时限的 `57014`）原样抛出。数据库里不发生锁等待，所以几个持有者先后释放、表锁与行锁分开被占、连接的 `statement_timeout` 比上限短，都不会让写回超过上限或中断回收器的一轮。
+- `worker.py` 的模块说明补上过期任务留在 `running` 的第二种情况：回收器等不到条目的锁，留到下一轮。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -156,9 +165,12 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
 - ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
-- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）已在本分支完成，见上一节；后一半 4c-2b 是 `capabilities.probe` 写回（是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）。4c-3，`AIProvider.healthy`、`last_checked_at`，setAISettings 对替身条目的 422，`status_url` 的整体验收。
+- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）见前面一节（#75）；后一半 4c-2b（`capabilities.probe` 写回：是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）见上一节。4c-3，`AIProvider.healthy`、`last_checked_at`，setAISettings 对替身条目的 422，`status_url` 的整体验收。
 - 持有租约的 worker 写回失败时，同一任务一条运行已 `failed`、另一条仍在途，任务按“已有 `failed` 就记为失败”收尾，不等在途那条；回收器遇到同样的组合则等到宽限期满（ADR-036 第 6 条“回收器同样等待”）。处理器在预留与最后一跳看到 `failed` 也立刻失败（4b-2、4c-1），与写回一致（4c-2a 第 3 轮 R3-01 的取舍）。
 - T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见，4c 做）。
 - 部署模板里 worker 只连 internal 网络并配置了 `TECHVAULT_EGRESS_PROXY`，模型传输却直接连目标地址：发布前核对生产拓扑中 remote 探测的出站路径（4b-2 第 1 轮的跟进意见）。
 - 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径；4c-1 第 3、4、5 轮的跟进意见同此。4c-1 只改了补做检查的那条路径：角色不安全时不再写，原样抛出）。已由跟进小片处理（`review-role.md`）：最后一跳抛出 `RuntimeRoleError` 时，`send` 什么也不再写、原样抛出，运行保持预留，与 worker 中途退出时一样。
 - 探测尝试的租约与调用期限在写出之前都已到时，运行可能记成 `timed_out` 而不是 `lease_lost`（`_by_deadline` 的调用线程、正式适配器的 `deadline.passed()`、替身的期限核对，有的排在 `ready()` 之前或会盖住它）。后果只有运行里的错误码不同：两者都是 `none`、什么都没写出、结算 0，不影响之后任何尝试的判定；处理器对 `timed_out` 返回 `Retry`，但 `jobs` 的写回按数据库时间核对租约，租约在数据库上已过期就写不进去，任务不变，与 `Drop` 一样（4c-1 收口复核之后第 1 次复核 R1C-01，已知边界）。
+- 写回取锁是轮询：条目行一直有新的 `FOR SHARE` 持有者接力（最后一跳不断开始）时，可能每次都拿不到，直到等待上限，然后按锁被占用处理（worker 再写回一次、交给回收器，回收器下一轮再试）。等待有上限，不会无限期持有任务行（4c-2b 收口修复的取舍）。第一次尝试总会发出，它之前的两次往返（读 `lock_timeout`、建保存点）已用完上限时也一样；这一次是 `NOWAIT`，不在数据库里等待，所以至多比上限多一次往返（收口复核之后第 1 次复核的跟进意见）。
+- `PROBE_RUNS`（4c-2a 的 `ends`）取第一条失败运行的错误码，不看 `checked_at`；`DECIDED`（4c-2b）只取 `checked_at` 是固定时刻的运行。两者只有在运行的 `result` 被绕过出口改坏时才会不一致：任务按前者以 `failed` 收尾，写回找不到合格的 `failed` 运行就不写，条目保持原样（4c-2b 审核时发现）。
+- ADR-036 第 7 条放开了“只被运行引用的条目改模型身份、删除”，setAISettings（`_remove_entries` 与改身份的 409）仍按 ADR-030 的旧规则挡住，注释写着要等出口记下每条运行的模型身份。在 4c-3 核对出口已经这样记录后放开（4c-2b 审核时发现）。
