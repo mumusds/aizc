@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
@@ -926,10 +926,10 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """R1-02 (4c-1), the other side: a last hop refused before its last decision (`address_not_allowed`) whose own
-    checks cannot be made in time: another transaction gives the entry another model and holds its row for 2 seconds,
-    the checks' time cut to half a second. The refusal stands: the job fails `address_not_allowed`. Checks that went
-    past their time would see the other model once it commits (`provider_changed`, R2-04); a check out of time taken
-    for a refusal would retry the job (`timed_out`)."""
+    checks cannot be made in time: another transaction gives the entry another model and holds its row until the
+    attempt has ended (10 seconds at most), the checks' time cut to half a second. The attempt ends within a few
+    seconds, the row still held (R4-03: checks that waited for it would end only once it is let go), and the refusal
+    stands: the job fails `address_not_allowed`; a check out of time taken for a refusal would retry it."""
     url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
     config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
                                         model_name="g"))  # fmt: skip
@@ -938,14 +938,14 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
     provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
     job = queued(engine, live_db, account, provider, cents=0)
     monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
-    held = threading.Event()
+    held, release = threading.Event(), threading.Event()
 
     def holding() -> None:
         with live_db.admin() as holder:
             holder.execute("BEGIN")
             holder.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
             held.set()
-            time.sleep(2)
+            release.wait(10)
             holder.execute("COMMIT")
 
     holder = threading.Thread(target=holding)
@@ -956,11 +956,57 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
 
     between(monkeypatch, hold)
     try:
+        started = time.monotonic()
         run_once(engine, config, account, None)
+        took, still_held = time.monotonic() - started, holder.is_alive()
     finally:
+        release.set()
         holder.join(10)
+    assert still_held and took < 5
     assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
     assert outcomes(live_db, job) == [("failed", "failed")]
+
+
+def test_what_checks_after_all_find_in_time_counts_however_long_the_connection_takes_to_let_go(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-02 (4c-1): the probe's own checks, after a last hop refused before its last decision, find at once that the
+    lease is gone; ending their transaction then takes past their time (0.6 seconds, the time cut to half a second).
+    What they found in time counts: the run is recorded `lease_lost`, `none`, not as the refusal (`failed`)."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+    armed: list[int] = []  # the thread whose next transaction end is slow, once
+
+    def slow_end(*args: Any) -> None:
+        if armed and armed[0] == threading.get_ident():
+            armed.clear()
+            time.sleep(0.6)
+
+    def lose_the_lease() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s", (job,))
+        armed.append(threading.get_ident())
+
+    between(monkeypatch, lose_the_lease)
+    event.listen(engine, "commit", slow_end)
+    event.listen(engine, "rollback", slow_end)
+    try:
+        run_once(engine, config, account, None)
+    finally:
+        event.remove(engine, "commit", slow_end)
+        event.remove(engine, "rollback", slow_end)
+    assert armed == []  # the slow end happened
+    assert outcomes(live_db, job) == [("failed", "none")]
+    with live_db.admin() as su:
+        error = su.execute("SELECT result->>'error' FROM ai_runs WHERE job_id = %s", (job,)).fetchone()
+    assert error == ("lease_lost",)
 
 
 @pytest.mark.parametrize(

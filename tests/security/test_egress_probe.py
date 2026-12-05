@@ -1209,3 +1209,40 @@ def test_a_lease_that_runs_out_while_the_last_hop_waits_for_the_entry_is_lease_l
     assert outcome == ["lease_lost"] and fake.calls == []
     assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
     assert settled_at(live_db, job) == [Decimal(0)]
+
+
+@pytest.mark.parametrize(("slow", "sent"), [(1.5, False), (0.0, True)], ids=["runs out", "holds"])
+def test_a_lease_that_runs_out_before_the_request_is_written_sends_nothing(
+    slow: float, sent: bool, later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01 (4c-1): by the last hop, the lease has a second left on the database's clock (moved so); every check
+    passes, then giving the headers takes `slow` seconds. Past the lease by then: `lease_lost`, nothing sent, the run
+    settled at 0. Within it: sent."""
+    account, entry, job = remote
+    between(
+        monkeypatch,
+        admin(
+            live_db,
+            "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() - interval '1 second'"
+            " FROM jobs WHERE id = %s",
+            job.id,
+        ),
+    )
+    credentials = egress._credentials
+
+    def given(*args: Any) -> Any:
+        time.sleep(slow)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", given)
+    fake = Fake()
+    if sent:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+        assert fake.calls == [(entry, "probe")]
+        return
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]

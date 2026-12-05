@@ -151,6 +151,11 @@ PROBE_JOB_FOR_SHARE = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job
 PROBE_JOB_FOR_SETTLING = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR NO KEY UPDATE"
 PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_expires_at > clock_timestamp()
                  FROM jobs WHERE workspace_id = :ws AND id = :job"""
+# The same, as the seconds the lease has left (none when it is not this attempt's): the last hop starts writing only
+# within them, on its own clock (R4-01).
+PROBE_LEASE_LEFT = """SELECT CASE WHEN state = 'running' AND lease_token = :token
+                                  THEN EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp()) END
+                      FROM jobs WHERE workspace_id = :ws AND id = :job"""
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
 # at its actual cost, else its reservation: a run whose result is not known counts at what it reserved; each at most
 # :most, more than a probe may be allowed, so no sum overflows), and whether one is still in flight: not ended, and
@@ -722,12 +727,17 @@ def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
     conn.execute(text(MARK_UNREADABLE), {"ws": call.workspace_id, "id": call.provider_config_id, "seen": seen})
 
 
-def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> None:
-    """The attempt's lease, on the database's time now, in a statement of its own: `lease_lost` when gone."""
+def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> float:
+    """The attempt's lease, on the database's time now, in a statement of its own: `lease_lost` when gone. Returns
+    when it runs out on this process's clock (time.monotonic()), counted from before the statement was sent, so no
+    later than it does on the database's."""
     _bound(conn, end)
     held = {"ws": call.workspace_id, "job": probe.job_id, "token": probe.lease_token}
-    if conn.execute(text(PROBE_LEASE), held).scalar_one_or_none() is not True:
+    asked = time.monotonic()
+    left = conn.execute(text(PROBE_LEASE_LEFT), held).scalar_one_or_none()
+    if left is None or left <= 0:
         raise outbound.Refused("lease_lost")
+    return asked + float(left)
 
 
 def _probe_checks(conn: Connection, call: Call, probe: Probe, end: float) -> tuple[Any, Any]:
@@ -805,8 +815,9 @@ def _decided_again(
                         day = conn.execute(text(TODAY), today).one()
                     else:
                         day = conn.execute(text(RUN_TODAY), {"ws": call.workspace_id, "run": run.run_id}).one()
+                lease_end = None  # a probe's: when its lease runs out, on this process's clock
                 if probe is not None:  # and once more after every wait above: time went on meanwhile (R1-01)
-                    _lease_held(conn, call, probe, end)
+                    lease_end = _lease_held(conn, call, probe, end)
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
@@ -830,7 +841,12 @@ def _decided_again(
                     reason = _still_affordable(run, entry, settings, day)
             if reason is not None:
                 raise outbound.Refused(reason)
-            yield _credentials(master, call, entry)  # the request is written here, under the locks
+            headers = _credentials(master, call, entry)
+            # The job's row, held, keeps any other worker from the job, and its lease from being renewed: a lease that
+            # runs out by now is not written with (R4-01); what remains is handing the headers to the writer.
+            if lease_end is not None and time.monotonic() >= lease_end:
+                raise outbound.Refused("lease_lost")
+            yield headers  # the request is written here, under the locks
 
     return deciding
 
@@ -990,20 +1006,22 @@ def _checked_after_all(engine: Engine, call: Call, probe: Probe) -> outbound.Ref
     included once the time is past (the last of them is worked out after its statement, R3-02): the refusal stands.
     Any other error of theirs is raised."""
     end = time.monotonic() + CHECKED_AFTER_ALL
+    found = None
     try:
         with engine.begin() as conn:
             conn.execute(text(READ_COMMITTED))
             set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
-            _probe_checks(conn, call, probe, end)
-    except outbound.Refused as found:
-        return found if time.monotonic() < end else None
+            try:
+                _probe_checks(conn, call, probe, end)
+            except outbound.Refused as refused:  # in time or not as it is found, not once the connection is let go
+                found = refused if time.monotonic() < end else None  # (R4-02)
     except (_OutOfTime, PoolTimeout):
         return None
     except DBAPIError as exc:
         if not _timed_out(exc):
             raise
         return None
-    return None
+    return found
 
 
 def send(
