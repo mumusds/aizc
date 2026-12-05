@@ -1671,7 +1671,13 @@ test('a resend refused for its token waits no longer than the next wait when the
   mock.timers.setTime(Date.UTC(2026, 11, 4)); // a day back
   await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
   await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
-  await act(async () => mock.timers.tick(5999));
+  await act(async () => mock.timers.tick(5000));
+  await flush();
+  assert.equal(asked.length, 4);
+  // Left and opened again: what is left of the 6000 ms set then, not the whole of it again.
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(999));
   await flush();
   assert.equal(asked.length, 4);
   await act(async () => mock.timers.tick(1));

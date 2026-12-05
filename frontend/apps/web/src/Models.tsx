@@ -338,8 +338,11 @@ export function Models() {
       else if (kept?.refused && kept.refused.token === token) {
         // A resend refused for this very token: tried again when its wait is over, not at once. The mark stays until
         // that try starts, so an opening again before then (a remount, the section left and back) waits as well. A
-        // clock set back waits no longer than the wait after that try.
-        const remaining = Math.min(Math.max(kept.refused.at - Date.now(), 0), kept.refused.wait);
+        // clock set back waits no longer than the wait after that try; the time so set is kept, so an opening again
+        // waits only for what is left of it.
+        const now = Date.now();
+        const remaining = Math.min(Math.max(kept.refused.at - now, 0), kept.refused.wait);
+        keepSave({ ...kept, refused: { ...kept.refused, at: now + remaining } });
         retry.current.wait = kept.refused.wait;
         retry.current.timer = setTimeout(settle, remaining);
         setDoubt(true);
