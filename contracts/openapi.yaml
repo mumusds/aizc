@@ -8870,6 +8870,36 @@ components:
         daily_spent_unknown:
           type: boolean
           description: 当日已花里有没有按预留计入的未知费用（ADR-036）。只读。
+        host_models:
+          type: array
+          items:
+            type: object
+            properties:
+              base_url:
+                type: string
+                minLength: 1
+                maxLength: 2000
+              provider_type:
+                type: string
+                minLength: 1
+                maxLength: 50
+              role:
+                type: string
+                enum:
+                - generation
+                - embedding
+                - rerank
+              model_name:
+                type: string
+                minLength: 1
+                maxLength: 200
+            required:
+            - base_url
+            - provider_type
+            - role
+            - model_name
+            additionalProperties: false
+          description: 实例部署的本机模型（app_config.json 的 host_models），按配置里的顺序；没有时为空数组。工作区只能从中选用 location=host 的条目（ADR-028 第 5 条），四项与其中一条完全一致才能写入；与其中任何一条都不一致的已存 host 条目，就是实例撤下的条目（ADR-030 第 2 条）。地址都是不带用户信息、查询与片段的 http(s) 地址（实例配置拒绝别的写法），原样给出。只读（ADR-042）。
       required:
       - enabled
       - remote_content_policy
@@ -8880,6 +8910,7 @@ components:
       - providers
       - daily_spent
       - daily_spent_unknown
+      - host_models
       additionalProperties: false
     AISettingsWrite:
       type: object

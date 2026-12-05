@@ -1333,3 +1333,158 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **测试。** db 档验证新脚本；T029 第 4 片第 2 子片的用例在关闭顺序扫描时看探测汇总的执行计划使用这个索引，随那个 PR 审核，不在本合同的验证范围内。
 
 **影响的文件。** `database/001_initial.sql`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、文案键。
+
+## ADR-042｜T029 第 5 片：模型设置页的界面、实例的本机模型清单与模型页的文案键｜接受
+
+**背景。** ADR-036 第 12 条要 T029 在实现模型设置页之前另写 ADR，定下探测的确认对话框、价格的填写、撤下条目与替身条目的标示、模型页的文案键；ADR-030 第 2 条把“设置页怎么标出撤下的条目、提示先停用”交给 T029，由它补进设计原型。原型（`design/web/app2.js` 的 `models()`）有条目表、添加云端模型的对话框、路由与每日预算、内网连接器四块，对照合同还缺：
+
+1. 价格：没有填写的地方。ADR-036 第 3 条要在填价格的地方说明费用上限的前提。
+2. 探测：“测试”一点就发，没有让使用者看到并确认 `max_cost`，也没有 `provider_version` 与 `Idempotency-Key`。
+3. 撤下的条目：撤下指已存的 host 条目与实例 `host_models` 里任何一条都不完全一致。接口从不把 `host_models` 给工作区，所以界面认不出撤下的条目。新工作区也没有任何条目，无从“选用”本机模型（ADR-028 第 5 条：host 条目只能从实例配置里选用）。原型里的本机条目是演示数据直接给的。
+4. 工作区的 `enabled`（AI 生成的总开关）出厂为 false，原型里没有打开它的地方。它关着时不发生成调用（docs/12 第 4 节），生成条目的探测也是 422（ADR-036 第 6 条）。
+5. 模型页的句子，除了位置的三个名称与连接器的几句，都不在 `contracts/i18n` 里（D19）。
+
+**决定。**
+
+1. **实例的本机模型清单。** `AISettings`（getAISettings 与 setAISettings 的响应）增加只读、必有的 `host_models`：实例 `app_config.json` 的 `host_models`，每条有 `base_url`、`provider_type`、`role`、`model_name`，按配置里的顺序，没有时为空数组。
+   - 实例配置只收不带用户信息、查询与片段的 http(s) 地址，所以地址原样给出，与 getAISettings 显示已选用的 host 条目一样。
+   - `AISettingsWrite` 没有这个字段，多出的键照旧 422。
+   - 界面据此列出还能添加的本机模型（还没有对应条目的），并认出撤下的条目：已存 host 条目的四项与清单里任何一条都不一致。
+   - 本 PR 带上最小实现（读设置时附上实例配置），写入规则不变。
+2. **模型分区的范围。** T029 做设置“模型”分区（`/settings/models`）里的两块：
+   - “模型”：条目表；
+   - “路由”：AI 生成开关、两个生成槽位、密文、每日预算。
+
+   不在 T029 的：
+   - “内网连接器”一块（建连接器、一次性令牌、在线状态、轮换、吊销）归 T052（M3）。在那之前，connector 条目只在条目表里列出，不能测试。
+   - 隐私分区（按类型的默认、外发总开关 `remote_content_policy`）。
+   - 嵌入与重排槽位不在本页设置，保存时原样带回。原型的页脚说明它们固定在本机。
+3. **条目表。** 列是名称、位置、用途、模型、状态、操作，与原型相同。
+   - **状态**只显示一个胶囊，依次看：
+     - 撤下的：“已撤下”；
+     - 停用的：“已停用”；
+     - 其余按 `healthy`：true 为“正常”，false 为“不可用”，null 为“未测试”。
+
+     `last_checked_at` 不为 null 时，胶囊下面一行写“检查于 {相对时间}”。
+   - **替身条目**（`provider_type` 为 `fake`）在名称后标“替身”，悬停说明“测试用的替身模型，不连接任何地方”。替身只由测试注册（ADR-036 第 10 条），生产里看到它，说明数据绕过了接口。
+   - **价格**：remote 条目在模型名下面一行显示“输入 {input} · 输出 {output} / 百万词元”，按界面语言格式化为美元；任一项为 null 时显示“价格未填”。
+   - **撤下的条目还启用着**：
+     - 表上方逐条提示“实例已撤下本机模型 {name}。先停用它，才能保存别的设置。”。
+     - 它启用着时，setAISettings 拒绝任何保存（ADR-030 第 2 条）。所以本页的保存，除了停用或删除它，界面都先挡下，提示 `settings.models.retired_first`，不发请求。
+     - 撤下的条目不能启用，提示 `settings.models.retired_on`。
+   - **操作**：
+     - 启停开关：全部条目都有。
+     - “测试”：connector 条目没有。
+     - “编辑”：只有 remote 条目有。
+     - “删除”：remote 条目与撤下的条目有。删除不确认，提示“已删除”，同一次保存清掉指向它的槽位（原型如此）。
+   - **满 20 个条目**（`providers` 的上限）时，两个添加按钮停用，表上方提示 `settings.models.full`。
+4. **添加与编辑。**
+   - **添加云端模型**：
+     - 字段：名称、接口地址（必须以 `https://` 开头，原型如此）、模型名、API key（可空）、输入价格、输出价格。
+     - 写成 `location` remote、`role` generation、`provider_type` `openai_compatible`，启用。
+     - 价格可以留空（null，不知道），否则是 0 到 10,000、至多四位小数的金额，单位美元每一百万个词元。界面只发送这样的十进制字面量，不用指数，与 ADR-030 第 1 条的预算同一个办法。
+     - 价格下面的说明（`settings.models.price_note`）就是 ADR-036 第 3 条要求的前提：价格按使用者填的算；服务商收得更高，或附加了更多词元时，实际费用超出上限，照样记账；不填价格，设了预算时不调用，也不能测试。
+   - **编辑**：只对 remote 条目，字段同上。
+     - 密钥框留空表示保留已存的密钥（`api_key` 不写）。
+     - 改了地址而不填新密钥，已存的密钥按 ADR-036 第 2 条作废，框下有说明。
+     - 有已存密钥时，另有一个“删除已存的密钥”勾选框，勾上发 `api_key` 空串。
+   - **添加本机模型**：只在清单里还有没对应条目的模型时出现。选一个（显示为“用途 · 模型名”），名称可以不填（用模型名），四项照抄清单，启用。
+   - 被嵌入档案引用的条目，删除或改模型身份得到 409 `provider_in_use`，界面提示 `settings.models.in_use`。
+5. **测试（探测）。**
+   - **按钮停用**：不能测试的条目，“测试”按钮停用，悬停说明原因。依次看：
+     1. 撤下的；
+     2. 停用的；
+     3. 生成条目，而 `enabled` 为 false；
+     4. remote 条目，价格不全。
+   - **remote 条目的确认框**“测试 {name}”：
+     - 列出模型名、接口地址、价格；
+     - 金额框“这次最多花（美元）”默认 0.01，可以改成 0 到 1、至多两位小数（ADR-036 第 6 条的范围），说明见 `settings.models.probe.note`；
+     - 取消就什么也不发；
+     - 确认时，`max_cost` 就是框里显示的金额，同样只发十进制字面量；`provider_version` 取打开确认框时条目的 `version`；每次确认生成一个新的 `Idempotency-Key`（随机 UUID）。
+   - **host 条目**不计费：它的尝试预留为 0，不核对授权余额。所以不弹确认框，直接以 `max_cost` 0 请求。
+   - **202 之后**：
+     - 提示“正在测试 {name}……”；
+     - 按收据的 `status_url` 轮询 `getJob`：前十秒每秒一次，之后每五秒一次，到 `succeeded`、`failed` 或 `cancelled` 为止，然后重读设置；
+     - 成功提示“{name}：可用”；失败按 `error_code` 提示：`max_cost_exhausted`、`budget_exhausted`、`provider_changed` 各有一句，其余是“{name}：不可用”；
+     - 离开页面就停止轮询，结果在下次读设置时由 `healthy` 与 `last_checked_at` 显示。
+   - **错误**：
+     - 409 `provider_changed`：重读设置，提示“这个模型刚被改过，请重新确认。”，用新的条目重新打开确认框。
+     - 422 `body.max_cost`：留在确认框里，提示 `settings.models.probe.short`。
+     - 422 `body.provider_id`：提示 `settings.models.probe.refused`。
+     - 429、503 与连不上服务器：提示 `settings.models.probe.not_sent`。
+6. **路由。**
+   - **AI 生成开关**：第一行“使用 AI 生成”对应 `enabled`。说明见 `settings.models.ai_note`：关闭后不发生成调用，已入队的也不发，本机的嵌入与重排照常（docs/12）。
+   - **两个生成槽位**：
+     - “允许云端的内容”对应 `routing.generation_public`，选项是启用的、没撤下的生成条目；
+     - “仅内网的内容”对应 `routing.generation_private`，只列其中 host 与 connector 的。
+
+     选项写作“位置 · 名称”。当前指向的条目即使停用或撤下，也列出来保持原样。改了就保存，提示“路由已更新”。
+   - **密文**一行只是说明：不使用任何模型。
+   - **每日预算**：
+     - 说明行是“{已花} / {预算}”，预算为 null 时显示“未设置”，金额按界面语言格式化为美元、两位小数；
+     - `daily_spent_unknown` 为 true 时，加一行 `settings.models.spent_unknown`；
+     - 预算不为 null 且已花不少于预算时，再加一行“今天的预算已用完，云端模型在 {time} 之后再调用。”。time 是下一个 UTC 零点的本地时刻（ADR-036 第 5 条按 UTC 归日）；
+     - “修改”打开原型的预算对话框，校验按 ADR-030 第 1 条。
+7. **保存。**
+   - 本页的每次改动都是一次完整的 setAISettings：从最近一次读到的设置构造请求，只改这一处。条目按读到的样子原样带回：`id`、写入字段与价格；`api_key` 不写，保留已存的密钥。响应就是新的设置。
+   - 只读字段不发送：`daily_spent`、`daily_spent_unknown`、`host_models`，条目的 `api_key_configured`、`healthy`、`last_checked_at`、`version`。
+   - 保存失败（422 指向某一条，或网络错误）时，提示上面对应的专门句子，没有专门句子的提示 `settings.not_saved`；界面恢复到最近一次读到的设置。
+   - 两个会话同时改，后保存的整体覆盖先保存的，与其他设置一样。
+8. **原型。**
+   - `design/web/app2.js` 按上面补齐。
+   - `design/seed.js` 的演示数据加上实例清单、一条撤下的本机条目、云端条目的价格与检查时间、AI 生成开关。
+   - `design/app.css` 加一条样式 `.table td small`，给表格单元格里的第二行，用已有的令牌。
+   - `design/screenshots/*/w18-settings.png` 按 1440×1100 重拍。
+   - `contracts/i18n/prototype-strings.json` 重新生成。
+   - 原型按 2,000 个输入词元估一次测试的上限，只为演示“金额不够”的提示。真实的上限由服务端按 ADR-036 第 3 条算。
+9. **文案键。** 两份目录各加 89 个键：`settings.section.models` 放在 `settings.section.prefs` 之后，88 个 `settings.models.*` 放在 `settings.models.offline_note` 之后。
+   - 65 个与原型原句逐字相同。
+   - 15 个是原型里拼出来的句子：把插值换成占位符（`{name}`、`{input}`、`{output}`、`{time}`、`{where}`、`{role}`、`{model}`、`{spent}`、`{budget}`），或是原型数组里的用途名，以及不经翻译函数的“API key”。
+   - 8 个是接上真实接口才有的新句子：
+     - `settings.models.in_use`：这个模型被嵌入档案引用，不能删除，也不能改成别的模型。可以停用它，或另加一个。
+     - `settings.models.probe.changed`：这个模型刚被改过，请重新确认。
+     - `settings.models.probe.down`：{name}：不可用
+     - `settings.models.probe.max_cost_exhausted`：{name}：没测完，这次的金额用完了
+     - `settings.models.probe.budget_exhausted`：{name}：没测完，今天的预算用完了
+     - `settings.models.probe.provider_changed`：{name}：测试时模型被改过，结果作废
+     - `settings.models.probe.refused`：这个模型现在不能测试。
+     - `settings.models.probe.not_sent`：没有发出，请稍后再试。
+
+   复用已有的键：位置名用 `settings.models.host`、`.remote`、`.connector`；保存失败用 `settings.not_saved`；取消与保存用 `common.cancel`、`common.save`。
+
+**代价。**
+- 实例部署的全部本机模型地址（内网地址），对每个工作区里有 `settings:admin` 的使用者可见，不只是已选用的；已选用的条目原来就显示地址。
+- 界面在发送前挡下“撤下的条目还启用着”的保存，与服务端规则重复。规则以服务端为准，界面只为少一次 422。
+- 确认框的金额默认 0.01 美元。单价高的模型，一次测试的上限可能超过它，要使用者自己调高；服务端 422 时界面会提示。
+- 两份目录各多 89 个键。
+
+**迁移方式。** 不涉及数据。
+
+**测试。**
+- `validation/test_prototype.py` 加两个用例：
+  - 模型分区：
+    - 坏价格提示错误；新云端条目记下价格、显示“价格未填”，价格不全时“测试”停用；
+    - 确认框显示 0.01，取消什么也不发；金额为 0（不够一次的上限）、1.01（超出范围）、0.005（三位小数）都提示错误；提交的就是显示的金额；
+    - 本机条目不弹框，以 0 发出；
+    - 撤下的条目标出来，不能测试、不能启用，也不在“仅内网的内容”的选项里；还启用着时挡住预算与开关的保存，停用就放开；
+    - 替身标出来；关掉 AI 生成后生成条目不能测试，嵌入条目照常；
+    - 本机模型只能从清单里还没加的选；满 20 个条目时添加停用；
+    - 预算用完与费用未知各有一行。
+  - 编辑云端条目：只改名称时密钥与测试结果都保留；留空保留密钥；改地址作废密钥；勾选删除密钥；改了价格或地址，测试结果不再显示。
+- 已有原型用例照常：路由渲染、没有死控件、逐个点控件、预算对话框。
+- `validation/test_contracts.py`：OpenAPI 的 yaml 与 json 一致；目录检查（两份键与顺序一致、键名合乎规则、值不为空、占位符一致、英文里没有中文）。
+- `tests/security/test_ai_settings_api.py`：getAISettings 与 setAISettings 按配置的顺序给出 `host_models`，没有时为空数组；已有的整份比对加上这个字段。
+- 界面由 T029 第 5 片的前端测试与端到端测试对照原型验收，随那个 PR 审核，不在本合同的验证范围内。R029 的验收在端到端测试里用替身完成：
+  - 确认框显示的 `max_cost` 等于请求里的；
+  - 取消时没有 `ai_probe` 任务入队；
+  - 替身完成探测，从 `status_url` 读到完成状态。
+
+  端到端测试用测试代码起的服务注册替身，生产入口照旧不注册（ADR-036 第 10 条）。
+
+**影响的文件。**
+- 合同：`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`contracts/i18n/prototype-strings.json`（生成）。
+- 原型：`design/web/app2.js`、`design/seed.js`、`design/app.css`、`design/screenshots/light/w18-settings.png`、`design/screenshots/dark/w18-settings.png`。
+- 最小实现：`backend/app/api/ai_settings.py`、`backend/app/api/schemas.py`、`tests/security/test_ai_settings_api.py`。
+- 其他：`validation/test_prototype.py`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+`AISettings` 增加一个只读字段；不新增接口、表、列、命令、类型、枚举值。

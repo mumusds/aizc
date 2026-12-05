@@ -1,6 +1,6 @@
 {
  "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
- "count": 937,
+ "count": 973,
  "strings": [
   {
    "zh": "${E().queue.length} 项排队",
@@ -80,15 +80,8 @@
    ]
   },
   {
-   "zh": "${p.name}：可用（演示环境不会真的调用模型）",
-   "en": "${p.name}: reachable (this demo does not really call it)",
-   "in": [
-    "web/app2.js"
-   ]
-  },
-  {
-   "zh": "${p.name}：连接器不在线",
-   "en": "${p.name}: its connector is offline",
+   "zh": "${p.name}：可用",
+   "en": "${p.name}: reachable",
    "in": [
     "web/app2.js"
    ]
@@ -356,6 +349,13 @@
    ]
   },
   {
+   "zh": "不填就用模型名",
+   "en": "The model name if left empty",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "不支持",
    "en": "Unsupported",
    "in": [
@@ -546,6 +546,13 @@
    ]
   },
   {
+   "zh": "今天的预算已用完，云端模型在 ${U.hm(new Date().setUTCHours(24, 0, 0, 0))} 之后再调用。",
+   "en": "Today’s budget is spent; cloud models are called again after ${U.hm(new Date().setUTCHours(24, 0, 0, 0))}.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "今日云端模型用量",
    "en": "Cloud tokens today",
    "in": [
@@ -599,6 +606,27 @@
    "en": "Token scopes",
    "in": [
     "extension/app.js"
+   ]
+  },
+  {
+   "zh": "价格",
+   "en": "Prices",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "价格填 0 到 10,000 之间的数，至多四位小数；不知道就留空",
+   "en": "Enter a price from 0 to 10,000 with at most four decimals, or leave it empty",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "价格未填",
+   "en": "No price yet",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -669,6 +697,13 @@
    "en": "Nothing you have saved supports an answer",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "使用 AI 生成",
+   "en": "Use AI generation",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -914,6 +949,20 @@
    ]
   },
   {
+   "zh": "先填价格才能测试",
+   "en": "Enter its prices to test it",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "先打开“使用 AI 生成”",
+   "en": "Turn on “Use AI generation” first",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "先连接你的知藏",
    "en": "Connect your Zhicang first",
    "in": [
@@ -1068,6 +1117,13 @@
    "in": [
     "core.js",
     "extension/app.js"
+   ]
+  },
+  {
+   "zh": "关闭后不再生成简介、标签与回答，已排队的也不发；本机的嵌入与重排照常",
+   "en": "When off, no summaries, tags or answers are generated, queued ones included; embedding and reranking on this server go on",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -1317,6 +1373,13 @@
    "en": "This cannot be undone.",
    "in": [
     "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "删除已存的密钥",
+   "en": "Delete the stored key",
+   "in": [
     "web/app2.js"
    ]
   },
@@ -1824,10 +1887,24 @@
    ]
   },
   {
+   "zh": "含费用未知、按上限计入的调用。",
+   "en": "Includes calls of unknown cost, counted at their cap.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "启用",
    "en": "Enable",
    "in": [
     "admin/app.js"
+   ]
+  },
+  {
+   "zh": "启用后才能测试",
+   "en": "Switch it on to test it",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -2045,6 +2122,13 @@
   {
    "zh": "域名是",
    "en": "Site is",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "填 0 到 1 之间的金额，至多两位小数",
+   "en": "Enter an amount from 0 to 1 with at most two decimals",
    "in": [
     "web/app2.js"
    ]
@@ -2305,6 +2389,13 @@
    "en": "Done",
    "in": [
     "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "实例已撤下本机模型 ${esc(p.name)}。先停用它，才能保存别的设置。",
+   "en": "This server no longer runs ${esc(p.name)}. Switch it off before saving anything else.",
+   "in": [
     "web/app2.js"
    ]
   },
@@ -2748,6 +2839,27 @@
    "en": "Restored",
    "in": [
     "web/app.js",
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已撤下",
+   "en": "Retired",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已撤下的本机模型不能启用",
+   "en": "A retired model on this server cannot be switched on",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "已撤下的本机模型不能测试",
+   "en": "A retired model cannot be tested",
+   "in": [
     "web/app2.js"
    ]
   },
@@ -3357,6 +3469,13 @@
    ]
   },
   {
+   "zh": "按你填的价格算每次调用的费用上限。服务商实际收得更高，或在你的文字之外附加了更多词元时，实际费用会超出上限，照样计入当日已花。不填价格，设了每日预算时不会调用它，也不能测试它。",
+   "en": "Each call’s cost cap comes from the prices you enter. If the provider charges more, or adds more tokens around your text, the actual cost can exceed the cap and still counts toward the day’s spend. Without prices it is not called while a daily budget is set, and it cannot be tested.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "按动作或操作者查找，如 vault.",
    "en": "Find by action or actor, e.g. vault.",
    "in": [
@@ -3424,6 +3543,13 @@
    "en": "Things you plan to read next: just “unread” and “read”. Type /later and a link to add one; to be reminded at a time, use /remind.",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "接口地址",
+   "en": "Endpoint",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -4049,6 +4175,20 @@
    ]
   },
   {
+   "zh": "替身",
+   "en": "Fake",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "最多 20 个模型条目。删掉或改掉不用的，再加新的。",
+   "en": "Up to 20 models. Delete or change one you no longer use to add another.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "最新",
    "en": "Newest",
    "in": [
@@ -4139,6 +4279,13 @@
    "en": "none",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "未测试",
+   "en": "Not tested",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -4256,6 +4403,13 @@
   },
   {
    "zh": "本机模型",
+   "en": "Model on this server",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "本机模型",
    "en": "Models on this server",
    "in": [
     "admin/app.js"
@@ -4362,6 +4516,13 @@
   {
    "zh": "标题或链接包含",
    "en": "Title or link contains",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "检查于 ${U.ago(p.checked)}",
+   "en": "Checked ${U.ago(p.checked)}",
    "in": [
     "web/app2.js"
    ]
@@ -4551,6 +4712,13 @@
    ]
   },
   {
+   "zh": "没有保存：先停用已撤下的本机模型 ${b.name}",
+   "en": "Not saved: switch off the retired model ${b.name} first",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "没有匹配的命令，回车将按普通文字处理。",
    "en": "No matching command. Press Enter to treat this as plain text.",
    "in": [
@@ -4726,10 +4894,31 @@
    ]
   },
   {
+   "zh": "测试 ${p.name}",
+   "en": "Test ${p.name}",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "测试发一条很短的请求。连同重试一共不超过这个金额；不够一次请求的上限就不发。",
+   "en": "The test sends one very short request. With retries it spends no more than this; if that does not cover one request’s cap, nothing is sent.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "测试机",
    "en": "test box",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "测试用的替身模型，不连接任何地方。",
+   "en": "A stand-in model for tests; it connects nowhere.",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -4770,6 +4959,13 @@
   {
    "zh": "添加云端模型",
    "en": "Add a cloud model",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "添加本机模型",
+   "en": "Add a model on this server",
    "in": [
     "web/app2.js"
    ]
@@ -5103,6 +5299,13 @@
   {
    "zh": "界面语言",
    "en": "Language",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "留空保留已存的密钥；改了地址而不填新密钥时，已存的密钥作废。",
+   "en": "Leave it empty to keep the stored key; a new address without a new key drops it.",
    "in": [
     "web/app2.js"
    ]
@@ -5526,6 +5729,20 @@
    ]
   },
   {
+   "zh": "编辑",
+   "en": "Edit",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "编辑云端模型",
+   "en": "Edit a cloud model",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "网址",
    "en": "Link",
    "in": [
@@ -5887,8 +6104,29 @@
    ]
   },
   {
+   "zh": "输入 $${p.inPrice} · 输出 $${p.outPrice} / 百万词元",
+   "en": "In $${p.inPrice} · out $${p.outPrice} per million tokens",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "输入 /加密 加上要保存的内容。",
    "en": "Type /encrypt followed by what to keep.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "输入价格（美元 / 百万词元）",
+   "en": "Input price (US$ per million tokens)",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "输出价格（美元 / 百万词元）",
+   "en": "Output price (US$ per million tokens)",
    "in": [
     "web/app2.js"
    ]
@@ -6125,6 +6363,13 @@
    ]
   },
   {
+   "zh": "这个金额不够一次测试，调高一些。",
+   "en": "That does not cover one test. Raise it.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "这个页面需要登录才能读取。你的输入已保留，可以用浏览器扩展收藏",
    "en": "This page needs sign-in. Your input was kept; save it with the browser extension",
    "in": [
@@ -6150,6 +6395,13 @@
    "en": "This item has no source link.",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "这次最多花（美元）",
+   "en": "Spend at most (US$)",
+   "in": [
+    "web/app2.js"
    ]
   },
   {

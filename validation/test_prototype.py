@@ -539,6 +539,121 @@ def test_the_daily_budget_takes_an_amount_with_at_most_two_decimals(app):
     assert pg.input_value('.dialog [name="v"]') == ''
 
 
+def test_model_entries_prices_probes_and_retired_models(app):
+    """ADR-042：模型分区。云端条目填价格；测试先确认这一次最多花多少，取消就什么也不发，提交的就是显示的金额；本机条目
+    不计费，直接测试；实例撤下的本机模型标出来、不能启用、不能测试，还启用着时挡住本页别的保存，停用就好；替身条目标出来；
+    本机模型从实例的清单里选；“使用 AI 生成”关着时生成条目不能测试；最多 20 个条目。"""
+    pg = app.open('web', '/settings/models')
+    pg.click('[data-act="prov.add"]')
+    pg.fill('.dialog [name=name]', '另一个云端')
+    pg.fill('.dialog [name=url]', 'https://api.example.org/v1')
+    pg.fill('.dialog [name=model]', 'example-small')
+    for bad in ('0.12345', '10000.01', '-1', '1e3'):
+        pg.fill('.dialog [name=inp]', bad)
+        pg.click('.dialog [data-dialog="ok"]')
+        assert pg.locator('.dialog__err').inner_text().strip(), bad
+    pg.fill('.dialog [name=inp]', '0.1234')
+    pg.click('.dialog [data-dialog="ok"]')
+    new = next(p for p in app.web()['providers'] if p['name'] == '另一个云端')
+    assert (new['inPrice'], new['outPrice'], new['ok']) == (0.1234, None, None)
+    assert '价格未填' in pg.locator('tr', has_text='另一个云端').inner_text()
+    unpriced = pg.locator(f'[data-act="prov.test"][data-id="{new["id"]}"]')
+    assert unpriced.is_disabled() and unpriced.get_attribute('title')
+
+    test = pg.locator('[data-act="prov.test"][data-id="p3"]')
+    test.click()
+    assert pg.input_value('.dialog [name=max]') == '0.01' and 'example-large' in pg.inner_text('.dialog')
+    pg.click('.dialog [data-dialog=""]')
+    assert not app.web().get('probes')  # 取消：什么也没发
+    test.click()
+    for bad in ('0', '1.01', '0.005'):
+        pg.fill('.dialog [name=max]', bad)
+        pg.click('.dialog [data-dialog="ok"]')
+        assert pg.locator('.dialog__err').inner_text().strip(), bad
+    pg.fill('.dialog [name=max]', '0.05')
+    pg.click('.dialog [data-dialog="ok"]')
+    assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.05)]
+    pg.wait_for_timeout(900)
+    assert '检查于' in pg.locator('tr', has_text='云端模型').inner_text()
+    pg.locator('[data-act="prov.test"][data-id="p1"]').click()
+    assert not pg.locator('.dialog').count()
+    assert app.web()['probes'][-1]['provider'] == 'p1' and app.web()['probes'][-1]['max_cost'] == 0
+
+    old = pg.locator('tr', has_text='旧的本机生成')
+    assert '已撤下' in old.inner_text() and old.locator('[data-act="prov.test"]').is_disabled()
+    old.locator('[data-act="prov.toggle"]').click()
+    assert next(p for p in app.web()['providers'] if p['id'] == 'p5')['enabled'] is False
+    assert '旧的本机生成' not in pg.locator('select[data-k="private"]').inner_text()
+
+    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
+      s.providers.find((p) => p.id === 'p5').enabled = true;
+      s.providers.push({ id: 'pf', name: '计数替身', location: 'remote', role: 'generation', model: 'fake-count', url: '', type: 'fake', enabled: true, ok: null, inPrice: 1, outPrice: 1 });
+      localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
+    pg.reload()
+    pg.wait_for_function('window.ZC_READY === true')
+    assert '先停用它' in pg.inner_text('.page')
+    assert '替身' in pg.locator('tr', has_text='计数替身').inner_text()
+    pg.locator('[data-act="budget"]').click()
+    pg.locator('[data-act="pref.ai"]').click()
+    assert not pg.locator('.dialog').count() and (app.web()['prefs']['budget'], app.web()['prefs']['aiOn']) == (2, True)
+    pg.locator('tr', has_text='旧的本机生成').locator('[data-act="prov.toggle"]').click()
+    assert '先停用它' not in pg.inner_text('.page')
+    pg.locator('[data-act="pref.ai"]').click()
+    assert app.web()['prefs']['aiOn'] is False
+    assert pg.locator('[data-act="prov.test"][data-id="p3"]').is_disabled()
+    assert not pg.locator('[data-act="prov.test"][data-id="p1"]').is_disabled()  # 嵌入不受它管
+
+    pg.click('[data-act="prov.host"]')
+    assert pg.locator('.dialog select[name=h] option').all_inner_texts() == ['生成 · qwen2.5:3b']
+    pg.click('.dialog [data-dialog="ok"]')
+    added = app.web()['providers'][-1]
+    assert (added['location'], added['role'], added['model'], added['name']) == ('host', 'generation', 'qwen2.5:3b', 'qwen2.5:3b')
+    assert not pg.locator('[data-act="prov.host"]').count()
+
+    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
+      for (let i = s.providers.length; i < 20; i++) s.providers.push({ id: 'x' + i, name: '条目' + i, location: 'remote', role: 'generation', model: 'm' + i, url: 'https://api.example.com/v1', enabled: false, ok: null, inPrice: null, outPrice: null });
+      localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
+    pg.reload()
+    pg.wait_for_function('window.ZC_READY === true')
+    assert pg.locator('[data-act="prov.add"]').is_disabled() and '最多 20 个' in pg.inner_text('.page')
+    pg.locator('[data-act="prov.del"][data-id="x19"]').click()
+    assert len(app.web()['providers']) == 19 and not pg.locator('[data-act="prov.add"]').is_disabled()
+
+    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
+      Object.assign(s.prefs, { spent: 2.5, spentUnknown: true }); localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
+    pg.reload()
+    pg.wait_for_function('window.ZC_READY === true')
+    budget = pg.locator('.setrow', has_text='云端模型每日预算').inner_text()
+    assert '$2.50 / $2.00' in budget and '按上限计入' in budget and '今天的预算已用完' in budget
+
+
+def test_editing_a_cloud_model_keeps_or_drops_its_key(app):
+    """ADR-042：编辑云端条目。密钥框留空保留已存的密钥；改了地址又没填新密钥，已存的作废；勾选删除就删；改了模型身份、
+    价格或密钥，原来的测试结果不再显示。"""
+    pg = app.open('web', '/settings/models')
+
+    def edit(**fields):
+        pg.click('[data-act="prov.edit"][data-id="p3"]')
+        for name, value in fields.items():
+            if name == 'nokey':
+                pg.check('.dialog [name=nokey]')
+            else:
+                pg.fill(f'.dialog [name={name}]', value)
+        pg.click('.dialog [data-dialog="ok"]')
+        return next(p for p in app.web()['providers'] if p['id'] == 'p3')
+
+    p3 = edit(name='改个名字')
+    assert (p3['name'], p3['key'], p3['ok']) == ('改个名字', True, True)
+    p3 = edit(outp='2')
+    assert (p3['outPrice'], p3['key'], p3['ok']) == (2, True, None)
+    p3 = edit(url='https://api.example.net/v1')
+    assert (p3['key'], p3['ok']) == (False, None)
+    p3 = edit(key='sk-example')
+    assert p3['key'] is True and 'sk-example' not in json.dumps(app.web())
+    p3 = edit(nokey=True)
+    assert p3['key'] is False
+
+
 def test_import_wizard_runs_to_the_end(app, tmp_path):
     pg = app.open('web', '/import')
     before = len(app.web()['imports'])
