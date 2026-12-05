@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import event
 
+from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
 from app.main import create_app
 
@@ -51,6 +52,10 @@ REMOTE = {
     "model_name": "cloud-model",
     "enabled": True,
 }
+# Fake entries (ADR-036 point 10): a remote one has no address, a host one is a model the instance lists.
+FAKE_REMOTE = REMOTE | {"name": "stand-in", "provider_type": "fake", "base_url": "", "model_name": "fake-m",
+                        "input_price": 1.5, "output_price": 2}  # fmt: skip
+FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 NO_ROUTING = dict.fromkeys(("generation_public", "generation_private", "embedding", "rerank"))
 WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "model_name", "connector_id", "enabled")
 
@@ -415,6 +420,69 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         assert refused(put(page, csrf, settings(off, routed)), contract) == newly
     finally:
         retired.state.engine.dispose()
+
+
+def as_read(entry: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """An entry written back as GET shows it, prices included."""
+    return as_written(entry, input_price=entry["input_price"], output_price=entry["output_price"], **changes)
+
+
+def test_fake_entries_are_written_only_while_a_fake_is_registered(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-036 point 10: with the fake registered, as a test builds the app, a remote fake entry has no address and a
+    host one is a model the instance lists. Without it, as production runs, a fake entry added, switched on or changed
+    into is 422, and so is a slot newly naming one, while stored ones carried as they are and switched off keep their
+    slots and let the same request turn egress off."""
+    config = live_config.model_copy(update={"host_models": (*HOST_MODELS, FAKE_HOST)})
+    registered, plain = create_app(config, fake=Fake()), create_app(config)
+    try:
+        account = make_account()
+        page, csrf = signed_in(registered, account)
+        addressed, unlisted = FAKE_REMOTE | {"base_url": REMOTE["base_url"]}, host(FAKE_HOST, model_name="fake-x")
+        wrong = ["body.providers.0.base_url", "body.providers.1"]
+        assert refused(put(page, csrf, settings([addressed, unlisted])), contract) == wrong
+        nowhere = REMOTE | {"base_url": ""}  # only a fake goes without an address
+        assert refused(put(page, csrf, settings([nowhere])), contract) == ["body.providers.0.base_url"]
+        written = [FAKE_REMOTE, host(FAKE_HOST), REMOTE]
+        saved = contract.check("setAISettings", put(page, csrf, settings(written)))["providers"]
+        stand_in, on_host, cloud = (next(e for e in saved if e["name"] == w["name"]) for w in written)
+        routed = NO_ROUTING | {"generation_public": stand_in["id"], "generation_private": on_host["id"]}
+        entries = [as_read(entry) for entry in (stand_in, on_host, cloud)]
+        on = {"enabled": True, "remote_content_policy": "public_only"}
+        assert put(page, csrf, settings(entries, routed, **on)).status_code == 200
+        # Without the fake both are refused while switched on, sent back as stored or not, egress on or off.
+        page, csrf = signed_in(plain, account)
+        both = ["body.providers.0.provider_type", "body.providers.1.provider_type"]
+        assert refused(put(page, csrf, settings(entries, routed, **on)), contract) == both
+        assert refused(put(page, csrf, settings(entries, routed)), contract) == both
+        # Carried as they are and switched off, they keep their slots, and the same request turns egress off.
+        off = [as_read(stand_in, enabled=False), as_read(on_host, enabled=False), entries[2]]
+        kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
+        assert (kept["enabled"], kept["remote_content_policy"], kept["routing"]) == (False, "disabled", routed)
+        assert [entry["enabled"] for entry in kept["providers"]] == [False, False, True]
+        other, _ = signed_in(plain, account)
+        assert contract.check("getAISettings", other.get(AI)) == kept
+        # Any change is checked: a new name (which a remote entry may take, not a fake one), switching one on, a new
+        # fake entry, an entry changed into one, and a slot that newly names one.
+        renamed = [off[0] | {"name": "renamed"}, *off[1:]]
+        assert refused(put(page, csrf, settings(renamed, routed)), contract) == ["body.providers.0.provider_type"]
+        switched = [off[0], off[1] | {"enabled": True}, off[2]]
+        assert refused(put(page, csrf, settings(switched, routed)), contract) == ["body.providers.1.provider_type"]
+        added = [*off, FAKE_REMOTE | {"name": "another", "enabled": False}]
+        assert refused(put(page, csrf, settings(added, routed)), contract) == ["body.providers.3.provider_type"]
+        changed = [*off[:2], off[2] | {"provider_type": "fake", "base_url": "", "enabled": False}]
+        assert refused(put(page, csrf, settings(changed, routed)), contract) == ["body.providers.2.provider_type"]
+        assert contract.check("getAISettings", page.get(AI)) == kept  # none of them changed anything
+        assert put(page, csrf, settings(off)).status_code == 200
+        newly = ["body.routing.generation_public", "body.routing.generation_private"]
+        assert refused(put(page, csrf, settings(off, routed)), contract) == newly
+        # With the fake registered again they may be switched back on and routed to.
+        page, csrf = signed_in(registered, account)
+        assert contract.check("setAISettings", put(page, csrf, settings(entries, routed, **on)))["routing"] == routed
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
 
 
 def test_a_connector_entry_never_shows_or_keeps_a_model_address(

@@ -45,6 +45,14 @@ foreign key check does not wait for, and removing an entry meets its references 
 a reference must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 
+Fake entries (provider_type fake, ADR-036 point 10) are taken only while a test registered the fake with the app
+(create_app's `fake`; production registers none). A remote fake entry has no address (base_url ""), since the fake
+connects nowhere; a host one must be listed in host_models, as any host entry. Without a fake registered, an entry
+added or switched on as a fake, or changed into one, is refused (422 at its provider_type), and so is a routing slot
+newly naming a fake entry. A stored fake entry sent back with the same name and identity, switched off, is kept as a
+host entry above is, so it never stops a save, and a slot that already named it may stay (the egress refuses its
+calls, fake_unavailable).
+
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
 location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
@@ -79,6 +87,7 @@ from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
 from app.ai import fingerprint, keys, probe
+from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -315,10 +324,16 @@ def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
     entry = stored.get(item.id) if item.id is not None else None
     if entry is None:
         return False
-    if item.location in ("host", "remote"):
-        fields = ("name", *IDENTITY) if item.location == "host" else IDENTITY
-        return not item.enabled and item.api_key is None and _unchanged(item, stored, fields)
+    if item.location == "host":
+        return _kept_as_host(item, stored)
+    if item.location == "remote":
+        return not item.enabled and item.api_key is None and _unchanged(item, stored)
     return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
+
+
+def _kept_as_host(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """Kept as a host entry the instance dropped is (ADR-030 point 2): same name and identity, switched off."""
+    return not item.enabled and item.api_key is None and _unchanged(item, stored, ("name", *IDENTITY))
 
 
 def _entry_problems(
@@ -341,9 +356,8 @@ def _entry_problems(
             if bad
         ]
         return fixed, ("connector_id" if state not in (None, "active") else None)
-    return (["connector_id"] if item.connector_id is not None else []), (
-        None if plain_http_url(item.base_url) else "base_url"
-    )
+    address = item.base_url == "" if item.provider_type == FAKE else plain_http_url(item.base_url)  # ADR-036 point 10
+    return (["connector_id"] if item.connector_id is not None else []), (None if address else "base_url")
 
 
 def _connector_states(
@@ -380,8 +394,10 @@ def _check_entries(
     stored: Mapping[UUID, Any],
     hosts: set[HostKey],
     connectors: Mapping[UUID, str],
+    fake_registered: bool,
 ) -> tuple[list[str], set[UUID]]:
-    """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
+    """Problems as field paths, and the ids of kept entries exempt from the host, connector or fake rule they now
+    break."""
     problems: list[str] = []
     stale: set[UUID] = set()
     seen: set[UUID] = set()
@@ -391,6 +407,11 @@ def _check_entries(
             if item.id not in stored or item.id in seen:
                 problems.append(f"{at}.id")
             seen.add(item.id)
+        if item.provider_type == FAKE and not fake_registered:  # ADR-036 point 10
+            if item.id is not None and _kept_as_host(item, stored):
+                stale.add(item.id)
+            else:
+                problems.append(f"{at}.provider_type")
         problems += [f"{at}.{field}" for field in _key_problems(item)]
         if item.location != "remote":  # ADR-036: host and connector entries are not billed
             problems += [f"{at}.{price}" for price in PRICES if getattr(item, price) is not None]
@@ -606,7 +627,7 @@ def set_ai_settings(
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
     connectors = _connector_states(conn, ws, items, stored, body.routing, before)
-    problems, stale = _check_entries(items, stored, hosts, connectors)
+    problems, stale = _check_entries(items, stored, hosts, connectors, ctx.request.app.state.fake is not None)
     saved: dict[UUID, Any] = {}
     if not problems:
         saved = _save_entries(conn, ws, items, stored, master)
