@@ -235,6 +235,12 @@
   color: var(--text-2);
   font-size: var(--fs-sm);
 }
+/* A choice in a settings row: the prototype's routing selects are 260px wide (app2.js models()), and no wider than the
+   row on a narrow screen. */
+.setrow__choice {
+  width: 260px;
+  max-width: 100%;
+}
 .inline {
   display: flex;
   flex-wrap: wrap;

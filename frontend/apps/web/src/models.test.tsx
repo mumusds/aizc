@@ -120,7 +120,8 @@ const hangingBody: Answer = (init) =>
     { status: 200, headers: { 'content-type': 'application/json' } },
   );
 const notices = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
-const switches = (container: Element) => [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+/** The entries' switches, in the table's order. */
+const switches = (container: Element) => [...container.querySelectorAll<HTMLButtonElement>('table [role="switch"]')];
 const click = (element: HTMLElement | undefined) => act(async () => element?.click());
 const GET = 'GET /api/v1/settings/ai';
 const PUT = 'PUT /api/v1/settings/ai';
