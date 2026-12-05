@@ -570,6 +570,27 @@ test('a yes whose body never came is a save made: the settings are read again to
   assert.ok(pendingSave() === null);
 });
 
+test('a resend answered yes whose body never came is the save made too: read again to show it', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const asked = server(
+    () => json(200, settings([one])),
+    () => json(502, {}),
+    () => json(200, settings([one])),
+    hangingBody,
+    () => json(200, settings([{ ...one, enabled: false }], { revision: '2' })),
+  );
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => mock.timers.tick(30_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.ok(pendingSave() === null);
+});
+
 // Not known whether a save was made (ADR-042 point 7): the section shows only a note until the settings are read.
 
 test('a save with no answer shows only a note; read at a newer revision, the settings are shown with a word to check', async () => {
