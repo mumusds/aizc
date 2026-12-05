@@ -8,11 +8,13 @@ job still in flight holds part of it. The run is recorded with its job, and ends
 """
 
 import dataclasses
+import hashlib
 import json
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -99,8 +101,24 @@ def job_runs(live_db: LiveDatabase, job: jobs.Claimed) -> list[tuple[str, Decima
         rows = su.execute(
             "SELECT state, reserved_cost, result FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job.id,)
         ).fetchall()
-    return [(state, reserved, {k: v for k, v in result.items() if k not in ("model", "prices")})
+    return [(state, reserved, {k: v for k, v in result.items() if k not in ("model", "prices", *STAMPS)})
             for state, reserved, result in rows]  # fmt: skip
+
+
+STAMPS = ("call_timeout", "checked_at")  # what job_runs leaves out; `stamps` gives them
+
+
+def stamps(live_db: LiveDatabase, job: jobs.Claimed) -> list[tuple[str | None, Any, bool]]:
+    """Each run's probe_outcome, call_timeout, and whether checked_at is a time no earlier than the run's created_at."""
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT result, created_at FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job.id,)
+        ).fetchall()
+    return [
+        (result.get("probe_outcome"), result.get("call_timeout"),
+         "checked_at" in result and datetime.fromisoformat(result["checked_at"]) >= created)
+        for result, created in rows
+    ]  # fmt: skip
 
 
 def earlier_run(
@@ -405,7 +423,9 @@ def test_a_remote_attempt_whose_ceiling_would_not_bound_it_is_refused(
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, unbounded, fake=fake)
     assert refused.value.reason == "bad_payload" and fake.calls == []
-    assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": "bad_payload", "probe_outcome": "failed"})]
+    assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": "bad_payload", "probe_outcome": "none"})]
+    send(engine, live_config, asked, fake=fake)  # the request's fault, not the entry's: the job goes on
+    assert fake.calls == [(entry, "probe")]
 
 
 def test_an_attempt_runs_within_its_probe_s_time_limit(
@@ -456,14 +476,14 @@ def test_a_run_s_probe_outcome(state: str, result: dict[str, Any], outcome: str)
 
 # ADR-036 point 6: the entry's own failures, and the refusals of this attempt only (or of the egress's own checks).
 ON_THE_ENTRY = [
-    "bad_reply", "bad_payload", "bad_url", "insecure_transport", "key_unreadable", "address_not_allowed",
+    "bad_reply", "bad_url", "insecure_transport", "key_unreadable", "address_not_allowed",
     "entry_disabled", "workspace_ai_disabled", "workspace_remote_disabled", "instance_remote_disabled",
     "location_not_allowed", "not_a_direct_target", "host_model_not_configured", "fake_unavailable", "price_unknown",
 ]  # fmt: skip
 OF_THIS_ATTEMPT = [
     "lease_lost", "day_changed", "price_changed", "max_cost_exhausted", "budget_exhausted", "spend_unknown",
     "timed_out", "provider_changed", "entry_changed", "call_changed", "interrupted", "reply_too_large",
-    "unresolvable", "bad_header",
+    "unresolvable", "bad_header", "bad_payload",
 ]  # fmt: skip
 
 
@@ -472,3 +492,105 @@ def test_a_failed_run_s_probe_outcome_by_its_error(error: str) -> None:
     expected = "failed" if error in ON_THE_ENTRY else "none"
     assert egress.probe_outcome("failed", {"error": error}) == expected
     assert egress.probe_outcome("unknown", {"error": error}) == "none"
+
+
+class Peeking(Fake):
+    """A fake that looks at the job's runs when it answers: the request written, its reply not yet read."""
+
+    def __init__(self, look: Callable[[], Any]) -> None:
+        super().__init__()
+        self.look = look
+        self.seen: Any = None
+
+    def answer(self, request: Any) -> Any:
+        self.seen = self.look()
+        return super().answer(request)
+
+
+def test_each_run_of_a_probe_says_how_it_ended_its_time_limit_and_when_a_definite_result_came(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """`none` while in flight, then how it ended; dated (checked_at, the database's time) only when definite."""
+    account, entry, job = remote
+    fake = Peeking(lambda: stamps(live_db, job))
+    send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert fake.seen == [("none", TIMEOUT, False)]
+    assert stamps(live_db, job) == [("ok", TIMEOUT, True)]
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (entry,))
+    another = held_probe(engine, account, entry, confirmed(live_db, entry))
+    with pytest.raises(Blocked):
+        send(engine, live_config, attempt(account, entry, another), fake=fake)
+    assert stamps(live_db, another) == [("failed", TIMEOUT, True)]
+
+
+def test_a_refusal_that_is_not_definite_is_not_dated(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    account, entry, job = remote
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (entry,))
+    with pytest.raises(Blocked):
+        send(engine, live_config, attempt(account, entry, job), fake=Fake())
+    assert stamps(live_db, job) == [("none", TIMEOUT, False)]
+
+
+@pytest.mark.parametrize(("age", "reason"), [(100, "probe_waits"), (181, "max_cost_exhausted")])
+def test_a_run_in_flight_is_waited_for_by_its_own_time_limit(
+    age: int, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """An earlier attempt allowed 120 seconds: it is in flight for 180, whatever this attempt's own limit (5)."""
+    account, entry, job = remote
+    earlier_run(live_db, account, entry, job, "running", reserved="0.19", result={"probe_outcome": "none",
+                "call_timeout": 120}, age=age)  # fmt: skip
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=Fake())
+    assert refused.value.reason == reason
+
+
+@pytest.mark.parametrize(("outcome", "reason"), [("none", "max_cost_exhausted"), ("ok", "probe_ok")])
+def test_runs_settled_far_over_their_ceilings_still_add_up(
+    outcome: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """Two runs a provider charged 9e131071 each: their sum would overflow numeric; what it decides does not."""
+    account, entry, job = remote
+    earlier_run(live_db, account, entry, job, "failed", actual="9e131071", result={"probe_outcome": "none"})
+    earlier_run(live_db, account, entry, job, "succeeded" if outcome == "ok" else "failed", actual="9e131071",
+                result={"probe_outcome": outcome})  # fmt: skip
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=Fake())
+    assert refused.value.reason == reason
+
+
+def test_a_stored_value_written_around_the_api_is_never_read_in_full(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """A key_mac or a price of 100,000 characters reaches the decision as its SHA-256, told apart from another."""
+    account, entry, job = remote
+    huge = "k" * 100_000
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE provider_configs SET capabilities = jsonb_build_object('key_mac', %s::text,"
+            " 'prices', jsonb_build_object('input', %s::text, 'output', 100)) WHERE id = %s",
+            (huge, huge, entry),
+        )
+    seen: list[Any] = []
+    deciding = egress._decision
+
+    def decision(*args: Any, **kwargs: Any) -> Any:
+        entry_row, reason = deciding(*args, **kwargs)
+        seen.append(entry_row)
+        return entry_row, reason
+
+    monkeypatch.setattr(egress, "_decision", decision)
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=Fake())
+    assert refused.value.reason == "provider_changed"  # another key and price than the one confirmed
+    digest = hashlib.sha256(huge.encode()).hexdigest()
+    (row,) = seen
+    assert row.key_digest == "sha256:" + digest
+    assert row.input_price_stored == "sha256:" + hashlib.sha256(json.dumps(huge).encode()).hexdigest()
+    assert row.output_price_stored == "100"

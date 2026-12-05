@@ -109,7 +109,6 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from datetime import timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
@@ -133,9 +132,13 @@ LOCK_ENTRY = """SELECT 1 FROM provider_configs p JOIN workspaces w ON w.id = p.w
 # Where the entry is, read with no lock: whether recording the call takes the settings row (ADR-036 point 5).
 PEEK_LOCATION = "SELECT location FROM provider_configs WHERE workspace_id = :ws AND id = :id"
 # Recorded at :at, the time the day's budget was checked against (TODAY), when it was; else as the row is written.
+# A probe's run that ends with a definite result (`ok` or `failed`, :checked) records when, by the database's time
+# (`checked_at`): whoever ends the job, the check is dated by it (ADR-036 point 6, write-back). So does SETTLE.
 RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, job_id, provider_config_id, purpose, input_hash,
                                    prompt_version, model_version, state, result, reserved_cost, actual_cost, created_at)
-                VALUES (:ws, :resource, :job, :entry, :purpose, :hash, :prompt, :model, :state, CAST(:result AS jsonb),
+                VALUES (:ws, :resource, :job, :entry, :purpose, :hash, :prompt, :model, :state,
+                        CAST(:result AS jsonb) || CASE WHEN CAST(:checked AS boolean)
+                            THEN jsonb_build_object('checked_at', statement_timestamp()) ELSE '{}' END,
                         :reserved, :actual, COALESCE(CAST(:at AS timestamptz), statement_timestamp()))
                 RETURNING id"""
 # A probe's attempt (ADR-036 point 6) takes its job's row after the settings row and before the entry, then checks
@@ -144,15 +147,18 @@ PROBE_JOB = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR UPDAT
 PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_expires_at > clock_timestamp()
                  FROM jobs WHERE workspace_id = :ws AND id = :job"""
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
-# at its actual cost, else its reservation: a run whose result is not known counts at what it reserved), and whether
-# one is still in flight: not ended, and recorded within its call's time limit and a grace of 60 seconds.
+# at its actual cost, else its reservation: a run whose result is not known counts at what it reserved; each at most
+# :most, more than a probe may be allowed, so no sum overflows), and whether one is still in flight: not ended, and
+# recorded within its own call's time limit (`call_timeout`, this attempt's if it has none) and the grace.
 PROBE_RUNS = """
     SELECT COALESCE(bool_or(result->>'probe_outcome' = 'ok'), false) AS ok,
            COALESCE(bool_or(result->>'probe_outcome' = 'failed'), false) AS failed,
            (array_agg(result->>'error' ORDER BY created_at, id)
                 FILTER (WHERE result->>'probe_outcome' = 'failed'))[1] AS failed_error,
-           COALESCE(sum(COALESCE(actual_cost, reserved_cost)), 0) AS spent,
-           COALESCE(bool_or(state IN ('reserved', 'running') AND created_at > clock_timestamp() - :grace), false)
+           COALESCE(sum(LEAST(COALESCE(actual_cost, reserved_cost), :most)), 0) AS spent,
+           COALESCE(bool_or(state IN ('reserved', 'running') AND created_at > clock_timestamp() - make_interval(
+               secs => COALESCE(CASE WHEN jsonb_typeof(result->'call_timeout') = 'number'
+                                     THEN (result->>'call_timeout')::float8 END, :timeout) + :grace)), false)
                AS in_flight
     FROM ai_runs WHERE workspace_id = :ws AND job_id = :job"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
@@ -168,7 +174,9 @@ POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
 # a remote run (its budget checked and its ceiling reserved), taking it before the entry as setAISettings does, and
 # settling one. The last decision holds it FOR SHARE while the request is written, so neither comes in between.
 SETTINGS_FOR_SPENDING = "SELECT 1 FROM ai_settings WHERE workspace_id = :ws FOR NO KEY UPDATE"
-SETTLE = """UPDATE ai_runs SET state = :state, result = result || CAST(:result AS jsonb), actual_cost = :cost,
+SETTLE = """UPDATE ai_runs SET state = :state, actual_cost = :cost,
+                               result = result || CAST(:result AS jsonb) || CASE WHEN CAST(:checked AS boolean)
+                                   THEN jsonb_build_object('checked_at', statement_timestamp()) ELSE '{}' END,
                                input_tokens = :inputs, output_tokens = :outputs
             WHERE id = :id AND workspace_id = :ws"""
 # The usage counter for where the entry is, of the month (UTC) the run was recorded in: however long the settlement
@@ -266,6 +274,7 @@ class Probe:
 
 
 PROBE_GRACE = 60.0  # seconds past its call's time limit that a run still in flight is waited for (ADR-036 point 6)
+PROBE_MOST = Decimal(2)  # more than any probe may be allowed (testAIProvider: at most $1)
 
 
 @dataclass(frozen=True)
@@ -291,9 +300,10 @@ class ProbeSettled(Blocked):
 
 # A probe's run is `failed` (ADR-036 point 6) when it failed on the entry itself: the model answered 4xx, or its reply
 # did not conform, or the egress refused it for the entry's or the workspace's settings. Anything else that ended it,
-# a refusal of this attempt only included, is `none`, as is a run whose state is not known.
+# a refusal of this attempt only included, is `none`, as is a run whose state is not known, and one whose request the
+# egress would not send as it was (`bad_payload`: the caller's, not the entry's).
 ENTRY_FAILURES = frozenset({
-    "bad_reply", "bad_payload", "bad_url", "insecure_transport", "key_unreadable", "address_not_allowed",
+    "bad_reply", "bad_url", "insecure_transport", "key_unreadable", "address_not_allowed",
     "entry_disabled", "workspace_ai_disabled", "workspace_remote_disabled", "instance_remote_disabled",
     "location_not_allowed", "not_a_direct_target", "host_model_not_configured", "fake_unavailable", "price_unknown",
 })  # fmt: skip
@@ -455,8 +465,8 @@ class _ProbeWaits(Exception):
 def _probe_runs(conn: Connection, call: Call, probe: Probe, end: float) -> Any:
     """What the probe job's runs settled and spent (PROBE_RUNS); ProbeSettled when one has a definite result."""
     _bound(conn, end)
-    grace = timedelta(seconds=probe.timeout + PROBE_GRACE)
-    runs = conn.execute(text(PROBE_RUNS), {"ws": call.workspace_id, "job": probe.job_id, "grace": grace}).one()
+    params = {"ws": call.workspace_id, "job": probe.job_id, "most": PROBE_MOST, "timeout": probe.timeout}
+    runs = conn.execute(text(PROBE_RUNS), params | {"grace": PROBE_GRACE}).one()
     if runs.ok:
         raise ProbeSettled("probe_ok")
     if runs.failed:
@@ -561,6 +571,8 @@ def _decide_and_record(
                 reservation = _probe_reservation(conn, call, probe, entry, body, prices, runs, end)
             reason = reservation.reason
         ceiling = reservation.ceiling if reason is None else None
+        # every run of a probe says how it ended, `none` until it does, and its own call's time limit
+        ended = probe_outcome("failed", {"error": reason}) if probe and reason else "none"
         run = {
             "ws": call.workspace_id,
             # the one resource of the call, if it has one and it is this workspace's
@@ -583,8 +595,9 @@ def _decide_and_record(
                 | ({"ceiling_unknown": True} if remote and reason is None and ceiling is None else {})
                 | ({"prices": {"input": entry.input_price, "output": entry.output_price}} if remote else {})
                 | ({"error": reason} if reason else {})
-                | ({"probe_outcome": probe_outcome("failed", {"error": reason})} if probe and reason else {})
+                | ({"probe_outcome": ended, "call_timeout": probe.timeout} if probe else {})
             ),
+            "checked": ended != "none",
             # ADR-036 points 4 and 5: reserved at its ceiling (0 when not known); settled at 0 when it is known to
             # cost nothing: a host or connector entry, or a refusal, which writes nothing (and reserves nothing); a
             # remote call's cost stays unknown (null) until it ends (_finish).
@@ -793,6 +806,7 @@ def _finish(
             {
                 "state": state, "result": json.dumps(result), "cost": settled.cost, "inputs": used.input_tokens,
                 "outputs": used.output_tokens, "id": run.run_id, "ws": call.workspace_id,
+                "checked": result.get("probe_outcome") in ("ok", "failed"),
             },
         )  # fmt: skip
         if tokens:
