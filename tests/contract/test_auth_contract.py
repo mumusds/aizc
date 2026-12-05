@@ -25,6 +25,7 @@ SERVED = (
     "R015",
     "R035",
     "R019",
+    "R029",
 )  # requirements whose operations are implemented so far
 # Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
 # readiness comes with its own task. (R037's searchKnowledge came with T037, its createIngestion with T001.)
@@ -63,6 +64,7 @@ MODELS: dict[str, type[BaseModel]] = {
         "SearchResponse",
         "Job",
         "JobReceipt",
+        "TestProviderRequest",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")

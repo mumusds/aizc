@@ -147,6 +147,9 @@ def _amount(value: float | None) -> float | None:
 # PostgreSQL's numeric would store NaN despite its CHECK.
 Budget = Annotated[StrictFloat | None, Field(ge=0, le=BUDGET_MAX, allow_inf_nan=False), AfterValidator(_amount)]
 
+# ADR-036 point 6: what a probe and its retries may spend, in dollars, read as ADR-030 reads a budget.
+MaxCost = Annotated[StrictFloat, Field(ge=0, le=1, allow_inf_nan=False), AfterValidator(_amount)]
+
 PRICE_MAX = 10_000
 
 
@@ -625,6 +628,24 @@ class Job(Body):
     max_attempts: int = Field(ge=1)
     error_code: str | None
     updated_at: datetime
+
+
+def _json_true(value: object) -> object:
+    """JSON Schema's const: true is the JSON literal true; lax parsing would also read 1 and 1.0 as it."""
+    if value is not True:
+        raise ValueError("true is required")
+    return value
+
+
+class TestProviderRequest(Body):
+    """testAIProvider's body (ADR-036 point 6)."""
+
+    __test__ = False  # not a pytest test class, whatever imports it
+
+    allow_billable: Annotated[Literal[True], BeforeValidator(_json_true)]
+    max_cost: MaxCost
+    provider_id: Uuid
+    provider_version: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class JobReceipt(Body):
