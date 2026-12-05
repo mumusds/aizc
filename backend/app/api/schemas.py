@@ -189,6 +189,7 @@ class AIProvider(Body):
     input_price: Price
     output_price: Price
     version: str = Field(pattern=r"^[0-9a-f]{64}$")  # ADR-036: the entry's fingerprint, no key in it
+    retired: bool  # ADR-042: a host entry the instance's host_models no longer offer, judged on its stored address
 
 
 def _no_nul(value: str | None) -> str | None:
@@ -227,6 +228,7 @@ class HostModelShown(Body):
 
 
 class AISettings(Body):
+    revision: int = Field(ge=1)  # ADR-042: moves on every save; If-Match of setAISettings names it
     enabled: bool
     remote_content_policy: RemoteContentPolicy
     daily_budget: Budget
@@ -236,6 +238,7 @@ class AISettings(Body):
     providers: list[AIProvider] = Field(max_length=20)
     daily_spent: float = Field(ge=0)  # ADR-036: today (UTC); in flight or of unknown cost counts at its reservation
     daily_spent_unknown: bool
+    daily_spent_unbounded: bool  # ADR-042: a run sent with no ceiling still costs an unknown amount (spend_unknown)
     host_models: list[HostModelShown]  # ADR-042: the instance's, in its order; a host entry matching none is retired
 
 

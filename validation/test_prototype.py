@@ -539,10 +539,23 @@ def test_the_daily_budget_takes_an_amount_with_at_most_two_decimals(app):
     assert pg.input_value('.dialog [name="v"]') == ''
 
 
+def reload_with(app, pg, script):
+    """改本机存储里的原型数据（另一个标签页或旧版原型存下的），再重新打开页面。"""
+    pg.evaluate("() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));" + script + " localStorage.setItem('zc-web-v21', JSON.stringify(s)); }")
+    pg.reload()
+    pg.wait_for_function('window.ZC_READY === true')
+    pg.wait_for_timeout(120)
+
+
+def entry(app, pid):
+    return next(p for p in app.web()['providers'] if p['id'] == pid)
+
+
 def test_model_entries_prices_probes_and_retired_models(app):
     """ADR-042：模型分区。云端条目填价格；测试先确认这一次最多花多少，取消就什么也不发，提交的就是显示的金额；本机条目
-    不计费，直接测试；实例撤下的本机模型标出来、不能启用、不能测试，还启用着时挡住本页别的保存，停用就好；替身条目标出来；
-    本机模型从实例的清单里选；“使用 AI 生成”关着时生成条目不能测试；最多 20 个条目。"""
+    不计费，直接测试；测试完成后状态从“未测试”变成“正常”，记下检查时间；实例撤下的本机模型标出来、不能启用、不能测试，
+    还启用着时挡住本页别的保存，停用就好；替身条目标出来；本机模型从实例的清单里选，也能删；“使用 AI 生成”关着时
+    生成条目不能测试；最多 20 个条目；表空时写“还没有”。"""
     pg = app.open('web', '/settings/models')
     pg.click('[data-act="prov.add"]')
     pg.fill('.dialog [name=name]', '另一个云端')
@@ -555,7 +568,7 @@ def test_model_entries_prices_probes_and_retired_models(app):
     pg.fill('.dialog [name=inp]', '0.1234')
     pg.click('.dialog [data-dialog="ok"]')
     new = next(p for p in app.web()['providers'] if p['name'] == '另一个云端')
-    assert (new['inPrice'], new['outPrice'], new['ok']) == (0.1234, None, None)
+    assert (new['inPrice'], new['outPrice'], new['ok'], new['type']) == (0.1234, None, None, 'openai_compatible')
     assert '价格未填' in pg.locator('tr', has_text='另一个云端').inner_text()
     unpriced = pg.locator(f'[data-act="prov.test"][data-id="{new["id"]}"]')
     assert unpriced.is_disabled() and unpriced.get_attribute('title')
@@ -563,6 +576,7 @@ def test_model_entries_prices_probes_and_retired_models(app):
     test = pg.locator('[data-act="prov.test"][data-id="p3"]')
     test.click()
     assert pg.input_value('.dialog [name=max]') == '0.01' and 'example-large' in pg.inner_text('.dialog')
+    assert '实际费用会超出这个金额' in pg.inner_text('.dialog')  # 上限是按所填价格估的（R1-03）
     pg.click('.dialog [data-dialog=""]')
     assert not app.web().get('probes')  # 取消：什么也没发
     test.click()
@@ -573,26 +587,34 @@ def test_model_entries_prices_probes_and_retired_models(app):
     pg.fill('.dialog [name=max]', '0.05')
     pg.click('.dialog [data-dialog="ok"]')
     assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.05)]
-    pg.wait_for_timeout(900)
-    assert '检查于' in pg.locator('tr', has_text='云端模型').inner_text()
     pg.locator('[data-act="prov.test"][data-id="p1"]').click()
     assert not pg.locator('.dialog').count()
     assert app.web()['probes'][-1]['provider'] == 'p1' and app.web()['probes'][-1]['max_cost'] == 0
 
+    # 从“未测试”开始：补上价格，测试完成后变成“正常”，记下检查时间。
+    pg.click(f'[data-act="prov.edit"][data-id="{new["id"]}"]')
+    pg.fill('.dialog [name=outp]', '0.5')
+    pg.click('.dialog [data-dialog="ok"]')
+    row = pg.locator('tr', has_text='另一个云端')
+    assert '未测试' in row.inner_text() and '检查于' not in row.inner_text()
+    pg.click(f'[data-act="prov.test"][data-id="{new["id"]}"]')
+    pg.click('.dialog [data-dialog="ok"]')
+    pg.wait_for_timeout(900)
+    assert (entry(app, new['id'])['ok'], bool(entry(app, new['id']).get('checked'))) == (True, True)
+    assert '正常' in row.inner_text() and '检查于' in row.inner_text()
+
     old = pg.locator('tr', has_text='旧的本机生成')
     assert '已撤下' in old.inner_text() and old.locator('[data-act="prov.test"]').is_disabled()
     old.locator('[data-act="prov.toggle"]').click()
-    assert next(p for p in app.web()['providers'] if p['id'] == 'p5')['enabled'] is False
+    assert entry(app, 'p5')['enabled'] is False
     assert '旧的本机生成' not in pg.locator('select[data-k="private"]').inner_text()
 
-    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
-      s.providers.find((p) => p.id === 'p5').enabled = true;
-      s.providers.push({ id: 'pf', name: '计数替身', location: 'remote', role: 'generation', model: 'fake-count', url: '', type: 'fake', enabled: true, ok: null, inPrice: 1, outPrice: 1 });
-      localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
-    pg.reload()
-    pg.wait_for_function('window.ZC_READY === true')
+    reload_with(app, pg, """s.providers.find((p) => p.id === 'p5').enabled = true;
+      s.providers.push({ id: 'pf', name: '计数模型', location: 'remote', role: 'generation', model: 'fake-count', url: '', type: 'fake', enabled: true, ok: null, inPrice: 1, outPrice: 1 });""")
     assert '先停用它' in pg.inner_text('.page')
-    assert '替身' in pg.locator('tr', has_text='计数替身').inner_text()
+    badge = pg.locator('tr', has_text='计数模型').locator('.tag')
+    assert badge.inner_text() == '替身' and badge.get_attribute('title') == '测试用的替身模型，不连接任何地方。'
+    assert not pg.locator('tr', has_text='云端模型').locator('.tag').count()
     pg.locator('[data-act="budget"]').click()
     pg.locator('[data-act="pref.ai"]').click()
     assert not pg.locator('.dialog').count() and (app.web()['prefs']['budget'], app.web()['prefs']['aiOn']) == (2, True)
@@ -604,43 +626,177 @@ def test_model_entries_prices_probes_and_retired_models(app):
     assert not pg.locator('[data-act="prov.test"][data-id="p1"]').is_disabled()  # 嵌入不受它管
 
     pg.click('[data-act="prov.host"]')
-    assert pg.locator('.dialog select[name=h] option').all_inner_texts() == ['生成 · qwen2.5:3b']
+    assert pg.locator('.dialog select[name=h] option').all_inner_texts() == ['生成 · qwen2.5:3b · ollama · http://127.0.0.1:11434/v1']
     pg.click('.dialog [data-dialog="ok"]')
     added = app.web()['providers'][-1]
     assert (added['location'], added['role'], added['model'], added['name']) == ('host', 'generation', 'qwen2.5:3b', 'qwen2.5:3b')
+    assert (added['url'], added['type']) == ('http://127.0.0.1:11434/v1', 'ollama')
     assert not pg.locator('[data-act="prov.host"]').count()
+    assert not pg.locator('[data-act="prov.del"][data-id="p4"]').count()  # 连接器条目归 T052
+    pg.locator(f'[data-act="prov.del"][data-id="{added["id"]}"]').click()  # 本机条目也能删，删了就能再加
+    assert all(p['id'] != added['id'] for p in app.web()['providers']) and pg.locator('[data-act="prov.host"]').count()
 
-    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
-      for (let i = s.providers.length; i < 20; i++) s.providers.push({ id: 'x' + i, name: '条目' + i, location: 'remote', role: 'generation', model: 'm' + i, url: 'https://api.example.com/v1', enabled: false, ok: null, inPrice: null, outPrice: null });
-      localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
-    pg.reload()
-    pg.wait_for_function('window.ZC_READY === true')
+    reload_with(app, pg, """for (let i = s.providers.length; i < 20; i++) s.providers.push({ id: 'x' + i, name: '条目' + i, location: 'remote', role: 'generation', model: 'm' + i, url: 'https://api.example.com/v1', type: 'openai_compatible', enabled: false, ok: null, inPrice: null, outPrice: null });""")
     assert pg.locator('[data-act="prov.add"]').is_disabled() and '最多 20 个' in pg.inner_text('.page')
     pg.locator('[data-act="prov.del"][data-id="x19"]').click()
     assert len(app.web()['providers']) == 19 and not pg.locator('[data-act="prov.add"]').is_disabled()
 
-    pg.evaluate("""() => { const s = JSON.parse(localStorage.getItem('zc-web-v21'));
-      Object.assign(s.prefs, { spent: 2.5, spentUnknown: true }); localStorage.setItem('zc-web-v21', JSON.stringify(s)); }""")
-    pg.reload()
-    pg.wait_for_function('window.ZC_READY === true')
-    budget = pg.locator('.setrow', has_text='云端模型每日预算').inner_text()
-    assert '$2.50 / $2.00' in budget and '按上限计入' in budget and '今天的预算已用完' in budget
+    reload_with(app, pg, "s.providers = []; Object.keys(s.routing).forEach((k) => { s.routing[k] = null; });")
+    assert pg.locator('.panel', has_text='添加云端模型').locator('tbody').inner_text().strip() == '还没有'
+
+
+def test_the_budget_row_explains_spend_of_unknown_cost(app):
+    """ADR-042：每日预算一行。费用未知、按上限计入的调用一行；今天有一次没有上限、费用至今不明的调用时，设了预算就说
+    云端调用暂停到什么时候，没设预算就先说清设了会怎样；预算用完一行。"""
+    pg = app.open('web', '/settings/models')
+    budget = lambda: pg.locator('.setrow', has_text='云端模型每日预算').inner_text()  # noqa: E731
+    assert '费用未知' not in budget() and '价格未知' not in budget()
+    reload_with(app, pg, "Object.assign(s.prefs, { budget: null, spent: 0.1, spentUnknown: true, spentUnbounded: true });")
+    assert '现在设预算，云端模型会暂停调用' in budget() and '按上限计入' in budget()
+    reload_with(app, pg, "Object.assign(s.prefs, { budget: 2, spentUnknown: false, spentUnbounded: true });")
+    assert '算不出预算还剩多少：云端模型暂停调用' in budget() and '按上限计入' not in budget()
+    reload_with(app, pg, "Object.assign(s.prefs, { spent: 2.5, spentUnknown: true, spentUnbounded: false });")
+    assert '$2.50 / $2.00' in budget() and '按上限计入' in budget() and '今天的预算已用完' in budget() and '价格未知' not in budget()
+
+
+def test_retired_models_are_switched_off_together(app):
+    """ADR-042：两条启用着的撤下条目也不会把页面锁死：停用其中一条（或“停用全部撤下的模型”）就在同一次保存里一并停用，
+    指向它们的槽位保持原样，随后可以改预算；删除其中一条时，其余的同样一并停用。"""
+    pg = app.open('web', '/settings/models')
+    reload_with(app, pg, """s.providers.find((p) => p.id === 'p5').enabled = true; s.routing.private = 'p5';
+      s.providers.push({ id: 'p6', name: '旧的本机重排', location: 'host', role: 'rerank', model: 'bge-reranker-base', url: 'http://127.0.0.1:8082/v1', type: 'local_tei', enabled: true, ok: true });""")
+    assert pg.locator('.note--warn').count() == 2
+    pg.locator('[data-act="budget"]').click()
+    assert not pg.locator('.dialog').count()  # 还启用着：挡住
+    pg.locator('tr', has_text='旧的本机生成').locator('[data-act="prov.toggle"]').click()
+    assert (entry(app, 'p5')['enabled'], entry(app, 'p6')['enabled']) == (False, False)
+    assert app.web()['routing']['private'] == 'p5' and not pg.locator('.note--warn').count()
+    pg.locator('[data-act="budget"]').click()
+    pg.fill('.dialog [name=v]', '3')
+    pg.click('.dialog [data-dialog="ok"]')
+    assert app.web()['prefs']['budget'] == 3
+
+    reload_with(app, pg, "s.providers.find((p) => p.id === 'p5').enabled = true; s.providers.find((p) => p.id === 'p6').enabled = true;")
+    pg.click('[data-act="prov.retire"]')
+    assert (entry(app, 'p5')['enabled'], entry(app, 'p6')['enabled']) == (False, False)
+    reload_with(app, pg, "s.providers.find((p) => p.id === 'p5').enabled = true; s.providers.find((p) => p.id === 'p6').enabled = true;")
+    pg.locator('[data-act="prov.del"][data-id="p6"]').click()
+    assert all(p['id'] != 'p6' for p in app.web()['providers']) and entry(app, 'p5')['enabled'] is False
+
+
+def test_a_host_model_is_matched_on_its_address_adapter_role_and_name(app):
+    """ADR-042：本机条目与实例清单按地址、适配器、用途、模型名四项比。清单里只改了地址、或只改了适配器，原来的条目就是
+    撤下的，新的那一条可以添加；同名的两条在选项里以适配器与地址区分。"""
+    pg = app.open('web', '/settings/models')
+    reload_with(app, pg, """s.hostModels[0].url = 'http://127.0.0.1:9081/v1'; s.hostModels[1].type = 'tei_v2';
+      s.hostModels.push({ role: 'embedding', model: 'Qwen3-Embedding-0.6B', url: 'http://127.0.0.1:9082/v1', type: 'local_tei' });""")
+    assert '已撤下' in pg.locator('tr', has_text='本机嵌入').inner_text()
+    assert '已撤下' in pg.locator('tr', has_text='本机重排').inner_text()
+    pg.click('[data-act="prov.host"]')
+    assert not pg.locator('.dialog').count() and '先停用已撤下的本机模型' in pg.inner_text('.toasts')
+    pg.click('[data-act="prov.retire"]')
+    pg.click('[data-act="prov.host"]')
+    assert pg.locator('.dialog select[name=h] option').all_inner_texts() == [
+        '嵌入 · Qwen3-Embedding-0.6B · local_tei · http://127.0.0.1:9081/v1',
+        '重排 · bge-reranker-v2-m3 · tei_v2 · http://127.0.0.1:8082/v1',
+        '生成 · qwen2.5:3b · ollama · http://127.0.0.1:11434/v1',
+        '嵌入 · Qwen3-Embedding-0.6B · local_tei · http://127.0.0.1:9082/v1',
+    ]
+    pg.select_option('.dialog select[name=h]', '3')
+    pg.click('.dialog [data-dialog="ok"]')
+    added = app.web()['providers'][-1]
+    assert (added['url'], added['type'], added['role']) == ('http://127.0.0.1:9082/v1', 'local_tei', 'embedding')
+    assert '已撤下' not in pg.locator('tr', has_text=added['name']).last.inner_text()
+
+
+def test_a_save_after_another_page_saved_is_not_made(app):
+    """ADR-042：每次保存带上读到的版本。另一个页面先保存过，这次就不保存（412）：重读设置，提示再改一次，不自动重放。"""
+    pg = app.open('web', '/settings/models')
+    other = app.open('web', '/settings/models', page=app.new_page())
+    pg.locator('[data-act="budget"]').click()
+    pg.fill('.dialog [name=v]', '7')
+    other.locator('[data-act="pref.ai"]').click()  # 另一个页面关掉了 AI 生成
+    assert app.web(other)['prefs']['aiOn'] is False
+    pg.click('.dialog [data-dialog="ok"]')
+    assert '设置刚在别处改过' in pg.inner_text('.toasts')
+    state = app.web()
+    assert (state['prefs']['budget'], state['prefs']['aiOn']) == (2, False)
+    assert pg.locator('[data-act="pref.ai"]').get_attribute('aria-checked') == 'false'  # 显示的是重读后的
+    pg.locator('[data-act="budget"]').click()
+    pg.fill('.dialog [name=v]', '7')
+    pg.click('.dialog [data-dialog="ok"]')
+    assert (app.web()['prefs']['budget'], app.web()['prefs']['aiOn']) == (7, False)
+    assert app.web()['aiRev'] == 3
+
+
+def test_a_probe_is_sent_once_and_judged_on_the_version_confirmed(app):
+    """ADR-042：没有收到回应时确认框留着、金额锁定，恢复后原样重发，只入队一次；确认之前条目变了，提示重新确认；
+    测试中条目变了，结果作废、状态不变；预算用完时没测完，状态不变。"""
+    pg = app.open('web', '/settings/models')
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.fill('.dialog [name=max]', '0.03')
+    app.ctx.set_offline(True)
+    pg.click('.dialog [data-dialog="ok"]')
+    assert '不知道这次测试发出去没有' in pg.locator('.dialog__err').inner_text()
+    assert pg.locator('.dialog [name=max]').evaluate('(el) => el.readOnly')
+    pg.click('.dialog [data-dialog="ok"]')
+    app.ctx.set_offline(False)
+    pg.click('.dialog [data-dialog="ok"]')
+    assert not pg.locator('.dialog').count()
+    probes = app.web()['probes']
+    assert [(x['provider'], x['max_cost']) for x in probes] == [('p3', 0.03)]  # 重发两次，只有一个
+    pg.wait_for_timeout(900)
+
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').ok = null")
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.6")  # 确认框开着时条目变了
+    pg.click('.dialog [data-dialog="ok"]')
+    assert '这个模型刚被改过' in pg.inner_text('.toasts') and len(app.web()['probes']) == 1
+    assert '0.6' in pg.inner_text('.dialog')  # 用新的条目重新打开
+    pg.click('.dialog [data-dialog="ok"]')
+    assert len(app.web()['probes']) == 2
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').url = 'https://api.example.net/v1'")  # 测试中又变了
+    pg.wait_for_timeout(900)
+    assert '测试时模型被改过，结果作废' in pg.inner_text('.toasts') and entry(app, 'p3')['ok'] is None
+
+    reload_with(app, pg, "Object.assign(s.prefs, { budget: 0.5, spent: 0.5 }); s.providers.find((p) => p.id === 'p3').ok = null;")
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.click('.dialog [data-dialog="ok"]')
+    pg.wait_for_timeout(900)
+    assert '今天的预算用完了' in pg.inner_text('.toasts') and entry(app, 'p3')['ok'] is None
+
+
+def test_prototype_data_saved_before_the_models_page_still_opens(app):
+    """ADR-042：旧版原型存下的数据没有实例清单、设置版本与新偏好，本机条目没有地址与适配器；打开模型页时补齐，
+    已有的条目、路由与别的数据原样保留。"""
+    pg = app.open('web', '/settings/models')
+    reload_with(app, pg, """delete s.hostModels; delete s.aiRev; delete s.prefs.aiOn; delete s.prefs.spentUnknown; delete s.prefs.spentUnbounded;
+      s.providers = s.providers.filter((p) => p.id !== 'p5'); s.providers.forEach((p) => { if (p.location === 'host') { delete p.url; delete p.type; } });
+      s.providers.push({ id: 'mine', name: '我加的', location: 'remote', role: 'generation', model: 'mine-1', url: 'https://api.example.com/v1', enabled: true, ok: null }); s.memoMark = 'kept';""")
+    assert '已撤下' not in pg.inner_text('.page') and '我加的' in pg.inner_text('.page')
+    pg.locator('[data-act="budget"]').click()
+    pg.fill('.dialog [name=v]', '4')
+    pg.click('.dialog [data-dialog="ok"]')
+    state = app.web()
+    assert state['prefs']['budget'] == 4 and state['memoMark'] == 'kept' and state['routing']['private'] == 'p4'
+    assert entry(app, 'p1')['url'] == 'http://127.0.0.1:8081/v1' and entry(app, 'mine')['model'] == 'mine-1'
 
 
 def test_editing_a_cloud_model_keeps_or_drops_its_key(app):
-    """ADR-042：编辑云端条目。密钥框留空保留已存的密钥；改了地址又没填新密钥，已存的作废；勾选删除就删；改了模型身份、
-    价格或密钥，原来的测试结果不再显示。"""
+    """ADR-042：编辑云端条目。密钥框留空保留已存的密钥；改了地址又没填新密钥，已存的作废；勾选删除就删，框里填了新密钥
+    也是删；改了模型身份、价格或密钥，原来的测试结果不再显示。没改的地址原样保留：替身条目没有地址、不带密钥的 http
+    条目，都可以只改价格；改过的地址与带着密钥的条目要 https。"""
     pg = app.open('web', '/settings/models')
 
-    def edit(**fields):
-        pg.click('[data-act="prov.edit"][data-id="p3"]')
+    def edit(pid='p3', **fields):
+        pg.click(f'[data-act="prov.edit"][data-id="{pid}"]')
         for name, value in fields.items():
             if name == 'nokey':
                 pg.check('.dialog [name=nokey]')
             else:
                 pg.fill(f'.dialog [name={name}]', value)
         pg.click('.dialog [data-dialog="ok"]')
-        return next(p for p in app.web()['providers'] if p['id'] == 'p3')
+        return entry(app, pid)
 
     p3 = edit(name='改个名字')
     assert (p3['name'], p3['key'], p3['ok']) == ('改个名字', True, True)
@@ -652,6 +808,24 @@ def test_editing_a_cloud_model_keeps_or_drops_its_key(app):
     assert p3['key'] is True and 'sk-example' not in json.dumps(app.web())
     p3 = edit(nokey=True)
     assert p3['key'] is False
+    edit(key='sk-example')
+    p3 = edit(key='sk-other', nokey=True)  # 删除优先
+    assert p3['key'] is False
+
+    reload_with(app, pg, """s.providers.push({ id: 'pf', name: '计数模型', location: 'remote', role: 'generation', model: 'fake-count', url: '', type: 'fake', enabled: true, ok: null, inPrice: 1, outPrice: 1 });
+      s.providers.push({ id: 'ph', name: '内网直连', location: 'remote', role: 'generation', model: 'lan-1', url: 'http://10.0.0.5:8000/v1', type: 'openai_compatible', enabled: true, ok: null, key: false, inPrice: null, outPrice: null });""")
+    assert edit('pf', inp='2')['inPrice'] == 2
+    assert edit('ph', inp='0.3')['inPrice'] == 0.3
+    pg.click('[data-act="prov.edit"][data-id="ph"]')
+    pg.fill('.dialog [name=key]', 'sk-example')
+    pg.click('.dialog [data-dialog="ok"]')
+    assert 'https://' in pg.locator('.dialog__err').inner_text()  # 带密钥就要 https
+    pg.fill('.dialog [name=key]', '')
+    pg.fill('.dialog [name=url]', 'http://10.0.0.6:8000/v1')
+    pg.click('.dialog [data-dialog="ok"]')
+    assert 'https://' in pg.locator('.dialog__err').inner_text()  # 改过的地址要 https
+    pg.click('.dialog [data-dialog=""]')
+    assert entry(app, 'ph')['url'] == 'http://10.0.0.5:8000/v1'
 
 
 def test_import_wizard_runs_to_the_end(app, tmp_path):

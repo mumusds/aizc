@@ -1,6 +1,6 @@
 {
  "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
- "count": 973,
+ "count": 983,
  "strings": [
   {
    "zh": "${E().queue.length} 项排队",
@@ -66,6 +66,13 @@
    ]
   },
   {
+   "zh": "${job.name}：测试时模型被改过，结果作废",
+   "en": "${job.name}: it changed during the test, so the result was dropped",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "${list.length} 条，保留 ${s.settings.auditDays} 天",
    "en": "${list.length} entries, kept ${s.settings.auditDays} days",
    "in": [
@@ -80,17 +87,24 @@
    ]
   },
   {
-   "zh": "${p.name}：可用",
-   "en": "${p.name}: reachable",
+   "zh": "${pool.length} 个项目。星标数来自 GitHub；取不到的显示“未知”，采样不足不显示趋势。",
+   "en": "${pool.length} repos. Stars come from GitHub; unknown values say so, and no trend is shown without enough samples.",
+   "in": [
+    "web/app.js"
+   ]
+  },
+  {
+   "zh": "${q.name}：可用",
+   "en": "${q.name}: reachable",
    "in": [
     "web/app2.js"
    ]
   },
   {
-   "zh": "${pool.length} 个项目。星标数来自 GitHub；取不到的显示“未知”，采样不足不显示趋势。",
-   "en": "${pool.length} repos. Stars come from GitHub; unknown values say so, and no trend is shown without enough samples.",
+   "zh": "${q.name}：没测完，今天的预算用完了",
+   "en": "${q.name}: not finished; today’s budget is spent",
    "in": [
-    "web/app.js"
+    "web/app2.js"
    ]
   },
   {
@@ -546,8 +560,22 @@
    ]
   },
   {
-   "zh": "今天的预算已用完，云端模型在 ${U.hm(new Date().setUTCHours(24, 0, 0, 0))} 之后再调用。",
-   "en": "Today’s budget is spent; cloud models are called again after ${U.hm(new Date().setUTCHours(24, 0, 0, 0))}.",
+   "zh": "今天有一次云端调用发出时价格未知，费用至今不明。现在设预算，云端模型会暂停调用，直到那次的费用知道，或者到 ${midnight}。",
+   "en": "A cloud call went out today without known prices and its cost is still unknown. If you set a budget now, cloud models pause until that cost is known or until ${midnight}.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "今天有一次云端调用发出时价格未知，费用至今不明，算不出预算还剩多少：云端模型暂停调用，直到那次的费用知道，或者到 ${midnight}。",
+   "en": "A cloud call went out today without known prices and its cost is still unknown, so what is left of the budget cannot be told: cloud models are paused until that cost is known or until ${midnight}.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "今天的预算已用完，云端模型在 ${midnight} 之后再调用。",
+   "en": "Today’s budget is spent; cloud models are called again after ${midnight}.",
    "in": [
     "web/app2.js"
    ]
@@ -876,6 +904,13 @@
    "en": "Disable ${L(w.name)}",
    "in": [
     "admin/app.js"
+   ]
+  },
+  {
+   "zh": "停用全部撤下的模型",
+   "en": "Switch off all retired models",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
@@ -3668,6 +3703,13 @@
    ]
   },
   {
+   "zh": "撤下的本机模型都已停用",
+   "en": "Retired models on this server are all switched off",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "撤销",
    "en": "Revoke",
    "in": [
@@ -4775,6 +4817,20 @@
    ]
   },
   {
+   "zh": "没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。",
+   "en": "No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "没有收到回应，测试可能已经发出；结果会显示在状态里。",
+   "en": "No answer came back; the test may have gone out. Its result will show in the status.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "没有符合条件的记录",
    "en": "Nothing matches",
    "in": [
@@ -4901,8 +4957,8 @@
    ]
   },
   {
-   "zh": "测试发一条很短的请求。连同重试一共不超过这个金额；不够一次请求的上限就不发。",
-   "en": "The test sends one very short request. With retries it spends no more than this; if that does not cover one request’s cap, nothing is sent.",
+   "zh": "测试发一条很短的请求。每次尝试之前，按你填的价格估出这一次的上限，剩下的金额不够就不再发。服务商实际收得更高时，实际费用会超出这个金额。",
+   "en": "The test sends one very short request. Before each attempt its cap is estimated from the prices you entered, and nothing more is sent once the rest of this amount does not cover it. If the provider charges more, the actual cost can exceed this amount.",
    "in": [
     "web/app2.js"
    ]
@@ -5940,6 +5996,13 @@
    ]
   },
   {
+   "zh": "设置刚在别处改过，已重新读取。这次的改动没有保存，请再改一次。",
+   "en": "These settings were just changed elsewhere and have been read again. Your change was not saved; make it again.",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
    "zh": "设置已保存",
    "en": "Settings saved",
    "in": [
@@ -6332,6 +6395,13 @@
    "en": "That time has passed. Pick another.",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "这个模型刚被改过，请重新确认。",
+   "en": "This model just changed. Confirm again.",
+   "in": [
+    "web/app2.js"
    ]
   },
   {

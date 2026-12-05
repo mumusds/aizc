@@ -83,11 +83,12 @@ def settings(providers: Any = (), routing: dict[str, Any] | None = None, **chang
     }
 
 
-def read_back(written: dict[str, Any], spent: float = 0.0, unknown: bool = False) -> dict[str, Any]:
-    """What GET answers in ai_app for settings saved as written: with today's spend (ADR-036) and the instance's host
-    models (ADR-042), which are read only."""
+def read_back(written: dict[str, Any], spent: float = 0.0, unknown: bool = False, revision: int = 1) -> dict[str, Any]:
+    """What GET answers in ai_app for settings saved as written: with today's spend (ADR-036), the instance's host
+    models and the settings' revision (ADR-042; 1 before the first save), which are read only."""
     hosts = [m.model_dump() for m in AI_APP_MODELS]
-    return written | {"daily_spent": spent, "daily_spent_unknown": unknown, "host_models": hosts}
+    today = {"daily_spent": spent, "daily_spent_unknown": unknown, "daily_spent_unbounded": False}
+    return written | today | {"revision": revision, "host_models": hosts}
 
 
 def as_written(provider: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -99,8 +100,9 @@ def signed_in(app: FastAPI, account: Account) -> tuple[TestClient, str]:
     return page, sign_in(page, account)
 
 
-def put(page: TestClient, csrf: str, body: Any) -> httpx.Response:
-    return page.put(AI, content=json.dumps(body), headers=writes(csrf) | {"Content-Type": "application/json"})
+def put(page: TestClient, csrf: str, body: Any, if_match: str | None = None) -> httpx.Response:
+    headers = writes(csrf) | {"Content-Type": "application/json"} | ({} if if_match is None else {"If-Match": if_match})
+    return page.put(AI, content=json.dumps(body), headers=headers)
 
 
 RUN_SQL = (
@@ -172,6 +174,45 @@ def test_settings_show_the_instance_s_host_models_in_its_order(
             assert contract.check("setAISettings", put(page, csrf, settings()))["host_models"] == shown
         finally:
             app.state.engine.dispose()
+
+
+def test_a_host_entry_is_retired_by_its_stored_identity_not_by_the_address_shown(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-042: AIProvider.retired is a host entry whose stored address, adapter, role and model name match none of
+    host_models (ADR-030 point 2). A stored address with user info reads as the offered one (shown_url), yet it is
+    another address, so the entry is retired; one field off is retired too; a remote entry never is."""
+    offered = HostModel(
+        base_url="http://127.0.0.1:8081/v1", provider_type="local_tei", role="embedding", model_name="m"
+    )
+    rows = {  # name: (location, base_url, provider_type, role, model_name), retired
+        "same": (("host", offered.base_url, "local_tei", "embedding", "m"), False),
+        "user_info": (("host", "http://u:k3y-host@127.0.0.1:8081/v1", "local_tei", "embedding", "m"), True),
+        "address": (("host", "http://127.0.0.1:8082/v1", "local_tei", "embedding", "m"), True),
+        "adapter": (("host", offered.base_url, "ollama", "embedding", "m"), True),
+        "role": (("host", offered.base_url, "local_tei", "rerank", "m"), True),
+        "model": (("host", offered.base_url, "local_tei", "embedding", "n"), True),
+        "cloud": (("remote", offered.base_url, "local_tei", "embedding", "m"), False),
+    }
+    account = make_account()
+    with live_db.admin() as su:
+        for name, ((location, url, adapter, role, model), _) in rows.items():
+            su.execute(
+                "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+                " enabled) VALUES (%s, %s, %s, %s, %s, %s, %s, false)",
+                (account.workspace_id, name, location, role, adapter, url, model),
+            )
+    app = create_app(live_config.model_copy(update={"host_models": (offered,)}))
+    try:
+        page, csrf = signed_in(app, account)
+        shown = {e["name"]: e for e in contract.check("getAISettings", page.get(AI))["providers"]}
+        assert shown["user_info"]["base_url"] == shown["same"]["base_url"] == offered.base_url
+        assert {name: e["retired"] for name, e in shown.items()} == {name: row[1] for name, row in rows.items()}
+        # Kept as stored and switched off, they are saved; the response judges them the same way.
+        saved = contract.check("setAISettings", put(page, csrf, settings([as_written(e) for e in shown.values()])))
+        assert {e["name"]: e["retired"] for e in saved["providers"]} == {name: row[1] for name, row in rows.items()}
+    finally:
+        app.state.engine.dispose()
 
 
 def test_a_workspace_without_settings_reads_the_defaults(
@@ -413,7 +454,10 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         # Switched off they no longer block the rest of the settings, and the slots may keep naming them.
         off = [as_written(entry, enabled=False) for entry in first]
         kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
-        assert sorted(kept["providers"], key=lambda e: e["role"]) == [entry | {"enabled": False} for entry in first]
+        # ADR-042: both read as retired now, by the same rule the save just applied
+        assert sorted(kept["providers"], key=lambda e: e["role"]) == [
+            entry | {"enabled": False, "retired": True} for entry in first
+        ]
         assert kept["routing"] == routed
         # That same request turned egress off (R1-03); another session reads it back with the slots unchanged.
         other, _ = signed_in(retired, account)
@@ -421,14 +465,15 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         assert (read["remote_content_policy"], read["routing"]) == ("disabled", routed)
         # ADR-030: an optional field left out compares as null, so leaving out connector_id keeps them too.
         omitted = [{key: value for key, value in entry.items() if key != "connector_id"} for entry in off]
-        assert put(page, csrf, settings(omitted, routed)).status_code == 200
+        again = contract.check("setAISettings", put(page, csrf, settings(omitted, routed)))
+        assert again == kept | {"revision": again["revision"]}  # saved again: only the revision moved on (ADR-042)
         # Every 422 before any 409: turning the profiled entry into a model the instance runs passes the host rule
         # and meets the 409; the same change with an embedding slot naming a generation entry meets the 422 first.
         swap = [as_written(first[0]) | host(EMBED_B, enabled=False), off[1]]
         assert refused(put(page, csrf, settings(swap, routed)), contract, status=409) == []
         bad_slot = routed | {"embedding": first[1]["id"]}
         assert "body.routing.embedding" in refused(put(page, csrf, settings(swap, bad_slot)), contract)
-        assert contract.check("getAISettings", page.get(AI)) == kept  # neither failure changed anything
+        assert contract.check("getAISettings", page.get(AI)) == again  # neither failure changed anything
         # Any change is a write and is checked: a new name, or a slot that newly names one.
         renamed = put(page, csrf, settings([as_written(first[0], enabled=False, name="renamed"), off[1]], routed))
         assert refused(renamed, contract) == ["body.providers.0"]
@@ -687,7 +732,7 @@ def test_a_retired_host_entry_may_become_a_remote_entry_unless_a_run_refers_to_i
         response = put(page, csrf, settings([moved | {"enabled": True}]))
         if referenced:
             assert refused(response, contract, status=409) == []
-            assert page.get(AI).json()["providers"] == [entry]
+            assert page.get(AI).json()["providers"] == [entry | {"retired": True}]
         else:
             got = contract.check("setAISettings", response)["providers"]
             assert [(e["id"], e["location"], e["enabled"]) for e in got] == [(entry["id"], "remote", True)]
@@ -832,7 +877,7 @@ def test_a_retired_host_entry_with_an_api_key_is_not_kept_as_stored(
         kept = as_written(entry)
         fields = refused(put(page, csrf, settings([kept | {"api_key": "sk-synthetic"}])), contract)
         assert "body.providers.0" in fields and "body.providers.0.api_key" in fields
-        assert page.get(AI).json()["providers"] == [entry]
+        assert page.get(AI).json()["providers"] == [entry | {"retired": True}]
         for control in (kept | {"api_key": None}, kept):
             assert put(page, csrf, settings([control])).status_code == 200
     finally:
@@ -1160,6 +1205,123 @@ def test_today_s_spend_sums_the_day_s_runs_at_their_cost_or_their_reservation(
     assert (body["daily_spent"], body["daily_spent_unknown"]) == (0.0325, True)
     stranger, _ = signed_in(ai_app, other)
     assert (stranger.get(AI).json()["daily_spent"], stranger.get(AI).json()["daily_spent_unknown"]) == (0, False)
+
+
+def test_today_s_spend_is_unbounded_while_a_run_sent_with_no_ceiling_costs_an_unknown_amount(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """ADR-042: daily_spent_unbounded is the egress's spend_unknown (ADR-036 point 5): a run of the day (UTC) marked
+    ceiling_unknown whose actual cost is not known. A run in flight at its reservation is of unknown cost, not
+    unbounded; a ceiling_unknown run that settled, or one of yesterday, bounds nothing any more."""
+    account, other = make_account(), make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+
+    def run(result: str | None, actual: str | None, yesterday: bool = False, workspace: Account = account) -> None:
+        with live_db.admin() as su:
+            su.execute(
+                "INSERT INTO ai_runs(workspace_id, provider_config_id, purpose, input_hash, prompt_version,"
+                " model_version, state, reserved_cost, actual_cost, result, created_at) VALUES (%s, %s, 'probe', %s,"
+                " 'v1', 'v1', 'running', 0.05, %s, %s,"
+                " CASE WHEN %s THEN date_trunc('day', now(), 'UTC') - interval '1 microsecond' ELSE now() END)",
+                (workspace.workspace_id, entry["id"] if workspace is account else None, "0" * 64, actual, result,
+                 yesterday),
+            )  # fmt: skip
+
+    def today(reader: TestClient = page) -> tuple[bool, bool]:
+        body = contract.check("getAISettings", reader.get(AI))
+        return body["daily_spent_unknown"], body["daily_spent_unbounded"]
+
+    assert today() == (False, False)
+    run(None, None)  # in flight, at its reservation
+    assert today() == (True, False)
+    run('{"ceiling_unknown": true}', "0.01")  # went with no ceiling, but its cost is known now
+    run('{"ceiling_unknown": true}', None, yesterday=True)
+    run('{"ceiling_unknown": "true"}', None)  # not the egress's mark
+    run('{"ceiling_unknown": true}', None, workspace=other)
+    assert today() == (True, False)
+    run('{"ceiling_unknown": true}', None)
+    assert today() == (True, True)
+    assert contract.check("setAISettings", put(page, csrf, settings([as_written(entry)])))["daily_spent_unbounded"]
+    stranger, _ = signed_in(ai_app, other)
+    assert today(stranger) == (True, True)
+
+
+def test_a_save_naming_a_revision_no_longer_stored_is_412_and_changes_nothing(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-042: getAISettings shows the settings' revision, 1 before the first save; If-Match names it (docs/07). A
+    request naming another one is 412 before any rule judged on what is stored, and changes nothing; a request
+    without If-Match is checked against nothing."""
+    page, csrf = signed_in(ai_app, make_account())
+    assert contract.check("getAISettings", page.get(AI))["revision"] == 1
+    first = contract.check("setAISettings", put(page, csrf, settings(enabled=True), '"1"'))
+    assert first["enabled"] is True and first["revision"] > 1
+    assert contract.check("getAISettings", page.get(AI)) == first
+    # Another page that read the defaults; routing to an entry that does not exist would be 422, but 412 comes first.
+    for stale in (settings(daily_budget=5), settings(routing=NO_ROUTING | {"embedding": str(uuid.uuid4())})):
+        response = put(page, csrf, stale, '"1"')
+        assert response.status_code == 412, response.text
+        assert contract.check("setAISettings", response)["error"]["code"] == "precondition_failed"
+        assert page.get(AI).json() == first
+    second = contract.check("setAISettings", put(page, csrf, settings(daily_budget=5), str(first["revision"])))
+    assert (second["daily_budget"], second["enabled"]) == (5, False) and second["revision"] > first["revision"]
+    for other in ('"1"', f'"{first["revision"]}"', f'W/"{second["revision"]}"', "*", f'"{second["revision"]}", "1"'):
+        assert put(page, csrf, settings(), other).status_code == 412
+    assert refused(put(page, csrf, settings(), ""), contract) == ["header.if-match"]
+    assert page.get(AI).json() == second
+    unchecked = contract.check("setAISettings", put(page, csrf, settings(daily_budget=6)))
+    assert unchecked["daily_budget"] == 6 and unchecked["revision"] > second["revision"]
+
+
+def test_the_first_save_of_a_workspace_names_revision_1_once(
+    ai_app: FastAPI, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """Two pages read the defaults (revision 1); the first save creates the settings row, the second meets 412."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    other, other_csrf = signed_in(ai_app, account)
+    assert page.get(AI).json()["revision"] == other.get(AI).json()["revision"] == 1
+    saved = contract.check("setAISettings", put(page, csrf, settings(daily_budget=3), '"1"'))
+    assert put(other, other_csrf, settings(enabled=True), '"1"').status_code == 412
+    assert other.get(AI).json() == saved
+
+
+def test_a_save_that_waited_for_another_meets_the_revision_that_one_stored(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """The revision is checked under the settings row's lock: a request that read revision R while another save held
+    the row meets the revision that save stored, not R."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    saved = contract.check("setAISettings", put(page, csrf, settings()))
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(live_db.admin_url) as holder:
+        holder.execute(
+            "UPDATE ai_settings SET daily_budget = 7, updated_at = updated_at + interval '1 second'"
+            " WHERE workspace_id = %s",
+            (account.workspace_id,),
+        )  # another save, not committed yet
+        future = pool.submit(put, page, csrf, settings(), f'"{saved["revision"]}"')
+        assert wait_for_lock_waiters(live_db, 1) and not future.done()
+        holder.commit()
+        response = future.result(timeout=30)
+    assert response.status_code == 412, response.text
+    assert page.get(AI).json()["daily_budget"] == 7
+
+
+def test_every_save_moves_the_revision_on_even_when_the_clock_is_behind_it(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """A revision never comes back: a save stores a revision past the one it replaced, whatever the clock says."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    contract.check("setAISettings", put(page, csrf, settings()))
+    with live_db.admin() as su:
+        su.execute("UPDATE ai_settings SET updated_at = '2999-01-01Z' WHERE workspace_id = %s", (account.workspace_id,))
+    ahead = contract.check("getAISettings", page.get(AI))["revision"]
+    after = contract.check("setAISettings", put(page, csrf, settings(), f'"{ahead}"'))["revision"]
+    assert after == ahead + 1
+    assert contract.check("setAISettings", put(page, csrf, settings(), str(after)))["revision"] == after + 1
 
 
 @pytest.mark.parametrize(

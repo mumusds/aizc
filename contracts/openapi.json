@@ -3427,6 +3427,18 @@
         "tags": [
           "settings"
         ],
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "读到的 AISettings.revision，写成实体标签（\"3\"）或裸数字。带了就在设置行的锁下核对，不是当前的版本返回 412，什么都不改；不带就不核对（ADR-042）。界面总是带上。",
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",
@@ -3470,6 +3482,16 @@
           },
           "409": {
             "description": "幂等/状态冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "资源版本不匹配",
             "content": {
               "application/json": {
                 "schema": {
@@ -14496,6 +14518,15 @@
             "type": "boolean",
             "description": "当日已花里有没有按预留计入的未知费用（ADR-036）。只读。"
           },
+          "daily_spent_unbounded": {
+            "type": "boolean",
+            "description": "当日（UTC）有没有一次没有费用上限（发出时价格不知道）、费用至今仍未知的云端调用。有的话，设了每日预算的工作区当日不再发往云端，直到它的费用知道或者到下一个 UTC 零点（ADR-036 第 5 条的 spend_unknown）；没设预算的不受影响。只读（ADR-042）。"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "设置的版本，每次保存都变；从没保存过的工作区为 1。修改时放进 setAISettings 的 If-Match（ADR-042）。只读。"
+          },
           "host_models": {
             "type": "array",
             "items": {
@@ -14546,6 +14577,8 @@
           "providers",
           "daily_spent",
           "daily_spent_unknown",
+          "daily_spent_unbounded",
+          "revision",
           "host_models"
         ],
         "additionalProperties": false
@@ -15233,6 +15266,10 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "条目的版本：模型身份、价格与密钥的指纹，不含密钥本身。探测请求回传它，条目变了就要重新确认（ADR-036）。只读。"
+          },
+          "retired": {
+            "type": "boolean",
+            "description": "实例撤下的 host 条目：location=host，并且已存的地址、适配器、角色与模型名与 host_models 里的任何一条都不完全一致（ADR-030 第 2 条）；别的条目都为 false。服务端按已存的地址判定，不按 base_url 显示出来的样子。只读（ADR-042）。"
           }
         },
         "required": [
@@ -15250,7 +15287,8 @@
           "last_checked_at",
           "input_price",
           "output_price",
-          "version"
+          "version",
+          "retired"
         ],
         "additionalProperties": false
       },
