@@ -112,6 +112,18 @@ WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed fo
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
+# ADR-036 point 6: an entry's last probe, as the write-back writes one (probe.WRITTEN_RESULT), else none: whether it
+# was healthy, its version, and when it was checked, in UTC, if a Python datetime holds that (R1-01: one written in
+# the year 10000 with an offset ahead of UTC may be in 9999 in UTC). Only these three are read: other keys of the
+# object are not (R1-02). CASE takes its branches in order, so nothing is cast before the shape was checked.
+_CHECKED_UTC = "CAST(capabilities->'probe'->>'checked_at' AS timestamptz) AT TIME ZONE 'UTC'"
+PROBED = f"""CASE WHEN {probe.WRITTEN_RESULT} THEN
+                 CASE WHEN extract(year FROM {_CHECKED_UTC}) BETWEEN 1 AND 9999 THEN
+                     jsonb_build_object('healthy', capabilities->'probe'->'healthy', 'checked_at', {_CHECKED_UTC},
+                                        'version', capabilities->'probe'->'version')
+                 END
+             END"""
+
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
 READ_SETTINGS = f"""
     SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
@@ -126,8 +138,7 @@ READ_SETTINGS = f"""
                                   capabilities->'prices'->'output' AS output_price,
                                   base_url AS stored_base_url,
                                   {fingerprint.stored()},  -- ADR-036: what version hashes; no key decrypted here
-                                  -- ADR-036 point 6: the last probe's result, as the write-back writes one, else none
-                                  CASE WHEN {probe.WRITTEN_RESULT} THEN capabilities->'probe' END AS probe
+                                  {PROBED} AS probe
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -174,18 +185,13 @@ def _spent_shown(spent: Decimal) -> float:
 
 
 def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, datetime | None]:
-    """An entry's health and when it was checked (AIProvider.healthy, last_checked_at): its last probe's result, only
-    while the version probed is the entry's own (ADR-036 point 6: changed since, it was another model, price or key),
-    else null, as never probed. A check time no Python datetime holds in UTC (a year past 9999, or before the first)
-    is not shown either."""
+    """An entry's health and when it was checked, in UTC (AIProvider.healthy, last_checked_at): its last probe's
+    result (PROBED), only while the version probed is the entry's own (ADR-036 point 6: changed since, it was another
+    model, price or key), else null, as never probed."""
     found = entry["probe"]
     if found is None or found["version"] != version:
         return None, None
-    try:
-        checked = datetime.fromisoformat(found["checked_at"]).astimezone(UTC)  # one BC is not ISO 8601 to Python
-    except (ValueError, OverflowError):
-        return None, None
-    return found["healthy"], checked
+    return found["healthy"], datetime.fromisoformat(found["checked_at"]).replace(tzinfo=UTC)
 
 
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:

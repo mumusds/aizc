@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -445,20 +445,25 @@ def test_a_request_whose_session_ran_out_while_it_waited_is_401(
 CHECKED = "2026-12-05T12:34:56.123456+00:00"
 
 
-def probed(live_db: LiveDatabase, entry: dict[str, Any], record: Any) -> None:
-    """The entry's capabilities hold `record` as its probe's result."""
+def probed(live_db: LiveDatabase, entry: dict[str, Any], record: Any, extra: str = "") -> None:
+    """The entry's capabilities hold `record` as its probe's result, with `extra` (JSON members) written into it."""
+    written = json.dumps(record)
+    if extra:
+        written = written[:-1] + ", " + extra + "}"
     with live_db.admin() as su:
         su.execute(
             "UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb) WHERE id = %s",
-            (json.dumps(record), entry["id"]),
+            (written, entry["id"]),
         )
 
 
 def shown(page: TestClient, contract: Contract, entry: dict[str, Any]) -> tuple[Any, Any]:
-    """The entry's healthy and last_checked_at as getAISettings shows them; the time as a datetime."""
+    """The entry's healthy and last_checked_at as getAISettings shows them; the time as a datetime, which is in UTC
+    (R1-03)."""
     (found,) = [e for e in contract.check("getAISettings", page.get(AI))["providers"] if e["id"] == entry["id"]]
-    when = found["last_checked_at"]
-    return found["healthy"], None if when is None else datetime.fromisoformat(when)
+    when = None if found["last_checked_at"] is None else datetime.fromisoformat(found["last_checked_at"])
+    assert when is None or when.utcoffset() == timedelta(0)
+    return found["healthy"], when
 
 
 def written(entry: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -468,6 +473,7 @@ def written(entry: dict[str, Any], **changes: Any) -> dict[str, Any]:
 
 
 AT = datetime(2026, 12, 5, 12, 34, 56, 123456, tzinfo=UTC)
+LAST = datetime(9999, 12, 31, 23, 30, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
@@ -482,10 +488,16 @@ AT = datetime(2026, 12, 5, 12, 34, 56, 123456, tzinfo=UTC)
         ({"checked_at": "now"}, (None, None)),
         ({"checked_at": "10000-01-01T00:59:59+00:00"}, (None, None)),  # no Python datetime holds these
         ({"checked_at": "9999-12-31T23:59:59-01:00"}, (None, None)),
+        ({"checked_at": "0001-01-01T00:00:00+14:00"}, (None, None)),
         ({"checked_at": "2026-12-05T12:34:56+00:00 BC"}, (None, None)),
+        ({"checked_at": "10000-01-01T00:30:00+01:00"}, (True, LAST)),  # R1-01: in 9999 in UTC
+        ({"checked_at": "9999-12-31T23:30:00Z"}, (True, LAST)),
     ],
-    ids=["ok", "failed", "offset", "another version", "no run", "not a boolean", "now", "10000", "9999 -01", "BC"],
-)
+    ids=[
+        "ok", "failed", "offset", "another version", "no run", "not a boolean", "now", "10000", "9999 -01",
+        "0001 +14", "BC", "10000 +01", "9999 Z",
+    ],
+)  # fmt: skip
 def test_an_entry_shows_its_last_probe_only_while_it_is_the_version_probed(
     changes: dict[str, Any], expected: tuple[Any, Any], ai_app: FastAPI, make_account: Callable[..., Account],
     live_db: LiveDatabase, contract: Contract,
@@ -499,6 +511,8 @@ def test_an_entry_shows_its_last_probe_only_while_it_is_the_version_probed(
     (entry,) = save(page, csrf, PRICED)
     assert shown(page, contract, entry) == (None, None)  # never probed
     probed(live_db, entry, written(entry, **changes))
+    assert shown(page, contract, entry) == expected
+    probed(live_db, entry, written(entry, **changes), extra='"note": ' + "9" * 5000)  # R1-02: other keys not read
     assert shown(page, contract, entry) == expected
     (changed,) = save(page, csrf, as_written(entry) | {"input_price": 101})
     assert changed["version"] != entry["version"] and shown(page, contract, changed) == (None, None)
