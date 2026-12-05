@@ -24,14 +24,15 @@ from conftest import Account, LiveDatabase
 from psycopg import sql
 from psycopg.rows import dict_row
 from sqlalchemy import Engine, text
-from test_egress import cfg, settings
+from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_settlement import NOWHERE, add_entry
+from test_outbound import Recorder
 
 from app import jobs
-from app.ai import egress, fingerprint, probe
+from app.ai import egress, fingerprint, outbound, probe
 from app.ai.egress import Blocked, Call, ProbeSettled
-from app.ai.fake import Fake
+from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
 from app.db import create_db_engine
 
@@ -128,17 +129,33 @@ def stamps(live_db: LiveDatabase, job: jobs.Claimed) -> list[tuple[str | None, A
 def earlier_run(
     live_db: LiveDatabase, account: Account, entry: uuid.UUID, job: jobs.Claimed | None, state: str, *,
     reserved: str = "0", actual: str | None = None, result: dict[str, Any] | None = None, age: int = 0,
-) -> None:  # fmt: skip
-    """A run recorded `age` seconds ago, of the job (or of no job)."""
+) -> uuid.UUID:  # fmt: skip
+    """A run recorded `age` seconds ago, of the job (or of no job); returns its id."""
     with live_db.admin() as su:
-        su.execute(
+        made = su.execute(
             "INSERT INTO ai_runs(workspace_id, job_id, provider_config_id, purpose, input_hash, prompt_version,"
             " model_version, state, result, reserved_cost, actual_cost, created_at)"
             " VALUES (%s, %s, %s, 'probe', repeat('0', 64), 'p1', 'm', %s, %s, %s, %s,"
-            " now() - make_interval(secs => %s))",
+            " now() - make_interval(secs => %s)) RETURNING id",
             (account.workspace_id, None if job is None else job.id, entry, state, json.dumps(result or {}),
              reserved, actual, age),
-        )  # fmt: skip
+        ).fetchone()  # fmt: skip
+    assert made is not None
+    return uuid.UUID(str(made[0]))
+
+
+def in_flight(live_db: LiveDatabase, account: Account, entry: uuid.UUID, job: jobs.Claimed) -> uuid.UUID:
+    """An earlier attempt's run, in flight: reserved at its ceiling, $0.1045, with no result yet (R3-03)."""
+    return earlier_run(live_db, account, entry, job, "running", reserved=str(CEILING))
+
+
+def ends(live_db: LiveDatabase, run: uuid.UUID, state: str, result: dict[str, Any], actual: str | None = None) -> None:
+    """That run ends now: its state, result and, if given, what it cost."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE ai_runs SET state = %s, result = %s, actual_cost = COALESCE(%s, actual_cost) WHERE id = %s",
+            (state, json.dumps(result), actual, run),
+        )
 
 
 @pytest.fixture
@@ -804,3 +821,554 @@ def test_a_run_dated_before_its_job_still_counts(
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
     assert refused.value.reason == reason and fake.calls == []
+
+
+# T029 slice 4c-1: the last hop of a probe's attempt holds its job's row (ADR-036 point 6, "写出之前再核对一次"). The
+# last decision takes the job's row FOR SHARE after the settings row and keeps it until the request is
+# written; on the database's time and what the lock returns it checks, before anything else: the lease is
+# still the attempt's (`lease_lost`); no other run of the job has a definite result (ProbeSettled, the
+# attempt's own run `probe_settled`); the entry is still the version confirmed (`provider_changed`, before
+# `price_unknown` or any other refusal); and the job's runs as they stand, this one at its ceiling, still fit
+# what the user allowed (`max_cost_exhausted`). Settling a run of the job takes the job's row FOR NO KEY
+# UPDATE after the settings row, so it waits for a last hop writing. Each change below is made between the
+# attempt's reservation and its last hop: what the reservation saw let it go.
+
+Remote = tuple[Account, uuid.UUID, jobs.Claimed]
+
+
+def between(monkeypatch: pytest.MonkeyPatch, change: Callable[[], object]) -> None:
+    """`change` runs once the attempt's run is recorded and reserved, its locks let go, before its last hop."""
+    preparing = egress._prepare
+
+    def prepare(*args: Any, **kwargs: Any) -> Any:
+        prepared = preparing(*args, **kwargs)
+        change()
+        return prepared
+
+    monkeypatch.setattr(egress, "_prepare", prepare)
+
+
+def admin(live_db: LiveDatabase, statement: str, *params: Any) -> Callable[[], None]:
+    def run() -> None:
+        with live_db.admin() as su:
+            su.execute(statement, params)
+
+    return run
+
+
+def settled_at(live_db: LiveDatabase, job: jobs.Claimed) -> list[Decimal | None]:
+    with live_db.admin() as su:
+        rows = su.execute("SELECT actual_cost FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job.id,))
+        return [cost for (cost,) in rows.fetchall()]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "lease_expires_at = now() - interval '1 second'",
+        "lease_token = gen_random_uuid()",
+        "state = 'failed', lease_token = NULL, lease_expires_at = NULL",
+        "state = 'cancelled'",  # its lease left as it was
+    ],
+    ids=["ran out", "taken over", "ended", "cancelled"],
+)
+def test_a_lease_gone_by_the_last_hop_sends_nothing(
+    change: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The reservation held the lease; by the last hop it is gone: not sent, the run settled at 0, `none`."""
+    account, entry, job = remote
+    between(monkeypatch, admin(live_db, f"UPDATE jobs SET {change} WHERE id = %s", job.id))  # noqa: S608  # constants
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+@pytest.mark.parametrize(
+    ("earlier", "settled"),
+    [
+        (("succeeded", {"probe_outcome": "ok", "status": 200}), ("probe_ok", None)),
+        (
+            ("failed", {"probe_outcome": "failed", "error": "http_status", "status": 404}),
+            ("probe_failed", "http_status"),
+        ),
+    ],
+    ids=["ok", "failed"],
+)
+def test_a_definite_result_by_the_last_hop_sends_nothing_and_decides_the_attempt(
+    earlier: tuple[str, dict[str, Any]], settled: tuple[str, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """An earlier attempt's run, in flight at the reservation, ends ok or failed after it: the last hop sends nothing,
+    settles this run at 0 (`probe_settled`, `none`), and the attempt ends as that run says (ProbeSettled). The run
+    that ends is one the reservation saw, updated (R3-03)."""
+    account, entry, job = remote
+    earlier_one = in_flight(live_db, account, entry, job)
+    between(monkeypatch, lambda: ends(live_db, earlier_one, earlier[0], earlier[1]))
+    fake = Fake()
+    with pytest.raises(ProbeSettled) as decided:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert (decided.value.reason, decided.value.error) == settled and fake.calls == []
+    assert job_runs(live_db, job)[1] == ("failed", CEILING, {"error": "probe_settled", "probe_outcome": "none"})
+    assert settled_at(live_db, job)[1] == Decimal(0)
+
+
+@pytest.mark.parametrize(
+    ("change", "with_budget"),
+    [
+        ('UPDATE provider_configs SET capabilities = capabilities || \'{"key_mac": "ab"}\' WHERE id = %s', False),
+        ('UPDATE provider_configs SET capabilities = \'{"prices": {"input": 100}}\' WHERE id = %s', True),
+    ],
+    ids=["another key", "a price no longer known, a budget set"],
+)
+def test_another_version_by_the_last_hop_is_provider_changed_before_any_other_refusal(
+    change: str, with_budget: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The entry changes after the reservation in a way its model identity does not show: a key (its key_mac; the
+    last hop would otherwise refuse it as `key_unreadable`, a failure of the entry), or an output price no longer known
+    while the day has a budget (otherwise `price_unknown`, a failure of the entry too; 4b-2 round 1's follow-up). Both
+    are another version than the one confirmed: `provider_changed`, `none`, nothing sent."""
+    account, entry, job = remote
+    if with_budget:
+        budget(live_db, account, "5")
+    between(monkeypatch, admin(live_db, change, entry))
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "provider_changed" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "provider_changed", "probe_outcome": "none"})]
+
+
+@pytest.mark.parametrize(("late", "sent"), [("0.1855", True), ("0.1856", False)])
+def test_what_the_job_spent_by_the_last_hop_must_still_leave_room_for_this_attempt(
+    late: str, sent: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """An earlier attempt's run, in flight at this one's reservation (reserved at its ceiling, $0.1045, so the
+    reservation fits), is settled after it, over what it had reserved: with this attempt's ceiling the job's runs come
+    to $0.29 exactly, which the user allowed, or a hundredth of a cent more, which is `max_cost_exhausted`, nothing
+    sent. What comes late is that run's own cost, updated, as a retry sees it (R3-03)."""
+    account, entry, job = remote
+    earlier_one = in_flight(live_db, account, entry, job)
+    between(monkeypatch, lambda: ends(live_db, earlier_one, "failed", {"probe_outcome": "none"}, actual=late))
+    fake = Fake()
+    if sent:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+        assert fake.calls == [(entry, "probe")]
+        return
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "max_cost_exhausted" and fake.calls == []
+    assert job_runs(live_db, job)[1] == ("failed", CEILING, {"error": "max_cost_exhausted", "probe_outcome": "none"})
+
+
+class Receiving(Fake):
+    """A fake that, as a request is written to it (under the last decision's locks), lets `look` run."""
+
+    def __init__(self, look: Callable[[], Any]) -> None:
+        super().__init__()
+        self.look = look
+        self.seen: Any = None
+
+    def receive(self, *args: Any, **kwargs: Any) -> Request:
+        self.seen = self.look()
+        return super().receive(*args, **kwargs)
+
+
+def test_the_last_hop_holds_the_job_s_row_while_the_request_is_written(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote
+) -> None:
+    """While the request is written, the job's row is held FOR SHARE: what renews, ends or cancels the job, or
+    settles another run of it (FOR NO KEY UPDATE), waits; another reader that shares it does not."""
+    account, entry, job = remote
+
+    def look() -> tuple[bool, bool]:
+        with live_db.admin() as su:
+            try:
+                su.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE NOWAIT", (job.id,))
+                writer = True
+            except psycopg.errors.LockNotAvailable:
+                writer = False
+        with live_db.admin() as su:
+            su.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE NOWAIT", (job.id,))
+            return writer, True
+
+    fake = Receiving(look)
+    send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert fake.seen == (False, True) and fake.calls == [(entry, "probe")]
+
+
+class Holding(Fake):
+    """A fake that, as it answers (the last hop's locks let go, the run not yet settled), has `hold` run."""
+
+    def __init__(self, hold: Callable[[], None]) -> None:
+        super().__init__()
+        self.hold = hold
+
+    def answer(self, request: Request) -> Any:
+        self.hold()
+        return super().answer(request)
+
+
+def test_settling_a_run_of_the_job_waits_for_its_row_after_the_settings_row(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote
+) -> None:
+    """Another attempt's last hop holds the job's row (FOR SHARE) as this attempt's reply comes: this run's settlement
+    holds the settings row and waits for the job's, the run still running, until the row is let go."""
+    account, entry, job = remote
+    seen: list[Any] = []
+    with live_db.admin() as holder, live_db.admin() as watcher:
+
+        def watch() -> None:
+            try:
+                deadline = time.monotonic() + 10
+                while True:  # the settlement, waiting for the job's row
+                    waiting = watcher.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
+                        " AND wait_event_type = 'Lock' AND position('FROM jobs' in query) > 0"
+                        " AND position('FOR NO KEY UPDATE' in query) > 0",
+                        (holder.info.backend_pid,),
+                    ).fetchone()
+                    if waiting and waiting[0] > 0:
+                        break
+                    if time.monotonic() > deadline:
+                        seen.append("never waited")
+                        return
+                    time.sleep(0.02)
+                # not written yet: its row is free to lock (an update made before the wait would hold it, R1-04)
+                state = watcher.execute(
+                    "SELECT state FROM ai_runs WHERE job_id = %s FOR NO KEY UPDATE NOWAIT", (job.id,)
+                ).fetchone()
+                seen.append(state)
+                try:
+                    watcher.execute(
+                        "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR NO KEY UPDATE NOWAIT",
+                        (account.workspace_id,),
+                    )
+                    seen.append("settings free")
+                except psycopg.errors.LockNotAvailable:
+                    seen.append("settings held")
+            finally:
+                holder.execute("COMMIT")
+
+        watching = threading.Thread(target=watch)
+
+        def hold() -> None:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE", (job.id,))
+            watching.start()
+
+        send(engine, live_config, attempt(account, entry, job), fake=Holding(hold))
+        watching.join(10)
+    assert seen == [("running",), "settings held"]
+    assert job_runs(live_db, job) == [("succeeded", CEILING, {"status": 200, "probe_outcome": "ok"})]
+
+
+def waited_for(watcher: psycopg.Connection[Any], holder: psycopg.Connection[Any]) -> bool:
+    """Whether, within 10 seconds, a session waits for a lock `holder` has. Each test has its holder lock one row, so
+    that is the row waited for (the statement waiting is not matched: pg_stat_activity cuts a long one short)."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        waiting = watcher.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'",
+            (holder.info.backend_pid,),
+        ).fetchone()
+        if waiting and waiting[0] > 0:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_a_lease_that_runs_out_while_the_last_hop_waits_is_checked_again(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-01 (4c-1): the last hop holds the job's row, its lease checked, and waits for the workspace's row (a writer
+    of members' preferences holds it); the lease runs out meanwhile on the database's clock (moved a minute past it).
+    Once the row is let go, the lease is checked again before anything is written: `lease_lost`, nothing sent, the
+    run settled at 0."""
+    account, entry, job = remote
+    fake, outcome = Fake(), []
+    with live_db.admin() as holder, live_db.admin() as watcher:
+
+        def hold() -> None:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+
+        between(monkeypatch, hold)
+
+        def trying() -> None:
+            try:
+                send(later, live_config, attempt(account, entry, job), fake=fake)
+                outcome.append("sent")
+            except Blocked as exc:
+                outcome.append(exc.reason)
+
+        racing = threading.Thread(target=trying)
+        racing.start()
+        try:
+            assert waited_for(watcher, holder), "the last hop did not wait for the workspace's row"
+            watcher.execute(  # the clock, a minute past the lease
+                "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
+                " FROM jobs WHERE id = %s",
+                (job.id,),
+            )
+        finally:
+            holder.execute("COMMIT")
+        racing.join(10)
+    assert outcome == ["lease_lost"] and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+@pytest.mark.parametrize(
+    ("found", "raised", "recorded"),
+    [
+        ("a definite result", "probe_ok", "probe_settled"),
+        ("another version", "provider_changed", "provider_changed"),
+        ("the lease gone", "lease_lost", "lease_lost"),
+    ],
+)
+def test_what_decides_the_last_hop_at_once_waits_for_no_other_lock(
+    found: str, raised: str, recorded: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: Remote, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-03 (4c-1): with the workspace's row held past the call's deadline (3 seconds), the last hop still ends as
+    what it finds first says: a run of the job that ended ok (ProbeSettled), another version (`provider_changed`) or
+    the lease gone (`lease_lost`), never `timed_out` waiting for a lock that could not change it."""
+    account, entry, job = remote
+    change = {
+        "a definite result": lambda: earlier_run(
+            live_db, account, entry, job, "succeeded", result={"probe_outcome": "ok", "status": 200}
+        ),
+        "another version": admin(live_db, "UPDATE provider_configs SET model_name = 'other' WHERE id = %s", entry),
+        "the lease gone": admin(live_db, "UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s", job.id),
+    }[found]
+    fake = Fake()
+    with live_db.admin() as holder:
+
+        def hold() -> None:
+            change()
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+
+        between(monkeypatch, hold)
+        try:
+            with pytest.raises(Blocked) as ended:
+                send(engine, live_config, attempt(account, entry, job, timeout=3.0), fake=fake, timeout=3.0)
+        finally:
+            holder.execute("COMMIT")
+    assert ended.value.reason == raised and fake.calls == []
+    assert job_runs(live_db, job)[0][2]["error"] == recorded
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["UPDATE provider_configs SET model_name = 'other' WHERE id = %s", "DELETE FROM provider_configs WHERE id = %s"],
+    ids=["another model", "gone"],
+)
+def test_a_lease_that_runs_out_while_the_last_hop_waits_for_the_entry_is_lease_lost(
+    change: str, later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-03 (4c-1): the last hop holds the job's row, its lease checked, and waits for the entry's row, which another
+    transaction is changing or deleting; the lease runs out meanwhile (the database's clock moved a minute past it).
+    Once that transaction commits, the entry is another version or gone, yet the lease comes first: `lease_lost`, not
+    `provider_changed` or `entry_not_found`; nothing sent, the run settled at 0."""
+    account, entry, job = remote
+    fake, outcome = Fake(), []
+    with live_db.admin() as holder, live_db.admin() as watcher:
+
+        def hold() -> None:
+            holder.execute("BEGIN")
+            holder.execute(change, (entry,))
+
+        between(monkeypatch, hold)
+
+        def trying() -> None:
+            try:
+                send(later, live_config, attempt(account, entry, job), fake=fake)
+                outcome.append("sent")
+            except Blocked as exc:
+                outcome.append(exc.reason)
+
+        racing = threading.Thread(target=trying)
+        racing.start()
+        try:
+            assert waited_for(watcher, holder), "the last hop did not wait for the entry's row"
+            watcher.execute(  # the clock, a minute past the lease
+                "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
+                " FROM jobs WHERE id = %s",
+                (job.id,),
+            )
+        finally:
+            holder.execute("COMMIT")
+        racing.join(10)
+    assert outcome == ["lease_lost"] and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+@pytest.mark.parametrize(("slow", "sent"), [(1.5, False), (0.0, True)], ids=["runs out", "holds"])
+def test_a_lease_that_runs_out_before_the_request_is_written_sends_nothing(
+    slow: float, sent: bool, later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01 (4c-1): by the last hop, the lease has a second left on the database's clock (moved so); every check
+    passes, then giving the headers takes `slow` seconds. Past the lease by then: `lease_lost`, nothing sent, the run
+    settled at 0. Within it: sent."""
+    account, entry, job = remote
+    between(
+        monkeypatch,
+        admin(
+            live_db,
+            "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() - interval '1 second'"
+            " FROM jobs WHERE id = %s",
+            job.id,
+        ),
+    )
+    credentials = egress._credentials
+
+    def given(*args: Any) -> Any:
+        time.sleep(slow)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", given)
+    fake = Fake()
+    if sent:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+        assert fake.calls == [(entry, "probe")]
+        return
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+def a_second_left(live_db: LiveDatabase, job: jobs.Claimed) -> Callable[[], None]:
+    """The database's clock (the `later` engine's) moved to a second before the job's lease runs out."""
+    return admin(
+        live_db,
+        "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() - interval '1 second'"
+        " FROM jobs WHERE id = %s",
+        job.id,
+    )
+
+
+@pytest.mark.parametrize(("slow", "sent"), [(1.5, False), (0.0, True)], ids=["runs out", "holds"])
+def test_a_lease_that_runs_out_as_the_adapter_checks_the_headers_writes_nothing(
+    slow: float, sent: bool, engine: Engine, later: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R5-01 (4c-1): a host entry at a local endpoint, through the real adapter. By the last hop the lease has a second
+    left; the decision passes and hands its headers over, and the adapter's copying them takes `slow` seconds. Past
+    the lease by then: `lease_lost`, the endpoint gets nothing, the run settled at 0. Within it: written, answered."""
+    endpoint = Recorder("127.0.0.1", body=VALID).start()
+    try:
+        url = f"http://127.0.0.1:{endpoint.port}/v1"
+        config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                            model_name="g"))  # fmt: skip
+        account = make_account()
+        settings(live_db, account)
+        entry = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+        job = held_probe(engine, account, entry, confirmed(live_db, entry), cents=0)
+        copied, seen = outbound._copied, []
+
+        def copy(given: Any) -> Any:
+            seen.append(given)
+            if len(seen) == 2:  # the headers the last decision gave (the caller's are copied first)
+                time.sleep(slow)
+            return copied(given)
+
+        monkeypatch.setattr(outbound, "_copied", copy)
+        between(monkeypatch, a_second_left(live_db, job))
+        if sent:
+            egress.send(later, config, attempt(account, entry, job), timeout=TIMEOUT)
+            assert len(endpoint.requests) == 1
+            return
+        with pytest.raises(Blocked) as refused:
+            egress.send(later, config, attempt(account, entry, job), timeout=TIMEOUT)
+        assert refused.value.reason == "lease_lost" and endpoint.requests == [] and len(seen) == 2
+        assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": "lease_lost", "probe_outcome": "none"})]
+        assert settled_at(live_db, job) == [Decimal(0)]
+    finally:
+        endpoint.close()
+
+
+def test_a_refusal_had_once_the_lease_ran_out_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-02 (4c-1): by the last hop the lease has a second left; every check passes, then the entry's key takes a
+    second and a half to turn out unreadable. The lease ran out first: `lease_lost` (`none`), not `key_unreadable`
+    (`failed`, which would decide the job by an attempt no longer its own)."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+
+    def unreadable(*args: Any) -> Any:
+        time.sleep(1.5)
+        raise egress._KeyUnreadable(None)
+
+    monkeypatch.setattr(egress, "_credentials", unreadable)
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+
+
+def test_a_lease_and_a_deadline_both_past_by_the_headers_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C-01 (4c-1): by the last hop the lease has a second left; giving the headers then takes 2.5 seconds, past the
+    lease and past the call's deadline (2 seconds). The lease comes first: `lease_lost`, not `timed_out`; nothing
+    sent, the run settled at 0."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+    credentials = egress._credentials
+
+    def given(*args: Any) -> Any:
+        time.sleep(2.5)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", given)
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job, timeout=2.0), fake=fake, timeout=2.0)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+def test_a_lease_that_runs_out_before_the_fake_receives_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C-02 (4c-1): by the last hop the lease has a second left; the thread in which the fake is to receive the request
+    starts its work a second and a half later (the call's deadline, 5 seconds, still ahead). The lease is looked at in
+    that thread, right before the fake receives: `lease_lost`, the fake's receive never entered (a fake that notes
+    it, R1C-02), the run settled at 0."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+    by_deadline, started = egress._by_deadline, []
+
+    def late(work: Callable[[], Any], end: float, *, written: bool) -> Any:
+        if written:  # the answer, once written: as it is
+            return by_deadline(work, end, written=written)
+
+        def later_on() -> Any:
+            started.append(True)  # the receiving thread did start, late (re-check 2's follow-up)
+            time.sleep(1.5)
+            return work()
+
+        return by_deadline(later_on, end, written=written)
+
+    monkeypatch.setattr(egress, "_by_deadline", late)
+    fake = Receiving(lambda: "received")
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and started == [True] and fake.seen is None and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]

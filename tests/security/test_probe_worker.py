@@ -18,16 +18,16 @@ from typing import Any, cast
 
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
-from test_egress_probe import PRICED, confirmed, earlier_run
+from test_egress_probe import PRICED, between, confirmed, earlier_run, ends, in_flight
 from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
 from app import jobs, worker
-from app.ai import egress, outbound, probe
+from app.ai import egress, fingerprint, outbound, probe
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
 from app.db import RuntimeRoleError, create_db_engine, set_context
@@ -853,3 +853,253 @@ def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
     finally:
         worker._Fatal.found.clear()
     assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at
+
+
+def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
+    engine: Engine,
+    live_config: AppConfig,
+    live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the worker, on the job's last attempt: an earlier attempt's run, in flight at this one's reservation,
+    ends ok between the reservation and the last hop (the same run, updated: R5-03). Nothing is sent; this attempt's
+    run is settled at 0 as `probe_settled`, `none`, and the job succeeds by the earlier run."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    last_attempt(live_db, job_id)
+    earlier_one = in_flight(live_db, account, provider, of_job(job_id))
+    between(monkeypatch, lambda: ends(live_db, earlier_one, "succeeded", {"probe_outcome": "ok", "status": 200}))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
+    with live_db.admin() as su:
+        runs = su.execute(
+            "SELECT id, state, result, actual_cost FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job_id,)
+        ).fetchall()
+    assert [(state, result["probe_outcome"]) for _, state, result, _ in runs] == [
+        ("succeeded", "ok"),
+        ("failed", "none"),
+    ]
+    assert runs[0][0] == earlier_one and runs[1][2]["error"] == "probe_settled" and runs[1][3] == 0
+
+
+@pytest.mark.parametrize(
+    ("url", "unchanged"),
+    [
+        ("http://127.0.0.2:9/v1", ("failed", 1, "address_not_allowed")),  # outside host_networks: refused
+        ("http://127.0.0.1:9/v1", ("retry_wait", 1, "connection_failed")),  # allowed, nothing listening: retried
+    ],
+    ids=["an address not allowed", "nothing listening"],
+)
+def test_another_version_seen_by_a_last_hop_that_wrote_nothing_ends_the_job_provider_changed(
+    url: str, unchanged: tuple[str, int, str], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02 (4c-1): the entry is given another model after the attempt's reservation, and its last hop ends before
+    its last decision, nothing written: refused (`address_not_allowed`) or not connected (`connection_failed`). The
+    decision's checks are made all the same and come first: the job ends `provider_changed`, `none`, not retried
+    (ADR-036 point 6: another version than the one confirmed, whichever step saw it). With the entry unchanged, the
+    same attempt ends as `unchanged`."""
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    keyed: list[object] = []  # each time the last decision gives the headers, the entry's key opened (R2-01)
+    credentials = egress._credentials
+
+    def counted(*args: Any) -> Any:
+        keyed.append(args)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", counted)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == unchanged
+
+    again = queued(engine, live_db, account, provider, cents=0)  # the first, if retried, is not due yet
+
+    def another_model() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+
+    between(monkeypatch, another_model)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, again) == ("failed", 1, "provider_changed")
+    assert outcomes(live_db, again) == [("failed", "none")]
+    assert keyed == []  # the checks made after all read no key: nothing was going to be written
+
+
+def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_was(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02 (4c-1), the other side: a last hop refused before its last decision (`address_not_allowed`) whose own
+    checks cannot be made in time: another transaction gives the entry another model and holds its row until the
+    attempt has ended (10 seconds at most), the checks' time cut to half a second. The attempt ends within a few
+    seconds, the row still held (R4-03: checks that waited for it would end only once it is let go), and the refusal
+    stands: the job fails `address_not_allowed`; a check out of time taken for a refusal would retry it."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+    held, release = threading.Event(), threading.Event()
+
+    def holding() -> None:
+        with live_db.admin() as holder:
+            holder.execute("BEGIN")
+            holder.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+            held.set()
+            release.wait(10)
+            holder.execute("COMMIT")
+
+    holder = threading.Thread(target=holding)
+
+    def hold() -> None:
+        holder.start()
+        assert held.wait(10)
+
+    between(monkeypatch, hold)
+    try:
+        started = time.monotonic()
+        run_once(engine, config, account, None)
+        took, still_held = time.monotonic() - started, holder.is_alive()
+    finally:
+        release.set()
+        holder.join(10)
+    assert still_held and took < 5
+    assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
+    assert outcomes(live_db, job) == [("failed", "failed")]
+
+
+def test_what_checks_after_all_find_in_time_counts_however_long_the_connection_takes_to_let_go(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-02 (4c-1): the probe's own checks, after a last hop refused before its last decision, find at once that the
+    lease is gone; ending their transaction then takes past their time (0.6 seconds, the time cut to half a second).
+    What they found in time counts: the run is recorded `lease_lost`, `none`, not as the refusal (`failed`)."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+    armed: list[int] = []  # the thread whose next transaction end is slow, once
+
+    def slow_end(*args: Any) -> None:
+        if armed and armed[0] == threading.get_ident():
+            armed.clear()
+            time.sleep(0.6)
+
+    def lose_the_lease() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s", (job,))
+        armed.append(threading.get_ident())
+
+    between(monkeypatch, lose_the_lease)
+    event.listen(engine, "commit", slow_end)
+    event.listen(engine, "rollback", slow_end)
+    try:
+        run_once(engine, config, account, None)
+    finally:
+        event.remove(engine, "commit", slow_end)
+        event.remove(engine, "rollback", slow_end)
+    assert armed == []  # the slow end happened
+    assert outcomes(live_db, job) == [("failed", "none")]
+    with live_db.admin() as su:
+        error = su.execute("SELECT result->>'error' FROM ai_runs WHERE job_id = %s", (job,)).fetchone()
+    assert error == ("lease_lost",)
+
+
+@pytest.mark.parametrize(
+    ("url", "ended", "recorded"),
+    [
+        ("http://127.0.0.2:9/v1", ("failed", 1, "address_not_allowed"), ("failed", "failed")),
+        ("http://127.0.0.1:9/v1", ("retry_wait", 1, "handler_error"), ("failed", "none")),
+    ],
+    ids=["an address not allowed", "nothing listening"],
+)
+def test_checks_after_all_that_fail_leave_the_run_recorded_as_it_ended(
+    url: str, ended: tuple[str, int, str], recorded: tuple[str, str], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-02 (4c-1): the probe's own checks, made after a last hop that wrote nothing, raise a database error (the
+    connection lost, say). The run is recorded first as the attempt ended, settled, not left reserved; the error then
+    goes to the handler, which ends the job by the job's runs: failed by the refusal, which concerns the entry, or
+    retried as a handler's error."""
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+
+    def lost(*args: Any) -> Any:
+        raise OperationalError("SELECT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(egress, "_probe_checks", lost)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ended
+    assert outcomes(live_db, job) == [recorded]
+
+
+def test_an_unsafe_role_found_by_checks_after_all_stops_the_worker_writing_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-01 (4c-1): the probe's own checks, made after a last hop that wrote nothing, find the database role unsafe.
+    Nothing more is written with it (recording the run could fail too, and hide the error): the error reaches the
+    worker as it is, which stops; the job and its run are left as they were, to the lease."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+
+    def unsafe(*args: Any) -> Any:
+        raise RuntimeRoleError("found by the checks made after all")
+
+    monkeypatch.setattr(egress, "_probe_checks", unsafe)
+    try:
+        run_once(engine, config, account, None)
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+    assert job_row(live_db, job) == ("running", 1, None)
+    assert outcomes(live_db, job) == [("running", "none")]  # as reserved: not settled
+
+
+def test_what_checks_after_all_find_past_their_time_leaves_the_attempt_as_it_ended(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-02 (4c-1): the probe's own checks, after a last hop that could not connect, find another version, but only
+    once their time (cut to half a second) is past: the last of them, the version, is worked out after its statement
+    (made to take 0.6 seconds here). Too late to count: the attempt ends as it did, `connection_failed`, retried."""
+    url = "http://127.0.0.1:9/v1"  # allowed, nothing listening
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+
+    def slow(*args: Any) -> str:
+        time.sleep(0.6)
+        return "another version"
+
+    between(monkeypatch, lambda: monkeypatch.setattr(fingerprint, "version", slow))
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ("retry_wait", 1, "connection_failed")
+    assert outcomes(live_db, job) == [("failed", "none")]
