@@ -102,11 +102,11 @@ def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
 
 def _ended(refused: egress.Blocked) -> worker.Outcome:
     """What an attempt the egress did not complete does to the job (ADR-036 point 6)."""
-    if refused.reason == "lease_lost":
-        return worker.Retry(refused.reason)  # never written back: the job is not this attempt's
     if refused.reason in JOB_FAILURES or refused.outcome == "failed":
         return worker.Fail(refused.reason)
-    return worker.Retry(refused.reason)  # `none`: says nothing of the entry
+    # `none`, or no run: says nothing of the entry. After `lease_lost` the write-back finds the lease gone (the egress
+    # checked what it checks), so nothing is written: the job is not this attempt's.
+    return worker.Retry(refused.reason)
 
 
 def run(

@@ -18,15 +18,16 @@ from typing import Any, cast
 import pytest
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, text
-from test_egress import settings
+from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_probe import PRICED, confirmed, earlier_run
-from test_egress_settlement import add_entry
+from test_egress_settlement import NOWHERE, add_entry
+from test_outbound import Recorder
 
 from app import jobs, worker
 from app.ai import egress, probe
 from app.ai.fake import Fake
-from app.config import AppConfig
+from app.config import AppConfig, HostModel
 from app.db import create_db_engine
 
 LEASE = timedelta(seconds=6)
@@ -65,6 +66,20 @@ def entry(
     return made
 
 
+@pytest.fixture
+def recorder() -> Iterator[Callable[..., Recorder]]:
+    """A local endpoint on loopback, answering with this status and body: a host model the real adapter reaches."""
+    made: list[Recorder] = []
+
+    def make(**reply: Any) -> Recorder:
+        made.append(Recorder("127.0.0.1", **({"body": VALID} | reply)).start())
+        return made[-1]
+
+    yield make
+    for each in made:
+        each.close()
+
+
 def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.UUID, cents: int = 29) -> uuid.UUID:
     """A probe of the entry as confirmed now, queued as testAIProvider queues it."""
     payload = {
@@ -79,7 +94,7 @@ def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.
         )  # fmt: skip
 
 
-def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake) -> jobs.Claimed:
+def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake | None) -> jobs.Claimed:
     """Claims the workspace's due probe and runs it as the worker does."""
     claimed_at = time.monotonic()
     job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
@@ -313,3 +328,61 @@ def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
         probe.handler(AppConfig.model_construct(database_url="postgresql://nobody@127.0.0.1:9/none")).step == probe.STEP
     )
     assert probe.STEP.total_seconds() > probe.WAIT_BOUND + probe.TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, None, ("succeeded", 1, None)),
+        (404, None, ("failed", 1, "http_status")),  # the model said no: on the entry, no retry
+        (503, None, ("retry_wait", 1, "http_status")),  # says nothing of the entry
+        (200, b"{}", ("failed", 1, "bad_reply")),  # no generation in it
+    ],
+)
+def test_a_host_model_s_answer_through_the_adapter_decides_the_job(
+    status: int, body: bytes | None, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, make_account: Callable[..., Account], recorder: Callable[..., Recorder],
+) -> None:  # fmt: skip
+    """No fake: a host entry at a local endpoint, the request written and the reply read by the real adapter."""
+    endpoint = recorder(status=status, **({"body": body} if body is not None else {}))
+    url = f"http://127.0.0.1:{endpoint.port}/v1"
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)  # a host entry's attempts cost nothing
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == expected and len(endpoint.requests) == 1
+
+
+def test_an_attempt_sends_what_the_entry_s_role_takes(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
+) -> None:
+    """A host embedding entry gets an embedding's request (`input`), and answers it."""
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="embedding", model_name="fake-e"))
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    job = queued(engine, live_db, account, provider, cents=0)
+    fake = Fake()
+    run_once(engine, config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 1, None) and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_a_lease_lost_while_waiting_stops_the_attempt_at_once(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """The heartbeat says the lease is lost: the attempt stops waiting, deciding nothing more."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    lost = threading.Event()
+    lost.set()
+    started = time.monotonic()
+    ended = probe.run(engine, live_config, job, lost, fake=Fake(), pause=30.0)
+    assert ended == worker.Retry("lease_lost") and time.monotonic() - started < 10
