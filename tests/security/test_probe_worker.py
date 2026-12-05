@@ -23,7 +23,7 @@ from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_probe import PRICED, between, confirmed, earlier_run, ends, in_flight
-from test_egress_settlement import NOWHERE, add_entry
+from test_egress_settlement import NOWHERE, add_entry, unsafe_last_decision
 from test_outbound import Recorder
 
 from app import jobs, worker
@@ -853,6 +853,25 @@ def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
     finally:
         worker._Fatal.found.clear()
     assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at
+
+
+def test_a_role_found_unsafe_by_the_last_decision_stops_the_worker(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """A probe's last decision finds the database role unsafe, before anything is written, and recording the run would
+    raise the database's error. The worker's fatal flag is set (its cycle stops on it): the egress wrote nothing more
+    and let the error go on as it is. The job stays running, its run as reserved, to the job's lease."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    recorded = unsafe_last_decision(monkeypatch)
+    try:
+        run_once(engine, live_config, account, Fake())
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+    assert recorded == [] and job_row(live_db, job_id) == ("running", 1, None)
+    assert outcomes(live_db, job_id) == [("running", "none")]  # as reserved: not settled
 
 
 def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
