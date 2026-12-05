@@ -812,3 +812,49 @@ test('a page left while a save is not known stops reading; brought back, it sett
   assert.ok(pendingSave() === null);
   assert.ok(container.querySelector('table') !== null);
 });
+
+test('a page brought back before the next reading was due reads once: the reading due before it left is dropped', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // the next reading is due in 3 s
+    noAnswer, // the reading once it is back: still on its way when those 3 s are up
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'not read a second time');
+});
+
+test('a resend refused with 412 while the page is away reads nothing until it comes back', async () => {
+  let resent: (response: Response) => void = () => {};
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (resent = resolve)),
+    () => json(200, settings([entry({ enabled: false })], { revision: '7' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => resent(json(412, { error: { code: 'precondition_failed' } })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'nothing read while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+});
