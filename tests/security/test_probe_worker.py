@@ -1,0 +1,855 @@
+"""T029 slice 4b-2: the worker runs probe jobs (ADR-036 point 6, results).
+
+Each test claims the job as the worker does and runs it through worker.run_job, its heartbeat and write-back
+included, with the fake model (ADR-036 point 10). A run that ended `ok` ends the job succeeded; one that ended
+`failed` ends it failed with no retry; `none` retries while attempts are left. The egress's refusals for the job end
+it failed: provider_changed, max_cost_exhausted, budget_exhausted. A run of the job in flight holding part of what is
+left is waited for within the same claim, no attempt used; an attempt whose lease is gone changes nothing.
+"""
+
+import json
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from conftest import Account, LiveDatabase
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
+from test_egress import VALID, cfg, settings
+from test_egress_budget import budget
+from test_egress_probe import PRICED, confirmed, earlier_run
+from test_egress_settlement import NOWHERE, add_entry
+from test_outbound import Recorder
+
+from app import jobs, worker
+from app.ai import egress, outbound, probe
+from app.ai.fake import Fake, Request
+from app.config import AppConfig, HostModel
+from app.db import RuntimeRoleError, create_db_engine, set_context
+
+LEASE = timedelta(seconds=6)
+
+
+@pytest.fixture
+def engine(live_config: AppConfig) -> Iterator[Engine]:
+    engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the worker
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')"
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        )
+    yield
+    with live_db.admin() as su:
+        su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+
+
+@pytest.fixture
+def entry(
+    live_db: LiveDatabase, make_account: Callable[..., Account], remote_allowed: None
+) -> Callable[..., tuple[Account, uuid.UUID]]:
+    """A workspace with AI on and a remote fake entry of this model at PRICED (one attempt's ceiling: $0.1045)."""
+
+    def made(model: str = "fake-m") -> tuple[Account, uuid.UUID]:
+        account = make_account()
+        settings(live_db, account)
+        return account, add_entry(live_db, account, "remote", "", prices=PRICED, model=model)
+
+    return made
+
+
+@pytest.fixture
+def recorder() -> Iterator[Callable[..., Recorder]]:
+    """A local endpoint on loopback, answering with this status and body: a host model the real adapter reaches."""
+    made: list[Recorder] = []
+
+    def make(**reply: Any) -> Recorder:
+        made.append(Recorder("127.0.0.1", **({"body": VALID} | reply)).start())
+        return made[-1]
+
+    yield make
+    for each in made:
+        each.close()
+
+
+def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.UUID, cents: int = 29) -> uuid.UUID:
+    """A probe of the entry as confirmed now, queued as testAIProvider queues it."""
+    payload = {
+        "provider_config_id": str(entry), "provider_version": confirmed(live_db, entry), "max_cost_cents": cents,
+        "requested_by": str(account.user_id),
+    }  # fmt: skip
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(account.workspace_id)})
+        return jobs.enqueue(
+            conn, account.workspace_id, probe.AI_PROBE, payload, dedupe_key=uuid.uuid4().hex,
+            max_attempts=probe.MAX_ATTEMPTS,
+        )  # fmt: skip
+
+
+def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake | None) -> jobs.Claimed:
+    """Claims the workspace's due probe and runs it as the worker does."""
+    claimed_at = time.monotonic()
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    worker.run_job(engine, job, probe.handler(config, engine, fake=fake), LEASE, claimed_at)
+    return job
+
+
+def of_job(job_id: uuid.UUID) -> jobs.Claimed:
+    """What earlier_run needs of a job: its id."""
+    return cast(jobs.Claimed, SimpleNamespace(id=job_id))
+
+
+def job_row(live_db: LiveDatabase, job_id: uuid.UUID) -> tuple[str, int, str | None]:
+    with live_db.admin() as su:
+        found = su.execute("SELECT state, attempt, error_code FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert found is not None
+    return found[0], found[1], found[2]
+
+
+def due_now(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
+    """The retry's backoff passed."""
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET next_run_at = now() WHERE id = %s", (job_id,))
+
+
+def outcomes(live_db: LiveDatabase, job_id: uuid.UUID) -> list[tuple[str, str | None]]:
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT state, result->>'probe_outcome' FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job_id,)
+        ).fetchall()
+    return [(state, outcome) for state, outcome in rows]
+
+
+def test_a_probe_answered_ends_the_job_succeeded(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 1, None)
+    assert fake.calls == [(provider, probe.PURPOSE)] and outcomes(live_db, job) == [("succeeded", "ok")]
+
+
+def test_a_5xx_is_retried_and_a_later_answer_ends_the_job_succeeded(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """The first call to fake-flaky answers 503: `none`, retried; the next attempt is answered."""
+    account, provider = entry("fake-flaky")
+    job = queued(engine, live_db, account, provider)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("retry_wait", 1, "http_status")
+    due_now(live_db, job)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 2, None)
+    assert len(fake.calls) == 2 and outcomes(live_db, job) == [("failed", "none"), ("succeeded", "ok")]
+
+
+def test_a_refusal_on_the_entry_fails_the_job_with_no_retry(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (provider,))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "entry_disabled")
+    assert fake.calls == [] and outcomes(live_db, job) == [("failed", "failed")]
+
+
+@pytest.mark.parametrize("change", ["another model", "gone"])
+def test_an_entry_not_the_one_confirmed_fails_the_job_provider_changed(
+    change: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    with live_db.admin() as su:
+        if change == "gone":
+            su.execute("DELETE FROM provider_configs WHERE id = %s", (provider,))
+        else:
+            su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "provider_changed") and fake.calls == []
+
+
+def test_a_first_result_not_known_with_too_little_left_is_not_called_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """T029's acceptance: $0.15 allowed; the first attempt's reply is lost (unknown, counted at its $0.1045 reserved),
+    so the $0.0455 left cannot hold another attempt: the job fails max_cost_exhausted, the model called once."""
+    account, provider = entry("fake-lost")
+    job = queued(engine, live_db, account, provider, cents=15)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("retry_wait", 1, "connection_failed")
+    due_now(live_db, job)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 2, "max_cost_exhausted")
+    assert len(fake.calls) == 1 and outcomes(live_db, job) == [("unknown", "none"), ("failed", "none")]
+
+
+@pytest.mark.parametrize(
+    ("cents", "day_budget", "code"), [(5, None, "max_cost_exhausted"), (29, "0.05", "budget_exhausted")]
+)
+def test_an_attempt_that_does_not_fit_fails_the_job_uncalled(
+    cents: int, day_budget: str | None, code: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """T029's acceptance: what was allowed does not hold one attempt ($0.05 < $0.1045), or the day's budget does not."""
+    account, provider = entry()
+    if day_budget is not None:
+        budget(live_db, account, day_budget)
+    job = queued(engine, live_db, account, provider, cents=cents)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, code) and fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("earlier", "expected"), [("ok", ("succeeded", 1, None)), ("failed", ("failed", 1, "http_status"))]
+)
+def test_a_run_with_a_definite_result_ends_the_job_uncalled(
+    earlier: str, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """A run settled after its worker left (the job not yet written back) decides the job: no second payment."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    result = {"probe_outcome": earlier} | ({"error": "http_status", "status": 404} if earlier == "failed" else {})
+    earlier_run(live_db, account, provider, held, "succeeded" if earlier == "ok" else "failed", result=result)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and fake.calls == []
+
+
+@pytest.mark.parametrize(("settled", "calls"), [("ok", 0), ("none", 1)])
+def test_a_run_in_flight_is_waited_for_within_the_claim(
+    settled: str, calls: int, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """An earlier attempt's run still in flight holds $0.19 of $0.29: this one waits, its lease renewed. The run then
+    ends ok (the job succeeds, uncalled) or none at $0.01 (this attempt goes): either way no attempt is used."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+
+    def settle() -> None:
+        time.sleep(2.5)  # past a third of the lease: the heartbeat renews it meanwhile
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE ai_runs SET state = %s, actual_cost = 0.01, result = result || jsonb_build_object("
+                "'probe_outcome', %s::text) WHERE job_id = %s",
+                ("succeeded" if settled == "ok" else "failed", settled, job_id),
+            )
+
+    settling = threading.Thread(target=settle)
+    settling.start()
+    fake = Fake()
+    try:
+        run_once(engine, live_config, account, fake)
+    finally:
+        settling.join(10)
+    assert job_row(live_db, job_id) == ("succeeded", 1, None) and len(fake.calls) == calls
+
+
+@pytest.mark.parametrize(
+    ("last", "settles", "expected"),
+    [
+        (False, False, ("retry_wait", 1, "probe_waits")),
+        (True, False, ("running", 3, None)),
+        (True, True, ("succeeded", 3, None)),
+    ],
+    ids=["a failed attempt", "the last left to the reaper", "settled while it paused"],
+)
+def test_waiting_past_any_run_s_grace_ends_the_attempt(
+    last: bool, settles: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Bounded: a run still in flight past WAIT_BOUND (0.5 s here, under the 1 s pause) ends the attempt as a failed
+    one, retried; on the job's last attempt nothing is written back and the job stays running for the reaper, which
+    waits for runs in flight (ADR-036 point 6). The bound is checked after a decision: the run ending ok while the
+    attempt paused (right after its first decision) decides the job, uncalled (R1-01)."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 0.5)
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    sending, decided = egress.send, []
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        decided.append(True)
+        try:
+            return sending(*args, **kwargs)
+        finally:
+            if settles and len(decided) == 1:
+                with live_db.admin() as su:
+                    su.execute(
+                        "UPDATE ai_runs SET state = 'succeeded', actual_cost = 0.01, result = result"
+                        ' || \'{"probe_outcome": "ok"}\' WHERE job_id = %s',
+                        (job_id,),
+                    )
+
+    monkeypatch.setattr(egress, "send", send)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and fake.calls == []
+    assert len(decided) == 2  # decided once more after the pause, past the bound
+
+
+def test_an_attempt_whose_lease_is_gone_changes_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """Another worker took the job over before this attempt decided: nothing is sent, recorded or written back."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    claimed_at = time.monotonic()
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    taken = uuid.uuid4()
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_token = %s WHERE id = %s", (taken, job_id))
+    fake = Fake()
+    worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), LEASE, claimed_at)
+    with live_db.admin() as su:
+        token = su.execute("SELECT lease_token FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert job_row(live_db, job_id) == ("running", 1, None) and token == (taken,)
+    assert fake.calls == [] and outcomes(live_db, job_id) == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "outcome", "ends"),
+    [
+        ("provider_changed", None, worker.Fail("provider_changed")),
+        ("max_cost_exhausted", "none", worker.Fail("max_cost_exhausted")),
+        ("budget_exhausted", "none", worker.Fail("budget_exhausted")),
+        ("http_status", "failed", worker.Fail("http_status")),
+        ("http_status", "none", worker.Retry("http_status")),
+        ("timed_out", None, worker.Retry("timed_out")),
+        ("lease_lost", None, worker.Drop("lease_lost")),
+        ("price_changed", "none", worker.Fail("provider_changed")),
+        ("entry_changed", "none", worker.Fail("provider_changed")),
+        ("entry_not_found", "none", worker.Fail("provider_changed")),
+        ("day_changed", "none", worker.Retry("day_changed")),
+    ],
+)
+def test_what_an_attempt_the_egress_did_not_complete_does_to_the_job(
+    reason: str, outcome: str | None, ends: Any
+) -> None:
+    assert probe._ended(egress.Blocked(reason, outcome)) == ends
+
+
+def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
+    """The handler's step bounds it and its write-back (app.worker): it must hold waiting out any run in flight (its
+    time limit and the grace), then one attempt, or the worker would end the process mid-probe."""
+    assert probe.WAIT_BOUND > probe.TIMEOUT + egress.PROBE_GRACE
+    assert (
+        probe.handler(AppConfig.model_construct(database_url="postgresql://nobody@127.0.0.1:9/none")).step == probe.STEP
+    )
+    assert probe.STEP.total_seconds() > probe.WAIT_BOUND + probe.PAUSE + probe.TIMEOUT
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ({"status": 200}, ("succeeded", 1, None)),
+        ({"status": 404}, ("failed", 1, "http_status")),  # the model said no: on the entry, no retry
+        ({"status": 404, "body": b"{}", "announce": 100}, ("failed", 1, "http_status")),  # said no, body cut short
+        ({"status": 503}, ("retry_wait", 1, "http_status")),  # says nothing of the entry
+        ({"status": 200, "body": b"{}"}, ("failed", 1, "bad_reply")),  # no generation in it
+    ],
+    ids=["ok", "404", "404 cut short", "503", "no generation"],
+)
+def test_a_host_model_s_answer_through_the_adapter_decides_the_job(
+    reply: dict[str, Any], expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, make_account: Callable[..., Account], recorder: Callable[..., Recorder],
+) -> None:  # fmt: skip
+    """No fake: a host entry at a local endpoint, the request written and the reply read by the real adapter."""
+    endpoint = recorder(**reply)
+    url = f"http://127.0.0.1:{endpoint.port}/v1"
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)  # a host entry's attempts cost nothing
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == expected and len(endpoint.requests) == 1
+
+
+def test_an_attempt_sends_what_the_entry_s_role_takes(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
+) -> None:
+    """A host embedding entry gets an embedding's request (`input`), and answers it."""
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="embedding", model_name="fake-e"))
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    job = queued(engine, live_db, account, provider, cents=0)
+    fake = Fake()
+    run_once(engine, config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 1, None) and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_a_lease_lost_while_waiting_stops_the_attempt_at_once(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """The heartbeat says the lease is lost: the attempt stops waiting, deciding nothing more."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    lost = threading.Event()
+    lost.set()
+    started = time.monotonic()
+    ended = probe.run(engine, live_config, job, lost, fake=Fake(), pause=30.0)
+    assert ended == worker.Drop("lease_lost") and time.monotonic() - started < 10
+
+
+def test_a_refusal_by_the_last_hop_on_the_entry_fails_the_job(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
+) -> None:
+    """A host model listed at an address outside the instance's host networks: the last hop connects to nothing
+    (address_not_allowed), which concerns the entry: failed, no retry."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
+    assert outcomes(live_db, job) == [("failed", "failed")]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        'UPDATE provider_configs SET capabilities = \'{"prices": {"input": 100, "output": 101}}\' WHERE id = %s',
+        "UPDATE provider_configs SET model_name = 'other' WHERE id = %s",
+        "DELETE FROM provider_configs WHERE id = %s",
+    ],
+    ids=["repriced", "another model", "gone"],
+)
+def test_an_entry_changed_after_the_reservation_ends_the_job_provider_changed(
+    change: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Between the attempt's reservation and its last hop the entry is repriced, given another model, or deleted: the
+    last hop sends nothing (price_changed, entry_changed, entry_not_found), and the job ends provider_changed, not
+    retried, whatever attempts are left (ADR-036 point 6: another version than the one confirmed, whichever step saw
+    it)."""
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    preparing = egress._prepare
+
+    def prepare(*args: Any, **kwargs: Any) -> Any:
+        prepared = preparing(*args, **kwargs)
+        with live_db.admin() as su:
+            su.execute(change, (provider,))
+        return prepared
+
+    monkeypatch.setattr(egress, "_prepare", prepare)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "provider_changed")
+    assert fake.calls == [] and outcomes(live_db, job) == [("failed", "none")]
+
+
+def test_a_lease_seen_lost_writes_nothing_back_though_the_database_renewed_it(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02: the heartbeat's renewal commits, but its reply comes past the lease the worker last confirmed, so `lost`
+    is set while the database still holds the lease for this worker. The attempt, waiting on a run in flight, stops
+    and writes nothing back: the job stays running, with its token, its attempt and no error."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    renewing = jobs.renew
+    claimed_at = time.monotonic()
+
+    def renew(*args: Any, **kwargs: Any) -> Any:
+        renewed = renewing(*args, **kwargs)  # committed
+        time.sleep(max(claimed_at + LEASE.total_seconds() + 0.5 - time.monotonic(), 0))  # its reply, past the lease
+        return renewed
+
+    monkeypatch.setattr(jobs, "renew", renew)
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    fake = Fake()
+    worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), LEASE, claimed_at)
+    with live_db.admin() as su:
+        token = su.execute("SELECT lease_token FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert job_row(live_db, job_id) == ("running", 1, None) and token == (job.lease_token,) and fake.calls == []
+
+
+def test_a_role_read_while_the_entry_was_changed_is_read_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-03: the worker reads the entry's role while the entry is changed (embedding to generation), and it is
+    changed back before the egress decides: the entry is the confirmed one, the request made for another role. Nothing
+    is sent (role_changed, a run of none); the attempt reads the role again within the claim, and the entry answers an
+    embedding's request."""
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="embedding", model_name="fake-e"))
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    job_id = queued(engine, live_db, account, provider, cents=0)
+    making, made = probe.attempt, list[tuple[str, bool]]()
+
+    def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+        first = not made
+        if first:
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET role = 'generation' WHERE id = %s", (provider,))
+        try:
+            call = making(engine, job)
+        finally:
+            if first:
+                with live_db.admin() as su:
+                    su.execute("UPDATE provider_configs SET role = 'embedding' WHERE id = %s", (provider,))
+        assert call.probe is not None
+        made.append((call.probe.role, "messages" in call.payload))
+        return call
+
+    monkeypatch.setattr(probe, "attempt", attempt)
+    fake = Fake()
+    run_once(engine, config, account, fake)
+    assert made == [("generation", True), ("embedding", False)]
+    assert job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == [(provider, probe.PURPOSE)]
+    assert outcomes(live_db, job_id) == [("failed", "none"), ("succeeded", "ok")]
+
+
+class Settling(Fake):
+    """A fake that, once a request was written and before its reply is read, lets `settle` end another run."""
+
+    def __init__(self, settle: Callable[[], None]) -> None:
+        super().__init__()
+        self.settle = settle
+
+    def answer(self, request: Request) -> outbound.Reply:
+        self.settle()
+        return super().answer(request)
+
+
+def end_earliest(live_db: LiveDatabase, job_id: uuid.UUID, state: str, result: dict[str, Any]) -> None:
+    """The job's earliest run ends as `state`, its result added to."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE ai_runs SET state = %s, actual_cost = 0, result = result || %s::jsonb WHERE id ="
+            " (SELECT id FROM ai_runs WHERE job_id = %s ORDER BY created_at, id LIMIT 1)",
+            (state, json.dumps(result), job_id),
+        )
+
+
+@pytest.mark.parametrize(
+    ("then", "last", "expected"),
+    [
+        ("ok", True, ("succeeded", 3, None)),
+        ("failed", False, ("failed", 1, "http_status")),
+    ],
+    ids=["ended ok", "ended failed"],
+)
+def test_a_run_that_ends_while_this_attempt_is_in_flight_decides_the_job(
+    then: str | None, last: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """R2-01: an earlier attempt's run is in flight, reserving nothing, so this attempt goes too. While this attempt's
+    request is in flight the earlier run ends ok (or failed on the entry); this attempt's own answer is a 503, which
+    says nothing of the entry. The job ends as the run that ended says, on the job's last attempt too."""
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    ends = {
+        "ok": ("succeeded", {"probe_outcome": "ok", "status": 200}),
+        "failed": ("failed", {"probe_outcome": "failed", "error": "http_status", "status": 404}),
+    }
+
+    def settle() -> None:
+        if then is not None:
+            end_earliest(live_db, job_id, *ends[then])
+
+    fake = Settling(settle)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and fake.calls == [(provider, probe.PURPOSE)]
+
+
+@pytest.mark.parametrize(
+    ("when", "last", "expected"),
+    [
+        ("after", False, ("succeeded", 1, None)),  # its run settled ok, the commit's reply lost
+        ("before", True, ("running", 3, None)),  # nothing settled, on the job's last attempt: left to the reaper
+        ("before", False, ("retry_wait", 1, "handler_error")),  # as any handler's exception
+    ],
+    ids=["settled, then lost", "last, nothing settled", "nothing settled"],
+)
+def test_an_attempt_the_database_failed_ends_by_the_job_s_runs(
+    when: str, last: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-02: the egress raises the database's error, after its run was settled ok (the commit's reply lost) or before
+    anything was recorded. A run that ended decides the job; else the job's last attempt writes nothing back."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    sending = egress.send
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        if when == "after":
+            sending(*args, **kwargs)
+        raise OperationalError("COMMIT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(egress, "send", send)
+    run_once(engine, live_config, account, Fake())
+    assert job_row(live_db, job_id) == expected
+
+
+def test_a_lease_seen_lost_while_the_role_is_read_sends_nothing_more(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-03: the attempt waits on a run in flight. While it reads the entry's role again, the heartbeat says the lease
+    is lost and the run in flight ends (none, at $0.01, so this attempt would now fit): nothing more is decided or
+    sent."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    lost = threading.Event()
+    making, sending, sent = probe.attempt, egress.send, list[bool]()
+
+    def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+        call = making(engine, job)
+        if sent:  # the second read
+            end_earliest(live_db, job_id, "failed", {"probe_outcome": "none", "error": "http_status", "status": 503})
+            lost.set()
+        return call
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        sent.append(True)
+        return sending(*args, **kwargs)
+
+    monkeypatch.setattr(probe, "attempt", attempt)
+    monkeypatch.setattr(egress, "send", send)
+    fake = Fake()
+    ended = probe.run(engine, live_config, job, lost, fake=fake, pause=0.01)
+    assert ended == worker.Drop("lease_lost") and len(sent) == 1 and fake.calls == []
+
+
+def last_attempt(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
+    """The job's next claim is its last."""
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+
+
+@pytest.mark.parametrize(("raises", "expected"), [(1, ("succeeded", 3, None)), (2, ("running", 3, None))])
+def test_an_outcome_whose_write_back_raised_is_not_recorded_as_a_handler_error(
+    raises: int, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-01: on the job's last attempt its run ends ok, committed; writing the job's end back then raises the
+    database's error, once or twice. It is written back once more: the job succeeds, or, raising again, stays running
+    for the reaper. Never failed handler_error over a run that ended ok."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    last_attempt(live_db, job_id)
+    completing, tried = jobs.complete, []
+
+    def complete(*args: Any, **kwargs: Any) -> Any:
+        tried.append(True)
+        if len(tried) <= raises:
+            raise OperationalError("UPDATE jobs", None, Exception("the connection closed"))
+        return completing(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, "complete", complete)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and len(tried) == 2
+    assert outcomes(live_db, job_id) == [("succeeded", "ok")] and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_a_role_read_the_database_failed_ends_by_the_job_s_runs(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-02: a run of the job already ended ok; on the job's last attempt, reading the entry's role raises the
+    database's error. The run decides the job: succeeded, nothing sent."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result={"probe_outcome": "ok"})
+    last_attempt(live_db, job_id)
+    monkeypatch.setattr(probe, "READ_ROLE", f"{probe.READ_ROLE} AND 1 / 0 = 1")  # division by zero
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
+
+
+@pytest.mark.parametrize("decided", ["probe_failed", "probe_waits"])
+def test_a_run_that_ends_ok_once_the_egress_decided_decides_the_job(
+    decided: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-03: the egress decides the attempt: a run of the job ended failed, or one in flight holds part of what is left
+    past WAIT_BOUND (0 here). Before the attempt ends, the run in flight ends ok: the job succeeds, uncalled."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 0.0)
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    if decided == "probe_failed":
+        failed = {"probe_outcome": "failed", "error": "http_status", "status": 404}
+        earlier_run(live_db, account, provider, held, "failed", actual="0.01", result=failed)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+    sending, refused = egress.send, []
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return sending(*args, **kwargs)
+        except egress.Blocked as decision:
+            refused.append(decision.reason)
+            with live_db.admin() as su:
+                su.execute(
+                    "UPDATE ai_runs SET state = 'succeeded', actual_cost = 0.01, result = result"
+                    " || '{\"probe_outcome\": \"ok\"}' WHERE job_id = %s AND state = 'running'",
+                    (job_id,),
+                )
+            raise
+
+    monkeypatch.setattr(egress, "send", send)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert refused == [decided] and job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == []
+
+
+@pytest.mark.parametrize(("then", "expected"), [("ok", ("succeeded", 3, None)), ("none", ("failed", 3, "http_status"))])
+def test_the_last_attempt_waits_for_a_run_in_flight_before_it_ends_the_job(
+    then: str, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01: on the job's last attempt an earlier attempt's run is in flight, reserving nothing, so this attempt goes
+    too; its own answer is a 503, which says nothing of the entry. Reading the job's runs again, the attempt finds that
+    run in flight, the job still running; the run then ends ok or none, and the attempt's next read ends the job as it
+    says (succeeded, or failed with its attempts used), sending nothing more."""
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    last_attempt(live_db, job_id)
+    ends = {
+        "ok": ("succeeded", {"probe_outcome": "ok", "status": 200}),
+        "none": ("failed", {"probe_outcome": "none", "error": "http_status", "status": 503}),
+    }
+    reading, seen = probe._runs, []
+
+    def runs(engine: Engine, job: jobs.Claimed) -> Any:
+        found = reading(engine, job)
+        seen.append((found.in_flight, job_row(live_db, job_id)))
+        if len(seen) == 1:  # the attempt found it in flight: it ends now
+            end_earliest(live_db, job_id, *ends[then])
+        return found
+
+    monkeypatch.setattr(probe, "_runs", runs)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert seen == [(True, ("running", 3, None)), (False, ("running", 3, None))]
+    assert job_row(live_db, job_id) == expected and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_the_last_attempt_waits_for_a_run_in_flight_up_to_the_bound(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01: as above, but the run stays in flight. On a clock the test moves (each read of the job's runs moves it to
+    0, 40, 80, WAIT_BOUND - 0.1 and then WAIT_BOUND seconds past the attempt's start), the attempt keeps reading until
+    the bound and only then leaves the job to the reaper: Drop, nothing written back, nothing more sent."""
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    last_attempt(live_db, job_id)
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    clock, marks = [0.0], [0.0, 40.0, 80.0, probe.WAIT_BOUND - 0.1, probe.WAIT_BOUND]
+    monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    reading, read = probe._runs, []
+
+    def runs(engine: Engine, job: jobs.Claimed) -> Any:
+        found = reading(engine, job)
+        read.append(found.in_flight)
+        clock[0] = marks[len(read) - 1]  # past the fifth read: IndexError, the attempt raised
+        return found
+
+    monkeypatch.setattr(probe, "_runs", runs)
+    fake = Fake()
+    ended = probe.run(engine, live_config, job, threading.Event(), fake=fake, pause=0.01)
+    assert ended == worker.Drop("http_status") and read == [True] * len(marks)
+    assert job_row(live_db, job_id) == ("running", 3, None) and fake.calls == [(provider, probe.PURPOSE)]
+
+
+@pytest.mark.parametrize("found", ["reading the role", "reading the runs again"])
+def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
+    found: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-02: on the job's last attempt a connection of the probe's finds the database role unsafe, reading the
+    entry's role (a run of the job already ended ok, readable on another connection), or reading the job's runs again
+    after the egress raised the database's error. Nothing is written back and the worker's fatal flag is set (its
+    cycle stops on it); the job stays running."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    if found == "reading the role":
+        earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result={"probe_outcome": "ok"})
+    last_attempt(live_db, job_id)
+    made: list[bool] = []
+    unsafe_at = 1 if found == "reading the role" else 2
+
+    def unsafe_once(conn: Any, **kwargs: Any) -> None:
+        made.append(True)
+        if len(made) == unsafe_at:
+            raise RuntimeRoleError("found by a new connection")
+        set_context(conn, **kwargs)
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        raise OperationalError("COMMIT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(probe, "set_context", unsafe_once)
+    if found == "reading the runs again":
+        monkeypatch.setattr(egress, "send", send)
+    try:
+        run_once(engine, live_config, account, Fake())
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+    assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at

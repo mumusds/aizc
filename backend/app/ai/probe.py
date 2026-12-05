@@ -7,23 +7,60 @@ is the request's Idempotency-Key within the workspace, so a retried request find
 
 Each attempt sends a synthetic request that holds no resource content, through every check of the egress: a user
 message `ping` with `max_tokens` 1 for a generation entry, the input `ping` for an embedding entry, and `ping` as
-the query and the one document for a rerank entry. The worker that runs it is T029's next slice.
+the query and the one document for a rerank entry.
+
+The worker runs each attempt (`handler`): the egress decides it under the settings row's and the job row's locks,
+records its run with the job, and sends it. A run that ended `ok` ends the job succeeded, one that ended `failed` (on
+the entry) ends it failed, and `none` retries while attempts are left; the egress's refusals for the job (the version
+confirmed, what was allowed, the day's budget) end it failed, and an entry repriced, changed or gone by the last hop
+ends it `provider_changed`. While a run of the job still in flight holds part of what is left, or the entry's role
+the request was made for is not the confirmed entry's, the attempt is decided again within the same claim, its locks
+let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back, and
+the job's last attempt leaves to the reaper what it cannot decide (a run still in flight, the database's error).
 """
 
+import logging
+import threading
+import time
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
-from app import jobs
-from app.ai import adapter
+from sqlalchemy import Engine, text
+
+from app import jobs, worker
+from app.ai import adapter, egress
+from app.ai.fake import Fake
+from app.config import AppConfig
+from app.db import RuntimeRoleError, set_context
 
 AI_PROBE = "ai_probe"
 MAX_ATTEMPTS = 3
+PURPOSE, PROMPT_VERSION = "probe", "probe-1"  # what its runs record
+TIMEOUT = 30.0  # seconds: each attempt's call, from which a later attempt's grace for it counts
+PAUSE = 1.0  # seconds between decisions while a run of the job in flight holds part of what is left
+# Past this, no run of the job can still count as in flight (its time limit and the grace, with room): an attempt
+# decided once more after it and still waiting (the runs' clock is the database's, this one the worker's) ends as a
+# failed attempt, or, on the job's last, leaves the job to the reaper, which waits for runs in flight (ADR-036 point 6).
+WAIT_BOUND = TIMEOUT + egress.PROBE_GRACE + 30.0
+# The handler's: waiting, a pause, one last decision and its call, and writing back.
+STEP = timedelta(seconds=WAIT_BOUND + PAUSE + TIMEOUT + 60.0)
+# The egress's refusals after which the attempt is decided again within the claim: not an attempt (ADR-036 point 6).
+AGAIN = frozenset({"probe_waits", "role_changed"})
+# The egress's refusals that end the job failed, whatever its run's outcome (ADR-036 point 6).
+JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exhausted"})
+# The last hop's refusals of an entry whose prices or identity changed since the attempt reserved, or that is gone:
+# another version than the one confirmed, so the job ends provider_changed, whichever step saw it (ADR-036 point 6).
+CHANGED = frozenset({"price_changed", "entry_changed", "entry_not_found"})
+READ_ROLE = "SELECT role FROM provider_configs WHERE workspace_id = :ws AND id = :id"
 JOB = jobs.JobType(
     AI_PROBE,
     {"provider_config_id": "uuid", "provider_version": "hex64", "max_cost_cents": "int", "requested_by": "uuid"},
     required=frozenset({"provider_config_id", "provider_version", "max_cost_cents", "requested_by"}),
 )
 jobs.register(JOB)
+log = logging.getLogger(__name__)
 
 
 def dedupe_key(idempotency_key: str) -> str:
@@ -52,3 +89,146 @@ def cents(amount: float) -> int:
     if whole != whole.to_integral_value():
         raise ValueError("at most two decimal places")
     return int(whole)
+
+
+def dollars(cents: int) -> Decimal:
+    """What a payload's whole cents allow, in dollars, exactly."""
+    return Decimal(cents).scaleb(-2)
+
+
+def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+    """The call an attempt of the probe job makes: the request for the entry's role, as the user who asked."""
+    payload = job.payload
+    entry, user = UUID(str(payload["provider_config_id"])), UUID(str(payload["requested_by"]))
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=job.workspace_id, user_id=user)
+        role = conn.execute(text(READ_ROLE), {"ws": job.workspace_id, "id": entry}).scalar_one_or_none()
+    # An entry gone is not sent to whatever the request: the egress ends the job on its runs, or provider_changed.
+    role = role or "generation"
+    held = egress.Probe(
+        job.id, job.lease_token, str(payload["provider_version"]), dollars(int(payload["max_cost_cents"])), TIMEOUT,
+        role,
+    )  # fmt: skip
+    return egress.Call(job.workspace_id, user, entry, (), PURPOSE, PROMPT_VERSION, request(role), held)
+
+
+def _ended(refused: egress.Blocked) -> worker.Outcome:
+    """What an attempt the egress did not complete does to the job (ADR-036 point 6)."""
+    if refused.reason == "lease_lost":
+        return worker.Drop(refused.reason)  # the job is not this attempt's: nothing written back
+    if refused.reason in CHANGED:
+        return worker.Fail("provider_changed")
+    if refused.reason in JOB_FAILURES or refused.outcome == "failed":
+        return worker.Fail(refused.reason)
+    return worker.Retry(refused.reason)  # `none`, or no run: says nothing of the entry
+
+
+def _runs(engine: Engine, job: jobs.Claimed) -> Any:
+    """The job's runs now, as the egress reads them (PROBE_RUNS): whether one ended ok or failed (the first failed
+    one's error), and whether one is still in flight within its call's time limit and the grace."""
+    params = {"ws": job.workspace_id, "job": job.id, "most": egress.PROBE_MOST, "timeout": TIMEOUT}
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
+        return conn.execute(text(egress.PROBE_RUNS), params | {"grace": egress.PROBE_GRACE}).one()
+
+
+def _settled(engine: Engine, job: jobs.Claimed) -> worker.Outcome | None:
+    """What the job's runs decide, now: succeeded on one that ended ok, failed on one that ended failed, else None."""
+    runs = _runs(engine, job)
+    if runs.ok:
+        return worker.Done()
+    return worker.Fail(runs.failed_error or "probe_failed") if runs.failed else None
+
+
+def _unless_settled(
+    engine: Engine, job: jobs.Claimed, ending: worker.Outcome, lost: threading.Event, pause: float, until: float
+) -> worker.Outcome:
+    """An attempt about to end the job other than succeeded reads the job's runs again: one that ended ok meanwhile
+    (sent while this attempt's was in flight, say) ends it succeeded, and one that ended failed ends it failed rather
+    than retried (ADR-036 point 6, R2-01). A retry on the job's last attempt would end it failed: while a run of the
+    job is still in flight it waits for that run within the claim, sending nothing, and past the bound leaves the job to
+    the reaper, which waits too (ADR-036 point 6: the last claim does not fail a probe that then succeeds; R4-01).
+    Known limit: a run settled after the last read and before the write-back is not seen; the write-back reading the
+    runs under the job's row lock, which settlement takes first, is T029 slice 4c's."""
+    if isinstance(ending, worker.Done | worker.Drop):
+        return ending
+    while True:
+        runs = _runs(engine, job)
+        if runs.ok:
+            return worker.Done()
+        if isinstance(ending, worker.Fail):
+            return ending
+        if runs.failed:
+            return worker.Fail(runs.failed_error or "probe_failed")
+        if job.attempt < job.max_attempts or not runs.in_flight:
+            return ending
+        if time.monotonic() >= until:
+            return worker.Drop(ending.code)
+        if lost.wait(pause):
+            return worker.Drop("lease_lost")
+
+
+def run(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, *, fake: Fake | None = None,
+    pause: float = PAUSE,
+) -> worker.Outcome:  # fmt: skip
+    """One attempt of a probe job (`_attempt`). What it raised (the database's error, say) is as any handler's
+    exception, but on the job's last attempt: nothing is written back, and the reaper ends the job (ADR-036 point 6)."""
+    try:
+        return _attempt(engine, config, job, lost, fake, pause)
+    except RuntimeRoleError:
+        raise  # the worker stops on it (R4-02)
+    except Exception as exc:
+        if job.attempt < job.max_attempts:
+            raise
+        log.warning("probe job %s: its last attempt raised %s; left to the reaper", job.id, type(exc).__name__)
+        return worker.Drop("handler_error")
+
+
+def _attempt(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, fake: Fake | None, pause: float
+) -> worker.Outcome:
+    """Decided again (its request made again) while a run of the job in flight holds part of what is left, or its
+    request was made for a role not the confirmed entry's. The bound is checked after a decision, never on one made
+    before a pause: a run that ended while the attempt paused decides the job (R1-01). Every ending but succeeded reads
+    the job's runs again (`_unless_settled`), and so does an attempt that raised, reading the role too (R3-02,
+    R3-03)."""
+    until = time.monotonic() + WAIT_BOUND
+    while True:
+        try:
+            call = attempt(engine, job)
+            if lost.is_set():  # seen lost while the role was read: nothing more is decided or sent (R2-03)
+                return worker.Drop("lease_lost")
+            egress.send(engine, config, call, timeout=TIMEOUT, fake=fake)
+        except egress.ProbeSettled as settled:  # a run of the job already ended ok or failed: nothing sent
+            if settled.reason == "probe_ok":
+                return worker.Done()
+            return _unless_settled(engine, job, worker.Fail(settled.error or settled.reason), lost, pause, until)
+        except egress.Blocked as refused:
+            if refused.reason not in AGAIN:
+                return _unless_settled(engine, job, _ended(refused), lost, pause, until)
+            waited = refused.reason
+        except RuntimeRoleError:
+            raise  # the role is unsafe: nothing more is read (R4-02)
+        except Exception:  # the database's, say: its run may have been settled, the commit's reply lost (R2-02)
+            decided = _settled(engine, job)  # raises in turn: then as what the attempt raised
+            if decided is None:
+                raise
+            return decided
+        else:
+            return worker.Done()
+        if time.monotonic() >= until:
+            if job.attempt >= job.max_attempts:  # the reaper ends it, once runs in flight ended (ADR-036 point 6)
+                return worker.Drop(waited)
+            return _unless_settled(engine, job, worker.Retry(waited), lost, pause, until)
+        # Its locks are let go and the heartbeat renews its lease meanwhile: waiting is not an attempt.
+        if lost.wait(pause):
+            return worker.Drop("lease_lost")  # the lease may be someone else's: nothing written back (R1-02)
+
+
+def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
+    """The worker's handler of probe jobs; its own engine, as the worker's (one lease per transaction), unless given.
+    `fake`: the fake model a test registered (ADR-036 point 10); never in production. Its outcome is kept: the job's
+    runs hold it (R3-01)."""
+    calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
+    return worker.Handler(lambda job, lost: run(calls, config, job, lost, fake=fake), step=STEP, keeps_outcome=True)

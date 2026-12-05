@@ -38,10 +38,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         migrate.upgrade(url)
         log.info("database schema at revision %s", migrate.current(url))
         return 0
+    from app.ai import probe
+    from app.config import load_app_config
     from app.pipeline import HANDLERS
     from app.worker import run
 
-    return run(HANDLERS)
+    config = load_app_config()  # a configuration error ends the process here, as it does for serve and migrate
+    return run({**HANDLERS, probe.AI_PROBE: probe.handler(config)}, database_url=config.database_url)
 
 
 if __name__ == "__main__":
