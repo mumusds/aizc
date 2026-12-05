@@ -232,8 +232,8 @@ def test_an_attempt_whose_lease_is_gone_records_nothing(
 def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
 ) -> None:
-    """A transaction holding the job's row lets its lease run out and commits while the attempt waits for the row:
-    the attempt sees the lease gone (a check in a statement of its own, after the wait)."""
+    """A transaction holding the job's row moves its lease to run out while the attempt waits for the row, and commits
+    once it has: the attempt sees the lease gone, by the time after its wait (its transaction began before)."""
     account, entry, job = remote
     outcome: list[str] = []
 
@@ -259,10 +259,42 @@ def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
                 break
             assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
             time.sleep(0.02)
-        holder.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job.id,))
+        holder.execute(
+            "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '200 milliseconds' WHERE id = %s",
+            (job.id,),
+        )
+        time.sleep(0.4)
         holder.execute("COMMIT")
     racing.join(10)
     assert outcome == ["lease_lost"] and job_runs(live_db, job) == []
+
+
+def test_an_attempt_waits_for_a_last_hop_holding_the_job_s_row(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """The last hop holds the job's row FOR SHARE until its request is written (ADR-036 point 6): an attempt takes it
+    FOR UPDATE, so it waits."""
+    account, entry, job = remote
+    fake = Fake()
+    racing = threading.Thread(target=lambda: send(engine, live_config, attempt(account, entry, job), fake=fake))
+    with live_db.admin() as holder, live_db.admin() as watcher:
+        holder.execute("BEGIN")
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE", (job.id,))
+        racing.start()
+        deadline = time.monotonic() + 10
+        while True:
+            waiting = watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                (holder.info.backend_pid,),
+            ).fetchone()
+            if waiting and waiting[0] > 0:
+                break
+            assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
+            time.sleep(0.02)
+        assert fake.calls == []
+        holder.execute("COMMIT")
+    racing.join(10)
+    assert fake.calls == [(entry, "probe")]
 
 
 @pytest.mark.parametrize(
@@ -299,10 +331,11 @@ def test_a_job_with_a_definite_result_sends_and_records_nothing(
         (("unknown", "0.19", None), "max_cost_exhausted"),  # not known: counted at what it reserved
         (("failed", "0", "0.1855"), None),  # 0.29 - 0.1855 = 0.1045: the ceiling fits exactly
         (("running", "0.19", None), "probe_waits"),  # still in flight: waited for, nothing recorded
+        (("reserved", "0.19", None), "probe_waits"),  # reserved, not yet written: in flight too
         (("running", "0.19", None, 66), "max_cost_exhausted"),  # past its time limit (5 s) and the grace (60 s)
         (("running", "0.19", None, 64), "probe_waits"),
     ],
-    ids=["settled", "unknown", "exactly", "in flight", "past the grace", "within the grace"],
+    ids=["settled", "unknown", "exactly", "in flight", "reserved", "past the grace", "within the grace"],
 )
 def test_an_attempt_fits_what_the_user_allowed_less_what_the_job_spent(
     earlier: tuple[Any, ...], reason: str | None, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
@@ -311,7 +344,8 @@ def test_an_attempt_fits_what_the_user_allowed_less_what_the_job_spent(
     account, entry, job = remote
     state, reserved, actual, *age = earlier
     earlier_run(live_db, account, entry, job, state, reserved=reserved, actual=actual,
-                result={"probe_outcome": "none"} if state != "running" else {}, age=age[0] if age else 0)  # fmt: skip
+                result={"probe_outcome": "none"} if state not in ("running", "reserved") else {},
+                age=age[0] if age else 0)  # fmt: skip
     fake = Fake()
     if reason is None:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
@@ -362,6 +396,11 @@ def test_a_host_attempt_checks_neither_what_was_allowed_nor_the_budget(
         ("succeeded", {"status": 200}, "ok"),
         ("failed", {"error": "http_status", "status": 404}, "failed"),
         ("failed", {"error": "http_status", "status": 503}, "none"),
+        ("failed", {"error": "http_status", "status": 400}, "failed"),
+        ("failed", {"error": "http_status", "status": 499}, "failed"),
+        ("failed", {"error": "http_status", "status": 500}, "none"),
+        ("failed", {"error": "http_status", "status": 302}, "none"),
+        ("succeeded", {"probe_outcome": "none"}, "ok"),
         ("failed", {"error": "bad_reply", "status": 200}, "failed"),
         ("failed", {"error": "key_unreadable"}, "failed"),
         ("failed", {"error": "timed_out"}, "none"),
@@ -371,3 +410,23 @@ def test_a_host_attempt_checks_neither_what_was_allowed_nor_the_budget(
 )
 def test_a_run_s_probe_outcome(state: str, result: dict[str, Any], outcome: str) -> None:
     assert egress.probe_outcome(state, result) == outcome
+
+
+# ADR-036 point 6: the entry's own failures, and the refusals of this attempt only (or of the egress's own checks).
+ON_THE_ENTRY = [
+    "bad_reply", "bad_payload", "bad_url", "insecure_transport", "key_unreadable", "address_not_allowed",
+    "entry_disabled", "workspace_ai_disabled", "workspace_remote_disabled", "instance_remote_disabled",
+    "location_not_allowed", "not_a_direct_target", "host_model_not_configured", "fake_unavailable", "price_unknown",
+]  # fmt: skip
+OF_THIS_ATTEMPT = [
+    "lease_lost", "day_changed", "price_changed", "max_cost_exhausted", "budget_exhausted", "spend_unknown",
+    "timed_out", "provider_changed", "entry_changed", "call_changed", "interrupted", "reply_too_large",
+    "unresolvable", "bad_header",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("error", ON_THE_ENTRY + OF_THIS_ATTEMPT)
+def test_a_failed_run_s_probe_outcome_by_its_error(error: str) -> None:
+    expected = "failed" if error in ON_THE_ENTRY else "none"
+    assert egress.probe_outcome("failed", {"error": error}) == expected
+    assert egress.probe_outcome("unknown", {"error": error}) == "none"
