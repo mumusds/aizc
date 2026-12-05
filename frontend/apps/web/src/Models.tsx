@@ -6,12 +6,14 @@ import type { MessageKey } from './i18n.ts';
 import {
   type AISettings,
   type Done,
+  type HostModel,
   keepOnlyFor,
   keepSave,
   markOutdated,
   outdatedSession,
   pendingSave,
   type Provider,
+  type ProviderWrite,
   refusal,
   refused,
   type Role,
@@ -22,6 +24,7 @@ import {
   written,
 } from './modelSaves.ts';
 import { BudgetDialog } from './BudgetDialog.tsx';
+import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -101,7 +104,9 @@ export function Models() {
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
-  const opener = useRef<HTMLElement | null>(null); // the button that opened it
+  // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
+  const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
+  const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const regain = useRef<HTMLElement | null>(null); // where focus was when the save on its way was sent
   const day = useRef(utcDay(now)); // the UTC day as the page saw it last
   const [overnight, setOvernight] = useState(false); // a day began since the settings shown were asked for
@@ -405,6 +410,7 @@ export function Models() {
         setSettings(null); // now: a page kept in the back-forward cache is kept as it is
         setBusy(false);
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
+        setForm(null); // nor an entry being added or edited
         setOvernight(false); // brought back, the settings are read anew
       });
     };
@@ -507,7 +513,9 @@ export function Models() {
   // Retired entries are switched off together or not at all: one at a time, each would hold back the save of the rest.
   const allOff = (body: Write): Write => ({
     ...body,
-    providers: body.providers.map((each) => (retired.has(each.id) ? { ...each, enabled: false } : each)),
+    providers: body.providers.map((each) =>
+      each.id !== undefined && retired.has(each.id) ? { ...each, enabled: false } : each,
+    ),
   });
   const toggle = (provider: Provider) => {
     if (provider.retired && !provider.enabled) notify('settings.models.retired_on', 'warn');
@@ -553,14 +561,52 @@ export function Models() {
     maximumFractionDigits: 2,
   });
   const budget = settings.daily_budget;
-  // Held back before the dialog opens, as the prototype's stop(): an amount entered could not be saved.
-  const changeBudget = (button: HTMLElement) => {
+  // Held back before a dialog opens, as the prototype's stop(): what is entered there could not be saved.
+  const opens = (button: HTMLElement, open: () => void) => {
     const first = late[0];
     if (first) notify('settings.models.retired_first', 'warn', { name: first.name });
     else {
       opener.current = button;
-      setBudgeting(true);
+      open();
     }
+  };
+  // ADR-042 point 4. The instance's models no entry has yet: an entry is one of them when all four fields are the same.
+  const same = (entry: Provider, model: HostModel) =>
+    entry.base_url === model.base_url &&
+    entry.provider_type === model.provider_type &&
+    entry.role === model.role &&
+    entry.model_name === model.model_name;
+  const free = settings.host_models.filter(
+    (model) => !providers.some((each) => each.location === 'host' && same(each, model)),
+  );
+  const full = providers.length >= MOST;
+  // An entry is added only while there is room in the settings saved from (the server takes no more than 20).
+  const add = (entry: ProviderWrite) => {
+    if (full) notify('settings.models.full', 'warn');
+    else save((body) => ({ ...body, providers: [...body.providers, entry] }), [], opener.current);
+  };
+  const addRemote = (remote: Remote) =>
+    add({
+      ...remote,
+      location: 'remote',
+      role: 'generation',
+      provider_type: 'openai_compatible',
+      connector_id: null,
+      enabled: true,
+    });
+  const addHost = (model: HostModel, name: string) =>
+    add({ ...model, name, location: 'host', connector_id: null, enabled: true, input_price: null, output_price: null });
+  // Saved over the settings as read now: an entry deleted since is not brought back (the prototype's way).
+  const edit = (entry: Provider, remote: Remote) => {
+    if (!providers.some((each) => each.id === entry.id)) return;
+    save(
+      (body) => ({
+        ...body,
+        providers: body.providers.map((each) => (each.id === entry.id ? { ...each, ...remote } : each)),
+      }),
+      [],
+      opener.current,
+    );
   };
   const midnight = new Date(now);
   midnight.setUTCHours(24, 0, 0, 0);
@@ -570,10 +616,30 @@ export function Models() {
   return (
     <div className="stack">
       <section className="panel">
-        <h2 className="panel__head" id={heading}>
-          {text('settings.section.models')}
-        </h2>
-        {(late.length > 0 || providers.length >= MOST) && (
+        <div className="panel__bar">
+          <h2 id={heading}>{text('settings.section.models')}</h2>
+          <span className="inline">
+            <Button
+              small
+              disabled={busy || full}
+              title={full ? text('settings.models.full') : undefined}
+              onClick={(event) => opens(event.currentTarget, () => setForm({ kind: 'remote', entry: null }))}
+            >
+              {text('settings.models.add_remote')}
+            </Button>
+            {free.length > 0 && (
+              <Button
+                small
+                disabled={busy || full}
+                title={full ? text('settings.models.full') : undefined}
+                onClick={(event) => opens(event.currentTarget, () => setForm({ kind: 'host' }))}
+              >
+                {text('settings.models.add_host')}
+              </Button>
+            )}
+          </span>
+        </div>
+        {(late.length > 0 || full) && (
           <div className="panel__body stack">
             {late.map((each) => (
               <p key={each.id} className="note note--warn">
@@ -587,7 +653,7 @@ export function Models() {
                 </Button>
               </div>
             )}
-            {providers.length >= MOST && <p className="note">{text('settings.models.full')}</p>}
+            {full && <p className="note">{text('settings.models.full')}</p>}
           </div>
         )}
         {/* A narrow screen scrolls the table sideways: the keyboard reaches it and scrolls it with the arrow keys. */}
@@ -642,6 +708,18 @@ export function Models() {
                     <td>
                       <span className="inline">
                         <Switch on={each.enabled} label={each.name} disabled={busy} onChange={() => toggle(each)} />
+                        {each.location === 'remote' && (
+                          <Button
+                            small
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={(event) =>
+                              opens(event.currentTarget, () => setForm({ kind: 'remote', entry: each }))
+                            }
+                          >
+                            {text('settings.models.edit')}
+                          </Button>
+                        )}
                         {each.location !== 'connector' && (
                           <Button small variant="ghost" disabled={busy} onClick={() => remove(each)}>
                             {text('settings.models.delete')}
@@ -724,7 +802,7 @@ export function Models() {
                 </>
               )}
             </div>
-            <Button small disabled={busy} onClick={(event) => changeBudget(event.currentTarget)}>
+            <Button small disabled={busy} onClick={(event) => opens(event.currentTarget, () => setBudgeting(true))}>
               {text('settings.models.change')}
             </Button>
           </div>
@@ -737,6 +815,14 @@ export function Models() {
           onSave={(next) => save((body) => ({ ...body, daily_budget: next }), [], opener.current)}
         />
       )}
+      {form?.kind === 'remote' && (
+        <RemoteDialog
+          entry={form.entry}
+          onClose={() => setForm(null)}
+          onSave={(remote) => (form.entry ? edit(form.entry, remote) : addRemote(remote))}
+        />
+      )}
+      {form?.kind === 'host' && <HostDialog left={free} onClose={() => setForm(null)} onSave={addHost} />}
     </div>
   );
 }
