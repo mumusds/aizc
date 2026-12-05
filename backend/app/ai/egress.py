@@ -149,7 +149,8 @@ PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_exp
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
 # at its actual cost, else its reservation: a run whose result is not known counts at what it reserved; each at most
 # :most, more than a probe may be allowed, so no sum overflows), and whether one is still in flight: not ended, and
-# recorded within its own call's time limit (`call_timeout`, this attempt's if it has none) and the grace.
+# recorded within its own call's time limit (`call_timeout`, this attempt's if it has none) and the grace. Every run of
+# the job counts, whatever its date (a clock set back included, R3-01).
 PROBE_RUNS = """
     SELECT COALESCE(bool_or(result->>'probe_outcome' = 'ok'), false) AS ok,
            COALESCE(bool_or(result->>'probe_outcome' = 'failed'), false) AS failed,

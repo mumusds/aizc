@@ -280,15 +280,18 @@ def test_a_price_changed_past_a_double_s_precision_is_another_version(
     assert ask(page, csrf, confirm(after)).status_code == 202
 
 
+@pytest.mark.parametrize("input_price", ["1.50", "1.5" + "0" * 300], ids=["1.50", "300 zeros"])
 def test_a_price_written_another_way_is_the_same_version(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
-) -> None:
+    input_price: str, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase,
+    contract: Contract,
+) -> None:  # fmt: skip
     """1.50 stored around setAISettings is the amount 1.5, and 1e2 is 100: a save that only renames the entry writes
-    them as 1.5 and 100.0, and the version confirmed before still queues (R3-01)."""
+    them as 1.5 and 100.0, and the version confirmed before still queues (R3-01). So for 1.5 with 300 zeros, longer
+    than a stored value is read as it is (4b R2-01)."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = save(page, csrf, PRICED)
-    priced_around_the_api(live_db, entry, '{"prices": {"input": 1.50, "output": 1e2}}')
+    priced_around_the_api(live_db, entry, '{"prices": {"input": ' + input_price + ', "output": 1e2}}')
     (before,) = contract.check("getAISettings", page.get(AI))["providers"]
     prices = {"input_price": before["input_price"], "output_price": before["output_price"]}
     (after,) = save(page, csrf, as_written(before, name="renamed") | prices)

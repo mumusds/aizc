@@ -18,8 +18,10 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import Account, LiveDatabase
+from psycopg import sql
 from psycopg.rows import dict_row
 from sqlalchemy import Engine, text
 from test_egress import cfg, settings
@@ -255,17 +257,48 @@ def test_an_attempt_whose_lease_is_gone_records_nothing(
     assert refused.value.reason == "lease_lost" and fake.calls == [] and job_runs(live_db, job) == []
 
 
+@pytest.fixture
+def later(live_config: AppConfig, live_db: LiveDatabase, engine: Engine) -> Iterator[Engine]:
+    """The runtime role on a clock the test moves (R4-02): schema `later` holds clock_timestamp() and
+    statement_timestamp(), PostgreSQL's plus the interval in later.shift (none: 0), and the engine given puts it
+    before pg_catalog. now(), the transaction's start, is left as it is."""
+    with engine.connect() as conn:
+        runtime = conn.execute(text("SELECT current_user")).scalar_one()
+    with live_db.admin() as su:
+        su.execute("DROP SCHEMA IF EXISTS later CASCADE")
+        su.execute("CREATE SCHEMA later")
+        su.execute("CREATE TABLE later.shift (by interval NOT NULL)")
+        for name, volatility in (("clock_timestamp", "VOLATILE"), ("statement_timestamp", "STABLE")):
+            su.execute(
+                sql.SQL(
+                    "CREATE FUNCTION later.{name}() RETURNS timestamptz LANGUAGE sql {volatility}"
+                    " AS $$ SELECT pg_catalog.{name}() + COALESCE((SELECT max(by) FROM later.shift), interval '0') $$"
+                ).format(name=sql.Identifier(name), volatility=sql.SQL(volatility))
+            )
+        su.execute(sql.SQL("GRANT USAGE ON SCHEMA later TO {}").format(sql.Identifier(runtime)))
+        su.execute(sql.SQL("GRANT SELECT ON later.shift TO {}").format(sql.Identifier(runtime)))
+    shifted = create_db_engine(
+        live_config.database_url, pool_size=2, connect_args={"options": "-c search_path=later,pg_catalog,public"}
+    )
+    yield shifted
+    shifted.dispose()
+    with live_db.admin() as su:
+        su.execute("DROP SCHEMA later CASCADE")
+
+
 def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
-    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
 ) -> None:
-    """A transaction holding the job's row moves its lease to run out while the attempt waits for the row, and commits
-    once it has: the attempt sees the lease gone, by the time after its wait (its transaction began before)."""
+    """The lease runs out while the attempt waits for the job's row, held and not changed (R3-02): the attempt sees it
+    gone, by the time after its wait (its transaction began before). The holder writes nothing, so no check made in
+    the locking statement is made again once the row is let go. The lease is the claim's, 90 seconds; only the
+    attempt's clock is moved past it, once the attempt waits (R4-02)."""
     account, entry, job = remote
     outcome: list[str] = []
 
     def trying() -> None:
         try:
-            send(engine, live_config, attempt(account, entry, job), fake=Fake())
+            send(later, live_config, attempt(account, entry, job), fake=Fake())
             outcome.append("sent")
         except Blocked as exc:
             outcome.append(exc.reason)
@@ -276,23 +309,49 @@ def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (job.id,))
         racing.start()
         deadline = time.monotonic() + 10
-        while True:
+        while True:  # the attempt, waiting for the job's row
             waiting = watcher.execute(
-                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
+                " AND wait_event_type = 'Lock' AND position('FROM jobs' in query) > 0"
+                " AND position('FOR UPDATE' in query) > 0",
                 (holder.info.backend_pid,),
             ).fetchone()
             if waiting and waiting[0] > 0:
                 break
             assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
             time.sleep(0.02)
-        holder.execute(
-            "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '200 milliseconds' WHERE id = %s",
+        live = watcher.execute("SELECT lease_expires_at > clock_timestamp() FROM jobs WHERE id = %s", (job.id,))
+        assert live.fetchone() == (True,), "the lease ran out before the attempt waited"
+        watcher.execute(  # the attempt's clock, a minute past the lease
+            "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
+            " FROM jobs WHERE id = %s",
             (job.id,),
         )
-        time.sleep(0.4)
-        holder.execute("COMMIT")
+        holder.execute("COMMIT")  # let go, unchanged
     racing.join(10)
+    assert not racing.is_alive()
     assert outcome == ["lease_lost"] and job_runs(live_db, job) == []
+    with live_db.admin() as su:  # on PostgreSQL's own clock, the lease still holds
+        assert su.execute(
+            "SELECT lease_expires_at > clock_timestamp() FROM jobs WHERE id = %s", (job.id,)
+        ).fetchone() == (True,)
+
+
+def test_the_lease_holds_on_a_clock_moved_short_of_it(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """The moved clock, a minute short of the lease: the same attempt goes (what the test above moves is the lease's
+    clock, not something else that refuses it)."""
+    account, entry, job = remote
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() - interval '1 minute'"
+            " FROM jobs WHERE id = %s",
+            (job.id,),
+        )
+    fake = Fake()
+    send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert fake.calls == [(entry, "probe")]
 
 
 def test_an_attempt_waits_for_a_last_hop_holding_the_job_s_row(
@@ -318,6 +377,11 @@ def test_an_attempt_waits_for_a_last_hop_holding_the_job_s_row(
             assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
             time.sleep(0.02)
         assert fake.calls == []
+        # and it holds the settings row by then: it took it first, as every probe's reservation does (R2-03)
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            watcher.execute(
+                "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR NO KEY UPDATE NOWAIT", (account.workspace_id,)
+            )
         holder.execute("COMMIT")
     racing.join(10)
     assert fake.calls == [(entry, "probe")]
@@ -383,6 +447,30 @@ def test_an_attempt_fits_what_the_user_allowed_less_what_the_job_spent(
     recorded = job_runs(live_db, job)[1:]
     assert recorded == ([] if reason == "probe_waits" else
                         [("failed", Decimal(0), {"error": reason, "probe_outcome": "none"})])  # fmt: skip
+
+
+def test_what_the_job_spent_is_the_sum_of_its_attempts(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """R4-01: two attempts whose replies were lost hold what they reserved, 0.1045 each; $0.29 less both is 0.081,
+    short of a third. Less only the dearest (0.1855) the third would go."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICED, model="fake-lost")
+    job = held_probe(engine, account, entry, confirmed(live_db, entry))
+    fake = Fake()
+    for _ in range(2):
+        with pytest.raises(Blocked) as lost:
+            send(engine, live_config, attempt(account, entry, job), fake=fake)
+        assert lost.value.reason != "max_cost_exhausted"
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "max_cost_exhausted"
+    assert fake.calls == [(entry, "probe")] * 2
+    assert [(state, reserved) for state, reserved, _ in job_runs(live_db, job)] == [
+        ("unknown", CEILING), ("unknown", CEILING), ("failed", Decimal(0)),
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -595,3 +683,19 @@ def test_a_stored_value_written_around_the_api_is_never_read_in_full(
     assert row.key_digest == "sha256:" + digest
     assert row.input_price_stored == "sha256:" + hashlib.sha256(json.dumps(huge).encode()).hexdigest()
     assert row.output_price_stored == "100"
+
+
+@pytest.mark.parametrize(("outcome", "reason"), [("ok", "probe_ok"), ("none", "max_cost_exhausted")])
+def test_a_run_dated_before_its_job_still_counts(
+    outcome: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """The database's clock set back after the job was queued: its run is dated two hours before the job, and is
+    the job's all the same (R3-01). An ok decides the job; a result not known still holds what it reserved."""
+    account, entry, job = remote
+    earlier_run(live_db, account, entry, job, "succeeded" if outcome == "ok" else "unknown", reserved="0.19",
+                result={"probe_outcome": outcome}, age=7200)  # fmt: skip
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == reason and fake.calls == []
