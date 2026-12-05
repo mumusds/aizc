@@ -67,6 +67,7 @@ import json
 import math
 import sys
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -77,7 +78,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
-from app.ai import fingerprint, keys
+from app.ai import fingerprint, keys, probe
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -111,6 +112,18 @@ WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed fo
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
+# ADR-036 point 6: an entry's last probe, as the write-back writes one (probe.WRITTEN_RESULT), else none: whether it
+# was healthy, its version, and when it was checked, in UTC, if a Python datetime holds that (R1-01: one written in
+# the year 10000 with an offset ahead of UTC may be in 9999 in UTC). Only these three are read: other keys of the
+# object are not (R1-02). CASE takes its branches in order, so nothing is cast before the shape was checked.
+_CHECKED_UTC = "CAST(capabilities->'probe'->>'checked_at' AS timestamptz) AT TIME ZONE 'UTC'"
+PROBED = f"""CASE WHEN {probe.WRITTEN_RESULT} THEN
+                 CASE WHEN extract(year FROM {_CHECKED_UTC}) BETWEEN 1 AND 9999 THEN
+                     jsonb_build_object('healthy', capabilities->'probe'->'healthy', 'checked_at', {_CHECKED_UTC},
+                                        'version', capabilities->'probe'->'version')
+                 END
+             END"""
+
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
 READ_SETTINGS = f"""
     SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
@@ -124,7 +137,8 @@ READ_SETTINGS = f"""
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
                                   base_url AS stored_base_url,
-                                  {fingerprint.stored()}  -- ADR-036: what version hashes; no key decrypted here
+                                  {fingerprint.stored()},  -- ADR-036: what version hashes; no key decrypted here
+                                  {PROBED} AS probe
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -148,7 +162,15 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
-NOT_SHOWN = ("created_at", "base_url", "stored_base_url", "key_digest", "input_price_stored", "output_price_stored")
+NOT_SHOWN = (
+    "created_at",
+    "base_url",
+    "stored_base_url",
+    "key_digest",
+    "input_price_stored",
+    "output_price_stored",
+    "probe",
+)
 
 
 MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
@@ -162,6 +184,16 @@ def _spent_shown(spent: Decimal) -> float:
     return shown if shown > 0 or spent == 0 else math.ulp(0.0)
 
 
+def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, datetime | None]:
+    """An entry's health and when it was checked, in UTC (AIProvider.healthy, last_checked_at): its last probe's
+    result (PROBED), only while the version probed is the entry's own (ADR-036 point 6: changed since, it was another
+    model, price or key), else null, as never probed."""
+    found = entry["probe"]
+    if found is None or found["version"] != version:
+        return None, None
+    return found["healthy"], datetime.fromisoformat(found["checked_at"]).replace(tzinfo=UTC)
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
@@ -172,19 +204,22 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         embedding_dimension=1024,
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
-        providers=[
-            # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
-            schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in NOT_SHOWN},
-                base_url=shown_url(e["base_url"]),
-                version=fingerprint.version(e),
-                healthy=None,
-                last_checked_at=None,
-            )
-            for e in row.providers
-        ],
+        providers=[_provider(e) for e in row.providers],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+    )
+
+
+def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
+    """An entry as getAISettings shows it."""
+    version = fingerprint.version(entry)
+    healthy, checked = _probed(entry, version)
+    return schemas.AIProvider(
+        **{k: v for k, v in entry.items() if k not in NOT_SHOWN},
+        base_url=shown_url(entry["base_url"]),
+        version=version,
+        healthy=healthy,
+        last_checked_at=checked,
     )
 
 
