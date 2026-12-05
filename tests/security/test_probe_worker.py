@@ -30,7 +30,7 @@ from app import jobs, worker
 from app.ai import egress, outbound, probe
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
-from app.db import RuntimeRoleError, create_db_engine
+from app.db import RuntimeRoleError, create_db_engine, set_context
 
 LEASE = timedelta(seconds=6)
 
@@ -522,7 +522,7 @@ def test_a_role_read_while_the_entry_was_changed_is_read_again(
     settings(live_db, account)
     provider = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
     job_id = queued(engine, live_db, account, provider, cents=0)
-    making, made = probe.attempt, []
+    making, made = probe.attempt, list[tuple[str, bool]]()
 
     def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
         first = not made
@@ -651,7 +651,7 @@ def test_a_lease_seen_lost_while_the_role_is_read_sends_nothing_more(
     job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
     assert job is not None
     lost = threading.Event()
-    making, sending, sent = probe.attempt, egress.send, []
+    making, sending, sent = probe.attempt, egress.send, list[bool]()
 
     def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
         call = making(engine, job)
@@ -832,19 +832,19 @@ def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
     if found == "reading the role":
         earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result={"probe_outcome": "ok"})
     last_attempt(live_db, job_id)
-    setting, made = probe.set_context, []
+    made: list[bool] = []
     unsafe_at = 1 if found == "reading the role" else 2
 
-    def set_context(conn: Any, **kwargs: Any) -> None:
+    def unsafe_once(conn: Any, **kwargs: Any) -> None:
         made.append(True)
         if len(made) == unsafe_at:
             raise RuntimeRoleError("found by a new connection")
-        setting(conn, **kwargs)
+        set_context(conn, **kwargs)
 
     def send(*args: Any, **kwargs: Any) -> Any:
         raise OperationalError("COMMIT", None, Exception("the connection closed"))
 
-    monkeypatch.setattr(probe, "set_context", set_context)
+    monkeypatch.setattr(probe, "set_context", unsafe_once)
     if found == "reading the runs again":
         monkeypatch.setattr(egress, "send", send)
     try:
