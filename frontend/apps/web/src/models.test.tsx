@@ -29,25 +29,33 @@ const ME = { id: 'u1', workspace_id: 'w1', username: 'lin', csrf_token: 't', loc
 let whoami = ME; // who currentUser says is signed in: another tab may sign in as someone else
 
 let next = 0;
-const entry = (fields: Partial<Provider>): Provider => ({
-  id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
-  name: 'm',
-  location: 'remote',
-  role: 'generation',
-  provider_type: 'openai_compatible',
-  base_url: 'https://api.example.com/v1',
-  model_name: 'gpt-x',
-  connector_id: null,
-  enabled: true,
-  api_key_configured: true,
-  healthy: null,
-  last_checked_at: null,
-  input_price: 0.15,
-  output_price: 0.6,
-  version: 'a'.repeat(64),
-  retired: false,
-  ...fields,
-});
+/**
+ * An entry as setAISettings keeps it (backend/app/api/ai_settings.py): only a remote one has prices; a connector one
+ * has no address, and names a connector of the workspace.
+ */
+const entry = (fields: Partial<Provider>): Provider => {
+  const location = fields.location ?? 'remote';
+  const remote = location === 'remote';
+  return {
+    id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
+    name: 'm',
+    location,
+    role: 'generation',
+    provider_type: 'openai_compatible',
+    base_url: remote ? 'https://api.example.com/v1' : location === 'host' ? 'http://127.0.0.1:8081/v1' : '',
+    model_name: 'gpt-x',
+    connector_id: location === 'connector' ? '00000000-0000-4000-8000-0000000000cc' : null,
+    enabled: true,
+    api_key_configured: remote,
+    healthy: null,
+    last_checked_at: null,
+    input_price: remote ? 0.15 : null,
+    output_price: remote ? 0.6 : null,
+    version: 'a'.repeat(64),
+    retired: false,
+    ...fields,
+  };
+};
 /** AISettings as getAISettings gives them, read-only fields included. */
 type Read = AISettings & {
   daily_spent: number;
@@ -840,7 +848,14 @@ test('deleting asks nothing, clears the slots naming the entry and says so; a co
   const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
-    keep(sends, () => json(200, { ...read, providers: [h, c], revision: '2' })),
+    keep(sends, () =>
+      json(200, {
+        ...read,
+        providers: [h, c],
+        routing: { ...ROUTING, generation_private: c.id, embedding: h.id },
+        revision: '2',
+      }),
+    ),
   );
   const container = await open();
   assert.deepEqual(buttons(container, 'settings.models.delete').map(rowOf), ['甲', '本机']);
@@ -866,7 +881,7 @@ test('deleting a retired entry switches the other retired entries off in the sam
   const after = [other, { ...two, enabled: false }, old];
   server(
     () => json(200, read),
-    keep(sends, () => json(200, { ...read, providers: after, revision: '2' })),
+    keep(sends, () => json(200, { ...read, providers: after, routing: { ...ROUTING, rerank: two.id }, revision: '2' })),
   );
   const container = await open();
   await click(buttons(container, 'settings.models.delete')[1]);
