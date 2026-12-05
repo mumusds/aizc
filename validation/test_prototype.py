@@ -1263,3 +1263,43 @@ def test_a_probe_whose_resend_was_refused_is_resent_as_it_was(app):
     pg.wait_for_timeout(900)
     pg.click('[data-act="prov.test"][data-id="p3"]')
     assert pg.locator('.dialog [name=max]').input_value() == '0.01'  # 拿到了收据：这次是新的确认
+
+
+def test_a_probe_raised_after_too_little_is_a_new_confirmation(app):
+    """ADR-042：确认时金额不够（422 body.max_cost，另一个页面刚调高了价格）是明确的结果：这次确认结束，金额解锁，
+    调高以后再点“测试”是新的确认，用新的键入队；结果未知以后原额重发，用的还是确认时的键，只有一个任务。"""
+    pg = app.open('web', '/settings/models')
+    other = app.open('web', '/settings/models', page=app.new_page())
+    reload_with(app, pg, "Object.assign(s.providers.find((p) => p.id === 'p3'), { inPrice: 1, outPrice: 1 });")
+    pg.evaluate("() => { const f = ZCUI.uid; window.uids = []; ZCUI.uid = () => { const x = f(); window.uids.push(x); return x; }; }")
+    price = "(v) => { const s = JSON.parse(localStorage.getItem('zc-web-v21')); s.providers.find((p) => p.id === 'p3').inPrice = v; localStorage.setItem('zc-web-v21', JSON.stringify(s)); }"
+
+    def opened():  # 点“测试”时生成的标识，其中有这次确认的键
+        before = pg.evaluate('() => window.uids.length')
+        pg.click('[data-act="prov.test"][data-id="p3"]')
+        return pg.evaluate('(n) => window.uids.slice(n)', before)
+
+    first = opened()
+    other.evaluate(price, 100)  # 另一个页面调高了价格：0.01 不够一次
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    box = pg.locator('.dialog [name=max]')
+    assert '这个金额不够一次测试' in pg.inner_text('.dialog') and not box.evaluate('(el) => el.readOnly')
+    assert not app.web().get('probes')
+    other.evaluate(price, 1)  # 又改回原来的价格：条目的版本与打开确认框时相同
+    box.fill('0.5')
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    assert not pg.locator('.dialog').count()
+    (job,) = app.web()['probes']
+    assert (job['max_cost'], job['key'] in first, job['key'] in pg.evaluate('() => window.uids')) == (0.5, False, True)
+    pg.wait_for_timeout(900)
+    again = opened()
+    app.ctx.set_offline(True)
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    app.ctx.set_offline(False)
+    pg.click('.dialog [data-dialog="ok"]')  # 原额重发：同一个键
+    settle(pg)
+    assert not pg.locator('.dialog').count()
+    assert [(x['max_cost'], x['key'] in again) for x in app.web()['probes']] == [(0.5, False), (0.01, True)]

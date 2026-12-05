@@ -257,7 +257,7 @@
     save(); if (decided && !$('.scrim-dialog')) render(); if (known.has(j.id)) toast(said(j), j.error ? { kind: 'danger' } : undefined); });
   const probe = async (el) => { const p = pick('providers', el.dataset.id); if (!p || untestable(p)) return; let kept = pending.get(p.id), got = null;
     if (kept && kept.version !== ver(p)) { pending.delete(p.id); kept = null; }  // 版本变了，原来那次到了也只会 409
-    const v = kept ? kept.version : ver(p), key = kept ? kept.key : U.uid(), unknown = (amount) => pending.set(p.id, { key, amount, version: v });
+    const v = kept ? kept.version : ver(p); let key = kept ? kept.key : U.uid(); const unknown = (amount) => pending.set(p.id, { key, amount, version: v });
     // 原型的服务端，顺序同 testAIProvider：同键同体先返回原来的收据，不管条目现在怎样；新的请求才核对条目：不在了是 404，现在不能测试是 422 body.provider_id，
     // 金额不够一次的上限是 422 body.max_cost，版本不对是 409 provider_changed；都过了才入队，700 毫秒后完成。在设置锁里先重读再写。
     const send = (amount) => locked(() => { W.reload(); const old = (S().probes || []).find((x) => x.key === key); if (old) return old; const q = pick('providers', p.id);
@@ -271,7 +271,8 @@
           const box = $('.dialog [name=max]');
           if (!navigator.onLine) { unknown(v2); box.readOnly = true; return (sent ? Promise.resolve() : send(+v2)).then(() => { sent = true; return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); }); }
           box.readOnly = true;  // 确认了就锁定金额：等回应的时候不能改，同一个键只带这一个请求体
-          return send(+v2).then((r) => { got = r; if (r !== 'short') return ''; pending.delete(p.id); sent = false; box.readOnly = false; return short; }); } });
+          // 金额不够是明确的结果（422 body.max_cost）：这次确认结束，这个键不再用；调高以后再点“测试”是新的确认、新的键（ADR-042 第 5 条）。
+          return send(+v2).then((r) => { got = r; if (r !== 'short') return ''; pending.delete(p.id); key = U.uid(); sent = false; box.readOnly = false; return short; }); } });
       if (!d) return; }
     else if (!navigator.onLine) { unknown(0); await send(0); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
     else got = await send(0);
