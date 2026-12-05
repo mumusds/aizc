@@ -1120,6 +1120,12 @@ def send(
                 _refused(engine, call, run, found)
         ended = _finish(engine, call, run, how, why, unread)
         raise Blocked(str(why["error"]), ended) from None
+    except RuntimeRoleError:
+        # A connection of the last decision found the database role unsafe, before anything was written: nothing more
+        # is written with that role, and the error goes on as it is, for the worker to stop on it, not one that
+        # recording the run would raise in its place. The run is left as reserved, as a worker gone leaves it (to the
+        # job's lease, a probe's).
+        raise
     except BaseException:
         _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise
