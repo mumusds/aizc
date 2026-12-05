@@ -1303,3 +1303,32 @@ def test_a_probe_raised_after_too_little_is_a_new_confirmation(app):
     settle(pg)
     assert not pg.locator('.dialog').count()
     assert [(x['max_cost'], x['key'] in again) for x in app.web()['probes']] == [(0.5, False), (0.01, True)]
+
+
+def test_a_click_while_a_probe_waits_shares_its_request(app):
+    """ADR-042：键、金额与版本在点下“测试”时定下；等回应时再点不另发请求，等的是同一个回应。第一次得到“金额不够”、
+    价格随后改回，再调高金额测试：只有调高后的那一个任务，等着的第二次点击没有带着旧金额入队。"""
+    pg = app.open('web', '/settings/models')
+    other = app.open('web', '/settings/models', page=app.new_page())
+    reload_with(app, pg, "Object.assign(s.providers.find((p) => p.id === 'p3'), { inPrice: 1, outPrice: 1 });")
+    price = "s.providers.find((p) => p.id === 'p3').inPrice = %s; localStorage.setItem('zc-web-v21', JSON.stringify(s));"
+    other.evaluate("""() => { window.held = new Promise((done) => { window.release = done; });
+      navigator.locks.request('zc-ai-settings', async () => { await window.held; const s = JSON.parse(localStorage.getItem('zc-web-v21')); %s }); }""" % (price % 100))
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.click('.dialog [data-dialog="ok"]')  # 等着锁；锁里的另一个页面调高了价格，0.01 不够一次
+    pg.wait_for_timeout(100)
+    other.evaluate("""() => { navigator.locks.request('zc-ai-settings', () => { const s = JSON.parse(localStorage.getItem('zc-web-v21')); %s }); }""" % (price % 1))
+    pg.wait_for_timeout(100)
+    pg.click('.dialog [data-dialog="ok"]')  # 还在等：再点一次
+    pg.wait_for_timeout(100)
+    assert pg.evaluate("() => navigator.locks.query().then((q) => q.pending.length)") == 2  # 第一次点击与改回价格在排队，第二次点击没有另发
+    other.evaluate("() => window.release()")
+    settle(pg)
+    box = pg.locator('.dialog [name=max]')
+    assert pg.locator('.dialog').count() and '这个金额不够一次测试' in pg.inner_text('.dialog') and not box.evaluate('(el) => el.readOnly')
+    assert not app.web().get('probes')
+    box.fill('0.5')
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    assert not pg.locator('.dialog').count()
+    assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.5)]

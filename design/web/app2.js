@@ -260,22 +260,26 @@
     const v = kept ? kept.version : ver(p); let key = kept ? kept.key : U.uid(); const unknown = (amount) => pending.set(p.id, { key, amount, version: v });
     // 原型的服务端，顺序同 testAIProvider：同键同体先返回原来的收据，不管条目现在怎样；新的请求才核对条目：不在了是 404，现在不能测试是 422 body.provider_id，
     // 金额不够一次的上限是 422 body.max_cost，版本不对是 409 provider_changed；都过了才入队，700 毫秒后完成。在设置锁里先重读再写。
-    const send = (amount) => locked(() => { W.reload(); const old = (S().probes || []).find((x) => x.key === key); if (old) return old; const q = pick('providers', p.id);
+    const send = (amount, k) => locked(() => { W.reload(); const old = (S().probes || []).find((x) => x.key === k); if (old) return old; const q = pick('providers', p.id);
       if (!q) return 'missing'; if (untestable(q)) return 'refused'; if (q.location === 'remote' && units(amount) < capU(q)) return 'short'; if (ver(q) !== v) return 'changed';
-      const job = { id: U.uid(), provider: p.id, name: p.name, max_cost: amount, key, version: v }; S().probes = (S().probes || []).concat(job); save(); setTimeout(() => done(job), 700); return job; });
+      const job = { id: U.uid(), provider: p.id, name: p.name, max_cost: amount, key: k, version: v }; S().probes = (S().probes || []).concat(job); save(); setTimeout(() => done(job), 700); return job; });
     const short = T('这个金额不够一次测试，调高一些。', 'That does not cover one test. Raise it.');
-    if (p.location === 'remote') { let sent = !!kept;
+    if (p.location === 'remote') { let sent = !!kept, flight = null;
       const d = await dialog({ title: T(`测试 ${p.name}`, `Test ${p.name}`), body: `<dl class="kv"><dt>${T('模型名', 'Model')}</dt><dd class="mono">${esc(p.model)}</dd><dt>${T('接口地址', 'Endpoint')}</dt><dd class="mono">${esc(p.url || '')}</dd><dt>${T('价格', 'Prices')}</dt><dd>${price(p)}</dd></dl>` + field(T('这次最多花（美元）', 'Spend at most (US$)'), 'max', kept ? kept.amount : '0.01', { mono: true, help: T('测试发一条很短的请求。每次尝试之前，按你填的价格估出这一次的上限，剩下的金额不够就不再发。服务商实际收得更高时，实际费用会超出这个金额。', 'The test sends one very short request. Before each attempt its cap is estimated from the prices you entered, and nothing more is sent once the rest of this amount does not cover it. If the provider charges more, the actual cost can exceed this amount.') }), actions: add(T('测试', 'Test')),
         onMount: (box) => { if (kept) $('[name=max]', box).readOnly = true; },
-        validate: (x) => { const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (units(v2) < capU(p)) return short;
-          const box = $('.dialog [name=max]');
-          if (!navigator.onLine) { unknown(v2); box.readOnly = true; return (sent ? Promise.resolve() : send(+v2)).then(() => { sent = true; return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); }); }
+        validate: (x) => { if (flight) return flight;  // 等回应时再点：等的还是这一个请求的回应，不另发
+          const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (units(v2) < capU(p)) return short;
+          const box = $('.dialog [name=max]'), k = key, lost = !navigator.onLine;  // 键、金额与版本在点下去时定下
           box.readOnly = true;  // 确认了就锁定金额：等回应的时候不能改，同一个键只带这一个请求体
-          // 金额不够是明确的结果（422 body.max_cost）：这次确认结束，这个键不再用；调高以后再点“测试”是新的确认、新的键（ADR-042 第 5 条）。
-          return send(+v2).then((r) => { got = r; if (r !== 'short') return ''; pending.delete(p.id); key = U.uid(); sent = false; box.readOnly = false; return short; }); } });
+          if (lost) unknown(v2);
+          flight = (lost && sent ? Promise.resolve(null) : send(+v2, k)).then((r) => { flight = null;
+            if (lost) { sent = true; return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); }
+            // 金额不够是明确的结果（422 body.max_cost）：这次确认结束，这个键不再用；调高以后再点“测试”是新的确认、新的键（ADR-042 第 5 条）。
+            got = r; if (r !== 'short') return ''; pending.delete(p.id); key = U.uid(); sent = false; box.readOnly = false; return short; });
+          return flight; } });
       if (!d) return; }
-    else if (!navigator.onLine) { unknown(0); await send(0); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
-    else got = await send(0);
+    else if (!navigator.onLine) { unknown(0); await send(0, key); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
+    else got = await send(0, key);
     render();
     if (got !== 'refused') pending.delete(p.id);  // “现在不能测试”说明不了原来那次不会再入队：记着它
     if (got === 'changed') { toast(T('这个模型刚被改过，请重新确认。', 'This model just changed. Confirm again.'), { kind: 'danger' }); probe(el); return; }
