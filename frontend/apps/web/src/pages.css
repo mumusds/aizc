@@ -314,6 +314,13 @@
 .table tr:last-child td {
   border-bottom: 0;
 }
+/* docs/14 §6: on touch screens a row is at least a touch target high, so a switch's touch area (ui.css, a --s-7 square
+   centred on the track) stays within its row and does not cover the next row's. */
+@media (any-pointer: coarse) {
+  .table td {
+    height: var(--s-7);
+  }
+}
 .table__end {
   text-align: end;
 }
