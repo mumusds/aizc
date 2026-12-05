@@ -335,7 +335,7 @@ def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
     [
         ({"status": 200}, ("succeeded", 1, None)),
         ({"status": 404}, ("failed", 1, "http_status")),  # the model said no: on the entry, no retry
-        ({"status": 404, "announce": 100}, ("failed", 1, "http_status")),  # said no, its body cut short
+        ({"status": 404, "body": b"{}", "announce": 100}, ("failed", 1, "http_status")),  # said no, body cut short
         ({"status": 503}, ("retry_wait", 1, "http_status")),  # says nothing of the entry
         ({"status": 200, "body": b"{}"}, ("failed", 1, "bad_reply")),  # no generation in it
     ],
