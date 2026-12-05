@@ -910,3 +910,43 @@ def test_another_version_seen_by_a_last_hop_that_wrote_nothing_ends_the_job_prov
     run_once(engine, config, account, None)
     assert job_row(live_db, again) == ("failed", 1, "provider_changed")
     assert outcomes(live_db, again) == [("failed", "none")]
+
+
+def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_was(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02 (4c-1), the other side: a last hop refused before its last decision (`address_not_allowed`) whose
+    decision's checks cannot be made in time (the workspace's settings row held for 2 seconds, their time cut to half
+    a second): the refusal stands, the job fails `address_not_allowed`, not retried as `timed_out` would be."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+    held = threading.Event()
+
+    def holding() -> None:
+        with live_db.admin() as holder:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+            held.set()
+            time.sleep(2)
+            holder.execute("COMMIT")
+
+    holder = threading.Thread(target=holding)
+
+    def hold() -> None:
+        holder.start()
+        assert held.wait(10)
+
+    between(monkeypatch, hold)
+    try:
+        run_once(engine, config, account, None)
+    finally:
+        holder.join(10)
+    assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
+    assert outcomes(live_db, job) == [("failed", "failed")]
