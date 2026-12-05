@@ -1,40 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
+import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
+import {
+  type AISettings,
+  type Done,
+  keepSave,
+  pendingSave,
+  type Provider,
+  refusal,
+  refused,
+  type Role,
+  type Where,
+  type Write,
+  written,
+} from './modelSaves.ts';
 import { useNotify } from './notices.tsx';
-import { SessionEnded, useApi } from './session.tsx';
+import { SessionEnded, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
+import { Switch } from './ui/Switch.tsx';
 
-type Where = 'remote' | 'host' | 'connector';
-type Role = 'generation' | 'embedding' | 'rerank';
-
-/** AIProvider (contracts/openapi.yaml), as getAISettings gives it; the fields this page uses. */
-export interface Provider {
-  id: string;
-  name: string;
-  location: Where;
-  role: Role;
-  provider_type: string;
-  base_url: string;
-  model_name: string;
-  enabled: boolean;
-  api_key_configured: boolean;
-  healthy: boolean | null;
-  last_checked_at: string | null;
-  input_price: number | null;
-  output_price: number | null;
-  version: string;
-  retired: boolean;
-}
-
-/** AISettings (contracts/openapi.yaml): the fields this page uses. */
-export interface AISettings {
-  enabled: boolean;
-  providers: Provider[];
-  revision: string;
-}
+export type { AISettings, Provider } from './modelSaves.ts';
 
 const WHERE: Record<Where, MessageKey> = {
   remote: 'settings.models.remote',
@@ -47,6 +35,8 @@ const ROLE: Record<Role, MessageKey> = {
   rerank: 'settings.models.role.rerank',
 };
 const MOST = 20; // AISettingsWrite.providers' maxItems
+const RETRY_MS = 3000; // a save not known to be made: the settings are read again after this, then twice as long, …
+const RETRY_MOST_MS = 30_000; // … up to this
 
 /** ADR-042 point 3: one pill, by the first that holds of retired, switched off, then the last probe. */
 function status(provider: Provider): [MessageKey, PillTone] {
@@ -59,8 +49,15 @@ function status(provider: Provider): [MessageKey, PillTone] {
 
 /**
  * Settings → Models (w18-settings, T029, ADR-042): the workspace's model entries as getAISettings gives them, with each
- * one's place, role, model, prices (cloud entries) and state. An entry the server stopped running but that is still
- * switched on is named above the table: while it is, the server refuses every save of these settings.
+ * one's place, role, model, prices (cloud entries) and state, each switched on and off here. An entry the server
+ * stopped running but that is still switched on is named above the table: while it is, the server refuses every save
+ * of these settings, so the page holds them back; switching off any such entry switches them all off in one save.
+ *
+ * Every change is one whole setAISettings (ADR-042 point 7). A save whose outcome is not known shows only a note
+ * until the settings are read again: a newer revision is shown, with a word to check the change; the same revision
+ * means the save may still be on its way, so the same request is sent again with the same If-Match. That save is
+ * kept in the page's memory with the user and workspace it was for: signed in again as them, it is settled the same
+ * way; as anyone else, or in another workspace, it is dropped unsent and unmentioned.
  */
 export function Models() {
   const text = useText();
@@ -68,45 +65,184 @@ export function Models() {
   const call = useApi();
   const notify = useNotify();
   const now = useNow();
+  const { session } = useSession();
+  const me = session.state === 'in' ? { user: session.user.id, workspace: session.user.workspace_id } : null;
   const [settings, setSettings] = useState<AISettings | null>(null);
+  const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
+  const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
+  const sending = useRef(false); // the same, at once (a second click in the same turn)
   const asked = useRef(0); // the latest reading asked for: an earlier one answered later is old
+  const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
+  const away = useRef(false); // the page has been left: what comes now is not shown
+  const retry = useRef<{ timer?: ReturnType<typeof setTimeout>; wait: number }>({ wait: RETRY_MS });
 
-  useEffect(() => {
-    const closed = new AbortController();
-    const read = () => {
-      const mine = ++asked.current;
-      const stale = () => mine !== asked.current || closed.signal.aborted; // taken over, or the section closed
-      waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale }), closed.signal).then(
-        (answer) => {
-          if (!stale()) setSettings(answer);
-        },
+  const show = (answer: AISettings) => {
+    if (!away.current) setSettings(answer);
+  };
+  /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
+  const read = (then?: (answer: AISettings) => void, failed?: () => void) => {
+    const mine = ++asked.current;
+    const closed = opened.current.signal;
+    const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
+    waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale }), closed).then(
+      (answer) => {
+        if (!stale()) (then ?? show)(answer);
+      },
+      (failure: unknown) => {
+        // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
+        // reading another has taken over from, or one of a section closed or a page left, says nothing.
+        if (stale() || failure instanceof SessionEnded) return;
+        if (failed) failed();
+        else notify('auth.unavailable', 'warn');
+      },
+    );
+  };
+  const put = (body: Write, revision: string) =>
+    waited(
+      (signal) => call<AISettings>('PUT', '/settings/ai', body, { signal, headers: { 'If-Match': `"${revision}"` } }),
+      opened.current.signal,
+    );
+  const settled = (answer: AISettings, notices: Done[] = []) => {
+    keepSave(null);
+    setDoubt(false);
+    retry.current.wait = RETRY_MS;
+    show(answer);
+    for (const [key, values] of notices) notify(key, 'plain', values);
+  };
+  // A yes whose body never came whole: the save was made, but what it made is not known until it is read.
+  const madeUnseen = (notices: Done[]) => {
+    keepSave(null);
+    setDoubt(false);
+    retry.current.wait = RETRY_MS;
+    setSettings(null); // the settings read before are not the ones kept now
+    read();
+    for (const [key, values] of notices) notify(key, 'plain', values);
+  };
+  const closed = () => opened.current.signal.aborted || away.current; // settled when the section is open again
+  const later = () => {
+    if (closed()) return;
+    retry.current.timer = setTimeout(settle, retry.current.wait);
+    retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+  };
+  /** Reads the settings to learn what became of the save kept unsettled, and acts on it (ADR-042 point 7). */
+  const settle = () => {
+    const kept = pendingSave();
+    if (!kept || closed()) return;
+    read((current) => {
+      if (current.revision !== kept.revision) {
+        // Something was saved since: maybe this, maybe another's. Shown, with a word to look; never replayed.
+        settled(current);
+        notify('settings.models.check_change', 'warn');
+        return;
+      }
+      if (!kept.again) {
+        // A resend was refused for the instance's missing key, and nothing was saved since: it is not sent again.
+        settled(current);
+        notify('settings.models.key_unavailable', 'warn');
+        return;
+      }
+      // Still the revision it named: it may yet arrive. Sent again as it was, its If-Match lets one of the two in.
+      put(kept.body, kept.revision).then(
+        (answer) => settled(answer, kept.done),
         (failure: unknown) => {
-          // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
-          // reading another has taken over from, or one of a section closed, says nothing.
-          if (stale() || failure instanceof SessionEnded) return;
-          notify('auth.unavailable', 'warn');
+          if (failure instanceof ApiFailure && failure.status === 200) madeUnseen(kept.done);
+          else if (!refused(failure))
+            later(); // no answer, or not one of the operation's: still not known
+          else if (failure.status === 412)
+            settle(); // saved since: the reading shows it, with a word to look
+          else if (failure.status === 503) {
+            // Refused before the revision was looked at: says nothing of the first. Read again, and judged by that.
+            keepSave({ ...kept, again: false });
+            settle();
+          } else if (failure.status === 409 || failure.status === 422) {
+            settled(current); // the first is judged by the same settings: it is not saved either
+            notify(refusal(failure), 'warn');
+          } else if (!(failure instanceof SessionEnded)) later(); // 403 or 429: this one was not handled
         },
       );
+    }, later);
+  };
+  /** One whole save: `change` turns the settings as read into what to send; `done`, the notices once it is made. */
+  const save = (change: (body: Write) => Write, done: Done[] = []) => {
+    if (settings === null || me === null || sending.current) return;
+    const body = change(written(settings));
+    const late = settings.providers.find(
+      (each) => each.retired && body.providers.some((p) => p.id === each.id && p.enabled),
+    );
+    if (late) {
+      notify('settings.models.retired_first', 'warn', { name: late.name }); // the server would refuse it
+      return;
+    }
+    sending.current = true;
+    setBusy(true);
+    const revision = settings.revision;
+    put(body, revision)
+      .then(
+        (answer) => settled(answer, done),
+        (failure: unknown) => {
+          if (failure instanceof SessionEnded) return;
+          if (failure instanceof ApiFailure && failure.status === 200) madeUnseen(done);
+          else if (refused(failure) && failure.status === 412) {
+            setSettings(null); // known to be old: nothing more is saved from them
+            read();
+            notify('settings.models.changed_elsewhere', 'warn'); // not replayed: the newer settings may not want it
+          } else if (refused(failure)) notify(refusal(failure), 'warn');
+          else {
+            keepSave({ ...me, body, revision, done, again: true });
+            setDoubt(true);
+            settle();
+          }
+        },
+      )
+      .finally(() => {
+        sending.current = false;
+        setBusy(false);
+      });
+  };
+
+  useEffect(() => {
+    const opening = new AbortController();
+    opened.current = opening;
+    away.current = false;
+    const kept = pendingSave();
+    // A save kept for another user or another workspace is dropped: not sent, not mentioned.
+    if (kept && (kept.user !== me?.user || kept.workspace !== me?.workspace)) keepSave(null);
+    const start = () => {
+      if (pendingSave()) {
+        setDoubt(true);
+        settle();
+      } else read();
     };
     // A page left (maybe kept in the back-forward cache) shows nothing of these settings when it comes back, and no
-    // answer to a reading sent before: the account or the workspace may have changed by then. Brought back, it reads
+    // answer to a request sent before: the account or the workspace may have changed by then. Brought back, it reads
     // them again and shows only what that reading gives.
     const hidden = () => {
+      away.current = true;
       asked.current += 1;
+      clearTimeout(retry.current.timer);
       flushSync(() => setSettings(null)); // now: a page kept in the back-forward cache is kept as it is
     };
+    // A save kept from before is settled with the page's session, as at the start: if another tab has signed in since,
+    // the resend carries this session's CSRF token and is refused (403 csrf_failed); the page then asks who is signed
+    // in, and Root opens the section again for that session, which drops the save unless it is the same user and
+    // workspace.
     const back = (event: PageTransitionEvent) => {
-      if (event.persisted) read();
+      if (!event.persisted) return;
+      away.current = false;
+      start();
     };
-    read();
+    start();
     window.addEventListener('pagehide', hidden);
     window.addEventListener('pageshow', back);
     return () => {
-      closed.abort();
+      opening.abort();
+      clearTimeout(retry.current.timer);
       window.removeEventListener('pagehide', hidden);
       window.removeEventListener('pageshow', back);
     };
-  }, [call, notify]);
+    // Opened once per session: Root keys the settings page by it, so another session is another opening. What the
+    // effect calls reads only refs and functions that do not change, and `me` is the session's.
+  }, []);
 
   // Prices in US dollars as the interface language writes them, with as many decimals as were entered (up to four).
   const dollars = new Intl.NumberFormat(locale, {
@@ -123,9 +259,37 @@ export function Models() {
           output: dollars.format(provider.output_price),
         });
 
+  if (doubt) {
+    // Not known whether the save was made: the settings shown before may no longer be the ones kept, so none are shown.
+    return (
+      <div className="stack">
+        <section className="panel">
+          <h2 className="panel__head">{text('settings.section.models')}</h2>
+          <div className="panel__body">
+            <p className="note note--warn">{text('settings.models.save_unknown')}</p>
+          </div>
+        </section>
+      </div>
+    );
+  }
   if (settings === null) return null;
   const providers = settings.providers;
   const late = providers.filter((each) => each.enabled && each.retired);
+  const retired = new Set(providers.filter((each) => each.retired).map((each) => each.id));
+  // Retired entries are switched off together or not at all: one at a time, each would hold back the save of the rest.
+  const allOff = (body: Write): Write => ({
+    ...body,
+    providers: body.providers.map((each) => (retired.has(each.id) ? { ...each, enabled: false } : each)),
+  });
+  const toggle = (provider: Provider) => {
+    if (provider.retired && !provider.enabled) notify('settings.models.retired_on', 'warn');
+    else if (provider.retired) save(allOff, [['settings.models.retired_off']]);
+    else
+      save((body) => ({
+        ...body,
+        providers: body.providers.map((each) => (each.id === provider.id ? { ...each, enabled: !each.enabled } : each)),
+      }));
+  };
   return (
     <div className="stack">
       <section className="panel">
@@ -149,12 +313,13 @@ export function Models() {
                 <th>{text('settings.models.role')}</th>
                 <th>{text('settings.models.model')}</th>
                 <th>{text('settings.models.status')}</th>
+                <th />
               </tr>
             </thead>
             <tbody>
               {providers.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="muted">
+                  <td colSpan={6} className="muted">
                     {text('settings.models.empty')}
                   </td>
                 </tr>
@@ -186,6 +351,11 @@ export function Models() {
                           {text('settings.models.checked', { time: ago(locale, each.last_checked_at, now) })}
                         </small>
                       )}
+                    </td>
+                    <td>
+                      <span className="inline">
+                        <Switch on={each.enabled} label={each.name} disabled={busy} onChange={() => toggle(each)} />
+                      </span>
                     </td>
                   </tr>
                 );

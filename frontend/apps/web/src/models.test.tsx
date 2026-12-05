@@ -4,16 +4,19 @@ import { afterEach, mock, test } from 'node:test';
 import { act } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
+import { keepSave, pendingSave, type Write } from './modelSaves.ts';
 import type { AISettings, Provider } from './Models.tsx';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 
-// Settings → Models (T029, ADR-042 point 3): what the table shows for each entry, and a reading that fails.
+// Settings → Models (T029, ADR-042 points 3 and 7): what the table shows for each entry, a reading that fails, and the
+// saves the switches make.
 const { document } = dom.window;
 const original = globalThis.fetch;
 const mounted: ReactRoot[] = []; // unmounted after each test: a page left open would still follow the address
 afterEach(async () => {
   mock.timers.reset();
+  keepSave(null); // a save left not known by a test is not the next one's
   for (const root of mounted.splice(0)) await act(async () => root.unmount());
   globalThis.fetch = original;
   document.body.replaceChildren();
@@ -32,6 +35,7 @@ const entry = (fields: Partial<Provider>): Provider => ({
   provider_type: 'openai_compatible',
   base_url: 'https://api.example.com/v1',
   model_name: 'gpt-x',
+  connector_id: null,
   enabled: true,
   api_key_configured: true,
   healthy: null,
@@ -42,7 +46,29 @@ const entry = (fields: Partial<Provider>): Provider => ({
   retired: false,
   ...fields,
 });
-const settings = (providers: Provider[]): AISettings => ({ enabled: true, providers, revision: '1' });
+/** AISettings as getAISettings gives them, read-only fields included. */
+type Read = AISettings & {
+  daily_spent: number;
+  daily_spent_unknown: boolean;
+  daily_spent_unbounded: boolean;
+  host_models: unknown[];
+};
+const ROUTING = { generation_public: null, generation_private: null, embedding: null, rerank: null };
+const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
+  enabled: true,
+  remote_content_policy: 'public_only',
+  daily_budget: null,
+  daily_spent: 0,
+  daily_spent_unknown: false,
+  daily_spent_unbounded: false,
+  embedding_dimension: 1024,
+  output_locale: null,
+  routing: ROUTING,
+  host_models: [],
+  providers,
+  revision: '1',
+  ...fields,
+});
 
 /** Answers currentUser, then each other request with the next of `answers`. */
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
@@ -92,6 +118,36 @@ const hangingBody: Answer = (init) =>
     { status: 200, headers: { 'content-type': 'application/json' } },
   );
 const notices = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
+const switches = (container: Element) => [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+const click = (element: HTMLElement | undefined) => act(async () => element?.click());
+const GET = 'GET /api/v1/settings/ai';
+const PUT = 'PUT /api/v1/settings/ai';
+
+type Body = Record<string, unknown> & { providers: Record<string, unknown>[] };
+const READ_ONLY = new Set(['revision', 'daily_spent', 'daily_spent_unknown', 'daily_spent_unbounded', 'host_models']);
+const ENTRY_READ_ONLY = new Set(['api_key_configured', 'healthy', 'last_checked_at', 'version', 'retired']);
+const without = (fields: object, keys: Set<string>) =>
+  Object.fromEntries(Object.entries(fields).filter(([key]) => !keys.has(key)));
+/** ADR-042 point 7: the settings read, sent back whole, but for the read-only fields. */
+const sent = (read: Read): Body => ({
+  ...without(read, READ_ONLY),
+  providers: read.providers.map((each) => without(each, ENTRY_READ_ONLY)),
+});
+/** A setAISettings request as it was sent: its If-Match and its body. */
+const saved = (init: RequestInit | undefined) => ({
+  ifMatch: (init?.headers as Record<string, string> | undefined)?.['If-Match'],
+  body: JSON.parse(String(init?.body)) as Body,
+});
+/** Answers with `response`, keeping the request in `sends`. */
+const keep =
+  (sends: (RequestInit | undefined)[], response: () => Response): Answer =>
+  (init) => {
+    sends.push(init);
+    return response();
+  };
+const flush = async () => {
+  for (let turn = 0; turn < 5; turn += 1) await act(async () => {});
+};
 
 test('the models section sits between preferences and access tokens, and reads the settings once', async () => {
   const asked = server(() => json(200, settings([])));
@@ -140,21 +196,43 @@ test('each entry shows its place, role, model, prices and one state, in the orde
   const remote = zh['settings.models.remote'];
   const generation = zh['settings.models.role.generation'];
   assert.deepEqual(rows(container), [
-    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine],
-    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down']],
-    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested']],
-    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off']],
-    ['本机', zh['settings.models.host'], zh['settings.models.role.embedding'], 'bge-m3', zh['settings.models.retired']],
-    ['旧的', zh['settings.models.host'], zh['settings.models.role.rerank'], 'gpt-x', zh['settings.models.retired']],
-    ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested']],
+    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine, ''],
+    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down'], ''],
+    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested'], ''],
+    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off'], ''],
+    [
+      '本机',
+      zh['settings.models.host'],
+      zh['settings.models.role.embedding'],
+      'bge-m3',
+      zh['settings.models.retired'],
+      '',
+    ],
+    ['旧的', zh['settings.models.host'], zh['settings.models.role.rerank'], 'gpt-x', zh['settings.models.retired'], ''],
+    ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested'], ''],
     [
       `替身${zh['settings.models.fake']}`,
       remote,
       generation,
       `gpt-x${price('US$0.15', 'US$0.60')}`,
       zh['settings.models.untested'],
+      '',
     ],
   ]);
+  // Every entry has a switch, named by the entry and showing whether it is on.
+  assert.deepEqual(
+    switches(container).map((each) => [each.getAttribute('aria-label'), each.getAttribute('aria-checked')]),
+    [
+      ['云端', 'true'],
+      ['坏的', 'true'],
+      ['没价', 'true'],
+      ['停用', 'false'],
+      ['本机', 'true'],
+      ['旧的', 'false'],
+      ['内网', 'true'],
+      ['替身', 'true'],
+    ],
+  );
   const tones = [...container.querySelectorAll('tbody .pill')].map((pill) => pill.className);
   assert.deepEqual(tones, [
     'pill pill--ok',
@@ -326,4 +404,380 @@ test('a 401 whose body is still coming when the section closes ends no session f
   await act(async () => {});
   assert.equal(dom.window.location.pathname, '/settings/tokens');
   assert.ok(!notices().includes(zh['auth.unavailable']));
+});
+
+// Saves (ADR-042 point 7): each switch is one whole setAISettings, from the settings last read.
+
+test('a switch is one whole save of the settings read, with their revision; the answer is shown, its revision sent next', async () => {
+  const a = entry({ name: '甲', healthy: true });
+  const b = entry({ name: '乙', location: 'host', role: 'embedding', model_name: 'bge-m3' });
+  const host = { base_url: 'http://tei:80', provider_type: 'tei', role: 'embedding', model_name: 'bge-m3' };
+  const read = settings([a, b], {
+    routing: { ...ROUTING, generation_public: a.id, embedding: b.id },
+    daily_budget: 5,
+    daily_spent: 1.25,
+    host_models: [host],
+    revision: '7',
+  });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: [{ ...a, enabled: false }, b], revision: '8' })),
+    keep(sends, () => json(200, { ...read, revision: '9' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  const off = sent(read);
+  off.providers[0] = { ...off.providers[0], enabled: false };
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"7"', body: off });
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false', 'the answer is shown');
+  assert.equal(rows(container)[0]?.[4], zh['settings.models.off']);
+  await click(switches(container)[0]);
+  assert.equal(saved(sends[1]).ifMatch, '"8"', 'the revision the answer gave');
+  assert.equal(saved(sends[1]).body.providers[0]?.enabled, true);
+  assert.deepEqual(asked, [GET, PUT, PUT]);
+  assert.deepEqual(notices(), []);
+});
+
+test('while a save is on its way the switches wait, and a second click sends nothing', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' }), entry({ name: '乙' })]);
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await act(async () => {
+    switches(container)[0]?.click();
+    switches(container)[1]?.click(); // the same turn: before the switches are drawn as waiting
+  });
+  assert.ok(switches(container).every((each) => each.disabled));
+  assert.deepEqual(asked, [GET, PUT]);
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.ok(switches(container).every((each) => !each.disabled));
+});
+
+test('a retired entry still on holds other saves back, by name; a retired entry switched off cannot be switched on', async () => {
+  const asked = server(() =>
+    json(
+      200,
+      settings([
+        entry({ name: '别的' }),
+        entry({ name: '撤下的', location: 'host', role: 'embedding', retired: true }),
+        entry({ name: '旧的', location: 'host', role: 'rerank', retired: true, enabled: false }),
+      ]),
+    ),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await click(switches(container)[2]);
+  assert.deepEqual(asked, [GET], 'nothing sent');
+  assert.deepEqual(notices(), [
+    zh['settings.models.retired_first'].replace('{name}', '撤下的'),
+    zh['settings.models.retired_on'],
+  ]);
+});
+
+test('switching off a retired entry switches every retired entry off in the same save; slots naming them stay', async () => {
+  const other = entry({ name: '别的' });
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const two = entry({ name: '二', location: 'host', role: 'rerank', retired: true });
+  const old = entry({ name: '旧', location: 'host', role: 'embedding', retired: true, enabled: false });
+  const read = settings([other, one, two, old], { routing: { ...ROUTING, embedding: one.id, rerank: two.id } });
+  const sends: (RequestInit | undefined)[] = [];
+  const after = [other, { ...one, enabled: false }, { ...two, enabled: false }, old];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: after, revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[2]);
+  const expected = sent(read);
+  expected.providers = expected.providers.map((each, at) => (at === 0 ? each : { ...each, enabled: false }));
+  assert.deepEqual(saved(sends[0]).body, expected);
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.deepEqual(notes(container), [], 'none left on');
+});
+
+test('a save refused because the settings were saved elsewhere reads them again and says so; it is not sent again', async () => {
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.ok(
+    container.querySelector('table') === null,
+    'the settings read are known to be old: nothing is saved from them',
+  );
+  await act(async () =>
+    reading(json(200, settings([entry({ name: '别处改过的', enabled: false })], { revision: '5' }))),
+  );
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.equal(rows(container)[0]?.[0], '别处改过的');
+  assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+});
+
+for (const [status, code, key] of [
+  [422, 'body.providers', 'settings.not_saved'],
+  [409, 'provider_in_use', 'settings.models.in_use'],
+  [409, 'conflict', 'settings.not_saved'],
+  [403, 'forbidden', 'settings.not_saved'],
+  [429, 'rate_limited', 'settings.not_saved'],
+  [503, 'encryption_unavailable', 'settings.models.key_unavailable'],
+] as const) {
+  test(`a save refused with ${status} ${code} says why and keeps the settings read; it is not sent again`, async () => {
+    const asked = server(
+      () => json(200, settings([entry({ name: '甲' })])),
+      () => json(status, { error: { code } }),
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    assert.deepEqual(asked, [GET, PUT]);
+    assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'true');
+    assert.deepEqual(notices(), [zh[key]]);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('a yes whose body never came is a save made: the settings are read again to show it', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const asked = server(
+    () => json(200, settings([one])),
+    hangingBody,
+    () => json(200, settings([{ ...one, enabled: false }], { revision: '2' })),
+  );
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => mock.timers.tick(30_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.ok(pendingSave() === null);
+});
+
+// Not known whether a save was made (ADR-042 point 7): the section shows only a note until the settings are read.
+
+test('a save with no answer shows only a note; read at a newer revision, the settings are shown with a word to check', async () => {
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.ok(container.querySelector('table') === null, 'the settings shown before are not shown');
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  await act(async () => reading(json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' }))));
+  assert.deepEqual(asked, [GET, PUT, GET], 'never sent again');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('read at the revision it named, the save is sent again as it was; the yes to that is the save', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '4' });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => {
+      throw new TypeError('offline');
+    }),
+    () => json(200, read),
+    keep(sends, () => json(200, settings([{ ...one, enabled: false }], { revision: '5' }))),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  assert.equal(saved(sends[0]).ifMatch, '"4"');
+  assert.deepEqual(saved(sends[1]), saved(sends[0]), 'the same body, the same If-Match');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']], 'the notice of the save, once it is made');
+  assert.ok(pendingSave() === null);
+});
+
+for (const [status, code, key, shown] of [
+  [412, 'precondition_failed', 'settings.models.check_change', '又读到的'],
+  [409, 'provider_in_use', 'settings.models.in_use', '读到的'],
+  [422, 'body.providers', 'settings.not_saved', '读到的'],
+  [503, 'encryption_unavailable', 'settings.models.key_unavailable', '又读到的'],
+] as const) {
+  test(`sent again and refused with ${status} ${code}: the settings read are shown and it is not sent a third time`, async () => {
+    const at = (name: string, revision: string) => json(200, settings([entry({ name })], { revision }));
+    const asked = server(
+      () => at('甲', '1'),
+      () => json(502, {}),
+      () => at('读到的', '1'),
+      () => json(status, { error: { code } }),
+      () => at('又读到的', status === 412 ? '2' : '1'), // 412 and 503 read again; 409 and 422 show what was read
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    assert.deepEqual(asked, status === 412 || status === 503 ? [GET, PUT, GET, PUT, GET] : [GET, PUT, GET, PUT]);
+    assert.equal(rows(container)[0]?.[0], shown);
+    assert.deepEqual(notices(), [zh[key]]);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('sent again and refused for the missing key, then read at a newer revision: shown with a word to check', async () => {
+  const asked = server(
+    () => json(200, settings([entry({})])),
+    () => json(502, {}),
+    () => json(200, settings([entry({})])),
+    () => json(503, { error: { code: 'encryption_unavailable' } }),
+    () => json(200, settings([entry({ name: '新的' })], { revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(rows(container)[0]?.[0], '新的');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+});
+
+test('while not known, a reading that fails says nothing and is tried after 3 s, then twice as long, up to 30 s', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const down = () => json(503, { error: { code: 'unavailable' } });
+  const asked = server(
+    () => json(200, settings([entry({})])),
+    () => json(502, {}),
+    ...Array.from({ length: 7 }, () => down),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'read at once');
+  for (const wait of [3000, 6000, 12_000, 24_000, 30_000, 30_000]) {
+    const before = asked.length;
+    await act(async () => mock.timers.tick(wait - 1));
+    await flush();
+    assert.equal(asked.length, before, `not before ${wait} ms`);
+    await act(async () => mock.timers.tick(1));
+    await flush();
+    assert.equal(asked.length, before + 1, `read again after ${wait} ms`);
+  }
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  assert.deepEqual(notices(), []);
+});
+
+for (const [status, code] of [
+  [403, 'forbidden'],
+  [429, 'rate_limited'],
+] as const) {
+  test(`sent again and refused with ${status}: still not known, read again later, then settled`, async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const read = settings([entry({})], { revision: '3' });
+    const asked = server(
+      () => json(200, read),
+      () => json(502, {}),
+      () => json(200, read),
+      () => json(status, { error: { code } }),
+      () => json(200, read),
+      () => json(200, settings([entry({ enabled: false })], { revision: '4' })),
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+    assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+    await act(async () => mock.timers.tick(3000));
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+    assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+    assert.deepEqual(notices(), []);
+  });
+}
+
+test('a resend whose 401 ends the session keeps the save; signed in again as the same user and workspace, it is settled', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '3' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(502, {})),
+    () => json(200, read),
+    () => json(401, { error: { code: 'not_authenticated' } }),
+  );
+  const first = await open();
+  await click(switches(first)[0]);
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(pendingSave()?.revision, '3', 'kept');
+  // Signed in again: a new page whose session is the same user in the same workspace.
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => json(200, settings([{ ...one, enabled: false }], { revision: '4' }))),
+  );
+  const again = await open();
+  assert.deepEqual(asked, [GET, PUT]);
+  assert.deepEqual(saved(sends[1]), saved(sends[0]), 'the same request');
+  assert.equal(switches(again)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+});
+
+for (const [user, workspace] of [
+  ['u2', 'w1'],
+  ['u1', 'w2'],
+] as const) {
+  test(`a save kept for user ${user} in workspace ${workspace} is dropped for u1 in w1: not sent, not mentioned`, async () => {
+    const body = sent(settings([entry({ name: '别人的' })])) as unknown as Write;
+    keepSave({ user, workspace, body, revision: '1', done: [['settings.models.retired_off']], again: true });
+    const asked = server(() => json(200, settings([entry({ name: '甲' })])));
+    const container = await open();
+    assert.deepEqual(asked, [GET]);
+    assert.equal(rows(container)[0]?.[0], '甲');
+    assert.deepEqual(notices(), []);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('a section closed while its save is on its way keeps the save as not known, and settles it when opened again', async () => {
+  const read = settings([entry({ name: '甲' })], { revision: '2' });
+  server(() => json(200, read), noAnswer);
+  const container = await open();
+  await click(switches(container)[0]);
+  const tokens = (async () => json(200, { items: [] })) as typeof fetch; // the tokens section's own readings
+  globalThis.fetch = tokens;
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[2]);
+  await flush();
+  assert.equal(pendingSave()?.revision, '2');
+  const asked = server(() => json(200, { ...read, providers: [entry({ name: '甲', enabled: false })], revision: '3' }));
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await flush();
+  assert.deepEqual(asked, [GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a page left while a save is not known stops reading; brought back, it settles the save', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => json(200, read),
+    () => json(200, { ...read, revision: '7' }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => mock.timers.tick(60_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'nothing read while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT]);
+  assert.ok(pendingSave() === null);
+  assert.ok(container.querySelector('table') !== null);
 });

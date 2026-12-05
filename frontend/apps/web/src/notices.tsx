@@ -6,13 +6,16 @@ import { Toast, Toasts } from './ui/Toast.tsx';
 // How long a notice stays: long enough to read two lines (docs/14 §3: say what happened, then get out of the way).
 const SHOWN_FOR_MS = 6000;
 
-// A notice keeps its message key, not its words: it is shown in the page's language, which may change while it shows.
+// A notice keeps its message key and the values of its placeholders, not its words: it is shown in the page's
+// language, which may change while it shows.
+type Values = Record<string, string | number>;
 interface Notice {
   id: number;
   key: MessageKey;
   tone: 'plain' | 'warn' | 'danger';
+  values?: Values;
 }
-type Notify = (key: MessageKey, tone?: Notice['tone']) => void;
+type Notify = (key: MessageKey, tone?: Notice['tone'], values?: Values) => void;
 
 const NoticesContext = createContext<Notify | null>(null);
 
@@ -21,9 +24,9 @@ export function NoticesProvider({ children }: { children: ReactNode }) {
   const text = useText();
   const [notices, setNotices] = useState<Notice[]>([]);
   const next = useRef(0);
-  const notify = useCallback<Notify>((key, tone = 'plain') => {
+  const notify = useCallback<Notify>((key, tone = 'plain', values) => {
     const id = (next.current += 1);
-    setNotices((shown) => [...shown, { id, key, tone }]);
+    setNotices((shown) => [...shown, { id, key, tone, ...(values ? { values } : {}) }]);
     setTimeout(() => setNotices((shown) => shown.filter((notice) => notice.id !== id)), SHOWN_FOR_MS);
   }, []);
   const value = useMemo(() => notify, [notify]);
@@ -31,9 +34,9 @@ export function NoticesProvider({ children }: { children: ReactNode }) {
     <NoticesContext.Provider value={value}>
       {children}
       <Toasts>
-        {notices.map(({ id, key, tone }) => (
+        {notices.map(({ id, key, tone, values }) => (
           <Toast key={id} tone={tone}>
-            {text(key)}
+            {text(key, values)}
           </Toast>
         ))}
       </Toasts>
