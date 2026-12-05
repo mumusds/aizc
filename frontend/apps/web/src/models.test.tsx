@@ -984,6 +984,34 @@ test('a save dropped for another account: who is signed in is asked until the se
   assert.ok(pendingSave() === null);
 });
 
+test('a page left while it takes the session of another account takes it when back, not reading the settings first', async () => {
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // read again later
+    () => json(200, settings([entry({ name: '乙的' })], { revision: '1' })), // read by the page opened for u2
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  whoami = { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' };
+  const server2 = globalThis.fetch;
+  let asking = 0; // currentUser, since the page is back
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : server2(url, init)) as typeof fetch;
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking, asked], [2, [GET, PUT, GET]]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking, asked], [3, [GET, PUT, GET, GET]], 'who is signed in first, then their settings');
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
 test("a save's 401 answered after the page was left and brought back ends no session", async () => {
   let answer: (response: Response) => void = () => {};
   const read = settings([entry({ name: '甲' })], { revision: '2' });
