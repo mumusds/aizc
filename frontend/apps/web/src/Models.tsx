@@ -7,6 +7,8 @@ import {
   type AISettings,
   type Done,
   keepSave,
+  markOutdated,
+  outdatedSession,
   pendingSave,
   type Provider,
   refusal,
@@ -68,6 +70,7 @@ export function Models() {
   const now = useNow();
   const { session, turn, recheck, current: epoch } = useSession();
   const me = session.state === 'in' ? { user: session.user.id, workspace: session.user.workspace_id } : null;
+  const since = session.state === 'in' ? session.since : null;
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
@@ -79,7 +82,7 @@ export function Models() {
   const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
   const away = useRef(false); // the page has been left: what comes now is not shown
   const left = useRef(new AbortController()); // this showing of the page; aborted when it is left
-  const taking = useRef(false); // signed in as another since a save was kept: the page is taking that session
+  const asking = useRef(false); // the page is asking who is signed in, to take that session
   const retry = useRef<{ timer?: ReturnType<typeof setTimeout>; wait: number }>({ wait: RETRY_MS });
 
   const show = (answer: AISettings) => {
@@ -140,15 +143,24 @@ export function Models() {
   };
   /**
    * Signed in as someone else since a save was kept: the page takes that session, and Root opens the section again for
-   * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is.
+   * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is: one asking at a
+   * time, given up when the page is left (it holds the sign-ins back while it asks).
    */
   const takeOver = (first = true) => {
+    if (asking.current) return; // the one asking goes on when it has its answer
+    asking.current = true;
     const from = epoch();
-    void recheck(from).then(() => {
+    const leaving = left.current.signal;
+    void recheck(from, leaving).then(() => {
+      asking.current = false;
       if (closed() || epoch() !== from) return; // taken, or the section closed or the page left
-      if (first) notify('auth.unavailable', 'warn');
-      retry.current.timer = setTimeout(() => takeOver(false), retry.current.wait);
-      retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+      // Given up as the page was left, and it is back: asked again now.
+      if (leaving.aborted) takeOver(first);
+      else {
+        if (first) notify('auth.unavailable', 'warn');
+        retry.current.timer = setTimeout(() => takeOver(false), retry.current.wait);
+        retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+      }
     });
   };
   /**
@@ -183,7 +195,7 @@ export function Models() {
           keepSave(null);
           setDoubt(false);
           setSettings(null);
-          taking.current = true;
+          markOutdated(since); // remembered past this opening: the section reads nothing in this session
           retry.current.wait = RETRY_MS;
           takeOver();
         } else then(current);
@@ -303,7 +315,7 @@ export function Models() {
     // A save kept for another user or another workspace is dropped: not sent, not mentioned.
     if (kept && (kept.user !== me?.user || kept.workspace !== me?.workspace)) keepSave(null);
     const start = () => {
-      if (taking.current) takeOver();
+      if (since !== null && outdatedSession() === since) takeOver();
       else if (pendingSave()) {
         setDoubt(true);
         settle();
@@ -343,11 +355,16 @@ export function Models() {
     return () => {
       opening.abort();
       clearTimeout(retry.current.timer);
+      // Closed with a save on its way (the section left, or opened again for a new session): it is not known now, and
+      // the next opening judges it; its answer, coming later, is not acted on.
+      page.current += 1;
+      if (inflight.current) keepSave(inflight.current);
+      inflight.current = null;
       window.removeEventListener('pagehide', hidden);
       window.removeEventListener('pageshow', back);
     };
     // Opened once per session: Root keys the settings page by it, so another session is another opening. What the
-    // effect calls reads only refs and functions that do not change, and `me` is the session's.
+    // effect calls reads only refs and functions that do not change, and `me` and `since` are the session's.
   }, []);
 
   // Prices in US dollars as the interface language writes them, with as many decimals as were entered (up to four).

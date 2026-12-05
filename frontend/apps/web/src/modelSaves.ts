@@ -113,6 +113,16 @@ export const keepSave = (save: Unsure | null) => {
   unsure = save;
 };
 
+/**
+ * The page's session (its `since`) that a kept save's check found is no longer the browser's: another tab signed in
+ * as someone else. Until the page takes the browser's session (a new `since`), the section reads nothing in it.
+ */
+let outdated: number | null = null;
+export const outdatedSession = () => outdated;
+export const markOutdated = (since: number | null) => {
+  outdated = since;
+};
+
 // The answers that say for sure the save was not made (setAISettings' own statuses), and the 503 that comes before
 // anything is read or written. Anything else (no answer, a body that never came whole, any other 5xx, a status the
 // contract does not list) leaves it unknown.

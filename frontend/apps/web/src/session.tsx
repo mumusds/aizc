@@ -33,8 +33,11 @@ interface SessionApi {
   ended: (from?: number) => boolean;
   /** Which session this is: a number that changes whenever one starts or ends. */
   current: () => number;
-  /** Asks the server who is signed in after a write was refused for its CSRF token, if the session is still `from`. */
-  recheck: (from: number) => Promise<void>;
+  /**
+   * Asks the server who is signed in, if the session is still `from` (after a write was refused for its CSRF token, or
+   * a reading found another account signed in), and takes that session. Given up when `signal` aborts.
+   */
+  recheck: (from: number, signal?: AbortSignal) => Promise<void>;
   /** This session's saving of the interface language (LanguageSwitcher): one at a time, the latest choice last. */
   localeSaves: () => LocaleSaves;
   /**
@@ -126,11 +129,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   // another tab), so this page asks the server who is signed in and takes that session, its token included. The write
   // itself is not sent again: the user does it again, seeing whose account it is.
   const recheck = useCallback(
-    (from: number) =>
-      oneTurn(async (signal) => {
-        if (epoch.current !== from) return; // taken on already (another check, a sign-in or a sign-out): not asked
+    (from: number, signal?: AbortSignal) =>
+      oneTurn(async (limit) => {
+        // Taken on already (another check, a sign-in or a sign-out), or no longer wanted: not asked.
+        if (epoch.current !== from || signal?.aborted) return;
         try {
-          const user = await api<User>('GET', '/auth/me', undefined, signal);
+          const user = await api<User>('GET', '/auth/me', undefined, signal ? AbortSignal.any([limit, signal]) : limit);
           if (epoch.current === from) start(user);
         } catch (failure) {
           if (epoch.current !== from || !(failure instanceof ApiFailure && failure.status === 401)) return;
