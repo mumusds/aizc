@@ -9322,6 +9322,7 @@ components:
           type: string
           minLength: 1
           maxLength: 100
+          pattern: ^[^\u0000]*$
         location: &id019
           type: string
           enum:
@@ -9339,16 +9340,19 @@ components:
           type: string
           minLength: 1
           maxLength: 50
+          pattern: ^[^\u0000]*$
           description: openai_compatible、ollama、local_tei 等实现内定义的适配器名。
         base_url: &id022
           type: string
           minLength: 0
           maxLength: 2000
+          pattern: ^[^\u0000]*$
           description: location=connector 时留空：模型地址写在连接器本机配置里，服务器不知道也不保存。
         model_name: &id023
           type: string
           minLength: 1
           maxLength: 200
+          pattern: ^[^\u0000]*$
         connector_id: *id017
         enabled: *id008
         api_key_configured: *id008

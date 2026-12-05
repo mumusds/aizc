@@ -1345,11 +1345,13 @@ def test_a_stale_save_meets_412_before_the_key_s_own_422_when_the_instance_has_a
         keyed = settings([host(EMBED) | {"api_key": "sk-synthetic"}])
         assert put(page, csrf, keyed, '"1"').status_code == 412
         assert "body.providers.0.api_key" in refused(put(page, csrf, keyed, current), contract)
-        # The body's own shape (the OpenAPI schema: a key is visible ASCII only) is refused before the handler runs,
-        # so before If-Match, whichever revision the request names.
+        # The body's own shape (the OpenAPI schema: a key is visible ASCII only, text holds no U+0000) is refused
+        # before the handler runs, so before If-Match, whichever revision the request names.
         spaced = settings([REMOTE | {"api_key": "sk synthetic"}])
+        nul = settings([REMOTE | {"name": "cloud\x00"}])  # the schema's pattern on text: no U+0000
         for revision in ('"1"', current):
             assert refused(put(page, csrf, spaced, revision), contract) == ["body.providers.0.api_key"], revision
+            assert refused(put(page, csrf, nul, revision), contract) == ["body.providers.0.name"], revision
     finally:
         app.state.engine.dispose()
 

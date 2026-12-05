@@ -167,7 +167,7 @@
   const offRetired = () => S().providers.forEach((p) => { if (retired(p)) p.enabled = false; });
   // 设置的版本（ADR-042）：每次保存在 If-Match 里带上本页显示的 revision；别的页面先保存过就是 412，什么也不改：重读设置，请使用者再改一次，不自动重放。
   // 本机存储没有服务端设置行的锁：重读、核对版本与写入放在同源的一把 Web Lock 里依次执行，两个标签页同时保存，后拿到锁的重读时看到先保存的版本，走 412 的路。
-  // 浏览器没有 Web Locks 时直接执行。保存设置与探测完成的写回都在这把锁里；测试入队在确认框的校验里同步执行，等不了锁，先重读再写。
+  // 浏览器没有 Web Locks 时直接执行。保存设置、测试入队与探测完成的写回都在这把锁里，每次先重读本机存储再写。
   const locked = (run) => (navigator.locks ? navigator.locks.request('zc-ai-settings', run) : Promise.resolve().then(run));
   // 保存收不到回应（原型用断网模拟）时不知道保存了没有：按最坏的情形算作服务端已经保存，页面不再显示旧的设置，只留提示；连上以后重读，
   // 读到的版本不是这次带的，请使用者看看改动在不在（ADR-042 第 7 条）。
@@ -181,9 +181,10 @@
   window.addEventListener('online', () => { if (!blind) return; blind = false; W.reload(); render(); toast(T('已重新读取，请看看刚才的改动在不在。', 'Read again. Check whether your change is there.')); });
   // 条目的版本（AIProvider.version 的替身）：模型身份、价格与密钥（keyVer 在换了或删了密钥时变，不含密钥本身）。
   const ver = (p) => JSON.stringify([p.location, p.role, p.type || '', p.url || '', p.model, p.inPrice, p.outPrice, !!p.key, p.key ? p.keyVer || '' : '']);
-  // 金额按 1e-10 美元的整数（BigInt）比较，与出口的十进制比较一样不受浮点误差影响。原型按 2000 个输入词元估一次尝试的上限，不足一个单位的向上取整。
-  const units = (dollars, places) => BigInt(Math.round(dollars * 10 ** places)) * 10n ** BigInt(10 - places);
-  const capU = (p) => (2000n * units(p.inPrice, 4) + units(p.outPrice, 4) + 999999n) / 1000000n;
+  // 金额按十进制比较，与出口一样不受浮点误差影响：取数的最短十进制写法（String），换成 1e-400 美元的整数（BigInt），不先舍入。
+  // 双精度数的最短写法至多 17 位有效数字、指数不小于 -324，乘上 10^400 总是整数。原型按 2000 个输入词元估一次尝试的上限。
+  const units = (x) => { const [m, e = '0'] = String(x).split(/e/i), [i, f = ''] = m.split('.'); return BigInt(i + f) * 10n ** BigInt(400 - f.length + Number(e)); };
+  const capU = (p) => (2000n * units(p.inPrice) + units(p.outPrice)) / 1000000n;
   const sections = {
     prefs() { const p = S().prefs; return panel(T('偏好', 'Preferences'), setrow(T('界面语言', 'Language'), '', segs([['zh', '中文'], ['en', 'English']], U.lang, 'pref.lang')) + setrow(T('主题', 'Theme'), '', segs([['system', T('跟随系统', 'System')], ['light', T('浅色', 'Light')], ['dark', T('深色', 'Dark')]], p.theme, 'pref.theme')) + setrow(T('阅读字号', 'Reading size'), '', segs([[16, T('小', 'S')], [17, T('中', 'M')], [19, T('大', 'L')]], p.fontSize, 'pref.font')) +
       setrow(T('短文本按回车', 'Enter on short text'), T('没有链接、不像问题的一小段文字', 'A few words with no link that do not read as a question'), segs([['search', T('搜索', 'Search')], ['memo', T('存为备忘', 'Save as memo')]], p.shortEnter, 'pref.enter')) + setrow(T('单独的 IP 或邮箱', 'A lone IP or email address'), T('密码、密钥这类强信号始终自动加密', 'Strong signals such as passwords and keys are always encrypted'), segs([['encrypt', T('直接加密', 'Encrypt')], ['prompt', T('只提示', 'Just ask')]], p.weak, 'pref.weak')) + setrow(T('时区', 'Time zone'), T('提醒按这个时区计算', 'Reminders are computed in this zone'), `<span class="mono">${esc(Intl.DateTimeFormat().resolvedOptions().timeZone || p.tz)}</span>`)) +
@@ -237,32 +238,41 @@
   on('prov.retire', () => { saveAI(() => { offRetired(); }).then((ok) => { if (ok) retiredOff(); }); });
   // 测试（ADR-036 第 6 条、ADR-042）：云端条目先确认这一次最多花多少，取消就什么也不发；本机条目不计费，直接发。请求带打开确认框时条目的版本，每次确认一个新的幂等键。
   // 结果未知（原型用断网模拟）时确认框留着、金额锁定，再点“测试”用同一个键、同一个请求体重发，同键同体返回原来的收据，不会多测一次。
+  // 结果未知过的请求记在 pending 里（键、金额、版本）：重发只得到“现在不能测试”时，原来那次可能还在路上，条目恢复以后仍会入队，
+  // 所以这个条目之后的测试，只要版本没变，都以锁定的金额原样重发它；拿到收据，或得到原来那次也不会入队的回应（条目没了、金额不够、版本变了）才忘掉。
   // 原型的任务记下结局（state、error）：页面拿到了收据才在完成时提示；重发取回的任务已经结束的，提示它的结局。
-  const known = new Set();
-  const said = (job) => { const n = job.name; return job.error === 'provider_changed' ? T(`${n}：测试时模型被改过，结果作废`, `${n}: it changed during the test, so the result was dropped`) : job.error === 'budget_exhausted' ? T(`${n}：没测完，今天的预算用完了`, `${n}: not finished; today’s budget is spent`) : job.error === 'spend_unknown' ? T(`${n}：没测，云端调用暂停中，今天有一次调用的费用还不知道`, `${n}: not tested; cloud calls are paused, as a call today has an unknown cost`) : T(`${n}：可用`, `${n}: reachable`); };
-  // 出口的判定（ADR-036 第 5 条）：预算用完或不够这一次的上限是 budget_exhausted，今天有费用无上限的调用是 spend_unknown；这两种与 provider_changed 都不改条目的状态。
-  const done = (job) => locked(() => { W.reload(); const q = pick('providers', job.provider), b = S().prefs.budget, j = (S().probes || []).find((x) => x.id === job.id) || job, spent = units(S().prefs.spent, 6), budget = b == null ? null : units(b, 6);
-    j.error = !q || ver(q) !== job.version ? 'provider_changed' : q.location === 'remote' && budget != null && (spent >= budget || spent + capU(q) > budget) ? 'budget_exhausted' : q.location === 'remote' && budget != null && S().prefs.spentUnbounded ? 'spend_unknown' : null;
+  const known = new Set(), pending = new Map();
+  const BLOCKED = ['workspace_ai_disabled', 'entry_disabled', 'instance_remote_disabled', 'workspace_remote_disabled'];
+  const said = (job) => { const n = job.name; return BLOCKED.includes(job.error) ? T(`${n}：没测，现在的设置不允许这次调用`, `${n}: not tested; the current settings do not allow this call`) : job.error === 'provider_changed' ? T(`${n}：测试时模型被改过，结果作废`, `${n}: it changed during the test, so the result was dropped`) : job.error === 'budget_exhausted' ? T(`${n}：没测完，今天的预算用完了`, `${n}: not finished; today’s budget is spent`) : job.error === 'spend_unknown' ? T(`${n}：没测，云端调用暂停中，今天有一次调用的费用还不知道`, `${n}: not tested; cloud calls are paused, as a call today has an unknown cost`) : T(`${n}：可用`, `${n}: reachable`); };
+  // 出口的判定（ADR-036 第 5 条）：按设置拒绝的（AI 生成关了、条目停用、不许外发）、预算用完或不够这一次的上限（budget_exhausted）、
+  // 今天有费用无上限的调用（spend_unknown）、条目被改过（provider_changed）都没有调用模型，不改条目的状态。
+  const refusal = (q) => (q.role === 'generation' && !S().prefs.aiOn ? 'workspace_ai_disabled' : !q.enabled ? 'entry_disabled' : q.location === 'remote' && !S().prefs.remoteOn ? 'workspace_remote_disabled' : null);
+  const done = (job) => locked(() => { W.reload(); const q = pick('providers', job.provider), b = S().prefs.budget, j = (S().probes || []).find((x) => x.id === job.id) || job, spent = units(S().prefs.spent), budget = b == null ? null : units(b);
+    j.error = !q || ver(q) !== job.version ? 'provider_changed' : refusal(q) || (q.location === 'remote' && budget != null && (spent >= budget || spent + capU(q) > budget) ? 'budget_exhausted' : q.location === 'remote' && budget != null && S().prefs.spentUnbounded ? 'spend_unknown' : null);
     j.state = j.error ? 'failed' : 'succeeded'; if (!j.error) { q.ok = true; q.checked = Date.now(); }
     // 确认框开着时不重画：它可能正等着用同一个键重发（R2-03）；关掉以后再画。
     save(); if (!j.error && !$('.scrim-dialog')) render(); if (known.has(j.id)) toast(said(j), j.error ? { kind: 'danger' } : undefined); });
-  const probe = async (el) => { const p = pick('providers', el.dataset.id); if (!p || untestable(p)) return; const v = ver(p), key = U.uid(); let got = null;
+  const probe = async (el) => { const p = pick('providers', el.dataset.id); if (!p || untestable(p)) return; let kept = pending.get(p.id), got = null;
+    if (kept && kept.version !== ver(p)) { pending.delete(p.id); kept = null; }  // 版本变了，原来那次到了也只会 409
+    const v = kept ? kept.version : ver(p), key = kept ? kept.key : U.uid(), unknown = (amount) => pending.set(p.id, { key, amount, version: v });
     // 原型的服务端，顺序同 testAIProvider：同键同体先返回原来的收据，不管条目现在怎样；新的请求才核对条目：不在了是 404，现在不能测试是 422 body.provider_id，
-    // 金额不够一次的上限是 422 body.max_cost，版本不对是 409 provider_changed；都过了才入队，700 毫秒后完成。
-    const send = (amount) => { W.reload(); const old = (S().probes || []).find((x) => x.key === key); if (old) return old; const q = pick('providers', p.id);
-      if (!q) return 'missing'; if (untestable(q)) return 'refused'; if (q.location === 'remote' && units(amount, 2) < capU(q)) return 'short'; if (ver(q) !== v) return 'changed';
-      const job = { id: U.uid(), provider: p.id, name: p.name, max_cost: amount, key, version: v }; S().probes = (S().probes || []).concat(job); save(); setTimeout(() => done(job), 700); return job; };
+    // 金额不够一次的上限是 422 body.max_cost，版本不对是 409 provider_changed；都过了才入队，700 毫秒后完成。在设置锁里先重读再写。
+    const send = (amount) => locked(() => { W.reload(); const old = (S().probes || []).find((x) => x.key === key); if (old) return old; const q = pick('providers', p.id);
+      if (!q) return 'missing'; if (untestable(q)) return 'refused'; if (q.location === 'remote' && units(amount) < capU(q)) return 'short'; if (ver(q) !== v) return 'changed';
+      const job = { id: U.uid(), provider: p.id, name: p.name, max_cost: amount, key, version: v }; S().probes = (S().probes || []).concat(job); save(); setTimeout(() => done(job), 700); return job; });
     const short = T('这个金额不够一次测试，调高一些。', 'That does not cover one test. Raise it.');
-    if (p.location === 'remote') { let sent = false;
-      const d = await dialog({ title: T(`测试 ${p.name}`, `Test ${p.name}`), body: `<dl class="kv"><dt>${T('模型名', 'Model')}</dt><dd class="mono">${esc(p.model)}</dd><dt>${T('接口地址', 'Endpoint')}</dt><dd class="mono">${esc(p.url || '')}</dd><dt>${T('价格', 'Prices')}</dt><dd>${price(p)}</dd></dl>` + field(T('这次最多花（美元）', 'Spend at most (US$)'), 'max', '0.01', { mono: true, help: T('测试发一条很短的请求。每次尝试之前，按你填的价格估出这一次的上限，剩下的金额不够就不再发。服务商实际收得更高时，实际费用会超出这个金额。', 'The test sends one very short request. Before each attempt its cap is estimated from the prices you entered, and nothing more is sent once the rest of this amount does not cover it. If the provider charges more, the actual cost can exceed this amount.') }), actions: add(T('测试', 'Test')),
-        validate: (x) => { const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (units(+v2, 2) < capU(p)) return short;
+    if (p.location === 'remote') { let sent = !!kept;
+      const d = await dialog({ title: T(`测试 ${p.name}`, `Test ${p.name}`), body: `<dl class="kv"><dt>${T('模型名', 'Model')}</dt><dd class="mono">${esc(p.model)}</dd><dt>${T('接口地址', 'Endpoint')}</dt><dd class="mono">${esc(p.url || '')}</dd><dt>${T('价格', 'Prices')}</dt><dd>${price(p)}</dd></dl>` + field(T('这次最多花（美元）', 'Spend at most (US$)'), 'max', kept ? kept.amount : '0.01', { mono: true, help: T('测试发一条很短的请求。每次尝试之前，按你填的价格估出这一次的上限，剩下的金额不够就不再发。服务商实际收得更高时，实际费用会超出这个金额。', 'The test sends one very short request. Before each attempt its cap is estimated from the prices you entered, and nothing more is sent once the rest of this amount does not cover it. If the provider charges more, the actual cost can exceed this amount.') }), actions: add(T('测试', 'Test')),
+        onMount: (box) => { if (kept) $('[name=max]', box).readOnly = true; },
+        validate: (x) => { const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (units(v2) < capU(p)) return short;
           const box = $('.dialog [name=max]');
-          if (!navigator.onLine) { if (!sent) { sent = true; send(+v2); box.readOnly = true; } return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); }
-          got = send(+v2); if (got === 'short') { sent = false; box.readOnly = false; return short; } return ''; } });
+          if (!navigator.onLine) { unknown(v2); box.readOnly = true; return (sent ? Promise.resolve() : send(+v2)).then(() => { sent = true; return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); }); }
+          return send(+v2).then((r) => { got = r; if (r !== 'short') return ''; pending.delete(p.id); sent = false; box.readOnly = false; return short; }); } });
       if (!d) return; }
-    else if (!navigator.onLine) { send(0); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
-    else got = send(0);
+    else if (!navigator.onLine) { unknown(0); await send(0); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
+    else got = await send(0);
     render();
+    if (got !== 'refused') pending.delete(p.id);  // “现在不能测试”说明不了原来那次不会再入队：记着它
     if (got === 'changed') { toast(T('这个模型刚被改过，请重新确认。', 'This model just changed. Confirm again.'), { kind: 'danger' }); probe(el); return; }
     if (got === 'missing' || got === 'refused') { toast(T('这个模型现在不能测试。', 'This model cannot be tested now.'), { kind: 'danger' }); return; }
     known.add(got.id); toast(got.state ? said(got) : T(`正在测试 ${p.name}……`, `Testing ${p.name}…`), got.error ? { kind: 'danger' } : undefined); };

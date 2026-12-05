@@ -753,14 +753,17 @@ def test_a_probe_is_sent_once_and_judged_on_the_version_confirmed(app):
     pg.fill('.dialog [name=max]', '0.03')
     app.ctx.set_offline(True)
     pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
     assert '不知道这次测试发出去没有' in pg.locator('.dialog__err').inner_text()
     pg.wait_for_timeout(900)  # 那一次在后台完成了
     assert pg.locator('.dialog').count() and pg.locator('.dialog [name=max]').evaluate('(el) => el.readOnly')
     pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
     assert pg.locator('.dialog').count()
     pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.6; WEB.save()")  # 重发之前条目改了价
     app.ctx.set_offline(False)
     pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
     assert not pg.locator('.dialog').count() and '这个模型刚被改过' not in pg.inner_text('.toasts')
     assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.03)]  # 重发三次，只有一个
     pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.5; WEB.save()")
@@ -773,6 +776,7 @@ def test_a_probe_is_sent_once_and_judged_on_the_version_confirmed(app):
     other.click('.dialog [data-dialog="ok"]')
     settle(other)
     pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
     assert '这个模型刚被改过' in pg.inner_text('.toasts') and len(app.web()['probes']) == 1
     assert pg.locator('.dialog').count()  # 用新的条目重新打开
     pg.click('.dialog [data-dialog="ok"]')
@@ -841,6 +845,7 @@ def test_a_new_probe_is_judged_on_the_entry_as_it_is_now(app):
         settle(other)
         pg.evaluate("document.querySelectorAll('.toast').forEach((t) => t.remove())")  # 只看这一次的提示
         pg.click('.dialog [data-dialog="ok"]')
+        settle(pg)
         assert not pg.locator('.dialog').count() and '这个模型现在不能测试' in pg.inner_text('.toasts'), act
         assert not app.web().get('probes'), act
         if 'prov.del' not in act:
@@ -862,20 +867,22 @@ def test_a_resent_probe_shows_how_the_first_one_ended(app):
     assert not any('今天的预算用完了' in x for x in pg.locator('.toast').all_inner_texts())
     app.ctx.set_offline(False)
     pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
     assert not pg.locator('.dialog').count()
     assert '今天的预算用完了' in pg.inner_text('.toasts') and '正在测试' not in pg.inner_text('.toasts')
     assert [(x['state'], x['error']) for x in app.web()['probes']] == [('failed', 'budget_exhausted')]
 
 
 def test_the_budget_check_of_a_probe_is_exact(app):
-    """ADR-042：原型按整数比较金额。剩下的预算恰好等于这一次的上限（0.30 - 0.10 = 0.20），可以测试；再少一分就是
-    预算用完，状态不变。"""
+    """ADR-042：原型按十进制精确比较金额，不先舍入。剩下的预算恰好等于这一次的上限（0.30 - 0.10 = 0.20），可以测试；
+    已花多出一千万分之一美元，就是预算用完，状态不变。"""
     pg = app.open('web', '/settings/models')
-    for spent, ok in ((0.1, True), (0.11, False)):
+    for spent, ok in ((0.1, True), (0.1000001, False)):
         reload_with(app, pg, f"Object.assign(s.prefs, {{ budget: 0.3, spent: {spent}, spentUnbounded: false }}); Object.assign(s.providers.find((p) => p.id === 'p3'), {{ inPrice: 100, outPrice: 0, ok: null, checked: null }});")
         pg.click('[data-act="prov.test"][data-id="p3"]')
         pg.fill('.dialog [name=max]', '0.2')
         pg.click('.dialog [data-dialog="ok"]')
+        settle(pg)
         assert not pg.locator('.dialog').count(), spent  # 0.2 够这一次的上限
         pg.wait_for_timeout(900)
         assert (entry(app, 'p3')['ok'] is True, '今天的预算用完了' in pg.inner_text('.toasts')) == (ok, not ok), spent
@@ -1177,3 +1184,67 @@ def test_extension_offline_queue_and_options(app):
     pg.click('form[data-submit=connect] button.btn--primary')
     assert json.loads(pg.evaluate("localStorage.getItem('zc-ext-v21')"))['connected'] is True
     assert '读取所有网站' in pg.inner_text('.options') and 'activeTab' in pg.inner_text('.options')
+
+
+def test_a_probe_and_a_save_from_two_pages_keep_both(app):
+    """ADR-042：原型的测试入队也在设置锁里。另一个页面拿着锁、读了设置正在保存时，这边确认的测试等它写完，再在它写下
+    的设置上加上任务：新的版本与预算、唯一的任务都在。"""
+    pg = app.open('web', '/settings/models')
+    other = app.open('web', '/settings/models', page=app.new_page())
+    other.evaluate("""() => { window.held = new Promise((done) => { window.release = done; });
+      navigator.locks.request('zc-ai-settings', async () => { const s = JSON.parse(localStorage.getItem('zc-web-v21')); await window.held;
+        s.aiRev += 1; s.prefs.budget = 9; localStorage.setItem('zc-web-v21', JSON.stringify(s)); }); }""")
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.click('.dialog [data-dialog="ok"]')
+    pg.wait_for_timeout(200)
+    assert pg.locator('.dialog').count()  # 等着锁
+    other.evaluate("() => window.release()")
+    settle(pg)
+    state = app.web()
+    assert (state['aiRev'], state['prefs']['budget'], [x['provider'] for x in state['probes']]) == (2, 9, ['p3'])
+
+
+def test_a_probe_the_settings_no_longer_allow_is_not_counted(app):
+    """ADR-042：入队以后关掉了外发、关掉了 AI 生成或停用了条目：出口按设置拒绝，任务失败，提示现在的设置不允许，
+    条目的状态与检查时间不变。"""
+    pg = app.open('web', '/settings/models')
+    for change, code in (("s.prefs.remoteOn = false", 'workspace_remote_disabled'), ("s.prefs.aiOn = false", 'workspace_ai_disabled'),
+                         ("s.providers.find((p) => p.id === 'p3').enabled = false", 'entry_disabled')):
+        reload_with(app, pg, "Object.assign(s.providers.find((p) => p.id === 'p3'), { ok: null, checked: null, enabled: true }); Object.assign(s.prefs, { remoteOn: true, aiOn: true });")
+        pg.click('[data-act="prov.test"][data-id="p3"]')
+        pg.click('.dialog [data-dialog="ok"]')
+        settle(pg)
+        pg.evaluate("() => { const s = WEB.S(); %s; WEB.save(); }" % change)
+        pg.wait_for_timeout(900)
+        assert '现在的设置不允许这次调用' in pg.inner_text('.toasts'), code
+        assert (app.web()['probes'][-1]['error'], entry(app, 'p3')['ok'], entry(app, 'p3').get('checked')) == (code, None, None)
+
+
+def test_a_probe_whose_resend_was_refused_is_resent_as_it_was(app):
+    """ADR-042：结果未知以后重发只得到“现在不能测试”（422 body.provider_id），说明不了原来那次不会再入队。页面记着那次
+    的键与请求体：条目恢复以后再测，确认框以锁定的金额打开，原样重发；拿到收据以后，下一次才是新的确认。"""
+    pg = app.open('web', '/settings/models')
+    other = app.open('web', '/settings/models', page=app.new_page())
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.fill('.dialog [name=max]', '0.03')
+    other.click('[data-act="prov.toggle"][data-id="p3"]')  # 另一个页面停用了它
+    settle(other)
+    app.ctx.set_offline(True)
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    app.ctx.set_offline(False)
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    assert not pg.locator('.dialog').count() and '这个模型现在不能测试' in pg.inner_text('.toasts')
+    other.click('[data-act="prov.toggle"][data-id="p3"]')  # 又启用了
+    settle(other)
+    pg.wait_for_timeout(120)
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    box = pg.locator('.dialog [name=max]')
+    assert box.input_value() == '0.03' and box.evaluate('(el) => el.readOnly')
+    pg.click('.dialog [data-dialog="ok"]')
+    settle(pg)
+    assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.03)]
+    pg.wait_for_timeout(900)
+    pg.click('[data-act="prov.test"][data-id="p3"]')
+    assert pg.locator('.dialog [name=max]').input_value() == '0.01'  # 拿到了收据：这次是新的确认
