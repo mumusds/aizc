@@ -3836,3 +3836,24 @@ test('changed (409) yet read with the version it had: the dialog starts over all
   assert.notEqual(first?.key, second?.key);
   assert.equal(dialog(), null);
 });
+
+test('after no answer, too small an amount ends that confirmation: the new one is a first request again', async () => {
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => failure(422, 'invalid_request', ['body.max_cost'])),
+    keep(sends, () => failure(429, 'rate_limited')),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(confirmButton());
+  assert.deepEqual(errors(), [[MAX, zh['settings.models.probe.short']]]);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.equal(dialog(), null, 'a 429 to a first request is a sure answer');
+  assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  assert.deepEqual(asked, [GET, TEST, TEST, TEST]);
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+});
