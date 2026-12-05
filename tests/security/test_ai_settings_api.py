@@ -485,6 +485,34 @@ def test_fake_entries_are_written_only_while_a_fake_is_registered(
         plain.state.engine.dispose()
 
 
+def test_a_remote_entry_whose_address_get_cannot_show_may_become_a_fake_with_none(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R1-02: getAISettings shows "" for a stored address the settings do not take. Sent back so with
+    provider_type fake, that "" is the fake's own (no) address, not the stored one; a stored fake entry sent back as
+    shown keeps its stored address, carried as it is (ADR-036 point 10), with the fake registered or not."""
+    registered, plain = create_app(live_config, fake=Fake()), create_app(live_config)
+    raw = "ftp://models.example/v1"
+    try:
+        account = make_account()
+        with live_db.admin() as su:
+            for name, adapter in (("odd", "openai_compatible"), ("odd-fake", "fake")):
+                row = (account.workspace_id, name, "remote", "generation", adapter, raw, "fake-m", False)
+                su.execute(ODD_ROW_SQL, row)
+        page, csrf = signed_in(plain, account)
+        shown = {e["name"]: e for e in contract.check("getAISettings", page.get(AI))["providers"]}
+        assert [e["base_url"] for e in shown.values()] == ["", ""]
+        assert put(page, csrf, settings([as_written(e) for e in shown.values()])).status_code == 200
+        assert stored_rows(live_db, account) == {"odd": ("remote", raw, False), "odd-fake": ("remote", raw, False)}
+        page, csrf = signed_in(registered, account)
+        made = [as_written(shown["odd"], provider_type="fake"), as_written(shown["odd-fake"])]
+        assert put(page, csrf, settings(made)).status_code == 200
+        assert stored_rows(live_db, account) == {"odd": ("remote", "", False), "odd-fake": ("remote", raw, False)}
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
+
+
 def test_a_connector_entry_never_shows_or_keeps_a_model_address(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:

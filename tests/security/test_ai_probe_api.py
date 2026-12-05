@@ -529,6 +529,29 @@ def test_an_entry_shows_its_last_probe_only_while_it_is_the_version_probed(
     assert changed["version"] != entry["version"] and shown(page, contract, changed) == (None, None)
 
 
+def test_a_remote_fake_entry_s_version_tells_no_address_from_one_get_cannot_show(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R1-01 (ADR-036 point 6): the version counts whether the stored address is one the settings take, which
+    for a remote fake entry is none (""). One written around the API that getAISettings shows as "" too is another
+    version, so the probe result no longer shows; the address put back, it shows again."""
+    app = create_app(live_config, fake=Fake())
+    try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        (entry,) = save(page, csrf, FAKE_REMOTE)
+        probed(live_db, entry, written(entry))
+        assert shown(page, contract, entry) == (True, AT)
+        for address, same in (("ftp://models.example/v1", False), ("", True)):
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET base_url = %s WHERE id = %s", (address, entry["id"]))
+            (now,) = contract.check("getAISettings", page.get(AI))["providers"]
+            assert now["base_url"] == "" and (now["version"] == entry["version"]) is same
+            assert shown(page, contract, entry) == ((True, AT) if same else (None, None))
+    finally:
+        app.state.engine.dispose()
+
+
 @pytest.mark.usefixtures("remote_allowed")
 def test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry(
     make_account: Callable[..., Account], live_db: LiveDatabase, live_config: AppConfig, contract: Contract

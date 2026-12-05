@@ -75,7 +75,8 @@ stopped by any of these costs 0.
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
 after the same decisions, in place of the network: it takes the request under the last decision's locks, where a
 request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
-(`fake_unavailable`) and recorded, whatever else would refuse it.
+(`fake_unavailable`) and recorded, whatever else would refuse it. A remote fake entry's only address is none, as the
+settings take it: one with an address (written around the API) is refused by the last hop as bad_url.
 
 An entry's API key (ADR-036 point 1) is decrypted here, in the last decision, under the entry's lock, and nowhere
 else: with the locked entry's own workspace, id, location, adapter and address as associated data, so a ciphertext
@@ -120,7 +121,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import adapter, fingerprint, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
-from app.ai.fake import Fake
+from app.ai.fake import Fake, address_taken
 from app.ai.fake import Request as FakeRequest
 from app.config import AppConfig, plain_http_url, shown_url
 from app.db import RuntimeRoleError, set_context
@@ -970,6 +971,8 @@ def _fake_hop(
             raise outbound.Refused("host_model_not_configured")
     elif target.location != "remote":
         raise outbound.Refused("not_a_direct_target")
+    elif not address_taken(target.location, target.provider_type, target.base_url):
+        raise outbound.Refused("bad_url")  # a remote fake's only address is none, as the settings take it (4c-3b)
     with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)

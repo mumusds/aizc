@@ -88,6 +88,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.ai import fingerprint, keys, probe
 from app.ai.fake import PROVIDER_TYPE as FAKE
+from app.ai.fake import address_taken
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -264,7 +265,8 @@ def _as_stored(
     shows it, in every written field gets that entry's id, the earliest (created_at, id) such entry. Entries with ids
     claim theirs first, then those with a non-empty key, which also need the stored key_mac to be their key's, whether
     or not its ciphertext is still there (R2-04), then those without one (ADR-036 point 2). An address sent back as
-    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02)."""
+    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02), unless the entry
+    becomes a fake sent with no address, which is what a remote fake has (4c-3b R1-02)."""
     claimed = {item.id for item in items if item.id is not None}
     free = [entry for entry in stored.values() if entry.id not in claimed]
     ids = [item.id for item in items]
@@ -292,7 +294,8 @@ def _as_stored(
             item = item.model_copy(update={"id": matched})
         entry = stored.get(item.id) if item.id is not None else None
         if entry is not None and item.location == entry.location and item.base_url == entry.shown_base_url:
-            item = item.model_copy(update={"base_url": entry.base_url})
+            made_fake = item.provider_type == FAKE != entry.provider_type and item.base_url == ""  # 4c-3b R1-02
+            item = item if made_fake else item.model_copy(update={"base_url": entry.base_url})
         out.append(item)
     return out
 
@@ -356,7 +359,7 @@ def _entry_problems(
             if bad
         ]
         return fixed, ("connector_id" if state not in (None, "active") else None)
-    address = item.base_url == "" if item.provider_type == FAKE else plain_http_url(item.base_url)  # ADR-036 point 10
+    address = address_taken("remote", item.provider_type, item.base_url)  # a remote fake has none (ADR-036 point 10)
     return (["connector_id"] if item.connector_id is not None else []), (None if address else "base_url")
 
 
