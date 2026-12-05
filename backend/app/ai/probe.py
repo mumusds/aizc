@@ -198,12 +198,13 @@ def _wait_for_record(writes: jobs.Writes) -> float:
 
 def _entry_for_record(writes: jobs.Writes, workspace_id: UUID, entry: UUID) -> Any:
     """The entry, its row locked (ENTRY_FOR_RECORD) after the entries' table's lock (ENTRIES_TABLE_LOCK), each tried
-    without waiting until _wait_for_record runs out. A savepoint keeps the transaction going past a try that found a
-    lock held, and lets go of what that try took."""
+    without waiting until _wait_for_record runs out. No try starts past it, a pause that ends past it included (its
+    thread woken late, C-01): the lock found held last stands. One savepoint, rolled back to after each try that found
+    a lock held, keeps the transaction going and lets go of what that try took (C-04)."""
     end = time.monotonic() + _wait_for_record(writes)
     pause = RETRY_PAUSE
+    writes.execute(text("SAVEPOINT entry_for_record"))
     while True:
-        writes.execute(text("SAVEPOINT entry_for_record"))
         try:
             writes.execute(text(ENTRIES_TABLE_LOCK))
             found = writes.execute(text(ENTRY_FOR_RECORD), {"ws": workspace_id, "id": entry}).mappings().one_or_none()
@@ -212,6 +213,8 @@ def _entry_for_record(writes: jobs.Writes, workspace_id: UUID, entry: UUID) -> A
                 raise
             writes.execute(text("ROLLBACK TO SAVEPOINT entry_for_record"))
             time.sleep(min(pause, max(0.0, end - time.monotonic())))
+            if time.monotonic() >= end:
+                raise
             pause = min(pause * 2, RETRY_PAUSE_MOST)
             continue
         writes.execute(text("RELEASE SAVEPOINT entry_for_record"))

@@ -1601,22 +1601,36 @@ def test_only_an_older_result_on_the_entry_is_overwritten(
     assert probe_record(live_db, provider) == expected
 
 
+def tries(monkeypatch: pytest.MonkeyPatch, name: str) -> tuple[list[str | None], threading.Event]:
+    """Each try of the statement `probe.<name>` (as it is when tried) writing a result makes: None once it ran, else
+    the SQLSTATE it raised; and an event set once one was refused with LockNotAvailable."""
+    executing, outcomes, refused = jobs.Writes.execute, cast(list[str | None], []), threading.Event()
+
+    def execute(self: jobs.Writes, statement: Any, parameters: Any = None) -> Any:
+        ours = getattr(statement, "text", None) == getattr(probe, name)
+        try:
+            found = executing(self, statement, parameters)
+        except OperationalError as error:
+            if ours:
+                outcomes.append(getattr(error.orig, "sqlstate", None))
+                if outcomes[-1] == jobs.LOCK_NOT_AVAILABLE:
+                    refused.set()
+            raise
+        if ours:
+            outcomes.append(None)
+        return found
+
+    monkeypatch.setattr(jobs.Writes, "execute", execute)
+    return outcomes, refused
+
+
 def entry_saved_first(
     live_db: LiveDatabase, monkeypatch: pytest.MonkeyPatch, provider: uuid.UUID, change: str
 ) -> list[bool]:
     """As the worker writes the job's success back (jobs.complete), another transaction saves the entry (`change`, its
     row's lock taken), and commits once the write-back has found the row held (a try of ENTRY_FOR_RECORD refused with
     LockNotAvailable), or after 10 seconds. Returns a list that holds, once it committed, whether it was found held."""
-    completing, executing, seen, refused = jobs.complete, jobs.Writes.execute, [], threading.Event()
-
-    def execute(self: jobs.Writes, statement: Any, parameters: Any = None) -> Any:
-        try:
-            return executing(self, statement, parameters)
-        except OperationalError as error:
-            held = getattr(error.orig, "sqlstate", None) == jobs.LOCK_NOT_AVAILABLE
-            if held and getattr(statement, "text", None) == probe.ENTRY_FOR_RECORD:
-                refused.set()
-            raise
+    completing, seen, (_, refused) = jobs.complete, [], tries(monkeypatch, "ENTRY_FOR_RECORD")
 
     def complete(*args: Any, **kwargs: Any) -> None:
         with live_db.admin() as holder:
@@ -1637,7 +1651,6 @@ def entry_saved_first(
             finally:
                 releasing.join(15)
 
-    monkeypatch.setattr(jobs.Writes, "execute", execute)
     monkeypatch.setattr(jobs, "complete", complete)
     return seen
 
@@ -2066,5 +2079,107 @@ def test_a_statement_time_limit_shorter_than_the_wait_leaves_the_probe_to_the_ne
     assert ended_while_held and reaped == [[other]]
     assert job_row(live_db, job_id) == ("running", 3, None)
     assert job_row(live_db, other) == ("failed", 3, "lease_expired")
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+def test_a_pause_that_ends_past_the_wait_tries_the_entry_no_more(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """C-01 (closing check): a last hop holds the entry's row; the reaper's pause after its first try ends past its
+    wait (200 ms), its thread woken late (made so here: 0.3 seconds), and the row is let go meanwhile. No try starts
+    past the wait: the lock found held stands, the job left to the next round, which ends it."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '200ms'"))
+    account, provider = entry()
+    job_id = reaped_expired_ok(engine, live_db, account, provider)
+    tried, _ = tries(monkeypatch, "ENTRY_FOR_RECORD")
+    pauses: list[float] = []
+    with live_db.admin() as hop:
+        hop.execute("BEGIN")
+        hop.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR SHARE", (provider,))
+        holding = [hop]
+
+        def woken_late(seconds: float) -> None:
+            pauses.append(seconds)
+            time.sleep(0.3)
+            while holding:
+                holding.pop().execute("COMMIT")
+
+        monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=time.monotonic, sleep=woken_late))
+        try:
+            reaped = jobs.reap(engine, account.workspace_id)
+        finally:
+            for holder in holding:
+                holder.execute("COMMIT")
+    assert reaped == [] and pauses == [probe.RETRY_PAUSE] and tried == [jobs.LOCK_NOT_AVAILABLE]
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    monkeypatch.setattr(probe, "time", time)
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+def test_the_reaper_takes_the_entry_s_row_only_within_what_is_left_of_its_wait(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """C-02 (closing check): the reverse of R5-01. An index being built holds the entries' table (SHARE) until the
+    reaper has found it held and 1.2 seconds have passed, within the reaper's wait (made 2 seconds here); a last hop
+    holds the entry's row past the wait. The row is tried within what is left of that one wait, not a wait of its own
+    from when the table was had: the reaping ends while the row is still held (2.8 seconds), the job left to the next
+    round."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '2s'"))
+    account, provider = entry()
+    job_id = reaped_expired_ok(engine, live_db, account, provider)
+    _, table_refused = tries(monkeypatch, "ENTRIES_TABLE_LOCK")
+    reaping, reaped = reaped_beside(engine, account.workspace_id)
+    with live_db.admin() as hop, live_db.admin() as index:
+        hop.execute("BEGIN")
+        hop.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR SHARE", (provider,))
+        index.execute("BEGIN")
+        index.execute("LOCK TABLE provider_configs IN SHARE MODE")
+        started, indexing = time.monotonic(), [index]
+        try:
+            reaping.start()
+            found_held = table_refused.wait(1.2)
+            time.sleep(max(0.0, started + 1.2 - time.monotonic()))
+            indexing.pop().execute("ROLLBACK")  # within the wait
+            reaping.join(max(0.0, started + 2.8 - time.monotonic()))
+            ended_while_held = not reaping.is_alive()
+        finally:
+            for holder in indexing:
+                holder.execute("ROLLBACK")
+            hop.execute("COMMIT")
+            reaping.join(10)
+    assert found_held and ended_while_held and reaped == [[]]
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+def test_a_try_for_the_entry_cancelled_past_the_wait_is_raised_as_it_is(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """C-03 (closing check): the reaper's connections have a statement time limit (0.5 seconds) longer than its wait
+    (200 ms), and a try for the entry's row, nothing holding it, is made slow here (pg_sleep). The limit cancels it past
+    the wait: the reaping raises the database's query_canceled as it is, after that one try, not tried again as a lock
+    held; the job is left running and the entry's record as it was."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '200ms'"))
+    account, provider = entry()
+    job_id = reaped_expired_ok(engine, live_db, account, provider)
+    taking = probe.ENTRY_FOR_RECORD
+    slow = taking.replace("SELECT location,", "SELECT pg_sleep(5), location,", 1)
+    monkeypatch.setattr(probe, "ENTRY_FOR_RECORD", slow)
+    tried, _ = tries(monkeypatch, "ENTRY_FOR_RECORD")
+    limited = create_db_engine(live_db.app_url, pool_size=2, connect_args={"options": "-c statement_timeout=500"})
+    try:
+        with pytest.raises(OperationalError) as raised:
+            jobs.reap(limited, account.workspace_id)
+    finally:
+        limited.dispose()
+    assert getattr(raised.value.orig, "sqlstate", None) == "57014" and tried == ["57014"]
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    monkeypatch.setattr(probe, "ENTRY_FOR_RECORD", taking)
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
