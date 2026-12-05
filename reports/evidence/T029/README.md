@@ -88,6 +88,16 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - 密钥不进运行记录、日志与错误。
 - 规模：本小片手写 Python 超过“尽量不超过 400 行”（产品代码约 200 行，测试约 600 行），超出的是审核各轮要求补的用例，没有拆。
 
+## 第 4 片第 1 小片做了什么
+
+`testAIProvider`（`POST /api/v1/settings/ai/test`）与 `ai_probe` 任务入队（ADR-036 第 6 条的请求、不入队的错误与入队）。审核记录 `reports/evidence/T029/review-4a.md`：第 4 轮通过（高、中级 5、1、1、0）。第 4 片还有两个子片：worker 执行探测（每次尝试前的判定、带 `job_id` 的运行与预留、结果与重试），以及最后一跳锁任务行的核对、租约回收的收尾与 `capabilities.probe` 写回。在那之前，入队的探测一直排队，`AIProvider.healthy` 与 `last_checked_at` 仍为 null。
+
+- 请求：`allow_billable` 只能是 JSON 的 `true`（1 与 1.0 都是 422）；`max_cost` 0 到 1 美元，至多两位小数（与每日预算同一个读法）；`provider_version` 是 64 位小写十六进制；`Idempotency-Key` 必填；权限 `settings:admin`。
+- 同一工作区、同一幂等键的请求取事务级咨询锁排队，取得锁之后先复核凭据（等待期间吊销或过期：401），再找已有的探测任务：同一份请求（条目、美分、version）重放原收据，不看条目现状；另一份 409 `idempotency_conflict`。
+- 没找到才查条目：404；422（`body.provider_id`：停用，生成条目而工作区 AI 关闭，connector，实例撤下的 host，remote 价格未知或价格使一次尝试的上限算不成金额）；422（`body.max_cost`：一次尝试的上限精确地大于 `max_cost`，相等放行）；409 `provider_changed`。所有 422 先于 409。host 条目不按 `max_cost` 判；remote 而不生成的条目没有上限，照常入队（出口拒绝它的调用，探测会失败）。
+- 入队：`ai_probe`，`max_attempts` 3，载荷是条目 id、确认的 version、`max_cost` 的美分、发起人，去重键 `ai_probe:<Idempotency-Key>`；任务队列的指纹字段增加 `hex64`。
+- `version`（getAISettings 与本接口共用）对价格取库里已存数字的精确金额（规范写法：`1.50` 与 `1.5` 相同；不经过双精度，也不按 Decimal 默认 28 位舍入），其他 JSON 值取文本。这改变了带价格条目的 version 值：升级前打开的确认框提交时要重新确认一次。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -101,5 +111,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - `plain_http_url` 收下路径里带反斜杠的 https 地址，最后一跳的 `_url` 却以 `bad_url` 拒绝它：使用者能保存，调用时才发现不可用。留给以后统一地址校验时处理（第 3 片第 2 小片第 6 轮与收口复核的跟进意见）。
 - 文档矛盾，待人确认：ADR-036 第 1 条“保存时，带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目返回 422”，与第 2 条“ADR-030 第 2 条‘原样带上撤下的条目’要求 `api_key` 为 null 或不写，这一点不变”，对“带密钥、`http://`、地址已不被接受”的已有数据合起来无解。第 2 小片按第 10 条“所以关掉外发的保存不会被它挡住”的用意，豁免原样带上、地址已不被接受的条目，见 `review-3b.md` 第 2 轮 R2-02。下一次改 ADR-036（例如 T029 的界面 ADR）时写明。
 - 设置接口（第 2 小片）的 `READ_SETTINGS` 与 `_stored_entries` 仍把 `key_mac` 整段读进 API 进程，没有出口那样的长度上限；`key_mac` 为 JSON null 时，设置接口按 `->>` 读成没有。在设置接口下次改动时统一（第 3 小片第 3 轮与第 5 轮审核的跟进意见）。
-- 收藏链接的 `links.openable` 与 `classify_url` 把 `urlsplit` 转成小写的主机名交给 UTS #46：连字符前的大写 Σ 被 `str.lower` 变成词尾 ς，存下的可打开链接因此指向另一个域名（第 3 小片第 4 轮审核的跟进意见）。出口已改为取写下时的主机名；收藏链接属于 T001，单独修。
+- 收藏链接的 `links.openable` 把 `urlsplit` 转成小写的主机名交给 UTS #46，大写 Σ 被 `str.lower` 变成词尾 ς（第 3 小片第 4 轮审核的跟进意见）：已由 T001 的跟进修复改为取写下时的主机名（#68，`reports/evidence/T001/review-sigma.md`）。
+- getAISettings 遇到绕过设置接口写入的非数字价格（或超出四位小数、超出上限的价格）时，响应校验失败，整个工作区的 AI 设置读不出来（`AIProvider.input_price` 是 StrictFloat）。这是已有的行为，可另行处理这类存量数据（第 4 片第 1 小片第 4 轮审核的跟进意见）。
+- OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
