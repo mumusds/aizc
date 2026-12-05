@@ -765,8 +765,15 @@ for (const [user, workspace] of [
     const body = sent(settings([entry({ name: '别人的' })])) as unknown as Write;
     keepSave({ user, workspace, body, revision: '1', done: [['settings.models.retired_off']], again: true });
     const asked = server(() => json(200, settings([entry({ name: '甲' })])));
+    const answers = globalThis.fetch;
+    let asking = 0; // who is signed in: only as the page starts, the save being dropped before it is judged
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/auth/me')) asking += 1;
+      return answers(url, init);
+    }) as typeof fetch;
     const container = await open();
-    assert.deepEqual(asked, [GET]);
+    await flush();
+    assert.deepEqual([asking, asked], [1, [GET]]);
     assert.equal(rows(container)[0]?.[0], '甲');
     assert.deepEqual(notices(), []);
     assert.ok(pendingSave() === null);
