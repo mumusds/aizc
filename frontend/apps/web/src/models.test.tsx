@@ -2372,6 +2372,7 @@ test('the add buttons sit in the bar of the models panel; adding a host model on
   server(
     () => json(200, { ...settings([taken]), host_models: [HOST, other] }),
     () => json(200, { ...settings([taken, entry({ location: 'host', ...other })]), host_models: [HOST, other] }),
+    () => json(200, { ...settings([entry({ ...HOST, api_key_configured: false })]), host_models: [HOST] }),
   );
   let container = await open();
   assert.equal(container.querySelector('.panel__bar h2')?.textContent, zh['settings.section.models']);
@@ -2385,6 +2386,13 @@ test('the add buttons sit in the bar of the models panel; adding a host model on
     [...(container.querySelector('.panel__bar')?.querySelectorAll('button') ?? [])].map((each) => each.textContent),
     [zh['settings.models.add_remote']],
     'every model the instance runs has its entry',
+  );
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  container = await open();
+  assert.deepEqual(
+    [...(container.querySelector('.panel__bar')?.querySelectorAll('button') ?? [])].map((each) => each.textContent),
+    [zh['settings.models.add_remote'], zh['settings.models.add_host']],
+    'a cloud entry with the same four fields is not the host entry of that model',
   );
 });
 
@@ -2845,4 +2853,24 @@ test('the host model chosen is the one added, though another got its entry while
     saved(sends[0]).body.providers.map((each) => each.base_url),
     [HOST.base_url, second.base_url],
   );
+});
+
+test('an entry added while the add dialog was open to 19 makes 20: what is added then is not sent, and why is said', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const many = Array.from({ length: 19 }, (_, at) => entry({ name: `m${at}` }));
+  const asked = server(
+    () => json(200, settings(many)),
+    () => json(200, settings([...many, entry({ name: 'm19' })], { revision: '2' })), // the new day's reading
+  );
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_remote'));
+  await fill(NAME, '多的');
+  await fill(MODEL, 'gpt-x');
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  await click(dialogButton('settings.models.add'));
+  assert.ok(dialog() === null);
+  assert.deepEqual(asked, [GET, GET], 'nothing sent');
+  assert.deepEqual(notices(), [zh['settings.models.full']]);
 });
