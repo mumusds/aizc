@@ -149,7 +149,9 @@ PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_exp
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
 # at its actual cost, else its reservation: a run whose result is not known counts at what it reserved; each at most
 # :most, more than a probe may be allowed, so no sum overflows), and whether one is still in flight: not ended, and
-# recorded within its own call's time limit (`call_timeout`, this attempt's if it has none) and the grace.
+# recorded within its own call's time limit (`call_timeout`, this attempt's if it has none) and the grace. A run of the
+# job is recorded after the job, so only the workspace's runs since (an hour's margin for the clock) are looked at, by
+# ai_runs_recent: not the workspace's whole history, under the locks (R2-02).
 PROBE_RUNS = """
     SELECT COALESCE(bool_or(result->>'probe_outcome' = 'ok'), false) AS ok,
            COALESCE(bool_or(result->>'probe_outcome' = 'failed'), false) AS failed,
@@ -160,7 +162,11 @@ PROBE_RUNS = """
                secs => COALESCE(CASE WHEN jsonb_typeof(result->'call_timeout') = 'number'
                                      THEN (result->>'call_timeout')::float8 END, :timeout) + :grace)), false)
                AS in_flight
-    FROM ai_runs WHERE workspace_id = :ws AND job_id = :job"""
+    FROM ai_runs
+    WHERE workspace_id = :ws AND job_id = :job
+      -- the bound worked out in the subquery: a comparison with a function that is not leakproof (timestamptz minus
+      -- interval) would not be an index condition under row-level security
+      AND created_at >= (SELECT created_at - interval '1 hour' FROM jobs WHERE workspace_id = :ws AND id = :job)"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
 SETTINGS_FOR_SHARE = """SELECT enabled, remote_content_policy, daily_budget FROM ai_settings
                         WHERE workspace_id = :ws FOR SHARE"""

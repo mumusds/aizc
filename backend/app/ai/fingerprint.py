@@ -26,12 +26,23 @@ def _bounded(value: str, name: str) -> str:
     )
 
 
+def _stored_price(alias: str, side: str) -> str:
+    """A price as stored, to its last digit: a JSON number as its exact amount with no trailing zeros of its fraction
+    (1.50 and 1.5, 1e2 and 100 alike, however many zeros: before it is bounded, R2-01), anything else as its JSON text;
+    JSON null and a missing price are both NULL."""
+    price = f"{alias}capabilities->'prices'->'{side}'"
+    return (
+        f"CASE WHEN jsonb_typeof({price}) = 'number' THEN trim_scale(({price})::numeric)::text"
+        f" ELSE NULLIF(({price})::text, 'null') END"
+    )
+
+
 def stored(alias: str = "") -> str:
-    """SQL over provider_configs (`alias` with its dot, if any): each price's stored JSON text, to its last digit (JSON
-    null and a missing price are both NULL), and the keyed digest of the key, each bounded (`_bounded`)."""
+    """SQL over provider_configs (`alias` with its dot, if any): each price as stored (`_stored_price`) and the keyed
+    digest of the key, each bounded (`_bounded`)."""
     return ", ".join((
-        _bounded(f"NULLIF(({alias}capabilities->'prices'->'input')::text, 'null')", "input_price_stored"),
-        _bounded(f"NULLIF(({alias}capabilities->'prices'->'output')::text, 'null')", "output_price_stored"),
+        _bounded(_stored_price(alias, "input"), "input_price_stored"),
+        _bounded(_stored_price(alias, "output"), "output_price_stored"),
         _bounded(f"{alias}capabilities->>'key_mac'", "key_digest"),
     ))  # fmt: skip
 

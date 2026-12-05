@@ -18,6 +18,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+import psycopg
 import pytest
 from conftest import Account, LiveDatabase
 from psycopg.rows import dict_row
@@ -31,7 +32,7 @@ from app.ai import egress, fingerprint, probe
 from app.ai.egress import Blocked, Call, ProbeSettled
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
-from app.db import create_db_engine
+from app.db import create_db_engine, set_context
 
 PRICED = {"input": 100, "output": 100}  # one attempt's ceiling: (4 + 16 + 1024) * 100 / 1e6 + 1 * 100 / 1e6 = 0.1045
 CEILING = Decimal("0.1045")
@@ -318,6 +319,11 @@ def test_an_attempt_waits_for_a_last_hop_holding_the_job_s_row(
             assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
             time.sleep(0.02)
         assert fake.calls == []
+        # and it holds the settings row by then: it took it first, as every probe's reservation does (R2-03)
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            watcher.execute(
+                "SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR NO KEY UPDATE NOWAIT", (account.workspace_id,)
+            )
         holder.execute("COMMIT")
     racing.join(10)
     assert fake.calls == [(entry, "probe")]
@@ -595,3 +601,24 @@ def test_a_stored_value_written_around_the_api_is_never_read_in_full(
     assert row.key_digest == "sha256:" + digest
     assert row.input_price_stored == "sha256:" + hashlib.sha256(json.dumps(huge).encode()).hexdigest()
     assert row.output_price_stored == "100"
+
+
+def test_a_job_s_runs_are_looked_up_by_time_not_through_the_workspace_s_history(
+    engine: Engine, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """Under the settings row's and the job row's locks, the job's runs are found by ai_runs_recent bounded by the
+    job's time (an hour's margin), not by every run the workspace ever had (R2-02)."""
+    account, _, job = remote
+    params = {"ws": account.workspace_id, "job": job.id, "most": egress.PROBE_MOST, "timeout": TIMEOUT, "grace": 60.0}
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+        conn.execute(text("SET LOCAL enable_seqscan = off"))  # what the index allows, whatever the table's size
+        (plan,) = conn.execute(text("EXPLAIN (FORMAT JSON) " + egress.PROBE_RUNS), params).scalar_one()
+
+    def scans(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        yield node
+        for child in node.get("Plans", []):
+            yield from scans(child)
+
+    conditions = [n.get("Index Cond", "") for n in scans(plan["Plan"]) if n.get("Index Name") == "ai_runs_recent"]
+    assert conditions and all("created_at" in condition for condition in conditions)
