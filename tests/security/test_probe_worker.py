@@ -1,0 +1,315 @@
+"""T029 slice 4b-2: the worker runs probe jobs (ADR-036 point 6, results).
+
+Each test claims the job as the worker does and runs it through worker.run_job, its heartbeat and write-back
+included, with the fake model (ADR-036 point 10). A run that ended `ok` ends the job succeeded; one that ended
+`failed` ends it failed with no retry; `none` retries while attempts are left. The egress's refusals for the job end
+it failed: provider_changed, max_cost_exhausted, budget_exhausted. A run of the job in flight holding part of what is
+left is waited for within the same claim, no attempt used; an attempt whose lease is gone changes nothing.
+"""
+
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from conftest import Account, LiveDatabase
+from sqlalchemy import Engine, text
+from test_egress import settings
+from test_egress_budget import budget
+from test_egress_probe import PRICED, confirmed, earlier_run
+from test_egress_settlement import add_entry
+
+from app import jobs, worker
+from app.ai import egress, probe
+from app.ai.fake import Fake
+from app.config import AppConfig
+from app.db import create_db_engine
+
+LEASE = timedelta(seconds=6)
+
+
+@pytest.fixture
+def engine(live_config: AppConfig) -> Iterator[Engine]:
+    engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the worker
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
+    with live_db.admin() as su:
+        su.execute(
+            "INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')"
+            " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        )
+    yield
+    with live_db.admin() as su:
+        su.execute("DELETE FROM instance_settings WHERE key = 'allow_remote_providers'")
+
+
+@pytest.fixture
+def entry(
+    live_db: LiveDatabase, make_account: Callable[..., Account], remote_allowed: None
+) -> Callable[..., tuple[Account, uuid.UUID]]:
+    """A workspace with AI on and a remote fake entry of this model at PRICED (one attempt's ceiling: $0.1045)."""
+
+    def made(model: str = "fake-m") -> tuple[Account, uuid.UUID]:
+        account = make_account()
+        settings(live_db, account)
+        return account, add_entry(live_db, account, "remote", "", prices=PRICED, model=model)
+
+    return made
+
+
+def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.UUID, cents: int = 29) -> uuid.UUID:
+    """A probe of the entry as confirmed now, queued as testAIProvider queues it."""
+    payload = {
+        "provider_config_id": str(entry), "provider_version": confirmed(live_db, entry), "max_cost_cents": cents,
+        "requested_by": str(account.user_id),
+    }  # fmt: skip
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(account.workspace_id)})
+        return jobs.enqueue(
+            conn, account.workspace_id, probe.AI_PROBE, payload, dedupe_key=uuid.uuid4().hex,
+            max_attempts=probe.MAX_ATTEMPTS,
+        )  # fmt: skip
+
+
+def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake) -> jobs.Claimed:
+    """Claims the workspace's due probe and runs it as the worker does."""
+    claimed_at = time.monotonic()
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    worker.run_job(engine, job, probe.handler(config, engine, fake=fake), LEASE, claimed_at)
+    return job
+
+
+def of_job(job_id: uuid.UUID) -> jobs.Claimed:
+    """What earlier_run needs of a job: its id."""
+    return cast(jobs.Claimed, SimpleNamespace(id=job_id))
+
+
+def job_row(live_db: LiveDatabase, job_id: uuid.UUID) -> tuple[str, int, str | None]:
+    with live_db.admin() as su:
+        found = su.execute("SELECT state, attempt, error_code FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert found is not None
+    return found[0], found[1], found[2]
+
+
+def due_now(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
+    """The retry's backoff passed."""
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET next_run_at = now() WHERE id = %s", (job_id,))
+
+
+def outcomes(live_db: LiveDatabase, job_id: uuid.UUID) -> list[tuple[str, str | None]]:
+    with live_db.admin() as su:
+        rows = su.execute(
+            "SELECT state, result->>'probe_outcome' FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job_id,)
+        ).fetchall()
+    return [(state, outcome) for state, outcome in rows]
+
+
+def test_a_probe_answered_ends_the_job_succeeded(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 1, None)
+    assert fake.calls == [(provider, probe.PURPOSE)] and outcomes(live_db, job) == [("succeeded", "ok")]
+
+
+def test_a_5xx_is_retried_and_a_later_answer_ends_the_job_succeeded(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """The first call to fake-flaky answers 503: `none`, retried; the next attempt is answered."""
+    account, provider = entry("fake-flaky")
+    job = queued(engine, live_db, account, provider)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("retry_wait", 1, "http_status")
+    due_now(live_db, job)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("succeeded", 2, None)
+    assert len(fake.calls) == 2 and outcomes(live_db, job) == [("failed", "none"), ("succeeded", "ok")]
+
+
+def test_a_refusal_on_the_entry_fails_the_job_with_no_retry(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (provider,))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "entry_disabled")
+    assert fake.calls == [] and outcomes(live_db, job) == [("failed", "failed")]
+
+
+@pytest.mark.parametrize("change", ["another model", "gone"])
+def test_an_entry_not_the_one_confirmed_fails_the_job_provider_changed(
+    change: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    with live_db.admin() as su:
+        if change == "gone":
+            su.execute("DELETE FROM provider_configs WHERE id = %s", (provider,))
+        else:
+            su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "provider_changed") and fake.calls == []
+
+
+def test_a_first_result_not_known_with_too_little_left_is_not_called_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """T029's acceptance: $0.15 allowed; the first attempt's reply is lost (unknown, counted at its $0.1045 reserved),
+    so the $0.0455 left cannot hold another attempt: the job fails max_cost_exhausted, the model called once."""
+    account, provider = entry("fake-lost")
+    job = queued(engine, live_db, account, provider, cents=15)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("retry_wait", 1, "connection_failed")
+    due_now(live_db, job)
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 2, "max_cost_exhausted")
+    assert len(fake.calls) == 1 and outcomes(live_db, job) == [("unknown", "none"), ("failed", "none")]
+
+
+@pytest.mark.parametrize(
+    ("cents", "day_budget", "code"), [(5, None, "max_cost_exhausted"), (29, "0.05", "budget_exhausted")]
+)
+def test_an_attempt_that_does_not_fit_fails_the_job_uncalled(
+    cents: int, day_budget: str | None, code: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """T029's acceptance: what was allowed does not hold one attempt ($0.05 < $0.1045), or the day's budget does not."""
+    account, provider = entry()
+    if day_budget is not None:
+        budget(live_db, account, day_budget)
+    job = queued(engine, live_db, account, provider, cents=cents)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, code) and fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("earlier", "expected"), [("ok", ("succeeded", 1, None)), ("failed", ("failed", 1, "http_status"))]
+)
+def test_a_run_with_a_definite_result_ends_the_job_uncalled(
+    earlier: str, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """A run settled after its worker left (the job not yet written back) decides the job: no second payment."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    result = {"probe_outcome": earlier} | ({"error": "http_status", "status": 404} if earlier == "failed" else {})
+    earlier_run(live_db, account, provider, held, "succeeded" if earlier == "ok" else "failed", result=result)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and fake.calls == []
+
+
+@pytest.mark.parametrize(("settled", "calls"), [("ok", 0), ("none", 1)])
+def test_a_run_in_flight_is_waited_for_within_the_claim(
+    settled: str, calls: int, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """An earlier attempt's run still in flight holds $0.19 of $0.29: this one waits, its lease renewed. The run then
+    ends ok (the job succeeds, uncalled) or none at $0.01 (this attempt goes): either way no attempt is used."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+
+    def settle() -> None:
+        time.sleep(2.5)  # past a third of the lease: the heartbeat renews it meanwhile
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE ai_runs SET state = %s, actual_cost = 0.01, result = result || jsonb_build_object("
+                "'probe_outcome', %s::text) WHERE job_id = %s",
+                ("succeeded" if settled == "ok" else "failed", settled, job_id),
+            )
+
+    settling = threading.Thread(target=settle)
+    settling.start()
+    fake = Fake()
+    try:
+        run_once(engine, live_config, account, fake)
+    finally:
+        settling.join(10)
+    assert job_row(live_db, job_id) == ("succeeded", 1, None) and len(fake.calls) == calls
+
+
+def test_waiting_past_any_run_s_grace_ends_the_attempt(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Bounded: a run still in flight past WAIT_BOUND (shortened here) ends the attempt as a failed one, retried."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 1.5)
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("retry_wait", 1, "probe_waits") and fake.calls == []
+
+
+def test_an_attempt_whose_lease_is_gone_changes_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """Another worker took the job over before this attempt decided: nothing is sent, recorded or written back."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    claimed_at = time.monotonic()
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    taken = uuid.uuid4()
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_token = %s WHERE id = %s", (taken, job_id))
+    fake = Fake()
+    worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), LEASE, claimed_at)
+    with live_db.admin() as su:
+        token = su.execute("SELECT lease_token FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert job_row(live_db, job_id) == ("running", 1, None) and token == (taken,)
+    assert fake.calls == [] and outcomes(live_db, job_id) == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "outcome", "ends"),
+    [
+        ("provider_changed", None, worker.Fail("provider_changed")),
+        ("max_cost_exhausted", "none", worker.Fail("max_cost_exhausted")),
+        ("budget_exhausted", "none", worker.Fail("budget_exhausted")),
+        ("http_status", "failed", worker.Fail("http_status")),
+        ("http_status", "none", worker.Retry("http_status")),
+        ("timed_out", None, worker.Retry("timed_out")),
+        ("lease_lost", None, worker.Retry("lease_lost")),
+    ],
+)
+def test_what_an_attempt_the_egress_did_not_complete_does_to_the_job(
+    reason: str, outcome: str | None, ends: Any
+) -> None:
+    assert probe._ended(egress.Blocked(reason, outcome)) == ends
+
+
+def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
+    """The handler's step bounds it and its write-back (app.worker): it must hold waiting out any run in flight (its
+    time limit and the grace), then one attempt, or the worker would end the process mid-probe."""
+    assert probe.WAIT_BOUND > probe.TIMEOUT + egress.PROBE_GRACE
+    assert (
+        probe.handler(AppConfig.model_construct(database_url="postgresql://nobody@127.0.0.1:9/none")).step == probe.STEP
+    )
+    assert probe.STEP.total_seconds() > probe.WAIT_BOUND + probe.TIMEOUT

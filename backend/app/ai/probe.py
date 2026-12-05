@@ -7,17 +7,43 @@ request's Idempotency-Key within the workspace, so a retried request finds the j
 
 Each attempt sends a synthetic request that holds no resource content, through every check of the egress: a user
 message `ping` with `max_tokens` 1 for a generation entry, the input `ping` for an embedding entry, and `ping` as
-the query and the one document for a rerank entry. The worker that runs it is T029's next slice.
+the query and the one document for a rerank entry.
+
+The worker runs each attempt (`handler`): the egress decides it under the settings row's and the job row's locks,
+records its run with the job, and sends it. A run that ended `ok` ends the job succeeded, one that ended `failed` (on
+the entry) ends it failed, and `none` retries while attempts are left; the egress's refusals for the job (the version
+confirmed, what was allowed, the day's budget) end it failed. While a run of the job still in flight holds part of what
+is left, the attempt is decided again within the same claim, its locks let go and its lease renewed meanwhile, so no
+attempt is used. An attempt whose lease is gone writes nothing back.
 """
 
+import threading
+import time
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
-from app import jobs
-from app.ai import adapter
+from sqlalchemy import Engine, text
+
+from app import jobs, worker
+from app.ai import adapter, egress
+from app.ai.fake import Fake
+from app.config import AppConfig
+from app.db import set_context
 
 AI_PROBE = "ai_probe"
 MAX_ATTEMPTS = 3
+PURPOSE, PROMPT_VERSION = "probe", "probe-1"  # what its runs record
+TIMEOUT = 30.0  # seconds: each attempt's call, from which a later attempt's grace for it counts
+PAUSE = 1.0  # seconds between decisions while a run of the job in flight holds part of what is left
+# Past this, no run of the job can still count as in flight (its time limit and the grace, with room): an attempt that
+# still waits then ends as a failed attempt (the runs' clock is the database's, this one the worker's).
+WAIT_BOUND = TIMEOUT + egress.PROBE_GRACE + 30.0
+STEP = timedelta(seconds=WAIT_BOUND + TIMEOUT + 60.0)  # the handler's: waiting, one attempt, and writing back
+# The egress's refusals that end the job failed, whatever its run's outcome (ADR-036 point 6).
+JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exhausted"})
+READ_ROLE = "SELECT role FROM provider_configs WHERE workspace_id = :ws AND id = :id"
 JOB = jobs.JobType(
     AI_PROBE,
     {"provider_config_id": "uuid", "provider_version": "hex64", "max_cost_cents": "int", "requested_by": "uuid"},
@@ -52,3 +78,63 @@ def cents(amount: float) -> int:
     if whole != whole.to_integral_value():
         raise ValueError("at most two decimal places")
     return int(whole)
+
+
+def dollars(cents: int) -> Decimal:
+    """What a payload's whole cents allow, in dollars, exactly."""
+    return Decimal(cents).scaleb(-2)
+
+
+def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+    """The call an attempt of the probe job makes: the request for the entry's role, as the user who asked."""
+    payload = job.payload
+    entry, user = UUID(str(payload["provider_config_id"])), UUID(str(payload["requested_by"]))
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=job.workspace_id, user_id=user)
+        role = conn.execute(text(READ_ROLE), {"ws": job.workspace_id, "id": entry}).scalar_one_or_none()
+    held = egress.Probe(
+        job.id, job.lease_token, str(payload["provider_version"]), dollars(int(payload["max_cost_cents"])), TIMEOUT
+    )
+    # An entry gone is not sent to whatever the request: the egress ends the job on its runs, or provider_changed.
+    body = request(role or "generation")
+    return egress.Call(job.workspace_id, user, entry, (), PURPOSE, PROMPT_VERSION, body, held)
+
+
+def _ended(refused: egress.Blocked) -> worker.Outcome:
+    """What an attempt the egress did not complete does to the job (ADR-036 point 6)."""
+    if refused.reason == "lease_lost":
+        return worker.Retry(refused.reason)  # never written back: the job is not this attempt's
+    if refused.reason in JOB_FAILURES or refused.outcome == "failed":
+        return worker.Fail(refused.reason)
+    return worker.Retry(refused.reason)  # `none`: says nothing of the entry
+
+
+def run(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, *, fake: Fake | None = None,
+    pause: float = PAUSE,
+) -> worker.Outcome:  # fmt: skip
+    """One attempt of a probe job, decided again while a run of the job in flight holds part of what is left."""
+    call = attempt(engine, job)
+    until = time.monotonic() + WAIT_BOUND
+    while True:
+        try:
+            egress.send(engine, config, call, timeout=TIMEOUT, fake=fake)
+        except egress.ProbeSettled as settled:  # a run of the job already ended ok or failed: nothing sent
+            return worker.Done() if settled.reason == "probe_ok" else worker.Fail(settled.error or settled.reason)
+        except egress.Blocked as refused:
+            if refused.reason != "probe_waits":
+                return _ended(refused)
+        else:
+            return worker.Done()
+        # Its locks are let go and the heartbeat renews its lease meanwhile: waiting is not an attempt.
+        if lost.wait(pause):
+            return worker.Retry("lease_lost")  # never written back
+        if time.monotonic() >= until:
+            return worker.Retry("probe_waits")
+
+
+def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
+    """The worker's handler of probe jobs; its own engine, as the worker's (one lease per transaction), unless given.
+    `fake`: the fake model a test registered (ADR-036 point 10); never in production."""
+    calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
+    return worker.Handler(lambda job, lost: run(calls, config, job, lost, fake=fake), step=STEP)
