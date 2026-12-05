@@ -15,7 +15,8 @@ the entry) ends it failed, and `none` retries while attempts are left; the egres
 confirmed, what was allowed, the day's budget) end it failed, and an entry repriced, changed or gone by the last hop
 ends it `provider_changed`. While a run of the job still in flight holds part of what is left, or the entry's role
 the request was made for is not the confirmed entry's, the attempt is decided again within the same claim, its locks
-let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back.
+let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back, and
+the job's last attempt leaves to the reaper what it cannot decide (a run still in flight, the database's error).
 """
 
 import logging
@@ -157,35 +158,51 @@ def run(
     engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, *, fake: Fake | None = None,
     pause: float = PAUSE,
 ) -> worker.Outcome:  # fmt: skip
-    """One attempt of a probe job, decided again (its request made again) while a run of the job in flight holds part
-    of what is left, or its request was made for a role not the confirmed entry's. The bound is checked after a
-    decision, never on one made before a pause: a run that ended while the attempt paused decides the job (R1-01)."""
+    """One attempt of a probe job (`_attempt`). What it raised (the database's error, say) is as any handler's
+    exception, but on the job's last attempt: nothing is written back, and the reaper ends the job (ADR-036 point 6)."""
+    try:
+        return _attempt(engine, config, job, lost, fake, pause)
+    except Exception as exc:
+        if job.attempt < job.max_attempts:
+            raise
+        log.warning("probe job %s: its last attempt raised %s; left to the reaper", job.id, type(exc).__name__)
+        return worker.Drop("handler_error")
+
+
+def _attempt(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, fake: Fake | None, pause: float
+) -> worker.Outcome:
+    """Decided again (its request made again) while a run of the job in flight holds part of what is left, or its
+    request was made for a role not the confirmed entry's. The bound is checked after a decision, never on one made
+    before a pause: a run that ended while the attempt paused decides the job (R1-01). Every ending but succeeded reads
+    the job's runs again (`_unless_settled`), and so does an attempt that raised, reading the role too (R3-02,
+    R3-03)."""
     until = time.monotonic() + WAIT_BOUND
     while True:
-        call = attempt(engine, job)
-        if lost.is_set():  # seen lost while the role was read: nothing more is decided or sent (R2-03)
-            return worker.Drop("lease_lost")
         try:
+            call = attempt(engine, job)
+            if lost.is_set():  # seen lost while the role was read: nothing more is decided or sent (R2-03)
+                return worker.Drop("lease_lost")
             egress.send(engine, config, call, timeout=TIMEOUT, fake=fake)
         except egress.ProbeSettled as settled:  # a run of the job already ended ok or failed: nothing sent
-            return worker.Done() if settled.reason == "probe_ok" else worker.Fail(settled.error or settled.reason)
+            if settled.reason == "probe_ok":
+                return worker.Done()
+            return _unless_settled(engine, job, worker.Fail(settled.error or settled.reason))
         except egress.Blocked as refused:
             if refused.reason not in AGAIN:
                 return _unless_settled(engine, job, _ended(refused))
             waited = refused.reason
-        except Exception as exc:  # the database's, say: its run may have been settled, the commit's reply lost (R2-02)
-            decided = _settled(engine, job)  # raises in turn: then as any handler's exception
-            if decided is not None:
-                return decided
-            if job.attempt < job.max_attempts:
+        except Exception:  # the database's, say: its run may have been settled, the commit's reply lost (R2-02)
+            decided = _settled(engine, job)  # raises in turn: then as what the attempt raised
+            if decided is None:
                 raise
-            log.warning("probe job %s: its last attempt raised %s; left to the reaper", job.id, type(exc).__name__)
-            return worker.Drop("handler_error")  # the reaper ends it by its runs (ADR-036 point 6)
+            return decided
         else:
             return worker.Done()
         if time.monotonic() >= until:
-            # the job's last attempt does not end it: the reaper does, once runs in flight have ended (ADR-036 point 6)
-            return worker.Drop(waited) if job.attempt >= job.max_attempts else worker.Retry(waited)
+            if job.attempt >= job.max_attempts:  # the reaper ends it, once runs in flight ended (ADR-036 point 6)
+                return worker.Drop(waited)
+            return _unless_settled(engine, job, worker.Retry(waited))
         # Its locks are let go and the heartbeat renews its lease meanwhile: waiting is not an attempt.
         if lost.wait(pause):
             return worker.Drop("lease_lost")  # the lease may be someone else's: nothing written back (R1-02)
@@ -193,6 +210,7 @@ def run(
 
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
     """The worker's handler of probe jobs; its own engine, as the worker's (one lease per transaction), unless given.
-    `fake`: the fake model a test registered (ADR-036 point 10); never in production."""
+    `fake`: the fake model a test registered (ADR-036 point 10); never in production. Its outcome is kept: the job's
+    runs hold it (R3-01)."""
     calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
-    return worker.Handler(lambda job, lost: run(calls, config, job, lost, fake=fake), step=STEP)
+    return worker.Handler(lambda job, lost: run(calls, config, job, lost, fake=fake), step=STEP, keeps_outcome=True)

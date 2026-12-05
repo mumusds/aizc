@@ -130,10 +130,15 @@ class Handler:
     """`run` gets the job and an event that is set when its lease is lost; it should then stop early.
 
     `step` bounds the handler together with its write-back.
+
+    `keeps_outcome`: the job's own records hold what the handler decided (a probe's runs, ADR-036 point 6), so an
+    outcome whose write-back raised is written back once more and, raising again, left to the lease (the reaper), never
+    recorded as the handler's error over it (T029 slice 4b-2, R3-01).
     """
 
     run: Callable[[jobs.Claimed, threading.Event], Outcome]
     step: timedelta = DEFAULT_STEP
+    keeps_outcome: bool = False
 
 
 class _Stuck(Exception):
@@ -339,29 +344,47 @@ def _before_commit(deadline: float) -> jobs.BeforeCommit:
     return check
 
 
-def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float) -> None:
+def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Block, deadline: float) -> None:
+    last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
+    if isinstance(outcome, Done):
+        jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
+    elif isinstance(outcome, Retry):
+        jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last)
+    elif isinstance(outcome, Fail):
+        jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
+    else:
+        jobs.block(engine, job, outcome.code, _within(outcome.write, deadline), before_commit=last)
+
+
+def _write_back(
+    engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float, keeps_outcome: bool = False
+) -> None:
     if _Fatal.found.is_set():
         log.info("job %s: the database role is unsafe, result dropped", job.id)
         return
     if isinstance(outcome, Drop):
         log.info("job %s: %s, nothing written back", job.id, outcome.code)
         return
-    last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
+    last = _before_commit(deadline)
     try:
         try:
             if isinstance(outcome, Exception):
                 raise outcome
-            if isinstance(outcome, Done):
-                jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
-            elif isinstance(outcome, Retry):
-                jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last)
-            elif isinstance(outcome, Fail):
-                jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
-            else:
-                jobs.block(engine, job, outcome.code, _within(outcome.write, deadline), before_commit=last)
+            _write(engine, job, outcome, deadline)
         except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
             raise
-        except Exception as exc:  # the handler, or its write-back (rolled back), or the database: record it if we can
+        except Exception as exc:
+            if keeps_outcome and not isinstance(outcome, Exception):  # what the handler decided stays (R3-01)
+                log.warning("job %s: its write-back raised %s, written back once more", job.id, type(exc).__name__)
+                last()
+                try:
+                    _write(engine, job, outcome, deadline)
+                except (jobs.LeaseLost, RuntimeRoleError, _PastStep):
+                    raise
+                except Exception as again:
+                    log.warning("job %s: it raised %s again; its lease will run out", job.id, type(again).__name__)
+                return
+            # the handler, or its write-back (rolled back), or the database: record it if we can
             log.warning("job %s: handler raised %s", job.id, type(exc).__name__)
             last()  # no new transaction for what would be rolled back; checked again under the lock
             jobs.fail(engine, job, HANDLER_ERROR, retryable=True, before_commit=last)
@@ -410,7 +433,7 @@ def run_job(
             late.set()
             log.warning("job %s: handler finished past its step time, result dropped", job.id)
             return
-        _write_back(engine, job, outcome, deadline)
+        _write_back(engine, job, outcome, deadline, handler.keeps_outcome)
 
     renewing = threading.Thread(target=beat.beat, name=f"lease-{job.id}", daemon=True)
     watching = threading.Thread(target=beat.watch, name=f"watch-{job.id}", daemon=True)

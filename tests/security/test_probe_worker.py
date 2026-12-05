@@ -670,3 +670,87 @@ def test_a_lease_seen_lost_while_the_role_is_read_sends_nothing_more(
     fake = Fake()
     ended = probe.run(engine, live_config, job, lost, fake=fake, pause=0.01)
     assert ended == worker.Drop("lease_lost") and len(sent) == 1 and fake.calls == []
+
+
+def last_attempt(live_db: LiveDatabase, job_id: uuid.UUID) -> None:
+    """The job's next claim is its last."""
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+
+
+@pytest.mark.parametrize(("raises", "expected"), [(1, ("succeeded", 3, None)), (2, ("running", 3, None))])
+def test_an_outcome_whose_write_back_raised_is_not_recorded_as_a_handler_error(
+    raises: int, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-01: on the job's last attempt its run ends ok, committed; writing the job's end back then raises the
+    database's error, once or twice. It is written back once more: the job succeeds, or, raising again, stays running
+    for the reaper. Never failed handler_error over a run that ended ok."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    last_attempt(live_db, job_id)
+    completing, tried = jobs.complete, []
+
+    def complete(*args: Any, **kwargs: Any) -> Any:
+        tried.append(True)
+        if len(tried) <= raises:
+            raise OperationalError("UPDATE jobs", None, Exception("the connection closed"))
+        return completing(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, "complete", complete)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == expected and len(tried) == 2
+    assert outcomes(live_db, job_id) == [("succeeded", "ok")] and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_a_role_read_the_database_failed_ends_by_the_job_s_runs(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-02: a run of the job already ended ok; on the job's last attempt, reading the entry's role raises the
+    database's error. The run decides the job: succeeded, nothing sent."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result={"probe_outcome": "ok"})
+    last_attempt(live_db, job_id)
+    monkeypatch.setattr(probe, "READ_ROLE", f"{probe.READ_ROLE} AND 1 / 0 = 1")  # division by zero
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
+
+
+@pytest.mark.parametrize("decided", ["probe_failed", "probe_waits"])
+def test_a_run_that_ends_ok_once_the_egress_decided_decides_the_job(
+    decided: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-03: the egress decides the attempt: a run of the job ended failed, or one in flight holds part of what is left
+    past WAIT_BOUND (0 here). Before the attempt ends, the run in flight ends ok: the job succeeds, uncalled."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 0.0)
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    held = of_job(job_id)
+    if decided == "probe_failed":
+        failed = {"probe_outcome": "failed", "error": "http_status", "status": 404}
+        earlier_run(live_db, account, provider, held, "failed", actual="0.01", result=failed)
+    earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+    sending, refused = egress.send, []
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return sending(*args, **kwargs)
+        except egress.Blocked as decision:
+            refused.append(decision.reason)
+            with live_db.admin() as su:
+                su.execute(
+                    "UPDATE ai_runs SET state = 'succeeded', actual_cost = 0.01, result = result"
+                    " || '{\"probe_outcome\": \"ok\"}' WHERE job_id = %s AND state = 'running'",
+                    (job_id,),
+                )
+            raise
+
+    monkeypatch.setattr(egress, "send", send)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert refused == [decided] and job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == []
