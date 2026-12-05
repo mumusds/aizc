@@ -894,8 +894,12 @@ test('a yes other than 200 is outside the contract: the save is not known, and s
   assert.deepEqual(notices(), []);
 });
 
-for (const revision of ['1', '9']) {
-  test(`a save kept for u1 in w1 is dropped, unsent, once another tab signed in as u2 in w2 (revision ${revision} there)`, async () => {
+for (const [user, workspace, revision] of [
+  ['u2', 'w2', '1'],
+  ['u2', 'w1', '9'],
+  ['u1', 'w2', '1'],
+] as const) {
+  test(`a save kept for u1 in w1 is dropped, unsent, once another tab signed in as ${user} in ${workspace} (revision ${revision} there)`, async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
     const asked = server(
       () => json(200, settings([entry({ name: '甲' })])),
@@ -910,12 +914,12 @@ for (const revision of ['1', '9']) {
     await act(async () =>
       dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
     );
-    whoami = { ...ME, id: 'u2', workspace_id: 'w2', username: 'wang' };
+    whoami = { ...ME, id: user, workspace_id: workspace };
     await act(async () =>
       dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
     );
     await flush();
-    assert.deepEqual(asked, [GET, PUT, GET, GET], 'u1 settings are not judged by, nor sent into, w2');
+    assert.deepEqual(asked, [GET, PUT, GET, GET], 'not judged by their settings, nor sent to them');
     assert.equal(rows(container)[0]?.[0], '乙的');
     assert.deepEqual(notices(), []);
     assert.ok(pendingSave() === null);
@@ -973,4 +977,56 @@ test("a notice naming a workspace's model goes when the session ends, and at onc
   await flush();
   assert.equal(dom.window.location.pathname, '/login');
   assert.ok(!notices().some((notice) => notice?.includes(name)));
+});
+
+test('a resend still on its way when the page is left is not settled by its late yes; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '1' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' }))));
+  assert.equal(pendingSave()?.revision, '1', 'still to be judged');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a first save refused after the page was left says nothing then; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+    () => json(422, { error: { code: 'body.providers' } }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(422, { error: { code: 'body.providers' } })));
+  assert.deepEqual(notices(), [], 'nothing said while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), [zh['settings.not_saved']]);
+});
+
+test('a reading answered with a yes other than 200 shows nothing and says the server cannot be reached', async () => {
+  server(() => json(202, settings([entry({ name: '甲' })])));
+  const container = await open();
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
 });
