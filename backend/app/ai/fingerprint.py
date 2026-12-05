@@ -18,11 +18,12 @@ MOST_STORED = 256  # characters of a stored value read as they are
 
 
 def _bounded(value: str, name: str) -> str:
-    """A stored value as it is, up to MOST_STORED characters; a longer one (only ever written around the API) as its
-    SHA-256, worked out by the database: never read in full, and still told apart from another."""
+    """A stored text as jsonb: up to MOST_STORED characters, a JSON string of it as it is (read as that str); a longer
+    one (only ever written around the API) as {"sha256": its hex digest}, worked out by the database: never read in
+    full, still told apart from another, and from any short text (one spelling the digest included, R5-01)."""
     return (
-        f"CASE WHEN length({value}) <= {MOST_STORED} THEN {value}"
-        f" ELSE 'sha256:' || encode(sha256(convert_to({value}, 'UTF8')), 'hex') END AS {name}"
+        f"CASE WHEN length({value}) <= {MOST_STORED} THEN to_jsonb({value})"
+        f" ELSE jsonb_build_object('sha256', encode(sha256(convert_to({value}, 'UTF8')), 'hex')) END AS {name}"
     )
 
 
@@ -47,13 +48,13 @@ def stored(alias: str = "") -> str:
     ))  # fmt: skip
 
 
-def _price(stored: str | None) -> str | None:
-    """A stored price (its JSON text) as version hashes it: a number as its exact amount, one way however it is
-    written (1.50 and 1.5 alike: a save rewrites 1.50 as 1.5 and the egress prices them alike), to its last digit
-    (read as doubles, prices stored around setAISettings could differ and hash alike; T029 slice 4a R2-01, R3-01);
-    any other JSON value as its text."""
-    if stored is None:
-        return None
+def _price(stored: str | dict[str, str] | None) -> str | dict[str, str] | None:
+    """A stored price (its JSON text, or a long one's digest, `_bounded`) as version hashes it: a number as its exact
+    amount, one way however it is written (1.50 and 1.5 alike: a save rewrites 1.50 as 1.5 and the egress prices them
+    alike), to its last digit (read as doubles, prices stored around setAISettings could differ and hash alike; T029
+    slice 4a R2-01, R3-01); any other JSON value as its text, and a digest as it is."""
+    if not isinstance(stored, str):
+        return stored
     try:
         amount = Decimal(stored)
     except InvalidOperation:  # a string, true, an object: never a price the egress takes
@@ -68,7 +69,7 @@ def version(entry: Mapping[str, Any]) -> str:
     version. The address counts as getAISettings shows it, with whether the stored one (`stored_base_url`) is plain: a
     stored address that is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the
     fingerprint must not hash it (R3-06). A connector's address is the connector's own, so it does not count. The
-    prices count as the amounts stored (`_price`)."""
+    prices count as the amounts stored (`_price`); a stored value too long to read counts as its digest (`_bounded`)."""
     address_stored = entry["stored_base_url"]
     address = (
         ["", True] if entry["location"] == "connector" else [shown_url(address_stored), plain_http_url(address_stored)]
