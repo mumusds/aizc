@@ -1267,22 +1267,62 @@ def test_the_reaper_leaves_a_probe_whose_row_a_settlement_holds_for_the_next_rou
     engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
 ) -> None:
     """A probe job's last lease passed while a run of it is being settled: the settlement holds the job's row and has
-    the run ended ok, not committed yet. The reaper does not wait, nor end the job without it: the job stays running.
-    Once the settlement commits, the next round ends the job succeeded."""
+    the run ended ok, not committed yet. The reaper does not wait for that row at all (none of its sessions is seen
+    blocked by the settlement), nor end the job without it: the job stays running. Once the settlement commits, the
+    next round ends the job succeeded. R2-01 (4c-2a): the reaping runs beside the settlement, which lets the row go
+    before the reaping is joined, however long it takes."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
     job = expired_last_claim(engine, live_db, account, job_id)
     earlier_one = in_flight(live_db, account, provider, job)
-    with live_db.admin() as holder:
+    reaped: list[object] = []
+
+    def reap() -> None:
+        try:
+            reaped.append(jobs.reap(engine, account.workspace_id))
+        except Exception as exc:  # inspected below
+            reaped.append(exc)
+
+    with live_db.admin() as holder, live_db.admin() as watcher:
         holder.execute("BEGIN")
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,))
         holder.execute("UPDATE ai_runs SET state = 'succeeded', result = %s WHERE id = %s",
                        (json.dumps({"probe_outcome": "ok", "status": 200}), earlier_one))  # fmt: skip
+        reaping = threading.Thread(target=reap)
+        waited, deadline = False, time.monotonic() + 10
         try:
-            started = time.monotonic()
-            assert job_id not in jobs.reap(engine, account.workspace_id)
-            assert time.monotonic() - started < 5 and job_row(live_db, job_id) == ("running", 3, None)
+            reaping.start()
+            while reaping.is_alive() and time.monotonic() < deadline:
+                found = watcher.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                    (holder.info.backend_pid,),
+                ).fetchone()
+                waited = waited or found != (0,)
+                time.sleep(0.01)
+            ended_while_held = not reaping.is_alive()
+            while_held = job_row(live_db, job_id)
         finally:
             holder.execute("COMMIT")
+            reaping.join(10)
+    assert ended_while_held and not waited and reaped == [[]] and while_held == ("running", 3, None)
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+@pytest.mark.parametrize("ok_first", [True, False], ids=["ok first", "failed first"])
+def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_failed(
+    ok_first: bool, engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """R2-02 (4c-2a): its lease handed over, the earlier attempt and the one that took over both wrote their requests;
+    one run ended failed, the other ok, before the last lease passed. An ok decides the job (ADR-036 point 6: an ok
+    ends it succeeded), in whichever order they ended."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    ok_age, failed_age = (20, 10) if ok_first else (10, 20)
+    earlier_run(live_db, account, provider, job, "succeeded", reserved=str(CEILING),
+                result={"probe_outcome": "ok", "status": 200}, age=ok_age)  # fmt: skip
+    earlier_run(live_db, account, provider, job, "failed", reserved=str(CEILING),
+                result={"probe_outcome": "failed", "error": "bad_reply", "status": 200}, age=failed_age)  # fmt: skip
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
