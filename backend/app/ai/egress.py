@@ -254,24 +254,28 @@ RUN_TODAY = """
 
 
 class Blocked(Exception):
-    """Nothing was sent, or the call did not succeed. `reason` is a fixed code, the one its ai_runs row records."""
+    """Nothing was sent, or the call did not succeed. `reason` is a fixed code, the one its ai_runs row records; for a
+    probe's attempt that recorded a run, `outcome` is the run's `probe_outcome` (ADR-036 point 6), else None."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, outcome: str | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.outcome = outcome
 
 
 @dataclass(frozen=True)
 class Probe:
     """An attempt of a probe job (ADR-036 point 6): the job, held by `lease_token`; the entry's version the user
     confirmed; and what the user allowed the probe and its retries to cost, in dollars. `timeout`: its call's time
-    limit, which with PROBE_GRACE bounds how long a later attempt waits for it."""
+    limit, which with PROBE_GRACE bounds how long a later attempt waits for it. `role`: the entry's role its request
+    was made for, read before deciding: the entry the decision finds at the confirmed version must have it (R1-03)."""
 
     job_id: UUID
     lease_token: UUID
     version: str
     max_cost: Decimal
     timeout: float
+    role: str
 
 
 PROBE_GRACE = 60.0  # seconds past its call's time limit that a run still in flight is waited for (ADR-036 point 6)
@@ -562,6 +566,10 @@ def _decide_and_record(
             reason = "insecure_transport"
         if probe is not None and fingerprint.version(dict(entry._mapping)) != probe.version:
             reason = "provider_changed"  # whatever else holds: the user confirmed another entry (ADR-036 point 6)
+        elif probe is not None and reason is None and entry.role != probe.role:
+            # the confirmed entry, nothing else refusing it, yet its request made for another role (read while the
+            # entry was changed, and changed back since): not sent; the attempt makes its request again (R1-03)
+            reason = "role_changed"
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         reservation = _Reservation(None, None)
@@ -621,8 +629,8 @@ def _decide_and_record(
                 text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
             )
             run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
-    if reason is not None:
-        raise Blocked(reason)  # after the commit, so the failed row stays
+    if reason is not None:  # after the commit, so the failed row stays
+        raise Blocked(reason, ended if probe else None)
     return _Prepared(run_id, _target(entry), body, prices, ceiling)
 
 
@@ -786,9 +794,10 @@ def _unread(run: _Prepared, *, written: bool) -> _Settlement:
 def _finish(
     engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], settled: _Settlement,
     unreadable: _KeyUnreadable | None = None,
-) -> None:  # fmt: skip
+) -> str | None:  # fmt: skip
     """Records how the run ended and what it is settled at, and counts its tokens; marks the entry whose key could
-    not be had (`unreadable`), in the same transaction, after the settings row as every writer of the entry."""
+    not be had (`unreadable`), in the same transaction, after the settings row as every writer of the entry. Returns
+    the run's `probe_outcome` when the call is a probe's attempt."""
     remote = run.target.location == "remote"
     used = settled.used
     tokens = (used.input_tokens or 0) + (used.output_tokens or 0)
@@ -817,6 +826,7 @@ def _finish(
             )
         if unreadable is not None:
             _mark_unreadable(conn, call, unreadable.seen)
+    return result.get("probe_outcome")
 
 
 def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
@@ -919,15 +929,15 @@ def send(
             reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, trust=trust)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
         unreadable = exc if isinstance(exc, _KeyUnreadable) else None
-        _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
-        raise Blocked(exc.reason) from None
+        ended = _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
+        raise Blocked(exc.reason, ended) from None
     except outbound.Unavailable as exc:
         unread = _unread(run, written=exc.sent)  # no usable reply
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
-            _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)
-            raise Blocked("http_status") from None
-        _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unread)
-        raise Blocked(exc.reason) from None
+            ended = _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)
+            raise Blocked("http_status", ended) from None
+        ended = _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unread)
+        raise Blocked(exc.reason, ended) from None
     except BaseException:
         _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise
@@ -943,7 +953,7 @@ def send(
     except BaseException:  # the reply could not be read: no usable reply, so the model may have run
         _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise
-    _finish(engine, call, run, state, result, settled)
+    ended = _finish(engine, call, run, state, result, settled)
     if state != "succeeded":
-        raise Blocked(str(result["error"]))
+        raise Blocked(str(result["error"]), ended)
     return reply

@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`。
 
 ## 第 1 片做了什么
 
@@ -109,11 +109,23 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - 运行记下 `job_id`、自己的调用时限 `call_timeout` 与 `probe_outcome`：预留时 `none`，结束时按 ADR 分类（`ok`；`failed` 是 4xx、回复不合规、出口因条目或工作区的设置拒绝；其余 `none`，含 `bad_payload`、`provider_changed`）。以 `ok` 或 `failed` 结束的运行同一条 SQL 记下数据库时间 `checked_at`，供 4c 写回检查时间。
 - 这个任务的运行不论日期都读（数据库时钟回拨也不漏，第 3 轮 R3-01）。按任务定位运行的索引要改合同，见 ADR-041（PR #70，人合并）；合并之前探测的判定按工作区扫描运行，只影响探测本身与它持设置行的时间。
 
+## 第 4 片第 2 子片后一半做了什么
+
+worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗发送尝试”）。审核记录 `reports/evidence/T029/review-4b2.md`：4 轮后按收敛检查停审（高、中级 4、3、3、3），收口复核 1 个中级（只关于用例），收口复核之后的第 1 次复核通过。
+
+- `backend/app/ai/probe.py` 的 `handler(config)` 是 worker 的处理器，`backend/app/cli.py` 把它注册给 `ai_probe`。每次尝试以入队的用户身份读条目的角色，构造合成请求（生成：`ping` 与 `max_tokens` 1；嵌入：`ping`；重排：`ping`），经出口发送。
+- 结果：运行 `ok` 任务成功，`failed` 任务失败、不重试，`none` 重试。出口的 `provider_changed`、`max_cost_exhausted`、`budget_exhausted` 让任务失败；最后一跳的 `price_changed`、`entry_changed`、`entry_not_found` 也以 `provider_changed` 结束。已有确定结果的运行（`ProbeSettled`）直接收尾，不再调用。
+- 等待：`probe_waits` 与 `role_changed`（请求所用的角色与条目当前的不同）在同一次领取里每秒重新判定，期间不持数据库锁、心跳续租、`attempt` 不变。到 `WAIT_BOUND`（调用时限 30 秒、宽限 60 秒，再加 30 秒）仍在等：前几次领取按一次失败的尝试重试，最后一次领取什么也不写回，留给回收器。
+- 以成功以外的方式结束之前，重读任务的运行（与出口共用 `PROBE_RUNS`）：已有 `ok` 以成功收尾，已有 `failed` 以失败收尾。最后一次领取要以重试收尾、同一任务还有在途的运行时，在同一次领取里等它的结果，不再发送。
+- worker 新增两样：`Drop`（什么也不写回），以及 `Handler.keeps_outcome`（任务自己的记录保存着结论：写回抛出异常就再写一次同一结果，仍不行就留给租约，不记 `handler_error`）。看到租约丢失、出口报 `lease_lost`、最后一次领取抛出异常，都 `Drop`。数据库角色不安全时直接抛给 worker 的致命路径。
+- 出口：`Probe` 带上请求所用的角色（不同就 `role_changed`，`none`，什么也不发）；`Blocked` 带上这次运行的 `probe_outcome`。
+- 替身的生成输出不超过请求的 `max_tokens`（按 UTF-8 字节截成完整字符，0 时内容为空），所以探测的 `max_tokens` 1 在上限之内。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
 - 第 2 片起，remote 调用按费用上限预留，按每日预算拦截（审核记录 `review-2.md`）；价格未知、又没有预算的照旧记 `ceiling_unknown`，预留为 0。
-- 替身的普通回答按固定回复的字节数报输出词元，不受请求的 `max_tokens` 限制（第 2 片第 2 轮审核的跟进意见）。探测一片用替身验收授权余额时，要分开正常限额与刻意模拟的超收（`fake-cost-`），届时让普通回答的输出词元不超过 `max_tokens`。
+- 替身的普通回答按固定回复的字节数报输出词元、不受请求的 `max_tokens` 限制（第 2 片第 2 轮审核的跟进意见）：已在第 4 片 4b-2 解决，生成输出不超过 `max_tokens`；刻意模拟的超收仍用 `fake-cost-`。
 - 发往 remote 条目的生成请求按白名单放行（`adapter.bounded`）：只有文字消息（角色 system、developer、user、assistant）、函数工具、回复格式与取样参数。以后的调用方要用别的字段（例如回答工具调用的 `tool` 消息），先扩白名单，并说明它的费用不超出上限按文字字节数算的部分。
 - setAISettings 还不知道替身有没有注册，对替身条目的 422 在第 4 片。
 - ADR-031 第 4 条旧的验收文字把完整的空 200 与 204 写成 `succeeded`；ADR-036 第 9 条以后它们是 `bad_reply`（本片的测试按后者）。那段是合同文档，留给人在下一次改合同时一并改（第 1 轮审核的跟进意见）。
@@ -127,3 +139,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
 - ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
+- 第 4 片 4c（下一个子片）：最后一跳锁任务行（`FOR SHARE`），核对租约、同一任务其他运行的确定结果、指纹（要先于 `price_unknown`：已设每日预算、价格从已知改为未知时，探测以 `provider_changed` 收尾，4b-2 第 1 轮的跟进意见）与授权余额；结算探测运行先锁任务行（`FOR NO KEY UPDATE`）；任务的写回在任务行锁下按运行收尾，关上 4b-2 写明的窗口（处理器最后一次重读运行之后、写回之前才结算的运行看不到）；租约回收对 `ai_probe` 按运行收尾、宽限期内等待；`capabilities.probe` 写回与 `AIProvider.healthy`、`last_checked_at`；setAISettings 对替身条目的 422。4c 之前，最后一次领取留给回收器的探测（等待到上限、抛出异常、两次写回都失败）由现有回收器记为 `lease_expired`。
+- T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见，4c 做）。
+- 部署模板里 worker 只连 internal 网络并配置了 `TECHVAULT_EGRESS_PROXY`，模型传输却直接连目标地址：发布前核对生产拓扑中 remote 探测的出站路径（4b-2 第 1 轮的跟进意见）。
+- 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径）。

@@ -9,11 +9,13 @@ and answers it (`answer`) once they are let go, where a real reply is read, in p
 connection made. The egress waits for each until the call's deadline only, and takes the request (`take`) itself,
 still under the locks, once it was received in time: a request not taken was not written.
 
-It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
-as many output tokens as its reply's; it reports the cost those tokens make at the entry's prices when both are
-known. By role: generation gives a fixed JSON naming the purpose, or what the test registered for that purpose;
-embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the documents in the
-order they came. The model name makes the exceptions:
+It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation, as
+many output tokens as its reply's: a reply longer than the request's `max_tokens` is cut to its first whole characters
+within that many bytes (one character at least; none for 0), and reports no more than `max_tokens`, as a model writes no
+more than it was let (an overrun is `fake-cost-<amount>`'s). It reports the cost those tokens make at the entry's prices
+when both are known. By role: generation gives a fixed JSON naming the purpose, or what the test registered for that
+purpose; embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the documents in
+the order they came. The model name makes the exceptions:
 
 - `fake-cost-<amount>`: reports that cost (digits, with or without a fraction, written as they are), which may be more
   than the call's ceiling (to check an overrun);
@@ -57,6 +59,17 @@ def vector(text: str) -> list[float]:
 def _usage_json(fields: Mapping[str, int | Decimal]) -> str:
     """A usage object whose numbers are written exactly as given (a Decimal as its own digits, never a float)."""
     return "{" + ", ".join(f"{json.dumps(name)}: {value}" for name, value in fields.items()) + "}"
+
+
+def _within_bytes(text: str, most: int) -> str:
+    """The first whole characters of `text` whose UTF-8 bytes are at most `most`; its first character at least."""
+    size, kept = 0, 0
+    for character in text:
+        size += len(character.encode("utf-8"))
+        if size > most and kept:
+            break
+        kept += 1
+    return text[:kept]
 
 
 @dataclass(frozen=True)
@@ -123,8 +136,12 @@ class Fake:
         if role == "generation":
             registered = request.registered
             content = registered if registered is not None else json.dumps({"fake": True, "purpose": request.purpose})
-            reply = {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
+            most = body.get("max_tokens")
             outputs = len(content.encode("utf-8"))
+            if isinstance(most, int) and not isinstance(most, bool) and outputs > most >= 0:
+                content = _within_bytes(content, most) if most else ""
+                outputs = min(len(content.encode("utf-8")), most)
+            reply = {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
         elif role == "embedding":
             reply = {"data": [{"index": i, "embedding": vector(t)} for i, t in enumerate(adapter.texts(role, body))]}
         else:  # rerank: the documents keep the order they came in
