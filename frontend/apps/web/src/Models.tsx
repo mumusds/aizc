@@ -182,10 +182,13 @@ export function Models() {
       // Given up when the page is left: the turn then holds the sign-ins back no longer.
       const signal = AbortSignal.any([limit, closed, leaving]);
       const who = () => call<User>('GET', '/auth/me', undefined, { signal, stale, status: 200 });
+      const theirs = (user: User) => user.id === kept.user && user.workspace_id === kept.workspace;
       const before = await who();
-      if (before.id !== kept.user || before.workspace_id !== kept.workspace) return 'other' as const;
+      if (!theirs(before)) return 'other' as const;
       const current = await call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 });
       const after = await who();
+      // Someone else by then: dropped as well. The same user and workspace in another session: read again.
+      if (!theirs(after)) return 'other' as const;
       return after.csrf_token === before.csrf_token ? current : ('moved' as const);
     }).then(
       (current) => {
@@ -225,6 +228,9 @@ export function Models() {
       }
       // Still the revision it named: it may yet arrive. Sent again as it was, its If-Match lets one of the two in.
       // An answer that comes after the page was left is not acted on: the save is judged again when it is back.
+      // A session taken meanwhile (its CSRF token already the one sent) is not this page's: the save stays kept, for
+      // the opening of that session to keep or drop.
+      if (epoch() !== since) return;
       const showing = page.current;
       put(kept.body, kept.revision, showing).then(
         (answer) => {
@@ -252,7 +258,9 @@ export function Models() {
   };
   /** One whole save: `change` turns the settings as read into what to send; `done`, the notices once it is made. */
   const save = (change: (body: Write) => Write, done: Done[] = []) => {
-    if (settings === null || me === null || sending.current) return;
+    // A session just taken (its CSRF token is the one requests carry now) before this page of the last one is
+    // replaced: what it shows is not that session's to send.
+    if (settings === null || me === null || sending.current || epoch() !== since) return;
     const body = change(written(settings));
     const late = settings.providers.find(
       (each) => each.retired && body.providers.some((p) => p.id === each.id && p.enabled),

@@ -934,29 +934,63 @@ for (const [user, workspace, revision] of [
   });
 }
 
-test('settings read while another tab signed in as someone else are not judged by: who is signed in is asked again after them', async () => {
+test('settings read while the same user signed in again elsewhere are not judged by: they are read again later', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const sends: (RequestInit | undefined)[] = [];
   const asked = server(
-    () => json(200, settings([entry({ name: '甲' })], { revision: '4' })),
+    () => json(200, read),
     () => json(502, {}),
     () => {
-      whoami = { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' }; // meanwhile, in a browser without Web Locks
-      return json(200, settings([entry({ name: '乙的' })], { revision: '1' }));
+      whoami = { ...ME, csrf_token: 't2' }; // another session of u1 in w1, in a browser without Web Locks
+      return json(200, read);
     },
-    () => json(200, settings([entry({ name: '乙的' })], { revision: '1' })), // read by the page opened for u2
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '5' })),
   );
   const container = await open();
   await click(switches(container)[0]);
   await flush();
   assert.deepEqual(asked, [GET, PUT, GET]);
   assert.deepEqual(notices(), [], 'not judged by what that reading gave');
-  assert.equal(pendingSave()?.revision, '4');
+  assert.equal(pendingSave()?.revision, '4', 'kept');
   await act(async () => mock.timers.tick(3000));
   await flush();
-  assert.deepEqual(asked, [GET, PUT, GET, GET], 'read again: now as u2, so dropped, and their settings read for them');
-  assert.equal(rows(container)[0]?.[0], '乙的');
-  assert.deepEqual(notices(), []);
+  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT], 'read again, the same revision: sent again');
+  assert.equal(sends.length, 1);
   assert.ok(pendingSave() === null);
+  assert.equal(rows(container)[0]?.[0], '甲');
+});
+
+test('a save whose check finds another account after the settings drops it then; the first account back reads only', async () => {
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  let phase = 0;
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => {
+      phase = 1; // u2 signs in elsewhere while the settings are read
+      return json(200, settings([entry({ name: '乙的' })], { revision: '4' }));
+    },
+    () => json(200, read), // read for u1, signed in again
+  );
+  const answers = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me') && phase === 1) {
+      phase = 2;
+      whoami = { ...ME, csrf_token: 't3' }; // and u1 signs in again after that
+      return json(200, { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' });
+    }
+    return answers(url, init);
+  }) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.equal(phase, 2);
+  assert.ok(pendingSave() === null, 'dropped when u2 was found');
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'u1 back: their settings read, nothing sent again');
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), []);
 });
 
 test('a save dropped for another account: who is signed in is asked until the server answers, then theirs are shown', async () => {
@@ -1437,4 +1471,41 @@ test('a yes other than 200 to asking who is signed in is no session: it is asked
   await flush();
   assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]]);
   assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test("a click on the page of a session just replaced sends nothing: its body never goes with the new one's token", async () => {
+  const read = settings([entry({ name: '甲' })]);
+  const sent: (string | undefined)[] = []; // the CSRF token of each save sent
+  const asked = server(
+    () => json(200, read),
+    (init) => {
+      sent.push((init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token']);
+      return json(403, { error: { code: 'csrf_failed' } }); // the cookie is another session's: who is in is asked
+    },
+    (init) => {
+      if (init?.method === 'PUT') sent.push((init.headers as Record<string, string> | undefined)?.['X-CSRF-Token']);
+      return json(200, read); // the settings of u2, read by the page opened for them; or the save it must not send
+    },
+  );
+  const answers = globalThis.fetch;
+  let answer: (response: Response) => void = () => {};
+  let asking = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 2
+      ? new Promise<Response>((resolve) => (answer = resolve))
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual([asking, sent], [2, ['t']]);
+  const old = switches(container)[0];
+  // The answer comes outside React's turn: the session (its token too) is taken, and the click on the page of the
+  // last one comes before React has replaced it.
+  answer(json(200, { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' }));
+  for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+  assert.ok(old?.isConnected, 'the page of the last session is still there');
+  old?.click();
+  await flush();
+  assert.deepEqual(sent, ['t'], 'nothing sent with the token of u2');
+  assert.deepEqual(asked, [GET, PUT, GET]);
 });
