@@ -974,9 +974,18 @@ def test_with_all_twenty_entries_used_one_is_removed_or_changed_and_a_new_model_
         assert contract.check("getAISettings", page.get(AI))["daily_spent"] == spent
         send(engine, live_config, made(account, uuid.UUID(added["id"])), fake=fake)
         assert fake.calls[-1] == (uuid.UUID(added["id"]), "summarize")
+        with live_db.admin() as su:
+            used = su.execute(
+                "SELECT result->'model'->>'model_name' FROM ai_runs"
+                " WHERE workspace_id = %s AND provider_config_id = %s",
+                (account.workspace_id, uuid.UUID(added["id"])),
+            ).fetchall()
+        assert used == [("fake-new",)]  # 4c-3c R1-01
         # Another model for an entry only runs refer to.
         changed = [as_read(kept[0], model_name="fake-other"), *map(as_read, swapped["providers"][1:])]
         assert put(page, csrf, settings_body(changed, **on)).status_code == 200
+        now = {e["id"]: e["model_name"] for e in contract.check("getAISettings", page.get(AI))["providers"]}
+        assert now[kept[0]["id"]] == "fake-other" != kept[0]["model_name"]  # the entry is changed, its runs are not
         with live_db.admin() as su:
             named = dict(
                 su.execute(
