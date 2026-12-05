@@ -75,7 +75,7 @@ export function Models() {
     const closed = new AbortController();
     const read = () => {
       const mine = ++asked.current;
-      const stale = () => mine !== asked.current;
+      const stale = () => mine !== asked.current || closed.signal.aborted; // taken over, or the section closed
       waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale }), closed.signal).then(
         (answer) => {
           if (!stale()) setSettings(answer);
@@ -83,7 +83,7 @@ export function Models() {
         (failure: unknown) => {
           // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
           // reading another has taken over from, or one of a section closed, says nothing.
-          if (stale() || closed.signal.aborted || failure instanceof SessionEnded) return;
+          if (stale() || failure instanceof SessionEnded) return;
           notify('auth.unavailable', 'warn');
         },
       );

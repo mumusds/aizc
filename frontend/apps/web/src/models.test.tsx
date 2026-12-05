@@ -308,3 +308,22 @@ test('a late 401 to a reading sent before the page was left ends no session once
   );
   assert.ok(!notices().includes(zh['auth.unavailable']));
 });
+
+test('a 401 whose body is still coming when the section closes ends no session from there', async () => {
+  server(
+    (init) =>
+      new Response(
+        new ReadableStream({
+          start: (stream) =>
+            init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+  );
+  const container = await open();
+  globalThis.fetch = (async () => json(200, { items: [] })) as typeof fetch; // the tokens section's own readings
+  await act(async () => (container.querySelectorAll('.subnav a')[2] as HTMLElement).click());
+  await act(async () => {});
+  assert.equal(dom.window.location.pathname, '/settings/tokens');
+  assert.ok(!notices().includes(zh['auth.unavailable']));
+});
