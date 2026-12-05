@@ -22,7 +22,7 @@ from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
-from test_egress_probe import PRICED, between, confirmed, earlier_run, ends, in_flight
+from test_egress_probe import CEILING, PRICED, between, confirmed, earlier_run, ends, in_flight, waited_for
 from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
@@ -1103,3 +1103,165 @@ def test_what_checks_after_all_find_past_their_time_leaves_the_attempt_as_it_end
     run_once(engine, config, account, None)
     assert job_row(live_db, job) == ("retry_wait", 1, "connection_failed")
     assert outcomes(live_db, job) == [("failed", "none")]
+
+
+# T029 slice 4c-2: a probe job ends by its runs, read under the job's row lock in the transaction that ends it (the
+# job type's `ends`), which settling a run takes first (ADR-036 point 6). A run that settles once the attempt's handler
+# has read the runs for the last time is seen by the write-back; the reaper asks the same of a job whose last lease
+# passed, and waits while a run of it is in flight within its grace.
+
+
+def settling_first(
+    live_db: LiveDatabase, monkeypatch: pytest.MonkeyPatch, run: uuid.UUID, state: str, result: dict[str, Any]
+) -> list[bool]:
+    """As the worker writes the attempt back (jobs.fail), another transaction settles `run` as a settlement does: the
+    job's row locked first, then the run; it commits only once the write-back waits for that row. Returns a list
+    that holds True once it committed."""
+    failing, committed = jobs.fail, []
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        with live_db.admin() as holder, live_db.admin() as watcher:
+            holder.execute("BEGIN")
+            holder.execute(
+                "SELECT 1 FROM jobs j JOIN ai_runs r ON r.job_id = j.id WHERE r.id = %s FOR NO KEY UPDATE OF j", (run,)
+            )
+            holder.execute("UPDATE ai_runs SET state = %s, result = %s WHERE id = %s", (state, json.dumps(result), run))
+
+            def commit_once_waited() -> None:
+                try:
+                    assert waited_for(watcher, holder), "the write-back did not wait for the job's row"
+                finally:
+                    holder.execute("COMMIT")
+                    committed.append(True)
+
+            releasing = threading.Thread(target=commit_once_waited)
+            releasing.start()
+            try:
+                return failing(*args, **kwargs)
+            finally:
+                releasing.join(15)
+
+    monkeypatch.setattr(jobs, "fail", fail)
+    return committed
+
+
+@pytest.mark.parametrize(
+    ("settled", "ended"),
+    [
+        (("succeeded", {"probe_outcome": "ok", "status": 200}), ("succeeded", 1, None)),
+        (("failed", {"probe_outcome": "failed", "error": "bad_reply", "status": 200}), ("failed", 1, "bad_reply")),
+        (("failed", {"probe_outcome": "none", "error": "timed_out"}), ("retry_wait", 1, "http_status")),
+    ],
+    ids=["ok", "failed", "none"],
+)
+def test_a_run_settled_as_the_attempt_is_written_back_decides_the_job(
+    settled: tuple[str, dict[str, Any]], ended: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """An earlier attempt's run is in flight; this attempt is answered 503 (`none`), and its handler, seeing nothing
+    definite, retries. As the retry is written back, the earlier run's settlement holds the job's row and commits once
+    the write-back waits for it: the write-back reads the runs under that lock and so sees it. Ok ends the job
+    succeeded, failed ends it failed with that run's error, `none` leaves the retry as it was."""
+    account, provider = entry("fake-flaky")
+    job_id = queued(engine, live_db, account, provider, cents=50)  # $0.50: room for one more attempt after this one
+    earlier_one = in_flight(live_db, account, provider, of_job(job_id))
+    committed = settling_first(live_db, monkeypatch, earlier_one, *settled)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert committed == [True] and len(fake.calls) == 1
+    assert job_row(live_db, job_id) == ended
+
+
+@pytest.mark.parametrize(
+    ("settled", "ended"),
+    [
+        (("succeeded", {"probe_outcome": "ok", "status": 200}), ("succeeded", 1, None)),
+        (
+            ("failed", {"probe_outcome": "failed", "error": "bad_reply", "status": 200}),
+            ("failed", 1, "provider_changed"),
+        ),
+    ],
+    ids=["ok", "failed"],
+)
+def test_a_run_settled_as_a_failure_is_written_back_ends_it_succeeded_only_if_ok(
+    settled: tuple[str, dict[str, Any]], ended: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The attempt ends the job failed, no retry (`provider_changed`: the entry given another model since the probe was
+    confirmed) while an earlier attempt's run, in flight, settles as the failure is written back. A run that ended ok,
+    a probe of the version confirmed, ends the job succeeded (ADR-036 point 6: an ok decides the job); one that ended
+    failed leaves the failure's own code."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_one = in_flight(live_db, account, provider, of_job(job_id))
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+    committed = settling_first(live_db, monkeypatch, earlier_one, *settled)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert committed == [True] and fake.calls == []
+    assert job_row(live_db, job_id) == ended
+
+
+def expired_last_claim(engine: Engine, live_db: LiveDatabase, account: Account, job_id: uuid.UUID) -> jobs.Claimed:
+    """The job claimed for its last attempt, its lease then run out."""
+    last_attempt(live_db, job_id)
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None and job.id == job_id
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+    return job
+
+
+@pytest.mark.parametrize(
+    ("run", "ended"),
+    [
+        (("succeeded", {"probe_outcome": "ok", "status": 200}, 0), ("succeeded", 3, None)),
+        (("failed", {"probe_outcome": "failed", "error": "bad_reply"}, 0), ("failed", 3, "bad_reply")),
+        (("running", {}, 0), ("running", 3, None)),  # in flight: left to the next round
+        (("running", {}, int(probe.TIMEOUT + egress.PROBE_GRACE) + 10), ("failed", 3, "lease_expired")),
+        (("failed", {"probe_outcome": "none", "error": "timed_out"}, 0), ("failed", 3, "lease_expired")),
+        (None, ("failed", 3, "lease_expired")),
+    ],
+    ids=["ok", "failed", "in flight", "past its grace", "none", "no run"],
+)
+def test_the_reaper_ends_a_probe_whose_last_lease_passed_by_its_runs(
+    run: tuple[str, dict[str, Any], int] | None, ended: tuple[str, int, str | None], engine: Engine,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """A probe job's last lease passed (its worker gone, say). The reaper ends it as its runs say: succeeded on one
+    that ended ok, failed with the error of one that ended failed; one still in flight within its call's time limit and
+    the grace keeps it running for the next round; past the grace, or with nothing definite, failed `lease_expired`."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    if run is not None:
+        earlier_run(live_db, account, provider, job, run[0], reserved=str(CEILING), result=run[1], age=run[2])
+    reaped = jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ended
+    assert (job_id in reaped) == (ended[0] != "running")
+
+
+def test_the_reaper_leaves_a_probe_whose_row_a_settlement_holds_for_the_next_round(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """A probe job's last lease passed while a run of it is being settled: the settlement holds the job's row and has
+    the run ended ok, not committed yet. The reaper does not wait, nor end the job without it: the job stays running.
+    Once the settlement commits, the next round ends the job succeeded."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    earlier_one = in_flight(live_db, account, provider, job)
+    with live_db.admin() as holder:
+        holder.execute("BEGIN")
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job_id,))
+        holder.execute("UPDATE ai_runs SET state = 'succeeded', result = %s WHERE id = %s",
+                       (json.dumps({"probe_outcome": "ok", "status": 200}), earlier_one))  # fmt: skip
+        try:
+            started = time.monotonic()
+            assert job_id not in jobs.reap(engine, account.workspace_id)
+            assert time.monotonic() - started < 5 and job_row(live_db, job_id) == ("running", 3, None)
+        finally:
+            holder.execute("COMMIT")
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)

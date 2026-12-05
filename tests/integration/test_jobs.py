@@ -915,6 +915,22 @@ def test_a_field_kind_is_uuid_int_or_a_frozenset_of_strings(kind: object) -> Non
         jobs.register(jobs.JobType("test_kinds", {"field": kind}))  # type: ignore[dict-item]
 
 
+def test_a_job_type_ends_by_its_records_or_records_its_failure_not_both() -> None:
+    """T029 slice 4c-2: `ends` decides how a job ends, `when_failed` writes the type's record of a failure; a type with
+    both would leave which comes first undecided."""
+
+    def ends(*_: object) -> jobs.Verdict | None:
+        return None
+
+    def when_failed(*_: object) -> None:
+        return None
+
+    with pytest.raises(ValueError, match="when_failed or ends, not both"):
+        jobs.register(jobs.JobType("test_both", {}, when_failed=when_failed, ends=ends))
+    with pytest.raises(jobs.BadJob):
+        jobs.check_payload("test_both", {})
+
+
 def test_an_undeclared_job_type_is_refused() -> None:
     with pytest.raises(jobs.BadJob):
         jobs.check_payload("send_everything", {})

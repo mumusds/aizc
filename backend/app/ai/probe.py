@@ -17,11 +17,17 @@ ends it `provider_changed`. While a run of the job still in flight holds part of
 the request was made for is not the confirmed entry's, the attempt is decided again within the same claim, its locks
 let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back, and
 the job's last attempt leaves to the reaper what it cannot decide (a run still in flight, the database's error).
+
+However an attempt ends the job other than succeeded, the job's runs have the last word, read under the job's row
+lock in the transaction that ends it (`_ends`, the job type's `ends`), which is the lock settling a run takes first:
+one that ended ok ends it succeeded, one that ended failed ends a retry failed. The reaper asks the same of a job
+whose last lease passed, and leaves it running while a run of it is still in flight within its grace (ADR-036 point 6).
 """
 
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -54,13 +60,29 @@ JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exha
 # another version than the one confirmed, so the job ends provider_changed, whichever step saw it (ADR-036 point 6).
 CHANGED = frozenset({"price_changed", "entry_changed", "entry_not_found"})
 READ_ROLE = "SELECT role FROM provider_configs WHERE workspace_id = :ws AND id = :id"
+log = logging.getLogger(__name__)
+
+
+def _ends(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any]) -> jobs.Verdict | None:
+    """How a probe job ends, by its runs as they stand under the job's row lock (ADR-036 point 6; T029 slice 4c-2):
+    one ended ok, succeeded; one ended failed, failed with the first such run's error; one still in flight within its
+    call's time limit and the grace, waiting (the reaper leaves the job for its next round); else nothing to say."""
+    params = {"ws": workspace_id, "job": job_id, "most": egress.PROBE_MOST, "timeout": TIMEOUT}
+    runs = writes.execute(text(egress.PROBE_RUNS), params | {"grace": egress.PROBE_GRACE}).one()
+    if runs.ok:
+        return jobs.Verdict("succeeded")
+    if runs.failed:
+        return jobs.Verdict("failed", runs.failed_error or "probe_failed")
+    return jobs.Verdict("waiting") if runs.in_flight else None
+
+
 JOB = jobs.JobType(
     AI_PROBE,
     {"provider_config_id": "uuid", "provider_version": "hex64", "max_cost_cents": "int", "requested_by": "uuid"},
     required=frozenset({"provider_config_id", "provider_version", "max_cost_cents", "requested_by"}),
+    ends=_ends,
 )
 jobs.register(JOB)
-log = logging.getLogger(__name__)
 
 
 def dedupe_key(idempotency_key: str) -> str:
@@ -148,8 +170,8 @@ def _unless_settled(
     than retried (ADR-036 point 6, R2-01). A retry on the job's last attempt would end it failed: while a run of the
     job is still in flight it waits for that run within the claim, sending nothing, and past the bound leaves the job to
     the reaper, which waits too (ADR-036 point 6: the last claim does not fail a probe that then succeeds; R4-01).
-    Known limit: a run settled after the last read and before the write-back is not seen; the write-back reading the
-    runs under the job's row lock, which settlement takes first, is T029 slice 4c's."""
+    A run settled after this last read is seen by the write-back, which reads the runs again under the job's row lock
+    (`_ends`)."""
     if isinstance(ending, worker.Done | worker.Drop):
         return ending
     while True:
