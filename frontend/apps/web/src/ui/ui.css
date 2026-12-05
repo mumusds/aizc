@@ -687,6 +687,18 @@ body:has(.statusbar) {
     height: var(--s-7);
   }
 }
+/* Forced colours paint the track and the thumb with one system colour: lines draw both instead, and where the thumb
+   sits says whether the switch is on. */
+@media (forced-colors: active) {
+  .switch,
+  .switch::after {
+    border: 1px solid;
+  }
+  .switch::after {
+    top: 1px;
+    left: 1px;
+  }
+}
 .pill {
   display: inline-flex;
   align-items: center;
@@ -904,6 +916,11 @@ body:has(.statusbar) {
   color: var(--bg);
   font-size: var(--fs-sm);
   pointer-events: auto;
+}
+/* What a notice says may hold a name that is one long word (a model's): it breaks rather than run past the toast. */
+.toast > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .toast--warn {
   background: var(--warn);
