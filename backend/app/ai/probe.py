@@ -98,8 +98,10 @@ def _uuid_in(obj: str, key: str) -> str:
 
 # The run that decided a probe job's end (ADR-036 point 6, write-back): of its runs that ended ok (it succeeded) or
 # failed (it failed), the first, as PROBE_RUNS takes the error of the first failed one, with when it was checked: the
-# database's time its result was settled, recorded in the run (`checked_at`), whoever ends the job.
-DECIDED = f"""SELECT id, (result->>'checked_at')::timestamptz AS checked_at FROM ai_runs
+# database's time its result was settled, recorded in the run (`checked_at`), whoever ends the job. The time is kept as
+# the run's text, and taken as a timestamptz only in the database: not every time PostgreSQL holds fits a Python
+# datetime (one in the year 9999 with a negative offset is in the year 10000 in UTC, R2-01).
+DECIDED = f"""SELECT id, result->>'checked_at' AS checked_at FROM ai_runs
               WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
                 AND {_time_in("result", "checked_at")}
               ORDER BY created_at, id LIMIT 1"""  # noqa: S608
@@ -132,11 +134,12 @@ WRITTEN_RESULT = " AND ".join([
 ])  # fmt: skip
 # The probe's result in the entry's capabilities, unless the one there was checked later (or at the same time, by a run
 # whose id is not smaller): a reaper ending an old job does not overwrite a later probe's result. One there that is not
-# a result as written here counts as older.
+# a result as written here counts as older. The time is the deciding run's own text (DECIDED), passed twice: one
+# parameter used as text and as a timestamptz would be taken as a timestamptz, and written back as its own rendering.
 RECORD = f"""UPDATE provider_configs
     SET capabilities = jsonb_set(CASE WHEN jsonb_typeof(capabilities) = 'object' THEN capabilities ELSE '{{}}' END,
                                  '{{probe}}', jsonb_build_object('healthy', CAST(:healthy AS boolean),
-                                                                 'checked_at', CAST(:checked_at AS timestamptz),
+                                                                 'checked_at', CAST(:checked_text AS text),
                                                                  'job_id', CAST(:job AS uuid),
                                                                  'run_id', CAST(:run AS uuid),
                                                                  'version', CAST(:version AS text)))
@@ -171,7 +174,7 @@ def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapp
     writes.execute(
         text(RECORD),
         {"ws": workspace_id, "id": entry, "healthy": outcome == "ok", "checked_at": decided.checked_at,
-         "job": job_id, "run": decided.id, "version": payload["provider_version"]},
+         "checked_text": decided.checked_at, "job": job_id, "run": decided.id, "version": payload["provider_version"]},
     )  # fmt: skip
 
 
