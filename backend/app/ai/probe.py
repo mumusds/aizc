@@ -26,6 +26,7 @@ that ended failed: only an ok ends it sooner (ADR-036 point 6).
 """
 
 import logging
+import math
 import threading
 import time
 from collections.abc import Mapping
@@ -117,21 +118,23 @@ KEEPS_HEALTH = frozenset({"provider_changed"})
 # How long writing a result waits for its entry's row, held by a save of the entry or by a last hop writing another
 # probe's request (at most its call's time limit): past it, the job's end is not written now (the worker writes its
 # outcome back once more, then leaves it to its lease and the reaper, which writes it once the row is free). A shorter
-# wait already set (the reaper's) stands. It bounds the whole statement that takes the row, as its statement_timeout
-# too: lock_timeout times each wait apart, and the row may be held by several transactions at once (last hops, FOR
-# SHARE) that let it go one after another, or that more keep joining (R3-01). Past it, a last try that does not wait:
-# the row still held raises LockNotAvailable, as one wait running out does, which the worker and the reaper take as a
-# row held (the reaper raises any other error). The statement's time limit is set back once the row is taken.
+# wait already set (the reaper's) stands. It bounds taking the row in all: the entries' table's lock first (one wait,
+# which lock_timeout bounds, R4-01), then the row's within what is left, as that statement's statement_timeout too:
+# lock_timeout times each wait apart, and the row may be held by several transactions at once (last hops, FOR SHARE)
+# that let it go one after another, or that more keep joining (R3-01). Past it, a last try that does not wait, the
+# table's lock held by then: the row still held raises LockNotAvailable, as one wait running out does, which the worker
+# and the reaper take as a row held. The reaper raises any other error, a statement cancelled before its time limit
+# too (pg_cancel_backend, R4-02). The statement's time limit is set back once the row is taken.
 RECORD_LOCK_WAIT = TIMEOUT + 5.0  # seconds
 RECORD_LOCK_TIMEOUT = """SELECT set_config('lock_timeout', CASE
     WHEN current_setting('lock_timeout')::interval > interval '0'
          AND current_setting('lock_timeout')::interval <= make_interval(secs => :most)
     THEN current_setting('lock_timeout') ELSE CAST(CAST(:most * 1000 AS bigint) AS text) END, true)"""
-STATEMENT_TIMEOUT_NOW = "SELECT current_setting('statement_timeout')"
-RECORD_STATEMENT_TIMEOUT = """SELECT set_config('statement_timeout', CASE
-    WHEN current_setting('statement_timeout')::interval > interval '0'
-         AND current_setting('statement_timeout')::interval <= current_setting('lock_timeout')::interval
-    THEN current_setting('statement_timeout') ELSE current_setting('lock_timeout') END, true)"""
+TIMEOUTS_NOW = """SELECT EXTRACT(epoch FROM current_setting('lock_timeout')::interval) AS wait,
+                          current_setting('statement_timeout') AS was,
+                          EXTRACT(epoch FROM current_setting('statement_timeout')::interval) AS was_seconds"""
+ENTRIES_TABLE_LOCK = "LOCK TABLE provider_configs IN ROW SHARE MODE"  # as taking a row FOR NO KEY UPDATE takes it
+STATEMENT_TIMEOUT_SET = "SELECT set_config('statement_timeout', :ms, true)"
 STATEMENT_TIMEOUT_BACK = "SELECT set_config('statement_timeout', :was, true)"
 QUERY_CANCELED = "57014"  # statement_timeout ran out
 # The entry, its row locked, as its fingerprint is worked out (app.ai.fingerprint): after the job's row, as settling a
@@ -195,22 +198,29 @@ def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapp
 
 def _entry_for_record(writes: jobs.Writes, workspace_id: UUID, entry: UUID) -> Any:
     """The entry, its row locked (ENTRY_FOR_RECORD), waited for at most RECORD_LOCK_WAIT (or the shorter wait already
-    set) in all: past it, one last try that does not wait. A savepoint keeps the transaction going past the statement
+    set) in all: the table's lock, then the row's within what is left of the wait (or the shorter statement time limit
+    already set); past it, one last try that does not wait. A savepoint keeps the transaction going past the statement
     cancelled, its time limit set back with it."""
     params = {"ws": workspace_id, "id": entry}
     writes.execute(text(RECORD_LOCK_TIMEOUT), {"most": RECORD_LOCK_WAIT})
-    was = writes.execute(text(STATEMENT_TIMEOUT_NOW)).scalar_one()
+    now: Any = writes.execute(text(TIMEOUTS_NOW)).one()
+    end = time.monotonic() + float(now.wait)
+    writes.execute(text(ENTRIES_TABLE_LOCK))
+    left = end - time.monotonic()
+    was_seconds = float(now.was_seconds)
+    limit = was_seconds if 0 < was_seconds <= left else left
     writes.execute(text("SAVEPOINT entry_for_record"))
-    writes.execute(text(RECORD_STATEMENT_TIMEOUT))
+    writes.execute(text(STATEMENT_TIMEOUT_SET), {"ms": str(max(1, math.ceil(limit * 1000)))})
+    started = time.monotonic()
     try:
         found = writes.execute(text(ENTRY_FOR_RECORD), params).mappings().one_or_none()
     except OperationalError as error:
-        if getattr(error.orig, "sqlstate", None) != QUERY_CANCELED:
-            raise
+        if getattr(error.orig, "sqlstate", None) != QUERY_CANCELED or time.monotonic() - started < limit:
+            raise  # another error, or cancelled before its time limit: as it is (R4-02)
         writes.execute(text("ROLLBACK TO SAVEPOINT entry_for_record"))  # its statement_timeout set back too
         found = writes.execute(text(ENTRY_FOR_RECORD_NOWAIT), params).mappings().one_or_none()
     else:
-        writes.execute(text(STATEMENT_TIMEOUT_BACK), {"was": was})
+        writes.execute(text(STATEMENT_TIMEOUT_BACK), {"was": now.was})
     writes.execute(text("RELEASE SAVEPOINT entry_for_record"))
     return found
 

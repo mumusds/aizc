@@ -1941,3 +1941,90 @@ def test_the_reaper_waits_for_its_entry_no_longer_in_all_however_many_hold_it(
     assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+def reaped_beside(engine: Engine, workspace_id: uuid.UUID) -> tuple[threading.Thread, list[object]]:
+    """Reaping the workspace in a thread of its own, not started yet, and what it gives (or raises) once it ends."""
+    reaped: list[object] = []
+
+    def reap() -> None:
+        try:
+            reaped.append(jobs.reap(engine, workspace_id))
+        except Exception as exc:  # inspected by the caller
+            reaped.append(exc)
+
+    return threading.Thread(target=reap), reaped
+
+
+def reaped_expired_ok(engine: Engine, live_db: LiveDatabase, account: Account, provider: uuid.UUID) -> uuid.UUID:
+    """A probe job whose last lease passed after a run of it ended ok: the reaper ends it succeeded."""
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    run = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=5)
+    settled_now(live_db, run, *SETTLED["ok"])
+    return job_id
+
+
+def test_the_reaper_waits_for_its_entry_s_table_no_longer_than_for_its_row(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01: maintenance holds the entries' table (ACCESS EXCLUSIVE) past the reaper's wait (made 2 seconds here),
+    letting it go 0.6 seconds after. The wait bounds taking the table's lock and the row's in all: the reaping ends
+    once it runs out, the job left to the next round, and does not wait for the table once more."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '2s'"))
+    account, provider = entry()
+    job_id = reaped_expired_ok(engine, live_db, account, provider)
+    reaping, reaped = reaped_beside(engine, account.workspace_id)
+    with live_db.admin() as maintenance:
+        maintenance.execute("BEGIN")
+        maintenance.execute("LOCK TABLE provider_configs IN ACCESS EXCLUSIVE MODE")
+        try:
+            reaping.start()
+            reaping.join(2.6)
+            ended_while_held = not reaping.is_alive()
+        finally:
+            maintenance.execute("ROLLBACK")
+            reaping.join(10)
+    assert ended_while_held and reaped == [[]]
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+def test_a_wait_for_the_entry_cancelled_before_its_limit_is_raised_by_the_reaper(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-02: the reaper waits for the entry's row, held by a save, well within its wait (made 5 seconds here), and its
+    statement is cancelled (pg_cancel_backend): no wait ran out. The reaping raises the database's query_canceled, as
+    it raises any error other than a row held: the job is left running and the entry's record as it was."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '5s'"))
+    account, provider = entry()
+    job_id = reaped_expired_ok(engine, live_db, account, provider)
+    reaping, reaped = reaped_beside(engine, account.workspace_id)
+    with live_db.admin() as holder, live_db.admin() as watcher:
+        holder.execute("BEGIN")
+        holder.execute("UPDATE provider_configs SET enabled = enabled WHERE id = %s", (provider,))
+        waiting, cancelled = None, None
+        try:
+            reaping.start()
+            deadline = time.monotonic() + 3
+            while waiting is None and time.monotonic() < deadline:
+                found = watcher.execute(
+                    "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (holder.info.backend_pid,)
+                ).fetchone()
+                waiting = None if found is None else found[0]
+                time.sleep(0.01)
+            if waiting is not None:
+                cancelled = watcher.execute("SELECT pg_cancel_backend(%s)", (waiting,)).fetchone()
+            reaping.join(3)
+            ended_while_held = not reaping.is_alive()
+        finally:
+            holder.execute("ROLLBACK")
+            reaping.join(10)
+    assert waiting is not None and cancelled == (True,) and ended_while_held and len(reaped) == 1
+    assert isinstance(reaped[0], OperationalError) and getattr(reaped[0].orig, "sqlstate", None) == "57014"
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
