@@ -154,6 +154,6 @@ R8-01 起初改在会话层（`recheck` 取回同一个令牌就不重新开始�
 
 收口复核之后的第 2 次复核通过。各次的高、中级意见：第 1 轮两遍合并去重 7 条，第 2 轮 5 条，第 3 轮 4 条，第 4 轮 3 条，第 5 轮 3 条，第 6 轮 2 条，第 7 轮 2 条，第 8 轮（上限）2 条；收口复核 1 条，之后第 1 次复核 1 条，第 2 次复核 0 条。没改的意见只有第 3 轮的 R3-03 与第 5 轮的 R5-01，理由见各轮；R5-01 的跟进记在 `tasks/IDEAS.md`。
 
-最后受审的提交是 `922467d`，之后只有本记录。最终验证：`922467d` 上全套前端测试（`NODE_OPTIONS=--max-old-space-size=4096 npm test`，`frontend/apps/web`）452 个全部通过，退出码 0，日志 `reports/runtime/t029-5b1-mutants/web-922467d.log`（SHA-256 `d379bfbfd2de28084722c27b66727a27be85c600326daba63e4e3fe9662b9537`）；`tsc --noEmit` 退出码 0。
+最后受审的提交是 `922467d`，之后只有本记录与格式整理 `1b9cfce`（prettier 把两处测试里的 `server(...)` 调用拆成多行，不改内容）。最终验证：`922467d` 上全套前端测试（`NODE_OPTIONS=--max-old-space-size=4096 npm test`，`frontend/apps/web`）452 个全部通过，退出码 0，日志 `reports/runtime/t029-5b1-mutants/web-922467d.log`（SHA-256 `d379bfbfd2de28084722c27b66727a27be85c600326daba63e4e3fe9662b9537`）；`tsc --noEmit` 退出码 0。
 
 5b-1 叠在 5a 上，按 5a、5b-1、5b-2、5b-3、5b-4 的顺序合并；5b-1 之后的修复合进 5b-2 及以上的分支时，不改那几个小片的代码。
