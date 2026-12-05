@@ -755,21 +755,15 @@ def test_a_run_that_ends_ok_once_the_egress_decided_decides_the_job(
     assert refused == [decided] and job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == []
 
 
-@pytest.mark.parametrize(
-    ("then", "expected"),
-    [("ok", ("succeeded", 3, None)), ("none", ("failed", 3, "http_status")), (None, ("running", 3, None))],
-    ids=["ended ok", "ended none", "still in flight past the bound"],
-)
+@pytest.mark.parametrize(("then", "expected"), [("ok", ("succeeded", 3, None)), ("none", ("failed", 3, "http_status"))])
 def test_the_last_attempt_waits_for_a_run_in_flight_before_it_ends_the_job(
-    then: str | None, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
-    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+    then: str, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     """R4-01: on the job's last attempt an earlier attempt's run is in flight, reserving nothing, so this attempt goes
-    too; its own answer is a 503, which says nothing of the entry. While that run is in flight the job is not ended:
-    the attempt waits for it within the claim, sending nothing more. A second after the 503 the job is still running,
-    and the run ends ok (the job succeeds) or none (it fails, its attempts used); still in flight past the bound (5 s
-    here), the job stays running for the reaper."""
-    monkeypatch.setattr(probe, "WAIT_BOUND", 5.0)
+    too; its own answer is a 503, which says nothing of the entry. Reading the job's runs again, the attempt finds that
+    run in flight, the job still running; the run then ends ok or none, and the attempt's next read ends the job as it
+    says (succeeded, or failed with its attempts used), sending nothing more."""
     account, provider = entry("fake-down")
     job_id = queued(engine, live_db, account, provider)
     earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
@@ -778,22 +772,50 @@ def test_the_last_attempt_waits_for_a_run_in_flight_before_it_ends_the_job(
         "ok": ("succeeded", {"probe_outcome": "ok", "status": 200}),
         "none": ("failed", {"probe_outcome": "none", "error": "http_status", "status": 503}),
     }
-    seen: list[tuple[str, int, str | None]] = []
+    reading, seen = probe._runs, []
 
-    def later() -> None:
-        time.sleep(1.0)  # this attempt's 503 is in by now: it waits
-        seen.append(job_row(live_db, job_id))
-        if then is not None:
+    def runs(engine: Engine, job: jobs.Claimed) -> Any:
+        found = reading(engine, job)
+        seen.append((found.in_flight, job_row(live_db, job_id)))
+        if len(seen) == 1:  # the attempt found it in flight: it ends now
             end_earliest(live_db, job_id, *ends[then])
+        return found
 
-    settling = threading.Thread(target=later)
-    fake = Settling(settling.start)  # started while this attempt's request is in flight
-    try:
-        run_once(engine, live_config, account, fake)
-    finally:
-        settling.join(10)
-    assert seen == [("running", 3, None)]
+    monkeypatch.setattr(probe, "_runs", runs)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert seen == [(True, ("running", 3, None)), (False, ("running", 3, None))]
     assert job_row(live_db, job_id) == expected and fake.calls == [(provider, probe.PURPOSE)]
+
+
+def test_the_last_attempt_waits_for_a_run_in_flight_up_to_the_bound(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01: as above, but the run stays in flight. On a clock the test moves (each read of the job's runs moves it to
+    0, 40, 80, WAIT_BOUND - 0.1 and then WAIT_BOUND seconds past the attempt's start), the attempt keeps reading until
+    the bound and only then leaves the job to the reaper: Drop, nothing written back, nothing more sent."""
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    last_attempt(live_db, job_id)
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    clock, marks = [0.0], [0.0, 40.0, 80.0, probe.WAIT_BOUND - 0.1, probe.WAIT_BOUND]
+    monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    reading, read = probe._runs, []
+
+    def runs(engine: Engine, job: jobs.Claimed) -> Any:
+        found = reading(engine, job)
+        read.append(found.in_flight)
+        clock[0] = marks[len(read) - 1]  # past the fifth read: IndexError, the attempt raised
+        return found
+
+    monkeypatch.setattr(probe, "_runs", runs)
+    fake = Fake()
+    ended = probe.run(engine, live_config, job, threading.Event(), fake=fake, pause=0.01)
+    assert ended == worker.Drop("http_status") and read == [True] * len(marks)
+    assert job_row(live_db, job_id) == ("running", 3, None) and fake.calls == [(provider, probe.PURPOSE)]
 
 
 @pytest.mark.parametrize("found", ["reading the role", "reading the runs again"])
