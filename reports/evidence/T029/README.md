@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`；跟进小片 `review-role.md`。
 
 ## 第 1 片做了什么
 
@@ -176,7 +176,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 持有租约的 worker 写回失败时，同一任务一条运行已 `failed`、另一条仍在途，任务按“已有 `failed` 就记为失败”收尾，不等在途那条；回收器遇到同样的组合则等到宽限期满（ADR-036 第 6 条“回收器同样等待”）。处理器在预留与最后一跳看到 `failed` 也立刻失败（4b-2、4c-1），与写回一致（4c-2a 第 3 轮 R3-01 的取舍）。
 - T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见）。已在 4c-3a 做（见上）。
 - 部署模板里 worker 只连 internal 网络并配置了 `TECHVAULT_EGRESS_PROXY`，模型传输却直接连目标地址：发布前核对生产拓扑中 remote 探测的出站路径（4b-2 第 1 轮的跟进意见）。
-- 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径；4c-1 第 3、4、5 轮的跟进意见同此。4c-1 只改了补做检查的那条路径：角色不安全时不再写，原样抛出）。4c-2b 已超过每个 PR 约 400 行的建议，移到它之后单独的一小片处理。
+- 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径；4c-1 第 3、4、5 轮的跟进意见同此。4c-1 只改了补做检查的那条路径：角色不安全时不再写，原样抛出）。已由跟进小片处理（`review-role.md`）：最后一跳抛出 `RuntimeRoleError` 时，`send` 什么也不再写、原样抛出，运行保持预留，与 worker 中途退出时一样。
 - 探测尝试的租约与调用期限在写出之前都已到时，运行可能记成 `timed_out` 而不是 `lease_lost`（`_by_deadline` 的调用线程、正式适配器的 `deadline.passed()`、替身的期限核对，有的排在 `ready()` 之前或会盖住它）。后果只有运行里的错误码不同：两者都是 `none`、什么都没写出、结算 0，不影响之后任何尝试的判定；处理器对 `timed_out` 返回 `Retry`，但 `jobs` 的写回按数据库时间核对租约，租约在数据库上已过期就写不进去，任务不变，与 `Drop` 一样（4c-1 收口复核之后第 1 次复核 R1C-01，已知边界）。
 - 写回取锁是轮询：条目行一直有新的 `FOR SHARE` 持有者接力（最后一跳不断开始）时，可能每次都拿不到，直到等待上限，然后按锁被占用处理（worker 再写回一次、交给回收器，回收器下一轮再试）。等待有上限，不会无限期持有任务行（4c-2b 收口修复的取舍）。第一次尝试总会发出，它之前的两次往返（读 `lock_timeout`、建保存点）已用完上限时也一样；这一次是 `NOWAIT`，不在数据库里等待，所以至多比上限多一次往返（收口复核之后第 1 次复核的跟进意见）。
 - `PROBE_RUNS`（4c-2a 的 `ends`）取第一条失败运行的错误码，不看 `checked_at`；`DECIDED`（4c-2b）只取 `checked_at` 是固定时刻的运行。两者只有在运行的 `result` 被绕过出口改坏时才会不一致：任务按前者以 `failed` 收尾，写回找不到合格的 `failed` 运行就不写，条目保持原样（4c-2b 审核时发现）。
