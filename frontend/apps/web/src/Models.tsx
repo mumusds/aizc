@@ -212,8 +212,11 @@ export function Models() {
   };
   /** Reads the settings to learn what became of the save kept unsettled, and acts on it (ADR-042 point 7). */
   const settle = () => {
-    const kept = pendingSave();
-    if (!kept || closed()) return;
+    const found = pendingSave();
+    if (!found || closed()) return;
+    // A try starts: the wait after a refusal for the token, if there was one, is over.
+    const { refused: over, ...kept } = found;
+    if (over) keepSave(kept);
     readAs(kept, (current) => {
       if (current.revision !== kept.revision) {
         // Something was saved since: maybe this, maybe another's. Shown, with a word to look; never replayed.
@@ -254,9 +257,10 @@ export function Models() {
             notify(refusal(failure), 'warn');
           } else if (failure.code === 'csrf_failed' && token !== null) {
             // Refused for this page's token: who is signed in is asked (useApi), and the section opened again for
-            // that session. Given this very token again, that opening waits as this one would.
-            keepSave({ ...kept, refused: { token, wait: retry.current.wait } });
+            // that session. Given this very token again, that opening waits out what is left of this wait.
+            const wait = retry.current.wait;
             later();
+            keepSave({ ...kept, refused: { token, at: Date.now() + wait, wait: retry.current.wait } });
           } else if (!(failure instanceof SessionEnded)) later();
         },
       );
@@ -332,12 +336,13 @@ export function Models() {
       const kept = pendingSave();
       if (since !== null && outdatedSession() === since) takeOver();
       else if (kept?.refused && kept.refused.token === token) {
-        // A resend refused for this very token: tried again after the wait it had, not at once.
-        const { refused, ...rest } = kept;
-        retry.current.wait = refused.wait;
-        keepSave(rest);
+        // A resend refused for this very token: tried again when its wait is over, not at once. The mark stays until
+        // that try starts, so an opening again before then (a remount, the section left and back) waits as well. A
+        // clock set back waits no longer than the wait after that try.
+        const remaining = Math.min(Math.max(kept.refused.at - Date.now(), 0), kept.refused.wait);
+        retry.current.wait = kept.refused.wait;
+        retry.current.timer = setTimeout(settle, remaining);
         setDoubt(true);
-        later();
       } else if (kept) {
         setDoubt(true);
         settle();

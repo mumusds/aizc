@@ -1,7 +1,7 @@
 import { dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { afterEach, mock, test } from 'node:test';
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import { keepSave, markOutdated, pendingSave, type Write } from './modelSaves.ts';
@@ -98,18 +98,18 @@ function server(...answers: Answer[]) {
   return asked;
 }
 
-async function open(path = '/settings/models') {
+/** Renders the app at `path`; `strict`, inside StrictMode as main.tsx does (effects mounted twice). */
+async function open(path = '/settings/models', strict = false) {
   dom.window.history.replaceState(null, '', path);
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   mounted.push(root);
-  await act(async () =>
-    root.render(
-      <Providers locale="zh-CN">
-        <Root />
-      </Providers>,
-    ),
+  const app = (
+    <Providers locale="zh-CN">
+      <Root />
+    </Providers>
   );
+  await act(async () => root.render(strict ? <StrictMode>{app}</StrictMode> : app));
   return container;
 }
 const rows = (container: Element) =>
@@ -1571,4 +1571,86 @@ test('a resend refused for its token while the session asked again is the same o
   assert.equal(asked.length, 6, 'then twice as long');
   assert.equal(pendingSave()?.revision, '4');
   assert.ok(container.querySelector('.note--warn') !== null);
+});
+
+/** A save not known, sent again with the same revision and refused for its token: the section then waits 3000 ms. */
+function refusedForToken() {
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const refusedToken = () => json(403, { error: { code: 'csrf_failed' } });
+  return [
+    () => json(502, {}), // not known
+    () => json(200, read), // the same revision: sent again
+    refusedToken, // refused for its token, though who is signed in gives the same session and token
+    () => json(200, read), // read again when the wait is over
+    refusedToken,
+  ];
+}
+
+test('a resend refused for its token waits out what is left of the wait when the section is left and opened again', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(() => json(200, read), ...refusedForToken(), () => json(200, read));
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => mock.timers.tick(1000));
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]); // the models section again
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'neither read nor sent again on the way back');
+  await act(async () => mock.timers.tick(1999));
+  await flush();
+  assert.equal(asked.length, 4, 'not before the 3000 ms are over');
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT], 'tried once when they are');
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(5999));
+  await flush();
+  assert.equal(asked.length, 6, 'then twice as long, the section left and opened again or not');
+  assert.equal(pendingSave()?.revision, '4');
+});
+
+test('a resend refused for its token is not sent again at once when the section opened again mounts twice (StrictMode)', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  // StrictMode mounts the first opening twice: its first reading is given up, and the second one is shown.
+  const asked = server(() => json(200, read), () => json(200, read), ...refusedForToken());
+  const container = await open('/settings/models', true);
+  await flush();
+  assert.equal(asked.filter((each) => each === GET).length, 2);
+  asked.length = 0;
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [PUT, GET, PUT], 'the opening for the same session, mounted twice, sends nothing at once');
+  await act(async () => mock.timers.tick(2999));
+  await flush();
+  assert.equal(asked.length, 3, 'not before the wait is over');
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [PUT, GET, PUT, GET, PUT], 'then tried once');
+});
+
+test('a resend refused for its token waits no longer than the next wait when the clock was set back', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(() => json(200, read), ...refusedForToken());
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  mock.timers.setTime(Date.UTC(2026, 11, 4)); // a day back
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(5999));
+  await flush();
+  assert.equal(asked.length, 4);
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT], 'tried after the wait that follows, not a day later');
 });
