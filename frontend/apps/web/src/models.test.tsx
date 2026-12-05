@@ -3635,6 +3635,7 @@ test('changed (409) into one that cannot be tested: read again, said, and no dia
 for (const [what, answer] of [
   ['429', () => failure(429, 'rate_limited')],
   ['403', () => failure(403, 'forbidden')],
+  ['409 other than provider_changed', () => failure(409, 'idempotency_conflict')],
 ] as const) {
   test(`a ${what} was not handled: the dialog closes, saying it was not sent`, async () => {
     const asked = server(() => json(200, settings([entry({ name: '云' })])), answer);
@@ -3687,4 +3688,81 @@ test('the test dialog goes when the page is left, and an answer that comes then 
   assert.deepEqual(notices(), []);
   assert.equal(dialog(), null);
   assert.equal(rows(container)[0]?.[0], '云');
+});
+
+test('a 202 whose receipt never came whole was queued all the same', async () => {
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => new Response('{"job_id":', { status: 202, headers: { 'content-type': 'application/json' } }),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
+});
+
+test('a session gone when a test is asked for shows the sign-in page, and nothing else is said', async () => {
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => failure(401, 'not_authenticated'),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, zh['auth.session_ended']);
+  assert.deepEqual(notices(), []);
+});
+
+test('cancelled while its answer is awaited, the test says nothing when the answer comes', async () => {
+  let answer: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(
+    [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.cancel'],
+    ),
+  );
+  assert.equal(dialog(), null);
+  await act(async () => answer(json(202, RECEIPT)));
+  assert.deepEqual(notices(), []);
+  assert.equal(dialog(), null);
+});
+
+test("a host model's answer that comes once the page was left is not acted on", async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '本机', location: 'host' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(202, RECEIPT)));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(notices(), []);
+  assert.equal(rows(container)[0]?.[0], '本机');
+});
+
+test('while a save is on its way an entry cannot be tested', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(testButton(container, 0)?.disabled, true);
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.equal(testButton(container, 0)?.disabled, false);
 });
