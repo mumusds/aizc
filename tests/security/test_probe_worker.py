@@ -2127,11 +2127,12 @@ def test_the_reaper_takes_the_entry_s_row_only_within_what_is_left_of_its_wait(
     reaper has found it held and 1.2 seconds have passed, within the reaper's wait (made 2 seconds here); a last hop
     holds the entry's row past the wait. The row is tried within what is left of that one wait, not a wait of its own
     from when the table was had: the reaping ends while the row is still held (2.8 seconds), the job left to the next
-    round."""
+    round. C02-01: the row was tried, found held, once the table was let go (not given up at the table's lock)."""
     monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '2s'"))
     account, provider = entry()
     job_id = reaped_expired_ok(engine, live_db, account, provider)
     _, table_refused = tries(monkeypatch, "ENTRIES_TABLE_LOCK")
+    row_tried, _ = tries(monkeypatch, "ENTRY_FOR_RECORD")
     reaping, reaped = reaped_beside(engine, account.workspace_id)
     with live_db.admin() as hop, live_db.admin() as index:
         hop.execute("BEGIN")
@@ -2152,6 +2153,7 @@ def test_the_reaper_takes_the_entry_s_row_only_within_what_is_left_of_its_wait(
             hop.execute("COMMIT")
             reaping.join(10)
     assert found_held and ended_while_held and reaped == [[]]
+    assert row_tried and set(row_tried) == {jobs.LOCK_NOT_AVAILABLE}
     assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
