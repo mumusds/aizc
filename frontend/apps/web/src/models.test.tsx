@@ -1373,3 +1373,150 @@ test('a reading answered with a yes other than 200 shows nothing and says the se
   assert.ok(container.querySelector('table') === null);
   assert.deepEqual(notices(), [zh['auth.unavailable']]);
 });
+
+// The routing panel (ADR-042 point 6).
+const routingPanel = (container: Element) => container.querySelectorAll('.panel')[1];
+const aiSwitch = (container: Element) => routingPanel(container)?.querySelector<HTMLButtonElement>('[role="switch"]');
+const slots = (container: Element) => [...container.querySelectorAll<HTMLSelectElement>('select')];
+const choose = (select: HTMLSelectElement | undefined, value: string) =>
+  act(async () => {
+    if (!select) return;
+    select.value = value;
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+const option = (where: 'remote' | 'host' | 'connector', name: string) =>
+  zh['settings.models.option'].replace('{where}', zh[`settings.models.${where}`]).replace('{name}', name);
+
+test('the routing panel: AI generation, the two generation slots with the entries each may name, and secrets', async () => {
+  const cloud = entry({ name: '云端' });
+  const off = entry({ name: '停用的', enabled: false });
+  const host = entry({ name: '本机', location: 'host' });
+  const near = entry({ name: '内网', location: 'connector' });
+  const old = entry({ name: '撤下的', location: 'host', model_name: 'old', retired: true, enabled: false });
+  const embed = entry({ name: '嵌入', location: 'host', role: 'embedding', model_name: 'bge-m3' });
+  const read = settings([cloud, off, host, near, old, embed], {
+    enabled: false,
+    routing: { ...ROUTING, generation_public: off.id, generation_private: old.id, embedding: embed.id },
+  });
+  server(() => json(200, read));
+  const container = await open();
+  const panel = routingPanel(container);
+  assert.equal(panel?.querySelector('.panel__head')?.textContent, zh['settings.models.routing']);
+  const rows = [...(panel?.querySelectorAll('.setrow') ?? [])];
+  assert.deepEqual(
+    rows.map((row) => row.querySelector('div')?.textContent),
+    [
+      zh['settings.models.ai'] + zh['settings.models.ai_note'],
+      zh['settings.models.public'] + zh['settings.models.public_note'],
+      zh['settings.models.private'] + zh['settings.models.private_note'],
+      zh['settings.models.secret'],
+    ],
+  );
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+  assert.equal(aiSwitch(container)?.getAttribute('aria-label'), zh['settings.models.ai']);
+  const [publicSlot, privateSlot] = slots(container);
+  for (const [select, name] of [
+    [publicSlot, 'settings.models.public'],
+    [privateSlot, 'settings.models.private'],
+  ] as const) {
+    assert.equal(container.querySelector(`label[for="${select?.id}"]`)?.textContent, zh[name]);
+  }
+  const listed = (select: HTMLSelectElement | undefined) =>
+    [...(select?.options ?? [])].map((each) => [each.value, each.textContent]);
+  // Switched on, not retired, generation; the entry named now whatever its state; the private slot, not remote.
+  assert.deepEqual(listed(publicSlot), [
+    ['', zh['settings.models.none']],
+    [cloud.id, option('remote', '云端')],
+    [off.id, option('remote', '停用的')],
+    [host.id, option('host', '本机')],
+    [near.id, option('connector', '内网')],
+  ]);
+  assert.equal(publicSlot?.value, off.id);
+  assert.deepEqual(listed(privateSlot), [
+    ['', zh['settings.models.none']],
+    [host.id, option('host', '本机')],
+    [near.id, option('connector', '内网')],
+    [old.id, option('host', '撤下的')],
+  ]);
+  assert.equal(privateSlot?.value, old.id);
+  assert.equal(rows[3]?.querySelector('.muted')?.textContent, zh['settings.models.secret_none']);
+});
+
+test('the AI generation switch is one whole save with enabled turned; the answer is shown, saying nothing', async () => {
+  const read = settings([entry({ name: '甲' })], { enabled: false, revision: '3' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, enabled: true, revision: '4' })),
+  );
+  const container = await open();
+  await click(aiSwitch(container) ?? undefined);
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"3"', body: { ...sent(read), enabled: true } });
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'true');
+  assert.deepEqual(notices(), []);
+});
+
+test("choosing a slot's entry is one whole save of that slot, said as routing updated; none sends null", async () => {
+  const a = entry({ name: '甲' });
+  const b = entry({ name: '乙', location: 'host' });
+  const read = settings([a, b], { routing: { ...ROUTING, generation_public: a.id, generation_private: b.id } });
+  const moved = { ...read, routing: { ...read.routing, generation_public: b.id }, revision: '2' };
+  const none = { ...moved, routing: { ...moved.routing, generation_private: null }, revision: '3' };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, moved)),
+    keep(sends, () => json(200, none)),
+  );
+  const container = await open();
+  await choose(slots(container)[0], b.id);
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"1"', body: { ...sent(read), routing: moved.routing } });
+  assert.equal(slots(container)[0]?.value, b.id);
+  assert.deepEqual(notices(), [zh['settings.models.routed']]);
+  await choose(slots(container)[1], '');
+  assert.deepEqual(saved(sends[1]), { ifMatch: '"2"', body: { ...sent(moved), routing: none.routing } });
+  assert.equal(slots(container)[1]?.value, '');
+});
+
+test('while a save is on its way the AI switch and the slots wait too', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(slots(container).length, 2);
+  assert.ok([aiSwitch(container), ...slots(container)].every((each) => each?.disabled));
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.ok([aiSwitch(container), ...slots(container)].every((each) => each && !each.disabled));
+});
+
+test('a retired entry still on holds the AI switch and the slots back, by name, and sends nothing', async () => {
+  const a = entry({ name: '甲' });
+  const asked = server(() => json(200, settings([a, entry({ name: '撤下的', location: 'host', retired: true })])));
+  const container = await open();
+  await click(aiSwitch(container) ?? undefined);
+  await choose(slots(container)[0], a.id);
+  assert.deepEqual(asked, [GET]);
+  const said = zh['settings.models.retired_first'].replace('{name}', '撤下的');
+  assert.deepEqual(notices(), [said, said]);
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'true');
+  assert.equal(slots(container)[0]?.value, '', 'the slot shows what is saved');
+});
+
+test('a slot naming a retired entry lists it while it does; moved off it, the entry is no longer an option', async () => {
+  const a = entry({ name: '甲', location: 'host' });
+  const old = entry({ name: '旧', location: 'host', model_name: 'old', retired: true, enabled: false });
+  const read = settings([a, old], { routing: { ...ROUTING, generation_private: old.id } });
+  server(
+    () => json(200, read),
+    () => json(200, { ...read, routing: { ...read.routing, generation_private: a.id }, revision: '2' }),
+  );
+  const container = await open();
+  const names = () => [...(slots(container)[1]?.options ?? [])].map((each) => each.textContent);
+  assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲'), option('host', '旧')]);
+  await choose(slots(container)[1], a.id);
+  assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲')]);
+});
