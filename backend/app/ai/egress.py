@@ -111,7 +111,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
@@ -722,6 +722,27 @@ def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
     conn.execute(text(MARK_UNREADABLE), {"ws": call.workspace_id, "id": call.provider_config_id, "seen": seen})
 
 
+def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> None:
+    """The attempt's lease, on the database's time now, in a statement of its own: `lease_lost` when gone."""
+    _bound(conn, end)
+    held = {"ws": call.workspace_id, "job": probe.job_id, "token": probe.lease_token}
+    if conn.execute(text(PROBE_LEASE), held).scalar_one_or_none() is not True:
+        raise outbound.Refused("lease_lost")
+
+
+def _job_held(conn: Connection, call: Call, probe: Probe, end: float) -> Any:
+    """The last hop of a probe's attempt takes its job's row FOR SHARE, then decides at once on the lease (`lease_lost`)
+    and on a run of the job with a definite result (`_ProbeDecided`), before any other lock is waited for (R1-03).
+    Returns what the job's runs hold (PROBE_RUNS): nothing settles them while the row is held."""
+    _bound(conn, end)
+    conn.execute(text(PROBE_JOB_FOR_SHARE), {"ws": call.workspace_id, "job": probe.job_id})
+    _lease_held(conn, call, probe, end)
+    try:
+        return _probe_runs(conn, call, probe, end)
+    except ProbeSettled as found:
+        raise _ProbeDecided(found) from None
+
+
 def _decided_again(
     engine: Engine, call: Call, run: _Prepared, master: bytes | None
 ) -> Callable[[float], AbstractContextManager[dict[str, str]]]:
@@ -729,11 +750,12 @@ def _decided_again(
     which stay locked while the request is written. It gives the headers to send with: the entry's key, if any.
 
     A probe's attempt also holds its job's row (FOR SHARE, after the settings row) and checks, on the database's time
-    and the values the lock returns, before anything else: the lease is still this attempt's (else `lease_lost`); no
-    other run of the job has a definite result (else not sent, and the attempt ends by that run, `_ProbeDecided`); the
-    entry is still the version confirmed (else `provider_changed`, before any other refusal, `price_unknown` included);
-    and, for a remote entry, the job's runs as they stand, this one at its ceiling, still fit what the user allowed
-    (else `max_cost_exhausted`). ADR-036 point 6, "写出之前再核对一次"."""
+    and the values the lock returns, each as soon as it can and before anything else: the lease is still this
+    attempt's (else `lease_lost`); no other run of the job has a definite result (else not sent, and the attempt ends
+    by that run, `_ProbeDecided`); the entry is still the version confirmed (else `provider_changed`, before any other
+    refusal, `price_unknown` included); for a remote entry, the job's runs as they stand, this one at its ceiling,
+    still fit what the user allowed (else `max_cost_exhausted`); and, after every other lock was had, the lease once
+    more. ADR-036 point 6, "写出之前再核对一次"."""
     target = run.target
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
@@ -750,19 +772,14 @@ def _decided_again(
                 if generation:
                     _bound(conn, end)
                     settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
-                runs = settled = None  # a probe's: what its job's runs hold, or the definite result one of them has
-                if probe is not None:
-                    job = {"ws": call.workspace_id, "job": probe.job_id, "token": probe.lease_token}
-                    _bound(conn, end)
-                    conn.execute(text(PROBE_JOB_FOR_SHARE), job)
-                    _bound(conn, end)
-                    if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is True:
-                        try:
-                            runs = _probe_runs(conn, call, probe, end)
-                        except ProbeSettled as found:
-                            settled = found
+                runs = None if probe is None else _job_held(conn, call, probe, end)
                 _bound(conn, end)
                 entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                if probe is not None:  # another version decides at once, before any other lock is waited for (R1-03)
+                    if entry is None:
+                        raise outbound.Refused("entry_not_found")
+                    if fingerprint.version(dict(entry._mapping)) != probe.version:
+                        raise outbound.Refused("provider_changed")
                 if generation and remote:
                     _bound(conn, end)
                     allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
@@ -780,20 +797,16 @@ def _decided_again(
                         day = conn.execute(text(TODAY), today).one()
                     else:
                         day = conn.execute(text(RUN_TODAY), {"ws": call.workspace_id, "run": run.run_id}).one()
+                if probe is not None:  # and once more after every wait above: time went on meanwhile (R1-01)
+                    _lease_held(conn, call, probe, end)
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
                 if not _timed_out(exc):
                     raise
                 raise outbound.Refused("timed_out") from None
-            if settled is not None:
-                raise _ProbeDecided(settled)
-            if probe is not None and runs is None:
-                reason: str | None = "lease_lost"
-            elif entry is None:
-                reason = "entry_not_found"
-            elif probe is not None and fingerprint.version(dict(entry._mapping)) != probe.version:
-                reason = "provider_changed"
+            if entry is None:
+                reason: str | None = "entry_not_found"
             elif _target(entry) != target:
                 reason = "entry_changed"
             else:
@@ -940,6 +953,34 @@ def _fake_hop(
     return reply
 
 
+def _refused(engine: Engine, call: Call, run: _Prepared, refusal: outbound.Refused) -> NoReturn:
+    """Records a run its last hop refused, nothing written, and ends the call: Blocked, or ProbeSettled when the
+    refusal is that a run of the probe's job has a definite result."""
+    unreadable = refusal if isinstance(refusal, _KeyUnreadable) else None
+    ended = _finish(engine, call, run, "failed", {"error": refusal.reason}, _unread(run, written=False), unreadable)
+    if isinstance(refusal, _ProbeDecided):
+        raise refusal.settled from None
+    raise Blocked(refusal.reason, ended) from None
+
+
+# Seconds the last decision's checks may take when made for a probe's attempt that ended before reaching them.
+CHECKED_AFTER_ALL = 5.0
+
+
+def _decided_after_all(
+    deciding: Callable[[float], AbstractContextManager[dict[str, str]]],
+) -> outbound.Refused | None:
+    """A probe's attempt that ended before its last decision, refused or not connected with nothing written (an
+    address not allowed, say): that decision's checks, made now, come first in how its run is recorded, as they
+    would have had it got that far (ADR-036 point 6: another version than the one confirmed is `provider_changed`
+    whichever step saw it; 4c-1 R1-02). None when they pass, or cannot be made in time: the refusal stands."""
+    try:
+        with deciding(time.monotonic() + CHECKED_AFTER_ALL):
+            return None
+    except outbound.Refused as found:
+        return None if found.reason == "timed_out" else found
+
+
 def send(
     engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None,
     trust: Path | None = None,
@@ -966,19 +1007,26 @@ def send(
     run = _prepare(engine, call, end, fake)
     target = run.target
     deciding = _decided_again(engine, call, run, config.master_key)
+    decided: list[bool] = []  # whether the last decision was entered
+
+    def sending(until: float) -> AbstractContextManager[dict[str, str]]:
+        decided.append(True)
+        return deciding(until)
+
     try:
         if target.provider_type == FAKE:
-            reply = _fake_hop(config, fake, call, run, end, deciding)
+            reply = _fake_hop(config, fake, call, run, end, sending)
         else:
             path = adapter.PATHS[target.role]
-            reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, trust=trust)
+            reply = outbound.post_json(config, target, path, run.body, end=end, sending=sending, trust=trust)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        unreadable = exc if isinstance(exc, _KeyUnreadable) else None
-        ended = _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
-        if isinstance(exc, _ProbeDecided):
-            raise exc.settled from None
-        raise Blocked(exc.reason, ended) from None
+        found = None if decided or call.probe is None else _decided_after_all(deciding)
+        _refused(engine, call, run, found or exc)
     except outbound.Unavailable as exc:
+        if not exc.sent and not decided and call.probe is not None:  # not connected: nothing was written
+            found = _decided_after_all(deciding)
+            if found is not None:
+                _refused(engine, call, run, found)
         unread = _unread(run, written=exc.sent)  # no usable reply
         if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
             ended = _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)

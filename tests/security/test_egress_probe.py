@@ -1021,7 +1021,10 @@ def test_settling_a_run_of_the_job_waits_for_its_row_after_the_settings_row(
                         seen.append("never waited")
                         return
                     time.sleep(0.02)
-                state = watcher.execute("SELECT state FROM ai_runs WHERE job_id = %s", (job.id,)).fetchone()
+                # not written yet: its row is free to lock (an update made before the wait would hold it, R1-04)
+                state = watcher.execute(
+                    "SELECT state FROM ai_runs WHERE job_id = %s FOR NO KEY UPDATE NOWAIT", (job.id,)
+                ).fetchone()
                 seen.append(state)
                 try:
                     watcher.execute(
@@ -1045,3 +1048,100 @@ def test_settling_a_run_of_the_job_waits_for_its_row_after_the_settings_row(
         watching.join(10)
     assert seen == [("running",), "settings held"]
     assert job_runs(live_db, job) == [("succeeded", CEILING, {"status": 200, "probe_outcome": "ok"})]
+
+
+def waited_for(watcher: psycopg.Connection[Any], holder: psycopg.Connection[Any], table: str) -> bool:
+    """Whether, within 10 seconds, a session waits for a lock `holder` has, in a statement reading `table`."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        waiting = watcher.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
+            " AND wait_event_type = 'Lock' AND position(%s in query) > 0",
+            (holder.info.backend_pid, f"FROM {table}"),
+        ).fetchone()
+        if waiting and waiting[0] > 0:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_a_lease_that_runs_out_while_the_last_hop_waits_is_checked_again(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-01 (4c-1): the last hop holds the job's row, its lease checked, and waits for the workspace's row (a writer
+    of members' preferences holds it); the lease runs out meanwhile on the database's clock (moved a minute past it).
+    Once the row is let go, the lease is checked again before anything is written: `lease_lost`, nothing sent, the
+    run settled at 0."""
+    account, entry, job = remote
+    fake, outcome = Fake(), []
+    with live_db.admin() as holder, live_db.admin() as watcher:
+
+        def hold() -> None:
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+
+        between(monkeypatch, hold)
+
+        def trying() -> None:
+            try:
+                send(later, live_config, attempt(account, entry, job), fake=fake)
+                outcome.append("sent")
+            except Blocked as exc:
+                outcome.append(exc.reason)
+
+        racing = threading.Thread(target=trying)
+        racing.start()
+        try:
+            assert waited_for(watcher, holder, "workspaces"), "the last hop did not wait for the workspace's row"
+            watcher.execute(  # the clock, a minute past the lease
+                "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
+                " FROM jobs WHERE id = %s",
+                (job.id,),
+            )
+        finally:
+            holder.execute("COMMIT")
+        racing.join(10)
+    assert outcome == ["lease_lost"] and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+@pytest.mark.parametrize(
+    ("found", "raised", "recorded"),
+    [
+        ("a definite result", "probe_ok", "probe_settled"),
+        ("another version", "provider_changed", "provider_changed"),
+        ("the lease gone", "lease_lost", "lease_lost"),
+    ],
+)
+def test_what_decides_the_last_hop_at_once_waits_for_no_other_lock(
+    found: str, raised: str, recorded: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: Remote, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-03 (4c-1): with the workspace's row held past the call's deadline (3 seconds), the last hop still ends as
+    what it finds first says: a run of the job that ended ok (ProbeSettled), another version (`provider_changed`) or
+    the lease gone (`lease_lost`), never `timed_out` waiting for a lock that could not change it."""
+    account, entry, job = remote
+    change = {
+        "a definite result": lambda: earlier_run(
+            live_db, account, entry, job, "succeeded", result={"probe_outcome": "ok", "status": 200}
+        ),
+        "another version": admin(live_db, "UPDATE provider_configs SET model_name = 'other' WHERE id = %s", entry),
+        "the lease gone": admin(live_db, "UPDATE jobs SET lease_token = gen_random_uuid() WHERE id = %s", job.id),
+    }[found]
+    fake = Fake()
+    with live_db.admin() as holder:
+
+        def hold() -> None:
+            change()
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM workspaces WHERE id = %s FOR NO KEY UPDATE", (account.workspace_id,))
+
+        between(monkeypatch, hold)
+        try:
+            with pytest.raises(Blocked) as ended:
+                send(engine, live_config, attempt(account, entry, job, timeout=3.0), fake=fake, timeout=3.0)
+        finally:
+            holder.execute("COMMIT")
+    assert ended.value.reason == raised and fake.calls == []
+    assert job_runs(live_db, job)[0][2]["error"] == recorded

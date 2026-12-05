@@ -872,3 +872,41 @@ def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
     fake = Fake()
     run_once(engine, live_config, account, fake)
     assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("url", "unchanged"),
+    [
+        ("http://127.0.0.2:9/v1", ("failed", 1, "address_not_allowed")),  # outside host_networks: refused
+        ("http://127.0.0.1:9/v1", ("retry_wait", 1, "connection_failed")),  # allowed, nothing listening: retried
+    ],
+    ids=["an address not allowed", "nothing listening"],
+)
+def test_another_version_seen_by_a_last_hop_that_wrote_nothing_ends_the_job_provider_changed(
+    url: str, unchanged: tuple[str, int, str], engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02 (4c-1): the entry is given another model after the attempt's reservation, and its last hop ends before
+    its last decision, nothing written: refused (`address_not_allowed`) or not connected (`connection_failed`). The
+    decision's checks are made all the same and come first: the job ends `provider_changed`, `none`, not retried
+    (ADR-036 point 6: another version than the one confirmed, whichever step saw it). With the entry unchanged, the
+    same attempt ends as `unchanged`."""
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == unchanged
+
+    again = queued(engine, live_db, account, provider, cents=0)  # the first, if retried, is not due yet
+
+    def another_model() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+
+    between(monkeypatch, another_model)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, again) == ("failed", 1, "provider_changed")
+    assert outcomes(live_db, again) == [("failed", "none")]
