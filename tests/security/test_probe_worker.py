@@ -859,18 +859,20 @@ def test_a_role_found_unsafe_by_the_last_decision_stops_the_worker(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """A probe's last decision finds the database role unsafe, before anything is written, and recording the run would
-    raise the database's error. The worker's fatal flag is set (its cycle stops on it): the egress wrote nothing more
-    and let the error go on as it is. The job stays running, its run as reserved, to the job's lease."""
+    """A probe's last decision, on a new connection, finds the database role unsafe, before anything is written, and
+    recording the run would raise the database's error. The worker's fatal flag is set (its cycle stops on it): the
+    egress wrote nothing more and let the error go on as it is. The job stays running, its run as reserved, to the
+    job's lease; the fake was not reached."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
-    recorded = unsafe_last_decision(monkeypatch)
+    found, fake = RuntimeRoleError("found by a new connection"), Fake()
+    recorded = unsafe_last_decision(monkeypatch, engine, found, recording_fails=True)
     try:
-        run_once(engine, live_config, account, Fake())
+        run_once(engine, live_config, account, fake)
         assert worker._Fatal.found.is_set()
     finally:
         worker._Fatal.found.clear()
-    assert recorded == [] and job_row(live_db, job_id) == ("running", 1, None)
+    assert recorded == [] and fake.calls == [] and job_row(live_db, job_id) == ("running", 1, None)
     assert outcomes(live_db, job_id) == [("running", "none")]  # as reserved: not settled
 
 

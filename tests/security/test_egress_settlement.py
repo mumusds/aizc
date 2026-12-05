@@ -18,7 +18,7 @@ from typing import Any
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlalchemy.exc import OperationalError
 from test_ai_policy import add_resource
 from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
@@ -915,40 +915,63 @@ def test_a_reply_that_cannot_be_read_leaves_the_run_unknown_not_running(
     assert runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})
 
 
-def unsafe_last_decision(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The last decision's connection finds the database role unsafe (RuntimeRoleError, as a new pooled connection
-    raises it), before anything is written; and recording a run raises the database's error. Returns the states the
-    egress was asked to record runs as."""
-    deciding_again, recorded = egress._decided_again, []
+def unsafe_last_decision(
+    monkeypatch: pytest.MonkeyPatch, engine: Engine, found: BaseException, *, recording_fails: bool
+) -> list[str]:
+    """The last decision's connection, a new one (the pool emptied once the run was reserved), is refused by a connect
+    hook with `found`, as app.db's hook refuses a role that could bypass row-level security (RuntimeRoleError): that
+    one connection only, made by the thread deciding. Recording a run raises the database's error when
+    `recording_fails`. Returns the states the egress was asked to record runs as."""
+    armed: list[int] = []  # the thread whose next new connection is refused
 
-    def unsafe(*args: Any) -> Any:
-        _, ready = deciding_again(*args)
+    def refuse(dbapi_connection: Any, record: Any) -> None:
+        if armed and armed[0] == threading.get_ident():
+            armed.clear()
+            dbapi_connection.close()  # as app.db's hook does: SQLAlchemy does not close it
+            raise found
 
-        def deciding(end: float) -> Any:
-            raise RuntimeRoleError("found by a new connection of the last decision")
+    event.listen(engine, "connect", refuse)
+    deciding_again, finishing, recorded = egress._decided_again, egress._finish, []
 
-        return deciding, ready
+    def at_the_decision(*args: Any) -> Any:
+        deciding, ready = deciding_again(*args)
+
+        def emptied_first(end: float) -> Any:
+            engine.pool.dispose()  # so the decision's connection is a new one
+            armed.append(threading.get_ident())
+            return deciding(end)
+
+        return emptied_first, ready
 
     def finish(*args: Any, **kwargs: Any) -> Any:
         recorded.append(args[3])
-        raise OperationalError("COMMIT", None, Exception("the connection closed"))
+        if recording_fails:
+            raise OperationalError("COMMIT", None, Exception("the connection closed"))
+        return finishing(*args, **kwargs)
 
-    monkeypatch.setattr(egress, "_decided_again", unsafe)
+    monkeypatch.setattr(egress, "_decided_again", at_the_decision)
     monkeypatch.setattr(egress, "_finish", finish)
     return recorded
 
 
+@pytest.mark.parametrize("unsafe", [True, False], ids=["role unsafe", "another error"])
 def test_a_role_found_unsafe_by_the_last_decision_goes_on_as_it_is_and_nothing_more_is_written(
-    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+    unsafe: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """A connection of the last decision finds the database role unsafe, before anything is written. Nothing more is
-    written with that role: the run is left as reserved, and the error goes on as it is, for the worker to stop on it,
-    not the database's error that recording the run would raise in its place (4b-2 closing check's follow-up)."""
+    """The last decision's new connection finds the database role unsafe, before anything is written, and recording
+    the run would raise the database's error. Nothing more is written with that role: the run is left as reserved,
+    and the same error goes on, for the worker to stop on it, not the one recording would raise in its place (4b-2
+    closing check's follow-up). Control: another error there is recorded as before, the run unknown, interrupted."""
     account = make_account()
     settings(live_db, account)
     entry = add_entry(live_db, account, "remote", "", prices=PRICES)
-    recorded = unsafe_last_decision(monkeypatch)
-    with pytest.raises(RuntimeRoleError):
-        send(engine, live_config, made(account, entry), fake=Fake())
-    assert recorded == [] and settled(live_db, account) == ("running", None, None, None)
+    found = RuntimeRoleError("found by a new connection") if unsafe else RuntimeError("the connection broke")
+    recorded, fake = unsafe_last_decision(monkeypatch, engine, found, recording_fails=unsafe), Fake()
+    with pytest.raises(type(found)) as raised:
+        send(engine, live_config, made(account, entry), fake=fake)
+    assert raised.value is found and fake.calls == []
+    if unsafe:
+        assert recorded == [] and settled(live_db, account) == ("running", None, None, None)
+    else:
+        assert recorded == ["unknown"] and runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})
