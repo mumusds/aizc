@@ -514,6 +514,25 @@ def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
         plain.state.engine.dispose()
 
 
+def test_a_key_for_a_fake_entry_is_refused_at_its_address_before_the_missing_secret_key(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """4c-3b R3-02: a remote fake entry has no https address, whatever address it is sent with, so a key for it is a
+    422 at base_url that comes before the 503 of an instance without a secret_key, as the key's other 422s do; a key
+    for an ordinary remote entry there is the 503."""
+    app = create_app(live_config, fake=Fake())  # no secret_key
+    try:
+        page, csrf = signed_in(app, make_account())
+        for address in ("https://llm.example.com/v1", ""):
+            keyed = FAKE_REMOTE | {"base_url": address, "api_key": "sk-synthetic"}
+            assert refused(put(page, csrf, settings([keyed])), contract) == ["body.providers.0.base_url"]
+        response = put(page, csrf, settings([REMOTE | {"api_key": "sk-synthetic"}]))
+        assert response.status_code == 503, response.text
+        assert contract.check("setAISettings", response)["error"]["code"] == "encryption_unavailable"
+    finally:
+        app.state.engine.dispose()
+
+
 def test_a_remote_entry_whose_address_get_cannot_show_may_become_a_fake_with_none(
     live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:

@@ -91,7 +91,7 @@ from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import address_taken
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import plain_http_url, shown_url
+from app.config import shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -430,24 +430,27 @@ def _check_entries(
         # because the settings no longer take its address (`stale`) can only be sent back as it is, api_key null
         # (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not refused, so it never stops a
         # save (R2-02).
-        if _key_kept(item, stored) and not _https(item.base_url) and item.id not in stale:
+        if _key_kept(item, stored) and not _https(item) and item.id not in stale:
             problems.append(f"{at}.base_url")
     return list(dict.fromkeys(problems)), stale  # a field once, if two rules refuse it
 
 
 def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
     """The fields a non-empty key refuses, whatever stored entry the item is taken for: only a remote entry takes a
-    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take and
-    whose scheme is https, so not another scheme (R4-01) nor a string that only looks like one (R5-01). The rest of
-    the check refuses such an address too, whatever entry the item is taken for."""
+    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take for
+    a remote entry of its adapter (none for a fake, 4c-3b R3-02) and whose scheme is https, so not another scheme
+    (R4-01) nor a string that only looks like one (R5-01). The rest of the check refuses such an address too, whatever
+    entry the item is taken for."""
     if not item.api_key:
         return []
     fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
-    return [*fields, "base_url"] if item.location == "remote" and not _https(item.base_url) else fields
+    return [*fields, "base_url"] if item.location == "remote" and not _https(item) else fields
 
 
-def _https(address: str) -> bool:
-    return plain_http_url(address) and urlsplit(address).scheme == "https"
+def _https(item: schemas.AIProviderWrite) -> bool:
+    """Whether the item's address is an https one a remote entry of its adapter may have (a remote fake has none)."""
+    address = item.base_url
+    return address_taken("remote", item.provider_type, address) and urlsplit(address).scheme == "https"
 
 
 def _refuse_model_changes_of_referenced(

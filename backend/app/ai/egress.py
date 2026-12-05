@@ -573,7 +573,7 @@ def _decide_and_record(
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
         taken = address_taken(entry.location, entry.provider_type, entry.base_url)  # else bad_url (4c-3b R2-04)
-        if reason is None and entry.keyed and _plain_http(entry.base_url) and taken:
+        if reason is None and entry.keyed and _insecure(entry) and taken:
             # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
             # refused by the last hop as bad_url, whatever else holds
             reason = "insecure_transport"
@@ -666,8 +666,12 @@ def _still_affordable(run: _Prepared, entry: Any, settings: Any, day: Any) -> st
     return None if day.today else "day_changed"
 
 
-def _plain_http(base_url: str) -> bool:
-    return base_url.split(":", 1)[0].lower() == "http"  # as setAISettings refuses a key there (422)
+def _insecure(entry: Any) -> bool:
+    """Whether a key may not go to the entry's address (ADR-036 point 1): an http one, as setAISettings refuses a key
+    there (422), or a remote entry's that is not https, such as a remote fake's, which has none (4c-3b R3-01)."""
+    address: str = entry.base_url
+    scheme = address.split(":", 1)[0].lower()
+    return scheme == "http" or (entry.location == "remote" and scheme != "https")
 
 
 class _ProbeDecided(outbound.Refused):
@@ -694,7 +698,7 @@ def _credentials(master: bytes | None, call: Call, entry: Any) -> dict[str, str]
     seen = None if entry.cipher_sha is None else bytes(entry.cipher_sha)
     if seen is None and not entry.has_mac:
         return {}
-    if _plain_http(entry.base_url):  # before decrypting
+    if _insecure(entry):  # before decrypting
         raise outbound.Refused("insecure_transport")
     if master is None or entry.secret_ciphertext is None:  # no secret_key; none stored, or too long to open
         raise _KeyUnreadable(seen)
