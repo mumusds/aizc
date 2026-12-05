@@ -1635,6 +1635,30 @@ test('a resend refused for its token is not sent again at once when the section 
   assert.deepEqual(asked, [PUT, GET, PUT, GET, PUT], 'then tried once');
 });
 
+test('once the try after the wait has started, the section opened again judges the save at once, as any opening', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(
+    () => json(200, read),
+    ...refusedForToken().slice(0, 4), // not known, sent again, refused for its token, read when the wait is over
+    () => json(502, {}), // the try after the wait: still not known
+    () => json(200, read), // read at once by the section opened again
+    () => json(200, { ...read, revision: '5' }), // sent again: made
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT, GET, PUT], 'the wait for the refused token is over');
+  assert.equal(pendingSave(), null);
+});
+
 test('a resend refused for its token waits no longer than the next wait when the clock was set back', async () => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
   const read = settings([entry({ name: '甲' })], { revision: '4' });
