@@ -32,7 +32,7 @@ from app.ai import egress, fingerprint, probe
 from app.ai.egress import Blocked, Call, ProbeSettled
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
-from app.db import create_db_engine, set_context
+from app.db import create_db_engine
 
 PRICED = {"input": 100, "output": 100}  # one attempt's ceiling: (4 + 16 + 1024) * 100 / 1e6 + 1 * 100 / 1e6 = 0.1045
 CEILING = Decimal("0.1045")
@@ -259,10 +259,15 @@ def test_an_attempt_whose_lease_is_gone_records_nothing(
 def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
 ) -> None:
-    """A transaction holding the job's row moves its lease to run out while the attempt waits for the row, and commits
-    once it has: the attempt sees the lease gone, by the time after its wait (its transaction began before)."""
+    """The lease runs out on its own while the attempt waits for the job's row, held and not changed (R3-02): the
+    attempt sees it gone, by the time after its wait (its transaction began before). The holder writes nothing, so
+    no check made in the locking statement is made again once the row is let go."""
     account, entry, job = remote
     outcome: list[str] = []
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE id = %s", (job.id,)
+        )
 
     def trying() -> None:
         try:
@@ -286,12 +291,13 @@ def test_the_lease_is_checked_after_waiting_for_the_job_s_row(
                 break
             assert time.monotonic() < deadline, "the attempt did not wait for the job's row"
             time.sleep(0.02)
-        holder.execute(
-            "UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '200 milliseconds' WHERE id = %s",
-            (job.id,),
-        )
-        time.sleep(0.4)
-        holder.execute("COMMIT")
+        live = watcher.execute("SELECT lease_expires_at > clock_timestamp() FROM jobs WHERE id = %s", (job.id,))
+        assert live.fetchone() == (True,), "the lease ran out before the attempt waited"
+        while watcher.execute(
+            "SELECT lease_expires_at > clock_timestamp() FROM jobs WHERE id = %s", (job.id,)
+        ).fetchone() == (True,):
+            time.sleep(0.05)
+        holder.execute("COMMIT")  # let go, unchanged
     racing.join(10)
     assert outcome == ["lease_lost"] and job_runs(live_db, job) == []
 
@@ -603,22 +609,17 @@ def test_a_stored_value_written_around_the_api_is_never_read_in_full(
     assert row.output_price_stored == "100"
 
 
-def test_a_job_s_runs_are_looked_up_by_time_not_through_the_workspace_s_history(
-    engine: Engine, remote: tuple[Account, uuid.UUID, jobs.Claimed]
-) -> None:
-    """Under the settings row's and the job row's locks, the job's runs are found by ai_runs_recent bounded by the
-    job's time (an hour's margin), not by every run the workspace ever had (R2-02)."""
-    account, _, job = remote
-    params = {"ws": account.workspace_id, "job": job.id, "most": egress.PROBE_MOST, "timeout": TIMEOUT, "grace": 60.0}
-    with engine.begin() as conn:
-        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
-        conn.execute(text("SET LOCAL enable_seqscan = off"))  # what the index allows, whatever the table's size
-        (plan,) = conn.execute(text("EXPLAIN (FORMAT JSON) " + egress.PROBE_RUNS), params).scalar_one()
-
-    def scans(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        yield node
-        for child in node.get("Plans", []):
-            yield from scans(child)
-
-    conditions = [n.get("Index Cond", "") for n in scans(plan["Plan"]) if n.get("Index Name") == "ai_runs_recent"]
-    assert conditions and all("created_at" in condition for condition in conditions)
+@pytest.mark.parametrize(("outcome", "reason"), [("ok", "probe_ok"), ("none", "max_cost_exhausted")])
+def test_a_run_dated_before_its_job_still_counts(
+    outcome: str, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """The database's clock set back after the job was queued: its run is dated two hours before the job, and is
+    the job's all the same (R3-01). An ok decides the job; a result not known still holds what it reserved."""
+    account, entry, job = remote
+    earlier_run(live_db, account, entry, job, "succeeded" if outcome == "ok" else "unknown", reserved="0.19",
+                result={"probe_outcome": outcome}, age=7200)  # fmt: skip
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == reason and fake.calls == []
