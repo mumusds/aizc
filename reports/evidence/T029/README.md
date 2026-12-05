@@ -98,6 +98,17 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - 入队：`ai_probe`，`max_attempts` 3，载荷是条目 id、确认的 version、`max_cost` 的美分、发起人，去重键 `ai_probe:<Idempotency-Key>`；任务队列的指纹字段增加 `hex64`。
 - `version`（getAISettings 与本接口共用）对价格取库里已存数字的精确金额（规范写法：`1.50` 与 `1.5` 相同；不经过双精度，也不按 Decimal 默认 28 位舍入），其他 JSON 值取文本。这改变了带价格条目的 version 值：升级前打开的确认框提交时要重新确认一次。
 
+## 第 4 片第 2 子片前一半做了什么
+
+出口对探测尝试的判定与记录（ADR-036 第 6 条“每次尝试发送之前的判定”）。审核记录 `reports/evidence/T029/review-4b.md`：5 轮后按收敛检查停审，收口复核之后的第 1 次复核通过（高、中级 6、3、2、2、3，收口 1，复核 0）。worker 的处理器在后一半（4b-2）；在那之前出口还没有调用方传 `Call.probe`，入队的探测仍一直排队。
+
+- 条目指纹移到 `backend/app/ai/fingerprint.py`，getAISettings、testAIProvider 与出口共用。存的价格与 `key_mac` 读进来都有上限：价格是 JSON 数字时先在数据库里去掉小数部分末尾的零，256 个字符以内照原样，更长的由数据库算 SHA-256，读出来是 `{"sha256": 摘要}`，与任何短值都不同（第 5 轮 R5-01）。合法条目的指纹不变。
+- 探测尝试（`Call.probe`：任务、租约令牌、确认的 version、`max_cost`、调用时限）在决定的事务里：先锁设置行（remote），再锁任务行（`FOR UPDATE`），另一条语句按数据库当前时间核对租约，不通过就 `lease_lost`，什么也不记；然后看这个任务已有运行的 `probe_outcome`，已有 `ok` 或 `failed` 就抛 `ProbeSettled`，什么也不发、不记（先于查条目：条目删掉以后运行还在）。
+- 条目被删或指纹不符记 `provider_changed`，盖过其他拒绝原因。
+- remote 尝试先核对授权余额（`max_cost` 减各次运行的 `COALESCE(actual_cost, reserved_cost)`，每笔至多算 2 美元，不会溢出），再核对当日预算。余额不够而同一任务有在途运行（`reserved` 或 `running`，在它自己的调用时限加 60 秒以内）时 `probe_waits`，什么也不记。host 条目不核对余额与预算。
+- 运行记下 `job_id`、自己的调用时限 `call_timeout` 与 `probe_outcome`：预留时 `none`，结束时按 ADR 分类（`ok`；`failed` 是 4xx、回复不合规、出口因条目或工作区的设置拒绝；其余 `none`，含 `bad_payload`、`provider_changed`）。以 `ok` 或 `failed` 结束的运行同一条 SQL 记下数据库时间 `checked_at`，供 4c 写回检查时间。
+- 这个任务的运行不论日期都读（数据库时钟回拨也不漏，第 3 轮 R3-01）。按任务定位运行的索引要改合同，见 ADR-041（PR #70，人合并）；合并之前探测的判定按工作区扫描运行，只影响探测本身与它持设置行的时间。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -110,8 +121,9 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 - 出口最后一跳解密以后，除了比对 `key_mac`，还要检查解出的密钥非空且合规（`keys.well_formed`），否则按 `key_unreadable` 处理、零次发出（第 3 片第 1 小片第 2 轮审核的跟进意见，在第 3 小片做）。
 - `plain_http_url` 收下路径里带反斜杠的 https 地址，最后一跳的 `_url` 却以 `bad_url` 拒绝它：使用者能保存，调用时才发现不可用。留给以后统一地址校验时处理（第 3 片第 2 小片第 6 轮与收口复核的跟进意见）。
 - 文档矛盾，待人确认：ADR-036 第 1 条“保存时，带密钥（新填的或已存的）而地址是 `http://` 的 remote 条目返回 422”，与第 2 条“ADR-030 第 2 条‘原样带上撤下的条目’要求 `api_key` 为 null 或不写，这一点不变”，对“带密钥、`http://`、地址已不被接受”的已有数据合起来无解。第 2 小片按第 10 条“所以关掉外发的保存不会被它挡住”的用意，豁免原样带上、地址已不被接受的条目，见 `review-3b.md` 第 2 轮 R2-02。下一次改 ADR-036（例如 T029 的界面 ADR）时写明。
-- 设置接口（第 2 小片）的 `READ_SETTINGS` 与 `_stored_entries` 仍把 `key_mac` 整段读进 API 进程，没有出口那样的长度上限；`key_mac` 为 JSON null 时，设置接口按 `->>` 读成没有。在设置接口下次改动时统一（第 3 小片第 3 轮与第 5 轮审核的跟进意见）。
+- 设置接口（第 2 小片）的 `READ_SETTINGS` 与 `_stored_entries` 仍把 `key_mac` 整段读进 API 进程，没有出口那样的长度上限；getAISettings 展示的价格（`input_price`、`output_price`）也整段读，只有算指纹用的字段有上限（`fingerprint.stored`）。`key_mac` 为 JSON null 时，设置接口按 `->>` 读成没有。在设置接口下次改动时统一（第 3 小片第 3 轮与第 5 轮、第 4 片 4b-1 收口复核的跟进意见）。
 - 收藏链接的 `links.openable` 把 `urlsplit` 转成小写的主机名交给 UTS #46，大写 Σ 被 `str.lower` 变成词尾 ς（第 3 小片第 4 轮审核的跟进意见）：已由 T001 的跟进修复改为取写下时的主机名（#68，`reports/evidence/T001/review-sigma.md`）。
 - getAISettings 遇到绕过设置接口写入的非数字价格（或超出四位小数、超出上限的价格）时，响应校验失败，整个工作区的 AI 设置读不出来（`AIProvider.input_price` 是 StrictFloat）。这是已有的行为，可另行处理这类存量数据（第 4 片第 1 小片第 4 轮审核的跟进意见）。
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
+- ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
