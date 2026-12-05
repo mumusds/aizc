@@ -13,8 +13,9 @@ import { Field } from './ui/Field.tsx';
  * opened) are those of this confirmation, and pressing Test while its answer is awaited sends nothing more. An amount
  * too small for one attempt (422 body.max_cost) ends the confirmation: the amount can be raised, and is confirmed anew
  * with a new key. No answer that says whether it was queued keeps the dialog, the amount still locked: Test sends the
- * same request again, with the same key (the server gives back the job that key queued, if any). Any other answer is
- * the page's (`onEnd`), the dialog closed by it.
+ * same request again, with the same key (the server gives back the job that key queued, if any); sent again, a 401,
+ * 403 or 429 says no more. Any other answer is the page's (`onEnd`): the dialog sends nothing more, and is closed by it,
+ * or (the entry changed) shown anew for the entry as it is now.
  */
 export function ProbeDialog({
   entry,
@@ -27,7 +28,7 @@ export function ProbeDialog({
   entry: Provider;
   prices: string;
   said: MessageKey | null; // why it was opened again, if it was
-  ask: (maxCost: number, key: string) => Promise<Outcome | null>; // null: the page was left meanwhile
+  ask: (maxCost: number, key: string, again: boolean) => Promise<Outcome | null>; // null: the page was left meanwhile
   onEnd: (outcome: Outcome) => void;
   onClose: () => void;
 }) {
@@ -39,6 +40,8 @@ export function ProbeDialog({
   const [note, setNote] = useState(said);
   const sent = useRef<{ maxCost: number; key: string } | null>(null); // this confirmation's request
   const waiting = useRef(false); // its answer is awaited
+  const unsure = useRef(false); // no answer said whether it was queued: it is sent again as it was
+  const over = useRef(false); // an answer was handed to the page: nothing more is sent from this dialog
   const shown = useRef(true); // the dialog is open: an answer that comes once it was closed is not its
   useEffect(() => {
     shown.current = true;
@@ -57,7 +60,7 @@ export function ProbeDialog({
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (waiting.current) return; // the same request's answer is awaited: nothing more is sent
+    if (waiting.current || over.current) return; // the same request's answer is awaited: nothing more is sent
     if (sent.current === null) {
       const maxCost = amount(entered);
       if (maxCost === undefined) return refuse('bad');
@@ -68,17 +71,23 @@ export function ProbeDialog({
     const request = sent.current;
     waiting.current = true;
     setProblem(null);
-    void ask(request.maxCost, request.key).then((outcome) => {
+    void ask(request.maxCost, request.key, unsure.current).then((outcome) => {
       waiting.current = false;
       if (outcome === null || !shown.current) return;
       if (outcome === 'short') {
         // A sure answer: this confirmation is over, and its key is not used again.
         sent.current = null;
+        unsure.current = false;
         setLocked(false);
         setNote(null);
         refuse('short');
-      } else if (outcome === 'unknown') setNote('settings.models.probe.unknown');
-      else onEnd(outcome);
+      } else if (outcome === 'unknown') {
+        unsure.current = true;
+        setNote('settings.models.probe.unknown');
+      } else {
+        over.current = true;
+        onEnd(outcome);
+      }
     });
   };
   return (

@@ -109,7 +109,9 @@ export function Models() {
   // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
   const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
   // The cloud model being tested, and why its dialog was opened again (it changed), if it was.
-  const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null } | null>(null);
+  // Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it starts over.
+  const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null; at: number } | null>(null);
+  const probes = useRef(0); // the number of the last one shown
   const testing = useRef(new Set<string>()); // the entries whose test without a dialog is on its way
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
@@ -639,7 +641,7 @@ export function Models() {
    * One testAIProvider (ADR-042 point 5), given up when the section closes or the page is left. Its answer, once the
    * page was left, says nothing (null): what became of it shows when the settings are read again.
    */
-  const ask = (entry: Provider, maxCost: number, key: string): Promise<Outcome | null> => {
+  const ask = (entry: Provider, maxCost: number, key: string, again = false): Promise<Outcome | null> => {
     const showing = page.current;
     return waited(
       (signal) =>
@@ -651,8 +653,38 @@ export function Models() {
         }),
       AbortSignal.any([opened.current.signal, left.current.signal]),
     )
-      .then(() => 'queued' as const, outcomeOf)
+      .then(
+        () => 'queued' as const,
+        (failure: unknown) => outcomeOf(failure, again),
+      )
       .then((outcome) => (showing === page.current && !closed() ? outcome : null));
+  };
+  /**
+   * A cloud model changed since its dialog was shown (409): the settings are read again, the dialog waiting, sending
+   * nothing. It then shows the entry as it is now, to be confirmed anew (with a new key), unless that cannot be tested
+   * (or the reading failed): it then goes, and says so. Closed meanwhile, it is not opened again.
+   */
+  const changed = (entry: Provider) => {
+    const end = closes(() => setProbing((current) => (current?.entry === entry ? null : current)));
+    read(
+      (answer) => {
+        show(answer);
+        const now = answer.providers.find((each) => each.id === entry.id);
+        if (now?.location === 'remote' && untestable(now, answer.enabled) === null) {
+          const at = ++probes.current;
+          setProbing((current) =>
+            current?.entry === entry ? { entry: now, said: 'settings.models.probe.changed', at } : current,
+          );
+        } else {
+          end();
+          notify('settings.models.probe.changed', 'danger');
+        }
+      },
+      () => {
+        end();
+        notify('auth.unavailable', 'warn');
+      },
+    );
   };
   // A test's answer, but a cloud model's dialog keeps those it acts on itself (too small an amount, no answer).
   const tested = (entry: Provider, outcome: Outcome) => {
@@ -660,16 +692,11 @@ export function Models() {
     else if (outcome === 'gone' || outcome === 'refused') {
       read();
       notify('settings.models.probe.refused', 'danger');
-    } else if (outcome === 'changed')
-      // Confirmed again: a cloud model's dialog opens again with the entry as it is now, if it can still be tested.
-      read((answer) => {
-        show(answer);
-        const now = answer.providers.find((each) => each.id === entry.id);
-        if (now?.location === 'remote' && untestable(now, answer.enabled) === null)
-          setProbing({ entry: now, said: 'settings.models.probe.changed' });
-        else notify('settings.models.probe.changed', 'danger');
-      });
-    else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
+    } else if (outcome === 'changed') {
+      // A model the instance runs has no dialog: the settings are read again, and it is tested when pressed again.
+      read();
+      notify('settings.models.probe.changed', 'danger');
+    } else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
     else if (outcome === 'short') notify('settings.models.probe.short', 'danger');
     else if (outcome === 'unknown') notify('settings.models.probe.lost', 'danger');
   };
@@ -678,7 +705,7 @@ export function Models() {
   const test = (button: HTMLElement, entry: Provider) => {
     if (entry.location === 'remote') {
       opener.current = button;
-      setProbing({ entry, said: null });
+      setProbing({ entry, said: null, at: ++probes.current });
       return;
     }
     if (testing.current.has(entry.id)) return;
@@ -930,12 +957,13 @@ export function Models() {
       {form?.kind === 'host' && <HostDialog left={free} onClose={closes(() => setForm(null))} onSave={addHost} />}
       {probing !== null && (
         <ProbeDialog
-          key={`${probing.entry.id} ${probing.entry.version}`}
+          key={probing.at}
           entry={probing.entry}
           prices={prices(probing.entry)}
           said={probing.said}
-          ask={(maxCost, key) => ask(probing.entry, maxCost, key)}
+          ask={(maxCost, key, again) => ask(probing.entry, maxCost, key, again)}
           onEnd={(outcome) => {
+            if (outcome === 'changed') return changed(probing.entry);
             closes(() => setProbing(null))();
             tested(probing.entry, outcome);
           }}

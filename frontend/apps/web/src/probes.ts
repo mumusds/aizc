@@ -50,14 +50,16 @@ export function newKey(): string {
 }
 
 /**
- * What a testAIProvider answer says (ADR-042 point 5). `queued`: a 202, its receipt come whole or not. The contract's
+ * What a testAIProvider answer says (ADR-042 point 5); `again`, of a request sent again after no answer said whether
+ * it was queued. `queued`: a 202, its receipt come whole or not. The contract's
  * 4xx are sure: `gone` (404, the entry deleted), `refused` (422 body.provider_id: it cannot be tested now), `short` (422
  * body.max_cost), `changed` (409 provider_changed: confirmed again), `not_sent` (403, 429, another 401, 409 or 422: this
  * one was not handled); `ended`, the session ended (401). Anything else (no answer, a 503, another yes, a status the
- * contract does not list) says nothing of whether the probe was queued: `unknown`.
+ * contract does not list) says nothing of whether the probe was queued: `unknown`. Sent again, a 401, 403 or 429 is
+ * `unknown` too: only the one sent again was not handled, and the first may still be on its way.
  */
 export type Outcome = 'queued' | 'gone' | 'refused' | 'short' | 'changed' | 'not_sent' | 'ended' | 'unknown';
-export function outcomeOf(failure: unknown): Outcome {
+export function outcomeOf(failure: unknown, again = false): Outcome {
   if (failure instanceof SessionEnded) return 'ended';
   if (!(failure instanceof ApiFailure)) return 'unknown';
   if (failure.status === 202) return 'queued';
@@ -65,6 +67,7 @@ export function outcomeOf(failure: unknown): Outcome {
   if (failure.status === 422 && failure.fields.includes('body.max_cost')) return 'short';
   if (failure.status === 422 && failure.fields.includes('body.provider_id')) return 'refused';
   if (failure.status === 409 && failure.code === 'provider_changed') return 'changed';
+  if (again && [401, 403, 429].includes(failure.status)) return 'unknown';
   if ([401, 403, 409, 422, 429].includes(failure.status)) return 'not_sent';
   return 'unknown';
 }

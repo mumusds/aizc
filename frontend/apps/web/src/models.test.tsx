@@ -3766,3 +3766,73 @@ test('while a save is on its way an entry cannot be tested', async () => {
   await act(async () => answer(json(200, { ...read, revision: '2' })));
   assert.equal(testButton(container, 0)?.disabled, false);
 });
+
+for (const [what, answer] of [
+  ['a 429', () => failure(429, 'rate_limited')],
+  ['a 403', () => failure(403, 'forbidden')],
+] as const) {
+  test(`sent again after no answer, ${what} says no more: the dialog stays, and the same request goes once more`, async () => {
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([entry({ name: '云' })])),
+      keep(sends, () => json(503, {})),
+      keep(sends, answer),
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await click(confirmButton());
+    assert.ok(dialog() !== null, 'still open');
+    assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+    assert.equal(locked(), true);
+    await click(confirmButton());
+    const [first, second, third] = sends.map(probed);
+    assert.deepEqual([second, third], [first, first]);
+    assert.equal(dialog(), null);
+  });
+}
+
+test('changed (409): while the settings are read again the dialog waits and sends nothing; closed then, it is not opened again', async () => {
+  let reading: (response: Response) => void = () => {};
+  const before = entry({ name: '云' });
+  const asked = server(
+    () => json(200, settings([before])),
+    () => failure(409, 'provider_changed'),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.ok(dialog() !== null, 'the dialog waits for the reading');
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST, GET], 'nothing more is sent meanwhile');
+  await click(
+    [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.cancel'],
+    ),
+  );
+  await act(async () => reading(json(200, settings([{ ...before, version: 'f'.repeat(64) }], { revision: '2' }))));
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), []);
+});
+
+test('changed (409) yet read with the version it had: the dialog starts over all the same, with a new key', async () => {
+  const before = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([before])),
+    keep(sends, () => failure(409, 'provider_changed')),
+    () => json(200, settings([before], { revision: '3' })),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.changed']);
+  assert.equal(locked(), false);
+  await click(confirmButton());
+  const [first, second] = sends.map(probed);
+  assert.notEqual(first?.key, second?.key);
+  assert.equal(dialog(), null);
+});
