@@ -1175,3 +1175,29 @@ def test_reaping_a_lease_with_attempts_left_does_not_ask_the_type_s_records(
     assert jobs.reap(engine, workspace) == [job.id]
     found = row(live_db, job.id)
     assert (found["state"], found["error_code"]) == ("retry_wait", "lease_expired") and job.id not in HELD_WHEN_ASKED
+
+
+def test_reaping_a_last_lease_does_not_wait_for_a_row_held_elsewhere(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """A job whose row another transaction holds (settling a record of it, say) is left to the next round, its type's
+    records not asked; reaping does not wait for that row at all, not even for REAP_LOCK_TIMEOUT."""
+    job = ending(engine, live_db, workspace, jobs.Verdict("succeeded"), max_attempts=1)
+    expire(live_db, job.id)
+    with live_db.admin() as holder, live_db.admin() as watcher:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job.id,))
+        thread, outcome = in_background(lambda: jobs.reap(engine, workspace))
+        waited = False
+        while thread.is_alive():
+            seen = watcher.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                (holder.info.backend_pid,),
+            ).fetchone()
+            waited = waited or bool(seen and seen[0])
+            time.sleep(0.01)
+        thread.join(5)
+        assert outcome == [[]] and not waited and job.id not in HELD_WHEN_ASKED
+        holder.rollback()
+    assert jobs.reap(engine, workspace) == [job.id]
+    assert row(live_db, job.id)["state"] == "succeeded" and HELD_WHEN_ASKED[job.id] is True
