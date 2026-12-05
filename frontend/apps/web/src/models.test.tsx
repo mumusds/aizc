@@ -2644,15 +2644,19 @@ for (const [what, stored, base_url, change, allowed] of [
 }
 
 test('an edit refused because an embedding profile uses the entry says so and keeps the settings', async () => {
-  const read = settings([entry({ name: '云' })]);
+  const one = entry({ name: '云' });
+  const read = settings([one]);
+  const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
-    () => json(409, { error: { code: 'provider_in_use' } }),
+    keep(sends, () => json(409, { error: { code: 'provider_in_use' } })),
   );
   const container = await open();
   await click(editButton(container, 0));
   await fill(MODEL, 'other');
   await click(dialogButton('common.save'));
+  const [edited] = saved(sends[0]).body.providers;
+  assert.deepEqual([edited?.id, edited?.model_name], [one.id, 'other'], 'the model name was sent changed');
   assert.deepEqual(notices(), [zh['settings.models.in_use']]);
   assert.deepEqual(
     rows(container)[0]?.[3],
@@ -3236,4 +3240,41 @@ test('a host model named as long as allowed, pasted with a space before it, keep
   await fill(NAME, ` ${'h'.repeat(100)}`);
   await click(dialogButton('settings.models.add'));
   assert.equal(saved(sends[0]).body.providers[0]?.name, 'h'.repeat(100));
+});
+
+test('a host model listed with spaces, added without a name, is named by it as listed', async () => {
+  const spaced: HostModel = { ...HOST, model_name: ' qwen ' };
+  const read = { ...settings([]), host_models: [spaced] };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '2' })),
+  );
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_host'));
+  await click(dialogButton('settings.models.add'));
+  const added = saved(sends[0]).body.providers[0];
+  assert.deepEqual([added?.name, added?.model_name], [' qwen ', ' qwen ']);
+});
+
+test('a cloud model with every field wrong is told one field at a time, in the prototype order', async () => {
+  const asked = server(() => json(200, settings([])));
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_remote'));
+  await fill(URL_, 'http://in.example/v1');
+  await fill(INPUT, '-1');
+  await fill(OUTPUT, 'abc');
+  const steps = [
+    [NAME, '名', 'settings.models.need_name'],
+    [MODEL, 'm', 'settings.models.need_name'],
+    [URL_, 'https://in.example/v1', 'settings.models.need_https'],
+    [INPUT, '1', 'settings.models.bad_price'],
+    [OUTPUT, '2', 'settings.models.bad_price'],
+  ] as const;
+  for (const [label, right, key] of steps) {
+    await click(dialogButton('settings.models.add'));
+    assert.deepEqual(errors(), [[label, zh[key]]]);
+    await fill(label, right);
+  }
+  assert.deepEqual(asked, [GET], 'nothing sent while a field is wrong');
 });

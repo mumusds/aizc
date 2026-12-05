@@ -220,8 +220,9 @@ export function HostDialog({
     event.preventDefault();
     const model = models[index];
     onClose();
-    // A model's name may be longer than an entry's (200 characters to 100): the name taken from it is cut to fit.
-    if (model) onSave(model, name.trim() || fit(model.model_name, NAME_MOST));
+    // A model's name may be longer than an entry's (200 characters to 100): the name taken from it is cut to fit, and
+    // is otherwise the model's as listed (the prototype's h.model), spaces and all.
+    if (model) onSave(model, name.trim() || [...model.model_name].slice(0, NAME_MOST).join(''));
   };
   return (
     <Dialog
