@@ -13,6 +13,7 @@
   const S = () => db.state, save = () => db.save();
   window.addEventListener('storage', (e) => { if (e.key !== 'zc-web-v21') return; upgrade(db.load()); const el = document.activeElement; if (!document.querySelector('.scrim-dialog') && !(el && /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName))) window.WEB.render(); });
   const W = window.WEB = { db, S, save, views: {}, receipts: [], sel: new Set(), vaultKey: null, vaultUntil: 0, popOpen: false };
+  W.reload = () => upgrade(db.load());  // 重读本机存储（另一个标签页可能刚写过），补齐旧数据
   const items = (f) => S().items.filter(f || (() => true));
   const byId = (id) => S().items.find((x) => x.id === id);
   const live = (it) => it.state === 'saved';

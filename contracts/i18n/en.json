@@ -334,6 +334,7 @@
   "settings.models.routed": "Routing updated",
   "settings.models.save_unknown": "No answer came back, so it is not known whether the change was saved. The settings are being read again and will show what is saved now.",
   "settings.models.changed_elsewhere": "These settings were just changed elsewhere and have been read again. Your change was not saved; make it again.",
+  "settings.models.check_change": "Read again. Check whether your change is there.",
   "settings.models.budget": "Daily cloud budget",
   "settings.models.spent": "{spent} / {budget}",
   "settings.models.unset": "not set",

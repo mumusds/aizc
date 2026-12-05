@@ -1334,9 +1334,9 @@ def test_every_save_moves_the_revision_on_even_when_the_clock_is_behind_it(
 def test_a_stale_save_meets_412_before_the_key_s_own_422_when_the_instance_has_a_secret_key(
     live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
 ) -> None:
-    """ADR-042, the order: only a keyed request on an instance without a secret_key meets the key's own 422s (and the
-    503) before If-Match. With a secret_key they are judged with the other rules, after it: a stale request is 412, a
-    current one 422 at the key."""
+    """ADR-042, the order: a body the OpenAPI schema refuses is 422 before anything else; after that, only a keyed
+    request on an instance without a secret_key meets the key's own 422s (and the 503) before If-Match. With a
+    secret_key they are judged with the other rules, after it: a stale request is 412, a current one 422 at the key."""
     secret_key = SecretStr(base64.b64encode(bytes(32)).decode())
     app = create_app(live_config.model_copy(update={"host_models": AI_APP_MODELS, "secret_key": secret_key}))
     try:
@@ -1345,6 +1345,11 @@ def test_a_stale_save_meets_412_before_the_key_s_own_422_when_the_instance_has_a
         keyed = settings([host(EMBED) | {"api_key": "sk-synthetic"}])
         assert put(page, csrf, keyed, '"1"').status_code == 412
         assert "body.providers.0.api_key" in refused(put(page, csrf, keyed, current), contract)
+        # The body's own shape (the OpenAPI schema: a key is visible ASCII only) is refused before the handler runs,
+        # so before If-Match, whichever revision the request names.
+        spaced = settings([REMOTE | {"api_key": "sk synthetic"}])
+        for revision in ('"1"', current):
+            assert refused(put(page, csrf, spaced, revision), contract) == ["body.providers.0.api_key"], revision
     finally:
         app.state.engine.dispose()
 
