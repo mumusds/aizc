@@ -77,7 +77,8 @@ export function RemoteDialog({
   const stored = entry?.api_key_configured === true;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    // A key pasted with spaces or a line end around it is the key; only spaces are no key (the stored one is kept).
+    // A key pasted with spaces or a line end around it is the key; only spaces are no key (the stored one is kept). The
+    // spaces before it are left out as it is entered, so they take none of its 4096 characters.
     const typed = drop ? '' : key.trim();
     const keyed = typed !== '' || (stored && !drop);
     // An address left as it was goes back as it was; a new one, without the spaces pasted around it.
@@ -154,7 +155,7 @@ export function RemoteDialog({
           value={key}
           autoComplete="off"
           help={text(stored ? 'settings.models.key_kept' : 'settings.models.key_new')}
-          onChange={(event) => setKey(fit(event.target.value, KEY_MOST))}
+          onChange={(event) => setKey(fit(event.target.value.trimStart(), KEY_MOST))}
         />
         {stored && (
           <div className="checks">

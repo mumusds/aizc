@@ -2563,6 +2563,8 @@ for (const [what, change, key] of [
   ['the name only: the stored key is kept', {}, undefined],
   ['a new key', { [KEY]: ' sk-2 ' }, 'sk-2'],
   ['the stored key deleted, a key typed too', { [KEY]: 'sk-3', drop: 'yes' }, ''],
+  ['the stored key deleted, none typed', { drop: 'yes' }, ''],
+  ['a key pasted 4096 characters long, a space before it', { [KEY]: ` ${'k'.repeat(4096)}` }, 'k'.repeat(4096)],
 ] as const) {
   test(`an edit with ${what}`, async () => {
     const one = entry({ name: '云' });
@@ -2628,6 +2630,9 @@ for (const [what, stored, base_url, change, allowed] of [
     assert.deepEqual(asked, [GET, PUT]);
     const address = URL_ in change ? String(change[URL_ as keyof typeof change]).trim() : base_url;
     assert.equal(saved(sends[0]).body.providers[0]?.base_url, address);
+    // No key typed: none is sent, so the server keeps the stored one, or drops it for a changed address (ADR-036
+    // point 2); deleted: an empty one.
+    assert.deepEqual(saved(sends[0]).body.providers[0]?.api_key, 'drop' in change ? '' : undefined);
   });
 }
 
@@ -3111,3 +3116,56 @@ test('an edit of the second cloud model changes that one only; the first goes ba
   ]);
   assert.ok(!('api_key' in (saved(sends[0]).body.providers[0] ?? {})));
 });
+
+for (const how of ['Cancel', 'Escape'] as const) {
+  test(`an edit dialog closed by ${how} after its entry was deleted elsewhere gives focus to the table`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const read = settings([entry({ name: '云' })]);
+    const asked = server(
+      () => json(200, read),
+      () => json(200, { ...read, providers: [], revision: '2' }), // the new day's reading
+    );
+    const container = await open();
+    editButton(container, 0)?.focus();
+    await click(editButton(container, 0));
+    await act(async () => mock.timers.tick(15_000));
+    await flush();
+    if (how === 'Cancel') await click(dialogButton('common.cancel'));
+    else
+      await act(async () =>
+        fieldOf(NAME)?.control?.dispatchEvent(
+          new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        ),
+      );
+    await flush();
+    assert.ok(dialog() === null);
+    assert.deepEqual(asked, [GET, GET]);
+    assert.equal(document.activeElement, container.querySelector('.table-wrap'));
+  });
+}
+
+for (const moved of [false, true]) {
+  test(`after an edit refused with 412, focus goes to the entry's Edit drawn anew${moved ? ', unless put elsewhere meanwhile' : ''}`, async () => {
+    const one = entry({ name: '云' });
+    const read = settings([one]);
+    let answer: (response: Response) => void = () => {};
+    server(
+      () => json(200, read),
+      () => json(412, { error: { code: 'precondition_failed' } }),
+      () => new Promise<Response>((resolve) => (answer = resolve)), // the reading after the 412
+    );
+    const container = await open();
+    editButton(container, 0)?.focus();
+    await click(editButton(container, 0));
+    await fill(NAME, '新名');
+    await click(dialogButton('common.save'));
+    await flush();
+    assert.ok(editButton(container, 0) === undefined, 'nothing shows until the settings are read again');
+    const elsewhere = container.querySelectorAll<HTMLElement>('.subnav a')[0];
+    if (moved) elsewhere?.focus();
+    await act(async () => answer(json(200, { ...read, providers: [{ ...one, name: '别处' }], revision: '2' })));
+    await flush();
+    assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+    assert.equal(document.activeElement, moved ? elsewhere : editButton(container, 0));
+  });
+}
