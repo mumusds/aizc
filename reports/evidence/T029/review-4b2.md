@@ -105,3 +105,5 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：本子片让 worker 执行带费
 审核 `6767e81..00fca46`，合同 `contract-recheck1.txt`。结果 `reports/runtime/codex-review-20261205T033658Z-rclosing.wuvH9E/review.json`（SHA-256 `882faadde146cc8d1a0f8f2a350750b10886474fc2dc529aa478af0c03069126`）：**通过**，没有高、中、低级问题，没有后续意见。审核者确认改写后的用例能区分旧运行结算后的第二次读取、提前 `Drop`、超过 `WAIT_BOUND` 后继续读取与重复发送。
 
 审核在收口复核之后的第 1 次复核通过。高、中级意见：4（两次相同）、3、3、3，收口复核 1，复核 0。
+
+复核通过之后只有一处低级修改（`00fd0de`，只改用例的类型标注）：门禁的 mypy 按项目配置也检查用例，`tests/security/test_probe_worker.py` 里两个列表补上类型，`set_context` 改从 `app.db` 取（`app.ai.probe` 不导出它）。`uv run --frozen mypy` 检查 94 个文件没有问题，ruff 通过，这个文件 57 个通过。
