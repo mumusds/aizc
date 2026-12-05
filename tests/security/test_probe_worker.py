@@ -30,7 +30,7 @@ from app import jobs, worker
 from app.ai import egress, outbound, probe
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
-from app.db import create_db_engine
+from app.db import RuntimeRoleError, create_db_engine
 
 LEASE = timedelta(seconds=6)
 
@@ -574,9 +574,8 @@ def end_earliest(live_db: LiveDatabase, job_id: uuid.UUID, state: str, result: d
     [
         ("ok", True, ("succeeded", 3, None)),
         ("failed", False, ("failed", 1, "http_status")),
-        (None, True, ("failed", 3, "http_status")),  # nothing else decided: this attempt's own 503, its last
     ],
-    ids=["ended ok", "ended failed", "still in flight"],
+    ids=["ended ok", "ended failed"],
 )
 def test_a_run_that_ends_while_this_attempt_is_in_flight_decides_the_job(
     then: str | None, last: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
@@ -754,3 +753,81 @@ def test_a_run_that_ends_ok_once_the_egress_decided_decides_the_job(
     fake = Fake()
     run_once(engine, live_config, account, fake)
     assert refused == [decided] and job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("then", "expected"),
+    [("ok", ("succeeded", 3, None)), ("none", ("failed", 3, "http_status")), (None, ("running", 3, None))],
+    ids=["ended ok", "ended none", "still in flight past the bound"],
+)
+def test_the_last_attempt_waits_for_a_run_in_flight_before_it_ends_the_job(
+    then: str | None, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-01: on the job's last attempt an earlier attempt's run is in flight, reserving nothing, so this attempt goes
+    too; its own answer is a 503, which says nothing of the entry. While that run is in flight the job is not ended:
+    the attempt waits for it within the claim, sending nothing more. A second after the 503 the job is still running,
+    and the run ends ok (the job succeeds) or none (it fails, its attempts used); still in flight past the bound (5 s
+    here), the job stays running for the reaper."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 5.0)
+    account, provider = entry("fake-down")
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(live_db, account, provider, of_job(job_id), "running", result={"probe_outcome": "none"})
+    last_attempt(live_db, job_id)
+    ends = {
+        "ok": ("succeeded", {"probe_outcome": "ok", "status": 200}),
+        "none": ("failed", {"probe_outcome": "none", "error": "http_status", "status": 503}),
+    }
+    seen: list[tuple[str, int, str | None]] = []
+
+    def later() -> None:
+        time.sleep(1.0)  # this attempt's 503 is in by now: it waits
+        seen.append(job_row(live_db, job_id))
+        if then is not None:
+            end_earliest(live_db, job_id, *ends[then])
+
+    settling = threading.Thread(target=later)
+    fake = Settling(settling.start)  # started while this attempt's request is in flight
+    try:
+        run_once(engine, live_config, account, fake)
+    finally:
+        settling.join(10)
+    assert seen == [("running", 3, None)]
+    assert job_row(live_db, job_id) == expected and fake.calls == [(provider, probe.PURPOSE)]
+
+
+@pytest.mark.parametrize("found", ["reading the role", "reading the runs again"])
+def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
+    found: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R4-02: on the job's last attempt a connection of the probe's finds the database role unsafe, reading the
+    entry's role (a run of the job already ended ok, readable on another connection), or reading the job's runs again
+    after the egress raised the database's error. Nothing is written back and the worker's fatal flag is set (its
+    cycle stops on it); the job stays running."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    if found == "reading the role":
+        earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result={"probe_outcome": "ok"})
+    last_attempt(live_db, job_id)
+    setting, made = probe.set_context, []
+    unsafe_at = 1 if found == "reading the role" else 2
+
+    def set_context(conn: Any, **kwargs: Any) -> None:
+        made.append(True)
+        if len(made) == unsafe_at:
+            raise RuntimeRoleError("found by a new connection")
+        setting(conn, **kwargs)
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        raise OperationalError("COMMIT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(probe, "set_context", set_context)
+    if found == "reading the runs again":
+        monkeypatch.setattr(egress, "send", send)
+    try:
+        run_once(engine, live_config, account, Fake())
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+    assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at
