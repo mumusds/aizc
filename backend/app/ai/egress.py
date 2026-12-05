@@ -765,9 +765,11 @@ def _probe_checks(conn: Connection, call: Call, probe: Probe, end: float) -> tup
 
 def _decided_again(
     engine: Engine, call: Call, run: _Prepared, master: bytes | None
-) -> Callable[[float], AbstractContextManager[dict[str, str]]]:
+) -> tuple[Callable[[float], AbstractContextManager[dict[str, str]]], Callable[[], None]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
-    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any.
+    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any. With
+    it comes `ready()`, which the writer calls under those locks right before anything is written: a probe's lease
+    run out by then (on this process's clock, from the decision's last look at it) is `lease_lost` (R4-01, R5-01).
 
     A probe's attempt also holds its job's row (FOR SHARE, after the settings row) and checks, on the database's time
     and the values the lock returns, each as soon as it can and before anything else: the lease is still this
@@ -780,6 +782,11 @@ def _decided_again(
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
     probe = call.probe
+    lease_ends: list[float] = []  # a probe's: when its lease runs out on this process's clock, as last decided
+
+    def ready() -> None:
+        if lease_ends and time.monotonic() >= lease_ends[-1]:
+            raise outbound.Refused("lease_lost")
 
     @contextmanager
     def deciding(end: float) -> Iterator[dict[str, str]]:
@@ -839,16 +846,23 @@ def _decided_again(
                         reason = "max_cost_exhausted" if runs.spent > probe.max_cost else None
                 if reason is None and remote:
                     reason = _still_affordable(run, entry, settings, day)
-            if reason is not None:
-                raise outbound.Refused(reason)
-            headers = _credentials(master, call, entry)
-            # The job's row, held, keeps any other worker from the job, and its lease from being renewed: a lease that
-            # runs out by now is not written with (R4-01); what remains is handing the headers to the writer.
-            if lease_end is not None and time.monotonic() >= lease_end:
-                raise outbound.Refused("lease_lost")
+            try:
+                if reason is not None:
+                    raise outbound.Refused(reason)
+                headers = _credentials(master, call, entry)
+            except outbound.Refused:
+                # a lease run out by the time a refusal is had comes first: the attempt was no longer the job's, so
+                # its refusal (a key that cannot be opened, say) says nothing of the entry (R5-02)
+                if lease_end is not None and time.monotonic() >= lease_end:
+                    raise outbound.Refused("lease_lost") from None
+                raise
+            if lease_end is not None:
+                lease_ends.append(lease_end)
+            # The job's row, held until the request is written, keeps any other worker from the job and its lease from
+            # being renewed; the writer calls ready() right before it writes.
             yield headers  # the request is written here, under the locks
 
-    return deciding
+    return deciding, ready
 
 
 @dataclass(frozen=True)
@@ -942,7 +956,7 @@ def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
 
 def _fake_hop(
     config: AppConfig, fake: Fake | None, call: Call, run: _Prepared, end: float,
-    sending: Callable[[float], AbstractContextManager[dict[str, str]]],
+    sending: Callable[[float], AbstractContextManager[dict[str, str]]], ready: Callable[[], None],
 ) -> outbound.Reply:  # fmt: skip
     """The last hop to a fake entry: where it may go and the last decision as for any entry, then the fake answers in
     place of the network (ADR-036 point 10)."""
@@ -957,6 +971,7 @@ def _fake_hop(
     with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
+        ready()
         # Where a request is written: under the last decision's locks. The fake's receiving it is waited for until
         # the deadline only, so a fake still at it then does not keep the locks; the request is taken here, before
         # they go, once it was received in time, so a request is taken under them or not at all, and one not taken
@@ -1049,7 +1064,7 @@ def send(
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target
-    deciding = _decided_again(engine, call, run, config.master_key)
+    deciding, ready = _decided_again(engine, call, run, config.master_key)
     decided: list[bool] = []  # whether the last decision was entered
 
     def sending(until: float) -> AbstractContextManager[dict[str, str]]:
@@ -1073,10 +1088,12 @@ def send(
 
     try:
         if target.provider_type == FAKE:
-            reply = _fake_hop(config, fake, call, run, end, sending)
+            reply = _fake_hop(config, fake, call, run, end, sending, ready)
         else:
             path = adapter.PATHS[target.role]
-            reply = outbound.post_json(config, target, path, run.body, end=end, sending=sending, trust=trust)
+            reply = outbound.post_json(
+                config, target, path, run.body, end=end, sending=sending, ready=ready, trust=trust
+            )
     except outbound.Refused as exc:  # the last hop refused: nothing was written
         refused = exc
         _refused(engine, call, run, after_all(lambda: _record_refused(engine, call, run, refused)) or exc)

@@ -22,7 +22,7 @@ from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
-from test_egress_probe import PRICED, between, confirmed, earlier_run
+from test_egress_probe import PRICED, between, confirmed, earlier_run, ends, in_flight
 from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
@@ -862,16 +862,26 @@ def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
     entry: Callable[..., tuple[Account, uuid.UUID]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Through the worker, on the job's last attempt: a run of the job ends ok between this attempt's reservation and
-    its last hop. Nothing is sent, and the job succeeds."""
+    """Through the worker, on the job's last attempt: an earlier attempt's run, in flight at this one's reservation,
+    ends ok between the reservation and the last hop (the same run, updated: R5-03). Nothing is sent; this attempt's
+    run is settled at 0 as `probe_settled`, `none`, and the job succeeds by the earlier run."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
     last_attempt(live_db, job_id)
-    ended = {"probe_outcome": "ok", "status": 200}
-    between(monkeypatch, lambda: earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result=ended))
+    earlier_one = in_flight(live_db, account, provider, of_job(job_id))
+    between(monkeypatch, lambda: ends(live_db, earlier_one, "succeeded", {"probe_outcome": "ok", "status": 200}))
     fake = Fake()
     run_once(engine, live_config, account, fake)
     assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
+    with live_db.admin() as su:
+        runs = su.execute(
+            "SELECT id, state, result, actual_cost FROM ai_runs WHERE job_id = %s ORDER BY created_at, id", (job_id,)
+        ).fetchall()
+    assert [(state, result["probe_outcome"]) for _, state, result, _ in runs] == [
+        ("succeeded", "ok"),
+        ("failed", "none"),
+    ]
+    assert runs[0][0] == earlier_one and runs[1][2]["error"] == "probe_settled" and runs[1][3] == 0
 
 
 @pytest.mark.parametrize(

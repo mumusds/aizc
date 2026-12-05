@@ -24,12 +24,13 @@ from conftest import Account, LiveDatabase
 from psycopg import sql
 from psycopg.rows import dict_row
 from sqlalchemy import Engine, text
-from test_egress import cfg, settings
+from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_settlement import NOWHERE, add_entry
+from test_outbound import Recorder
 
 from app import jobs
-from app.ai import egress, fingerprint, probe
+from app.ai import egress, fingerprint, outbound, probe
 from app.ai.egress import Blocked, Call, ProbeSettled
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
@@ -1246,3 +1247,74 @@ def test_a_lease_that_runs_out_before_the_request_is_written_sends_nothing(
     assert refused.value.reason == "lease_lost" and fake.calls == []
     assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
     assert settled_at(live_db, job) == [Decimal(0)]
+
+
+def a_second_left(live_db: LiveDatabase, job: jobs.Claimed) -> Callable[[], None]:
+    """The database's clock (the `later` engine's) moved to a second before the job's lease runs out."""
+    return admin(
+        live_db,
+        "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() - interval '1 second'"
+        " FROM jobs WHERE id = %s",
+        job.id,
+    )
+
+
+@pytest.mark.parametrize(("slow", "sent"), [(1.5, False), (0.0, True)], ids=["runs out", "holds"])
+def test_a_lease_that_runs_out_as_the_adapter_checks_the_headers_writes_nothing(
+    slow: float, sent: bool, engine: Engine, later: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R5-01 (4c-1): a host entry at a local endpoint, through the real adapter. By the last hop the lease has a second
+    left; the decision passes and hands its headers over, and the adapter's copying them takes `slow` seconds. Past
+    the lease by then: `lease_lost`, the endpoint gets nothing, the run settled at 0. Within it: written, answered."""
+    endpoint = Recorder("127.0.0.1", body=VALID).start()
+    try:
+        url = f"http://127.0.0.1:{endpoint.port}/v1"
+        config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                            model_name="g"))  # fmt: skip
+        account = make_account()
+        settings(live_db, account)
+        entry = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+        job = held_probe(engine, account, entry, confirmed(live_db, entry), cents=0)
+        copied, seen = outbound._copied, []
+
+        def copy(given: Any) -> Any:
+            seen.append(given)
+            if len(seen) == 2:  # the headers the last decision gave (the caller's are copied first)
+                time.sleep(slow)
+            return copied(given)
+
+        monkeypatch.setattr(outbound, "_copied", copy)
+        between(monkeypatch, a_second_left(live_db, job))
+        if sent:
+            egress.send(later, config, attempt(account, entry, job), timeout=TIMEOUT)
+            assert len(endpoint.requests) == 1
+            return
+        with pytest.raises(Blocked) as refused:
+            egress.send(later, config, attempt(account, entry, job), timeout=TIMEOUT)
+        assert refused.value.reason == "lease_lost" and endpoint.requests == [] and len(seen) == 2
+        assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": "lease_lost", "probe_outcome": "none"})]
+        assert settled_at(live_db, job) == [Decimal(0)]
+    finally:
+        endpoint.close()
+
+
+def test_a_refusal_had_once_the_lease_ran_out_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-02 (4c-1): by the last hop the lease has a second left; every check passes, then the entry's key takes a
+    second and a half to turn out unreadable. The lease ran out first: `lease_lost` (`none`), not `key_unreadable`
+    (`failed`, which would decide the job by an attempt no longer its own)."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+
+    def unreadable(*args: Any) -> Any:
+        time.sleep(1.5)
+        raise egress._KeyUnreadable(None)
+
+    monkeypatch.setattr(egress, "_credentials", unreadable)
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
