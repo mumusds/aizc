@@ -27,7 +27,7 @@ from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
 from app import jobs, worker
-from app.ai import egress, outbound, probe
+from app.ai import egress, fingerprint, outbound, probe
 from app.ai.fake import Fake, Request
 from app.config import AppConfig, HostModel
 from app.db import RuntimeRoleError, create_db_engine, set_context
@@ -993,3 +993,57 @@ def test_checks_after_all_that_fail_leave_the_run_recorded_as_it_ended(
     run_once(engine, config, account, None)
     assert job_row(live_db, job) == ended
     assert outcomes(live_db, job) == [recorded]
+
+
+def test_an_unsafe_role_found_by_checks_after_all_stops_the_worker_writing_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-01 (4c-1): the probe's own checks, made after a last hop that wrote nothing, find the database role unsafe.
+    Nothing more is written with it (recording the run could fail too, and hide the error): the error reaches the
+    worker as it is, which stops; the job and its run are left as they were, to the lease."""
+    url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+
+    def unsafe(*args: Any) -> Any:
+        raise RuntimeRoleError("found by the checks made after all")
+
+    monkeypatch.setattr(egress, "_probe_checks", unsafe)
+    try:
+        run_once(engine, config, account, None)
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+    assert job_row(live_db, job) == ("running", 1, None)
+    assert outcomes(live_db, job) == [("running", "none")]  # as reserved: not settled
+
+
+def test_what_checks_after_all_find_past_their_time_leaves_the_attempt_as_it_ended(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-02 (4c-1): the probe's own checks, after a last hop that could not connect, find another version, but only
+    once their time (cut to half a second) is past: the last of them, the version, is worked out after its statement
+    (made to take 0.6 seconds here). Too late to count: the attempt ends as it did, `connection_failed`, retried."""
+    url = "http://127.0.0.1:9/v1"  # allowed, nothing listening
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+    monkeypatch.setattr(egress, "CHECKED_AFTER_ALL", 0.5)
+
+    def slow(*args: Any) -> str:
+        time.sleep(0.6)
+        return "another version"
+
+    between(monkeypatch, lambda: monkeypatch.setattr(fingerprint, "version", slow))
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ("retry_wait", 1, "connection_failed")
+    assert outcomes(live_db, job) == [("failed", "none")]

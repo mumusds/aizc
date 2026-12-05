@@ -123,7 +123,7 @@ from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import Fake
 from app.ai.fake import Request as FakeRequest
 from app.config import AppConfig, plain_http_url, shown_url
-from app.db import set_context
+from app.db import RuntimeRoleError, set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
 # nothing but the key share of its resource.
@@ -986,7 +986,8 @@ def _checked_after_all(engine: Engine, call: Call, probe: Probe) -> outbound.Ref
     CHECKED_AFTER_ALL seconds), made now, come first in how its run is recorded, as they would have had it got that far
     (ADR-036 point 6: another version than the one confirmed is `provider_changed` whichever step saw it; 4c-1 R1-02).
     Only those: the key is not read (ADR-036 point 1 has it opened right before writing, R2-01), nor the address or
-    the policy, whose refusal is the attempt's own. None when they pass, or cannot be made in time: the refusal stands.
+    the policy, whose refusal is the attempt's own. None when they pass, or cannot be made in time, what they found
+    included once the time is past (the last of them is worked out after its statement, R3-02): the refusal stands.
     Any other error of theirs is raised."""
     end = time.monotonic() + CHECKED_AFTER_ALL
     try:
@@ -995,7 +996,7 @@ def _checked_after_all(engine: Engine, call: Call, probe: Probe) -> outbound.Ref
             set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
             _probe_checks(conn, call, probe, end)
     except outbound.Refused as found:
-        return found
+        return found if time.monotonic() < end else None
     except (_OutOfTime, PoolTimeout):
         return None
     except DBAPIError as exc:
@@ -1040,11 +1041,14 @@ def send(
     def after_all(ended: Callable[[], object]) -> outbound.Refused | None:
         """For a probe's attempt that ended before its last decision, nothing written: what its own checks find
         (_checked_after_all). Should they raise, the attempt is first recorded as it ended (`ended`): its run is not
-        left reserved (R2-02)."""
+        left reserved (R2-02). Not when they found the database role unsafe: nothing more is written with it, and
+        that error goes on as it is, for the worker to stop (R3-01); the run is left to the job's lease."""
         if decided or call.probe is None:
             return None
         try:
             return _checked_after_all(engine, call, call.probe)
+        except RuntimeRoleError:
+            raise
         except BaseException:
             ended()
             raise

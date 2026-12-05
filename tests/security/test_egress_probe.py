@@ -128,17 +128,33 @@ def stamps(live_db: LiveDatabase, job: jobs.Claimed) -> list[tuple[str | None, A
 def earlier_run(
     live_db: LiveDatabase, account: Account, entry: uuid.UUID, job: jobs.Claimed | None, state: str, *,
     reserved: str = "0", actual: str | None = None, result: dict[str, Any] | None = None, age: int = 0,
-) -> None:  # fmt: skip
-    """A run recorded `age` seconds ago, of the job (or of no job)."""
+) -> uuid.UUID:  # fmt: skip
+    """A run recorded `age` seconds ago, of the job (or of no job); returns its id."""
     with live_db.admin() as su:
-        su.execute(
+        made = su.execute(
             "INSERT INTO ai_runs(workspace_id, job_id, provider_config_id, purpose, input_hash, prompt_version,"
             " model_version, state, result, reserved_cost, actual_cost, created_at)"
             " VALUES (%s, %s, %s, 'probe', repeat('0', 64), 'p1', 'm', %s, %s, %s, %s,"
-            " now() - make_interval(secs => %s))",
+            " now() - make_interval(secs => %s)) RETURNING id",
             (account.workspace_id, None if job is None else job.id, entry, state, json.dumps(result or {}),
              reserved, actual, age),
-        )  # fmt: skip
+        ).fetchone()  # fmt: skip
+    assert made is not None
+    return uuid.UUID(str(made[0]))
+
+
+def in_flight(live_db: LiveDatabase, account: Account, entry: uuid.UUID, job: jobs.Claimed) -> uuid.UUID:
+    """An earlier attempt's run, in flight: reserved at its ceiling, $0.1045, with no result yet (R3-03)."""
+    return earlier_run(live_db, account, entry, job, "running", reserved=str(CEILING))
+
+
+def ends(live_db: LiveDatabase, run: uuid.UUID, state: str, result: dict[str, Any], actual: str | None = None) -> None:
+    """That run ends now: its state, result and, if given, what it cost."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE ai_runs SET state = %s, result = %s, actual_cost = COALESCE(%s, actual_cost) WHERE id = %s",
+            (state, json.dumps(result), actual, run),
+        )
 
 
 @pytest.fixture
@@ -819,7 +835,7 @@ def test_a_run_dated_before_its_job_still_counts(
 Remote = tuple[Account, uuid.UUID, jobs.Claimed]
 
 
-def between(monkeypatch: pytest.MonkeyPatch, change: Callable[[], None]) -> None:
+def between(monkeypatch: pytest.MonkeyPatch, change: Callable[[], object]) -> None:
     """`change` runs once the attempt's run is recorded and reserved, its locks let go, before its last hop."""
     preparing = egress._prepare
 
@@ -885,16 +901,18 @@ def test_a_definite_result_by_the_last_hop_sends_nothing_and_decides_the_attempt
     earlier: tuple[str, dict[str, Any]], settled: tuple[str, str | None], engine: Engine, live_config: AppConfig,
     live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """Another run of the job ends ok or failed after the reservation: the last hop sends nothing, settles this run at
-    0 (`probe_settled`, `none`), and the attempt ends as that run says (ProbeSettled)."""
+    """An earlier attempt's run, in flight at the reservation, ends ok or failed after it: the last hop sends nothing,
+    settles this run at 0 (`probe_settled`, `none`), and the attempt ends as that run says (ProbeSettled). The run
+    that ends is one the reservation saw, updated (R3-03)."""
     account, entry, job = remote
-    between(monkeypatch, lambda: earlier_run(live_db, account, entry, job, earlier[0], result=earlier[1]))
+    earlier_one = in_flight(live_db, account, entry, job)
+    between(monkeypatch, lambda: ends(live_db, earlier_one, earlier[0], earlier[1]))
     fake = Fake()
     with pytest.raises(ProbeSettled) as decided:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
     assert (decided.value.reason, decided.value.error) == settled and fake.calls == []
-    assert job_runs(live_db, job)[0] == ("failed", CEILING, {"error": "probe_settled", "probe_outcome": "none"})
-    assert settled_at(live_db, job)[0] == Decimal(0)
+    assert job_runs(live_db, job)[1] == ("failed", CEILING, {"error": "probe_settled", "probe_outcome": "none"})
+    assert settled_at(live_db, job)[1] == Decimal(0)
 
 
 @pytest.mark.parametrize(
@@ -929,14 +947,13 @@ def test_what_the_job_spent_by_the_last_hop_must_still_leave_room_for_this_attem
     late: str, sent: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """An earlier attempt's run is settled after this one's reservation, over what it had reserved (nothing): with
-    this attempt's ceiling ($0.1045) the job's runs come to $0.29 exactly, which the user allowed, or a hundredth of a
-    cent more, which is `max_cost_exhausted`, nothing sent."""
+    """An earlier attempt's run, in flight at this one's reservation (reserved at its ceiling, $0.1045, so the
+    reservation fits), is settled after it, over what it had reserved: with this attempt's ceiling the job's runs come
+    to $0.29 exactly, which the user allowed, or a hundredth of a cent more, which is `max_cost_exhausted`, nothing
+    sent. What comes late is that run's own cost, updated, as a retry sees it (R3-03)."""
     account, entry, job = remote
-    between(
-        monkeypatch,
-        lambda: earlier_run(live_db, account, entry, job, "failed", actual=late, result={"probe_outcome": "none"}),
-    )
+    earlier_one = in_flight(live_db, account, entry, job)
+    between(monkeypatch, lambda: ends(live_db, earlier_one, "failed", {"probe_outcome": "none"}, actual=late))
     fake = Fake()
     if sent:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
@@ -945,7 +962,7 @@ def test_what_the_job_spent_by_the_last_hop_must_still_leave_room_for_this_attem
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
     assert refused.value.reason == "max_cost_exhausted" and fake.calls == []
-    assert job_runs(live_db, job)[0] == ("failed", CEILING, {"error": "max_cost_exhausted", "probe_outcome": "none"})
+    assert job_runs(live_db, job)[1] == ("failed", CEILING, {"error": "max_cost_exhausted", "probe_outcome": "none"})
 
 
 class Receiving(Fake):
