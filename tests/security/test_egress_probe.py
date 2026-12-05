@@ -1318,3 +1318,55 @@ def test_a_refusal_had_once_the_lease_ran_out_is_lease_lost(
         send(later, live_config, attempt(account, entry, job), fake=fake)
     assert refused.value.reason == "lease_lost" and fake.calls == []
     assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+
+
+def test_a_lease_and_a_deadline_both_past_by_the_headers_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C-01 (4c-1): by the last hop the lease has a second left; giving the headers then takes 2.5 seconds, past the
+    lease and past the call's deadline (2 seconds). The lease comes first: `lease_lost`, not `timed_out`; nothing
+    sent, the run settled at 0."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+    credentials = egress._credentials
+
+    def given(*args: Any) -> Any:
+        time.sleep(2.5)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", given)
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job, timeout=2.0), fake=fake, timeout=2.0)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
+
+
+def test_a_lease_that_runs_out_before_the_fake_receives_is_lease_lost(
+    later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C-02 (4c-1): by the last hop the lease has a second left; the thread in which the fake is to receive the request
+    starts its work a second and a half later (the call's deadline, 5 seconds, still ahead). The lease is looked at in
+    that thread, right before the fake receives: `lease_lost`, the fake gets nothing, the run settled at 0."""
+    account, entry, job = remote
+    between(monkeypatch, a_second_left(live_db, job))
+    by_deadline = egress._by_deadline
+
+    def late(work: Callable[[], Any], end: float, *, written: bool) -> Any:
+        if written:  # the answer, once written: as it is
+            return by_deadline(work, end, written=written)
+
+        def later_on() -> Any:
+            time.sleep(1.5)
+            return work()
+
+        return by_deadline(later_on, end, written=written)
+
+    monkeypatch.setattr(egress, "_by_deadline", late)
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(later, live_config, attempt(account, entry, job), fake=fake)
+    assert refused.value.reason == "lease_lost" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]

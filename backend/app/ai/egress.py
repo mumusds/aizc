@@ -859,7 +859,9 @@ def _decided_again(
             if lease_end is not None:
                 lease_ends.append(lease_end)
             # The job's row, held until the request is written, keeps any other worker from the job and its lease from
-            # being renewed; the writer calls ready() right before it writes.
+            # being renewed. The lease is looked at here, before the writer's own checks (its deadline, which may have
+            # passed too: the lease comes first, C-01), and again by the writer right before it writes (ready()).
+            ready()
             yield headers  # the request is written here, under the locks
 
     return deciding, ready
@@ -971,18 +973,18 @@ def _fake_hop(
     with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
-        ready()
+
         # Where a request is written: under the last decision's locks. The fake's receiving it is waited for until
         # the deadline only, so a fake still at it then does not keep the locks; the request is taken here, before
         # they go, once it was received in time, so a request is taken under them or not at all, and one not taken
         # was not written.
-        received: FakeRequest = _by_deadline(
-            lambda: fake.receive(
+        def receiving() -> FakeRequest:
+            ready()  # in the thread that has the fake receive it, right before it does (C-02)
+            return fake.receive(
                 call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
-            ),
-            end,
-            written=False,
-        )
+            )
+
+        received: FakeRequest = _by_deadline(receiving, end, written=False)
         taken = fake.take(received, end)
     reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end, written=True)  # the locks let go
     # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_by_deadline),
