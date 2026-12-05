@@ -77,6 +77,22 @@ after the same decisions, in place of the network: it takes the request under th
 request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
 (`fake_unavailable`) and recorded, whatever else would refuse it.
 
+An entry's API key (ADR-036 point 1) is decrypted here, in the last decision, under the entry's lock, and nowhere
+else: with the locked entry's own workspace, id, location, adapter and address as associated data, so a ciphertext
+moved to another entry or left on one whose destination has changed does not open. It goes only to an https address,
+as `Authorization: Bearer <key>`: an entry holding a key (a ciphertext or a key_mac, even a JSON null one, as only
+the API's delete removes it) at an http address is refused (`insecure_transport`) when the call is recorded, before
+anything is connected to, and again at the last hop before decrypting; `outbound` sends credentials over https only.
+A key that cannot be had sends nothing (`key_unreadable`):
+a ciphertext that does not open (no secret_key, another one, damaged, moved, or longer than any key seals to, which
+is never read in full, nor is a key_mac longer than a digest), a key_mac whose ciphertext is gone, or a key that
+opens empty, breaks the key rule or is not the one the entry's key_mac was taken of (a ciphertext swapped back to one
+from before the key was changed). An address the settings would not take is refused as bad_url before any of this. The
+entry is then marked `key_unreadable` (a value that is not a JSON object is replaced, as nothing the program reads is
+in it) where the run is settled, so the call takes no more pooled connections (ADR-031 point 3), and only if the
+entry still holds what was tried: entering the key again (setAISettings) is not undone. The key is never logged,
+recorded or put in an error.
+
 A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
 whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
 committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
@@ -85,6 +101,7 @@ no lock is held while a model answers.
 """
 
 import hashlib
+import hmac
 import json
 import queue
 import threading
@@ -93,6 +110,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -100,11 +118,11 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
-from app.ai import adapter, outbound, policy
+from app.ai import adapter, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import Fake
 from app.ai.fake import Request as FakeRequest
-from app.config import AppConfig, shown_url
+from app.config import AppConfig, plain_http_url, shown_url
 from app.db import set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
@@ -166,6 +184,7 @@ READ_DECISION = f"""
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
            s.daily_budget,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
+           (e.secret_ciphertext IS NOT NULL OR e.capabilities->'key_mac' IS NOT NULL) AS keyed,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
             FROM ({policy.READ_POLICIES}) r) AS resources
     -- :settings false: the settings row was to be locked and there was none, so a row saved since does not count
@@ -174,7 +193,14 @@ READ_DECISION = f"""
 ENTRY_FOR_SHARE = f"""
     SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.enabled,
            {_stored_price("input")} AS input_price,
-           {_stored_price("output")} AS output_price
+           {_stored_price("output")} AS output_price,
+           -- a ciphertext longer than any key seals to is not read: it cannot open
+           CASE WHEN octet_length(e.secret_ciphertext) <= {keys.SEALED[-1]} THEN e.secret_ciphertext END
+               AS secret_ciphertext,
+           sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->'key_mac' IS NOT NULL AS has_mac,
+           -- nor a key_mac longer than a digest: it cannot match
+           CASE WHEN length(e.capabilities->>'key_mac') <= {keys.MAC_BYTES * 2} THEN e.capabilities->>'key_mac' END
+               AS key_mac
     FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id FOR SHARE"""  # noqa: S608
 # The day's spending (ADR-036 point 5), the day being the one (UTC) the statement runs in, besides the run :run (none
 # when a call is recorded): what the rest of the day spent, each run counted at no more than a dollar over the largest
@@ -400,6 +426,10 @@ def _decide_and_record(
         unknown_resource = reason == "resource_not_found"
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
+        if reason is None and entry.keyed and _plain_http(entry.base_url) and plain_http_url(entry.base_url):
+            # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
+            # refused by the last hop as bad_url, whatever else holds
+            reason = "insecure_transport"
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         reservation = _Reservation(None, None)
@@ -475,15 +505,71 @@ def _still_affordable(run: _Prepared, entry: Any, settings: Any, day: Any) -> st
     return None if day.today else "day_changed"
 
 
-def _decided_again(engine: Engine, call: Call, run: _Prepared) -> Callable[[float], AbstractContextManager[None]]:
+def _plain_http(base_url: str) -> bool:
+    return base_url.split(":", 1)[0].lower() == "http"  # as setAISettings refuses a key there (422)
+
+
+class _KeyUnreadable(outbound.Refused):
+    """The entry's key could not be had: nothing was sent. Carries the SHA-256 of the ciphertext tried (None: there
+    was none), never the key."""
+
+    def __init__(self, seen: bytes | None) -> None:
+        super().__init__("key_unreadable")
+        self.seen = seen
+
+
+def _credentials(master: bytes | None, call: Call, entry: Any) -> dict[str, str]:
+    """The locked entry's key as the request's header, or none for an entry that holds no key: neither a ciphertext
+    nor a key_mac (ADR-036 point 1). One with a key_mac and no ciphertext lost its key and sends nothing."""
+    seen = None if entry.cipher_sha is None else bytes(entry.cipher_sha)
+    if seen is None and not entry.has_mac:
+        return {}
+    if _plain_http(entry.base_url):  # before decrypting
+        raise outbound.Refused("insecure_transport")
+    if master is None or entry.secret_ciphertext is None:  # no secret_key; none stored, or too long to open
+        raise _KeyUnreadable(seen)
+    where = keys.associated_data(
+        call.workspace_id, call.provider_config_id, entry.location, entry.provider_type, entry.base_url
+    )
+    try:
+        key = keys.unseal(master, bytes(entry.secret_ciphertext), where)
+    except keys.Unreadable:
+        raise _KeyUnreadable(seen) from None
+    # the same rule as saving, and the key the entry's key_mac (and so its version) was taken of; compared as bytes,
+    # as a key_mac written around the API may hold anything
+    mac = (entry.key_mac or "").encode("utf-8")
+    if not key or not keys.well_formed(key) or not hmac.compare_digest(keys.key_mac(master, key).encode(), mac):
+        raise _KeyUnreadable(seen)
+    return {"Authorization": f"Bearer {key}"}
+
+
+MARK_UNREADABLE = """
+    UPDATE provider_configs
+    SET capabilities = CASE WHEN jsonb_typeof(capabilities) = 'object' THEN capabilities ELSE '{}'::jsonb END
+                       || jsonb_build_object('key_unreadable', true)
+    WHERE workspace_id = :ws AND id = :id
+      AND sha256(secret_ciphertext) IS NOT DISTINCT FROM CAST(:seen AS bytea)
+      AND (secret_ciphertext IS NOT NULL OR capabilities->'key_mac' IS NOT NULL)"""
+
+
+def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
+    """Marks the entry key_unreadable (ADR-036 point 1), only while it still holds what was tried (`seen`, the
+    SHA-256 of its ciphertext, or None with a key_mac and no ciphertext): a key entered again meanwhile stays
+    unmarked."""
+    conn.execute(text(MARK_UNREADABLE), {"ws": call.workspace_id, "id": call.provider_config_id, "seen": seen})
+
+
+def _decided_again(
+    engine: Engine, call: Call, run: _Prepared, master: bytes | None
+) -> Callable[[float], AbstractContextManager[dict[str, str]]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
-    which stay locked while the request is written."""
+    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any."""
     target = run.target
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
 
     @contextmanager
-    def deciding(end: float) -> Iterator[None]:
+    def deciding(end: float) -> Iterator[dict[str, str]]:
         with ExitStack() as held:
             try:
                 conn = held.enter_context(engine.begin())  # a pooled connection not given in time is a refusal
@@ -532,7 +618,7 @@ def _decided_again(engine: Engine, call: Call, run: _Prepared) -> Callable[[floa
                     reason = _still_affordable(run, entry, settings, day)
             if reason is not None:
                 raise outbound.Refused(reason)
-            yield  # the request is written here, under the locks
+            yield _credentials(master, call, entry)  # the request is written here, under the locks
 
     return deciding
 
@@ -558,9 +644,11 @@ def _unread(run: _Prepared, *, written: bool) -> _Settlement:
 
 
 def _finish(
-    engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], settled: _Settlement
-) -> None:
-    """Records how the run ended and what it is settled at, and counts its tokens."""
+    engine: Engine, call: Call, run: _Prepared, state: str, result: Mapping[str, Any], settled: _Settlement,
+    unreadable: _KeyUnreadable | None = None,
+) -> None:  # fmt: skip
+    """Records how the run ended and what it is settled at, and counts its tokens; marks the entry whose key could
+    not be had (`unreadable`), in the same transaction, after the settings row as every writer of the entry."""
     remote = run.target.location == "remote"
     used = settled.used
     tokens = (used.input_tokens or 0) + (used.output_tokens or 0)
@@ -584,6 +672,8 @@ def _finish(
             conn.execute(
                 text(COUNT_TOKENS), {"ws": call.workspace_id, "id": run.run_id, "metric": metric, "tokens": tokens}
             )
+        if unreadable is not None:
+            _mark_unreadable(conn, call, unreadable.seen)
 
 
 def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
@@ -617,7 +707,7 @@ def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
 
 def _fake_hop(
     config: AppConfig, fake: Fake | None, call: Call, run: _Prepared, end: float,
-    sending: Callable[[float], AbstractContextManager[None]],
+    sending: Callable[[float], AbstractContextManager[dict[str, str]]],
 ) -> outbound.Reply:  # fmt: skip
     """The last hop to a fake entry: where it may go and the last decision as for any entry, then the fake answers in
     place of the network (ADR-036 point 10)."""
@@ -629,7 +719,7 @@ def _fake_hop(
             raise outbound.Refused("host_model_not_configured")
     elif target.location != "remote":
         raise outbound.Refused("not_a_direct_target")
-    with sending(end):
+    with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
         # Where a request is written: under the last decision's locks. The fake's receiving it is waited for until
@@ -653,10 +743,12 @@ def _fake_hop(
 
 
 def send(
-    engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None
-) -> outbound.Reply:
+    engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None,
+    trust: Path | None = None,
+) -> outbound.Reply:  # fmt: skip
     """Checks, records and sends one model call; returns a 2xx reply that carries what its role must give back.
-    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10)."""
+    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10). `trust`: a
+    PEM file of the certificates a test trusts; otherwise the system's."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
     # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
     # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
@@ -673,14 +765,16 @@ def send(
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target
-    deciding = _decided_again(engine, call, run)
+    deciding = _decided_again(engine, call, run, config.master_key)
     try:
         if target.provider_type == FAKE:
             reply = _fake_hop(config, fake, call, run, end, deciding)
         else:
-            reply = outbound.post_json(config, target, adapter.PATHS[target.role], run.body, end=end, sending=deciding)
+            path = adapter.PATHS[target.role]
+            reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, trust=trust)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False))
+        unreadable = exc if isinstance(exc, _KeyUnreadable) else None
+        _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
         raise Blocked(exc.reason) from None
     except outbound.Unavailable as exc:
         unread = _unread(run, written=exc.sent)  # no usable reply
