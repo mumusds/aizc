@@ -934,20 +934,37 @@ for (const [user, workspace, revision] of [
   });
 }
 
-test('settings read while the same user signed in again elsewhere are not judged by: they are read again later', async () => {
+test('settings read while the same user signed in again elsewhere are not judged by: read again, sent in that session', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
   const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const tokens: (string | undefined)[] = []; // the CSRF token of each save sent
   const sends: (RequestInit | undefined)[] = [];
+  // The server checks the token against the session cookie before anything else (backend/app/auth.py).
+  const checked = (answer: () => Response) => (init?: RequestInit) => {
+    const token = (init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token'];
+    tokens.push(token);
+    sends.push(init);
+    return token === whoami.csrf_token ? answer() : json(403, { error: { code: 'csrf_failed' } });
+  };
   const asked = server(
     () => json(200, read),
-    () => json(502, {}),
+    checked(() => json(502, {})),
     () => {
       whoami = { ...ME, csrf_token: 't2' }; // another session of u1 in w1, in a browser without Web Locks
       return json(200, read);
     },
-    () => json(200, read),
-    keep(sends, () => json(200, { ...read, revision: '5' })),
+    () => json(200, read), // read again: the same session before and after, the same revision
+    checked(() => json(200, { ...read, revision: '5' })), // sent again with this page's token: refused
+    () => json(200, read), // judged again by the section opened for the session taken
+    checked(() => json(200, { ...read, revision: '5' })),
   );
+  const answers = globalThis.fetch;
+  let asking = 0;
+  let answer: (response: Response) => void = () => {};
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 6 // asked again for the token refused: held here
+      ? new Promise<Response>((resolve) => (answer = resolve))
+      : answers(url, init)) as typeof fetch;
   const container = await open();
   await click(switches(container)[0]);
   await flush();
@@ -956,10 +973,15 @@ test('settings read while the same user signed in again elsewhere are not judged
   assert.equal(pendingSave()?.revision, '4', 'kept');
   await act(async () => mock.timers.tick(3000));
   await flush();
-  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT], 'read again, the same revision: sent again');
-  assert.equal(sends.length, 1);
+  assert.deepEqual([asking, tokens], [6, ['t', 't']]);
+  assert.equal(pendingSave()?.revision, '4', 'still kept: refused for its token, not judged');
+  await act(async () => answer(json(200, whoami)));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT, GET, PUT]);
+  assert.deepEqual(tokens, ['t', 't', 't2'], 'sent again in the session taken');
+  assert.deepEqual(saved(sends[2]), saved(sends[0]), 'as it was: the same body and If-Match');
   assert.ok(pendingSave() === null);
-  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.ok(rows(container).length === 1);
 });
 
 test('a save whose check finds another account after the settings drops it then; the first account back reads only', async () => {
