@@ -1,4 +1,4 @@
-import { type FormEvent, useId, useState } from 'react';
+import { type FormEvent, useEffect, useId, useState } from 'react';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import type { HostModel, Provider } from './modelSaves.ts';
@@ -76,6 +76,12 @@ export function RemoteDialog({
   const [input, setInput] = useState(entry?.input_price == null ? '' : String(entry.input_price));
   const [output, setOutput] = useState(entry?.output_price == null ? '' : String(entry.output_price));
   const [problem, setProblem] = useState<Problem | null>(null);
+  // Each refused submit: its field, once marked, takes the focus. The dialog's body scrolls to it, and the error that
+  // describes it is read out with it (from the button, neither would be seen or heard).
+  const [refusals, setRefusals] = useState(0);
+  useEffect(() => {
+    if (refusals > 0) document.getElementById(form)?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [refusals, form]);
   const stored = entry?.api_key_configured === true;
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -99,7 +105,11 @@ export function RemoteDialog({
               : outputPrice === undefined
                 ? 'output'
                 : null;
-    if (found !== null || inputPrice === undefined || outputPrice === undefined) return setProblem(found);
+    if (found !== null || inputPrice === undefined || outputPrice === undefined) {
+      setProblem(found);
+      setRefusals((count) => count + 1);
+      return;
+    }
     onClose();
     onSave({
       name: name.trim(),

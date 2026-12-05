@@ -2753,9 +2753,11 @@ test('19 entries: a cloud model can be added, and then the add buttons wait', as
   assert.equal(barButton(container, 'settings.models.add_remote')?.title, '');
   await click(barButton(container, 'settings.models.add_remote'));
   await fill(NAME, 'm19');
+  await fill(URL_, 'https://api.example.com/v1');
   await fill(MODEL, 'gpt-x');
   await click(dialogButton('settings.models.add'));
   assert.equal(saved(sends[0]).body.providers.length, 20);
+  assert.equal(saved(sends[0]).body.providers[19]?.base_url, 'https://api.example.com/v1');
   assert.equal(barButton(container, 'settings.models.add_remote')?.disabled, true);
   assert.equal(barButton(container, 'settings.models.add_host')?.disabled, true);
 });
@@ -2845,6 +2847,32 @@ test('an address left as it was goes back exactly as stored, spaces and all', as
 
 // ADR-042 point 8: a dialog confirmed after the settings were read anew goes the way of a 412. Here the new day's
 // reading brings what another tab saved meanwhile, or (the last) a model the instance no longer runs.
+const ONE_APART: [string, HostModel][] = [
+  ['its role', { ...HOST, role: 'embedding' }],
+  ['its model', { ...HOST, model_name: 'qwen-coder' }],
+];
+for (const [what, other] of ONE_APART) {
+  test(`a host model apart from a taken one in ${what} alone is still free, and is the one added`, async () => {
+    const taken = entry({ name: '甲', location: 'host', ...HOST });
+    const read = { ...settings([taken]), host_models: [HOST, other] };
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, { ...read, revision: '2' })),
+    );
+    const container = await open();
+    await click(barButton(container, 'settings.models.add_host'));
+    const select = fieldOf(zh['settings.models.host_model'])?.control;
+    assert.equal(select instanceof dom.window.HTMLSelectElement ? select.options.length : 0, 1);
+    await click(dialogButton('settings.models.add'));
+    const added = saved(sends[0]).body.providers[1];
+    assert.deepEqual(
+      [added?.role, added?.model_name, added?.provider_type, added?.base_url],
+      [other.role, other.model_name, other.provider_type, other.base_url],
+    );
+  });
+}
+
 const chooseSecond = async () => {
   const select = fieldOf(zh['settings.models.host_model'])?.control;
   await act(async () => {
@@ -3048,16 +3076,22 @@ test('once the 20th entry is added, the add button waits: focus goes to the tabl
   const many = Array.from({ length: 19 }, (_, at) => entry({ name: `m${at}` }));
   const read = settings(many);
   let answer: (response: Response) => void = () => {};
+  const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
-    () => new Promise<Response>((resolve) => (answer = resolve)),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (answer = resolve));
+    },
   );
   const container = await open();
   barButton(container, 'settings.models.add_remote')?.focus();
   await click(barButton(container, 'settings.models.add_remote'));
   await fill(NAME, 'm19');
+  await fill(URL_, 'https://api.example.com/v1');
   await fill(MODEL, 'gpt-x');
   await click(dialogButton('settings.models.add'));
+  assert.equal(saved(sends[0]).body.providers[19]?.base_url, 'https://api.example.com/v1');
   await act(async () => answer(json(200, { ...read, providers: [...many, entry({ name: 'm19' })], revision: '2' })));
   assert.equal(barButton(container, 'settings.models.add_remote')?.disabled, true);
   assert.equal(document.activeElement, container.querySelector('.table-wrap'));
@@ -3272,8 +3306,10 @@ test('a cloud model with every field wrong is told one field at a time, in the p
     [OUTPUT, '2', 'settings.models.bad_price'],
   ] as const;
   for (const [label, right, key] of steps) {
+    dialogButton('settings.models.add')?.focus();
     await click(dialogButton('settings.models.add'));
     assert.deepEqual(errors(), [[label, zh[key]]]);
+    assert.equal(document.activeElement, fieldOf(label)?.control, `focus on ${label}, its error read with it`);
     await fill(label, right);
   }
   assert.deepEqual(asked, [GET], 'nothing sent while a field is wrong');
