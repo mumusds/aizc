@@ -96,12 +96,15 @@ def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.
         )  # fmt: skip
 
 
-def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake | None) -> jobs.Claimed:
-    """Claims the workspace's due probe and runs it as the worker does."""
+def run_once(
+    engine: Engine, config: AppConfig, account: Account, fake: Fake | None, calls: Engine | None = None
+) -> jobs.Claimed:
+    """Claims the workspace's due probe and runs it as the worker does; the handler on `calls`, an engine of its own as
+    in production, if given."""
     claimed_at = time.monotonic()
     job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
     assert job is not None
-    worker.run_job(engine, job, probe.handler(config, engine, fake=fake), LEASE, claimed_at)
+    worker.run_job(engine, job, probe.handler(config, calls or engine, fake=fake), LEASE, claimed_at)
     return job
 
 
@@ -862,16 +865,19 @@ def test_a_role_found_unsafe_by_the_last_decision_stops_the_worker(
     """A probe's last decision, on a new connection, finds the database role unsafe, before anything is written, and
     recording the run would raise the database's error. The worker's fatal flag is set (its cycle stops on it): the
     egress wrote nothing more and let the error go on as it is. The job stays running, its run as reserved, to the
-    job's lease; the fake was not reached."""
+    job's lease; the fake was not reached. R2-01: the handler has an engine of its own, as in production, so the
+    heartbeat's connections are not in the pool the decision takes a new one from."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
     found, fake = RuntimeRoleError("found by a new connection"), Fake()
-    recorded = unsafe_last_decision(monkeypatch, engine, found, recording_fails=True)
+    calls = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role
     try:
-        run_once(engine, live_config, account, fake)
+        recorded = unsafe_last_decision(monkeypatch, calls, found, recording_fails=True)
+        run_once(engine, live_config, account, fake, calls)
         assert worker._Fatal.found.is_set()
     finally:
         worker._Fatal.found.clear()
+        calls.dispose()
     assert recorded == [] and fake.calls == [] and job_row(live_db, job_id) == ("running", 1, None)
     assert outcomes(live_db, job_id) == [("running", "none")]  # as reserved: not settled
 
