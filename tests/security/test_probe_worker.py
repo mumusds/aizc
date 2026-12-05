@@ -312,6 +312,10 @@ def test_an_attempt_whose_lease_is_gone_changes_nothing(
         ("http_status", "none", worker.Retry("http_status")),
         ("timed_out", None, worker.Retry("timed_out")),
         ("lease_lost", None, worker.Retry("lease_lost")),
+        ("price_changed", "none", worker.Fail("provider_changed")),
+        ("entry_changed", "none", worker.Fail("provider_changed")),
+        ("entry_not_found", "none", worker.Fail("provider_changed")),
+        ("day_changed", "none", worker.Retry("day_changed")),
     ],
 )
 def test_what_an_attempt_the_egress_did_not_complete_does_to_the_job(
@@ -405,3 +409,37 @@ def test_a_refusal_by_the_last_hop_on_the_entry_fails_the_job(
     run_once(engine, config, account, None)
     assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
     assert outcomes(live_db, job) == [("failed", "failed")]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        'UPDATE provider_configs SET capabilities = \'{"prices": {"input": 100, "output": 101}}\' WHERE id = %s',
+        "UPDATE provider_configs SET model_name = 'other' WHERE id = %s",
+        "DELETE FROM provider_configs WHERE id = %s",
+    ],
+    ids=["repriced", "another model", "gone"],
+)
+def test_an_entry_changed_after_the_reservation_ends_the_job_provider_changed(
+    change: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """Between the attempt's reservation and its last hop the entry is repriced, given another model, or deleted: the
+    last hop sends nothing (price_changed, entry_changed, entry_not_found), and the job ends provider_changed, not
+    retried, whatever attempts are left (ADR-036 point 6: another version than the one confirmed, whichever step saw
+    it)."""
+    account, provider = entry()
+    job = queued(engine, live_db, account, provider)
+    preparing = egress._prepare
+
+    def prepare(*args: Any, **kwargs: Any) -> Any:
+        prepared = preparing(*args, **kwargs)
+        with live_db.admin() as su:
+            su.execute(change, (provider,))
+        return prepared
+
+    monkeypatch.setattr(egress, "_prepare", prepare)
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job) == ("failed", 1, "provider_changed")
+    assert fake.calls == [] and outcomes(live_db, job) == [("failed", "none")]

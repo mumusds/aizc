@@ -12,9 +12,10 @@ the query and the one document for a rerank entry.
 The worker runs each attempt (`handler`): the egress decides it under the settings row's and the job row's locks,
 records its run with the job, and sends it. A run that ended `ok` ends the job succeeded, one that ended `failed` (on
 the entry) ends it failed, and `none` retries while attempts are left; the egress's refusals for the job (the version
-confirmed, what was allowed, the day's budget) end it failed. While a run of the job still in flight holds part of what
-is left, the attempt is decided again within the same claim, its locks let go and its lease renewed meanwhile, so no
-attempt is used. An attempt whose lease is gone writes nothing back.
+confirmed, what was allowed, the day's budget) end it failed, and an entry repriced, changed or gone by the last hop
+ends it `provider_changed`. While a run of the job still in flight holds part of what is left, the attempt is decided
+again within the same claim, its locks let go and its lease renewed meanwhile, so no attempt is used. An attempt whose
+lease is gone writes nothing back.
 """
 
 import threading
@@ -43,6 +44,9 @@ WAIT_BOUND = TIMEOUT + egress.PROBE_GRACE + 30.0
 STEP = timedelta(seconds=WAIT_BOUND + TIMEOUT + 60.0)  # the handler's: waiting, one attempt, and writing back
 # The egress's refusals that end the job failed, whatever its run's outcome (ADR-036 point 6).
 JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exhausted"})
+# The last hop's refusals of an entry whose prices or identity changed since the attempt reserved, or that is gone:
+# another version than the one confirmed, so the job ends provider_changed, whichever step saw it (ADR-036 point 6).
+CHANGED = frozenset({"price_changed", "entry_changed", "entry_not_found"})
 READ_ROLE = "SELECT role FROM provider_configs WHERE workspace_id = :ws AND id = :id"
 JOB = jobs.JobType(
     AI_PROBE,
@@ -102,6 +106,8 @@ def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
 
 def _ended(refused: egress.Blocked) -> worker.Outcome:
     """What an attempt the egress did not complete does to the job (ADR-036 point 6)."""
+    if refused.reason in CHANGED:
+        return worker.Fail("provider_changed")
     if refused.reason in JOB_FAILURES or refused.outcome == "failed":
         return worker.Fail(refused.reason)
     # `none`, or no run: says nothing of the entry. After `lease_lost` the write-back finds the lease gone (the egress
