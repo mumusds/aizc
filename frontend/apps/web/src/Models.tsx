@@ -146,19 +146,20 @@ export function Models() {
       put(kept.body, kept.revision).then(
         (answer) => settled(answer, kept.done),
         (failure: unknown) => {
+          // No answer, or none of the operation's: still not known. 412: saved since, so the reading shows it, with a
+          // word to look. 503 (the missing key): refused before the revision was looked at, so it says nothing of the
+          // first; read again, and judged by that. 409 or 422: the first is judged by the same settings, so it is not
+          // saved either. 403 or 429: this one was not handled. 401: kept for whoever signs in again.
           if (failure instanceof ApiFailure && failure.status === 200) madeUnseen(kept.done);
-          else if (!refused(failure))
-            later(); // no answer, or not one of the operation's: still not known
-          else if (failure.status === 412)
-            settle(); // saved since: the reading shows it, with a word to look
+          else if (!refused(failure)) later();
+          else if (failure.status === 412) settle();
           else if (failure.status === 503) {
-            // Refused before the revision was looked at: says nothing of the first. Read again, and judged by that.
             keepSave({ ...kept, again: false });
             settle();
           } else if (failure.status === 409 || failure.status === 422) {
-            settled(current); // the first is judged by the same settings: it is not saved either
+            settled(current);
             notify(refusal(failure), 'warn');
-          } else if (!(failure instanceof SessionEnded)) later(); // 403 or 429: this one was not handled
+          } else if (!(failure instanceof SessionEnded)) later();
         },
       );
     }, later);
