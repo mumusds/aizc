@@ -63,12 +63,11 @@ digest to tell entries apart is checked; it changes nothing. A key is never retu
 response says only api_key_configured.
 """
 
-import hashlib
 import json
 import math
 import sys
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -78,8 +77,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
-from app.ai import keys
-from app.ai.adapter import EXACT
+from app.ai import fingerprint, keys
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -114,7 +112,7 @@ PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's id
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
-READ_SETTINGS = """
+READ_SETTINGS = f"""
     SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
@@ -125,12 +123,8 @@ READ_SETTINGS = """
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
-                                  -- what version hashes: the stored values to their last digit, not as doubles;
-                                  -- JSON null is no price, as a missing one
-                                  NULLIF((capabilities->'prices'->'input')::text, 'null') AS input_price_stored,
-                                  NULLIF((capabilities->'prices'->'output')::text, 'null') AS output_price_stored,
                                   base_url AS stored_base_url,
-                                  capabilities->>'key_mac' AS key_digest  -- ADR-036: never decrypted here
+                                  {fingerprint.stored()}  -- ADR-036: what version hashes; no key decrypted here
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -146,7 +140,7 @@ READ_SETTINGS = """
     -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
     CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
                        date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours' AS next) day
-    LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
+    LEFT JOIN ai_settings s ON s.workspace_id = w.id"""  # noqa: S608  # fingerprint.stored is constant SQL
 
 
 def _decimal(amount: float | None) -> Decimal | None:
@@ -155,38 +149,6 @@ def _decimal(amount: float | None) -> Decimal | None:
 
 
 NOT_SHOWN = ("created_at", "base_url", "stored_base_url", "key_digest", "input_price_stored", "output_price_stored")
-
-
-def _price(stored: str | None) -> str | None:
-    """A stored price (its JSON text) as version hashes it: a number as its exact amount, one way however it is
-    written (1.50 and 1.5 alike: a save rewrites 1.50 as 1.5 and the egress prices them alike), to its last digit
-    (read as doubles, prices stored around setAISettings could differ and hash alike; T029 slice 4a R2-01, R3-01);
-    any other JSON value as its text."""
-    if stored is None:
-        return None
-    try:
-        amount = Decimal(stored)
-    except InvalidOperation:  # a string, true, an object: never a price the egress takes
-        return stored
-    with localcontext(EXACT):  # normalize rounds to the context's precision: none here
-        return str(amount.normalize())
-
-
-def version(entry: Mapping[str, Any]) -> str:
-    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
-    digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
-    version. The address counts as getAISettings shows it, with whether the stored one is plain: a stored address that
-    is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must
-    not hash it (R3-06). A connector's address is the connector's own, so it does not count. The prices count as
-    the amounts stored (`_price`)."""
-    stored = entry["stored_base_url"]
-    address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
-    canonical = [
-        entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
-        None if entry["connector_id"] is None else str(entry["connector_id"]),
-        _price(entry["input_price_stored"]), _price(entry["output_price_stored"]), entry["key_digest"],
-    ]  # fmt: skip
-    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
@@ -215,7 +177,7 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
             schemas.AIProvider(
                 **{k: v for k, v in e.items() if k not in NOT_SHOWN},
                 base_url=shown_url(e["base_url"]),
-                version=version(e),
+                version=fingerprint.version(e),
                 healthy=None,
                 last_checked_at=None,
             )
