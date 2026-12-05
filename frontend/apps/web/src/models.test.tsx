@@ -64,6 +64,7 @@ type Read = AISettings & {
   host_models: unknown[];
 };
 const ROUTING = { generation_public: null, generation_private: null, embedding: null, rerank: null };
+/** The instance's host models are those of the host entries not retired (ai_settings.py read_settings). */
 const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   enabled: true,
   remote_content_policy: 'public_only',
@@ -74,7 +75,9 @@ const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   embedding_dimension: 1024,
   output_locale: null,
   routing: ROUTING,
-  host_models: [],
+  host_models: providers
+    .filter((each) => each.location === 'host' && !each.retired)
+    .map(({ base_url, provider_type, role, model_name }) => ({ base_url, provider_type, role, model_name })),
   providers,
   revision: '1',
   ...fields,
