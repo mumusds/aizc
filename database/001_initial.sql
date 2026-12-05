@@ -549,6 +549,8 @@ CREATE INDEX resource_tags_by_tag ON resource_tags(workspace_id,tag_id,resource_
 CREATE INDEX relations_target ON relations(workspace_id,target_resource_id);
 CREATE INDEX content_versions_resource ON content_versions(workspace_id,resource_id,created_at DESC);
 CREATE INDEX ai_runs_recent ON ai_runs(workspace_id,created_at DESC);
+-- ADR-041：一个任务的运行（探测的每次尝试前按任务汇总，持着设置行与任务行），不扫工作区的全部历史。
+CREATE INDEX ai_runs_job ON ai_runs(workspace_id,job_id) WHERE job_id IS NOT NULL;
 CREATE INDEX audit_recent ON audit_events(workspace_id,created_at DESC);
 CREATE INDEX reminders_due ON reminders(remind_at) WHERE state='scheduled';
 CREATE INDEX reminders_user ON reminders(workspace_id,user_id,remind_at) WHERE state='scheduled';
