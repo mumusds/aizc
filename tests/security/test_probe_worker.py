@@ -23,7 +23,7 @@ from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
 from test_egress_probe import CEILING, PRICED, between, confirmed, earlier_run, ends, in_flight
-from test_egress_settlement import NOWHERE, add_entry
+from test_egress_settlement import NOWHERE, add_entry, unsafe_last_decision
 from test_outbound import Recorder
 
 from app import jobs, worker
@@ -96,12 +96,15 @@ def queued(engine: Engine, live_db: LiveDatabase, account: Account, entry: uuid.
         )  # fmt: skip
 
 
-def run_once(engine: Engine, config: AppConfig, account: Account, fake: Fake | None) -> jobs.Claimed:
-    """Claims the workspace's due probe and runs it as the worker does."""
+def run_once(
+    engine: Engine, config: AppConfig, account: Account, fake: Fake | None, calls: Engine | None = None
+) -> jobs.Claimed:
+    """Claims the workspace's due probe and runs it as the worker does; the handler on `calls`, an engine of its own as
+    in production, if given."""
     claimed_at = time.monotonic()
     job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
     assert job is not None
-    worker.run_job(engine, job, probe.handler(config, engine, fake=fake), LEASE, claimed_at)
+    worker.run_job(engine, job, probe.handler(config, calls or engine, fake=fake), LEASE, claimed_at)
     return job
 
 
@@ -853,6 +856,30 @@ def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
     finally:
         worker._Fatal.found.clear()
     assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at
+
+
+def test_a_role_found_unsafe_by_the_last_decision_stops_the_worker(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """A probe's last decision, on a new connection, finds the database role unsafe, before anything is written, and
+    recording the run would raise the database's error. The worker's fatal flag is set (its cycle stops on it): the
+    egress wrote nothing more and let the error go on as it is. The job stays running, its run as reserved, to the
+    job's lease; the fake was not reached. R2-01: the handler has an engine of its own, as in production, so the
+    heartbeat's connections are not in the pool the decision takes a new one from."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    found, fake = RuntimeRoleError("found by a new connection"), Fake()
+    calls = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role
+    try:
+        recorded = unsafe_last_decision(monkeypatch, calls, found, recording_fails=True)
+        run_once(engine, live_config, account, fake, calls)
+        assert worker._Fatal.found.is_set()
+    finally:
+        worker._Fatal.found.clear()
+        calls.dispose()
+    assert recorded == [] and fake.calls == [] and job_row(live_db, job_id) == ("running", 1, None)
+    assert outcomes(live_db, job_id) == [("running", "none")]  # as reserved: not settled
 
 
 def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
