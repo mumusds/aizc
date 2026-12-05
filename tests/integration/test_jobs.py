@@ -1108,16 +1108,19 @@ def ending(
 
 
 @pytest.mark.parametrize(
-    ("retryable", "verdict", "expected"),
+    ("retryable", "attempts", "verdict", "expected"),
     [
-        (True, None, ("retry_wait", "boom")),
-        (True, jobs.Verdict("waiting"), ("retry_wait", "boom")),
-        (True, jobs.Verdict("succeeded"), ("succeeded", None)),
-        (True, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
-        (True, jobs.Verdict("failed"), ("failed", "boom")),
-        (False, None, ("failed", "boom")),
-        (False, jobs.Verdict("succeeded"), ("succeeded", None)),
-        (False, jobs.Verdict("failed", "its_own"), ("failed", "boom")),
+        (True, 3, None, ("retry_wait", "boom")),
+        (True, 3, jobs.Verdict("waiting"), ("retry_wait", "boom")),
+        (True, 3, jobs.Verdict("succeeded"), ("succeeded", None)),
+        (True, 3, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
+        (True, 3, jobs.Verdict("failed"), ("failed", "boom")),
+        (True, 1, None, ("failed", "boom")),
+        (True, 1, jobs.Verdict("succeeded"), ("succeeded", None)),
+        (True, 1, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
+        (False, 3, None, ("failed", "boom")),
+        (False, 3, jobs.Verdict("succeeded"), ("succeeded", None)),
+        (False, 3, jobs.Verdict("failed", "its_own"), ("failed", "boom")),
     ],
     ids=[
         "retry",
@@ -1125,18 +1128,22 @@ def ending(
         "retry succeeded",
         "retry failed",
         "retry failed no code",
+        "last retry",
+        "last retry succeeded",
+        "last retry failed",
         "fail",
         "fail succeeded",
         "fail failed",
     ],
 )
 def test_a_failure_written_back_ends_as_the_type_s_records_say_holding_the_job_s_row(
-    retryable: bool, verdict: jobs.Verdict | None, expected: tuple[str, str | None], engine: Engine,
+    retryable: bool, attempts: int, verdict: jobs.Verdict | None, expected: tuple[str, str | None], engine: Engine,
     live_db: LiveDatabase, workspace: uuid.UUID,
 ) -> None:  # fmt: skip
-    """Succeeded ends the job succeeded, whatever failed; failed ends a retry failed, with the records' code if they
-    have one; a failure that retries no more keeps its own code; nothing, or waiting, leaves the failure as it was."""
-    job = ending(engine, live_db, workspace, verdict, max_attempts=3)
+    """Succeeded ends the job succeeded, whatever failed; failed ends a retryable failure failed, on the last attempt
+    too, with the records' code if they have one (R1-04, 4c-2a); a failure that is not retryable keeps its own code;
+    nothing, or waiting, leaves the failure as it was."""
+    job = ending(engine, live_db, workspace, verdict, max_attempts=attempts)
     assert jobs.fail(engine, job, "boom", retryable=retryable) == expected[0]
     found = row(live_db, job.id)
     assert (found["state"], found["error_code"]) == expected and HELD_WHEN_ASKED[job.id] is True
@@ -1188,16 +1195,19 @@ def test_reaping_a_last_lease_does_not_wait_for_a_row_held_elsewhere(
         holder.autocommit = False
         holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE", (job.id,))
         thread, outcome = in_background(lambda: jobs.reap(engine, workspace))
-        waited = False
-        while thread.is_alive():
-            seen = watcher.execute(
-                "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
-                (holder.info.backend_pid,),
-            ).fetchone()
-            waited = waited or bool(seen and seen[0])
-            time.sleep(0.01)
-        thread.join(5)
-        assert outcome == [[]] and not waited and job.id not in HELD_WHEN_ASKED
-        holder.rollback()
+        waited, deadline = False, time.monotonic() + 10
+        try:
+            while thread.is_alive() and time.monotonic() < deadline:
+                seen = watcher.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                    (holder.info.backend_pid,),
+                ).fetchone()
+                waited = waited or bool(seen and seen[0])
+                time.sleep(0.01)
+            ended_while_held = not thread.is_alive()
+        finally:  # the row let go before the thread is joined: a reaping that waits for it ends (R1-03, 4c-2a)
+            holder.rollback()
+            thread.join(10)
+    assert ended_while_held and outcome == [[]] and not waited and job.id not in HELD_WHEN_ASKED
     assert jobs.reap(engine, workspace) == [job.id]
     assert row(live_db, job.id)["state"] == "succeeded" and HELD_WHEN_ASKED[job.id] is True
