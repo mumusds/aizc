@@ -1309,21 +1309,40 @@ def test_the_reaper_leaves_a_probe_whose_row_a_settlement_holds_for_the_next_rou
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
 
 
+def settled_now(live_db: LiveDatabase, run: uuid.UUID, state: str, result: dict[str, Any]) -> None:
+    """That run is settled now, as a settlement records it: its state, its result and the database's time it was
+    checked at."""
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE ai_runs SET state = %s,"
+            " result = result || %s::jsonb || jsonb_build_object('checked_at', clock_timestamp()) WHERE id = %s",
+            (state, json.dumps(result), run),
+        )
+
+
 @pytest.mark.parametrize("ok_first", [True, False], ids=["ok first", "failed first"])
 def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_failed(
     ok_first: bool, engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
 ) -> None:
     """R2-02 (4c-2a): its lease handed over, the earlier attempt and the one that took over both wrote their requests;
     one run ended failed, the other ok, before the last lease passed. An ok decides the job (ADR-036 point 6: an ok
-    ends it succeeded), in whichever order they ended."""
+    ends it succeeded), in whichever order they were settled (R4-01: the runs made in the same order, settled in
+    either, each checked at the database's time)."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
     job = expired_last_claim(engine, live_db, account, job_id)
-    ok_age, failed_age = (20, 10) if ok_first else (10, 20)
-    earlier_run(live_db, account, provider, job, "succeeded", reserved=str(CEILING),
-                result={"probe_outcome": "ok", "status": 200}, age=ok_age)  # fmt: skip
-    earlier_run(live_db, account, provider, job, "failed", reserved=str(CEILING),
-                result={"probe_outcome": "failed", "error": "bad_reply", "status": 200}, age=failed_age)  # fmt: skip
+    ok_one = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=20)
+    failed_one = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=10)
+    settling = [(ok_one, "succeeded", {"probe_outcome": "ok", "status": 200}),
+                (failed_one, "failed", {"probe_outcome": "failed", "error": "bad_reply", "status": 200})]  # fmt: skip
+    for run, state, result in settling if ok_first else reversed(settling):
+        settled_now(live_db, run, state, result)
+    with live_db.admin() as su:
+        later = su.execute(
+            "SELECT id FROM ai_runs WHERE job_id = %s ORDER BY (result->>'checked_at')::timestamptz DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+    assert later == ((failed_one,) if ok_first else (ok_one,))
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
 
