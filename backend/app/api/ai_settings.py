@@ -67,6 +67,7 @@ import json
 import math
 import sys
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -77,7 +78,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
-from app.ai import fingerprint, keys
+from app.ai import fingerprint, keys, probe
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
 from app.config import plain_http_url, shown_url
@@ -124,7 +125,9 @@ READ_SETTINGS = f"""
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
                                   base_url AS stored_base_url,
-                                  {fingerprint.stored()}  -- ADR-036: what version hashes; no key decrypted here
+                                  {fingerprint.stored()},  -- ADR-036: what version hashes; no key decrypted here
+                                  -- ADR-036 point 6: the last probe's result, as the write-back writes one, else none
+                                  CASE WHEN {probe.WRITTEN_RESULT} THEN capabilities->'probe' END AS probe
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -148,7 +151,15 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
-NOT_SHOWN = ("created_at", "base_url", "stored_base_url", "key_digest", "input_price_stored", "output_price_stored")
+NOT_SHOWN = (
+    "created_at",
+    "base_url",
+    "stored_base_url",
+    "key_digest",
+    "input_price_stored",
+    "output_price_stored",
+    "probe",
+)
 
 
 MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
@@ -162,6 +173,21 @@ def _spent_shown(spent: Decimal) -> float:
     return shown if shown > 0 or spent == 0 else math.ulp(0.0)
 
 
+def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, datetime | None]:
+    """An entry's health and when it was checked (AIProvider.healthy, last_checked_at): its last probe's result, only
+    while the version probed is the entry's own (ADR-036 point 6: changed since, it was another model, price or key),
+    else null, as never probed. A check time no Python datetime holds in UTC (a year past 9999, or before the first)
+    is not shown either."""
+    found = entry["probe"]
+    if found is None or found["version"] != version:
+        return None, None
+    try:
+        checked = datetime.fromisoformat(found["checked_at"]).astimezone(UTC)  # one BC is not ISO 8601 to Python
+    except (ValueError, OverflowError):
+        return None, None
+    return found["healthy"], checked
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
@@ -172,19 +198,22 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         embedding_dimension=1024,
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
-        providers=[
-            # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
-            schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in NOT_SHOWN},
-                base_url=shown_url(e["base_url"]),
-                version=fingerprint.version(e),
-                healthy=None,
-                last_checked_at=None,
-            )
-            for e in row.providers
-        ],
+        providers=[_provider(e) for e in row.providers],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+    )
+
+
+def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
+    """An entry as getAISettings shows it."""
+    version = fingerprint.version(entry)
+    healthy, checked = _probed(entry, version)
+    return schemas.AIProvider(
+        **{k: v for k, v in entry.items() if k not in NOT_SHOWN},
+        base_url=shown_url(entry["base_url"]),
+        version=version,
+        healthy=healthy,
+        last_checked_at=checked,
     )
 
 
