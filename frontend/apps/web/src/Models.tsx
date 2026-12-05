@@ -6,7 +6,10 @@ import type { MessageKey } from './i18n.ts';
 import {
   type AISettings,
   type Done,
+  keepOnlyFor,
   keepSave,
+  markOutdated,
+  outdatedSession,
   pendingSave,
   type Provider,
   refusal,
@@ -92,6 +95,8 @@ export function Models() {
   const now = useNow();
   const { session, turn, recheck, current: epoch } = useSession();
   const me = session.state === 'in' ? { user: session.user.id, workspace: session.user.workspace_id } : null;
+  const since = session.state === 'in' ? session.since : null;
+  const token = session.state === 'in' ? session.user.csrf_token : null; // the one this page's writes carry
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
@@ -111,7 +116,7 @@ export function Models() {
   const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
   const away = useRef(false); // the page has been left: what comes now is not shown
   const left = useRef(new AbortController()); // this showing of the page; aborted when it is left
-  const taking = useRef(false); // signed in as another since a save was kept: the page is taking that session
+  const asking = useRef(false); // the page is asking who is signed in, to take that session
   const retry = useRef<{ timer?: ReturnType<typeof setTimeout>; wait: number }>({ wait: RETRY_MS });
 
   const show = (answer: AISettings) => {
@@ -172,15 +177,24 @@ export function Models() {
   };
   /**
    * Signed in as someone else since a save was kept: the page takes that session, and Root opens the section again for
-   * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is.
+   * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is: one asking at a
+   * time, given up when the page is left or the section closed (it holds the sign-ins back while it asks).
    */
   const takeOver = (first = true) => {
+    if (asking.current) return; // the one asking goes on when it has its answer
+    asking.current = true;
     const from = epoch();
-    void recheck(from).then(() => {
+    const leaving = left.current.signal;
+    void recheck(from, AbortSignal.any([leaving, opened.current.signal])).then(() => {
+      asking.current = false;
       if (closed() || epoch() !== from) return; // taken, or the section closed or the page left
-      if (first) notify('auth.unavailable', 'warn');
-      retry.current.timer = setTimeout(() => takeOver(false), retry.current.wait);
-      retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+      // Given up as the page was left, and it is back: asked again now.
+      if (leaving.aborted) takeOver(first);
+      else {
+        if (first) notify('auth.unavailable', 'warn');
+        retry.current.timer = setTimeout(() => takeOver(false), retry.current.wait);
+        retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+      }
     });
   };
   /**
@@ -201,10 +215,13 @@ export function Models() {
       // Given up when the page is left: the turn then holds the sign-ins back no longer.
       const signal = AbortSignal.any([limit, closed, leaving]);
       const who = () => call<User>('GET', '/auth/me', undefined, { signal, stale, status: 200 });
+      const theirs = (user: User) => user.id === kept.user && user.workspace_id === kept.workspace;
       const before = await who();
-      if (before.id !== kept.user || before.workspace_id !== kept.workspace) return 'other' as const;
+      if (!theirs(before)) return 'other' as const;
       const current = await call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 });
       const after = await who();
+      // Someone else by then: dropped as well. The same user and workspace in another session: read again.
+      if (!theirs(after)) return 'other' as const;
       return after.csrf_token === before.csrf_token ? current : ('moved' as const);
     }).then(
       (current) => {
@@ -215,7 +232,7 @@ export function Models() {
           keepSave(null);
           setDoubt(false);
           setSettings(null);
-          taking.current = true;
+          markOutdated(since); // remembered past this opening: the section reads nothing in this session
           retry.current.wait = RETRY_MS;
           takeOver();
         } else then(current);
@@ -227,8 +244,11 @@ export function Models() {
   };
   /** Reads the settings to learn what became of the save kept unsettled, and acts on it (ADR-042 point 7). */
   const settle = () => {
-    const kept = pendingSave();
-    if (!kept || closed()) return;
+    const found = pendingSave();
+    if (!found || closed()) return;
+    // A try starts: the wait after a refusal for the token, if there was one, is over.
+    const { refused: over, ...kept } = found;
+    if (over) keepSave(kept);
     readAs(kept, (current) => {
       if (current.revision !== kept.revision) {
         // Something was saved since: maybe this, maybe another's. Shown, with a word to look; never replayed.
@@ -244,6 +264,9 @@ export function Models() {
       }
       // Still the revision it named: it may yet arrive. Sent again as it was, its If-Match lets one of the two in.
       // An answer that comes after the page was left is not acted on: the save is judged again when it is back.
+      // A session taken meanwhile (its CSRF token already the one sent) is not this page's: the save stays kept, for
+      // the opening of that session to keep or drop.
+      if (epoch() !== since) return;
       const showing = page.current;
       put(kept.body, kept.revision, showing).then(
         (answer) => {
@@ -264,6 +287,12 @@ export function Models() {
           } else if (failure.status === 409 || failure.status === 422) {
             settled(current);
             notify(refusal(failure), 'warn');
+          } else if (failure.code === 'csrf_failed' && token !== null) {
+            // Refused for this page's token: who is signed in is asked (useApi), and the section opened again for
+            // that session. Given this very token again, that opening waits out what is left of this wait.
+            const wait = retry.current.wait;
+            later();
+            keepSave({ ...kept, refused: { token, at: Date.now() + wait, wait: retry.current.wait } });
           } else if (!(failure instanceof SessionEnded)) later();
         },
       );
@@ -274,7 +303,9 @@ export function Models() {
    * where focus goes back to when it ends (where it is now, unless said).
    */
   const save = (change: (body: Write) => Write, done: Done[] = [], from: Element | null = document.activeElement) => {
-    if (settings === null || me === null || sending.current) return;
+    // A session just taken (its CSRF token is the one requests carry now) before this page of the last one is
+    // replaced: what it shows is not that session's to send.
+    if (settings === null || me === null || sending.current || epoch() !== since) return;
     const body = change(written(settings));
     const late = settings.providers.find(
       (each) => each.retired && body.providers.some((p) => p.id === each.id && p.enabled),
@@ -336,12 +367,23 @@ export function Models() {
     const opening = new AbortController();
     opened.current = opening;
     away.current = false;
-    const kept = pendingSave();
     // A save kept for another user or another workspace is dropped: not sent, not mentioned.
-    if (kept && (kept.user !== me?.user || kept.workspace !== me?.workspace)) keepSave(null);
+    if (me) keepOnlyFor(me.user, me.workspace);
     const start = () => {
-      if (taking.current) takeOver();
-      else if (pendingSave()) {
+      const kept = pendingSave();
+      if (since !== null && outdatedSession() === since) takeOver();
+      else if (kept?.refused && kept.refused.token === token) {
+        // A resend refused for this very token: tried again when its wait is over, not at once. The mark stays until
+        // that try starts, so an opening again before then (a remount, the section left and back) waits as well. A
+        // clock set back waits no longer than the wait after that try; the time so set is kept, so an opening again
+        // waits only for what is left of it.
+        const now = Date.now();
+        const remaining = Math.min(Math.max(kept.refused.at - now, 0), kept.refused.wait);
+        keepSave({ ...kept, refused: { ...kept.refused, at: now + remaining } });
+        retry.current.wait = kept.refused.wait;
+        retry.current.timer = setTimeout(settle, remaining);
+        setDoubt(true);
+      } else if (kept) {
         setDoubt(true);
         settle();
       } else read();
@@ -382,11 +424,16 @@ export function Models() {
     return () => {
       opening.abort();
       clearTimeout(retry.current.timer);
+      // Closed with a save on its way (the section left, or opened again for a new session): it is not known now, and
+      // the next opening judges it; its answer, coming later, is not acted on.
+      page.current += 1;
+      if (inflight.current) keepSave(inflight.current);
+      inflight.current = null;
       window.removeEventListener('pagehide', hidden);
       window.removeEventListener('pageshow', back);
     };
     // Opened once per session: Root keys the settings page by it, so another session is another opening. What the
-    // effect calls reads only refs and functions that do not change, and `me` is the session's.
+    // effect calls reads only refs and functions that do not change, and `me` and `since` are the session's.
   }, []);
 
   // The controls wait while a save is on its way, and a browser moves focus off a control it disables (the budget

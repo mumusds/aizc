@@ -193,3 +193,17 @@ test('a switch, on or off, stands 3:1 from its thumb and from the panel it sits 
   }
   assert.deepEqual(failing, []);
 });
+
+test('under forced colours a switch is drawn by lines, its track and its thumb, so where the thumb sits still shows', () => {
+  const forced = rules.filter(
+    ({ file, context }) => file.endsWith('ui.css') && context === '@media (forced-colors: active)',
+  );
+  const lined = (selector: string) =>
+    forced.some(
+      ({ selector: group, declarations }) =>
+        group.split(',').some((each) => each.trim() === selector) &&
+        declarations.some(({ property, value }) => property === 'border' && /^1px solid$/.test(value.trim())),
+    );
+  assert.ok(lined('.switch'), 'the track');
+  assert.ok(lined('.switch::after'), 'the thumb');
+});

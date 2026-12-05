@@ -101,6 +101,10 @@ export type Done = [MessageKey, Record<string, string>?];
 /**
  * A save sent whose outcome is not known: what was sent, against which revision, and in whose name. `again` is false
  * once a resend was refused for the instance's missing key: a reading still naming the revision then ends it unsent.
+ * `refused`, once a resend was refused for its CSRF token: that token, when the next try may start (`at`, by the
+ * clock), and the wait after that one. An opening of the section for a session with that very token (the section
+ * opened again for it, or mounted again) waits out what is left, rather than sending again at once; the mark goes when
+ * that try starts.
  */
 export interface Unsure {
   user: string;
@@ -109,11 +113,26 @@ export interface Unsure {
   revision: string;
   done: Done[];
   again: boolean;
+  refused?: { token: string; at: number; wait: number };
 }
 let unsure: Unsure | null = null;
 export const pendingSave = () => unsure;
 export const keepSave = (save: Unsure | null) => {
   unsure = save;
+};
+/** Drops the save kept unless it is this user's in this workspace: it is theirs only (ADR-042 point 7). */
+export const keepOnlyFor = (user: string, workspace: string) => {
+  if (unsure && (unsure.user !== user || unsure.workspace !== workspace)) unsure = null;
+};
+
+/**
+ * The page's session (its `since`) that a kept save's check found is no longer the browser's: another tab signed in
+ * as someone else. Until the page takes the browser's session (a new `since`), the section reads nothing in it.
+ */
+let outdated: number | null = null;
+export const outdatedSession = () => outdated;
+export const markOutdated = (since: number | null) => {
+  outdated = since;
 };
 
 // The answers that say for sure the save was not made (setAISettings' own statuses), and the 503 that comes before
