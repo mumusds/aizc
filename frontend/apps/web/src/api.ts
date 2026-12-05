@@ -1,14 +1,19 @@
 // The API on the same origin (docs/07): the session cookie goes with every request, and a write carries the CSRF
 // token the session gave (X-CSRF-Token, docs/07 §9.1).
 
-/** A request the API refused (its Error code), or one that never reached it (code "unreachable", status 0). */
+/**
+ * A request the API refused (its Error code, and the request fields its details name), or one that never reached it
+ * (code "unreachable", status 0).
+ */
 export class ApiFailure extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string) {
+  readonly fields: readonly string[];
+  constructor(status: number, code: string, fields: readonly string[] = []) {
     super(code);
     this.status = status;
     this.code = code;
+    this.fields = fields;
   }
 }
 
@@ -55,6 +60,13 @@ export async function api<T>(
       throw new ApiFailure(response.status, 'incomplete');
     }
   }
-  const failure = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
-  throw new ApiFailure(response.status, failure?.error?.code ?? 'unknown');
+  const failure = (await response.json().catch(() => null)) as {
+    error?: { code?: string; details?: { fields?: unknown } };
+  } | null;
+  const fields = failure?.error?.details?.fields;
+  throw new ApiFailure(
+    response.status,
+    failure?.error?.code ?? 'unknown',
+    Array.isArray(fields) ? fields.filter((each): each is string => typeof each === 'string') : [],
+  );
 }

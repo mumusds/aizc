@@ -210,7 +210,8 @@ test('each entry shows its place, role, model, prices and one state, in the orde
     zh['settings.models.price'].replace('{input}', input).replace('{output}', output);
   const remote = zh['settings.models.remote'];
   const del = zh['settings.models.delete']; // every entry but the connector's can be deleted
-  const edits = zh['settings.models.edit'] + del; // only a remote entry can be edited
+  const hosts = zh['settings.models.test'] + del; // and tested
+  const edits = zh['settings.models.test'] + zh['settings.models.edit'] + del; // only a remote entry can be edited
   const generation = zh['settings.models.role.generation'];
   assert.deepEqual(rows(container), [
     ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine, edits],
@@ -223,7 +224,7 @@ test('each entry shows its place, role, model, prices and one state, in the orde
       zh['settings.models.role.embedding'],
       'bge-m3',
       zh['settings.models.retired'],
-      del,
+      hosts,
     ],
     [
       '旧的',
@@ -231,7 +232,7 @@ test('each entry shows its place, role, model, prices and one state, in the orde
       zh['settings.models.role.rerank'],
       'gpt-x',
       zh['settings.models.retired'],
-      del,
+      hosts,
     ],
     ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested'], ''],
     [
@@ -3313,4 +3314,377 @@ test('a cloud model with every field wrong is told one field at a time, in the p
     await fill(label, right);
   }
   assert.deepEqual(asked, [GET], 'nothing sent while a field is wrong');
+});
+
+// ADR-042 point 5: testing an entry (slice 5d-1).
+const TEST = 'POST /api/v1/settings/ai/test';
+const MAX = zh['settings.models.probe.max_cost'];
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const testButton = (container: Element, row: number) =>
+  [...(container.querySelectorAll('tbody tr')[row]?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['settings.models.test'],
+  );
+const confirmButton = () =>
+  [...(dialog()?.querySelectorAll<HTMLButtonElement>('.dialog__actions button') ?? [])].find(
+    (each) => each.textContent === zh['settings.models.test'],
+  );
+/** A testAIProvider request as it was sent: its Idempotency-Key and its body. */
+const probed = (init: RequestInit | undefined) => ({
+  key: (init?.headers as Record<string, string> | undefined)?.['Idempotency-Key'],
+  body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+});
+const failure = (status: number, code: string, fields: string[] = []) =>
+  json(status, {
+    error: { code, message: code, retryable: false, trace_id: 't', details: fields.length ? { fields } : {} },
+  });
+const RECEIPT = {
+  job_id: '00000000-0000-4000-8000-0000000000ab',
+  status_url: '/api/v1/jobs/00000000-0000-4000-8000-0000000000ab',
+};
+const offline: Answer = () => Promise.reject(new TypeError('network'));
+const dialogNote = () => dialog()?.querySelector('.note')?.textContent ?? null;
+const locked = () => {
+  const control = fieldOf(MAX)?.control;
+  return control instanceof dom.window.HTMLInputElement ? control.readOnly : undefined;
+};
+
+test('each entry but a connector one has Test, waiting with the first reason it cannot be tested', async () => {
+  const cases: [Partial<Provider>, keyof typeof zh | null][] = [
+    [{ name: '可测' }, null],
+    [{ name: '撤下', location: 'host', retired: true, enabled: false }, 'settings.models.probe.retired'],
+    [{ name: '停用', enabled: false, input_price: null }, 'settings.models.probe.need_on'],
+    [{ name: '缺价', output_price: null }, 'settings.models.probe.need_price'],
+    [{ name: '嵌入', location: 'host', role: 'embedding' }, null],
+  ];
+  server(() => json(200, settings(cases.map(([fields]) => entry(fields)))));
+  const container = await open();
+  assert.deepEqual(
+    cases.map((_, row) => [testButton(container, row)?.disabled, testButton(container, row)?.title]),
+    cases.map(([, why]) => [why !== null, why === null ? '' : zh[why]]),
+  );
+});
+
+test('with AI generation off, a generating entry waits for it (after retired and off), an embedding one does not', async () => {
+  server(() =>
+    json(
+      200,
+      settings(
+        [
+          entry({ name: '生成', input_price: null }),
+          entry({ name: '停用', enabled: false }),
+          entry({ name: '嵌入', location: 'host', role: 'embedding' }),
+          entry({ name: '内网', location: 'connector' }),
+        ],
+        { enabled: false },
+      ),
+    ),
+  );
+  const container = await open();
+  assert.deepEqual(
+    [0, 1, 2].map((row) => testButton(container, row)?.title),
+    [zh['settings.models.probe.need_ai'], zh['settings.models.probe.need_on'], ''],
+  );
+  assert.equal(testButton(container, 3), undefined, 'a connector entry is not tested');
+});
+
+test('a host model is tested at once with nothing to spend, its version and a new key; pressed again meanwhile, nothing more goes', async () => {
+  const host = entry({ name: '本机', location: 'host', version: 'b'.repeat(64) });
+  const sends: (RequestInit | undefined)[] = [];
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([host])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (answer = resolve));
+    },
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(testButton(container, 0));
+  assert.equal(dialog(), null);
+  await act(async () => answer(json(202, RECEIPT)));
+  assert.deepEqual(asked, [GET, TEST]);
+  const { key, body } = probed(sends[0]);
+  assert.match(String(key), UUID_V4);
+  assert.deepEqual(body, { allow_billable: true, max_cost: 0, provider_id: host.id, provider_version: 'b'.repeat(64) });
+  assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '本机')]);
+});
+
+test('a cloud model is tested once confirmed: its model, address and prices are shown, and 0.01 is what it may spend', async () => {
+  const cloud = entry({
+    name: '云',
+    model_name: 'gpt-y',
+    base_url: 'https://api.example.org/v2',
+    version: 'c'.repeat(64),
+  });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  testButton(container, 0)?.focus();
+  await click(testButton(container, 0));
+  assert.equal(dialog()?.querySelector('h2')?.textContent, zh['settings.models.probe.title'].replace('{name}', '云'));
+  assert.deepEqual(
+    [...(dialog()?.querySelectorAll('.kv dt, .kv dd') ?? [])].map((each) => each.textContent),
+    [
+      zh['settings.models.model_name'],
+      'gpt-y',
+      zh['settings.models.probe.endpoint'],
+      'https://api.example.org/v2',
+      zh['settings.models.probe.prices'],
+      zh['settings.models.price'].replace('{input}', 'US$0.15').replace('{output}', 'US$0.60'),
+    ],
+  );
+  assert.equal(fieldOf(MAX)?.control?.value, '0.01');
+  assert.equal(fieldOf(MAX)?.help, zh['settings.models.probe.note']);
+  assert.deepEqual(asked, [GET], 'nothing is sent before it is confirmed');
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST]);
+  const { key, body } = probed(sends[0]);
+  assert.match(String(key), UUID_V4);
+  assert.deepEqual(body, {
+    allow_billable: true,
+    max_cost: 0.01,
+    provider_id: cloud.id,
+    provider_version: 'c'.repeat(64),
+  });
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
+  assert.equal(document.activeElement, testButton(container, 0));
+});
+
+test('cancelled, nothing is sent', async () => {
+  const asked = server(() => json(200, settings([entry({ name: '云' })])));
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(
+    [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.cancel'],
+    ),
+  );
+  assert.equal(dialog(), null);
+  assert.deepEqual(asked, [GET]);
+});
+
+test('an amount from 0 to 1 with at most two decimals is sent as entered; any other is refused at its field', async () => {
+  for (const wrong of ['1.01', '0.001', 'abc', '-1', '', '1e-2']) {
+    const asked = server(() => json(200, settings([entry({ name: '云' })])));
+    const container = await open();
+    await click(testButton(container, 0));
+    await fill(MAX, wrong);
+    confirmButton()?.focus();
+    await click(confirmButton());
+    assert.deepEqual(errors(), [[MAX, zh['settings.models.probe.bad_max']]], wrong);
+    assert.equal(document.activeElement, fieldOf(MAX)?.control, wrong);
+    assert.deepEqual(asked, [GET], wrong);
+    for (const root of mounted.splice(0)) await act(async () => root.unmount());
+    document.body.replaceChildren();
+  }
+  for (const [right, maxCost] of [
+    ['1', 1],
+    ['0', 0],
+    [' 0.5 ', 0.5],
+    ['0.10', 0.1],
+  ] as const) {
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([entry({ name: '云' })])),
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await fill(MAX, right);
+    await click(confirmButton());
+    assert.equal(probed(sends[0]).body.max_cost, maxCost, right);
+    for (const root of mounted.splice(0)) await act(async () => root.unmount());
+    document.body.replaceChildren();
+  }
+});
+
+test('confirmed, the amount is locked, and pressing Test again while the answer is awaited sends nothing more', async () => {
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.2');
+  await click(confirmButton());
+  assert.equal(locked(), true);
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST]);
+  await act(async () => answer(json(202, RECEIPT)));
+  assert.equal(dialog(), null);
+});
+
+test('too small an amount ends that confirmation: said at the field, unlocked, and raised it goes with a new key', async () => {
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    keep(sends, () => failure(422, 'invalid_request', ['body.max_cost'])),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.deepEqual(errors(), [[MAX, zh['settings.models.probe.short']]]);
+  assert.equal(document.activeElement, fieldOf(MAX)?.control);
+  assert.equal(locked(), false);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  const [first, second] = sends.map(probed);
+  assert.deepEqual([first?.body.max_cost, second?.body.max_cost], [0.01, 0.5]);
+  assert.notEqual(first?.key, second?.key);
+  assert.equal(dialog(), null);
+});
+
+for (const [what, unknown] of [
+  ['no answer', offline],
+  ['a 503', () => failure(503, 'unavailable')],
+  ['a gateway 502', () => json(502, {})],
+  ['a yes outside the contract (200)', () => json(200, RECEIPT)],
+] as const) {
+  test(`${what}: the dialog stays, the amount locked, and Test sends the same request with the same key again`, async () => {
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([entry({ name: '云' })])),
+      (init) => {
+        sends.push(init);
+        return unknown(init);
+      },
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await fill(MAX, '0.3');
+    await click(confirmButton());
+    assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+    assert.equal(locked(), true);
+    await fill(MAX, '0.9'); // a locked field takes nothing (a browser would not let it be typed in)
+    assert.equal(fieldOf(MAX)?.control?.value, '0.3');
+    await click(confirmButton());
+    const [first, again] = sends.map(probed);
+    assert.deepEqual(again, first);
+    assert.equal(first?.body.max_cost, 0.3);
+    assert.equal(dialog(), null);
+    assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
+  });
+}
+
+for (const [what, answer] of [
+  ['deleted (404)', () => failure(404, 'not_found')],
+  ['not testable now (422 body.provider_id)', () => failure(422, 'invalid_request', ['body.provider_id'])],
+] as const) {
+  test(`an entry ${what}: the settings are read again and it cannot be tested now`, async () => {
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      answer,
+      () => json(200, settings([])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    assert.equal(dialog(), null);
+    assert.deepEqual(asked, [GET, TEST, GET]);
+    assert.deepEqual(rows(container).length, 1, 'the table as read again: no entry');
+    assert.deepEqual(notices(), [zh['settings.models.probe.refused']]);
+  });
+}
+
+test('changed since it was shown (409): read again, the dialog opens again with the entry as it is now, said why', async () => {
+  const before = entry({ name: '云', model_name: 'gpt-x', version: 'd'.repeat(64) });
+  const after = { ...before, model_name: 'gpt-z', version: 'e'.repeat(64) };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([before])),
+    keep(sends, () => failure(409, 'provider_changed')),
+    () => json(200, settings([after], { revision: '2' })),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.changed']);
+  assert.equal(dialog()?.querySelectorAll('.kv dd')[0]?.textContent, 'gpt-z');
+  assert.equal(locked(), false);
+  await click(confirmButton());
+  const [first, second] = sends.map(probed);
+  assert.deepEqual([first?.body.provider_version, second?.body.provider_version], ['d'.repeat(64), 'e'.repeat(64)]);
+  assert.notEqual(first?.key, second?.key);
+  assert.equal(rows(container)[0]?.[3]?.startsWith('gpt-z'), true);
+});
+
+test('changed (409) into one that cannot be tested: read again, said, and no dialog', async () => {
+  const before = entry({ name: '云' });
+  server(
+    () => json(200, settings([before])),
+    () => failure(409, 'provider_changed'),
+    () => json(200, settings([{ ...before, enabled: false, version: 'f'.repeat(64) }], { revision: '2' })),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['settings.models.probe.changed']]);
+  assert.equal(testButton(container, 0)?.title, zh['settings.models.probe.need_on']);
+});
+
+for (const [what, answer] of [
+  ['429', () => failure(429, 'rate_limited')],
+  ['403', () => failure(403, 'forbidden')],
+] as const) {
+  test(`a ${what} was not handled: the dialog closes, saying it was not sent`, async () => {
+    const asked = server(() => json(200, settings([entry({ name: '云' })])), answer);
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    assert.equal(dialog(), null);
+    assert.deepEqual(asked, [GET, TEST]);
+    assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  });
+}
+
+for (const [what, answers, said, reads] of [
+  ['no answer', [offline], 'settings.models.probe.lost', false],
+  ['a 404', [() => failure(404, 'not_found'), () => json(200, settings([]))], 'settings.models.probe.refused', true],
+  [
+    'a 409',
+    [() => failure(409, 'provider_changed'), () => json(200, settings([entry({ name: '本机', location: 'host' })]))],
+    'settings.models.probe.changed',
+    true,
+  ],
+  ['a 429', [() => failure(429, 'rate_limited')], 'settings.models.probe.not_sent', false],
+] as const) {
+  test(`a host model's test with ${what} says so, and sends nothing again`, async () => {
+    const asked = server(() => json(200, settings([entry({ name: '本机', location: 'host' })])), ...answers);
+    const container = await open();
+    await click(testButton(container, 0));
+    assert.deepEqual(asked, reads ? [GET, TEST, GET] : [GET, TEST]);
+    assert.deepEqual(notices(), [zh[said]]);
+    assert.equal(dialog(), null);
+  });
+}
+
+test('the test dialog goes when the page is left, and an answer that comes then is not acted on', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '云' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  assert.equal(dialog(), null);
+  await act(async () => answer(json(202, RECEIPT)));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(notices(), []);
+  assert.equal(dialog(), null);
+  assert.equal(rows(container)[0]?.[0], '云');
 });

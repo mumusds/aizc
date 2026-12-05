@@ -25,6 +25,8 @@ import {
 } from './modelSaves.ts';
 import { BudgetDialog } from './BudgetDialog.tsx';
 import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
+import { ProbeDialog } from './ProbeDialog.tsx';
+import { newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -106,6 +108,9 @@ export function Models() {
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
   const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
+  // The cloud model being tested, and why its dialog was opened again (it changed), if it was.
+  const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null } | null>(null);
+  const testing = useRef(new Set<string>()); // the entries whose test without a dialog is on its way
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
   const table = useRef<HTMLDivElement>(null); // the entries' table: where focus goes when the opener is gone
@@ -415,6 +420,7 @@ export function Models() {
         setBusy(false);
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
         setForm(null); // nor an entry being added or edited
+        setProbing(null); // nor one being tested
         setOvernight(false); // brought back, the settings are read anew
       });
     };
@@ -629,6 +635,59 @@ export function Models() {
       { ...model, name, location: 'host', connector_id: null, enabled: true, input_price: null, output_price: null },
       !free.some((each) => same(each, model)),
     );
+  /**
+   * One testAIProvider (ADR-042 point 5), given up when the section closes or the page is left. Its answer, once the
+   * page was left, says nothing (null): what became of it shows when the settings are read again.
+   */
+  const ask = (entry: Provider, maxCost: number, key: string): Promise<Outcome | null> => {
+    const showing = page.current;
+    return waited(
+      (signal) =>
+        call<unknown>('POST', '/settings/ai/test', probeOf(entry, maxCost), {
+          signal,
+          headers: { 'Idempotency-Key': key },
+          status: 202, // any other yes is outside the contract: not known
+          stale: () => showing !== page.current,
+        }),
+      AbortSignal.any([opened.current.signal, left.current.signal]),
+    )
+      .then(() => 'queued' as const, outcomeOf)
+      .then((outcome) => (showing === page.current && !closed() ? outcome : null));
+  };
+  // A test's answer, but a cloud model's dialog keeps those it acts on itself (too small an amount, no answer).
+  const tested = (entry: Provider, outcome: Outcome) => {
+    if (outcome === 'queued') notify('settings.models.probe.testing', 'plain', { name: entry.name });
+    else if (outcome === 'gone' || outcome === 'refused') {
+      read();
+      notify('settings.models.probe.refused', 'danger');
+    } else if (outcome === 'changed')
+      // Confirmed again: a cloud model's dialog opens again with the entry as it is now, if it can still be tested.
+      read((answer) => {
+        show(answer);
+        const now = answer.providers.find((each) => each.id === entry.id);
+        if (now?.location === 'remote' && untestable(now, answer.enabled) === null)
+          setProbing({ entry: now, said: 'settings.models.probe.changed' });
+        else notify('settings.models.probe.changed', 'danger');
+      });
+    else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
+    else if (outcome === 'short') notify('settings.models.probe.short', 'danger');
+    else if (outcome === 'unknown') notify('settings.models.probe.lost', 'danger');
+  };
+  // A cloud model is tested once its dialog is confirmed; a model the instance runs costs nothing, so it is asked for at
+  // once, with nothing to spend (ADR-036 point 6), and pressed again while that is on its way, nothing more is sent.
+  const test = (button: HTMLElement, entry: Provider) => {
+    if (entry.location === 'remote') {
+      opener.current = button;
+      setProbing({ entry, said: null });
+      return;
+    }
+    if (testing.current.has(entry.id)) return;
+    testing.current.add(entry.id);
+    void ask(entry, 0, newKey()).then((outcome) => {
+      testing.current.delete(entry.id);
+      if (outcome !== null) tested(entry, outcome);
+    });
+  };
   const edit = (entry: Provider, remote: Remote) =>
     fromDialog((body) => ({
       ...body,
@@ -707,6 +766,7 @@ export function Models() {
               )}
               {providers.map((each) => {
                 const [state, tone] = status(each);
+                const why = untestable(each, settings.enabled);
                 return (
                   <tr key={each.id}>
                     <td>
@@ -736,6 +796,17 @@ export function Models() {
                     <td>
                       <span className="inline">
                         <Switch on={each.enabled} label={each.name} disabled={busy} onChange={() => toggle(each)} />
+                        {each.location !== 'connector' && (
+                          <Button
+                            small
+                            disabled={busy || why !== null}
+                            title={why === null ? undefined : text(why)}
+                            data-opens={`test ${each.id}`}
+                            onClick={(event) => test(event.currentTarget, each)}
+                          >
+                            {text('settings.models.test')}
+                          </Button>
+                        )}
                         {each.location === 'remote' && (
                           <Button
                             small
@@ -857,6 +928,20 @@ export function Models() {
         />
       )}
       {form?.kind === 'host' && <HostDialog left={free} onClose={closes(() => setForm(null))} onSave={addHost} />}
+      {probing !== null && (
+        <ProbeDialog
+          key={`${probing.entry.id} ${probing.entry.version}`}
+          entry={probing.entry}
+          prices={prices(probing.entry)}
+          said={probing.said}
+          ask={(maxCost, key) => ask(probing.entry, maxCost, key)}
+          onEnd={(outcome) => {
+            closes(() => setProbing(null))();
+            tested(probing.entry, outcome);
+          }}
+          onClose={closes(() => setProbing(null))}
+        />
+      )}
     </div>
   );
 }
