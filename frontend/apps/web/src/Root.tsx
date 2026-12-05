@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { App } from './App.tsx';
+import { keepOnlyFor } from './modelSaves.ts';
 import { navigate, usePath } from './router.ts';
 import { SECTIONS, Settings } from './Settings.tsx';
 import { useSession } from './session.tsx';
@@ -13,6 +14,13 @@ import { Unreachable } from './Unreachable.tsx';
 export function Root() {
   const { session, check } = useSession();
   const path = usePath();
+  const user = session.state === 'in' ? session.user : null;
+  useEffect(() => {
+    // A save of the models section whose outcome is not known is the user's and workspace's that sent it (ADR-042
+    // point 7): a session of anyone else drops it as it starts, whatever page it opens, so it is never sent if they
+    // sign in again later. This runs after the last session's pages closed, which keep a save still on its way.
+    if (user) keepOnlyFor(user.id, user.workspace_id);
+  }, [user]);
   useEffect(() => {
     if (session.state === 'out' && path !== '/login') navigate('/login', { replace: true });
     if (session.state === 'in' && path === '/login') navigate('/', { replace: true });
