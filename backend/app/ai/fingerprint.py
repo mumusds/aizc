@@ -18,12 +18,14 @@ MOST_STORED = 256  # characters of a stored value read as they are
 
 
 def _bounded(value: str, name: str) -> str:
-    """A stored text as jsonb: up to MOST_STORED characters, a JSON string of it as it is (read as that str); a longer
-    one (only ever written around the API) as {"sha256": its hex digest}, worked out by the database: never read in
-    full, still told apart from another, and from any short text (one spelling the digest included, R5-01)."""
+    """A stored text as jsonb: up to MOST_STORED characters, a JSON string of it as it is (read as that str), and none
+    (NULL) as none, so a valid entry keeps its version; a longer one (only ever written around the API) as
+    {"sha256": its hex digest}, worked out by the database: never read in full, still told apart from another, and
+    from any short text (one spelling the digest included, R5-01)."""
     return (
-        f"CASE WHEN length({value}) <= {MOST_STORED} THEN to_jsonb({value})"
-        f" ELSE jsonb_build_object('sha256', encode(sha256(convert_to({value}, 'UTF8')), 'hex')) END AS {name}"
+        f"CASE WHEN length({value}) > {MOST_STORED}"
+        f" THEN jsonb_build_object('sha256', encode(sha256(convert_to({value}, 'UTF8')), 'hex'))"
+        f" ELSE to_jsonb({value}) END AS {name}"
     )
 
 

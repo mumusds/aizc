@@ -702,6 +702,42 @@ def test_a_stored_value_written_around_the_api_is_never_read_in_full(
     assert row.output_price_stored == "100"
 
 
+# What main (37a819d, before this slice) gave these entries as version: the same entries must keep it, so a
+# confirmation made before an upgrade still holds (closing check of round 5: none read as {"sha256": null} did not).
+MAIN_VERSIONS = {
+    "remote, no key": "52ecb5316df8c79c45439c998af04bd15415a37c73dbb6dccde55256be53dcff",
+    "host, no prices": "fe0494931041d215ef5856f48898542e1d64467ff23e780aadd6039dcc465c5d",
+    "remote, keyed, 1.50": "d79a4d7a56f146f16f000468927352f9adc3382c58133929bbec422cc09f0f04",
+    "remote, input null": "35e5aeea7812113ccf330779d2c838db4d174cea42baa4347120a9fb9a649104",
+}
+
+
+@pytest.mark.parametrize(
+    ("location", "url", "prices", "key_mac"),
+    [
+        ("remote", "", '{"input": 100, "output": 100}', None),
+        ("host", NOWHERE, None, None),
+        ("remote", "", '{"input": 1.50, "output": 2}', "mac-of-a-key"),
+        ("remote", "", '{"input": null, "output": 100}', None),
+    ],
+    ids=list(MAIN_VERSIONS),
+)
+def test_an_entry_keeps_the_version_main_gave_it(
+    location: str, url: str, prices: str | None, key_mac: str | None, request: pytest.FixtureRequest,
+    live_db: LiveDatabase, make_account: Callable[..., Account],
+) -> None:  # fmt: skip
+    account = make_account()
+    entry = add_entry(live_db, account, location, url, prices=prices)
+    if key_mac is not None:
+        with live_db.admin() as su:
+            su.execute(
+                "UPDATE provider_configs SET capabilities = capabilities || jsonb_build_object('key_mac', %s::text)"
+                " WHERE id = %s",
+                (key_mac, entry),
+            )
+    assert confirmed(live_db, entry) == MAIN_VERSIONS[request.node.callspec.id]
+
+
 def test_a_long_key_mac_is_another_version_than_a_short_one_spelling_its_digest(
     live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
 ) -> None:
