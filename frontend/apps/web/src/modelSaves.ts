@@ -98,6 +98,8 @@ export type Done = [MessageKey, Record<string, string>?];
 /**
  * A save sent whose outcome is not known: what was sent, against which revision, and in whose name. `again` is false
  * once a resend was refused for the instance's missing key: a reading still naming the revision then ends it unsent.
+ * `refused`, once a resend was refused for its CSRF token: that token, and the wait before the next try. The section
+ * opened again for a session with that very token waits it out, rather than sending again at once.
  */
 export interface Unsure {
   user: string;
@@ -106,6 +108,7 @@ export interface Unsure {
   revision: string;
   done: Done[];
   again: boolean;
+  refused?: { token: string; wait: number };
 }
 let unsure: Unsure | null = null;
 export const pendingSave = () => unsure;

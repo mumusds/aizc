@@ -30,25 +30,33 @@ const ME = { id: 'u1', workspace_id: 'w1', username: 'lin', csrf_token: 't', loc
 let whoami = ME; // who currentUser says is signed in: another tab may sign in as someone else
 
 let next = 0;
-const entry = (fields: Partial<Provider>): Provider => ({
-  id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
-  name: 'm',
-  location: 'remote',
-  role: 'generation',
-  provider_type: 'openai_compatible',
-  base_url: 'https://api.example.com/v1',
-  model_name: 'gpt-x',
-  connector_id: null,
-  enabled: true,
-  api_key_configured: true,
-  healthy: null,
-  last_checked_at: null,
-  input_price: 0.15,
-  output_price: 0.6,
-  version: 'a'.repeat(64),
-  retired: false,
-  ...fields,
-});
+/**
+ * An entry as setAISettings keeps it (backend/app/api/ai_settings.py): only a remote one has prices; a connector one
+ * has no address, and names a connector of the workspace.
+ */
+const entry = (fields: Partial<Provider>): Provider => {
+  const location = fields.location ?? 'remote';
+  const remote = location === 'remote';
+  return {
+    id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
+    name: 'm',
+    location,
+    role: 'generation',
+    provider_type: 'openai_compatible',
+    base_url: remote ? 'https://api.example.com/v1' : location === 'host' ? 'http://127.0.0.1:8081/v1' : '',
+    model_name: 'gpt-x',
+    connector_id: location === 'connector' ? '00000000-0000-4000-8000-0000000000cc' : null,
+    enabled: true,
+    api_key_configured: remote,
+    healthy: null,
+    last_checked_at: null,
+    input_price: remote ? 0.15 : null,
+    output_price: remote ? 0.6 : null,
+    version: 'a'.repeat(64),
+    retired: false,
+    ...fields,
+  };
+};
 /** AISettings as getAISettings gives them, read-only fields included. */
 type Read = AISettings & {
   daily_spent: number;
@@ -57,6 +65,7 @@ type Read = AISettings & {
   host_models: unknown[];
 };
 const ROUTING = { generation_public: null, generation_private: null, embedding: null, rerank: null };
+/** The instance's host models are those of the host entries not retired (ai_settings.py read_settings). */
 const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   enabled: true,
   remote_content_policy: 'public_only',
@@ -67,7 +76,9 @@ const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   embedding_dimension: 1024,
   output_locale: null,
   routing: ROUTING,
-  host_models: [],
+  host_models: providers
+    .filter((each) => each.location === 'host' && !each.retired)
+    .map(({ base_url, provider_type, role, model_name }) => ({ base_url, provider_type, role, model_name })),
   providers,
   revision: '1',
   ...fields,
@@ -423,15 +434,17 @@ test('a 401 whose body is still coming when the section closes ends no session f
 
 test('a switch is one whole save of the settings read, with their revision; the answer is shown, its revision sent next', async () => {
   const a = entry({ name: '甲', healthy: true });
-  const b = entry({ name: '乙', location: 'host', role: 'embedding', model_name: 'bge-m3' });
-  const host = { base_url: 'http://tei:80', provider_type: 'tei', role: 'embedding', model_name: 'bge-m3' };
+  // The host entry is one of the instance's host models, as the server reads it: no prices, no key.
+  const host = { base_url: 'http://tei:80', provider_type: 'tei', role: 'embedding', model_name: 'bge-m3' } as const;
+  const b = entry({ name: '乙', location: 'host', ...host });
   const read = settings([a, b], {
     routing: { ...ROUTING, generation_public: a.id, embedding: b.id },
     daily_budget: 5,
     daily_spent: 1.25,
-    host_models: [host],
     revision: '7',
   });
+  assert.deepEqual(read.host_models, [host]);
+  assert.deepEqual([b.input_price, b.output_price, b.api_key_configured], [null, null, false]);
   const sends: (RequestInit | undefined)[] = [];
   const asked = server(
     () => json(200, read),
@@ -922,7 +935,7 @@ for (const [user, workspace, revision] of [
     await act(async () =>
       dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
     );
-    whoami = { ...ME, id: user, workspace_id: workspace };
+    whoami = { ...ME, id: user, workspace_id: workspace, csrf_token: 't2' }; // a session of its own, so a token of its own
     await act(async () =>
       dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
     );
@@ -1530,4 +1543,32 @@ test("a click on the page of a session just replaced sends nothing: its body nev
   await flush();
   assert.deepEqual(sent, ['t'], 'nothing sent with the token of u2');
   assert.deepEqual(asked, [GET, PUT, GET]);
+});
+
+test('a resend refused for its token while the session asked again is the same one waits as before: not sent at once', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const refusedToken = () => json(403, { error: { code: 'csrf_failed' } });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}), // not known
+    () => json(200, read), // the same revision: sent again
+    refusedToken, // refused for its token, though who is signed in gives the same session and token
+    () => json(200, read), // read again when the wait is over
+    refusedToken,
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'neither read nor sent again at once');
+  assert.equal(pendingSave()?.revision, '4');
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.equal(asked.length, 6, 'then twice as long');
+  assert.equal(pendingSave()?.revision, '4');
+  assert.ok(container.querySelector('.note--warn') !== null);
 });

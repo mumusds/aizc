@@ -72,6 +72,7 @@ export function Models() {
   const { session, turn, recheck, current: epoch } = useSession();
   const me = session.state === 'in' ? { user: session.user.id, workspace: session.user.workspace_id } : null;
   const since = session.state === 'in' ? session.since : null;
+  const token = session.state === 'in' ? session.user.csrf_token : null; // the one this page's writes carry
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
@@ -251,6 +252,11 @@ export function Models() {
           } else if (failure.status === 409 || failure.status === 422) {
             settled(current);
             notify(refusal(failure), 'warn');
+          } else if (failure.code === 'csrf_failed' && token !== null) {
+            // Refused for this page's token: who is signed in is asked (useApi), and the section opened again for
+            // that session. Given this very token again, that opening waits as this one would.
+            keepSave({ ...kept, refused: { token, wait: retry.current.wait } });
+            later();
           } else if (!(failure instanceof SessionEnded)) later();
         },
       );
@@ -323,8 +329,16 @@ export function Models() {
     // A save kept for another user or another workspace is dropped: not sent, not mentioned.
     if (me) keepOnlyFor(me.user, me.workspace);
     const start = () => {
+      const kept = pendingSave();
       if (since !== null && outdatedSession() === since) takeOver();
-      else if (pendingSave()) {
+      else if (kept?.refused && kept.refused.token === token) {
+        // A resend refused for this very token: tried again after the wait it had, not at once.
+        const { refused, ...rest } = kept;
+        retry.current.wait = refused.wait;
+        keepSave(rest);
+        setDoubt(true);
+        later();
+      } else if (kept) {
         setDoubt(true);
         settle();
       } else read();
