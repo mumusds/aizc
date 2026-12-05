@@ -1045,7 +1045,7 @@ def test_an_entry_with_an_explicit_id_is_reserved_before_retries_are_mapped(
     assert ids == {earliest, later}
 
 
-def test_an_old_connector_row_with_an_address_and_a_run_is_kept_as_get_shows_it(
+def test_an_old_connector_row_with_an_address_and_a_profile_is_kept_as_get_shows_it(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
     """R4-01: a connector entry is compared with the empty address GET shows, so an old row that still holds one and
@@ -1246,10 +1246,10 @@ def test_a_host_row_that_reads_as_a_configured_model_is_checked_as_stored(
 def test_an_address_the_api_cannot_show_is_kept_only_switched_off_and_never_carried_over(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
-    """Re-check C2-02: remote rows (written around the API) whose address reads as empty. One a run refers to is kept
-    switched off as stored, so the rest of the settings can still be saved, and may be renamed, as a name is not part
-    of the model (re-check C3-01); switched on it is refused. One turned into a connector entry holds the empty
-    address a connector entry has, not the old one."""
+    """Re-check C2-02: remote rows (written around the API) whose address reads as empty. One an embedding profile
+    refers to is kept switched off as stored, so the rest of the settings can still be saved, and may be renamed, as a
+    name is not part of the model (re-check C3-01); switched on it is refused. One turned into a connector entry holds
+    the empty address a connector entry has, not the old one."""
     account, raw = make_account(), "ftp://models.example/v1"
     lan = add_connector(live_db, account)
     with live_db.admin() as su:
