@@ -1589,7 +1589,11 @@ function refusedForToken() {
 test('a resend refused for its token waits out what is left of the wait when the section is left and opened again', async () => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
   const read = settings([entry({ name: '甲' })], { revision: '4' });
-  const asked = server(() => json(200, read), ...refusedForToken(), () => json(200, read));
+  const asked = server(
+    () => json(200, read),
+    ...refusedForToken(),
+    () => json(200, read),
+  );
   const container = await open();
   await click(switches(container)[0]);
   await flush();
@@ -1618,7 +1622,11 @@ test('a resend refused for its token is not sent again at once when the section 
   mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
   const read = settings([entry({ name: '甲' })], { revision: '4' });
   // StrictMode mounts the first opening twice: its first reading is given up, and the second one is shown.
-  const asked = server(() => json(200, read), () => json(200, read), ...refusedForToken());
+  const asked = server(
+    () => json(200, read),
+    () => json(200, read),
+    ...refusedForToken(),
+  );
   const container = await open('/settings/models', true);
   await flush();
   assert.equal(asked.filter((each) => each === GET).length, 2);
