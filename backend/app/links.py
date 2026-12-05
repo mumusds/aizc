@@ -15,7 +15,7 @@ its de-duplication on the same function.
 import ipaddress
 import re
 from typing import Literal
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 
 import idna
 
@@ -104,7 +104,8 @@ def classify_url(url: str) -> Kind:
         hostname, path = parts.hostname or "", parts.path or "/"
     except ValueError:  # an address urlsplit cannot read (a broken IPv6 host): fetched, or not, as an article
         return "article"
-    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03)
+    # the host the link is saved with (openable), as a browser reads it, without the DNS root's dot (R8-03); read
+    # from hostname, lowercased: that differs from openable's only by a Greek sigma, in no host these rules name
     host = (_host(hostname) or hostname.lower()).rstrip(".")
     if github_candidate(openable(url)):  # its host as saved, its other checks as they are (R7-05)
         return "project"
@@ -325,6 +326,18 @@ BARE_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 FORBIDDEN_HOST = frozenset(" #%/:<>?@[\\]^|\x7f")
 
 
+def _written_host(parts: SplitResult) -> str | None:
+    """`parts.hostname` before its str.lower, which reads a capital sigma (U+03A3) that ends a word (before a hyphen,
+    or at the end of a label) as a final sigma (U+03C2), where UTS #46 maps every capital sigma to the small one
+    (U+03C3): "\u039f\u03a3-model.example" is xn---model-h0e6a.example to a browser, and lowercased first it would be
+    xn---model-h0ey.example, another domain. An IP literal is hostname's (no brackets)."""
+    hostname = parts.hostname
+    if hostname is None:
+        return None
+    written = parts.netloc.rpartition("@")[2]  # as urlsplit reads the host and port
+    return hostname if written.startswith("[") else written.partition(":")[0]
+
+
 def _host(host: str) -> str | None:
     """A host as a browser reaches it (the URL standard's domain to ASCII): mapped by UTS #46, non-transitionally and
     without STD3's rules (case folded, compatibility forms made plain, every dot UTS #46 reads as one a full stop, what
@@ -385,7 +398,7 @@ def openable(link: str) -> str:
         return f"https://{host.lower()}/{path}"
     try:
         parts = urlsplit(link)
-        host, port = parts.hostname, parts.port
+        host, port = _written_host(parts), parts.port
     except ValueError:
         return link
     if host is None:
