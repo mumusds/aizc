@@ -194,21 +194,29 @@ test('each entry shows its place, role, model, prices and one state, in the orde
   const price = (input: string, output: string) =>
     zh['settings.models.price'].replace('{input}', input).replace('{output}', output);
   const remote = zh['settings.models.remote'];
+  const del = zh['settings.models.delete']; // every entry but the connector's can be deleted
   const generation = zh['settings.models.role.generation'];
   assert.deepEqual(rows(container), [
-    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine, ''],
-    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down'], ''],
-    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested'], ''],
-    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off'], ''],
+    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine, del],
+    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down'], del],
+    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested'], del],
+    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off'], del],
     [
       '本机',
       zh['settings.models.host'],
       zh['settings.models.role.embedding'],
       'bge-m3',
       zh['settings.models.retired'],
-      '',
+      del,
     ],
-    ['旧的', zh['settings.models.host'], zh['settings.models.role.rerank'], 'gpt-x', zh['settings.models.retired'], ''],
+    [
+      '旧的',
+      zh['settings.models.host'],
+      zh['settings.models.role.rerank'],
+      'gpt-x',
+      zh['settings.models.retired'],
+      del,
+    ],
     ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested'], ''],
     [
       `替身${zh['settings.models.fake']}`,
@@ -216,7 +224,7 @@ test('each entry shows its place, role, model, prices and one state, in the orde
       generation,
       `gpt-x${price('US$0.15', 'US$0.60')}`,
       zh['settings.models.untested'],
-      '',
+      del,
     ],
   ]);
   // Every entry has a switch, named by the entry and showing whether it is on.
@@ -811,4 +819,138 @@ test('a page left while a save is not known stops reading; brought back, it sett
   assert.deepEqual(asked, [GET, PUT, GET, GET, PUT]);
   assert.ok(pendingSave() === null);
   assert.ok(container.querySelector('table') !== null);
+});
+
+// Deleting entries, and switching all retired entries off at once (ADR-042 point 3).
+
+const buttons = (container: Element, key: 'settings.models.delete' | 'settings.models.retired_off_all') =>
+  [...container.querySelectorAll<HTMLButtonElement>('button')].filter((each) => each.textContent === zh[key]);
+const rowOf = (button: HTMLButtonElement | undefined) => button?.closest('tr')?.querySelector('td')?.textContent;
+
+test('deleting asks nothing, clears the slots naming the entry and says so; a connector entry has no delete', async () => {
+  const a = entry({ name: '甲' });
+  const h = entry({ name: '本机', location: 'host', role: 'embedding', model_name: 'bge-m3' });
+  const c = entry({ name: '内网', location: 'connector', connector_id: '00000000-0000-4000-8000-0000000000aa' });
+  const read = settings([a, h, c], {
+    routing: { ...ROUTING, generation_public: a.id, generation_private: c.id, embedding: h.id },
+  });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: [h, c], revision: '2' })),
+  );
+  const container = await open();
+  assert.deepEqual(buttons(container, 'settings.models.delete').map(rowOf), ['甲', '本机']);
+  await click(buttons(container, 'settings.models.delete')[0]);
+  const expected = sent(read);
+  expected.providers = expected.providers.slice(1);
+  expected.routing = { ...ROUTING, generation_private: c.id, embedding: h.id };
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"1"', body: expected });
+  assert.deepEqual(
+    rows(container).map((row) => row[0]),
+    ['本机', '内网'],
+  );
+  assert.deepEqual(notices(), [zh['settings.models.deleted']]);
+});
+
+test('deleting a retired entry switches the other retired entries off in the same save, and says both', async () => {
+  const other = entry({ name: '别的' });
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const two = entry({ name: '二', location: 'host', role: 'rerank', retired: true });
+  const old = entry({ name: '旧', location: 'host', role: 'embedding', retired: true, enabled: false });
+  const read = settings([other, one, two, old], { routing: { ...ROUTING, embedding: one.id, rerank: two.id } });
+  const sends: (RequestInit | undefined)[] = [];
+  const after = [other, { ...two, enabled: false }, old];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: after, revision: '2' })),
+  );
+  const container = await open();
+  await click(buttons(container, 'settings.models.delete')[1]);
+  const expected = sent(read);
+  expected.providers = expected.providers
+    .filter((_, at) => at !== 1)
+    .map((each, at) => (at === 1 ? { ...each, enabled: false } : each));
+  expected.routing = { ...ROUTING, rerank: two.id }; // the slot naming the deleted one is cleared; the other stays
+  assert.deepEqual(saved(sends[0]).body, expected);
+  assert.deepEqual(notices(), [zh['settings.models.deleted'], zh['settings.models.retired_off']]);
+});
+
+test('deleting the only retired entry still on says only that it is deleted', async () => {
+  const other = entry({ name: '别的' });
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const sends: (RequestInit | undefined)[] = [];
+  const read = settings([other, one]);
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: [other], revision: '2' })),
+  );
+  const container = await open();
+  await click(buttons(container, 'settings.models.delete')[1]);
+  assert.deepEqual(saved(sends[0]).body.providers, [sent(read).providers[0]]);
+  assert.deepEqual(notices(), [zh['settings.models.deleted']]);
+});
+
+test('with a retired entry still on, deleting another entry is held back by name and sends nothing', async () => {
+  const asked = server(() =>
+    json(200, settings([entry({ name: '别的' }), entry({ name: '撤下的', location: 'host', retired: true })])),
+  );
+  const container = await open();
+  await click(buttons(container, 'settings.models.delete')[0]);
+  assert.deepEqual(asked, [GET]);
+  assert.deepEqual(notices(), [zh['settings.models.retired_first'].replace('{name}', '撤下的')]);
+});
+
+test('the button under the retired notes switches every retired entry off in one save, then is gone', async () => {
+  const other = entry({ name: '别的' });
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const two = entry({ name: '二', location: 'host', role: 'rerank', retired: true });
+  const old = entry({ name: '旧', location: 'host', role: 'embedding', retired: true, enabled: false });
+  const read = settings([other, one, two, old], { routing: { ...ROUTING, embedding: one.id } });
+  const sends: (RequestInit | undefined)[] = [];
+  const after = [other, { ...one, enabled: false }, { ...two, enabled: false }, old];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: after, revision: '2' })),
+  );
+  const container = await open();
+  assert.equal(buttons(container, 'settings.models.retired_off_all').length, 1);
+  await click(buttons(container, 'settings.models.retired_off_all')[0]);
+  const expected = sent(read);
+  expected.providers = expected.providers.map((each, at) => (at === 0 ? each : { ...each, enabled: false }));
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"1"', body: expected });
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.deepEqual(buttons(container, 'settings.models.retired_off_all'), []);
+  assert.deepEqual(notes(container), []);
+});
+
+test('deleting an entry the embedding profile uses is refused with the reason; the entry stays', async () => {
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲', location: 'host', role: 'embedding' })])),
+    () => json(409, { error: { code: 'provider_in_use' } }),
+  );
+  const container = await open();
+  await click(buttons(container, 'settings.models.delete')[0]);
+  assert.deepEqual(asked, [GET, PUT]);
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), [zh['settings.models.in_use']]);
+});
+
+test('while a save is on its way the delete buttons and the retired button wait too', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' }), entry({ name: '一', location: 'host', retired: true })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(buttons(container, 'settings.models.retired_off_all')[0]);
+  const all = [
+    ...buttons(container, 'settings.models.delete'),
+    ...buttons(container, 'settings.models.retired_off_all'),
+  ];
+  assert.equal(all.length, 3);
+  assert.ok(all.every((each) => each.disabled));
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.ok(buttons(container, 'settings.models.delete').every((each) => !each.disabled));
 });
