@@ -1546,12 +1546,29 @@ const type = (value: string) =>
     set?.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   });
-const submit = () =>
+const saveButton = () =>
+  [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['common.save'],
+  );
+/**
+ * Enter in the amount, as a browser takes it: unless a handler takes the key, the form is submitted through its default
+ * button, the first submit button it owns (HTML's implicit submission). jsdom leaves that part out, so it is done here.
+ */
+const enter = () =>
   act(async () => {
-    dialog()
-      ?.querySelector('form')
-      ?.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    const input = dialog()?.querySelector('input');
+    const pressed = input?.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    const owned = [...(input?.form?.elements ?? [])];
+    const button = owned.find((each) => each instanceof dom.window.HTMLButtonElement && each.type === 'submit');
+    assert.equal(button, saveButton(), "Save is the default button of the amount's form");
+    if (pressed) saveButton()?.click();
   });
+const SUBMITS = [
+  ['Enter', enter],
+  ['Save', () => click(saveButton())],
+] as const;
 
 for (const [budget, spent, unknown, unbounded, expected] of [
   [null, 0, false, false, ['US$0.00 / ' + zh['settings.models.unset']]],
@@ -1622,42 +1639,43 @@ for (const [entered, literal, shown] of [
   ['1000000.00', '1000000', 'US$1,000,000.00'],
   ['', 'null', zh['settings.models.unset']],
 ] as const) {
-  test(`the budget ${JSON.stringify(entered)} is one whole save that sends ${literal}, by Enter as by Save`, async () => {
-    const read = settings([entry({ name: '甲' })], { daily_budget: 3, revision: '7' });
-    const after = { ...read, daily_budget: literal === 'null' ? null : Number(literal), revision: '8' };
-    const sends: (RequestInit | undefined)[] = [];
-    server(
-      () => json(200, read),
-      keep(sends, () => json(200, after)),
-    );
-    const container = await open();
-    await click(changeButton(container));
-    await type(entered);
-    await submit();
-    assert.ok(dialog() === null);
-    assert.equal(saved(sends[0]).ifMatch, '"7"');
-    assert.deepEqual(saved(sends[0]).body, { ...sent(read), daily_budget: after.daily_budget });
-    assert.match(String(sends[0]?.body), new RegExp(`"daily_budget":${literal.replace('.', '\\.')}[,}]`));
-    assert.equal(lines(container)[0], `US$0.00 / ${shown}`);
-    assert.deepEqual(notices(), []);
-  });
+  for (const [how, submit] of SUBMITS)
+    test(`the budget ${JSON.stringify(entered)} by ${how} is one whole save that sends ${literal}`, async () => {
+      const read = settings([entry({ name: '甲' })], { daily_budget: 3, revision: '7' });
+      const after = { ...read, daily_budget: literal === 'null' ? null : Number(literal), revision: '8' };
+      const sends: (RequestInit | undefined)[] = [];
+      const asked = server(
+        () => json(200, read),
+        keep(sends, () => json(200, after)),
+      );
+      const container = await open();
+      await click(changeButton(container));
+      await type(entered);
+      await submit();
+      assert.ok(dialog() === null);
+      assert.deepEqual(asked, [GET, PUT], 'sent once');
+      assert.equal(saved(sends[0]).ifMatch, '"7"');
+      assert.deepEqual(saved(sends[0]).body, { ...sent(read), daily_budget: after.daily_budget });
+      assert.match(String(sends[0]?.body), new RegExp(`"daily_budget":${literal.replace('.', '\\.')}[,}]`));
+      assert.equal(lines(container)[0], `US$0.00 / ${shown}`);
+      assert.deepEqual(notices(), []);
+    });
 }
 
 for (const entered of ['0.295', '1000000.01', '1000001', '-1', '1e3', '1,000', '.5', '5.', 'abc']) {
-  test(`the budget ${JSON.stringify(entered)} is not an amount: the dialog says so and keeps the budget`, async () => {
-    const asked = server(() => json(200, settings([], { daily_budget: 3 })));
-    const container = await open();
-    await click(changeButton(container));
-    await type(entered);
-    const save = [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
-      (each) => each.textContent === zh['common.save'],
-    );
-    await click(save);
-    assert.equal(dialog()?.querySelector('.field__error')?.textContent, zh['settings.models.bad_budget']);
-    assert.equal(dialog()?.querySelector('input')?.getAttribute('aria-invalid'), 'true');
-    assert.deepEqual(asked, [GET]);
-    assert.equal(lines(container)[0], 'US$0.00 / US$3.00');
-  });
+  for (const [how, submit] of SUBMITS)
+    test(`the budget ${JSON.stringify(entered)} by ${how} is not an amount: the dialog says so and keeps the budget`, async () => {
+      const asked = server(() => json(200, settings([], { daily_budget: 3 })));
+      const container = await open();
+      await click(changeButton(container));
+      await type(entered);
+      await submit();
+      assert.ok(dialog() !== null);
+      assert.equal(dialog()?.querySelector('.field__error')?.textContent, zh['settings.models.bad_budget']);
+      assert.equal(dialog()?.querySelector('input')?.getAttribute('aria-invalid'), 'true');
+      assert.deepEqual(asked, [GET]);
+      assert.equal(lines(container)[0], 'US$0.00 / US$3.00');
+    });
 }
 
 test('while a save is on its way the budget cannot be changed', async () => {
@@ -1674,12 +1692,11 @@ test('while a save is on its way the budget cannot be changed', async () => {
   assert.equal(changeButton(container)?.disabled, false);
 });
 
-test('a retired entry still on holds the budget back, by name, and sends nothing', async () => {
+test('a retired entry still on holds the budget back, by name, before the dialog opens', async () => {
   const asked = server(() => json(200, settings([entry({ name: '撤下的', location: 'host', retired: true })])));
   const container = await open();
   await click(changeButton(container));
-  await type('5');
-  await submit();
+  assert.ok(dialog() === null);
   assert.deepEqual(asked, [GET]);
   assert.deepEqual(notices(), [zh['settings.models.retired_first'].replace('{name}', '撤下的')]);
   assert.equal(lines(container)[0], 'US$0.00 / ' + zh['settings.models.unset']);
@@ -1700,4 +1717,115 @@ test('the budget dialog goes when the page is left, and is not open when it is b
   await flush();
   assert.ok(budgetRow(container) !== undefined);
   assert.ok(dialog() === null);
+});
+
+test("the budget dialog's save gives focus back to Change once the save ends", async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([], { daily_budget: 3 });
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  changeButton(container)?.focus();
+  await click(changeButton(container));
+  await type('5');
+  await enter();
+  assert.ok(dialog() === null);
+  assert.equal(changeButton(container)?.disabled, true);
+  assert.equal(document.activeElement, document.body, 'Change waits, so the dialog closing could not give it focus');
+  await act(async () => answer(json(200, { ...read, daily_budget: 5, revision: '2' })));
+  assert.equal(document.activeElement, changeButton(container));
+});
+
+test('a control that lost focus while its save was on its way has it back when the save ends, unless put elsewhere', async () => {
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })]);
+  server(() => json(200, read), later, later);
+  const container = await open();
+  const ai = aiSwitch(container) ?? undefined;
+  ai?.focus();
+  await click(ai);
+  ai?.blur(); // a browser moves focus off a control it disables; jsdom does not
+  await act(async () => answers[0]?.(json(200, { ...read, enabled: false, revision: '2' })));
+  assert.equal(document.activeElement, ai);
+  await click(ai);
+  ai?.blur();
+  const elsewhere = container.querySelector<HTMLElement>('.subnav a');
+  elsewhere?.focus();
+  await act(async () => answers[1]?.(json(200, { ...read, revision: '3' })));
+  assert.equal(document.activeElement, elsewhere);
+});
+
+const MIDNIGHT = Date.parse('2026-12-06T00:00:00Z');
+
+test('a new UTC day reads the spend again; until then the row says nothing of the last one; a failure is said once', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  const time = resumes(Date.now());
+  assert.deepEqual(lines(container), ['US$10.00 / US$10.00', zh['settings.models.used_up'].replace('{time}', time)]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  assert.deepEqual(lines(container), []);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'tried again when the time is worked out next');
+  await act(async () => answer(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'said once');
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'read once for the day');
+});
+
+test('the new day is read after a save on its way; a reading asked before a save is not shown', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10 });
+  const asked = server(() => json(200, read), later, later, later);
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => answers[0]?.(json(200, { ...read, daily_spent: 0 })));
+  await flush();
+  assert.deepEqual(lines(container), [], 'asked before the save: not shown');
+  assert.deepEqual(asked, [GET, GET, PUT], 'nothing read while the save is on its way');
+  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0, revision: '2' })));
+  await flush();
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(asked, [GET, GET, PUT, GET]);
+  await act(async () => answers[2]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+});
+
+test('a page left before the new day was read reads it once when back', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    noAnswer,
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
 });

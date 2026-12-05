@@ -57,6 +57,8 @@ const ROUTES: readonly { slot: Slot; name: MessageKey; note: MessageKey; places:
 ];
 const RETRY_MS = 3000; // a save not known to be made: the settings are read again after this, then twice as long, …
 const RETRY_MOST_MS = 30_000; // … up to this
+/** The UTC day of a time: the server counts the day's spend by it (ADR-036 point 5). */
+const utcDay = (time: number) => new Date(time).toISOString().slice(0, 10);
 
 /** ADR-042 point 3: one pill, by the first that holds of retired, switched off, then the last probe. */
 function status(provider: Provider): [MessageKey, PillTone] {
@@ -94,6 +96,12 @@ export function Models() {
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
+  const opener = useRef<HTMLElement | null>(null); // the button that opened it
+  const regain = useRef<HTMLElement | null>(null); // where focus was when the save on its way was sent
+  const day = useRef(utcDay(now)); // the UTC day as the page saw it last
+  const [overnight, setOvernight] = useState(false); // a day began since the settings shown were asked for
+  const refresh = useRef(-1); // the reading asked for to read the new day's spend (its number), while it is on its way
+  const refreshFailed = useRef(false); // and it failed: said once, then tried again quietly
   const sending = useRef(false); // the same, at once (a second click in the same turn)
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
   const page = useRef(0); // the page's showing: left and brought back is another, and earlier answers are not its
@@ -261,8 +269,11 @@ export function Models() {
       );
     });
   };
-  /** One whole save: `change` turns the settings as read into what to send; `done`, the notices once it is made. */
-  const save = (change: (body: Write) => Write, done: Done[] = []) => {
+  /**
+   * One whole save: `change` turns the settings as read into what to send; `done`, the notices once it is made; `from`,
+   * where focus goes back to when it ends (where it is now, unless said).
+   */
+  const save = (change: (body: Write) => Write, done: Done[] = [], from: Element | null = document.activeElement) => {
     if (settings === null || me === null || sending.current) return;
     const body = change(written(settings));
     const late = settings.providers.find(
@@ -274,6 +285,8 @@ export function Models() {
     }
     sending.current = true;
     setBusy(true);
+    regain.current = from instanceof HTMLElement ? from : null;
+    asked.current += 1; // a reading on its way was asked before this save: its answer would not show it
     const unsure: Unsure = { ...me, body, revision: settings.revision, done, again: true };
     inflight.current = unsure;
     // An answer that comes after the page was left is not acted on: the save was kept as not known then (`hidden`).
@@ -350,6 +363,7 @@ export function Models() {
         setSettings(null); // now: a page kept in the back-forward cache is kept as it is
         setBusy(false);
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
+        setOvernight(false); // brought back, the settings are read anew
       });
     };
     // A save kept from before is settled with the page's session, as at the start: if another tab has signed in since,
@@ -374,6 +388,42 @@ export function Models() {
     // Opened once per session: Root keys the settings page by it, so another session is another opening. What the
     // effect calls reads only refs and functions that do not change, and `me` is the session's.
   }, []);
+
+  // The controls wait while a save is on its way, and a browser moves focus off a control it disables (the budget
+  // dialog also closes onto a button that waits): once the save ends, focus goes back, unless it was put elsewhere.
+  useEffect(() => {
+    if (busy) return;
+    const from = regain.current;
+    regain.current = null;
+    if (from?.isConnected && (document.activeElement === null || document.activeElement === document.body))
+      from.focus();
+  }, [busy]);
+
+  // The day's spend shown is that of the UTC day it was read on: when another begins, it is read again, and until
+  // then the budget row says nothing of it. A save's answer is awaited first, and one not known shows no settings.
+  useEffect(() => {
+    const today = utcDay(now);
+    if (today === day.current) return;
+    day.current = today;
+    setOvernight(true);
+  }, [now]);
+  useEffect(() => {
+    if (!overnight || settings === null || busy || doubt || refresh.current === asked.current) return;
+    read(
+      (answer) => {
+        refreshFailed.current = false;
+        show(answer);
+        setOvernight(false);
+      },
+      () => {
+        if (!refreshFailed.current) notify('auth.unavailable', 'warn');
+        refreshFailed.current = true;
+        refresh.current = -1; // tried again when the time is worked out next
+      },
+    );
+    refresh.current = asked.current;
+    // `now` is here for that next try; `read`, `show` and `notify` read only refs and state setters.
+  }, [overnight, settings, busy, doubt, now]);
 
   // Prices in US dollars as the interface language writes them, with as many decimals as were entered (up to four).
   const dollars = new Intl.NumberFormat(locale, {
@@ -456,6 +506,15 @@ export function Models() {
     maximumFractionDigits: 2,
   });
   const budget = settings.daily_budget;
+  // Held back before the dialog opens, as the prototype's stop(): an amount entered could not be saved.
+  const changeBudget = (button: HTMLElement) => {
+    const first = late[0];
+    if (first) notify('settings.models.retired_first', 'warn', { name: first.name });
+    else {
+      opener.current = button;
+      setBudgeting(true);
+    }
+  };
   const midnight = new Date(now);
   midnight.setUTCHours(24, 0, 0, 0);
   const resume = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(
@@ -596,25 +655,29 @@ export function Models() {
           <div className="setrow">
             <div>
               {text('settings.models.budget')}
-              <small>
-                {text('settings.models.spent', {
-                  spent: money.format(settings.daily_spent),
-                  budget: budget === null ? text('settings.models.unset') : money.format(budget),
-                })}
-              </small>
-              {settings.daily_spent_unknown && <small>{text('settings.models.spent_unknown')}</small>}
-              {settings.daily_spent_unbounded && (
-                <small>
-                  {text(budget === null ? 'settings.models.unbounded_hint' : 'settings.models.unbounded', {
-                    time: resume,
-                  })}
-                </small>
-              )}
-              {budget !== null && settings.daily_spent >= budget && (
-                <small>{text('settings.models.used_up', { time: resume })}</small>
+              {!overnight && (
+                <>
+                  <small>
+                    {text('settings.models.spent', {
+                      spent: money.format(settings.daily_spent),
+                      budget: budget === null ? text('settings.models.unset') : money.format(budget),
+                    })}
+                  </small>
+                  {settings.daily_spent_unknown && <small>{text('settings.models.spent_unknown')}</small>}
+                  {settings.daily_spent_unbounded && (
+                    <small>
+                      {text(budget === null ? 'settings.models.unbounded_hint' : 'settings.models.unbounded', {
+                        time: resume,
+                      })}
+                    </small>
+                  )}
+                  {budget !== null && settings.daily_spent >= budget && (
+                    <small>{text('settings.models.used_up', { time: resume })}</small>
+                  )}
+                </>
               )}
             </div>
-            <Button small disabled={busy} onClick={() => setBudgeting(true)}>
+            <Button small disabled={busy} onClick={(event) => changeBudget(event.currentTarget)}>
               {text('settings.models.change')}
             </Button>
           </div>
@@ -624,7 +687,7 @@ export function Models() {
         <BudgetDialog
           budget={budget}
           onClose={() => setBudgeting(false)}
-          onSave={(next) => save((body) => ({ ...body, daily_budget: next }))}
+          onSave={(next) => save((body) => ({ ...body, daily_budget: next }), [], opener.current)}
         />
       )}
     </div>
