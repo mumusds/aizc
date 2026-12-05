@@ -1222,11 +1222,17 @@ def test_a_run_settled_as_a_failure_is_written_back_ends_it_succeeded_only_if_ok
     assert job_row(live_db, job_id) == ended
 
 
-def expired_last_claim(engine: Engine, live_db: LiveDatabase, account: Account, job_id: uuid.UUID) -> jobs.Claimed:
-    """The job claimed for its last attempt, its lease then run out."""
+def last_claim(engine: Engine, live_db: LiveDatabase, account: Account, job_id: uuid.UUID) -> jobs.Claimed:
+    """The job claimed for its last attempt."""
     last_attempt(live_db, job_id)
     job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
     assert job is not None and job.id == job_id
+    return job
+
+
+def expired_last_claim(engine: Engine, live_db: LiveDatabase, account: Account, job_id: uuid.UUID) -> jobs.Claimed:
+    """The job claimed for its last attempt, its lease then run out."""
+    job = last_claim(engine, live_db, account, job_id)
     with live_db.admin() as su:
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
     return job
@@ -1327,10 +1333,11 @@ def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_fai
     """R2-02 (4c-2a): its lease handed over, the earlier attempt and the one that took over both wrote their requests;
     one run ended failed, the other ok, before the last lease passed. An ok decides the job (ADR-036 point 6: an ok
     ends it succeeded), in whichever order they were settled (R4-01: the runs made in the same order, settled in
-    either, each checked at the database's time)."""
+    either, each checked at the database's time). R5-01: both settled while the last lease held, which then runs out
+    (its worker gone before it wrote the job's end back)."""
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
-    job = expired_last_claim(engine, live_db, account, job_id)
+    job = last_claim(engine, live_db, account, job_id)
     ok_one = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=20)
     failed_one = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=10)
     settling = [(ok_one, "succeeded", {"probe_outcome": "ok", "status": 200}),
@@ -1343,6 +1350,14 @@ def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_fai
             (job_id,),
         ).fetchone()
     assert later == ((failed_one,) if ok_first else (ok_one,))
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() WHERE id = %s", (job_id,))
+        before = su.execute(
+            "SELECT bool_and((r.result->>'checked_at')::timestamptz < j.lease_expires_at) FROM ai_runs r"
+            " JOIN jobs j ON j.id = r.job_id WHERE r.job_id = %s",
+            (job_id,),
+        ).fetchone()
+    assert before == (True,)
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
 
