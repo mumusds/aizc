@@ -144,6 +144,11 @@ RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, job_id, provider_
 # A probe's attempt (ADR-036 point 6) takes its job's row after the settings row and before the entry, then checks
 # the lease in a statement of its own, so the check uses the time after any wait for the lock (as app.jobs does).
 PROBE_JOB = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR UPDATE"
+# The last hop holds the job's row FOR SHARE while the request is written, and settling a run of the job takes it FOR
+# NO KEY UPDATE first, as do renewing, ending or cancelling the job and taking over its lease: each is ordered with the
+# last hop by this lock, after the settings row (ADR-036 point 6, "写出之前再核对一次").
+PROBE_JOB_FOR_SHARE = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR SHARE"
+PROBE_JOB_FOR_SETTLING = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR NO KEY UPDATE"
 PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_expires_at > clock_timestamp()
                  FROM jobs WHERE workspace_id = :ws AND id = :job"""
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
@@ -228,7 +233,8 @@ ENTRY_FOR_SHARE = f"""
            sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->'key_mac' IS NOT NULL AS has_mac,
            -- nor a key_mac longer than a digest: it cannot match
            CASE WHEN length(e.capabilities->>'key_mac') <= {keys.MAC_BYTES * 2} THEN e.capabilities->>'key_mac' END
-               AS key_mac
+               AS key_mac,
+           e.connector_id, e.base_url AS stored_base_url, {fingerprint.stored("e.")}  -- a probe's version, again
     FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id FOR SHARE"""  # noqa: S608
 # The day's spending (ADR-036 point 5), the day being the one (UTC) the statement runs in, besides the run :run (none
 # when a call is recorded): what the rest of the day spent, each run counted at no more than a dollar over the largest
@@ -657,6 +663,15 @@ def _plain_http(base_url: str) -> bool:
     return base_url.split(":", 1)[0].lower() == "http"  # as setAISettings refuses a key there (422)
 
 
+class _ProbeDecided(outbound.Refused):
+    """The last hop found a run of the probe's job with a definite result: nothing was sent, and the attempt ends as
+    that run says (ADR-036 point 6), its own run recorded as `probe_settled`."""
+
+    def __init__(self, settled: ProbeSettled) -> None:
+        super().__init__("probe_settled")
+        self.settled = settled
+
+
 class _KeyUnreadable(outbound.Refused):
     """The entry's key could not be had: nothing was sent. Carries the SHA-256 of the ciphertext tried (None: there
     was none), never the key."""
@@ -711,10 +726,18 @@ def _decided_again(
     engine: Engine, call: Call, run: _Prepared, master: bytes | None
 ) -> Callable[[float], AbstractContextManager[dict[str, str]]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
-    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any."""
+    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any.
+
+    A probe's attempt also holds its job's row (FOR SHARE, after the settings row) and checks, on the database's time
+    and the values the lock returns, before anything else: the lease is still this attempt's (else `lease_lost`); no
+    other run of the job has a definite result (else not sent, and the attempt ends by that run, `_ProbeDecided`); the
+    entry is still the version confirmed (else `provider_changed`, before any other refusal, `price_unknown` included);
+    and, for a remote entry, the job's runs as they stand, this one at its ceiling, still fit what the user allowed
+    (else `max_cost_exhausted`). ADR-036 point 6, "写出之前再核对一次"."""
     target = run.target
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
+    probe = call.probe
 
     @contextmanager
     def deciding(end: float) -> Iterator[dict[str, str]]:
@@ -727,6 +750,17 @@ def _decided_again(
                 if generation:
                     _bound(conn, end)
                     settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
+                runs = settled = None  # a probe's: what its job's runs hold, or the definite result one of them has
+                if probe is not None:
+                    job = {"ws": call.workspace_id, "job": probe.job_id, "token": probe.lease_token}
+                    _bound(conn, end)
+                    conn.execute(text(PROBE_JOB_FOR_SHARE), job)
+                    _bound(conn, end)
+                    if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is True:
+                        try:
+                            runs = _probe_runs(conn, call, probe, end)
+                        except ProbeSettled as found:
+                            settled = found
                 _bound(conn, end)
                 entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
                 if generation and remote:
@@ -752,8 +786,14 @@ def _decided_again(
                 if not _timed_out(exc):
                     raise
                 raise outbound.Refused("timed_out") from None
-            if entry is None:
-                reason: str | None = "entry_not_found"
+            if settled is not None:
+                raise _ProbeDecided(settled)
+            if probe is not None and runs is None:
+                reason: str | None = "lease_lost"
+            elif entry is None:
+                reason = "entry_not_found"
+            elif probe is not None and fingerprint.version(dict(entry._mapping)) != probe.version:
+                reason = "provider_changed"
             elif _target(entry) != target:
                 reason = "entry_changed"
             else:
@@ -762,6 +802,9 @@ def _decided_again(
                 )
                 rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
                 reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
+                if reason is None and remote and probe is not None and runs is not None:
+                    with localcontext(adapter.EXACT):
+                        reason = "max_cost_exhausted" if runs.spent > probe.max_cost else None
                 if reason is None and remote:
                     reason = _still_affordable(run, entry, settings, day)
             if reason is not None:
@@ -811,6 +854,8 @@ def _finish(
             # call's deadline (ADR-031 point 3), so a call refused at its deadline because the row was held ends once
             # the row is let go.
             conn.execute(text(SETTINGS_FOR_SPENDING), {"ws": call.workspace_id})
+        if call.probe is not None:  # then the job's row, as the last hop of another attempt holds it (ADR-036 point 6)
+            conn.execute(text(PROBE_JOB_FOR_SETTLING), {"ws": call.workspace_id, "job": call.probe.job_id})
         conn.execute(
             text(SETTLE),
             {
@@ -930,6 +975,8 @@ def send(
     except outbound.Refused as exc:  # the last hop refused: nothing was written
         unreadable = exc if isinstance(exc, _KeyUnreadable) else None
         ended = _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
+        if isinstance(exc, _ProbeDecided):
+            raise exc.settled from None
         raise Blocked(exc.reason, ended) from None
     except outbound.Unavailable as exc:
         unread = _unread(run, written=exc.sent)  # no usable reply

@@ -22,7 +22,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import OperationalError
 from test_egress import VALID, cfg, settings
 from test_egress_budget import budget
-from test_egress_probe import PRICED, confirmed, earlier_run
+from test_egress_probe import PRICED, between, confirmed, earlier_run
 from test_egress_settlement import NOWHERE, add_entry
 from test_outbound import Recorder
 
@@ -853,3 +853,22 @@ def test_a_role_found_unsafe_by_a_probe_s_connection_stops_the_worker(
     finally:
         worker._Fatal.found.clear()
     assert job_row(live_db, job_id) == ("running", 3, None) and len(made) == unsafe_at
+
+
+def test_a_definite_result_by_the_last_hop_ends_the_job_through_the_worker(
+    engine: Engine,
+    live_config: AppConfig,
+    live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the worker, on the job's last attempt: a run of the job ends ok between this attempt's reservation and
+    its last hop. Nothing is sent, and the job succeeds."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    last_attempt(live_db, job_id)
+    ended = {"probe_outcome": "ok", "status": 200}
+    between(monkeypatch, lambda: earlier_run(live_db, account, provider, of_job(job_id), "succeeded", result=ended))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None) and fake.calls == []
