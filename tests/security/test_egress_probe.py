@@ -7,6 +7,7 @@ run); a run of the job with a definite result (ProbeSettled, no run); the entry'
 job still in flight holds part of it. The run is recorded with its job, and ends with its `probe_outcome`.
 """
 
+import dataclasses
 import json
 import threading
 import time
@@ -25,7 +26,7 @@ from test_egress_settlement import NOWHERE, add_entry
 
 from app import jobs
 from app.ai import egress, fingerprint, probe
-from app.ai.egress import Blocked, Call, ProbeSettled, send
+from app.ai.egress import Blocked, Call, ProbeSettled
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
 from app.db import create_db_engine
@@ -86,6 +87,11 @@ def attempt(account: Account, entry: uuid.UUID, job: jobs.Claimed, role: str = "
         Decimal(int(job.payload["max_cost_cents"])).scaleb(-2), TIMEOUT,
     )  # fmt: skip
     return Call(account.workspace_id, account.user_id, entry, (), "probe", "p1", probe.request(role), held)
+
+
+def send(engine: Engine, config: AppConfig, call: Call, *, fake: Fake, timeout: float = TIMEOUT) -> None:
+    """An attempt sent as the worker sends it: within its probe's time limit."""
+    egress.send(engine, config, call, timeout=timeout, fake=fake)
 
 
 def job_runs(live_db: LiveDatabase, job: jobs.Claimed) -> list[tuple[str, Decimal, dict[str, Any]]]:
@@ -151,7 +157,7 @@ def test_an_attempt_the_model_did_not_answer_ends_none(
     entry = add_entry(live_db, account, "remote", "", prices=PRICED, model=model)
     job = held_probe(engine, account, entry, confirmed(live_db, entry))
     with pytest.raises(Blocked):
-        send(engine, live_config, attempt(account, entry, job), fake=Fake(), timeout=TIMEOUT)
+        send(engine, live_config, attempt(account, entry, job), fake=Fake())
     ((ended, _, result),) = job_runs(live_db, job)
     assert (ended, result["probe_outcome"]) == (state, outcome)
 
@@ -210,7 +216,7 @@ def test_an_entry_gone_is_provider_changed_and_records_nothing(
     assert len(job_runs(live_db, job)) == (0 if earlier is None else 1)
 
 
-@pytest.mark.parametrize("lost", ["ran out", "taken over", "ended"])
+@pytest.mark.parametrize("lost", ["ran out", "taken over", "ended", "cancelled"])
 def test_an_attempt_whose_lease_is_gone_records_nothing(
     lost: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
     remote: tuple[Account, uuid.UUID, jobs.Claimed],
@@ -220,6 +226,7 @@ def test_an_attempt_whose_lease_is_gone_records_nothing(
         "ran out": "lease_expires_at = now() - interval '1 second'",
         "taken over": "lease_token = gen_random_uuid()",
         "ended": "state = 'failed', lease_token = NULL, lease_expires_at = NULL",
+        "cancelled": "state = 'cancelled'",  # its lease left as it was
     }[lost]
     with live_db.admin() as su:
         su.execute(f"UPDATE jobs SET {change} WHERE id = %s", (job.id,))  # noqa: S608  # constants above
@@ -359,21 +366,56 @@ def test_an_attempt_fits_what_the_user_allowed_less_what_the_job_spent(
                         [("failed", Decimal(0), {"error": reason, "probe_outcome": "none"})])  # fmt: skip
 
 
-@pytest.mark.parametrize(("in_flight", "reason"), [(False, "budget_exhausted"), (True, "probe_waits")])
+@pytest.mark.parametrize(
+    ("day", "in_flight", "reason"),
+    [
+        ("spent", False, "budget_exhausted"),
+        ("spent", True, "probe_waits"),
+        ("unknown", True, "spend_unknown"),  # not a shortfall: not waited for
+    ],
+)
 def test_an_attempt_fits_the_day_s_budget_after_what_the_user_allowed(
-    in_flight: bool, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    day: str, in_flight: bool, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
     remote: tuple[Account, uuid.UUID, jobs.Claimed],
 ) -> None:  # fmt: skip
     """The day spent 0.10 of a 0.20 budget on another run: 0.1045 does not fit. A run of the job still in flight
-    (reserving nothing) is waited for all the same."""
+    (reserving nothing) is waited for all the same. A run of the day whose cost is not known is not waited for."""
     account, entry, job = remote
-    budget(live_db, account, "0.20")
-    earlier_run(live_db, account, entry, None, "succeeded", actual="0.10")
+    if day == "spent":
+        budget(live_db, account, "0.20")
+        earlier_run(live_db, account, entry, None, "succeeded", actual="0.10")
+    else:
+        budget(live_db, account, "1.00")
+        earlier_run(live_db, account, entry, None, "running", result={"ceiling_unknown": True})
     if in_flight:
         earlier_run(live_db, account, entry, job, "running")
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, attempt(account, entry, job), fake=Fake())
     assert refused.value.reason == reason
+
+
+def test_a_remote_attempt_whose_ceiling_would_not_bound_it_is_refused(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """An attempt that does not say the most tokens it may write has no ceiling to hold it to (ADR-036 point 3)."""
+    account, entry, job = remote
+    asked = attempt(account, entry, job)
+    unbounded = dataclasses.replace(asked, payload={"messages": asked.payload["messages"]})
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, unbounded, fake=fake)
+    assert refused.value.reason == "bad_payload" and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": "bad_payload", "probe_outcome": "failed"})]
+
+
+def test_an_attempt_runs_within_its_probe_s_time_limit(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """The grace a later attempt allows a run in flight is counted from the probe's time limit, so its calls keep it."""
+    account, entry, job = remote
+    with pytest.raises(ValueError, match="time limit"):
+        send(engine, live_config, attempt(account, entry, job), fake=Fake(), timeout=TIMEOUT + 1)
+    assert job_runs(live_db, job) == []
 
 
 def test_a_host_attempt_checks_neither_what_was_allowed_nor_the_budget(

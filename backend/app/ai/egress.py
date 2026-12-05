@@ -882,6 +882,8 @@ def send(
     # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
     # resources are taken before and after the body is copied as a further check, which finds a change still in place
     # at the second look, not one already undone; a body that cannot be sent as UTF-8 JSON is refused before deciding.
+    if call.probe is not None and call.probe.timeout != timeout:
+        raise ValueError("a probe's attempt runs within its probe's time limit")  # the grace a later attempt allows
     resource_ids = tuple(call.resource_ids)
     try:
         payload = json.loads(json.dumps(call.payload, allow_nan=False))
