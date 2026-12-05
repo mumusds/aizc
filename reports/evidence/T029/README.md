@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`。
 
 ## 第 1 片做了什么
 
@@ -171,6 +171,15 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
   - 出口对带密钥的 remote 替身，在记录调用时与解密之前判 `insecure_transport`。
 - 整体验收改为经 setAISettings 保存替身条目，同一个 `Fake` 注册给应用与 worker。
 
+## 第 4 片第 3 子片第 3 部分最后一块做了什么
+
+运行不再锁住条目（ADR-036 第 7 条）。审核记录 `reports/evidence/T029/review-4c3c.md`：第 2 轮通过（高、中级 1、0）。
+
+- setAISettings：只有嵌入档案锁住条目。被档案引用的条目改模型身份、删除都 409（档案的向量依赖模型）；只被运行引用的可以改身份，也可以删除。删除以后运行留着，`provider_config_id` 由外键置为 null，用的是什么模型看运行自己记下的 `result.model`；当日已花不变。
+- 删除不再先查运行、先锁条目：删除本身等出口记录运行时持有的 `FOR KEY SHARE`，删除提交之后才记录的运行在出口锁条目那一步就找不到条目。
+- `provider_in_use` 的文案改为只说嵌入档案，错误码不变。
+- 名额的验收（`tests/security/test_egress_settlement.py`）：20 个 remote 替身条目各有运行，再加一个 422；删掉一个、加一个新模型，新条目经出口调用成功；只被运行引用的条目改模型名成功，旧运行仍记着旧名；被档案引用的条目删除、改模型仍 409。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -189,7 +198,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
 - ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
-- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）见前面一节（#75）；后一半 4c-2b（`capabilities.probe` 写回：是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）见前面一节。4c-3 再分三块：4c-3a（`AIProvider.healthy`、`last_checked_at` 与 `status_url` 的整体验收）与 4c-3b（setAISettings 对替身条目的规则，第 10 条）见前面两节；4c-3c 是第 7 条放开只被运行引用的条目改身份与删除。
+- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）见前面一节（#75）；后一半 4c-2b（`capabilities.probe` 写回：是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）见前面一节。4c-3 再分三块：4c-3a（`AIProvider.healthy`、`last_checked_at` 与 `status_url` 的整体验收）与 4c-3b（setAISettings 对替身条目的规则，第 10 条）见前面两节；4c-3c（第 7 条放开只被运行引用的条目改身份与删除）见前面一节。
 - 持有租约的 worker 写回失败时，同一任务一条运行已 `failed`、另一条仍在途，任务按“已有 `failed` 就记为失败”收尾，不等在途那条；回收器遇到同样的组合则等到宽限期满（ADR-036 第 6 条“回收器同样等待”）。处理器在预留与最后一跳看到 `failed` 也立刻失败（4b-2、4c-1），与写回一致（4c-2a 第 3 轮 R3-01 的取舍）。
 - T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见）。已在 4c-3a 做（见上）。
 - 部署模板里 worker 只连 internal 网络并配置了 `TECHVAULT_EGRESS_PROXY`，模型传输却直接连目标地址：发布前核对生产拓扑中 remote 探测的出站路径（4b-2 第 1 轮的跟进意见）。
@@ -197,5 +206,5 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 探测尝试的租约与调用期限在写出之前都已到时，运行可能记成 `timed_out` 而不是 `lease_lost`（`_by_deadline` 的调用线程、正式适配器的 `deadline.passed()`、替身的期限核对，有的排在 `ready()` 之前或会盖住它）。后果只有运行里的错误码不同：两者都是 `none`、什么都没写出、结算 0，不影响之后任何尝试的判定；处理器对 `timed_out` 返回 `Retry`，但 `jobs` 的写回按数据库时间核对租约，租约在数据库上已过期就写不进去，任务不变，与 `Drop` 一样（4c-1 收口复核之后第 1 次复核 R1C-01，已知边界）。
 - 写回取锁是轮询：条目行一直有新的 `FOR SHARE` 持有者接力（最后一跳不断开始）时，可能每次都拿不到，直到等待上限，然后按锁被占用处理（worker 再写回一次、交给回收器，回收器下一轮再试）。等待有上限，不会无限期持有任务行（4c-2b 收口修复的取舍）。第一次尝试总会发出，它之前的两次往返（读 `lock_timeout`、建保存点）已用完上限时也一样；这一次是 `NOWAIT`，不在数据库里等待，所以至多比上限多一次往返（收口复核之后第 1 次复核的跟进意见）。
 - `PROBE_RUNS`（4c-2a 的 `ends`）取第一条失败运行的错误码，不看 `checked_at`；`DECIDED`（4c-2b）只取 `checked_at` 是固定时刻的运行。两者只有在运行的 `result` 被绕过出口改坏时才会不一致：任务按前者以 `failed` 收尾，写回找不到合格的 `failed` 运行就不写，条目保持原样（4c-2b 审核时发现）。
-- ADR-036 第 7 条放开了“只被运行引用的条目改模型身份、删除”，setAISettings（`_remove_entries` 与改身份的 409）仍按 ADR-030 的旧规则挡住，注释写着要等出口记下每条运行的模型身份。在 4c-3 核对出口已经这样记录后放开（4c-2b 审核时发现）。
+- ADR-036 第 7 条放开了“只被运行引用的条目改模型身份、删除”，setAISettings 原来仍按 ADR-030 的旧规则挡住（4c-2b 审核时发现），4c-3c 已放开。
 - 替身条目的版本跨升级：main 的编码把 remote 替身的空地址与显示为空的不合规地址算成同一个版本，4c-3b 保持空地址的版本不变（升级之前的确认仍然有效），所以升级前对不合规地址的替身入队的探测，条目改为空地址后仍会匹配。生产不注册替身，替身条目的探测在生产里总以 `fake_unavailable` 失败，这个方向没有实际后果；测试库每次重建（4c-3b 第 3 轮的跟进意见与第 4 轮 R4-02 的取舍）。
