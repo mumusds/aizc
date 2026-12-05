@@ -897,6 +897,14 @@ def test_another_version_seen_by_a_last_hop_that_wrote_nothing_ends_the_job_prov
     settings(live_db, account)
     provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
     job = queued(engine, live_db, account, provider, cents=0)
+    keyed: list[object] = []  # each time the last decision gives the headers, the entry's key opened (R2-01)
+    credentials = egress._credentials
+
+    def counted(*args: Any) -> Any:
+        keyed.append(args)
+        return credentials(*args)
+
+    monkeypatch.setattr(egress, "_credentials", counted)
     run_once(engine, config, account, None)
     assert job_row(live_db, job) == unchanged
 
@@ -910,15 +918,18 @@ def test_another_version_seen_by_a_last_hop_that_wrote_nothing_ends_the_job_prov
     run_once(engine, config, account, None)
     assert job_row(live_db, again) == ("failed", 1, "provider_changed")
     assert outcomes(live_db, again) == [("failed", "none")]
+    assert keyed == []  # the checks made after all read no key: nothing was going to be written
 
 
 def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_was(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """R1-02 (4c-1), the other side: a last hop refused before its last decision (`address_not_allowed`) whose
-    decision's checks cannot be made in time (the workspace's settings row held for 2 seconds, their time cut to half
-    a second): the refusal stands, the job fails `address_not_allowed`, not retried as `timed_out` would be."""
+    """R1-02 (4c-1), the other side: a last hop refused before its last decision (`address_not_allowed`) whose own
+    checks cannot be made in time: another transaction gives the entry another model and holds its row for 2 seconds,
+    the checks' time cut to half a second. The refusal stands: the job fails `address_not_allowed`. Checks that went
+    past their time would see the other model once it commits (`provider_changed`, R2-04); a check out of time taken
+    for a refusal would retry the job (`timed_out`)."""
     url = "http://127.0.0.2:9/v1"  # loopback, yet outside host_networks (127.0.0.1/32)
     config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
                                         model_name="g"))  # fmt: skip
@@ -932,7 +943,7 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
     def holding() -> None:
         with live_db.admin() as holder:
             holder.execute("BEGIN")
-            holder.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR UPDATE", (account.workspace_id,))
+            holder.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
             held.set()
             time.sleep(2)
             holder.execute("COMMIT")
@@ -950,3 +961,35 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
         holder.join(10)
     assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
     assert outcomes(live_db, job) == [("failed", "failed")]
+
+
+@pytest.mark.parametrize(
+    ("url", "ended", "recorded"),
+    [
+        ("http://127.0.0.2:9/v1", ("failed", 1, "address_not_allowed"), ("failed", "failed")),
+        ("http://127.0.0.1:9/v1", ("retry_wait", 1, "handler_error"), ("failed", "none")),
+    ],
+    ids=["an address not allowed", "nothing listening"],
+)
+def test_checks_after_all_that_fail_leave_the_run_recorded_as_it_ended(
+    url: str, ended: tuple[str, int, str], recorded: tuple[str, str], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-02 (4c-1): the probe's own checks, made after a last hop that wrote nothing, raise a database error (the
+    connection lost, say). The run is recorded first as the attempt ended, settled, not left reserved; the error then
+    goes to the handler, which ends the job by the job's runs: failed by the refusal, which concerns the entry, or
+    retried as a handler's error."""
+    config = cfg(live_config, HostModel(base_url=url, provider_type="openai_compatible", role="generation",
+                                        model_name="g"))  # fmt: skip
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", url, adapter="openai_compatible", model="g")
+    job = queued(engine, live_db, account, provider, cents=0)
+
+    def lost(*args: Any) -> Any:
+        raise OperationalError("SELECT", None, Exception("the connection closed"))
+
+    monkeypatch.setattr(egress, "_probe_checks", lost)
+    run_once(engine, config, account, None)
+    assert job_row(live_db, job) == ended
+    assert outcomes(live_db, job) == [recorded]

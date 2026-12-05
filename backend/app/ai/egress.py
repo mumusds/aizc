@@ -730,17 +730,27 @@ def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> None:
         raise outbound.Refused("lease_lost")
 
 
-def _job_held(conn: Connection, call: Call, probe: Probe, end: float) -> Any:
-    """The last hop of a probe's attempt takes its job's row FOR SHARE, then decides at once on the lease (`lease_lost`)
-    and on a run of the job with a definite result (`_ProbeDecided`), before any other lock is waited for (R1-03).
-    Returns what the job's runs hold (PROBE_RUNS): nothing settles them while the row is held."""
+def _probe_checks(conn: Connection, call: Call, probe: Probe, end: float) -> tuple[Any, Any]:
+    """A probe's own checks, each decided as soon as it can be, before any later lock is waited for (R1-03): its job's
+    row taken FOR SHARE, then the lease (`lease_lost`) and a run of the job with a definite result (`_ProbeDecided`);
+    the entry taken FOR SHARE, then the lease once more, as its lock may have been waited for (R2-03), then the entry
+    (`entry_not_found`) and its version (`provider_changed`). None of them reads the entry's key, address or policy.
+    Returns what the job's runs hold (PROBE_RUNS; nothing settles them while the job's row is held) and the entry."""
     _bound(conn, end)
     conn.execute(text(PROBE_JOB_FOR_SHARE), {"ws": call.workspace_id, "job": probe.job_id})
     _lease_held(conn, call, probe, end)
     try:
-        return _probe_runs(conn, call, probe, end)
+        runs = _probe_runs(conn, call, probe, end)
     except ProbeSettled as found:
         raise _ProbeDecided(found) from None
+    _bound(conn, end)
+    entry = conn.execute(text(ENTRY_FOR_SHARE), {"ws": call.workspace_id, "id": call.provider_config_id}).one_or_none()
+    _lease_held(conn, call, probe, end)
+    if entry is None:
+        raise outbound.Refused("entry_not_found")
+    if fingerprint.version(dict(entry._mapping)) != probe.version:
+        raise outbound.Refused("provider_changed")
+    return runs, entry
 
 
 def _decided_again(
@@ -772,14 +782,12 @@ def _decided_again(
                 if generation:
                     _bound(conn, end)
                     settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
-                runs = None if probe is None else _job_held(conn, call, probe, end)
-                _bound(conn, end)
-                entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
-                if probe is not None:  # another version decides at once, before any other lock is waited for (R1-03)
-                    if entry is None:
-                        raise outbound.Refused("entry_not_found")
-                    if fingerprint.version(dict(entry._mapping)) != probe.version:
-                        raise outbound.Refused("provider_changed")
+                if probe is None:
+                    runs = None
+                    _bound(conn, end)
+                    entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                else:
+                    runs, entry = _probe_checks(conn, call, probe, end)
                 if generation and remote:
                     _bound(conn, end)
                     allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
@@ -953,32 +961,48 @@ def _fake_hop(
     return reply
 
 
+def _record_refused(engine: Engine, call: Call, run: _Prepared, refusal: outbound.Refused) -> str | None:
+    """Records a run its last hop refused, nothing written: failed, settled at 0."""
+    unreadable = refusal if isinstance(refusal, _KeyUnreadable) else None
+    return _finish(engine, call, run, "failed", {"error": refusal.reason}, _unread(run, written=False), unreadable)
+
+
 def _refused(engine: Engine, call: Call, run: _Prepared, refusal: outbound.Refused) -> NoReturn:
     """Records a run its last hop refused, nothing written, and ends the call: Blocked, or ProbeSettled when the
     refusal is that a run of the probe's job has a definite result."""
-    unreadable = refusal if isinstance(refusal, _KeyUnreadable) else None
-    ended = _finish(engine, call, run, "failed", {"error": refusal.reason}, _unread(run, written=False), unreadable)
+    ended = _record_refused(engine, call, run, refusal)
     if isinstance(refusal, _ProbeDecided):
         raise refusal.settled from None
     raise Blocked(refusal.reason, ended) from None
 
 
-# Seconds the last decision's checks may take when made for a probe's attempt that ended before reaching them.
+# Seconds a probe's own checks may take when made for an attempt that ended before its last decision.
 CHECKED_AFTER_ALL = 5.0
 
 
-def _decided_after_all(
-    deciding: Callable[[float], AbstractContextManager[dict[str, str]]],
-) -> outbound.Refused | None:
+def _checked_after_all(engine: Engine, call: Call, probe: Probe) -> outbound.Refused | None:
     """A probe's attempt that ended before its last decision, refused or not connected with nothing written (an
-    address not allowed, say): that decision's checks, made now, come first in how its run is recorded, as they
-    would have had it got that far (ADR-036 point 6: another version than the one confirmed is `provider_changed`
-    whichever step saw it; 4c-1 R1-02). None when they pass, or cannot be made in time: the refusal stands."""
+    address not allowed, say): the probe's own checks (_probe_checks, in a transaction of their own, within
+    CHECKED_AFTER_ALL seconds), made now, come first in how its run is recorded, as they would have had it got that far
+    (ADR-036 point 6: another version than the one confirmed is `provider_changed` whichever step saw it; 4c-1 R1-02).
+    Only those: the key is not read (ADR-036 point 1 has it opened right before writing, R2-01), nor the address or
+    the policy, whose refusal is the attempt's own. None when they pass, or cannot be made in time: the refusal stands.
+    Any other error of theirs is raised."""
+    end = time.monotonic() + CHECKED_AFTER_ALL
     try:
-        with deciding(time.monotonic() + CHECKED_AFTER_ALL):
-            return None
+        with engine.begin() as conn:
+            conn.execute(text(READ_COMMITTED))
+            set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+            _probe_checks(conn, call, probe, end)
     except outbound.Refused as found:
-        return None if found.reason == "timed_out" else found
+        return found
+    except (_OutOfTime, PoolTimeout):
+        return None
+    except DBAPIError as exc:
+        if not _timed_out(exc):
+            raise
+        return None
+    return None
 
 
 def send(
@@ -1013,6 +1037,18 @@ def send(
         decided.append(True)
         return deciding(until)
 
+    def after_all(ended: Callable[[], object]) -> outbound.Refused | None:
+        """For a probe's attempt that ended before its last decision, nothing written: what its own checks find
+        (_checked_after_all). Should they raise, the attempt is first recorded as it ended (`ended`): its run is not
+        left reserved (R2-02)."""
+        if decided or call.probe is None:
+            return None
+        try:
+            return _checked_after_all(engine, call, call.probe)
+        except BaseException:
+            ended()
+            raise
+
     try:
         if target.provider_type == FAKE:
             reply = _fake_hop(config, fake, call, run, end, sending)
@@ -1020,19 +1056,19 @@ def send(
             path = adapter.PATHS[target.role]
             reply = outbound.post_json(config, target, path, run.body, end=end, sending=sending, trust=trust)
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        found = None if decided or call.probe is None else _decided_after_all(deciding)
-        _refused(engine, call, run, found or exc)
+        refused = exc
+        _refused(engine, call, run, after_all(lambda: _record_refused(engine, call, run, refused)) or exc)
     except outbound.Unavailable as exc:
-        if not exc.sent and not decided and call.probe is not None:  # not connected: nothing was written
-            found = _decided_after_all(deciding)
+        unread = _unread(run, written=exc.sent)  # no usable reply
+        answered = exc.status is not None and not 200 <= exc.status < 300  # the model answered no; a redirect too
+        why: dict[str, Any] = {"error": "http_status", "status": exc.status} if answered else {"error": exc.reason}
+        how = "unknown" if exc.sent and not answered else "failed"
+        if not exc.sent:  # not connected: nothing was written
+            found = after_all(lambda: _finish(engine, call, run, how, why, unread))
             if found is not None:
                 _refused(engine, call, run, found)
-        unread = _unread(run, written=exc.sent)  # no usable reply
-        if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
-            ended = _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)
-            raise Blocked("http_status", ended) from None
-        ended = _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unread)
-        raise Blocked(exc.reason, ended) from None
+        ended = _finish(engine, call, run, how, why, unread)
+        raise Blocked(str(why["error"]), ended) from None
     except BaseException:
         _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise

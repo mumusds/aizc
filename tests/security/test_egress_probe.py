@@ -1050,14 +1050,14 @@ def test_settling_a_run_of_the_job_waits_for_its_row_after_the_settings_row(
     assert job_runs(live_db, job) == [("succeeded", CEILING, {"status": 200, "probe_outcome": "ok"})]
 
 
-def waited_for(watcher: psycopg.Connection[Any], holder: psycopg.Connection[Any], table: str) -> bool:
-    """Whether, within 10 seconds, a session waits for a lock `holder` has, in a statement reading `table`."""
+def waited_for(watcher: psycopg.Connection[Any], holder: psycopg.Connection[Any]) -> bool:
+    """Whether, within 10 seconds, a session waits for a lock `holder` has. Each test has its holder lock one row, so
+    that is the row waited for (the statement waiting is not matched: pg_stat_activity cuts a long one short)."""
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         waiting = watcher.execute(
-            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))"
-            " AND wait_event_type = 'Lock' AND position(%s in query) > 0",
-            (holder.info.backend_pid, f"FROM {table}"),
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)) AND wait_event_type = 'Lock'",
+            (holder.info.backend_pid,),
         ).fetchone()
         if waiting and waiting[0] > 0:
             return True
@@ -1092,7 +1092,7 @@ def test_a_lease_that_runs_out_while_the_last_hop_waits_is_checked_again(
         racing = threading.Thread(target=trying)
         racing.start()
         try:
-            assert waited_for(watcher, holder, "workspaces"), "the last hop did not wait for the workspace's row"
+            assert waited_for(watcher, holder), "the last hop did not wait for the workspace's row"
             watcher.execute(  # the clock, a minute past the lease
                 "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
                 " FROM jobs WHERE id = %s",
@@ -1145,3 +1145,50 @@ def test_what_decides_the_last_hop_at_once_waits_for_no_other_lock(
             holder.execute("COMMIT")
     assert ended.value.reason == raised and fake.calls == []
     assert job_runs(live_db, job)[0][2]["error"] == recorded
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["UPDATE provider_configs SET model_name = 'other' WHERE id = %s", "DELETE FROM provider_configs WHERE id = %s"],
+    ids=["another model", "gone"],
+)
+def test_a_lease_that_runs_out_while_the_last_hop_waits_for_the_entry_is_lease_lost(
+    change: str, later: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: Remote,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-03 (4c-1): the last hop holds the job's row, its lease checked, and waits for the entry's row, which another
+    transaction is changing or deleting; the lease runs out meanwhile (the database's clock moved a minute past it).
+    Once that transaction commits, the entry is another version or gone, yet the lease comes first: `lease_lost`, not
+    `provider_changed` or `entry_not_found`; nothing sent, the run settled at 0."""
+    account, entry, job = remote
+    fake, outcome = Fake(), []
+    with live_db.admin() as holder, live_db.admin() as watcher:
+
+        def hold() -> None:
+            holder.execute("BEGIN")
+            holder.execute(change, (entry,))
+
+        between(monkeypatch, hold)
+
+        def trying() -> None:
+            try:
+                send(later, live_config, attempt(account, entry, job), fake=fake)
+                outcome.append("sent")
+            except Blocked as exc:
+                outcome.append(exc.reason)
+
+        racing = threading.Thread(target=trying)
+        racing.start()
+        try:
+            assert waited_for(watcher, holder), "the last hop did not wait for the entry's row"
+            watcher.execute(  # the clock, a minute past the lease
+                "INSERT INTO later.shift(by) SELECT lease_expires_at - clock_timestamp() + interval '1 minute'"
+                " FROM jobs WHERE id = %s",
+                (job.id,),
+            )
+        finally:
+            holder.execute("COMMIT")
+        racing.join(10)
+    assert outcome == ["lease_lost"] and fake.calls == []
+    assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
+    assert settled_at(live_db, job) == [Decimal(0)]
