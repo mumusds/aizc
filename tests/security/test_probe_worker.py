@@ -1350,14 +1350,18 @@ def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_fai
             (job_id,),
         ).fetchone()
     assert later == ((failed_one,) if ok_first else (ok_one,))
-    with live_db.admin() as su:
-        su.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() WHERE id = %s", (job_id,))
+    with live_db.admin() as su:  # the lease, still held once both were settled, runs out now (closing check)
+        ran_out = su.execute(
+            "UPDATE jobs SET lease_expires_at = clock_timestamp()"
+            " WHERE id = %s AND state = 'running' AND lease_expires_at > clock_timestamp() RETURNING id",
+            (job_id,),
+        ).fetchone()
         before = su.execute(
             "SELECT bool_and((r.result->>'checked_at')::timestamptz < j.lease_expires_at) FROM ai_runs r"
             " JOIN jobs j ON j.id = r.job_id WHERE r.job_id = %s",
             (job_id,),
         ).fetchone()
-    assert before == (True,)
+    assert ran_out == (job_id,) and before == (True,)
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
 
