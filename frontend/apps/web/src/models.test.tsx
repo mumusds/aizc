@@ -967,7 +967,7 @@ test('a save dropped for another account: who is signed in is asked until the se
   const server2 = globalThis.fetch;
   let asking = 0; // currentUser, since the page is back: the save's check, then the page taking the session
   globalThis.fetch = (async (url: string, init?: RequestInit) =>
-    url.endsWith('/auth/me') && (asking += 1) === 2
+    url.endsWith('/auth/me') && [2, 3].includes((asking += 1))
       ? json(503, { error: { code: 'unavailable' } })
       : server2(url, init)) as typeof fetch;
   await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
@@ -979,6 +979,11 @@ test('a save dropped for another account: who is signed in is asked until the se
   await act(async () => mock.timers.tick(3000));
   await flush();
   assert.equal(asking, 3);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'said once, not at each try');
+  await act(async () => mock.timers.tick(6000));
+  await flush();
+  assert.equal(asking, 4);
   assert.deepEqual(asked, [GET, PUT, GET, GET]);
   assert.equal(rows(container)[0]?.[0], '乙的');
   assert.ok(pendingSave() === null);
