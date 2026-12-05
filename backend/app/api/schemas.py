@@ -216,6 +216,16 @@ class AIProviderWrite(Body):
     _text = field_validator("name", "provider_type", "base_url", "model_name", "api_key")(_no_nul)
 
 
+class HostModelShown(Body):
+    """One of the instance's host_models, as a workspace may pick it (ADR-042): its addresses are plain http(s) ones,
+    which the configuration takes only without user info, query or fragment, so they are shown as they are."""
+
+    base_url: str = Field(min_length=1, max_length=2000)
+    provider_type: str = Field(min_length=1, max_length=50)
+    role: ModelRole
+    model_name: str = Field(min_length=1, max_length=200)
+
+
 class AISettings(Body):
     enabled: bool
     remote_content_policy: RemoteContentPolicy
@@ -226,6 +236,7 @@ class AISettings(Body):
     providers: list[AIProvider] = Field(max_length=20)
     daily_spent: float = Field(ge=0)  # ADR-036: today (UTC); in flight or of unknown cost counts at its reservation
     daily_spent_unknown: bool
+    host_models: list[HostModelShown]  # ADR-042: the instance's, in its order; a host entry matching none is retired
 
 
 class AISettingsWrite(Body):

@@ -55,10 +55,13 @@ NO_ROUTING = dict.fromkeys(("generation_public", "generation_private", "embeddin
 WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "model_name", "connector_id", "enabled")
 
 
+# The host models ai_app's instance runs, in its configuration's order.
+AI_APP_MODELS = (*HOST_MODELS, EMBED_B, EMBED_C, EMBED_D, EMBED_R, EMBED_P)
+
+
 @pytest.fixture
 def ai_app(live_config: AppConfig) -> Iterator[FastAPI]:
-    models = (*HOST_MODELS, EMBED_B, EMBED_C, EMBED_D, EMBED_R, EMBED_P)
-    app = create_app(live_config.model_copy(update={"host_models": models}))
+    app = create_app(live_config.model_copy(update={"host_models": AI_APP_MODELS}))
     yield app
     app.state.engine.dispose()
 
@@ -81,8 +84,10 @@ def settings(providers: Any = (), routing: dict[str, Any] | None = None, **chang
 
 
 def read_back(written: dict[str, Any], spent: float = 0.0, unknown: bool = False) -> dict[str, Any]:
-    """What GET answers for settings saved as written: with today's spend, which is read only (ADR-036)."""
-    return written | {"daily_spent": spent, "daily_spent_unknown": unknown}
+    """What GET answers in ai_app for settings saved as written: with today's spend (ADR-036) and the instance's host
+    models (ADR-042), which are read only."""
+    hosts = [m.model_dump() for m in AI_APP_MODELS]
+    return written | {"daily_spent": spent, "daily_spent_unknown": unknown, "host_models": hosts}
 
 
 def as_written(provider: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -150,6 +155,23 @@ def refused(response: httpx.Response, contract: Contract, status: int = 422) -> 
     assert response.status_code == status, response.text
     fields: list[str] = contract.check("setAISettings", response)["error"]["details"].get("fields", [])
     return fields
+
+
+def test_settings_show_the_instance_s_host_models_in_its_order(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-042: getAISettings and setAISettings show the instance's host_models as configured, in that order, so a
+    workspace can pick one and tell a retired entry (a host entry matching none); an instance with none shows []."""
+    account = make_account()
+    for models in ((LOCAL_GEN, EMBED), ()):
+        app = create_app(live_config.model_copy(update={"host_models": models}))
+        try:
+            page, csrf = signed_in(app, account)
+            shown = [m.model_dump() for m in models]
+            assert contract.check("getAISettings", page.get(AI))["host_models"] == shown
+            assert contract.check("setAISettings", put(page, csrf, settings()))["host_models"] == shown
+        finally:
+            app.state.engine.dispose()
 
 
 def test_a_workspace_without_settings_reads_the_defaults(

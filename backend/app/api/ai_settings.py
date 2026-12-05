@@ -66,7 +66,7 @@ response says only api_key_configured.
 import json
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
@@ -80,7 +80,7 @@ from sqlalchemy.exc import IntegrityError
 from app.ai import fingerprint, keys
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import plain_http_url, shown_url
+from app.config import HostModel, plain_http_url, shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -162,7 +162,7 @@ def _spent_shown(spent: Decimal) -> float:
     return shown if shown > 0 or spent == 0 else math.ulp(0.0)
 
 
-def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
+def read_settings(conn: Connection, ws: UUID, hosts: Iterable[HostModel]) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
     return schemas.AISettings(
@@ -185,6 +185,7 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         ],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+        host_models=[schemas.HostModelShown(**h.model_dump()) for h in hosts],
     )
 
 
@@ -537,7 +538,7 @@ def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
 def get_ai_settings(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(GET_AI_SETTINGS), scope="function")],
 ) -> schemas.AISettings:
-    return read_settings(ctx.conn, ctx.principal.workspace_id)
+    return read_settings(ctx.conn, ctx.principal.workspace_id, ctx.config.host_models)
 
 
 @router.put(PATH, operation_id="setAISettings")
@@ -597,4 +598,4 @@ def set_ai_settings(
     removed = list(stored.keys() - saved.keys())
     if removed:  # after the routing update, so the settings row no longer points at them
         _remove_entries(conn, ws, removed)
-    return read_settings(conn, ws)
+    return read_settings(conn, ws, ctx.config.host_models)
