@@ -933,6 +933,12 @@ def test_editing_a_cloud_model_keeps_or_drops_its_key(app):
     edit(key='sk-example')
     p3 = edit(key='sk-other', nokey=True)  # 删除优先
     assert p3['key'] is False
+    edit(key='sk-example')
+    pg.evaluate("() => { Object.assign(WEB.S().providers.find((p) => p.id === 'p3'), { ok: true, checked: Date.now() }); WEB.save(); }")
+    p3 = edit(key='sk-example')  # 同一把密钥再填一遍：版本不变，测试结果留着（ADR-036 第 2 条）
+    assert (p3['key'], p3['ok'], bool(p3.get('checked'))) == (True, True, True)
+    p3 = edit(key='sk-other')
+    assert (p3['key'], p3['ok']) == (True, None) and 'sk-example' not in json.dumps(app.web()) and 'sk-other' not in json.dumps(app.web())
 
     reload_with(app, pg, """s.providers.push({ id: 'pf', name: '计数模型', location: 'remote', role: 'generation', model: 'fake-count', url: '', type: 'fake', enabled: true, ok: null, inPrice: 1, outPrice: 1 });
       s.providers.push({ id: 'ph', name: '内网直连', location: 'remote', role: 'generation', model: 'lan-1', url: 'http://10.0.0.5:8000/v1', type: 'openai_compatible', enabled: true, ok: null, key: false, inPrice: null, outPrice: null });""")
@@ -1195,18 +1201,20 @@ def test_a_probe_and_a_save_from_two_pages_keep_both(app):
       navigator.locks.request('zc-ai-settings', async () => { const s = JSON.parse(localStorage.getItem('zc-web-v21')); await window.held;
         s.aiRev += 1; s.prefs.budget = 9; localStorage.setItem('zc-web-v21', JSON.stringify(s)); }); }""")
     pg.click('[data-act="prov.test"][data-id="p3"]')
+    pg.fill('.dialog [name=max]', '0.05')
     pg.click('.dialog [data-dialog="ok"]')
     pg.wait_for_timeout(200)
-    assert pg.locator('.dialog').count()  # 等着锁
+    assert pg.locator('.dialog').count() and pg.locator('.dialog [name=max]').evaluate('(el) => el.readOnly')  # 等着锁，金额锁定
+    pg.click('.dialog [data-dialog="ok"]')  # 等的时候再点一次：同一个键、同一个请求体
     other.evaluate("() => window.release()")
     settle(pg)
     state = app.web()
-    assert (state['aiRev'], state['prefs']['budget'], [x['provider'] for x in state['probes']]) == (2, 9, ['p3'])
+    assert (state['aiRev'], state['prefs']['budget'], [(x['provider'], x['max_cost']) for x in state['probes']]) == (2, 9, [('p3', 0.05)])
 
 
-def test_a_probe_the_settings_no_longer_allow_is_not_counted(app):
-    """ADR-042：入队以后关掉了外发、关掉了 AI 生成或停用了条目：出口按设置拒绝，任务失败，提示现在的设置不允许，
-    条目的状态与检查时间不变。"""
+def test_a_probe_the_settings_no_longer_allow_marks_the_entry_down(app):
+    """ADR-042：入队以后关掉了外发、关掉了 AI 生成、停用了条目，或实例撤下了这个本机模型：出口因设置拒绝，是关于条目
+    的确定失败（ADR-036 第 6 条）：任务失败，提示现在的设置不允许，条目记为不可用并记下检查时间。"""
     pg = app.open('web', '/settings/models')
     for change, code in (("s.prefs.remoteOn = false", 'workspace_remote_disabled'), ("s.prefs.aiOn = false", 'workspace_ai_disabled'),
                          ("s.providers.find((p) => p.id === 'p3').enabled = false", 'entry_disabled')):
@@ -1217,7 +1225,14 @@ def test_a_probe_the_settings_no_longer_allow_is_not_counted(app):
         pg.evaluate("() => { const s = WEB.S(); %s; WEB.save(); }" % change)
         pg.wait_for_timeout(900)
         assert '现在的设置不允许这次调用' in pg.inner_text('.toasts'), code
-        assert (app.web()['probes'][-1]['error'], entry(app, 'p3')['ok'], entry(app, 'p3').get('checked')) == (code, None, None)
+        assert (app.web()['probes'][-1]['error'], entry(app, 'p3')['ok'], bool(entry(app, 'p3').get('checked'))) == (code, False, True)
+    reload_with(app, pg, "Object.assign(s.providers.find((p) => p.id === 'p1'), { ok: true, checked: null });")
+    pg.click('[data-act="prov.test"][data-id="p1"]')  # 本机条目不弹框
+    settle(pg)
+    pg.evaluate("() => { const s = WEB.S(); s.hostModels[0].url = 'http://127.0.0.1:9999/v1'; WEB.save(); }")  # 实例撤下了它
+    pg.wait_for_timeout(900)
+    assert '现在的设置不允许这次调用' in pg.inner_text('.toasts')
+    assert (app.web()['probes'][-1]['error'], entry(app, 'p1')['ok'], bool(entry(app, 'p1').get('checked'))) == ('host_model_not_configured', False, True)
 
 
 def test_a_probe_whose_resend_was_refused_is_resent_as_it_was(app):

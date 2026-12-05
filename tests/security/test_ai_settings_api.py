@@ -1352,6 +1352,15 @@ def test_a_stale_save_meets_412_before_the_key_s_own_422_when_the_instance_has_a
         for revision in ('"1"', current):
             assert refused(put(page, csrf, spaced, revision), contract) == ["body.providers.0.api_key"], revision
             assert refused(put(page, csrf, nul, revision), contract) == ["body.providers.0.name"], revision
+        # OpenAPI's uuid is the hyphenated form: an entry's id or a slot without hyphens is the body's own 422 too.
+        (stored,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+        current = contract.check("getAISettings", page.get(AI))["revision"]
+        bare = stored["id"].replace("-", "")
+        by_id = settings([REMOTE | {"id": bare}])
+        by_slot = settings([REMOTE | {"id": stored["id"]}], routing=NO_ROUTING | {"generation_public": bare})
+        for revision in ('"1"', current):
+            assert refused(put(page, csrf, by_id, revision), contract) == ["body.providers.0.id"], revision
+            assert refused(put(page, csrf, by_slot, revision), contract) == ["body.routing.generation_public"], revision
     finally:
         app.state.engine.dispose()
 

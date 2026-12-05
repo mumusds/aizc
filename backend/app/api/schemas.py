@@ -166,11 +166,33 @@ def _price(value: float | None) -> float | None:
 Price = Annotated[StrictFloat | None, Field(ge=0, le=PRICE_MAX, allow_inf_nan=False), AfterValidator(_price)]
 
 
+# OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
+UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+
+def _hyphenated(value: object) -> object:
+    if not isinstance(value, str) or not UUID_FORM.fullmatch(value):
+        raise ValueError("a hyphenated UUID is required")
+    return value
+
+
+Uuid = Annotated[UUID, BeforeValidator(_hyphenated)]
+
+
 class Routing(Body):
     generation_public: UUID | None
     generation_private: UUID | None
     embedding: UUID | None
     rerank: UUID | None
+
+
+class RoutingWrite(Routing):
+    """The routing a write names: its ids in OpenAPI's form only, so a malformed one is the body's own 422 (ADR-042)."""
+
+    generation_public: Uuid | None
+    generation_private: Uuid | None
+    embedding: Uuid | None
+    rerank: Uuid | None
 
 
 class AIProvider(Body):
@@ -200,14 +222,14 @@ def _no_nul(value: str | None) -> str | None:
 
 
 class AIProviderWrite(Body):
-    id: UUID | None = None  # absent: a new entry; present: an entry of this workspace to replace
+    id: Uuid | None = None  # absent: a new entry; present: an entry of this workspace to replace
     name: str = Field(min_length=1, max_length=100)
     location: Location
     role: ModelRole
     provider_type: str = Field(min_length=1, max_length=50)
     base_url: str = Field(default="", min_length=0, max_length=2000)
     model_name: str = Field(min_length=1, max_length=200)
-    connector_id: UUID | None = None
+    connector_id: Uuid | None = None
     enabled: StrictBool  # strict here and below: lax parsing would read "yes" or 1 as true
     # ADR-036: visible ASCII only, so it fits an Authorization header as it is sent
     api_key: str | None = Field(default=None, max_length=4096, pattern=r"^[!-~]*$")
@@ -252,7 +274,7 @@ class AISettingsWrite(Body):
     daily_budget: Budget
     embedding_dimension: Literal[1024]
     output_locale: OutputLocale
-    routing: Routing
+    routing: RoutingWrite
     providers: list[AIProviderWrite] = Field(max_length=20)
 
 
@@ -429,17 +451,6 @@ def _rfc3339(value: str) -> str:
 
 
 DateTime = Annotated[str, Field(json_schema_extra={"format": "date-time"}), AfterValidator(_rfc3339)]
-# OpenAPI's uuid is the hyphenated form; Pydantic alone would also take 32 bare hex digits, braces or a urn: prefix.
-UUID_FORM = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
-
-
-def _hyphenated(value: object) -> object:
-    if not isinstance(value, str) or not UUID_FORM.fullmatch(value):
-        raise ValueError("a hyphenated UUID is required")
-    return value
-
-
-Uuid = Annotated[UUID, BeforeValidator(_hyphenated)]
 
 
 class SearchFilters(Body):

@@ -1,6 +1,6 @@
 {
  "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
- "count": 988,
+ "count": 989,
  "strings": [
   {
    "zh": "${E().queue.length} 项排队",
@@ -70,6 +70,13 @@
    "en": "${list.length} entries, kept ${s.settings.auditDays} days",
    "in": [
     "admin/app.js"
+   ]
+  },
+  {
+   "zh": "${n}：不可用",
+   "en": "${n}: down",
+   "in": [
+    "web/app2.js"
    ]
   },
   {
