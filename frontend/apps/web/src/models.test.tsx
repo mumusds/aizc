@@ -961,6 +961,11 @@ test("a notice naming a workspace's model goes when the session ends, and at onc
   const first = await open();
   await click(switches(first)[0]);
   assert.ok(notices().some((notice) => notice?.includes(name)));
+  await click(first.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences: nothing else there acts on pagehide
+  assert.ok(
+    notices().some((notice) => notice?.includes(name)),
+    'still shown in the session it was given in',
+  );
   await act(async () => {
     dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true }));
     assert.ok(!notices().some((notice) => notice?.includes(name)), 'gone before the page is kept as it is');
@@ -1000,6 +1005,33 @@ test('a resend still on its way when the page is left is not settled by its late
   await flush();
   assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
   assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a resend refused after the page was left says nothing then; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '1' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+    () => json(422, { error: { code: 'body.providers' } }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(422, { error: { code: 'body.providers' } })));
+  assert.deepEqual(notices(), [], 'nothing said while away');
+  assert.equal(pendingSave()?.revision, '1', 'still to be judged');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), [zh['settings.not_saved']]);
   assert.ok(pendingSave() === null);
 });
 
