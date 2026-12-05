@@ -99,6 +99,8 @@ export function Models() {
   const asked = useRef(0); // the latest reading asked for: an earlier one answered later is old
   const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
   const away = useRef(false); // the page has been left: what comes now is not shown
+  const left = useRef(new AbortController()); // this showing of the page; aborted when it is left
+  const taking = useRef(false); // signed in as another since a save was kept: the page is taking that session
   const retry = useRef<{ timer?: ReturnType<typeof setTimeout>; wait: number }>({ wait: RETRY_MS });
 
   const show = (answer: AISettings) => {
@@ -122,13 +124,16 @@ export function Models() {
       },
     );
   };
-  const put = (body: Write, revision: string) =>
+  /** One setAISettings, sent in `showing`: an answer that comes after the page was left is not its. */
+  const put = (body: Write, revision: string, showing: number) =>
     waited(
       (signal) =>
         call<AISettings>('PUT', '/settings/ai', body, {
           signal,
           headers: { 'If-Match': `"${revision}"` },
           status: 200, // any other yes is outside the contract: not known
+          // A 401 then ends no session: the save is judged when the page is back, by who is signed in then.
+          stale: () => showing !== page.current,
         }),
       opened.current.signal,
     );
@@ -155,31 +160,54 @@ export function Models() {
     retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
   };
   /**
+   * Signed in as someone else since a save was kept: the page takes that session, and Root opens the section again for
+   * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is.
+   */
+  const takeOver = (first = true) => {
+    const from = epoch();
+    void recheck(from).then(() => {
+      if (closed() || epoch() !== from) return; // taken, or the section closed or the page left
+      if (first) notify('auth.unavailable', 'warn');
+      retry.current.timer = setTimeout(() => takeOver(false), retry.current.wait);
+      retry.current.wait = Math.min(retry.current.wait * 2, RETRY_MOST_MS);
+    });
+  };
+  /**
    * Who is signed in, then the settings, in one turn of the sign-ins and sign-outs (no tab signs in or out between): a
    * save kept for one user and workspace is judged only by their settings (ADR-042 point 7). Signed in as someone else
    * since (another tab), the save is dropped, unsent and unmentioned, and the page takes that session. A change of
    * account after the turn, before a resend arrives, is refused by the server: the resend carries this session's CSRF
-   * token (backend/app/auth.py checks it before anything else).
+   * token (backend/app/auth.py checks it before anything else). Where the browser has no Web Locks, the turn holds back
+   * only this page's sign-ins: so who is signed in is asked again after the settings, and the reading counts only if
+   * it is the same session (its CSRF token is its secret's HMAC), no tab having signed in or out meanwhile.
    */
   const readAs = (kept: Unsure, then: (current: AISettings) => void) => {
     const mine = ++asked.current;
     const closed = opened.current.signal;
+    const leaving = left.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current;
     turn(async (limit) => {
-      const signal = AbortSignal.any([limit, closed]);
-      const user = await call<User>('GET', '/auth/me', undefined, { signal, stale, status: 200 });
-      if (user.id !== kept.user || user.workspace_id !== kept.workspace) return null;
-      return call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 });
+      // Given up when the page is left: the turn then holds the sign-ins back no longer.
+      const signal = AbortSignal.any([limit, closed, leaving]);
+      const who = () => call<User>('GET', '/auth/me', undefined, { signal, stale, status: 200 });
+      const before = await who();
+      if (before.id !== kept.user || before.workspace_id !== kept.workspace) return 'other' as const;
+      const current = await call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 });
+      const after = await who();
+      return after.csrf_token === before.csrf_token ? current : ('moved' as const);
     }).then(
       (current) => {
         if (stale()) return;
-        if (current !== null) then(current);
-        else {
+        // Another session came in while the settings were read: they are read again, and judged then.
+        if (current === 'moved') later();
+        else if (current === 'other') {
           keepSave(null);
           setDoubt(false);
           setSettings(null);
-          void recheck(epoch());
-        }
+          taking.current = true;
+          retry.current.wait = RETRY_MS;
+          takeOver();
+        } else then(current);
       },
       (failure: unknown) => {
         if (!stale() && !(failure instanceof SessionEnded)) later(); // read again later, saying nothing
@@ -206,7 +234,7 @@ export function Models() {
       // Still the revision it named: it may yet arrive. Sent again as it was, its If-Match lets one of the two in.
       // An answer that comes after the page was left is not acted on: the save is judged again when it is back.
       const showing = page.current;
-      put(kept.body, kept.revision).then(
+      put(kept.body, kept.revision, showing).then(
         (answer) => {
           if (showing === page.current) settled(answer, kept.done);
         },
@@ -247,7 +275,7 @@ export function Models() {
     inflight.current = unsure;
     // An answer that comes after the page was left is not acted on: the save was kept as not known then (`hidden`).
     const showing = page.current;
-    put(body, unsure.revision)
+    put(body, unsure.revision, showing)
       .then(
         (answer) => {
           if (showing !== page.current) return;
@@ -296,7 +324,8 @@ export function Models() {
     // A save kept for another user or another workspace is dropped: not sent, not mentioned.
     if (kept && (kept.user !== me?.user || kept.workspace !== me?.workspace)) keepSave(null);
     const start = () => {
-      if (pendingSave()) {
+      if (taking.current) takeOver();
+      else if (pendingSave()) {
         setDoubt(true);
         settle();
       } else read();
@@ -306,6 +335,7 @@ export function Models() {
     // them again and shows only what that reading gives.
     const hidden = () => {
       away.current = true;
+      left.current.abort();
       asked.current += 1;
       page.current += 1;
       clearTimeout(retry.current.timer);
@@ -325,6 +355,7 @@ export function Models() {
     const back = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
       away.current = false;
+      left.current = new AbortController();
       start();
     };
     start();
