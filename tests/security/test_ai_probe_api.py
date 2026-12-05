@@ -16,9 +16,20 @@ from conftest import Account, Contract, LiveDatabase, bearer, browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from test_ai_settings_api import AI, EMBED, LOCAL_GEN, REMOTE, add_connector, as_written, host, put, settings, signed_in
+from test_ai_settings_api import (
+    AI,
+    EMBED,
+    FAKE_REMOTE,
+    LOCAL_GEN,
+    REMOTE,
+    add_connector,
+    as_written,
+    host,
+    put,
+    settings,
+    signed_in,
+)
 from test_egress import remote_allowed  # noqa: F401  # a fixture
-from test_egress_settlement import add_entry
 
 from app import jobs, worker
 from app.ai import probe
@@ -518,32 +529,56 @@ def test_an_entry_shows_its_last_probe_only_while_it_is_the_version_probed(
     assert changed["version"] != entry["version"] and shown(page, contract, changed) == (None, None)
 
 
+def test_a_remote_fake_entry_s_version_tells_no_address_from_one_get_cannot_show(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R1-01 (ADR-036 point 6): the version counts whether the stored address is one the settings take, which
+    for a remote fake entry is none (""). One written around the API that getAISettings shows as "" too is another
+    version, so the probe result no longer shows; the address put back, it shows again."""
+    app = create_app(live_config, fake=Fake())
+    try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        (entry,) = save(page, csrf, FAKE_REMOTE)
+        probed(live_db, entry, written(entry))
+        assert shown(page, contract, entry) == (True, AT)
+        for address, same in (("ftp://models.example/v1", False), ("", True)):
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET base_url = %s WHERE id = %s", (address, entry["id"]))
+            (now,) = contract.check("getAISettings", page.get(AI))["providers"]
+            assert now["base_url"] == "" and (now["version"] == entry["version"]) is same
+            assert shown(page, contract, entry) == ((True, AT) if same else (None, None))
+    finally:
+        app.state.engine.dispose()
+
+
 @pytest.mark.usefixtures("remote_allowed")
 def test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, live_config: AppConfig,
-    contract: Contract,
-) -> None:  # fmt: skip
-    """T029's acceptance: testAIProvider queues the probe of a remote fake entry; the worker does it with the fake;
-    the receipt's status_url then shows the job succeeded, and the entry shows healthy, checked at the time its run
-    recorded."""
-    account = make_account()
-    page, csrf = signed_in(ai_app, account)
-    save(page, csrf)
-    add_entry(live_db, account, "remote", "", prices={"input": 100, "output": 100})
-    (entry,) = contract.check("getAISettings", page.get(AI))["providers"]
-    response = ask(page, csrf, confirm(entry))
-    assert response.status_code == 202, response.text
-    receipt = contract.check("testAIProvider", response)
-    engine, fake = create_db_engine(live_config.database_url, pool_size=2), Fake()  # the runtime role, as the worker
+    make_account: Callable[..., Account], live_db: LiveDatabase, live_config: AppConfig, contract: Contract
+) -> None:
+    """T029's acceptance: a remote fake entry saved through setAISettings, with the fake registered with the app and
+    the worker as a test builds them (ADR-036 point 10); testAIProvider queues its probe; the worker does it with the
+    fake; the receipt's status_url then shows the job succeeded, and the entry shows healthy, checked at the time its
+    run recorded."""
+    fake = Fake()
+    app = create_app(live_config, fake=fake)
+    engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the worker
     try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        (entry,) = save(page, csrf, FAKE_REMOTE | {"input_price": 100, "output_price": 100})
+        response = ask(page, csrf, confirm(entry))
+        assert response.status_code == 202, response.text
+        receipt = contract.check("testAIProvider", response)
         claimed_at = time.monotonic()
         job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=jobs.LEASE)
         assert job is not None and str(job.id) == receipt["job_id"]
         worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), jobs.LEASE, claimed_at)
+        assert contract.check("getJob", page.get(receipt["status_url"]))["state"] == "succeeded"
+        assert fake.calls == [(uuid.UUID(entry["id"]), probe.PURPOSE)]
+        with live_db.admin() as su:
+            runs = su.execute("SELECT result->>'checked_at' FROM ai_runs WHERE job_id = %s", (job.id,)).fetchall()
+        assert len(runs) == 1 and shown(page, contract, entry) == (True, datetime.fromisoformat(runs[0][0]))
     finally:
         engine.dispose()
-    assert contract.check("getJob", page.get(receipt["status_url"]))["state"] == "succeeded"
-    assert fake.calls == [(uuid.UUID(entry["id"]), probe.PURPOSE)]
-    with live_db.admin() as su:
-        runs = su.execute("SELECT result->>'checked_at' FROM ai_runs WHERE job_id = %s", (job.id,)).fetchall()
-    assert len(runs) == 1 and shown(page, contract, entry) == (True, datetime.fromisoformat(runs[0][0]))
+        app.state.engine.dispose()

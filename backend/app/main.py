@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Engine
 
 from app import commands, errors
+from app.ai.fake import Fake
 from app.api import ai_probe, ai_settings, auth, ingestions, preferences, search, tokens
 from app.api import commands as commands_api
 from app.api import jobs as jobs_api
@@ -29,8 +30,9 @@ class Health(BaseModel):
     schema_version: str
 
 
-def create_app(config: AppConfig | None = None, *, engine: Engine | None = None) -> FastAPI:
-    """With no arguments (the `techvault serve` path) the configuration comes from TECHVAULT_CONFIG_FILE."""
+def create_app(config: AppConfig | None = None, *, engine: Engine | None = None, fake: Fake | None = None) -> FastAPI:
+    """With no arguments (the `techvault serve` path) the configuration comes from TECHVAULT_CONFIG_FILE. `fake`: the
+    fake model a test registered (ADR-036 point 10); never in production, which registers none."""
     config = config or load_app_config()
     commands.registry()  # contracts/commands.json: a tree without it stops here, not at a request
     engine = engine or create_db_engine(config.database_url)
@@ -62,6 +64,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None)
     )
     app.state.config = config
     app.state.engine = engine
+    app.state.fake = fake  # setAISettings takes fake entries only while one is registered
     app.state.limiters = auth.Limiters.default()
     errors.install(app)
     app.add_middleware(ingestions.BodyLimit)  # createIngestion's 2 MiB, counted before the body is read

@@ -75,7 +75,8 @@ stopped by any of these costs 0.
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
 after the same decisions, in place of the network: it takes the request under the last decision's locks, where a
 request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
-(`fake_unavailable`) and recorded, whatever else would refuse it.
+(`fake_unavailable`) and recorded, whatever else would refuse it. A remote fake entry's only address is none, as the
+settings take it: one with an address (written around the API) is refused by the last hop as bad_url.
 
 An entry's API key (ADR-036 point 1) is decrypted here, in the last decision, under the entry's lock, and nowhere
 else: with the locked entry's own workspace, id, location, adapter and address as associated data, so a ciphertext
@@ -120,9 +121,9 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import adapter, fingerprint, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
-from app.ai.fake import Fake
+from app.ai.fake import Fake, address_taken
 from app.ai.fake import Request as FakeRequest
-from app.config import AppConfig, plain_http_url, shown_url
+from app.config import AppConfig, shown_url
 from app.db import RuntimeRoleError, set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
@@ -571,7 +572,8 @@ def _decide_and_record(
         unknown_resource = reason == "resource_not_found"
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
-        if reason is None and entry.keyed and _plain_http(entry.base_url) and plain_http_url(entry.base_url):
+        taken = address_taken(entry.location, entry.provider_type, entry.base_url)  # else bad_url (4c-3b R2-04)
+        if reason is None and entry.keyed and _insecure(entry) and taken:
             # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
             # refused by the last hop as bad_url, whatever else holds
             reason = "insecure_transport"
@@ -664,8 +666,12 @@ def _still_affordable(run: _Prepared, entry: Any, settings: Any, day: Any) -> st
     return None if day.today else "day_changed"
 
 
-def _plain_http(base_url: str) -> bool:
-    return base_url.split(":", 1)[0].lower() == "http"  # as setAISettings refuses a key there (422)
+def _insecure(entry: Any) -> bool:
+    """Whether a key may not go to the entry's address (ADR-036 point 1): an http one, as setAISettings refuses a key
+    there (422), or a remote entry's that is not https, such as a remote fake's, which has none (4c-3b R3-01)."""
+    address: str = entry.base_url
+    scheme = address.split(":", 1)[0].lower()
+    return scheme == "http" or (entry.location == "remote" and scheme != "https")
 
 
 class _ProbeDecided(outbound.Refused):
@@ -692,7 +698,7 @@ def _credentials(master: bytes | None, call: Call, entry: Any) -> dict[str, str]
     seen = None if entry.cipher_sha is None else bytes(entry.cipher_sha)
     if seen is None and not entry.has_mac:
         return {}
-    if _plain_http(entry.base_url):  # before decrypting
+    if _insecure(entry):  # before decrypting
         raise outbound.Refused("insecure_transport")
     if master is None or entry.secret_ciphertext is None:  # no secret_key; none stored, or too long to open
         raise _KeyUnreadable(seen)
@@ -970,6 +976,8 @@ def _fake_hop(
             raise outbound.Refused("host_model_not_configured")
     elif target.location != "remote":
         raise outbound.Refused("not_a_direct_target")
+    elif not address_taken(target.location, target.provider_type, target.base_url):
+        raise outbound.Refused("bad_url")  # a remote fake's only address is none, as the settings take it (4c-3b)
     with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
