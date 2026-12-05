@@ -488,12 +488,22 @@ def test_fake_entries_are_written_only_while_a_fake_is_registered(
         plain.state.engine.dispose()
 
 
+KEY_MATERIAL = {  # written around the API
+    "ciphertext": "UPDATE provider_configs SET secret_ciphertext = '\\x00'::bytea WHERE id = %s",
+    "key_mac alone": """UPDATE provider_configs SET capabilities = capabilities || '{"key_mac": "m"}' WHERE id = %s""",
+    "null key_mac": """UPDATE provider_configs SET capabilities = capabilities || '{"key_mac": null}' WHERE id = %s""",
+}
+
+
+@pytest.mark.parametrize("material", list(KEY_MATERIAL))
 def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
-    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
-) -> None:
+    material: str, live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase,
+    contract: Contract,
+) -> None:  # fmt: skip
     """4c-3b R2-03: a key goes only to an https address (ADR-036 point 1) and a remote fake entry has none, so one
     holding a key (written around the API) is refused with the key kept, switched on or off, and saved once the key
-    is deleted. Without the fake registered, carried as it is and switched off, it never stops a save."""
+    is deleted. A key_mac left without its ciphertext, a JSON null one too, is key material as the egress counts it
+    (R4-01). Without the fake registered, carried as it is and switched off, it never stops a save."""
     registered, plain = create_app(live_config, fake=Fake()), create_app(live_config)
     try:
         account = make_account()
@@ -501,7 +511,7 @@ def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
         saved = put(page, csrf, settings([FAKE_REMOTE | {"enabled": False}]))
         (entry,) = contract.check("setAISettings", saved)["providers"]
         with live_db.admin() as su:
-            su.execute("UPDATE provider_configs SET secret_ciphertext = '\\x00'::bytea WHERE id = %s", (entry["id"],))
+            su.execute(KEY_MATERIAL[material], (entry["id"],))
         on, off = as_read(entry, enabled=True), as_read(entry)
         for written in (on, off):
             assert refused(put(page, csrf, settings([written])), contract) == ["body.providers.0.base_url"]
@@ -509,6 +519,12 @@ def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
         assert put(other, other_csrf, settings([off])).status_code == 200
         deleted = contract.check("setAISettings", put(page, csrf, settings([on | {"api_key": ""}])))["providers"]
         assert [(e["enabled"], e["api_key_configured"]) for e in deleted] == [(True, False)]
+        with live_db.admin() as su:
+            left = su.execute(
+                "SELECT secret_ciphertext IS NULL, capabilities ? 'key_mac' FROM provider_configs WHERE id = %s",
+                (entry["id"],),
+            ).fetchone()
+        assert left == (True, False)  # nothing the egress would take for key material
     finally:
         registered.state.engine.dispose()
         plain.state.engine.dispose()

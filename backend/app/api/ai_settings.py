@@ -244,6 +244,8 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
                       CAST(capabilities->'prices'->>'input' AS float8) AS input_price,
                       CAST(capabilities->'prices'->>'output' AS float8) AS output_price,
                       secret_ciphertext IS NOT NULL AS has_key, capabilities->>'key_mac' AS key_mac,
+                      -- key material as the egress counts it: a key_mac without its ciphertext, a JSON null one too
+                      capabilities->'key_mac' IS NOT NULL AS has_mac,
                       -- marked unreadable by the last hop, or no longer the ciphertext its digest was taken of
                       (capabilities ? 'key_unreadable' OR encode(sha256(secret_ciphertext), 'hex')
                           IS DISTINCT FROM capabilities->>'cipher_digest') AS key_damaged
@@ -306,13 +308,15 @@ def _digest(master: bytes | None, api_key: str | None) -> str | None:
 
 
 def _key_kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
-    """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2)."""
+    """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2).
+    A key_mac left without its ciphertext (a JSON null one too) counts, as the egress counts it as key material and
+    sends nothing where no key may go (4c-3b R4-01)."""
     entry = stored.get(item.id) if item.id is not None else None
     return (
         item.api_key is None
         and item.location == "remote"  # a host or connector row with a key, written around the API, loses it
         and entry is not None
-        and entry.has_key
+        and (entry.has_key or entry.has_mac)
         and _unchanged(item, stored, WHERE_KEY_GOES)
     )
 
@@ -522,7 +526,7 @@ def _save_key(
     entry = stored.get(item.id) if item.id is not None else None
     if item.api_key is None:
         stays = item.location == "remote" and _unchanged(item, stored, WHERE_KEY_GOES)
-        if entry is not None and not stays and (entry.has_key or entry.key_mac is not None):
+        if entry is not None and not stays and (entry.has_key or entry.has_mac):
             # not for the new address, or the entry is not remote: the key goes, and so does a key_mac left without
             # its ciphertext, which the version would otherwise still count (R3-01)
             conn.execute(text(DROP_KEY), {"ws": ws, "id": entry_id})
