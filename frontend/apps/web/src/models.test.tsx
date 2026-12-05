@@ -1394,7 +1394,9 @@ test('the routing panel: AI generation, the two generation slots with the entrie
   const near = entry({ name: '内网', location: 'connector' });
   const old = entry({ name: '撤下的', location: 'host', model_name: 'old', retired: true, enabled: false });
   const embed = entry({ name: '嵌入', location: 'host', role: 'embedding', model_name: 'bge-m3' });
-  const read = settings([cloud, off, host, near, old, embed], {
+  const idle = entry({ name: '闲置', location: 'host', model_name: 'idle', enabled: false }); // off only
+  const gone = entry({ name: '撤下且启用', location: 'host', model_name: 'gone', retired: true }); // retired only
+  const read = settings([cloud, off, host, near, old, embed, idle, gone], {
     enabled: false,
     routing: { ...ROUTING, generation_public: off.id, generation_private: old.id, embedding: embed.id },
   });
@@ -1442,39 +1444,55 @@ test('the routing panel: AI generation, the two generation slots with the entrie
   assert.equal(rows[3]?.querySelector('.muted')?.textContent, zh['settings.models.secret_none']);
 });
 
-test('the AI generation switch is one whole save with enabled turned; the answer is shown, saying nothing', async () => {
+test('the AI generation switch is one whole save with enabled turned, on and off; the answer is shown, saying nothing', async () => {
   const read = settings([entry({ name: '甲' })], { enabled: false, revision: '3' });
+  const on = { ...read, enabled: true, revision: '4' };
   const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
-    keep(sends, () => json(200, { ...read, enabled: true, revision: '4' })),
+    keep(sends, () => json(200, on)),
+    keep(sends, () => json(200, { ...on, enabled: false, revision: '5' })),
   );
   const container = await open();
   await click(aiSwitch(container) ?? undefined);
   assert.deepEqual(saved(sends[0]), { ifMatch: '"3"', body: { ...sent(read), enabled: true } });
   assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'true');
+  await click(aiSwitch(container) ?? undefined);
+  assert.deepEqual(saved(sends[1]), { ifMatch: '"4"', body: { ...sent(on), enabled: false } });
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
   assert.deepEqual(notices(), []);
 });
 
 test("choosing a slot's entry is one whole save of that slot, said as routing updated; none sends null", async () => {
   const a = entry({ name: '甲' });
   const b = entry({ name: '乙', location: 'host' });
-  const read = settings([a, b], { routing: { ...ROUTING, generation_public: a.id, generation_private: b.id } });
+  const c = entry({ name: '丙', location: 'connector' });
+  const embed = entry({ name: '嵌入', location: 'host', role: 'embedding', model_name: 'bge-m3' });
+  const rank = entry({ name: '重排', location: 'host', role: 'rerank', model_name: 'bge-reranker' });
+  const read = settings([a, b, c, embed, rank], {
+    routing: { generation_public: a.id, generation_private: b.id, embedding: embed.id, rerank: rank.id },
+  });
   const moved = { ...read, routing: { ...read.routing, generation_public: b.id }, revision: '2' };
-  const none = { ...moved, routing: { ...moved.routing, generation_private: null }, revision: '3' };
+  const near = { ...moved, routing: { ...moved.routing, generation_private: c.id }, revision: '3' };
+  const none = { ...near, routing: { ...near.routing, generation_private: null }, revision: '4' };
   const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
     keep(sends, () => json(200, moved)),
+    keep(sends, () => json(200, near)),
     keep(sends, () => json(200, none)),
   );
   const container = await open();
   await choose(slots(container)[0], b.id);
+  // Only that slot changes: the embedding and rerank slots, not set here, go back as read.
   assert.deepEqual(saved(sends[0]), { ifMatch: '"1"', body: { ...sent(read), routing: moved.routing } });
   assert.equal(slots(container)[0]?.value, b.id);
   assert.deepEqual(notices(), [zh['settings.models.routed']]);
+  await choose(slots(container)[1], c.id);
+  assert.deepEqual(saved(sends[1]), { ifMatch: '"2"', body: { ...sent(moved), routing: near.routing } });
+  assert.equal(slots(container)[1]?.value, c.id);
   await choose(slots(container)[1], '');
-  assert.deepEqual(saved(sends[1]), { ifMatch: '"2"', body: { ...sent(moved), routing: none.routing } });
+  assert.deepEqual(saved(sends[2]), { ifMatch: '"3"', body: { ...sent(near), routing: none.routing } });
   assert.equal(slots(container)[1]?.value, '');
 });
 
@@ -1510,13 +1528,15 @@ test('a slot naming a retired entry lists it while it does; moved off it, the en
   const a = entry({ name: '甲', location: 'host' });
   const old = entry({ name: '旧', location: 'host', model_name: 'old', retired: true, enabled: false });
   const read = settings([a, old], { routing: { ...ROUTING, generation_private: old.id } });
+  const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, read),
-    () => json(200, { ...read, routing: { ...read.routing, generation_private: a.id }, revision: '2' }),
+    keep(sends, () => json(200, { ...read, routing: { ...read.routing, generation_private: a.id }, revision: '2' })),
   );
   const container = await open();
   const names = () => [...(slots(container)[1]?.options ?? [])].map((each) => each.textContent);
   assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲'), option('host', '旧')]);
   await choose(slots(container)[1], a.id);
+  assert.deepEqual(saved(sends[0]).body.routing, { ...ROUTING, generation_private: a.id });
   assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲')]);
 });
