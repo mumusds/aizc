@@ -21,7 +21,8 @@ the job's last attempt leaves to the reaper what it cannot decide (a run still i
 However an attempt ends the job other than succeeded, the job's runs have the last word, read under the job's row
 lock in the transaction that ends it (`_ends`, the job type's `ends`), which is the lock settling a run takes first:
 one that ended ok ends it succeeded, one that ended failed ends a retry failed. The reaper asks the same of a job
-whose last lease passed, and leaves it running while a run of it is still in flight within its grace (ADR-036 point 6).
+whose last lease passed, and leaves it running while a run of it is still in flight within its grace, even beside one
+that ended failed: only an ok ends it sooner (ADR-036 point 6).
 """
 
 import logging
@@ -65,14 +66,15 @@ log = logging.getLogger(__name__)
 
 def _ends(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any]) -> jobs.Verdict | None:
     """How a probe job ends, by its runs as they stand under the job's row lock (ADR-036 point 6; T029 slice 4c-2):
-    one ended ok, succeeded; one ended failed, failed with the first such run's error; one still in flight within its
-    call's time limit and the grace, waiting (the reaper leaves the job for its next round); else nothing to say."""
+    one ended ok, succeeded; one ended failed, failed with the first such run's error, `under_way` while another is
+    still in flight within its call's time limit and the grace (it may yet end ok: the reaper waits for it, R3-01); one
+    in flight so, waiting (the reaper leaves the job for its next round); else nothing to say."""
     params = {"ws": workspace_id, "job": job_id, "most": egress.PROBE_MOST, "timeout": TIMEOUT}
     runs = writes.execute(text(egress.PROBE_RUNS), params | {"grace": egress.PROBE_GRACE}).one()
     if runs.ok:
         return jobs.Verdict("succeeded")
     if runs.failed:
-        return jobs.Verdict("failed", runs.failed_error or "probe_failed")
+        return jobs.Verdict("failed", runs.failed_error or "probe_failed", under_way=runs.in_flight)
     return jobs.Verdict("waiting") if runs.in_flight else None
 
 

@@ -1326,3 +1326,32 @@ def test_the_reaper_ends_a_probe_with_a_run_ended_ok_succeeded_whatever_else_fai
                 result={"probe_outcome": "failed", "error": "bad_reply", "status": 200}, age=failed_age)  # fmt: skip
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
+
+
+@pytest.mark.parametrize(
+    ("then", "ended"), [("ok", ("succeeded", 3, None)), ("past its grace", ("failed", 3, "bad_reply"))]
+)
+def test_the_reaper_waits_for_a_run_in_flight_beside_one_that_ended_failed(
+    then: str, ended: tuple[str, int, str | None], engine: Engine, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """R3-01 (4c-2a): its lease handed over, one run of the job ended failed while another is still in flight within
+    its grace as the last lease passes. The reaper does not end the job failed yet (ADR-036 point 6: not while a run
+    is in flight within its grace), as that run may still end ok. Once it ends ok, the next round ends the job
+    succeeded; once the grace passes with no result, failed with the failed run's error."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    earlier_run(live_db, account, provider, job, "failed", reserved=str(CEILING),
+                result={"probe_outcome": "failed", "error": "bad_reply", "status": 200}, age=20)  # fmt: skip
+    still = in_flight(live_db, account, provider, job)
+    assert job_id not in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("running", 3, None)
+    if then == "ok":
+        ends(live_db, still, "succeeded", {"probe_outcome": "ok", "status": 200})
+    else:
+        with live_db.admin() as su:
+            su.execute("UPDATE ai_runs SET created_at = now() - make_interval(secs => %s) WHERE id = %s",
+                       (probe.TIMEOUT + egress.PROBE_GRACE + 10, still))  # fmt: skip
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ended

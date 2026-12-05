@@ -1115,6 +1115,7 @@ def ending(
         (True, 3, jobs.Verdict("succeeded"), ("succeeded", None)),
         (True, 3, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
         (True, 3, jobs.Verdict("failed"), ("failed", "boom")),
+        (True, 3, jobs.Verdict("failed", "its_own", under_way=True), ("failed", "its_own")),
         (True, 1, None, ("failed", "boom")),
         (True, 1, jobs.Verdict("succeeded"), ("succeeded", None)),
         (True, 1, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
@@ -1128,6 +1129,7 @@ def ending(
         "retry succeeded",
         "retry failed",
         "retry failed no code",
+        "retry failed under way",
         "last retry",
         "last retry succeeded",
         "last retry failed",
@@ -1157,14 +1159,17 @@ def test_a_failure_written_back_ends_as_the_type_s_records_say_holding_the_job_s
         (jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
         (jobs.Verdict("failed"), ("failed", "lease_expired")),
         (jobs.Verdict("waiting"), ("running", None)),
+        (jobs.Verdict("failed", "its_own", under_way=True), ("running", None)),
+        (jobs.Verdict("succeeded", under_way=True), ("succeeded", None)),
     ],
-    ids=["nothing", "succeeded", "failed", "failed no code", "waiting"],
+    ids=["nothing", "succeeded", "failed", "failed no code", "waiting", "failed under way", "succeeded under way"],
 )
 def test_reaping_a_last_lease_ends_as_the_type_s_records_say_holding_the_job_s_row(
     verdict: jobs.Verdict | None, expected: tuple[str, str | None], engine: Engine, live_db: LiveDatabase,
     workspace: uuid.UUID,
 ) -> None:  # fmt: skip
-    """A job whose last lease passed ends as its type's records say; waiting leaves it running for the next round."""
+    """A job whose last lease passed ends as its type's records say; waiting, or a failure with something of the job
+    still under way (R3-01, 4c-2a), leaves it running for the next round."""
     job = ending(engine, live_db, workspace, verdict, max_attempts=1)
     expire(live_db, job.id)
     reaped = jobs.reap(engine, workspace)

@@ -27,10 +27,10 @@ The transitions, each one short transaction timed by the database clock:
 - reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
   otherwise it ends failed. Both record error_code lease_expired. A job type whose own records say how its jobs end
   (`JobType.ends`: an AI probe's runs) is asked first, under the job's row lock, how one whose last lease passed ends:
-  succeeded, failed with its code, or not yet (left to the next round). Rows another transaction holds are skipped: a
-  worker inside a transition's final statements keeps the row, and its own lease check decides. Nothing else
-  takes an expired job back, so no job stays running past its lease only while something reaps. The worker loop
-  (T019's second slice) reaps each workspace before it claims there.
+  succeeded, failed with its code, or not yet, something of it still under way (left to the next round). Rows another
+  transaction holds are skipped: a worker inside a transition's final statements keeps the row, and its own lease
+  check decides. Nothing else takes an expired job back, so no job stays running past its lease only while something
+  reaps. The worker loop (T019's second slice) reaps each workspace before it claims there.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, a fingerprint (64 lowercase hex digits, a SHA-256: an AI probe's model entry version, ADR-036 point 6), or one
@@ -117,10 +117,14 @@ WhenFailed = Callable[["Writes", UUID, Mapping[str, Any], str], None]
 class Verdict:
     """What a job type's own records say of one of its jobs, read under the job's row lock as it is about to end
     (`JobType.ends`): `succeeded`; `failed`, with `code`; or `waiting`, something of the job still under way (an AI
-    probe's run in flight within its grace), which keeps a job whose last lease passed from being reaped yet."""
+    probe's run in flight within its grace), which keeps a job whose last lease passed from being reaped yet.
+    `under_way` on a failure: something of the job is still under way besides, which may yet succeed; the reaper waits
+    for it as for `waiting` (ADR-036 point 6: a probe is not ended failed while a run of it is in flight within its
+    grace), while a worker writing its failure back ends the job on the failure, as its lease is the job's."""
 
     state: Literal["succeeded", "failed", "waiting"]
     code: str | None = None
+    under_way: bool = False
 
 
 # A job type whose own records decide how one of its jobs ends (ADR-036 point 6: an AI probe's runs): asked with the
@@ -464,7 +468,7 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
     REAP_LOCK_TIMEOUT, or a job row held at all, leaves the job to the next round, its record rolled back with it; so
     does a job that finished, was renewed or was reaped meanwhile. A job type with `ends` is asked first, holding the
     job's row (one held elsewhere is left to the next round): succeeded or failed as its records say, a job they say
-    is still under way left to the next round, else failed lease_expired.
+    is still under way (`waiting`, or a failure `under_way`) left to the next round, else failed lease_expired.
     """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
@@ -484,7 +488,9 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
                         transaction.rollback()
                         continue  # held elsewhere, or no longer expired on that lease: the next round
                     verdict = declared.ends(Writes(conn), workspace_id, row.id, row.payload)
-                if verdict is not None and verdict.state == "waiting":
+                if verdict is not None and (
+                    verdict.state == "waiting" or (verdict.state == "failed" and verdict.under_way)
+                ):
                     transaction.rollback()
                     continue  # still under way: the next round
                 if verdict is not None and verdict.state == "succeeded":
