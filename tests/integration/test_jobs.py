@@ -1074,3 +1074,104 @@ def test_reaping_leaves_a_held_row_to_the_next_round_but_raises_any_other_databa
     finally:  # no other test's reaping should meet it (re-check F2)
         with live_db.admin() as su:
             su.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL WHERE id = %s", (job_id,))
+
+
+# T029 slice 4c-2: a job type whose own records say how its jobs end (`ends`), asked holding the job's row, so that
+# whatever takes that row's lock before changing those records is ordered with the ending (ADR-036 point 6).
+SAYS: dict[uuid.UUID, tuple[jobs.Verdict | None, LiveDatabase]] = {}
+HELD_WHEN_ASKED: dict[uuid.UUID, bool] = {}
+
+
+def _records_say(w: jobs.Writes, ws: uuid.UUID, job_id: uuid.UUID, payload: Any) -> jobs.Verdict | None:
+    verdict, live_db = SAYS[job_id]
+    with live_db.admin() as other:
+        try:
+            other.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE NOWAIT", (job_id,))
+            HELD_WHEN_ASKED[job_id] = False
+        except psycopg.errors.LockNotAvailable:
+            HELD_WHEN_ASKED[job_id] = True
+    return verdict
+
+
+jobs.register(jobs.JobType("test_ends", {}, ends=_records_say))
+
+
+def ending(
+    engine: Engine, live_db: LiveDatabase, ws: uuid.UUID, verdict: jobs.Verdict | None, max_attempts: int
+) -> jobs.Claimed:
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
+        jobs.enqueue(conn, ws, "test_ends", {}, dedupe_key=uuid.uuid4().hex, max_attempts=max_attempts)
+    job = taken_as(engine, ws, ["test_ends"])
+    SAYS[job.id] = (verdict, live_db)
+    return job
+
+
+@pytest.mark.parametrize(
+    ("retryable", "verdict", "expected"),
+    [
+        (True, None, ("retry_wait", "boom")),
+        (True, jobs.Verdict("waiting"), ("retry_wait", "boom")),
+        (True, jobs.Verdict("succeeded"), ("succeeded", None)),
+        (True, jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
+        (True, jobs.Verdict("failed"), ("failed", "boom")),
+        (False, None, ("failed", "boom")),
+        (False, jobs.Verdict("succeeded"), ("succeeded", None)),
+        (False, jobs.Verdict("failed", "its_own"), ("failed", "boom")),
+    ],
+    ids=[
+        "retry",
+        "retry waiting",
+        "retry succeeded",
+        "retry failed",
+        "retry failed no code",
+        "fail",
+        "fail succeeded",
+        "fail failed",
+    ],
+)
+def test_a_failure_written_back_ends_as_the_type_s_records_say_holding_the_job_s_row(
+    retryable: bool, verdict: jobs.Verdict | None, expected: tuple[str, str | None], engine: Engine,
+    live_db: LiveDatabase, workspace: uuid.UUID,
+) -> None:  # fmt: skip
+    """Succeeded ends the job succeeded, whatever failed; failed ends a retry failed, with the records' code if they
+    have one; a failure that retries no more keeps its own code; nothing, or waiting, leaves the failure as it was."""
+    job = ending(engine, live_db, workspace, verdict, max_attempts=3)
+    assert jobs.fail(engine, job, "boom", retryable=retryable) == expected[0]
+    found = row(live_db, job.id)
+    assert (found["state"], found["error_code"]) == expected and HELD_WHEN_ASKED[job.id] is True
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [
+        (None, ("failed", "lease_expired")),
+        (jobs.Verdict("succeeded"), ("succeeded", None)),
+        (jobs.Verdict("failed", "its_own"), ("failed", "its_own")),
+        (jobs.Verdict("failed"), ("failed", "lease_expired")),
+        (jobs.Verdict("waiting"), ("running", None)),
+    ],
+    ids=["nothing", "succeeded", "failed", "failed no code", "waiting"],
+)
+def test_reaping_a_last_lease_ends_as_the_type_s_records_say_holding_the_job_s_row(
+    verdict: jobs.Verdict | None, expected: tuple[str, str | None], engine: Engine, live_db: LiveDatabase,
+    workspace: uuid.UUID,
+) -> None:  # fmt: skip
+    """A job whose last lease passed ends as its type's records say; waiting leaves it running for the next round."""
+    job = ending(engine, live_db, workspace, verdict, max_attempts=1)
+    expire(live_db, job.id)
+    reaped = jobs.reap(engine, workspace)
+    found = row(live_db, job.id)
+    assert (found["state"], found["error_code"]) == expected and HELD_WHEN_ASKED[job.id] is True
+    assert (job.id in reaped) == (expected[0] != "running")
+
+
+def test_reaping_a_lease_with_attempts_left_does_not_ask_the_type_s_records(
+    engine: Engine, live_db: LiveDatabase, workspace: uuid.UUID
+) -> None:
+    """With attempts left the job is claimable again at once; its next attempt reads the records itself."""
+    job = ending(engine, live_db, workspace, jobs.Verdict("succeeded"), max_attempts=2)
+    expire(live_db, job.id)
+    assert jobs.reap(engine, workspace) == [job.id]
+    found = row(live_db, job.id)
+    assert (found["state"], found["error_code"]) == ("retry_wait", "lease_expired") and job.id not in HELD_WHEN_ASKED

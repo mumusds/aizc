@@ -587,7 +587,8 @@ def complete(
 def fail(
     engine: Engine, job: Claimed, error_code: str, *, retryable: bool, before_commit: BeforeCommit | None = None
 ) -> str:
-    """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost.
+    """Record a failed attempt; returns the new state: retry_wait or failed, or, as a type's `ends` says, succeeded.
+    Raises LeaseLost.
 
     The backoff counts from the database's current time when the failure is recorded. `before_commit` as in complete.
     """
