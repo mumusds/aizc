@@ -2648,25 +2648,6 @@ test('an edit refused because an embedding profile uses the entry says so and ke
   );
 });
 
-test('an entry deleted while its edit dialog was open is not saved again: nothing is sent', async () => {
-  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
-  const one = entry({ name: '云' });
-  const asked = server(
-    () => json(200, settings([one])),
-    () => json(200, settings([], { revision: '2' })), // the new day's reading: deleted elsewhere since
-  );
-  const container = await open();
-  await click(editButton(container, 0));
-  await act(async () => mock.timers.tick(15_000));
-  await flush();
-  assert.deepEqual(asked, [GET, GET]);
-  await fill(NAME, '新名');
-  await click(dialogButton('common.save'));
-  assert.ok(dialog() === null);
-  assert.deepEqual(asked, [GET, GET]);
-  assert.deepEqual(rows(container), [[zh['settings.models.empty']]]);
-});
-
 test('adding a host model: the ones without an entry, each told apart; the name left empty is the model name', async () => {
   const taken = entry({ name: '甲', location: 'host', ...HOST });
   const second: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
@@ -2821,60 +2802,6 @@ test('a dialog adding or editing goes when the page is left, and is not open whe
   assert.ok(dialog() === null);
 });
 
-test('the host model chosen is the one added, though another got its entry while the dialog was open', async () => {
-  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
-  const second: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
-  const read = { ...settings([], { revision: '3' }), host_models: [HOST, second] };
-  const now = {
-    ...settings([entry({ name: '甲', location: 'host', ...HOST })], { revision: '4' }),
-    host_models: [HOST, second],
-  };
-  const sends: (RequestInit | undefined)[] = [];
-  const asked = server(
-    () => json(200, read),
-    () => json(200, now), // the new day's reading: the first got its entry elsewhere
-    keep(sends, () => json(200, { ...now, revision: '5' })),
-  );
-  const container = await open();
-  await click(barButton(container, 'settings.models.add_host'));
-  const select = fieldOf(zh['settings.models.host_model'])?.control;
-  await act(async () => {
-    if (!(select instanceof dom.window.HTMLSelectElement)) return;
-    select.value = '1';
-    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-  });
-  await act(async () => mock.timers.tick(15_000));
-  await flush();
-  assert.deepEqual(asked, [GET, GET]);
-  await click(dialogButton('settings.models.add'));
-  assert.deepEqual(asked, [GET, GET, PUT]);
-  assert.equal(saved(sends[0]).ifMatch, '"4"');
-  assert.deepEqual(
-    saved(sends[0]).body.providers.map((each) => each.base_url),
-    [HOST.base_url, second.base_url],
-  );
-});
-
-test('an entry added while the add dialog was open to 19 makes 20: what is added then is not sent, and why is said', async () => {
-  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
-  const many = Array.from({ length: 19 }, (_, at) => entry({ name: `m${at}` }));
-  const asked = server(
-    () => json(200, settings(many)),
-    () => json(200, settings([...many, entry({ name: 'm19' })], { revision: '2' })), // the new day's reading
-  );
-  const container = await open();
-  await click(barButton(container, 'settings.models.add_remote'));
-  await fill(NAME, '多的');
-  await fill(MODEL, 'gpt-x');
-  await act(async () => mock.timers.tick(15_000));
-  await flush();
-  assert.deepEqual(asked, [GET, GET]);
-  await click(dialogButton('settings.models.add'));
-  assert.ok(dialog() === null);
-  assert.deepEqual(asked, [GET, GET], 'nothing sent');
-  assert.deepEqual(notices(), [zh['settings.models.full']]);
-});
-
 test('a host model is taken only by a host entry with all four of its fields: another adapter leaves it free', async () => {
   const near = entry({ name: '近', location: 'host', ...HOST, provider_type: 'local_tei' });
   server(() => json(200, { ...settings([near]), host_models: [HOST] }));
@@ -2898,4 +2825,198 @@ test('an address left as it was goes back exactly as stored, spaces and all', as
   await fill(NAME, '新名');
   await click(dialogButton('common.save'));
   assert.equal(saved(sends[0]).body.providers[0]?.base_url, 'https://api.example.com/v1 ');
+});
+
+// ADR-042 point 8: a dialog confirmed after the settings were read anew goes the way of a 412. Here the new day's
+// reading brings what another tab saved meanwhile.
+const STALE = [
+  [
+    'the budget',
+    () => {
+      const read = settings([], { daily_budget: 3 });
+      return { read, now: { ...read, daily_budget: 7, revision: '2' } };
+    },
+    async (container: Element) => {
+      await click(changeButton(container));
+      await type('5');
+    },
+    (container: Element) => assert.equal(lines(container)[0], 'US$0.00 / US$7.00'),
+  ],
+  [
+    'a cloud model added',
+    () => {
+      const read = settings([entry({ name: '甲' })]);
+      return { read, now: { ...read, providers: [...read.providers, entry({ name: '乙' })], revision: '2' } };
+    },
+    async (container: Element) => {
+      await click(barButton(container, 'settings.models.add_remote'));
+      await fill(NAME, '丙');
+      await fill(MODEL, 'm');
+    },
+    (container: Element) =>
+      assert.deepEqual(
+        rows(container).map((each) => each[0]),
+        ['甲', '乙'],
+      ),
+  ],
+  [
+    'an edit, its entry given another address and key elsewhere',
+    () => {
+      const one = entry({ name: '云', base_url: 'https://a.example/v1' });
+      const read = settings([one]);
+      const moved = { ...one, base_url: 'https://b.example/v1', version: 'b'.repeat(64) };
+      return { read, now: { ...read, providers: [moved], revision: '2' } };
+    },
+    async (container: Element) => {
+      await click(editButton(container, 0));
+      await fill(NAME, '新名');
+    },
+    (container: Element) => assert.equal(rows(container)[0]?.[0], '云'),
+  ],
+  [
+    'an edit of an entry deleted elsewhere',
+    () => {
+      const read = settings([entry({ name: '云' })]);
+      return { read, now: { ...read, providers: [], revision: '2' } };
+    },
+    async (container: Element) => {
+      await click(editButton(container, 0));
+      await fill(NAME, '新名');
+    },
+    (container: Element) => assert.deepEqual(rows(container), [[zh['settings.models.empty']]]),
+  ],
+  [
+    'a host model added elsewhere too',
+    () => {
+      const second: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
+      const read = { ...settings([]), host_models: [HOST, second] };
+      const added = entry({ name: '甲', location: 'host', ...second });
+      return { read, now: { ...read, providers: [added], revision: '2' } };
+    },
+    async () => {
+      const select = fieldOf(zh['settings.models.host_model'])?.control;
+      await act(async () => {
+        if (!(select instanceof dom.window.HTMLSelectElement)) return;
+        select.value = '1';
+        select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+      });
+    },
+    (container: Element) =>
+      assert.deepEqual(
+        rows(container).map((each) => each[0]),
+        ['甲'],
+      ),
+  ],
+] as const;
+for (const [what, data, enter, shown] of STALE) {
+  test(`${what}, confirmed after the settings were read anew, is not saved: the newer ones show, with the word`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const { read, now } = data();
+    const asked = server(
+      () => json(200, read),
+      () => json(200, now), // the new day's reading
+    );
+    const container = await open();
+    if (what.startsWith('a host')) await click(barButton(container, 'settings.models.add_host'));
+    await enter(container);
+    await act(async () => mock.timers.tick(15_000));
+    await flush();
+    assert.deepEqual(asked, [GET, GET]);
+    const confirm = dialogButton('settings.models.add') ?? dialogButton('common.save') ?? saveButton();
+    await click(confirm);
+    assert.ok(dialog() === null);
+    assert.deepEqual(asked, [GET, GET], 'nothing sent');
+    assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+    shown(container);
+  });
+}
+
+test('the host dialog keeps the options it opened with while the settings are read anew', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const second: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
+  const read = { ...settings([]), host_models: [HOST, second] };
+  server(
+    () => json(200, read),
+    () => json(200, { ...read, providers: [entry({ location: 'host', ...HOST })], revision: '2' }),
+  );
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_host'));
+  const options = () => {
+    const select = fieldOf(zh['settings.models.host_model'])?.control;
+    return [...(select instanceof dom.window.HTMLSelectElement ? select.options : [])].map((each) => each.textContent);
+  };
+  const before = options();
+  assert.equal(before.length, 2);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(options(), before);
+});
+
+test('a retired host entry, its address shown as a model the instance runs, leaves that model to be added', async () => {
+  const old = entry({ name: '旧', location: 'host', ...HOST, enabled: false, retired: true });
+  server(() => json(200, { ...settings([old]), host_models: [HOST] }));
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_host'));
+  const select = fieldOf(zh['settings.models.host_model'])?.control;
+  assert.equal(select instanceof dom.window.HTMLSelectElement ? select.options.length : 0, 1);
+});
+
+for (const [length, sent] of [
+  [100, 100],
+  [101, 100],
+  [200, 100],
+] as const) {
+  test(`a host model whose name is ${length} characters, added without a name, is named by its first ${sent}`, async () => {
+    const long: HostModel = { ...HOST, model_name: '模'.repeat(length - 1) + '𝕏' };
+    const read = { ...settings([]), host_models: [long] };
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, { ...read, revision: '2' })),
+    );
+    const container = await open();
+    await click(barButton(container, 'settings.models.add_host'));
+    await click(dialogButton('settings.models.add'));
+    const name = String(saved(sends[0]).body.providers[0]?.name);
+    assert.equal([...name].length, sent);
+    assert.equal(name, [...long.model_name].slice(0, 100).join(''));
+    assert.equal(saved(sends[0]).body.providers[0]?.model_name, long.model_name, 'the model name is as listed');
+  });
+}
+
+test('once the last model the instance runs is added, its button is gone: focus goes to the table', async () => {
+  const read = { ...settings([]), host_models: [HOST] };
+  let answer: (response: Response) => void = () => {};
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  barButton(container, 'settings.models.add_host')?.focus();
+  await click(barButton(container, 'settings.models.add_host'));
+  await click(dialogButton('settings.models.add'));
+  await act(async () =>
+    answer(json(200, { ...read, providers: [entry({ name: 'qwen', location: 'host', ...HOST })], revision: '2' })),
+  );
+  assert.ok(barButton(container, 'settings.models.add_host') === undefined);
+  assert.equal(document.activeElement, container.querySelector('.table-wrap'));
+});
+
+test('once the 20th entry is added, the add button waits: focus goes to the table', async () => {
+  const many = Array.from({ length: 19 }, (_, at) => entry({ name: `m${at}` }));
+  const read = settings(many);
+  let answer: (response: Response) => void = () => {};
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  barButton(container, 'settings.models.add_remote')?.focus();
+  await click(barButton(container, 'settings.models.add_remote'));
+  await fill(NAME, 'm19');
+  await fill(MODEL, 'gpt-x');
+  await click(dialogButton('settings.models.add'));
+  await act(async () => answer(json(200, { ...read, providers: [...many, entry({ name: 'm19' })], revision: '2' })));
+  assert.equal(barButton(container, 'settings.models.add_remote')?.disabled, true);
+  assert.equal(document.activeElement, container.querySelector('.table-wrap'));
 });
