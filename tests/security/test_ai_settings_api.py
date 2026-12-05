@@ -530,6 +530,22 @@ def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
         plain.state.engine.dispose()
 
 
+def test_a_null_key_mac_goes_with_the_address_it_was_for(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R4-01: a key_mac left as a JSON null is key material, so it goes when the entry's address changes without
+    a new key, as a key does (ADR-036 point 2)."""
+    page, csrf = signed_in(ai_app, make_account())
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    with live_db.admin() as su:
+        su.execute(KEY_MATERIAL["null key_mac"], (entry["id"],))
+    moved = put(page, csrf, settings([as_written(entry, base_url="https://other.example.com/v1")]))
+    assert moved.status_code == 200, moved.text
+    with live_db.admin() as su:
+        left = su.execute("SELECT capabilities ? 'key_mac' FROM provider_configs WHERE id = %s", (entry["id"],))
+        assert left.fetchone() == (False,)
+
+
 def test_a_key_for_a_fake_entry_is_refused_at_its_address_before_the_missing_secret_key(
     live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
 ) -> None:
