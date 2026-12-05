@@ -1,6 +1,6 @@
 import { dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
-import { afterEach, test } from 'node:test';
+import { afterEach, mock, test } from 'node:test';
 import { act } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
@@ -13,6 +13,7 @@ const { document } = dom.window;
 const original = globalThis.fetch;
 const mounted: ReactRoot[] = []; // unmounted after each test: a page left open would still follow the address
 afterEach(async () => {
+  mock.timers.reset();
   for (const root of mounted.splice(0)) await act(async () => root.unmount());
   globalThis.fetch = original;
   document.body.replaceChildren();
@@ -44,14 +45,15 @@ const entry = (fields: Partial<Provider>): Provider => ({
 const settings = (providers: Provider[]): AISettings => ({ enabled: true, providers, revision: '1' });
 
 /** Answers currentUser, then each other request with the next of `answers`. */
-function server(...answers: (() => Response)[]) {
+type Answer = (init?: RequestInit) => Response | Promise<Response>;
+function server(...answers: Answer[]) {
   const asked: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (url.endsWith('/auth/me')) return json(200, ME);
     asked.push(`${init?.method} ${url}`);
     const answer = answers.shift();
     if (!answer) throw new Error(`unexpected ${url}`);
-    return answer();
+    return answer(init);
   }) as typeof fetch;
   return asked;
 }
@@ -75,6 +77,20 @@ const rows = (container: Element) =>
     [...row.querySelectorAll('td')].map((cell) => cell.textContent ?? ''),
   );
 const notes = (container: Element) => [...container.querySelectorAll('.note')].map((note) => note.textContent);
+/** No answer until the request is given up; then it fails as fetch fails then. */
+const noAnswer: Answer = (init) =>
+  new Promise((_answer, fail) =>
+    init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError'))),
+  );
+/** A yes whose body never ends until the request is given up. */
+const hangingBody: Answer = (init) =>
+  new Response(
+    new ReadableStream({
+      start: (stream) =>
+        init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  );
 const notices = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
 
 test('the models section sits between preferences and access tokens, and reads the settings once', async () => {
@@ -196,15 +212,78 @@ test('a page brought back from the back-forward cache reads the settings again; 
   );
 });
 
-test('a reading that fails after the section closed says nothing', async () => {
-  let fail: () => void = () => {};
-  server(
-    () => new Promise<Response>((_, reject) => (fail = () => reject(new TypeError('offline')))) as unknown as Response,
-  );
+test('closing the section gives its reading up, and says nothing of it', async () => {
+  let givenUp = false;
+  server((init) => {
+    init?.signal?.addEventListener('abort', () => (givenUp = true));
+    return noAnswer(init);
+  });
   const container = await open();
   globalThis.fetch = (async () => json(200, { items: [] })) as typeof fetch; // the tokens section's own readings
   await act(async () => (container.querySelectorAll('.subnav a')[2] as HTMLElement).click());
   assert.equal(dom.window.location.pathname, '/settings/tokens');
-  await act(async () => fail());
+  assert.ok(givenUp, 'the request was given up');
   assert.ok(!notices().includes(zh['auth.unavailable']));
+});
+
+test('a reading whose answer does not come whole in 30 seconds is given up, and says so', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  server(hangingBody);
+  const container = await open();
+  await act(async () => mock.timers.tick(29_999));
+  assert.ok(!notices().includes(zh['auth.unavailable']), 'still waiting');
+  await act(async () => mock.timers.tick(1));
+  mock.timers.reset();
+  await act(async () => {});
+  assert.ok(container.querySelector('table') === null);
+  assert.ok(notices().includes(zh['auth.unavailable']));
+});
+
+test('a page left shows nothing of the settings when it comes back; a new reading that fails leaves nothing shown', async () => {
+  server(
+    () => json(200, settings([entry({ name: '原来的' })])),
+    () => json(503, { error: { code: 'unavailable' } }),
+  );
+  const container = await open();
+  assert.equal(rows(container)[0]?.[0], '原来的');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  assert.ok(container.querySelector('table') === null, 'not kept in the back-forward cache');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  assert.ok(container.querySelector('table') === null, 'the reading failed: nothing of the old settings');
+  assert.ok(notices().includes(zh['auth.unavailable']));
+});
+
+test('a reading another took over from says nothing when it fails, and the newer settings stay', async () => {
+  let fail: () => void = () => {};
+  server(
+    () => new Promise<Response>((_, reject) => (fail = () => reject(new TypeError('offline')))) as unknown as Response,
+    () => json(200, settings([entry({ name: '后来的' })])),
+  );
+  const container = await open();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await act(async () => fail());
+  assert.deepEqual(
+    rows(container).map((row) => row[0]),
+    ['后来的'],
+  );
+  assert.ok(!notices().includes(zh['auth.unavailable']));
+});
+
+test('an answer that comes while the page is away is not shown, then or when it comes back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, settings([entry({ name: '回来以后读到的' })])),
+  );
+  const container = await open();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(200, settings([entry({ name: '离开之前问的' })]))));
+  assert.ok(container.querySelector('table') === null, 'kept in the back-forward cache with nothing shown');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  assert.equal(asked.length, 2);
+  assert.deepEqual(
+    rows(container).map((row) => row[0]),
+    ['回来以后读到的'],
+  );
 });

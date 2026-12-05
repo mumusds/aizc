@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useLocale, useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { useNotify } from './notices.tsx';
@@ -79,19 +80,29 @@ export function Models() {
           if (mine === asked.current) setSettings(answer);
         },
         (failure: unknown) => {
-          // The sign-in page answers a session that ended; anything else is the server not reached or not able.
-          if (!closed.signal.aborted && !(failure instanceof SessionEnded)) notify('auth.unavailable', 'warn');
+          // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
+          // reading another has taken over from, or one of a section closed, says nothing.
+          if (mine !== asked.current || closed.signal.aborted || failure instanceof SessionEnded) return;
+          notify('auth.unavailable', 'warn');
         },
       );
     };
-    // A page brought back from the back-forward cache may show settings changed since: read them again.
+    // A page left (maybe kept in the back-forward cache) shows nothing of these settings when it comes back, and no
+    // answer to a reading sent before: the account or the workspace may have changed by then. Brought back, it reads
+    // them again and shows only what that reading gives.
+    const hidden = () => {
+      asked.current += 1;
+      flushSync(() => setSettings(null)); // now: a page kept in the back-forward cache is kept as it is
+    };
     const back = (event: PageTransitionEvent) => {
       if (event.persisted) read();
     };
     read();
+    window.addEventListener('pagehide', hidden);
     window.addEventListener('pageshow', back);
     return () => {
       closed.abort();
+      window.removeEventListener('pagehide', hidden);
       window.removeEventListener('pageshow', back);
     };
   }, [call, notify]);
