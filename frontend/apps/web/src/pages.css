@@ -334,6 +334,7 @@
   background: var(--bg-raised);
   color: var(--text-2);
   font-size: var(--fs-sm);
+  overflow-wrap: anywhere; /* a model's name may be one long word: it breaks rather than widen the page */
 }
 .note--warn {
   border-inline-start-color: var(--warn);

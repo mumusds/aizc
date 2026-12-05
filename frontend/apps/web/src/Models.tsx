@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { ApiFailure } from './api.ts';
 import { useLocale, useText } from './I18nProvider.tsx';
@@ -71,6 +71,7 @@ export function Models() {
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
   const sending = useRef(false); // the same, at once (a second click in the same turn)
+  const heading = useId();
   const asked = useRef(0); // the latest reading asked for: an earlier one answered later is old
   const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
   const away = useRef(false); // the page has been left: what comes now is not shown
@@ -293,7 +294,9 @@ export function Models() {
   return (
     <div className="stack">
       <section className="panel">
-        <h2 className="panel__head">{text('settings.section.models')}</h2>
+        <h2 className="panel__head" id={heading}>
+          {text('settings.section.models')}
+        </h2>
         {(late.length > 0 || providers.length >= MOST) && (
           <div className="panel__body stack">
             {late.map((each) => (
@@ -304,7 +307,8 @@ export function Models() {
             {providers.length >= MOST && <p className="note">{text('settings.models.full')}</p>}
           </div>
         )}
-        <div className="table-wrap">
+        {/* A narrow screen scrolls the table sideways: the keyboard reaches it and scrolls it with the arrow keys. */}
+        <div className="table-wrap" tabIndex={0} role="region" aria-labelledby={heading}>
           <table className="table">
             <thead>
               <tr>
