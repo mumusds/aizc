@@ -18,6 +18,7 @@ import {
   type Write,
   written,
 } from './modelSaves.ts';
+import { BudgetDialog } from './BudgetDialog.tsx';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -72,7 +73,8 @@ function status(provider: Provider): [MessageKey, PillTone] {
  * server stopped running but that is still switched on is named above the table: while it is, the server refuses every
  * save of these settings, so the page holds them back and offers to switch all such entries off in one save; switching
  * off or deleting any of them switches them all off in the same save. Below the table, the routing: AI generation on
- * or off, and which entry each of the two generation slots names.
+ * or off, which entry each of the two generation slots names, and the daily budget for cloud models with today's
+ * spend.
  *
  * Every change is one whole setAISettings (ADR-042 point 7). A save whose outcome is not known shows only a note
  * until the settings are read again: a newer revision is shown, with a word to check the change; the same revision
@@ -91,6 +93,7 @@ export function Models() {
   const [settings, setSettings] = useState<AISettings | null>(null);
   const [doubt, setDoubt] = useState(false); // a save's outcome is not known: only the note shows
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
+  const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   const sending = useRef(false); // the same, at once (a second click in the same turn)
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
   const page = useRef(0); // the page's showing: left and brought back is another, and earlier answers are not its
@@ -346,6 +349,7 @@ export function Models() {
       flushSync(() => {
         setSettings(null); // now: a page kept in the back-forward cache is kept as it is
         setBusy(false);
+        setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
       });
     };
     // A save kept from before is settled with the page's session, as at the start: if another tab has signed in since,
@@ -443,6 +447,20 @@ export function Models() {
     );
   const route = (slot: Slot, id: string | null) =>
     save((body) => ({ ...body, routing: { ...body.routing, [slot]: id } }), [['settings.models.routed']]);
+  // ADR-042 point 6, the daily budget: amounts in US dollars with two decimals, as the interface language writes them;
+  // the day is UTC's (ADR-036 point 5), so cloud calls resume at the next UTC midnight, said in local time.
+  const money = new Intl.NumberFormat(locale, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const budget = settings.daily_budget;
+  const midnight = new Date(now);
+  midnight.setUTCHours(24, 0, 0, 0);
+  const resume = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(
+    midnight,
+  );
   return (
     <div className="stack">
       <section className="panel">
@@ -575,8 +593,40 @@ export function Models() {
             <div>{text('settings.models.secret')}</div>
             <span className="muted">{text('settings.models.secret_none')}</span>
           </div>
+          <div className="setrow">
+            <div>
+              {text('settings.models.budget')}
+              <small>
+                {text('settings.models.spent', {
+                  spent: money.format(settings.daily_spent),
+                  budget: budget === null ? text('settings.models.unset') : money.format(budget),
+                })}
+              </small>
+              {settings.daily_spent_unknown && <small>{text('settings.models.spent_unknown')}</small>}
+              {settings.daily_spent_unbounded && (
+                <small>
+                  {text(budget === null ? 'settings.models.unbounded_hint' : 'settings.models.unbounded', {
+                    time: resume,
+                  })}
+                </small>
+              )}
+              {budget !== null && settings.daily_spent >= budget && (
+                <small>{text('settings.models.used_up', { time: resume })}</small>
+              )}
+            </div>
+            <Button small disabled={busy} onClick={() => setBudgeting(true)}>
+              {text('settings.models.change')}
+            </Button>
+          </div>
         </div>
       </section>
+      {budgeting && (
+        <BudgetDialog
+          budget={budget}
+          onClose={() => setBudgeting(false)}
+          onSave={(next) => save((body) => ({ ...body, daily_budget: next }))}
+        />
+      )}
     </div>
   );
 }

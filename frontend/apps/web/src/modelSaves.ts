@@ -34,6 +34,9 @@ export interface AISettings {
   enabled: boolean;
   remote_content_policy: string;
   daily_budget: number | null;
+  daily_spent: number;
+  daily_spent_unknown: boolean;
+  daily_spent_unbounded: boolean;
   embedding_dimension: number;
   output_locale: string | null;
   routing: Record<Slot, string | null>;

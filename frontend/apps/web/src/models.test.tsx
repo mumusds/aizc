@@ -1410,6 +1410,8 @@ test('the routing panel: AI generation, the two generation slots with the entrie
       zh['settings.models.public'] + zh['settings.models.public_note'],
       zh['settings.models.private'] + zh['settings.models.private_note'],
       zh['settings.models.secret'],
+      zh['settings.models.budget'] +
+        zh['settings.models.spent'].replace('{spent}', 'US$0.00').replace('{budget}', zh['settings.models.unset']),
     ],
   );
   assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
@@ -1519,4 +1521,183 @@ test('a slot naming a retired entry lists it while it does; moved off it, the en
   assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲'), option('host', '旧')]);
   await choose(slots(container)[1], a.id);
   assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲')]);
+});
+
+// The daily budget (ADR-042 point 6, ADR-030 point 1).
+const budgetRow = (container: Element) => [...(routingPanel(container)?.querySelectorAll('.setrow') ?? [])][4];
+const lines = (container: Element) =>
+  [...(budgetRow(container)?.querySelectorAll('small') ?? [])].map((each) => each.textContent);
+/** The next UTC midnight in local time, hours and minutes (the prototype's U.hm). */
+const resumes = (now: number) => {
+  const at = new Date(now);
+  at.setUTCHours(24, 0, 0, 0);
+  return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+};
+const changeButton = (container: Element) =>
+  [...(budgetRow(container)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['settings.models.change'],
+  );
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const type = (value: string) =>
+  act(async () => {
+    const input = dialog()?.querySelector('input');
+    if (!input) return;
+    const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set;
+    set?.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+const submit = () =>
+  act(async () => {
+    dialog()
+      ?.querySelector('form')
+      ?.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+  });
+
+for (const [budget, spent, unknown, unbounded, expected] of [
+  [null, 0, false, false, ['US$0.00 / ' + zh['settings.models.unset']]],
+  [10, 1.5, false, false, ['US$1.50 / US$10.00']],
+  [10, 1.5, true, false, ['US$1.50 / US$10.00', zh['settings.models.spent_unknown']]],
+  [10, 1.5, false, true, ['US$1.50 / US$10.00', zh['settings.models.unbounded']]],
+  [null, 1.5, false, true, ['US$1.50 / ' + zh['settings.models.unset'], zh['settings.models.unbounded_hint']]],
+  [10, 10, false, false, ['US$10.00 / US$10.00', zh['settings.models.used_up']]],
+  [
+    0,
+    0,
+    true,
+    true,
+    [
+      'US$0.00 / US$0.00',
+      zh['settings.models.spent_unknown'],
+      zh['settings.models.unbounded'],
+      zh['settings.models.used_up'],
+    ],
+  ],
+] as const) {
+  test(`the budget row for budget ${budget}, spent ${spent}${unknown ? ', some unknown' : ''}${unbounded ? ', some unbounded' : ''}`, async () => {
+    server(() =>
+      json(
+        200,
+        settings([], {
+          daily_budget: budget,
+          daily_spent: spent,
+          daily_spent_unknown: unknown,
+          daily_spent_unbounded: unbounded,
+        }),
+      ),
+    );
+    const container = await open();
+    const time = resumes(Date.now());
+    assert.equal(budgetRow(container)?.querySelector('div')?.firstChild?.textContent, zh['settings.models.budget']);
+    assert.deepEqual(
+      lines(container),
+      expected.map((line) => line.replace('{time}', time)),
+    );
+    assert.equal(changeButton(container)?.disabled, false);
+  });
+}
+
+test('the budget dialog: the budget as it is, in US dollars, with its note; cancel sends nothing', async () => {
+  const asked = server(() => json(200, settings([], { daily_budget: 0.29 })));
+  const container = await open();
+  await click(changeButton(container));
+  const named = dialog()?.getAttribute('aria-labelledby');
+  assert.equal(named && document.getElementById(named)?.textContent, zh['settings.models.budget']);
+  const input = dialog()?.querySelector('input');
+  assert.equal(dialog()?.querySelector(`label[for="${input?.id}"]`)?.textContent, zh['settings.models.dollars']);
+  assert.equal(input?.value, '0.29');
+  assert.equal(dialog()?.querySelector('.field__help')?.textContent, zh['settings.models.budget_note']);
+  const cancel = [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['common.cancel'],
+  );
+  await click(cancel);
+  assert.ok(dialog() === null);
+  assert.deepEqual(asked, [GET]);
+});
+
+for (const [entered, literal, shown] of [
+  ['0.29', '0.29', 'US$0.29'],
+  ['  12.5 ', '12.5', 'US$12.50'],
+  ['0', '0', 'US$0.00'],
+  ['1000000', '1000000', 'US$1,000,000.00'],
+  ['1000000.00', '1000000', 'US$1,000,000.00'],
+  ['', 'null', zh['settings.models.unset']],
+] as const) {
+  test(`the budget ${JSON.stringify(entered)} is one whole save that sends ${literal}, by Enter as by Save`, async () => {
+    const read = settings([entry({ name: '甲' })], { daily_budget: 3, revision: '7' });
+    const after = { ...read, daily_budget: literal === 'null' ? null : Number(literal), revision: '8' };
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, after)),
+    );
+    const container = await open();
+    await click(changeButton(container));
+    await type(entered);
+    await submit();
+    assert.ok(dialog() === null);
+    assert.equal(saved(sends[0]).ifMatch, '"7"');
+    assert.deepEqual(saved(sends[0]).body, { ...sent(read), daily_budget: after.daily_budget });
+    assert.match(String(sends[0]?.body), new RegExp(`"daily_budget":${literal.replace('.', '\\.')}[,}]`));
+    assert.equal(lines(container)[0], `US$0.00 / ${shown}`);
+    assert.deepEqual(notices(), []);
+  });
+}
+
+for (const entered of ['0.295', '1000000.01', '1000001', '-1', '1e3', '1,000', '.5', '5.', 'abc']) {
+  test(`the budget ${JSON.stringify(entered)} is not an amount: the dialog says so and keeps the budget`, async () => {
+    const asked = server(() => json(200, settings([], { daily_budget: 3 })));
+    const container = await open();
+    await click(changeButton(container));
+    await type(entered);
+    const save = [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.save'],
+    );
+    await click(save);
+    assert.equal(dialog()?.querySelector('.field__error')?.textContent, zh['settings.models.bad_budget']);
+    assert.equal(dialog()?.querySelector('input')?.getAttribute('aria-invalid'), 'true');
+    assert.deepEqual(asked, [GET]);
+    assert.equal(lines(container)[0], 'US$0.00 / US$3.00');
+  });
+}
+
+test('while a save is on its way the budget cannot be changed', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(changeButton(container)?.disabled, true);
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.equal(changeButton(container)?.disabled, false);
+});
+
+test('a retired entry still on holds the budget back, by name, and sends nothing', async () => {
+  const asked = server(() => json(200, settings([entry({ name: '撤下的', location: 'host', retired: true })])));
+  const container = await open();
+  await click(changeButton(container));
+  await type('5');
+  await submit();
+  assert.deepEqual(asked, [GET]);
+  assert.deepEqual(notices(), [zh['settings.models.retired_first'].replace('{name}', '撤下的')]);
+  assert.equal(lines(container)[0], 'US$0.00 / ' + zh['settings.models.unset']);
+});
+
+test('the budget dialog goes when the page is left, and is not open when it is back', async () => {
+  const read = settings([]);
+  server(
+    () => json(200, read),
+    () => json(200, read),
+  );
+  const container = await open();
+  await click(changeButton(container));
+  assert.ok(dialog() !== null);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  assert.ok(dialog() === null);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.ok(budgetRow(container) !== undefined);
+  assert.ok(dialog() === null);
 });
