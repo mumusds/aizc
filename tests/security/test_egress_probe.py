@@ -90,7 +90,7 @@ def attempt(
 ) -> Call:
     held = egress.Probe(
         job.id, job.lease_token, str(job.payload["provider_version"]),
-        Decimal(int(job.payload["max_cost_cents"])).scaleb(-2), timeout,
+        Decimal(int(job.payload["max_cost_cents"])).scaleb(-2), timeout, role,
     )  # fmt: skip
     return Call(account.workspace_id, account.user_id, entry, (), "probe", "p1", probe.request(role), held)
 
@@ -519,6 +519,37 @@ def test_a_remote_attempt_whose_ceiling_would_not_bound_it_is_refused(
     assert fake.calls == [(entry, "probe")]
 
 
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (None, "role_changed"),
+        ("UPDATE provider_configs SET enabled = false WHERE id = %s", "entry_disabled"),
+        ("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", "provider_changed"),
+    ],
+    ids=["the confirmed entry", "entry off", "another version"],
+)
+def test_an_attempt_whose_request_was_made_for_another_role_is_not_sent(
+    change: str | None, reason: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
+    """R1-03: the attempt says the role its request was made for (embedding), read while the entry was changed; the
+    entry is the confirmed generation entry: nothing is sent, the run says role_changed and none. A refusal on the
+    entry, or another version, says what it says whatever the role."""
+    account, entry, job = remote
+    if change is not None:
+        with live_db.admin() as su:
+            su.execute(change, (entry,))
+    asked = attempt(account, entry, job)
+    assert asked.probe is not None
+    misread = dataclasses.replace(asked, probe=dataclasses.replace(asked.probe, role="embedding"))
+    fake = Fake()
+    with pytest.raises(Blocked) as refused:
+        send(engine, live_config, misread, fake=fake)
+    assert refused.value.reason == reason and fake.calls == []
+    outcome = "failed" if reason == "entry_disabled" else "none"
+    assert job_runs(live_db, job) == [("failed", Decimal(0), {"error": reason, "probe_outcome": outcome})]
+
+
 def test_an_attempt_runs_within_its_probe_s_time_limit(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, remote: tuple[Account, uuid.UUID, jobs.Claimed]
 ) -> None:
@@ -573,7 +604,7 @@ ON_THE_ENTRY = [
 ]  # fmt: skip
 OF_THIS_ATTEMPT = [
     "lease_lost", "day_changed", "price_changed", "max_cost_exhausted", "budget_exhausted", "spend_unknown",
-    "timed_out", "provider_changed", "entry_changed", "call_changed", "interrupted", "reply_too_large",
+    "timed_out", "provider_changed", "entry_changed", "call_changed", "interrupted", "reply_too_large", "role_changed",
     "unresolvable", "bad_header", "bad_payload",
 ]  # fmt: skip
 

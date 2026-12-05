@@ -267,19 +267,51 @@ def test_a_run_in_flight_is_waited_for_within_the_claim(
     assert job_row(live_db, job_id) == ("succeeded", 1, None) and len(fake.calls) == calls
 
 
+@pytest.mark.parametrize(
+    ("last", "settles", "expected"),
+    [
+        (False, False, ("retry_wait", 1, "probe_waits")),
+        (True, False, ("running", 3, None)),
+        (True, True, ("succeeded", 3, None)),
+    ],
+    ids=["a failed attempt", "the last left to the reaper", "settled while it paused"],
+)
 def test_waiting_past_any_run_s_grace_ends_the_attempt(
-    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
-    monkeypatch: pytest.MonkeyPatch,
+    last: bool, settles: bool, expected: tuple[str, int, str | None], engine: Engine, live_config: AppConfig,
+    live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    """Bounded: a run still in flight past WAIT_BOUND (shortened here) ends the attempt as a failed one, retried."""
-    monkeypatch.setattr(probe, "WAIT_BOUND", 1.5)
+    """Bounded: a run still in flight past WAIT_BOUND (0.5 s here, under the 1 s pause) ends the attempt as a failed
+    one, retried; on the job's last attempt nothing is written back and the job stays running for the reaper, which
+    waits for runs in flight (ADR-036 point 6). The bound is checked after a decision: the run ending ok while the
+    attempt paused (right after its first decision) decides the job, uncalled (R1-01)."""
+    monkeypatch.setattr(probe, "WAIT_BOUND", 0.5)
     account, provider = entry()
     job_id = queued(engine, live_db, account, provider)
     held = of_job(job_id)
     earlier_run(live_db, account, provider, held, "running", reserved="0.19", result={"probe_outcome": "none"})
+    if last:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET attempt = max_attempts - 1 WHERE id = %s", (job_id,))
+    sending, decided = egress.send, []
+
+    def send(*args: Any, **kwargs: Any) -> Any:
+        decided.append(True)
+        try:
+            return sending(*args, **kwargs)
+        finally:
+            if settles and len(decided) == 1:
+                with live_db.admin() as su:
+                    su.execute(
+                        "UPDATE ai_runs SET state = 'succeeded', actual_cost = 0.01, result = result"
+                        ' || \'{"probe_outcome": "ok"}\' WHERE job_id = %s',
+                        (job_id,),
+                    )
+
+    monkeypatch.setattr(egress, "send", send)
     fake = Fake()
     run_once(engine, live_config, account, fake)
-    assert job_row(live_db, job_id) == ("retry_wait", 1, "probe_waits") and fake.calls == []
+    assert job_row(live_db, job_id) == expected and fake.calls == []
+    assert len(decided) == 2  # decided once more after the pause, past the bound
 
 
 def test_an_attempt_whose_lease_is_gone_changes_nothing(
@@ -311,7 +343,7 @@ def test_an_attempt_whose_lease_is_gone_changes_nothing(
         ("http_status", "failed", worker.Fail("http_status")),
         ("http_status", "none", worker.Retry("http_status")),
         ("timed_out", None, worker.Retry("timed_out")),
-        ("lease_lost", None, worker.Retry("lease_lost")),
+        ("lease_lost", None, worker.Drop("lease_lost")),
         ("price_changed", "none", worker.Fail("provider_changed")),
         ("entry_changed", "none", worker.Fail("provider_changed")),
         ("entry_not_found", "none", worker.Fail("provider_changed")),
@@ -331,7 +363,7 @@ def test_a_claim_s_step_covers_waiting_and_then_an_attempt() -> None:
     assert (
         probe.handler(AppConfig.model_construct(database_url="postgresql://nobody@127.0.0.1:9/none")).step == probe.STEP
     )
-    assert probe.STEP.total_seconds() > probe.WAIT_BOUND + probe.TIMEOUT
+    assert probe.STEP.total_seconds() > probe.WAIT_BOUND + probe.PAUSE + probe.TIMEOUT
 
 
 @pytest.mark.parametrize(
@@ -391,7 +423,7 @@ def test_a_lease_lost_while_waiting_stops_the_attempt_at_once(
     lost.set()
     started = time.monotonic()
     ended = probe.run(engine, live_config, job, lost, fake=Fake(), pause=30.0)
-    assert ended == worker.Retry("lease_lost") and time.monotonic() - started < 10
+    assert ended == worker.Drop("lease_lost") and time.monotonic() - started < 10
 
 
 def test_a_refusal_by_the_last_hop_on_the_entry_fails_the_job(
@@ -443,3 +475,71 @@ def test_an_entry_changed_after_the_reservation_ends_the_job_provider_changed(
     run_once(engine, live_config, account, fake)
     assert job_row(live_db, job) == ("failed", 1, "provider_changed")
     assert fake.calls == [] and outcomes(live_db, job) == [("failed", "none")]
+
+
+def test_a_lease_seen_lost_writes_nothing_back_though_the_database_renewed_it(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-02: the heartbeat's renewal commits, but its reply comes past the lease the worker last confirmed, so `lost`
+    is set while the database still holds the lease for this worker. The attempt, waiting on a run in flight, stops
+    and writes nothing back: the job stays running, with its token, its attempt and no error."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    earlier_run(
+        live_db, account, provider, of_job(job_id), "running", reserved="0.19", result={"probe_outcome": "none"}
+    )
+    renewing = jobs.renew
+    claimed_at = time.monotonic()
+
+    def renew(*args: Any, **kwargs: Any) -> Any:
+        renewed = renewing(*args, **kwargs)  # committed
+        time.sleep(max(claimed_at + LEASE.total_seconds() + 0.5 - time.monotonic(), 0))  # its reply, past the lease
+        return renewed
+
+    monkeypatch.setattr(jobs, "renew", renew)
+    job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=LEASE)
+    assert job is not None
+    fake = Fake()
+    worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), LEASE, claimed_at)
+    with live_db.admin() as su:
+        token = su.execute("SELECT lease_token FROM jobs WHERE id = %s", (job_id,)).fetchone()
+    assert job_row(live_db, job_id) == ("running", 1, None) and token == (job.lease_token,) and fake.calls == []
+
+
+def test_a_role_read_while_the_entry_was_changed_is_read_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R1-03: the worker reads the entry's role while the entry is changed (embedding to generation), and it is
+    changed back before the egress decides: the entry is the confirmed one, the request made for another role. Nothing
+    is sent (role_changed, a run of none); the attempt reads the role again within the claim, and the entry answers an
+    embedding's request."""
+    config = cfg(live_config, HostModel(base_url=NOWHERE, provider_type="fake", role="embedding", model_name="fake-e"))
+    account = make_account()
+    settings(live_db, account)
+    provider = add_entry(live_db, account, "host", NOWHERE, role="embedding", model="fake-e")
+    job_id = queued(engine, live_db, account, provider, cents=0)
+    making, made = probe.attempt, []
+
+    def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
+        first = not made
+        if first:
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET role = 'generation' WHERE id = %s", (provider,))
+        try:
+            call = making(engine, job)
+        finally:
+            if first:
+                with live_db.admin() as su:
+                    su.execute("UPDATE provider_configs SET role = 'embedding' WHERE id = %s", (provider,))
+        assert call.probe is not None
+        made.append((call.probe.role, "messages" in call.payload))
+        return call
+
+    monkeypatch.setattr(probe, "attempt", attempt)
+    fake = Fake()
+    run_once(engine, config, account, fake)
+    assert made == [("generation", True), ("embedding", False)]
+    assert job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == [(provider, probe.PURPOSE)]
+    assert outcomes(live_db, job_id) == [("failed", "none"), ("succeeded", "ok")]

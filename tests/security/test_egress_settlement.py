@@ -466,12 +466,14 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
     assert reply["choices"][0]["message"]["content"] == '{"tags": ["rust"]}'
     # tokens: the request's text in UTF-8 bytes (héllo is 6), the reply's for output; the cost at the entry's prices
     assert reply["usage"] == {"prompt_tokens": 6, "completion_tokens": 18, "cost": Decimal("0.0000525")}
-    # a reply longer than max_tokens is cut to whole characters within it (one at least), and counts no more
+    # a reply longer than max_tokens is cut to whole characters within it (one at least, none for 0), and counts no
+    # more: at 0 it costs its input only (6 tokens at $1.25 a million), as its ceiling allows (R1-04)
     fake.reply_for("short", "aé€b")  # 1, 2, 3 and 1 bytes
-    for most, content, outputs in ((4, "aé", 3), (1, "a", 1)):
+    for most, content, outputs in ((4, "aé", 3), (1, "a", 1), (0, "", 0)):
         body = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": most}
         cut = answered(send(engine, live_config, made(account, priced, "short", **body), fake=fake))
         assert (cut["choices"][0]["message"]["content"], cut["usage"]["completion_tokens"]) == (content, outputs)
+    assert cut["usage"]["cost"] == Decimal("0.0000075")
     fake.reply_for("wide", "€b")
     body = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 1}
     wide = answered(send(engine, live_config, made(account, priced, "wide", **body), fake=fake))

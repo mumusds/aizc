@@ -9,13 +9,13 @@ and answers it (`answer`) once they are let go, where a real reply is read, in p
 connection made. The egress waits for each until the call's deadline only, and takes the request (`take`) itself,
 still under the locks, once it was received in time: a request not taken was not written.
 
-It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation,
-as many output tokens as its reply's: a reply longer than the request's `max_tokens` is cut to its first whole
-characters within that many bytes (one character at least), and reports no more than `max_tokens`, as a model writes
-no more than it was let (an overrun is `fake-cost-<amount>`'s). It reports the cost those tokens make at the entry's
-prices when both are known. By role: generation gives a fixed JSON naming the purpose, or what the test registered for
-that purpose; embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the
-documents in the order they came. The model name makes the exceptions:
+It answers by fixed rules, reporting as many input tokens as the request's text has UTF-8 bytes and, for generation, as
+many output tokens as its reply's: a reply longer than the request's `max_tokens` is cut to its first whole characters
+within that many bytes (one character at least; none for 0), and reports no more than `max_tokens`, as a model writes no
+more than it was let (an overrun is `fake-cost-<amount>`'s). It reports the cost those tokens make at the entry's prices
+when both are known. By role: generation gives a fixed JSON naming the purpose, or what the test registered for that
+purpose; embedding gives one 1024-number vector per input, fixed by the input's SHA-256; rerank scores the documents in
+the order they came. The model name makes the exceptions:
 
 - `fake-cost-<amount>`: reports that cost (digits, with or without a fraction, written as they are), which may be more
   than the call's ceiling (to check an overrun);
@@ -138,8 +138,8 @@ class Fake:
             content = registered if registered is not None else json.dumps({"fake": True, "purpose": request.purpose})
             most = body.get("max_tokens")
             outputs = len(content.encode("utf-8"))
-            if isinstance(most, int) and not isinstance(most, bool) and outputs > most > 0:
-                content = _within_bytes(content, most)
+            if isinstance(most, int) and not isinstance(most, bool) and outputs > most >= 0:
+                content = _within_bytes(content, most) if most else ""
                 outputs = min(len(content.encode("utf-8")), most)
             reply = {"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]}
         elif role == "embedding":

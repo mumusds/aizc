@@ -42,10 +42,10 @@ not hold a long lock). Every wait has a bound:
 A worker killed outright (kill -9, a crash, the machine) leaves its job to the lease expiry. Either way no job stays
 running past its lease while some worker runs: every worker reaps before it claims.
 
-The handler returns what happened (Done, Retry, Fail, Block); the write-back refuses it with LeaseLost when the lease
-is no longer this worker's. An exception from the handler, or from the write-back it supplied (rolled back by then),
-is a retryable failure with error_code handler_error. If even that cannot be written, the lease runs out. Only job
-ids, codes and exception type names are logged.
+The handler returns what happened (Done, Retry, Fail, Block), or Drop to write nothing back; the write-back refuses the
+others with LeaseLost when the lease is no longer this worker's. An exception from the handler, or from the write-back
+it supplied (rolled back by then), is a retryable failure with error_code handler_error. If even that cannot be written,
+the lease runs out. Only job ids, codes and exception type names are logged.
 
 Stop signals (SIGTERM, SIGINT) are blocked before any thread starts and never caught by a signal handler (a handler
 that logs can interrupt a log write and fail; see tests/unit/test_cli.py). The worker checks for one before each
@@ -113,7 +113,16 @@ class Block:
     write: jobs.WriteBack | None = None
 
 
-Outcome = Done | Retry | Fail | Block
+@dataclass(frozen=True)
+class Drop:
+    """Nothing is written back: the job stays as the database has it, for whoever holds its lease now, or for the
+    reaper once the lease runs out. For a handler that saw its lease lost (the `lost` event set while the database may
+    still hold the renewal), or that leaves the job's end to the reaper."""
+
+    code: str
+
+
+Outcome = Done | Retry | Fail | Block | Drop
 
 
 @dataclass(frozen=True)
@@ -333,6 +342,9 @@ def _before_commit(deadline: float) -> jobs.BeforeCommit:
 def _write_back(engine: Engine, job: jobs.Claimed, outcome: Outcome | Exception, deadline: float) -> None:
     if _Fatal.found.is_set():
         log.info("job %s: the database role is unsafe, result dropped", job.id)
+        return
+    if isinstance(outcome, Drop):
+        log.info("job %s: %s, nothing written back", job.id, outcome.code)
         return
     last = _before_commit(deadline)  # every write-back's last check, under the job's row lock
     try:

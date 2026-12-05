@@ -267,13 +267,15 @@ class Blocked(Exception):
 class Probe:
     """An attempt of a probe job (ADR-036 point 6): the job, held by `lease_token`; the entry's version the user
     confirmed; and what the user allowed the probe and its retries to cost, in dollars. `timeout`: its call's time
-    limit, which with PROBE_GRACE bounds how long a later attempt waits for it."""
+    limit, which with PROBE_GRACE bounds how long a later attempt waits for it. `role`: the entry's role its request
+    was made for, read before deciding: the entry the decision finds at the confirmed version must have it (R1-03)."""
 
     job_id: UUID
     lease_token: UUID
     version: str
     max_cost: Decimal
     timeout: float
+    role: str
 
 
 PROBE_GRACE = 60.0  # seconds past its call's time limit that a run still in flight is waited for (ADR-036 point 6)
@@ -564,6 +566,10 @@ def _decide_and_record(
             reason = "insecure_transport"
         if probe is not None and fingerprint.version(dict(entry._mapping)) != probe.version:
             reason = "provider_changed"  # whatever else holds: the user confirmed another entry (ADR-036 point 6)
+        elif probe is not None and reason is None and entry.role != probe.role:
+            # the confirmed entry, nothing else refusing it, yet its request made for another role (read while the
+            # entry was changed, and changed back since): not sent; the attempt makes its request again (R1-03)
+            reason = "role_changed"
         prices = _prices(entry)
         body = {**call.payload, "model": entry.model_name}
         reservation = _Reservation(None, None)

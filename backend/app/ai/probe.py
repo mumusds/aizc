@@ -13,9 +13,9 @@ The worker runs each attempt (`handler`): the egress decides it under the settin
 records its run with the job, and sends it. A run that ended `ok` ends the job succeeded, one that ended `failed` (on
 the entry) ends it failed, and `none` retries while attempts are left; the egress's refusals for the job (the version
 confirmed, what was allowed, the day's budget) end it failed, and an entry repriced, changed or gone by the last hop
-ends it `provider_changed`. While a run of the job still in flight holds part of what is left, the attempt is decided
-again within the same claim, its locks let go and its lease renewed meanwhile, so no attempt is used. An attempt whose
-lease is gone writes nothing back.
+ends it `provider_changed`. While a run of the job still in flight holds part of what is left, or the entry's role
+the request was made for is not the confirmed entry's, the attempt is decided again within the same claim, its locks
+let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back.
 """
 
 import threading
@@ -38,10 +38,14 @@ MAX_ATTEMPTS = 3
 PURPOSE, PROMPT_VERSION = "probe", "probe-1"  # what its runs record
 TIMEOUT = 30.0  # seconds: each attempt's call, from which a later attempt's grace for it counts
 PAUSE = 1.0  # seconds between decisions while a run of the job in flight holds part of what is left
-# Past this, no run of the job can still count as in flight (its time limit and the grace, with room): an attempt that
-# still waits then ends as a failed attempt (the runs' clock is the database's, this one the worker's).
+# Past this, no run of the job can still count as in flight (its time limit and the grace, with room): an attempt
+# decided once more after it and still waiting (the runs' clock is the database's, this one the worker's) ends as a
+# failed attempt, or, on the job's last, leaves the job to the reaper, which waits for runs in flight (ADR-036 point 6).
 WAIT_BOUND = TIMEOUT + egress.PROBE_GRACE + 30.0
-STEP = timedelta(seconds=WAIT_BOUND + TIMEOUT + 60.0)  # the handler's: waiting, one attempt, and writing back
+# The handler's: waiting, a pause, one last decision and its call, and writing back.
+STEP = timedelta(seconds=WAIT_BOUND + PAUSE + TIMEOUT + 60.0)
+# The egress's refusals after which the attempt is decided again within the claim: not an attempt (ADR-036 point 6).
+AGAIN = frozenset({"probe_waits", "role_changed"})
 # The egress's refusals that end the job failed, whatever its run's outcome (ADR-036 point 6).
 JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exhausted"})
 # The last hop's refusals of an entry whose prices or identity changed since the attempt reserved, or that is gone:
@@ -96,47 +100,51 @@ def attempt(engine: Engine, job: jobs.Claimed) -> egress.Call:
     with engine.begin() as conn:
         set_context(conn, workspace_id=job.workspace_id, user_id=user)
         role = conn.execute(text(READ_ROLE), {"ws": job.workspace_id, "id": entry}).scalar_one_or_none()
-    held = egress.Probe(
-        job.id, job.lease_token, str(payload["provider_version"]), dollars(int(payload["max_cost_cents"])), TIMEOUT
-    )
     # An entry gone is not sent to whatever the request: the egress ends the job on its runs, or provider_changed.
-    body = request(role or "generation")
-    return egress.Call(job.workspace_id, user, entry, (), PURPOSE, PROMPT_VERSION, body, held)
+    role = role or "generation"
+    held = egress.Probe(
+        job.id, job.lease_token, str(payload["provider_version"]), dollars(int(payload["max_cost_cents"])), TIMEOUT,
+        role,
+    )  # fmt: skip
+    return egress.Call(job.workspace_id, user, entry, (), PURPOSE, PROMPT_VERSION, request(role), held)
 
 
 def _ended(refused: egress.Blocked) -> worker.Outcome:
     """What an attempt the egress did not complete does to the job (ADR-036 point 6)."""
+    if refused.reason == "lease_lost":
+        return worker.Drop(refused.reason)  # the job is not this attempt's: nothing written back
     if refused.reason in CHANGED:
         return worker.Fail("provider_changed")
     if refused.reason in JOB_FAILURES or refused.outcome == "failed":
         return worker.Fail(refused.reason)
-    # `none`, or no run: says nothing of the entry. After `lease_lost` the write-back finds the lease gone (the egress
-    # checked what it checks), so nothing is written: the job is not this attempt's.
-    return worker.Retry(refused.reason)
+    return worker.Retry(refused.reason)  # `none`, or no run: says nothing of the entry
 
 
 def run(
     engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event, *, fake: Fake | None = None,
     pause: float = PAUSE,
 ) -> worker.Outcome:  # fmt: skip
-    """One attempt of a probe job, decided again while a run of the job in flight holds part of what is left."""
-    call = attempt(engine, job)
+    """One attempt of a probe job, decided again (its request made again) while a run of the job in flight holds part
+    of what is left, or its request was made for a role not the confirmed entry's. The bound is checked after a
+    decision, never on one made before a pause: a run that ended while the attempt paused decides the job (R1-01)."""
     until = time.monotonic() + WAIT_BOUND
     while True:
         try:
-            egress.send(engine, config, call, timeout=TIMEOUT, fake=fake)
+            egress.send(engine, config, attempt(engine, job), timeout=TIMEOUT, fake=fake)
         except egress.ProbeSettled as settled:  # a run of the job already ended ok or failed: nothing sent
             return worker.Done() if settled.reason == "probe_ok" else worker.Fail(settled.error or settled.reason)
         except egress.Blocked as refused:
-            if refused.reason != "probe_waits":
+            if refused.reason not in AGAIN:
                 return _ended(refused)
+            waited = refused.reason
         else:
             return worker.Done()
+        if time.monotonic() >= until:
+            # the job's last attempt does not end it: the reaper does, once runs in flight have ended (ADR-036 point 6)
+            return worker.Drop(waited) if job.attempt >= job.max_attempts else worker.Retry(waited)
         # Its locks are let go and the heartbeat renews its lease meanwhile: waiting is not an attempt.
         if lost.wait(pause):
-            return worker.Retry("lease_lost")  # never written back
-        if time.monotonic() >= until:
-            return worker.Retry("probe_waits")
+            return worker.Drop("lease_lost")  # the lease may be someone else's: nothing written back (R1-02)
 
 
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
