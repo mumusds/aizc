@@ -11,11 +11,13 @@ import { Field } from './ui/Field.tsx';
 // number back without an exponent (the smallest, 0.0001, included).
 const PRICE = /^\d+(\.\d{1,4})?$/;
 const PRICE_MOST = 10_000;
-// AIProviderWrite's lengths (contracts/openapi.yaml): what is longer is not let in, rather than refused on saving.
+// AIProviderWrite's lengths (contracts/openapi.yaml), in code points (an emoji is one, not two as for maxlength): what
+// is longer is not let in, rather than refused on saving.
 const NAME_MOST = 100;
 const MODEL_MOST = 200;
 const URL_MOST = 2000;
 const KEY_MOST = 4096;
+const fit = (value: string, most: number) => [...value].slice(0, most).join('');
 
 /** The price the field holds: null when it is left empty (not known), undefined when it is not a price allowed. */
 export function price(entered: string): number | null | undefined {
@@ -124,39 +126,35 @@ export function RemoteDialog({
         <Field
           label={text('settings.models.name')}
           value={name}
-          maxLength={NAME_MOST}
           autoComplete="off"
           error={error('name')}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => setName(fit(event.target.value, NAME_MOST))}
         />
         <Field
           label={text('settings.models.endpoint')}
           mono
           value={url}
-          maxLength={URL_MOST}
           autoComplete="off"
           spellCheck={false}
           error={error('url')}
-          onChange={(event) => setUrl(event.target.value)}
+          onChange={(event) => setUrl(fit(event.target.value, URL_MOST))}
         />
         <Field
           label={text('settings.models.model_name')}
           mono
           value={model}
-          maxLength={MODEL_MOST}
           autoComplete="off"
           spellCheck={false}
           error={error('model')}
-          onChange={(event) => setModel(event.target.value)}
+          onChange={(event) => setModel(fit(event.target.value, MODEL_MOST))}
         />
         <Field
           label={text('settings.models.api_key')}
           type="password"
           value={key}
-          maxLength={KEY_MOST}
           autoComplete="off"
           help={text(stored ? 'settings.models.key_kept' : 'settings.models.key_new')}
-          onChange={(event) => setKey(event.target.value)}
+          onChange={(event) => setKey(fit(event.target.value, KEY_MOST))}
         />
         {stored && (
           <div className="checks">
@@ -221,7 +219,7 @@ export function HostDialog({
     const model = models[index];
     onClose();
     // A model's name may be longer than an entry's (200 characters to 100): the name taken from it is cut to fit.
-    if (model) onSave(model, name.trim() || [...model.model_name].slice(0, NAME_MOST).join(''));
+    if (model) onSave(model, name.trim() || fit(model.model_name, NAME_MOST));
   };
   return (
     <Dialog
@@ -260,10 +258,9 @@ export function HostDialog({
         <Field
           label={text('settings.models.name')}
           value={name}
-          maxLength={NAME_MOST}
           autoComplete="off"
           placeholder={text('settings.models.name_default')}
-          onChange={(event) => setName(event.target.value)}
+          onChange={(event) => setName(fit(event.target.value, NAME_MOST))}
         />
       </form>
     </Dialog>

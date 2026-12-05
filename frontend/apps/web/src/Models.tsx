@@ -109,6 +109,7 @@ export function Models() {
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
   const table = useRef<HTMLDivElement>(null); // the entries' table: where focus goes when the opener is gone
+  const [unsaved, setUnsaved] = useState(0); // a dialog closed without a save: focus is given back as after one
   const regain = useRef<HTMLElement | null>(null); // where focus was when the save on its way was sent
   const day = useRef(utcDay(now)); // the UTC day as the page saw it last
   const [overnight, setOvernight] = useState(false); // a day began since the settings shown were asked for
@@ -454,7 +455,7 @@ export function Models() {
     if (from === null || (document.activeElement !== null && document.activeElement !== document.body)) return;
     if (from.isConnected && !from.matches(':disabled')) from.focus();
     else table.current?.focus();
-  }, [busy]);
+  }, [busy, unsaved]);
 
   // The day's spend shown is that of the UTC day it was read on: when another begins, it is read again, and until
   // then the budget row says nothing of it. A save's answer is awaited first, and one not known shows no settings.
@@ -577,24 +578,29 @@ export function Models() {
   };
   // What a dialog saves is judged by the settings it was opened on (ADR-042 point 8: confirmed after the settings were
   // read anew, it goes the way of a 412). Read anew since (a new day's reading), it is not saved: the settings shown are
-  // the newer ones, and the word says so. Otherwise it is one whole save, focus going back to the dialog's opener.
-  const fromDialog = (change: (body: Write) => Write) => {
-    if (settings.revision !== openedOn.current) notify('settings.models.changed_elsewhere', 'warn');
-    else save(change, [], opener.current);
+  // the newer ones, and the word says so; `stale` says the same of what the reading changed outside the settings' own
+  // revision (the instance's models). Otherwise it is one whole save. Focus goes back to the dialog's opener either way.
+  const fromDialog = (change: (body: Write) => Write, stale = false) => {
+    if (stale || settings.revision !== openedOn.current) {
+      notify('settings.models.changed_elsewhere', 'warn');
+      regain.current = opener.current;
+      setUnsaved((count) => count + 1);
+    } else save(change, [], opener.current);
   };
   // ADR-042 point 4. The instance's models no entry has yet: a host entry is one of them when all four fields are the
   // same and it is not retired (a retired one is by its stored address no model the instance runs, though the address
   // shown, its user part left out, may read as one).
-  const same = (entry: Provider, model: HostModel) =>
-    entry.base_url === model.base_url &&
-    entry.provider_type === model.provider_type &&
-    entry.role === model.role &&
-    entry.model_name === model.model_name;
+  const same = (one: HostModel, other: HostModel) =>
+    one.base_url === other.base_url &&
+    one.provider_type === other.provider_type &&
+    one.role === other.role &&
+    one.model_name === other.model_name;
   const free = settings.host_models.filter(
     (model) => !providers.some((each) => each.location === 'host' && !each.retired && same(each, model)),
   );
   const full = providers.length >= MOST;
-  const add = (entry: ProviderWrite) => fromDialog((body) => ({ ...body, providers: [...body.providers, entry] }));
+  const add = (entry: ProviderWrite, stale = false) =>
+    fromDialog((body) => ({ ...body, providers: [...body.providers, entry] }), stale);
   const addRemote = (remote: Remote) =>
     add({
       ...remote,
@@ -604,8 +610,13 @@ export function Models() {
       connector_id: null,
       enabled: true,
     });
+  // The instance's models come from its configuration, not the settings: a reading may drop the one chosen though the
+  // settings' revision is the same. It is then no model to add.
   const addHost = (model: HostModel, name: string) =>
-    add({ ...model, name, location: 'host', connector_id: null, enabled: true, input_price: null, output_price: null });
+    add(
+      { ...model, name, location: 'host', connector_id: null, enabled: true, input_price: null, output_price: null },
+      !free.some((each) => same(each, model)),
+    );
   const edit = (entry: Provider, remote: Remote) =>
     fromDialog((body) => ({
       ...body,

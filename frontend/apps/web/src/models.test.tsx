@@ -2828,87 +2828,107 @@ test('an address left as it was goes back exactly as stored, spaces and all', as
 });
 
 // ADR-042 point 8: a dialog confirmed after the settings were read anew goes the way of a 412. Here the new day's
-// reading brings what another tab saved meanwhile.
-const STALE = [
-  [
-    'the budget',
-    () => {
+// reading brings what another tab saved meanwhile, or (the last) a model the instance no longer runs.
+const chooseSecond = async () => {
+  const select = fieldOf(zh['settings.models.host_model'])?.control;
+  await act(async () => {
+    if (!(select instanceof dom.window.HTMLSelectElement)) return;
+    select.value = '1';
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+};
+const SECOND: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
+type Stale = {
+  what: string;
+  data: () => { read: Read; now: Read };
+  opener: (container: Element) => HTMLElement | undefined;
+  enter: () => Promise<void>;
+  shown: (container: Element) => void;
+  focus: 'opener' | 'table'; // where focus is once the dialog is gone
+};
+const STALE: Stale[] = [
+  {
+    what: 'the budget',
+    data: () => {
       const read = settings([], { daily_budget: 3 });
       return { read, now: { ...read, daily_budget: 7, revision: '2' } };
     },
-    async (container: Element) => {
-      await click(changeButton(container));
-      await type('5');
-    },
-    (container: Element) => assert.equal(lines(container)[0], 'US$0.00 / US$7.00'),
-  ],
-  [
-    'a cloud model added',
-    () => {
+    opener: changeButton,
+    enter: () => type('5'),
+    shown: (container) => assert.equal(lines(container)[0], 'US$0.00 / US$7.00'),
+    focus: 'opener',
+  },
+  {
+    what: 'a cloud model added',
+    data: () => {
       const read = settings([entry({ name: '甲' })]);
       return { read, now: { ...read, providers: [...read.providers, entry({ name: '乙' })], revision: '2' } };
     },
-    async (container: Element) => {
-      await click(barButton(container, 'settings.models.add_remote'));
+    opener: (container) => barButton(container, 'settings.models.add_remote'),
+    enter: async () => {
       await fill(NAME, '丙');
       await fill(MODEL, 'm');
     },
-    (container: Element) =>
+    shown: (container) =>
       assert.deepEqual(
         rows(container).map((each) => each[0]),
         ['甲', '乙'],
       ),
-  ],
-  [
-    'an edit, its entry given another address and key elsewhere',
-    () => {
+    focus: 'opener',
+  },
+  {
+    what: 'an edit, its entry given another address and key elsewhere',
+    data: () => {
       const one = entry({ name: '云', base_url: 'https://a.example/v1' });
       const read = settings([one]);
       const moved = { ...one, base_url: 'https://b.example/v1', version: 'b'.repeat(64) };
       return { read, now: { ...read, providers: [moved], revision: '2' } };
     },
-    async (container: Element) => {
-      await click(editButton(container, 0));
-      await fill(NAME, '新名');
-    },
-    (container: Element) => assert.equal(rows(container)[0]?.[0], '云'),
-  ],
-  [
-    'an edit of an entry deleted elsewhere',
-    () => {
+    opener: (container) => editButton(container, 0),
+    enter: () => fill(NAME, '新名'),
+    shown: (container) => assert.equal(rows(container)[0]?.[0], '云'),
+    focus: 'opener',
+  },
+  {
+    what: 'an edit of an entry deleted elsewhere',
+    data: () => {
       const read = settings([entry({ name: '云' })]);
       return { read, now: { ...read, providers: [], revision: '2' } };
     },
-    async (container: Element) => {
-      await click(editButton(container, 0));
-      await fill(NAME, '新名');
-    },
-    (container: Element) => assert.deepEqual(rows(container), [[zh['settings.models.empty']]]),
-  ],
-  [
-    'a host model added elsewhere too',
-    () => {
-      const second: HostModel = { ...HOST, base_url: 'http://10.0.0.2:11434/v1' };
-      const read = { ...settings([]), host_models: [HOST, second] };
-      const added = entry({ name: '甲', location: 'host', ...second });
+    opener: (container) => editButton(container, 0),
+    enter: () => fill(NAME, '新名'),
+    shown: (container) => assert.deepEqual(rows(container), [[zh['settings.models.empty']]]),
+    focus: 'table', // its Edit button went with it
+  },
+  {
+    what: 'a host model added elsewhere too',
+    data: () => {
+      const read = { ...settings([]), host_models: [HOST, SECOND] };
+      const added = entry({ name: '甲', location: 'host', ...SECOND });
       return { read, now: { ...read, providers: [added], revision: '2' } };
     },
-    async () => {
-      const select = fieldOf(zh['settings.models.host_model'])?.control;
-      await act(async () => {
-        if (!(select instanceof dom.window.HTMLSelectElement)) return;
-        select.value = '1';
-        select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-      });
-    },
-    (container: Element) =>
+    opener: (container) => barButton(container, 'settings.models.add_host'),
+    enter: chooseSecond,
+    shown: (container) =>
       assert.deepEqual(
         rows(container).map((each) => each[0]),
         ['甲'],
       ),
-  ],
-] as const;
-for (const [what, data, enter, shown] of STALE) {
+    focus: 'opener',
+  },
+  {
+    what: 'a host model the instance no longer runs, the settings the same',
+    data: () => {
+      const read = { ...settings([entry({ name: '甲', location: 'host', ...HOST })]), host_models: [HOST, SECOND] };
+      return { read, now: { ...read, host_models: [HOST] } }; // the same revision
+    },
+    opener: (container) => barButton(container, 'settings.models.add_host'),
+    enter: async () => {},
+    shown: (container) => assert.ok(barButton(container, 'settings.models.add_host') === undefined),
+    focus: 'table', // no model left to add: its button went
+  },
+];
+for (const { what, data, opener, enter, shown, focus } of STALE) {
   test(`${what}, confirmed after the settings were read anew, is not saved: the newer ones show, with the word`, async () => {
     mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
     const { read, now } = data();
@@ -2917,17 +2937,23 @@ for (const [what, data, enter, shown] of STALE) {
       () => json(200, now), // the new day's reading
     );
     const container = await open();
-    if (what.startsWith('a host')) await click(barButton(container, 'settings.models.add_host'));
-    await enter(container);
+    opener(container)?.focus();
+    await click(opener(container));
+    await enter();
     await act(async () => mock.timers.tick(15_000));
     await flush();
     assert.deepEqual(asked, [GET, GET]);
     const confirm = dialogButton('settings.models.add') ?? dialogButton('common.save') ?? saveButton();
     await click(confirm);
+    await flush();
     assert.ok(dialog() === null);
     assert.deepEqual(asked, [GET, GET], 'nothing sent');
     assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
     shown(container);
+    assert.equal(
+      document.activeElement,
+      focus === 'opener' ? opener(container) : container.querySelector('.table-wrap'),
+    );
   });
 }
 
@@ -3019,4 +3045,69 @@ test('once the 20th entry is added, the add button waits: focus goes to the tabl
   await act(async () => answer(json(200, { ...read, providers: [...many, entry({ name: 'm19' })], revision: '2' })));
   assert.equal(barButton(container, 'settings.models.add_remote')?.disabled, true);
   assert.equal(document.activeElement, container.querySelector('.table-wrap'));
+});
+
+for (const [label, entered] of [
+  [NAME, 'a'.repeat(99) + '𝕏'],
+  [MODEL, 'b'.repeat(199) + '𝕏'],
+] as const) {
+  test(`a ${label === NAME ? 'name' : 'model name'} as long as allowed, counted in characters, is kept whole`, async () => {
+    const read = settings([]);
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, { ...read, revision: '2' })),
+    );
+    const container = await open();
+    await click(barButton(container, 'settings.models.add_remote'));
+    await fill(NAME, '名');
+    await fill(MODEL, 'm');
+    await fill(label, entered);
+    assert.equal(fieldOf(label)?.control?.value, entered);
+    await fill(label, `${entered}c`);
+    assert.equal(fieldOf(label)?.control?.value, entered, 'one more is not let in');
+    await click(dialogButton('settings.models.add'));
+    const added = saved(sends[0]).body.providers[0];
+    assert.equal(label === NAME ? added?.name : added?.model_name, entered);
+  });
+}
+
+test('a host model named as long as allowed, counted in characters, keeps the whole name', async () => {
+  const read = { ...settings([]), host_models: [HOST] };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '2' })),
+  );
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_host'));
+  const name = '本'.repeat(99) + '𝕏';
+  await fill(NAME, `${name}多`);
+  await click(dialogButton('settings.models.add'));
+  assert.equal(saved(sends[0]).body.providers[0]?.name, name);
+});
+
+test('an edit of the second cloud model changes that one only; the first goes back as read, without a key', async () => {
+  const first = entry({ name: '一', base_url: 'https://one.example/v1', input_price: 1, output_price: 2 });
+  const second = entry({ name: '二', base_url: 'https://two.example/v1', input_price: 3, output_price: 4 });
+  const read = settings([first, second], { revision: '6' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '7' })),
+  );
+  const container = await open();
+  await click(editButton(container, 1));
+  assert.equal(fieldOf(NAME)?.control?.value, '二');
+  await fill(URL_, 'https://three.example/v1');
+  await fill(KEY, 'sk-two');
+  await fill(INPUT, '5.5');
+  await fill(OUTPUT, '6');
+  await click(dialogButton('common.save'));
+  const [one, two] = sent(read).providers;
+  assert.deepEqual(saved(sends[0]).body.providers, [
+    one,
+    { ...two, base_url: 'https://three.example/v1', input_price: 5.5, output_price: 6, api_key: 'sk-two' },
+  ]);
+  assert.ok(!('api_key' in (saved(sends[0]).body.providers[0] ?? {})));
 });
