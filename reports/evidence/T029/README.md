@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`。
 
 ## 第 1 片做了什么
 
@@ -130,6 +130,14 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 结算（`egress._finish`）：探测的运行在设置行之后、写 `ai_runs` 之前取任务行 `FOR NO KEY UPDATE`，所以等正在写出的最后一跳。
 - `outbound.post_json` 新增可选参数 `ready`：在最后一次判定的锁里、核对完请求头与期限之后、开始写出之前调用，它抛出的拒绝与 `sending` 的一样，什么都没写出。
 
+## 第 4 片第 3 子片第 2 部分前一半做了什么
+
+探测任务在任务行锁下按它的运行收尾：worker 的失败写回与租约回收器（ADR-036 第 6 条“任务的终态由当前持有租约的 worker 或回收器按上面的规则决定”“回收器同样等待”）。审核记录 `reports/evidence/T029/review-4c2a.md`：5 轮后按收敛检查停审（高、中级 3、2、1、1、1），收口复核 1 个中级，修复后第 1 次复核通过。
+
+- `jobs`：任务类型可以声明 `ends`，返回 `Verdict`（`succeeded`；`failed` 带错误码，可带 `under_way`；`waiting`）。失败写回（`fail`）先锁任务行，在同一个事务里问它：成功就让任务成功；失败让可重试的失败不再重试、以运行的错误码失败（最后一次尝试也一样）；不可重试的失败保留处理器自己的错误码。回收器只对最后一次租约过期的任务问它，先 `SKIP LOCKED` 锁住仍是同一租约、已过期的任务行（别处持有就留到下一轮，完全不等）：成功、失败带码照办；`waiting` 或带 `under_way` 的失败留到下一轮；没有结论是 `lease_expired`。一个类型不能同时有 `when_failed` 与 `ends`。
+- `ai_probe` 的 `ends`（`probe._ends`）用出口的 `PROBE_RUNS` 读运行：有 `ok` 就成功；有 `failed` 就失败（第一条失败运行的错误码），另有调用时限加宽限期以内的在途运行时带 `under_way`，回收器等它；只有在途运行是 `waiting`。
+- 结算一条探测运行先锁任务行（4c-1），所以处理器最后一次读运行之后才结算的运行，写回看得到：4b-2 写明的那个窗口关上了。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -148,8 +156,9 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
 - ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
-- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已在本分支完成，见上一节。剩下：4c-2，任务的写回在任务行锁下按运行收尾，关上 4b-2 写明的窗口（处理器最后一次重读运行之后、写回之前才结算的运行看不到）；租约回收对 `ai_probe` 按运行收尾、宽限期内等待；`capabilities.probe` 写回。4c-3，`AIProvider.healthy`、`last_checked_at`，setAISettings 对替身条目的 422，`status_url` 的整体验收。4c-2 之前，最后一次领取留给回收器的探测（等待到上限、抛出异常、两次写回都失败）由现有回收器记为 `lease_expired`。
+- 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）已在本分支完成，见上一节；后一半 4c-2b 是 `capabilities.probe` 写回（是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）。4c-3，`AIProvider.healthy`、`last_checked_at`，setAISettings 对替身条目的 422，`status_url` 的整体验收。
+- 持有租约的 worker 写回失败时，同一任务一条运行已 `failed`、另一条仍在途，任务按“已有 `failed` 就记为失败”收尾，不等在途那条；回收器遇到同样的组合则等到宽限期满（ADR-036 第 6 条“回收器同样等待”）。处理器在预留与最后一跳看到 `failed` 也立刻失败（4b-2、4c-1），与写回一致（4c-2a 第 3 轮 R3-01 的取舍）。
 - T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见，4c 做）。
 - 部署模板里 worker 只连 internal 网络并配置了 `TECHVAULT_EGRESS_PROXY`，模型传输却直接连目标地址：发布前核对生产拓扑中 remote 探测的出站路径（4b-2 第 1 轮的跟进意见）。
-- 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径；4c-1 第 3、4、5 轮的跟进意见同此。4c-1 只改了补做检查的那条路径：角色不安全时不再写，原样抛出）。随 4c-2 处理。
+- 出口最后一跳抛出 `RuntimeRoleError` 之后，`_finish` 若又抛普通数据库异常，处理器收到的是后一个，worker 可能漏设致命标志；可在 `_finish` 失败时保留原始的 `RuntimeRoleError`（4b-2 收口复核的跟进意见，范围外的既有路径；4c-1 第 3、4、5 轮的跟进意见同此。4c-1 只改了补做检查的那条路径：角色不安全时不再写，原样抛出）。随 4c-2b 处理。
 - 探测尝试的租约与调用期限在写出之前都已到时，运行可能记成 `timed_out` 而不是 `lease_lost`（`_by_deadline` 的调用线程、正式适配器的 `deadline.passed()`、替身的期限核对，有的排在 `ready()` 之前或会盖住它）。后果只有运行里的错误码不同：两者都是 `none`、什么都没写出、结算 0，不影响之后任何尝试的判定；处理器对 `timed_out` 返回 `Retry`，但 `jobs` 的写回按数据库时间核对租约，租约在数据库上已过期就写不进去，任务不变，与 `Drop` 一样（4c-1 收口复核之后第 1 次复核 R1C-01，已知边界）。
