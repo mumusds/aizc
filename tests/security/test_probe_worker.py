@@ -1126,12 +1126,13 @@ BLOCKED_BY = "SELECT count(*) FROM pg_stat_activity WHERE pid = %s AND %s = ANY(
 
 def settling_first(
     engine: Engine, live_db: LiveDatabase, monkeypatch: pytest.MonkeyPatch, run: uuid.UUID, state: str,
-    result: dict[str, Any],
+    result: dict[str, Any], also: tuple[str, tuple[Any, ...]] | None = None,
 ) -> list[bool]:  # fmt: skip
     """As the worker writes the attempt back (jobs.fail), another transaction settles `run` as a settlement does: the
-    job's row locked first, then the run. It commits once the write-back's own session (the one that takes the job's
-    row lock in the write-back's thread, not the heartbeat's) waits for that row, or after 10 seconds. Returns a list
-    that holds, once it committed, whether the write-back was seen waiting (R1-02, 4c-2a)."""
+    job's row locked first, then the run, checked at the database's time when it ended ok or failed; then `also`, if
+    given. It commits once the write-back's own session (the one that takes the job's row lock in the write-back's
+    thread, not the heartbeat's) waits for that row, or after 10 seconds. Returns a list that holds, once it committed,
+    whether the write-back was seen waiting (R1-02, 4c-2a)."""
     failing, seen = jobs.fail, []
 
     def fail(*args: Any, **kwargs: Any) -> Any:
@@ -1147,7 +1148,13 @@ def settling_first(
             holder.execute(
                 "SELECT 1 FROM jobs j JOIN ai_runs r ON r.job_id = j.id WHERE r.id = %s FOR NO KEY UPDATE OF j", (run,)
             )
-            holder.execute("UPDATE ai_runs SET state = %s, result = %s WHERE id = %s", (state, json.dumps(result), run))
+            holder.execute(
+                "UPDATE ai_runs SET state = %s, result = %s::jsonb || CASE WHEN %s"
+                " THEN jsonb_build_object('checked_at', clock_timestamp()) ELSE '{}'::jsonb END WHERE id = %s",
+                (state, json.dumps(result), result.get("probe_outcome") in ("ok", "failed"), run),
+            )
+            if also is not None:
+                holder.execute(*also)
 
             def commit_once_waited() -> None:
                 waited, deadline = False, time.monotonic() + 10
@@ -1219,17 +1226,34 @@ def test_a_run_settled_as_a_failure_is_written_back_ends_it_succeeded_only_if_ok
     """The attempt ends the job failed, no retry (`provider_changed`: the entry given another model since the probe was
     confirmed) while an earlier attempt's run, in flight, settles as the failure is written back. A run that ended ok,
     a probe of the version confirmed, ends the job succeeded (ADR-036 point 6: an ok decides the job); one that ended
-    failed leaves the failure's own code."""
+    failed leaves the failure's own code. R1-03 (4c-2b): the entry is given its model back as the run settles, so it is
+    the version confirmed again when the end is written: the ok is written to it, while a job that ended
+    `provider_changed` leaves the entry's health as it was, though its run failed."""
     account, provider = entry()
+    version = confirmed(live_db, provider)
+    earlier = {"healthy": True, "checked_at": "2026-01-01T00:00:00+00:00", "job_id": str(uuid.uuid4()),
+               "run_id": str(uuid.uuid4()), "version": version}  # fmt: skip
+    with live_db.admin() as su:
+        named = su.execute("SELECT model_name FROM provider_configs WHERE id = %s", (provider,)).fetchone()
+        su.execute("UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb)"
+                   " WHERE id = %s", (json.dumps(earlier), provider))  # fmt: skip
+    assert named is not None and named[0] != "other"
     job_id = queued(engine, live_db, account, provider)
     earlier_one = in_flight(live_db, account, provider, of_job(job_id))
     with live_db.admin() as su:
         su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
-    waited = settling_first(engine, live_db, monkeypatch, earlier_one, *settled)
+    back = ("UPDATE provider_configs SET model_name = %s WHERE id = %s", (named[0], provider))
+    waited = settling_first(engine, live_db, monkeypatch, earlier_one, *settled, also=back)
     fake = Fake()
     run_once(engine, live_config, account, fake)
     assert waited == [True] and fake.calls == []
     assert job_row(live_db, job_id) == ended
+    assert confirmed(live_db, provider) == version
+    if ended[0] == "succeeded":
+        expected = as_recorded(live_db, True, checked(live_db, earlier_one), job_id, earlier_one, version)
+    else:
+        expected = earlier
+    assert probe_record(live_db, provider) == expected
 
 
 def last_claim(engine: Engine, live_db: LiveDatabase, account: Account, job_id: uuid.UUID) -> jobs.Claimed:
@@ -1508,12 +1532,16 @@ def test_a_result_of_the_version_confirmed_is_not_written_to_an_entry_changed_si
 
 
 SMALLEST, LARGEST = "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"
-# The result there: its time, seconds from when the deciding run was checked (or a text that is no time), and its run
-# (the deciding run's own id, or another), or no result at all.
-THERE = {
-    "older": (-1, "same"), "later": (1, "same"), "same time smaller run": (0, SMALLEST),
-    "same time larger run": (0, LARGEST), "the same": (0, "same"), "bad time": ("not a time", "same"),
-    "bad run": (0, "not an id"),
+# The result there: its time, seconds from when the deciding run was checked (or a text that is no fixed time), its run
+# (the deciding run's own id, or another), and fields changed from a whole result (None: left out); or no result.
+THERE: dict[str, tuple[int | str, str, dict[str, Any]]] = {
+    "older": (-1, "same", {}), "later": (1, "same", {}), "same time smaller run": (0, SMALLEST, {}),
+    "same time larger run": (0, LARGEST, {}), "the same": (0, "same", {}), "bad time": ("not a time", "same", {}),
+    "bad run": (0, "not an id", {}), "now": ("now", "same", {}), "infinity": ("infinity", "same", {}),
+    "no offset": ("2999-01-01T00:00:00", "same", {}), "the same, no healthy": (0, "same", {"healthy": None}),
+    "later, healthy no boolean": (1, "same", {"healthy": "yes"}), "later, bad job": (1, "same", {"job_id": "x"}),
+    "later, no job": (1, "same", {"job_id": None}), "later, bad version": (1, "same", {"version": "x"}),
+    "later, no version": (1, "same", {"version": None}),
 }  # fmt: skip
 
 
@@ -1527,6 +1555,15 @@ THERE = {
         ("the same", False),
         ("bad time", True),
         ("bad run", True),
+        ("now", True),
+        ("infinity", True),
+        ("no offset", True),
+        ("the same, no healthy", True),
+        ("later, healthy no boolean", True),
+        ("later, bad job", True),
+        ("later, no job", True),
+        ("later, bad version", True),
+        ("later, no version", True),
         ("not a result", True),
     ],
 )
@@ -1534,7 +1571,8 @@ def test_only_an_older_result_on_the_entry_is_overwritten(
     there: str, written: bool, engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
 ) -> None:
     """A reaper ending an old job does not overwrite a later probe's result: the result there is kept if it was checked
-    later, or at the same time by a run whose id is not smaller. One that is not a result as written counts as older."""
+    later, or at the same time by a run whose id is not smaller. One that is not a result as written counts as older:
+    one of its fields left out or not of its kind (R1-01), or a time that is no fixed instant (R1-02)."""
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1545,13 +1583,18 @@ def test_only_an_older_result_on_the_entry_is_overwritten(
     with live_db.admin() as su:
         stored: Any = "not a result"
         if there in THERE:
-            shift, of_run = THERE[there]
+            shift, of_run, changed = THERE[there]
             at: Any = shift
             if isinstance(shift, int):
                 found = su.execute("SELECT to_jsonb(%s::timestamptz + make_interval(secs => %s))", (checked_at, shift))
                 at = found.fetchone()[0]  # type: ignore[index]
             stored = {"healthy": False, "checked_at": at, "job_id": str(uuid.uuid4()),
                       "run_id": str(run) if of_run == "same" else of_run, "version": version}  # fmt: skip
+            for key, value in changed.items():
+                if value is None:
+                    del stored[key]
+                else:
+                    stored[key] = value
         su.execute("UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb)"
                    " WHERE id = %s", (json.dumps(stored), provider))  # fmt: skip
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
@@ -1682,24 +1725,29 @@ SETTLED = {
 @pytest.mark.parametrize(
     ("runs", "decided", "ended"),
     [
-        # each run, made in this order: whose it is, how it ended, and when it was settled (1 first; None: as one
-        # written around the egress, with a time that is no time)
+        # each run, made in this order: whose it is, how it ended, and when it was settled (1 first; a text: as one
+        # written around the egress, with that time, which is no fixed instant)
         ([("this", "ok", 2), ("this", "ok", 1)], 0, ("succeeded", 3, None)),
         ([("this", "failed", 1), ("this", "ok", 2)], 1, ("succeeded", 3, None)),
         ([("this", "failed", 2), ("this", "failed", 1)], 0, ("failed", 3, "bad_reply")),
         ([("another job", "ok", 1), ("this", "ok", 2)], 1, ("succeeded", 3, None)),
-        ([("this", "ok", None), ("this", "ok", 1)], 1, ("succeeded", 3, None)),
+        ([("this", "ok", "not a time"), ("this", "ok", 1)], 1, ("succeeded", 3, None)),
+        ([("this", "ok", "now"), ("this", "ok", 1)], 1, ("succeeded", 3, None)),
+        ([("this", "failed", "infinity"), ("this", "failed", 1)], 1, ("failed", 3, "bad_reply")),
+        ([("this", "ok", "2000-01-01T00:00:00"), ("this", "ok", 1)], 1, ("succeeded", 3, None)),
     ],
     ids=["two ok, the first settled last", "failed, then ok", "two failed, the first settled last",
-         "another job's ok first", "a time that is no time first"],
+         "another job's ok first", "a time that is no time first", "now first", "infinity first",
+         "a time with no offset first"],
 )  # fmt: skip
 def test_the_result_written_is_that_of_the_run_that_decided_the_job(
-    runs: list[tuple[str, str, int | None]], decided: int, ended: tuple[str, int, str | None], engine: Engine,
+    runs: list[tuple[str, str, int | str]], decided: int, ended: tuple[str, int, str | None], engine: Engine,
     live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
 ) -> None:  # fmt: skip
     """Of the job's runs that ended as the job did, the first made decides it (as the first failed one gives the job
     its error code): its id and the time it was checked are written, in whatever order the runs were settled, whatever
-    ended otherwise before it, whatever another job's run says, passing over a run whose time is no time."""
+    ended otherwise before it, whatever another job's run says, passing over a run whose time is no fixed instant
+    (R1-02: `now`, `infinity` or one with no offset, which PostgreSQL takes as a timestamptz)."""
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1711,11 +1759,11 @@ def test_the_result_written_is_that_of_the_run_that_decided_the_job(
         for index, (whose, _, _) in enumerate(runs)
     ]  # fmt: skip
     for run, (_, how, settled) in zip(made, runs, strict=True):
-        if settled is None:
+        if isinstance(settled, str):
             state, result = SETTLED[how]
-            ends(live_db, run, state, {**result, "checked_at": "not a time"})
+            ends(live_db, run, state, {**result, "checked_at": settled})
     for _, run, how in sorted((settled, run, how) for run, (_, how, settled) in zip(made, runs, strict=True)
-                              if settled is not None):  # fmt: skip
+                              if isinstance(settled, int)):  # fmt: skip
         settled_now(live_db, run, *SETTLED[how])
     with live_db.admin() as su:
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
@@ -1732,8 +1780,17 @@ def test_the_reaper_waits_for_a_held_entry_no_longer_than_for_any_row(
 ) -> None:  # fmt: skip
     """The reaper waits for a row at most REAP_LOCK_TIMEOUT (200 ms), its job's entry's too: a save holding the entry's
     row leaves the job to the next round at once, not after the write-back's own longer wait (RECORD_LOCK_WAIT, made 5
-    seconds here). Once the row is let go, the next round ends the job and writes its result."""
+    seconds here), as the lock_timeout in force as the entry's row is taken says (R1-03). Once the row is let go, the
+    next round ends the job and writes its result."""
     monkeypatch.setattr(probe, "RECORD_LOCK_WAIT", 5.0)
+    executing, waits = jobs.Writes.execute, []
+
+    def execute(self: jobs.Writes, statement: Any, parameters: Any = None) -> Any:
+        if getattr(statement, "text", None) == probe.ENTRY_FOR_RECORD:
+            waits.append(executing(self, text("SELECT current_setting('lock_timeout')")).scalar_one())
+        return executing(self, statement, parameters)
+
+    monkeypatch.setattr(jobs.Writes, "execute", execute)
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1749,9 +1806,9 @@ def test_the_reaper_waits_for_a_held_entry_no_longer_than_for_any_row(
             took = time.monotonic() - started
         finally:
             holder.execute("ROLLBACK")
-    assert job_id not in reaped and took < 2.5
+    assert job_id not in reaped and took < 2.5 and waits == ["200ms"]
     assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
-    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_id in jobs.reap(engine, account.workspace_id) and waits == ["200ms", "200ms"]
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
     assert probe_record(live_db, provider) == as_recorded(live_db, True, checked(live_db, run), job_id, run, version)
 

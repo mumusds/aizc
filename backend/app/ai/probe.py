@@ -78,14 +78,36 @@ def _ends(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mappin
     return jobs.Verdict("waiting") if runs.in_flight else None
 
 
+# A time as the database writes one into JSON (to_jsonb of a timestamptz, as settling a run and RECORD write it): a
+# date, a time and its offset, one fixed, finite instant. PostgreSQL takes `now`, `today`, `infinity` and the like as
+# a timestamptz too; none of them is when a result was checked (R1-02).
+WRITTEN_TIME = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}(:[0-9]{2}){0,2})$"
+
+
+def _time_in(obj: str, key: str) -> str:
+    """SQL: whether the JSON object `obj` holds at `key` a time as WRITTEN_TIME says."""
+    found = f"{obj}->>'{key}'"
+    return (f"jsonb_typeof({obj}->'{key}') = 'string' AND {found} ~ '{WRITTEN_TIME}'"
+            f" AND pg_input_is_valid({found}, 'timestamptz')")  # fmt: skip
+
+
+def _uuid_in(obj: str, key: str) -> str:
+    """SQL: whether the JSON object `obj` holds a uuid at `key`."""
+    return f"jsonb_typeof({obj}->'{key}') = 'string' AND pg_input_is_valid({obj}->>'{key}', 'uuid')"
+
+
 # The run that decided a probe job's end (ADR-036 point 6, write-back): of its runs that ended ok (it succeeded) or
 # failed (it failed), the first, as PROBE_RUNS takes the error of the first failed one, with when it was checked: the
 # database's time its result was settled, recorded in the run (`checked_at`), whoever ends the job.
-DECIDED = """SELECT id, (result->>'checked_at')::timestamptz AS checked_at FROM ai_runs
-             WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
-               AND jsonb_typeof(result->'checked_at') = 'string'
-               AND pg_input_is_valid(result->>'checked_at', 'timestamptz')
-             ORDER BY created_at, id LIMIT 1"""
+DECIDED = f"""SELECT id, (result->>'checked_at')::timestamptz AS checked_at FROM ai_runs
+              WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
+                AND {_time_in("result", "checked_at")}
+              ORDER BY created_at, id LIMIT 1"""  # noqa: S608
+# How a probe job ended, read in the transaction that ends it: one that ended `provider_changed` leaves its entry's
+# health as it was (ADR-036 point 6), though a run of the version confirmed failed before the entry was changed (and
+# the entry was changed back since, R1-03).
+ENDED_AS = "SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"
+KEEPS_HEALTH = frozenset({"provider_changed"})
 # How long writing a result waits for its entry's row, held by a save of the entry or by a last hop writing another
 # probe's request (at most its call's time limit): past it, the job's end is not written now (the worker writes its
 # outcome back once more, then leaves it to its lease and the reaper, which writes it once the row is free). A shorter
@@ -100,34 +122,43 @@ RECORD_LOCK_TIMEOUT = """SELECT set_config('lock_timeout', CASE
 ENTRY_FOR_RECORD = f"""SELECT location, role, provider_type, base_url AS stored_base_url, model_name, connector_id,
                               {fingerprint.stored()}
                        FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR NO KEY UPDATE"""  # noqa: S608
+# Whether the entry's capabilities hold a result as RECORD writes one: all five of its fields, each of its kind (R1-01).
+_PROBE = "capabilities->'probe'"
+WRITTEN_RESULT = " AND ".join([
+    "jsonb_typeof(capabilities) = 'object'", f"jsonb_typeof({_PROBE}) = 'object'",
+    f"jsonb_typeof({_PROBE}->'healthy') = 'boolean'", _time_in(_PROBE, "checked_at"), _uuid_in(_PROBE, "job_id"),
+    _uuid_in(_PROBE, "run_id"), f"jsonb_typeof({_PROBE}->'version') = 'string'",
+    f"{_PROBE}->>'version' ~ '^[0-9a-f]{{64}}$'",
+])  # fmt: skip
 # The probe's result in the entry's capabilities, unless the one there was checked later (or at the same time, by a run
 # whose id is not smaller): a reaper ending an old job does not overwrite a later probe's result. One there that is not
 # a result as written here counts as older.
-RECORD = """UPDATE provider_configs
-    SET capabilities = jsonb_set(CASE WHEN jsonb_typeof(capabilities) = 'object' THEN capabilities ELSE '{}' END,
-                                 '{probe}', jsonb_build_object('healthy', CAST(:healthy AS boolean),
-                                                               'checked_at', CAST(:checked_at AS timestamptz),
-                                                               'job_id', CAST(:job AS uuid),
-                                                               'run_id', CAST(:run AS uuid),
-                                                               'version', CAST(:version AS text)))
+RECORD = f"""UPDATE provider_configs
+    SET capabilities = jsonb_set(CASE WHEN jsonb_typeof(capabilities) = 'object' THEN capabilities ELSE '{{}}' END,
+                                 '{{probe}}', jsonb_build_object('healthy', CAST(:healthy AS boolean),
+                                                                 'checked_at', CAST(:checked_at AS timestamptz),
+                                                                 'job_id', CAST(:job AS uuid),
+                                                                 'run_id', CAST(:run AS uuid),
+                                                                 'version', CAST(:version AS text)))
     WHERE workspace_id = :ws AND id = :id
-      AND CASE WHEN jsonb_typeof(capabilities) = 'object' AND jsonb_typeof(capabilities->'probe') = 'object'
-                    AND jsonb_typeof(capabilities->'probe'->'checked_at') = 'string'
-                    AND jsonb_typeof(capabilities->'probe'->'run_id') = 'string'
-                    AND pg_input_is_valid(capabilities->'probe'->>'checked_at', 'timestamptz')
-                    AND pg_input_is_valid(capabilities->'probe'->>'run_id', 'uuid')
-               THEN ((capabilities->'probe'->>'checked_at')::timestamptz, (capabilities->'probe'->>'run_id')::uuid)
+      AND CASE WHEN {WRITTEN_RESULT}
+               THEN (({_PROBE}->>'checked_at')::timestamptz, ({_PROBE}->>'run_id')::uuid)
                     < (CAST(:checked_at AS timestamptz), CAST(:run AS uuid))
-               ELSE true END"""
+               ELSE true END"""  # noqa: S608
 
 
 def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any], end: str) -> None:
     """How a probe job ended, written to its entry's capabilities (`probe`: whether it is healthy, when it was checked,
     the job's and the deciding run's ids, and the version probed; ADR-036 point 6, write-back): by the run that decided
     it (DECIDED), only while the entry is still the version the probe was confirmed for, and only over an older result
-    (RECORD). A job that ended on no result of the entry (`lease_expired`, `provider_changed`, `max_cost_exhausted`
-    and the like) leaves the entry's health as it was. The entry's row is waited for (a save of it is ordered with the
-    result), up to RECORD_LOCK_WAIT: past it, the end of the job is rolled back and written later."""
+    (RECORD). A job that ended on no result of the entry (`lease_expired`, `max_cost_exhausted` and the like) leaves
+    the entry's health as it was, and so does one that ended `provider_changed`, whatever its runs say (ENDED_AS). The
+    entry's row is waited for (a save of it is ordered with the result), up to RECORD_LOCK_WAIT: past it, the end of
+    the job is rolled back and written later."""
+    if end != "succeeded":
+        ended_as = writes.execute(text(ENDED_AS), {"ws": workspace_id, "job": job_id}).scalar_one()
+        if ended_as in KEEPS_HEALTH:
+            return
     outcome = "ok" if end == "succeeded" else "failed"
     decided = writes.execute(text(DECIDED), {"ws": workspace_id, "job": job_id, "outcome": outcome}).one_or_none()
     if decided is None:
