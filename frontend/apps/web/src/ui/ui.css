@@ -687,6 +687,18 @@ body:has(.statusbar) {
     height: var(--s-7);
   }
 }
+/* Forced colours paint the track and the thumb with one system colour: lines draw both instead, and where the thumb
+   sits says whether the switch is on. */
+@media (forced-colors: active) {
+  .switch,
+  .switch::after {
+    border: 1px solid;
+  }
+  .switch::after {
+    top: 1px;
+    left: 1px;
+  }
+}
 .pill {
   display: inline-flex;
   align-items: center;

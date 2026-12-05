@@ -1425,3 +1425,16 @@ test('a section closed while the yes to its save is still coming keeps the save 
   assert.equal(pendingSave()?.revision, '2', 'kept as not known, for the next opening to judge');
   assert.deepEqual(notices(), []);
 });
+
+test('a yes other than 200 to asking who is signed in is no session: it is asked again later', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const { asked, container, asking } = await droppedForAnother({ 2: () => json(202, {}) });
+  assert.equal(asking.count, 2);
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});

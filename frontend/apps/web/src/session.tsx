@@ -134,7 +134,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         // Taken on already (another check, a sign-in or a sign-out), or no longer wanted: not asked.
         if (epoch.current !== from || signal?.aborted) return;
         try {
-          const user = await api<User>('GET', '/auth/me', undefined, signal ? AbortSignal.any([limit, signal]) : limit);
+          const user = await api<User>(
+            'GET',
+            '/auth/me',
+            undefined,
+            signal ? AbortSignal.any([limit, signal]) : limit,
+            {},
+            200, // currentUser's one yes: any other is not a session
+          );
           if (epoch.current === from && !signal?.aborted) start(user);
         } catch (failure) {
           // Given up meanwhile, even with a 401 whose body was still coming: nothing is done, and whoever gave it up
