@@ -112,6 +112,10 @@ export const pendingSave = () => unsure;
 export const keepSave = (save: Unsure | null) => {
   unsure = save;
 };
+/** Drops the save kept unless it is this user's in this workspace: it is theirs only (ADR-042 point 7). */
+export const keepOnlyFor = (user: string, workspace: string) => {
+  if (unsure && (unsure.user !== user || unsure.workspace !== workspace)) unsure = null;
+};
 
 /**
  * The page's session (its `since`) that a kept save's check found is no longer the browser's: another tab signed in

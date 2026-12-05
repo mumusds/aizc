@@ -1320,3 +1320,101 @@ test('a reading answered with a yes other than 200 shows nothing and says the se
   assert.ok(container.querySelector('table') === null);
   assert.deepEqual(notices(), [zh['auth.unavailable']]);
 });
+
+test('a save kept for u1 is dropped as u2 signs in, though the home page opens; u1 signed in again only reads', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '3' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => json(401, { error: { code: 'not_authenticated' } }),
+    () => json(200, { ...ME, id: 'u2', csrf_token: 't2' }), // signing in as u2 on this page
+    () => json(200, {}), // the home page's preferences
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(pendingSave()?.revision, '3', 'kept');
+  const [name, secret] = [...container.querySelectorAll('input')];
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set;
+  await act(async () => {
+    for (const [input, value] of [
+      [name, 'other'],
+      [secret, 'p'],
+    ] as const) {
+      set?.call(input, value);
+      input?.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    }
+  });
+  await click(container.querySelector<HTMLButtonElement>('button[type="submit"]') ?? undefined);
+  await flush();
+  assert.equal(dom.window.location.pathname, '/');
+  assert.deepEqual(asked.slice(4), ['POST /api/v1/auth/login', 'GET /api/v1/settings/preferences']);
+  assert.ok(pendingSave() === null, 'dropped as u2 signed in');
+  // u1 signs in again later and opens the models section: their settings are read, nothing is sent.
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+  const again = server(() => json(200, read));
+  await open();
+  await flush();
+  assert.deepEqual(again, [GET]);
+});
+
+test('a 401 to the asking whose body is still coming as the page is left ends no session; back, it asks again', async () => {
+  const { asked, container, asking } = await droppedForAnother({
+    2: (init) =>
+      new Response(
+        new ReadableStream({
+          start: (stream) =>
+            init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  assert.equal(asking.count, 2);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/settings/models', 'no session ended');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test('closing the section gives its asking up at once: a sign-out from another section does not wait for it', async () => {
+  let given = false;
+  const { asked, container, asking } = await droppedForAnother({
+    2: (init) =>
+      new Promise<Response>((_answer, fail) =>
+        init?.signal?.addEventListener('abort', () => {
+          given = true;
+          fail(new DOMException('given up', 'AbortError'));
+        }),
+      ),
+  });
+  assert.deepEqual([asking.count, given], [2, false]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await flush();
+  assert.equal(given, true, 'given up as the section closed');
+  const signOut = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+    (each) => each.textContent === zh['settings.account.sign_out'],
+  );
+  globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+  await click(signOut);
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login', 'signed out without waiting');
+  assert.deepEqual(asked, [GET, PUT, GET]);
+});
+
+test('a section closed while the yes to its save is still coming keeps the save as not known, and says nothing', async () => {
+  const one = entry({ name: '甲' });
+  const asked = server(() => json(200, settings([one], { revision: '2' })), hangingBody);
+  const container = await open();
+  await click(switches(container)[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await flush();
+  assert.deepEqual(asked, [GET, PUT]);
+  assert.equal(pendingSave()?.revision, '2', 'kept as not known, for the next opening to judge');
+  assert.deepEqual(notices(), []);
+});

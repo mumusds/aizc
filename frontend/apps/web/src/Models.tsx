@@ -6,6 +6,7 @@ import type { MessageKey } from './i18n.ts';
 import {
   type AISettings,
   type Done,
+  keepOnlyFor,
   keepSave,
   markOutdated,
   outdatedSession,
@@ -144,14 +145,14 @@ export function Models() {
   /**
    * Signed in as someone else since a save was kept: the page takes that session, and Root opens the section again for
    * it. Until the server says who that is, nothing is shown, and it is asked again as a reading is: one asking at a
-   * time, given up when the page is left (it holds the sign-ins back while it asks).
+   * time, given up when the page is left or the section closed (it holds the sign-ins back while it asks).
    */
   const takeOver = (first = true) => {
     if (asking.current) return; // the one asking goes on when it has its answer
     asking.current = true;
     const from = epoch();
     const leaving = left.current.signal;
-    void recheck(from, leaving).then(() => {
+    void recheck(from, AbortSignal.any([leaving, opened.current.signal])).then(() => {
       asking.current = false;
       if (closed() || epoch() !== from) return; // taken, or the section closed or the page left
       // Given up as the page was left, and it is back: asked again now.
@@ -311,9 +312,8 @@ export function Models() {
     const opening = new AbortController();
     opened.current = opening;
     away.current = false;
-    const kept = pendingSave();
     // A save kept for another user or another workspace is dropped: not sent, not mentioned.
-    if (kept && (kept.user !== me?.user || kept.workspace !== me?.workspace)) keepSave(null);
+    if (me) keepOnlyFor(me.user, me.workspace);
     const start = () => {
       if (since !== null && outdatedSession() === since) takeOver();
       else if (pendingSave()) {

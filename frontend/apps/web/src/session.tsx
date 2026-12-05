@@ -135,9 +135,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (epoch.current !== from || signal?.aborted) return;
         try {
           const user = await api<User>('GET', '/auth/me', undefined, signal ? AbortSignal.any([limit, signal]) : limit);
-          if (epoch.current === from) start(user);
+          if (epoch.current === from && !signal?.aborted) start(user);
         } catch (failure) {
-          if (epoch.current !== from || !(failure instanceof ApiFailure && failure.status === 401)) return;
+          // Given up meanwhile, even with a 401 whose body was still coming: nothing is done, and whoever gave it up
+          // asks again when it wants to.
+          if (epoch.current !== from || signal?.aborted) return;
+          if (!(failure instanceof ApiFailure && failure.status === 401)) return;
           epoch.current += 1;
           rememberCsrfToken('');
           setSession({ state: 'out', ended: true });
