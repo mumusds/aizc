@@ -650,7 +650,8 @@ body:has(.statusbar) {
   padding: 0;
   border: 0;
   border-radius: var(--r-panel);
-  background: var(--line-strong);
+  /* Not the prototype's --line-strong: off, the track stands 3:1 from its thumb and the panel (WCAG 1.4.11). */
+  background: var(--text-3);
   vertical-align: middle;
   cursor: pointer;
 }
@@ -667,7 +668,6 @@ body:has(.statusbar) {
 }
 .switch.is-on {
   background: var(--accent);
-  color: var(--accent-contrast); /* no text, but what would sit on the accent (as the primary button) */
 }
 .switch.is-on::after {
   transform: translateX(16px);
@@ -675,6 +675,17 @@ body:has(.statusbar) {
 .switch:disabled {
   cursor: not-allowed;
   opacity: 0.6;
+}
+/* docs/14 §6: on touch screens a switch takes touches a touch target wide and high, centred on its track. */
+@media (any-pointer: coarse) {
+  .switch::before {
+    content: '';
+    position: absolute;
+    top: calc((20px - var(--s-7)) / 2);
+    left: calc((36px - var(--s-7)) / 2);
+    width: var(--s-7);
+    height: var(--s-7);
+  }
 }
 .pill {
   display: inline-flex;

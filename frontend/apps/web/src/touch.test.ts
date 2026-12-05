@@ -72,3 +72,19 @@ test('on touch screens each scope in the token dialog is a touch target high: it
   const value = new RegExp(`--${rule[1]}:\\s*(\\d+)px`).exec(tokens);
   assert.ok(Number(value?.[1]) >= 44, `--${rule[1]} is ${value?.[1]}px`);
 });
+
+test('on touch screens a switch takes touches a touch target wide and high, centred on its track', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const size = (name: string) => Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(tokens)?.[1] ?? 0);
+  const track = /\.switch \{[^}]*position: relative;[^}]*width: (\d+)px;\s*height: (\d+)px;/.exec(ui);
+  assert.ok(track, 'the switch is not a positioned track of a fixed size');
+  const area =
+    /@media \(any-pointer: coarse\) \{\s*\.switch::before \{\s*content: '';\s*position: absolute;\s*top: calc\(\((\d+)px - var\(--([\w-]+)\)\) \/ 2\);\s*left: calc\(\((\d+)px - var\(--([\w-]+)\)\) \/ 2\);\s*width: var\(--([\w-]+)\);\s*height: var\(--([\w-]+)\);/.exec(
+      ui,
+    );
+  assert.ok(area, 'no touch area for the switch');
+  const [, high, top, wide, left, width, height] = area;
+  assert.deepEqual([wide, high], [track[1], track[2]], 'centred on the track as it is drawn');
+  for (const name of [top, left, width, height]) assert.ok(size(name ?? '') >= 44, `--${name}`);
+  assert.deepEqual(new Set([top, left, width, height]), new Set([width]), 'one size, both ways');
+});
