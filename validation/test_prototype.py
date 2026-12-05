@@ -682,6 +682,11 @@ def test_retired_models_are_switched_off_together(app):
     reload_with(app, pg, "s.providers.find((p) => p.id === 'p5').enabled = true; s.providers.find((p) => p.id === 'p6').enabled = true;")
     pg.locator('[data-act="prov.del"][data-id="p6"]').click()
     assert all(p['id'] != 'p6' for p in app.web()['providers']) and entry(app, 'p5')['enabled'] is False
+    # 槽位离开撤下的条目以后，它就不再是选项（服务端不接受新指向撤下的条目）。
+    assert '旧的本机生成' in pg.locator('select[data-k="private"]').inner_text()
+    pg.select_option('select[data-k="private"]', '')
+    assert app.web()['routing']['private'] is None
+    assert '旧的本机生成' not in pg.locator('select[data-k="private"]').inner_text()
 
 
 def test_a_host_model_is_matched_on_its_address_adapter_role_and_name(app):
@@ -730,40 +735,61 @@ def test_a_save_after_another_page_saved_is_not_made(app):
 
 
 def test_a_probe_is_sent_once_and_judged_on_the_version_confirmed(app):
-    """ADR-042：没有收到回应时确认框留着、金额锁定，恢复后原样重发，只入队一次；确认之前条目变了，提示重新确认；
-    测试中条目变了，结果作废、状态不变；预算用完时没测完，状态不变。"""
+    """ADR-042：没有收到回应时确认框留着、金额锁定，测试在后台完成了也不关掉它；恢复后原样重发，先按键取回原来的
+    那一个，即使条目已经改了；确认之前条目变了（另一个页面换了密钥），提示重新确认并用新的条目重开；测试中条目变了，
+    结果作废、状态不变；预算不够这一次的上限，或今天有费用无上限的调用，没测完、状态不变。"""
     pg = app.open('web', '/settings/models')
     pg.click('[data-act="prov.test"][data-id="p3"]')
     pg.fill('.dialog [name=max]', '0.03')
     app.ctx.set_offline(True)
     pg.click('.dialog [data-dialog="ok"]')
     assert '不知道这次测试发出去没有' in pg.locator('.dialog__err').inner_text()
-    assert pg.locator('.dialog [name=max]').evaluate('(el) => el.readOnly')
+    pg.wait_for_timeout(900)  # 那一次在后台完成了
+    assert pg.locator('.dialog').count() and pg.locator('.dialog [name=max]').evaluate('(el) => el.readOnly')
     pg.click('.dialog [data-dialog="ok"]')
+    assert pg.locator('.dialog').count()
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.6")  # 重发之前条目改了价
     app.ctx.set_offline(False)
     pg.click('.dialog [data-dialog="ok"]')
-    assert not pg.locator('.dialog').count()
-    probes = app.web()['probes']
-    assert [(x['provider'], x['max_cost']) for x in probes] == [('p3', 0.03)]  # 重发两次，只有一个
-    pg.wait_for_timeout(900)
+    assert not pg.locator('.dialog').count() and '这个模型刚被改过' not in pg.inner_text('.toasts')
+    assert [(x['provider'], x['max_cost']) for x in app.web()['probes']] == [('p3', 0.03)]  # 重发三次，只有一个
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.5")
 
+    other = app.open('web', '/settings/models', page=app.new_page())
     pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').ok = null")
     pg.click('[data-act="prov.test"][data-id="p3"]')
-    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').inPrice = 0.6")  # 确认框开着时条目变了
+    other.click('[data-act="prov.edit"][data-id="p3"]')  # 另一个页面换了一把密钥：确认作废
+    other.fill('.dialog [name=key]', 'sk-another')
+    other.click('.dialog [data-dialog="ok"]')
     pg.click('.dialog [data-dialog="ok"]')
     assert '这个模型刚被改过' in pg.inner_text('.toasts') and len(app.web()['probes']) == 1
-    assert '0.6' in pg.inner_text('.dialog')  # 用新的条目重新打开
+    assert pg.locator('.dialog').count()  # 用新的条目重新打开
     pg.click('.dialog [data-dialog="ok"]')
     assert len(app.web()['probes']) == 2
-    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').url = 'https://api.example.net/v1'")  # 测试中又变了
+    pg.evaluate("WEB.S().providers.find((p) => p.id === 'p3').keyVer = 'replaced'")  # 测试中又换了密钥
     pg.wait_for_timeout(900)
     assert '测试时模型被改过，结果作废' in pg.inner_text('.toasts') and entry(app, 'p3')['ok'] is None
 
-    reload_with(app, pg, "Object.assign(s.prefs, { budget: 0.5, spent: 0.5 }); s.providers.find((p) => p.id === 'p3').ok = null;")
-    pg.click('[data-act="prov.test"][data-id="p3"]')
-    pg.click('.dialog [data-dialog="ok"]')
-    pg.wait_for_timeout(900)
-    assert '今天的预算用完了' in pg.inner_text('.toasts') and entry(app, 'p3')['ok'] is None
+    for prefs, said in (("{ budget: 2, spent: 0.1, spentUnbounded: true }", '云端调用暂停中'),
+                        ("{ budget: 2, spent: 1.9995, spentUnbounded: false }", '今天的预算用完了')):
+        reload_with(app, pg, f"Object.assign(s.prefs, {prefs}); Object.assign(s.providers.find((p) => p.id === 'p3'), {{ ok: null, checked: null }});")
+        pg.click('[data-act="prov.test"][data-id="p3"]')
+        pg.click('.dialog [data-dialog="ok"]')
+        pg.wait_for_timeout(900)
+        assert said in pg.inner_text('.toasts') and entry(app, 'p3')['ok'] is None and not entry(app, 'p3').get('checked')
+
+
+def test_a_save_with_no_answer_shows_what_is_saved_once_read_again(app):
+    """ADR-042：保存收不到回应时不知道保存了没有，页面不再显示旧的设置，只留提示；重读以后显示服务端现在的样子。"""
+    pg = app.open('web', '/settings/models')
+    app.ctx.set_offline(True)
+    pg.locator('[data-act="pref.ai"]').click()
+    assert '不知道刚才的改动保存了没有' in pg.inner_text('.page') and not pg.locator('[data-act="pref.ai"]').count()
+    assert app.web()['prefs']['aiOn'] is False  # 最坏的情形：服务端已经保存了
+    app.ctx.set_offline(False)
+    pg.wait_for_timeout(200)
+    assert pg.locator('[data-act="pref.ai"]').get_attribute('aria-checked') == 'false'
+    assert '不知道刚才的改动保存了没有' not in pg.inner_text('.page')
 
 
 def test_prototype_data_saved_before_the_models_page_still_opens(app):

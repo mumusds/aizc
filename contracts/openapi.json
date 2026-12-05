@@ -14523,9 +14523,9 @@
             "description": "当日（UTC）有没有一次没有费用上限（发出时价格不知道）、费用至今仍未知的云端调用。有的话，设了每日预算的工作区当日不再发往云端，直到它的费用知道或者到下一个 UTC 零点（ADR-036 第 5 条的 spend_unknown）；没设预算的不受影响。只读（ADR-042）。"
           },
           "revision": {
-            "type": "integer",
-            "minimum": 1,
-            "description": "设置的版本，每次保存都变；从没保存过的工作区为 1。修改时放进 setAISettings 的 If-Match（ADR-042）。只读。"
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,18}$",
+            "description": "设置的版本，十进制数字写成的字符串，每次保存都变；从没保存过的工作区为 \"1\"。修改时原样放进 setAISettings 的 If-Match（ADR-042）。它可能大于 2^53，写成 JSON 数字时浏览器读不准，所以是字符串。只读。"
           },
           "host_models": {
             "type": "array",

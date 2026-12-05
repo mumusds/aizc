@@ -83,7 +83,9 @@ def settings(providers: Any = (), routing: dict[str, Any] | None = None, **chang
     }
 
 
-def read_back(written: dict[str, Any], spent: float = 0.0, unknown: bool = False, revision: int = 1) -> dict[str, Any]:
+def read_back(
+    written: dict[str, Any], spent: float = 0.0, unknown: bool = False, revision: str = "1"
+) -> dict[str, Any]:
     """What GET answers in ai_app for settings saved as written: with today's spend (ADR-036), the instance's host
     models and the settings' revision (ADR-042; 1 before the first save), which are read only."""
     hosts = [m.model_dump() for m in AI_APP_MODELS]
@@ -1254,9 +1256,9 @@ def test_a_save_naming_a_revision_no_longer_stored_is_412_and_changes_nothing(
     request naming another one is 412 before any rule judged on what is stored, and changes nothing; a request
     without If-Match is checked against nothing."""
     page, csrf = signed_in(ai_app, make_account())
-    assert contract.check("getAISettings", page.get(AI))["revision"] == 1
+    assert contract.check("getAISettings", page.get(AI))["revision"] == "1"
     first = contract.check("setAISettings", put(page, csrf, settings(enabled=True), '"1"'))
-    assert first["enabled"] is True and first["revision"] > 1
+    assert first["enabled"] is True and int(first["revision"]) > 1
     assert contract.check("getAISettings", page.get(AI)) == first
     # Another page that read the defaults; routing to an entry that does not exist would be 422, but 412 comes first.
     for stale in (settings(daily_budget=5), settings(routing=NO_ROUTING | {"embedding": str(uuid.uuid4())})):
@@ -1264,14 +1266,16 @@ def test_a_save_naming_a_revision_no_longer_stored_is_412_and_changes_nothing(
         assert response.status_code == 412, response.text
         assert contract.check("setAISettings", response)["error"]["code"] == "precondition_failed"
         assert page.get(AI).json() == first
-    second = contract.check("setAISettings", put(page, csrf, settings(daily_budget=5), str(first["revision"])))
-    assert (second["daily_budget"], second["enabled"]) == (5, False) and second["revision"] > first["revision"]
+    second = contract.check("setAISettings", put(page, csrf, settings(daily_budget=5), first["revision"]))
+    assert (second["daily_budget"], second["enabled"]) == (5, False) and int(second["revision"]) > int(
+        first["revision"]
+    )
     for other in ('"1"', f'"{first["revision"]}"', f'W/"{second["revision"]}"', "*", f'"{second["revision"]}", "1"'):
         assert put(page, csrf, settings(), other).status_code == 412
     assert refused(put(page, csrf, settings(), ""), contract) == ["header.if-match"]
     assert page.get(AI).json() == second
     unchecked = contract.check("setAISettings", put(page, csrf, settings(daily_budget=6)))
-    assert unchecked["daily_budget"] == 6 and unchecked["revision"] > second["revision"]
+    assert unchecked["daily_budget"] == 6 and int(unchecked["revision"]) > int(second["revision"])
 
 
 def test_the_first_save_of_a_workspace_names_revision_1_once(
@@ -1281,7 +1285,7 @@ def test_the_first_save_of_a_workspace_names_revision_1_once(
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     other, other_csrf = signed_in(ai_app, account)
-    assert page.get(AI).json()["revision"] == other.get(AI).json()["revision"] == 1
+    assert page.get(AI).json()["revision"] == other.get(AI).json()["revision"] == "1"
     saved = contract.check("setAISettings", put(page, csrf, settings(daily_budget=3), '"1"'))
     assert put(other, other_csrf, settings(enabled=True), '"1"').status_code == 412
     assert other.get(AI).json() == saved
@@ -1312,16 +1316,37 @@ def test_a_save_that_waited_for_another_meets_the_revision_that_one_stored(
 def test_every_save_moves_the_revision_on_even_when_the_clock_is_behind_it(
     ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
 ) -> None:
-    """A revision never comes back: a save stores a revision past the one it replaced, whatever the clock says."""
+    """A revision never comes back: a save stores a revision past the one it replaced, whatever the clock says. Past
+    2**53 too, where a JSON number would not survive a browser's parsing: the revision is a string, sent back as
+    read."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     contract.check("setAISettings", put(page, csrf, settings()))
     with live_db.admin() as su:
         su.execute("UPDATE ai_settings SET updated_at = '2999-01-01Z' WHERE workspace_id = %s", (account.workspace_id,))
     ahead = contract.check("getAISettings", page.get(AI))["revision"]
+    assert ahead == "32472144000000000" and int(ahead) > 2**53
     after = contract.check("setAISettings", put(page, csrf, settings(), f'"{ahead}"'))["revision"]
-    assert after == ahead + 1
-    assert contract.check("setAISettings", put(page, csrf, settings(), str(after)))["revision"] == after + 1
+    assert after == "32472144000000001"
+    assert contract.check("setAISettings", put(page, csrf, settings(), after))["revision"] == "32472144000000002"
+
+
+def test_a_stale_save_meets_412_before_the_key_s_own_422_when_the_instance_has_a_secret_key(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-042, the order: only a keyed request on an instance without a secret_key meets the key's own 422s (and the
+    503) before If-Match. With a secret_key they are judged with the other rules, after it: a stale request is 412, a
+    current one 422 at the key."""
+    secret_key = SecretStr(base64.b64encode(bytes(32)).decode())
+    app = create_app(live_config.model_copy(update={"host_models": AI_APP_MODELS, "secret_key": secret_key}))
+    try:
+        page, csrf = signed_in(app, make_account())
+        current = contract.check("setAISettings", put(page, csrf, settings()))["revision"]
+        keyed = settings([host(EMBED) | {"api_key": "sk-synthetic"}])
+        assert put(page, csrf, keyed, '"1"').status_code == 412
+        assert "body.providers.0.api_key" in refused(put(page, csrf, keyed, current), contract)
+    finally:
+        app.state.engine.dispose()
 
 
 @pytest.mark.parametrize(

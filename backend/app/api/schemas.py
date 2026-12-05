@@ -228,7 +228,9 @@ class HostModelShown(Body):
 
 
 class AISettings(Body):
-    revision: int = Field(ge=1)  # ADR-042: moves on every save; If-Match of setAISettings names it
+    # ADR-042: moves on every save; If-Match of setAISettings names it. A decimal string: a JSON number past 2**53 would
+    # not come back from a browser as it was sent.
+    revision: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
     enabled: bool
     remote_content_policy: RemoteContentPolicy
     daily_budget: Budget

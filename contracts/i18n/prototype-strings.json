@@ -1,6 +1,6 @@
 {
  "note": "由 scripts/extract_prototype_strings.py 从原型源码生成，不要手改。",
- "count": 983,
+ "count": 985,
  "strings": [
   {
    "zh": "${E().queue.length} 项排队",
@@ -103,6 +103,13 @@
   {
    "zh": "${q.name}：没测完，今天的预算用完了",
    "en": "${q.name}: not finished; today’s budget is spent",
+   "in": [
+    "web/app2.js"
+   ]
+  },
+  {
+   "zh": "${q.name}：没测，云端调用暂停中，今天有一次调用的费用还不知道",
+   "en": "${q.name}: not tested; cloud calls are paused, as a call today has an unknown cost",
    "in": [
     "web/app2.js"
    ]
@@ -4814,6 +4821,13 @@
    "en": "No reminders",
    "in": [
     "web/app.js"
+   ]
+  },
+  {
+   "zh": "没有收到回应，不知道刚才的改动保存了没有。正在重新读取设置，读到以后显示现在保存着的样子。",
+   "en": "No answer came back, so it is not known whether the change was saved. The settings are being read again and will show what is saved now.",
+   "in": [
+    "web/app2.js"
    ]
   },
   {

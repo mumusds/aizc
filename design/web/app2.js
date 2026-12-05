@@ -165,16 +165,20 @@
   const offRetired = () => S().providers.forEach((p) => { if (retired(p)) p.enabled = false; });
   // 设置的版本（ADR-042）：每次保存在 If-Match 里带上本页显示的 revision；别的页面先保存过就是 412，什么也不改：重读设置，请使用者再改一次，不自动重放。
   // 原型里另一个标签页保存后本页立刻读到新数据，对话框开着时不重画，确认时在这里发现。
-  let seen = null;
+  let seen = null, blind = false;
   const fresh = () => { if (S().aiRev === seen) return true; render(); toast(T('设置刚在别处改过，已重新读取。这次的改动没有保存，请再改一次。', 'These settings were just changed elsewhere and have been read again. Your change was not saved; make it again.'), { kind: 'danger' }); return false; };
-  const commit = () => { S().aiRev += 1; seen = S().aiRev; save(); };
-  // 条目的版本（AIProvider.version 的替身）：模型身份、价格与有没有密钥。
-  const ver = (p) => JSON.stringify([p.location, p.role, p.type || '', p.url || '', p.model, p.inPrice, p.outPrice, !!p.key]);
+  // 保存收不到回应（原型用断网模拟）时不知道保存了没有：按最坏的情形算作服务端已经保存，页面不再显示旧的设置，只留提示，连上以后重读再显示（ADR-042 第 7 条）。返回 false 时调用方不再提示“已更新”之类。
+  const commit = () => { S().aiRev += 1; seen = S().aiRev; save(); blind = !navigator.onLine; render(); return !blind; };
+  window.addEventListener('online', () => { if (blind) { blind = false; render(); } });
+  // 条目的版本（AIProvider.version 的替身）：模型身份、价格与密钥（keyVer 在换了或删了密钥时变，不含密钥本身）。
+  const ver = (p) => JSON.stringify([p.location, p.role, p.type || '', p.url || '', p.model, p.inPrice, p.outPrice, !!p.key, p.key ? p.keyVer || '' : '']);
+  const cap = (p) => (2000 * p.inPrice + p.outPrice) / 1e6;  // 原型按 2000 个输入词元估一次尝试的上限
   const sections = {
     prefs() { const p = S().prefs; return panel(T('偏好', 'Preferences'), setrow(T('界面语言', 'Language'), '', segs([['zh', '中文'], ['en', 'English']], U.lang, 'pref.lang')) + setrow(T('主题', 'Theme'), '', segs([['system', T('跟随系统', 'System')], ['light', T('浅色', 'Light')], ['dark', T('深色', 'Dark')]], p.theme, 'pref.theme')) + setrow(T('阅读字号', 'Reading size'), '', segs([[16, T('小', 'S')], [17, T('中', 'M')], [19, T('大', 'L')]], p.fontSize, 'pref.font')) +
       setrow(T('短文本按回车', 'Enter on short text'), T('没有链接、不像问题的一小段文字', 'A few words with no link that do not read as a question'), segs([['search', T('搜索', 'Search')], ['memo', T('存为备忘', 'Save as memo')]], p.shortEnter, 'pref.enter')) + setrow(T('单独的 IP 或邮箱', 'A lone IP or email address'), T('密码、密钥这类强信号始终自动加密', 'Strong signals such as passwords and keys are always encrypted'), segs([['encrypt', T('直接加密', 'Encrypt')], ['prompt', T('只提示', 'Just ask')]], p.weak, 'pref.weak')) + setrow(T('时区', 'Time zone'), T('提醒按这个时区计算', 'Reminders are computed in this zone'), `<span class="mono">${esc(Intl.DateTimeFormat().resolvedOptions().timeZone || p.tz)}</span>`)) +
       panel(T('账号', 'Account'), setrow(esc(S().session.user), T('登录密码与保险箱主密码是两回事', 'The sign-in password is separate from the vault master password'), `<div class="inline"><button class="btn btn--sm" data-act="acct.pw">${T('修改登录密码', 'Change password')}</button><button class="btn btn--sm" data-act="logout">${icon('out')}${T('退出登录', 'Sign out')}</button></div>`)); },
     models() { const s = S(), full = s.providers.length >= 20, left = hostLeft(), late = s.providers.filter((p) => p.enabled && retired(p)); seen = s.aiRev;
+      if (blind) return panel(T('模型', 'Models'), `<div class="note note--warn"><span>${T('没有收到回应，不知道刚才的改动保存了没有。正在重新读取设置，读到以后显示现在保存着的样子。', 'No answer came back, so it is not known whether the change was saved. The settings are being read again and will show what is saved now.')}</span></div>`);
       const opt = (role, loc, k) => [['', T('不使用', 'None')]].concat(s.providers.filter((p) => p.id === s.routing[k] || (p.role === role && p.enabled && !retired(p) && (!loc || loc.includes(p.location)))).map((p) => [p.id, `${T(...LOC[p.location])} · ${p.name}`]));
       const sel = (k, role, loc) => `<select class="select" style="width:260px" data-change="route" data-k="${k}">${opt(role, loc, k).map(([v, l]) => `<option value="${v}"${s.routing[k] === v || (!s.routing[k] && !v) ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
       const state = (p) => (retired(p) ? pill(T('已撤下', 'Retired'), 'warn') : !p.enabled ? pill(T('已停用', 'Off')) : p.ok === true ? pill(T('正常', 'OK'), 'ok') : p.ok === false ? pill(T('不可用', 'Down'), 'danger') : pill(T('未测试', 'Not tested'))) + (p.checked ? `<small>${T(`检查于 ${U.ago(p.checked)}`, `Checked ${U.ago(p.checked)}`)}</small>` : '');
@@ -211,36 +215,40 @@
   on('pref.weak', set((el) => { S().prefs.weak = el.dataset.v; }));
   on('pref.remote', set(() => { S().prefs.remoteOn = !S().prefs.remoteOn; }));
   ['project', 'article', 'website', 'document', 'note', 'image'].forEach((t) => on('pol.' + t, set((el) => { S().prefs.policy[t] = el.dataset.v; })));
-  W.changes.route = (el) => { if (!fresh()) return; if (stop()) { render(); return; } S().routing[el.dataset.k] = el.value || null; commit(); toast(T('路由已更新', 'Routing updated')); };
+  W.changes.route = (el) => { if (!fresh()) return; if (stop()) { render(); return; } S().routing[el.dataset.k] = el.value || null; if (commit()) toast(T('路由已更新', 'Routing updated')); };
   const pick = (list, id) => S()[list].find((x) => x.id === id), drop = (list, id) => { S()[list] = S()[list].filter((x) => x.id !== id); };
   const add = (label) => [{ label: T('取消', 'Cancel'), value: '' }, { label, value: 'ok', kind: 'primary' }];
   const retiredOff = () => toast(T('撤下的本机模型都已停用', 'Retired models on this server are all switched off'));
   on('prov.toggle', (el) => { if (!fresh()) return; const p = pick('providers', el.dataset.id); if (!p) return;
-    if (retired(p)) { if (!p.enabled) { toast(T('已撤下的本机模型不能启用', 'A retired model on this server cannot be switched on'), { kind: 'danger' }); return; } offRetired(); commit(); render(); retiredOff(); return; }
-    if (stop()) return; p.enabled = !p.enabled; commit(); render(); });
-  on('prov.retire', () => { if (!fresh()) return; offRetired(); commit(); render(); retiredOff(); });
+    if (retired(p)) { if (!p.enabled) { toast(T('已撤下的本机模型不能启用', 'A retired model on this server cannot be switched on'), { kind: 'danger' }); return; } offRetired(); if (commit()) retiredOff(); return; }
+    if (stop()) return; p.enabled = !p.enabled; commit(); });
+  on('prov.retire', () => { if (!fresh()) return; offRetired(); if (commit()) retiredOff(); });
   // 测试（ADR-036 第 6 条、ADR-042）：云端条目先确认这一次最多花多少，取消就什么也不发；本机条目不计费，直接发。请求带打开确认框时条目的版本，每次确认一个新的幂等键。
   // 没有收到回应（原型用断网模拟）时不知道请求到了没有：确认框留着、金额锁定，再点“测试”用同一个键、同一个请求体重发，同键同体返回原来的收据，不会多测一次。
   // 演示按 2000 个输入词元估一次的上限，真实的上限由服务端算。
-  const done = (job) => { const q = pick('providers', job.provider);
+  const done = (job) => { const q = pick('providers', job.provider), b = S().prefs.budget;
     if (!q || ver(q) !== job.version) { toast(T(`${job.name}：测试时模型被改过，结果作废`, `${job.name}: it changed during the test, so the result was dropped`), { kind: 'danger' }); return; }
-    if (q.location === 'remote' && S().prefs.budget != null && S().prefs.spent >= S().prefs.budget) { toast(T(`${q.name}：没测完，今天的预算用完了`, `${q.name}: not finished; today’s budget is spent`), { kind: 'danger' }); return; }
-    q.ok = true; q.checked = Date.now(); save(); render(); toast(T(`${q.name}：可用`, `${q.name}: reachable`)); };
+    // 出口的判定（ADR-036 第 5 条）：预算用完或不够这一次的上限是 budget_exhausted，今天有费用无上限的调用是 spend_unknown，两种都不改条目的状态。
+    if (q.location === 'remote' && b != null && (S().prefs.spent >= b || S().prefs.spent + cap(q) > b)) { toast(T(`${q.name}：没测完，今天的预算用完了`, `${q.name}: not finished; today’s budget is spent`), { kind: 'danger' }); return; }
+    if (q.location === 'remote' && b != null && S().prefs.spentUnbounded) { toast(T(`${q.name}：没测，云端调用暂停中，今天有一次调用的费用还不知道`, `${q.name}: not tested; cloud calls are paused, as a call today has an unknown cost`), { kind: 'danger' }); return; }
+    // 确认框开着时不重画：它可能正等着用同一个键重发（R2-03）；关掉以后再画。
+    q.ok = true; q.checked = Date.now(); save(); if (!$('.scrim-dialog')) render(); toast(T(`${q.name}：可用`, `${q.name}: reachable`)); };
   const probe = async (el) => { const p = pick('providers', el.dataset.id); if (!p || untestable(p)) return; const v = ver(p), key = U.uid(); let max = 0;
     // 原型的服务端：版本不对是 409 provider_changed；同键同体返回原来的收据；新的入队，700 毫秒后完成。
-    const send = (amount) => { const q = pick('providers', p.id); if (!q || ver(q) !== v) return null; const old = (S().probes || []).find((x) => x.key === key); if (old) return old;
+    // 同键同体先返回原来的收据，不管条目现在怎样；只有新的请求才核对条目（ADR-036 第 6 条）。
+    const send = (amount) => { const old = (S().probes || []).find((x) => x.key === key); if (old) return old; const q = pick('providers', p.id); if (!q || ver(q) !== v) return null;
       const job = { id: U.uid(), provider: p.id, name: p.name, max_cost: amount, key, version: v }; S().probes = (S().probes || []).concat(job); save(); setTimeout(() => done(job), 700); return job; };
     if (p.location === 'remote') { let locked = false;
       const d = await dialog({ title: T(`测试 ${p.name}`, `Test ${p.name}`), body: `<dl class="kv"><dt>${T('模型名', 'Model')}</dt><dd class="mono">${esc(p.model)}</dd><dt>${T('接口地址', 'Endpoint')}</dt><dd class="mono">${esc(p.url || '')}</dd><dt>${T('价格', 'Prices')}</dt><dd>${price(p)}</dd></dl>` + field(T('这次最多花（美元）', 'Spend at most (US$)'), 'max', '0.01', { mono: true, help: T('测试发一条很短的请求。每次尝试之前，按你填的价格估出这一次的上限，剩下的金额不够就不再发。服务商实际收得更高时，实际费用会超出这个金额。', 'The test sends one very short request. Before each attempt its cap is estimated from the prices you entered, and nothing more is sent once the rest of this amount does not cover it. If the provider charges more, the actual cost can exceed this amount.') }), actions: add(T('测试', 'Test')),
-        validate: (x) => { const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (+v2 < (2000 * p.inPrice + p.outPrice) / 1e6) return T('这个金额不够一次测试，调高一些。', 'That does not cover one test. Raise it.');
+        validate: (x) => { const v2 = String(x.max).trim(); if (!/^\d+(\.\d{1,2})?$/.test(v2) || +v2 > 1) return T('填 0 到 1 之间的金额，至多两位小数', 'Enter an amount from 0 to 1 with at most two decimals'); if (+v2 < cap(p)) return T('这个金额不够一次测试，调高一些。', 'That does not cover one test. Raise it.');
           if (navigator.onLine) return ''; if (!locked) { locked = true; send(+v2); $('.dialog [name=max]').readOnly = true; } return T('没有收到回应，不知道这次测试发出去没有。金额已锁定，再点“测试”会原样重发同一个请求，不会多测一次。', 'No answer came back, so it is not known whether the test went out. The amount is locked; press Test again to resend the same request, which never runs a second test.'); } });
       if (!d) return; max = +String(d.max).trim(); }
     else if (!navigator.onLine) { send(0); toast(T('没有收到回应，测试可能已经发出；结果会显示在状态里。', 'No answer came back; the test may have gone out. Its result will show in the status.'), { kind: 'danger' }); return; }
     if (!send(max)) { render(); toast(T('这个模型刚被改过，请重新确认。', 'This model just changed. Confirm again.'), { kind: 'danger' }); probe(el); return; }
-    toast(T(`正在测试 ${p.name}……`, `Testing ${p.name}…`)); };
+    render(); toast(T(`正在测试 ${p.name}……`, `Testing ${p.name}…`)); };
   on('prov.test', probe);
   on('prov.del', (el) => { if (!fresh()) return; const p = pick('providers', el.dataset.id); if (!p) return; const others = retired(p) && S().providers.some((x) => x.id !== p.id && x.enabled && retired(x));
-    if (retired(p)) offRetired(); else if (stop()) return; drop('providers', p.id); Object.keys(S().routing).forEach((k) => { if (S().routing[k] === p.id) S().routing[k] = null; }); commit(); render(); toast(T('已删除', 'Deleted')); if (others) retiredOff(); });
+    if (retired(p)) offRetired(); else if (stop()) return; drop('providers', p.id); Object.keys(S().routing).forEach((k) => { if (S().routing[k] === p.id) S().routing[k] = null; }); if (!commit()) return; toast(T('已删除', 'Deleted')); if (others) retiredOff(); });
   const okPrice = (v) => { v = String(v).trim(); return v === '' || (/^\d+(\.\d{1,4})?$/.test(v) && +v <= 10000); };
   const remoteDialog = (p) => dialog({ title: p ? T('编辑云端模型', 'Edit a cloud model') : T('添加云端模型', 'Add a cloud model'), body: field(T('名称', 'Name'), 'name', p ? p.name : '') + field(T('接口地址（OpenAI 兼容）', 'Endpoint (OpenAI-compatible)'), 'url', p ? p.url : 'https://', { mono: true }) + field(T('模型名', 'Model'), 'model', p ? p.model : '', { mono: true }) +
       field('API key', 'key', '', { type: 'password', help: p && p.key ? T('留空保留已存的密钥；改了地址而不填新密钥时，已存的密钥作废。', 'Leave it empty to keep the stored key; a new address without a new key drops it.') : T('密钥加密保存，之后不再显示。', 'The key is stored encrypted and never shown again.') }) + (p && p.key ? `<div class="checks"><label><input type="checkbox" name="nokey"> ${T('删除已存的密钥', 'Delete the stored key')}</label></div>` : '') +
@@ -248,15 +256,15 @@
     // 新的或改过的地址必须是 https；原样保留的地址照旧（替身条目没有地址，不带密钥的 http 条目也可以只改名称或价格）。带着密钥的条目，地址都得是 https（ADR-036 第 1 条）。
     actions: add(p ? T('保存', 'Save') : T('添加', 'Add')), validate: (x) => (!x.name.trim() || !x.model.trim() ? T('名称与模型名必填', 'Name and model are required') : (!p || x.url !== p.url || (!!x.key && !x.nokey) || (p.key && !x.nokey)) && !/^https:\/\//.test(x.url) ? T('地址必须以 https:// 开头', 'The address must start with https://') : !okPrice(x.inp) || !okPrice(x.outp) ? T('价格填 0 到 10,000 之间的数，至多四位小数；不知道就留空', 'Enter a price from 0 to 10,000 with at most four decimals, or leave it empty') : '') });
   const prices = (d) => ({ inPrice: String(d.inp).trim() === '' ? null : +String(d.inp).trim(), outPrice: String(d.outp).trim() === '' ? null : +String(d.outp).trim() });
-  on('prov.add', async () => { if (stop() || S().providers.length >= 20) return; const d = await remoteDialog(null); if (!d || !fresh()) return; S().providers.push({ id: U.uid(), name: d.name.trim(), location: 'remote', role: 'generation', model: d.model.trim(), url: d.url, type: 'openai_compatible', enabled: true, ok: null, key: !!d.key, ...prices(d) }); commit(); render(); });
+  on('prov.add', async () => { if (stop() || S().providers.length >= 20) return; const d = await remoteDialog(null); if (!d || !fresh()) return; S().providers.push({ id: U.uid(), name: d.name.trim(), location: 'remote', role: 'generation', model: d.model.trim(), url: d.url, type: 'openai_compatible', enabled: true, ok: null, key: !!d.key, keyVer: d.key ? U.uid() : null, ...prices(d) }); commit(); });
   on('prov.edit', async (el) => { if (stop()) return; const d = await remoteDialog(pick('providers', el.dataset.id)); if (!d || !fresh()) return; const p = pick('providers', el.dataset.id); const next = { name: d.name.trim(), url: d.url, model: d.model.trim(), ...prices(d) };
     // 勾了“删除已存的密钥”就删（api_key 空串），框里填的不算；改了模型身份、价格或密钥，探测结果作废（ADR-036 第 6 条）；改了地址又没给新密钥，已存的密钥作废（第 2 条）。
     const typed = !!d.key && !d.nokey, key = d.nokey ? false : typed ? true : next.url !== p.url ? false : p.key; const changed = next.url !== p.url || next.model !== p.model || next.inPrice !== p.inPrice || next.outPrice !== p.outPrice || key !== p.key || typed;
-    Object.assign(p, next, { key }, changed ? { ok: null, checked: null } : {}); commit(); render(); });
+    Object.assign(p, next, { key }, typed ? { keyVer: U.uid() } : {}, changed ? { ok: null, checked: null } : {}); commit(); });
   on('prov.host', async () => { const left = hostLeft(); if (stop() || !left.length || S().providers.length >= 20) return; const d = await dialog({ title: T('添加本机模型', 'Add a model on this server'), body: field(T('本机模型', 'Model on this server'), 'h', '0', { options: left.map((h, i) => [i, `${T(...ROLE[h.role])} · ${h.model} · ${h.type} · ${h.url}`]) }) + field(T('名称', 'Name'), 'name', '', { placeholder: T('不填就用模型名', 'The model name if left empty') }), actions: add(T('添加', 'Add')) });
-    if (!d || !fresh()) return; const h = left[+d.h]; S().providers.push({ id: U.uid(), name: d.name.trim() || h.model, location: 'host', role: h.role, model: h.model, url: h.url, type: h.type, enabled: true, ok: null }); commit(); render(); });
-  on('pref.ai', () => { if (!fresh() || stop()) return; S().prefs.aiOn = !S().prefs.aiOn; commit(); render(); });
-  on('budget', async () => { if (stop()) return; const d = await dialog({ title: T('云端模型每日预算', 'Daily cloud budget'), body: field(T('美元', 'US dollars'), 'v', S().prefs.budget, { mono: true, help: T('用完后当天停止调用云端模型。留空就是不设预算。', 'Once spent, cloud calls stop for the day. Leave it empty to set no budget.') }), actions: add(T('保存', 'Save')), validate: (x) => { const v = String(x.v).trim(); return v === '' || (/^\d+(\.\d{1,2})?$/.test(v) && +v <= 1000000) ? '' : T('填 0 到 1,000,000 之间的金额，至多两位小数', 'Enter an amount from 0 to 1,000,000 with at most two decimals'); } }); if (d && fresh()) { const v = String(d.v).trim(); S().prefs.budget = v === '' ? null : +v; commit(); render(); } });
+    if (!d || !fresh()) return; const h = left[+d.h]; S().providers.push({ id: U.uid(), name: d.name.trim() || h.model, location: 'host', role: h.role, model: h.model, url: h.url, type: h.type, enabled: true, ok: null }); commit(); });
+  on('pref.ai', () => { if (!fresh() || stop()) return; S().prefs.aiOn = !S().prefs.aiOn; commit(); });
+  on('budget', async () => { if (stop()) return; const d = await dialog({ title: T('云端模型每日预算', 'Daily cloud budget'), body: field(T('美元', 'US dollars'), 'v', S().prefs.budget, { mono: true, help: T('用完后当天停止调用云端模型。留空就是不设预算。', 'Once spent, cloud calls stop for the day. Leave it empty to set no budget.') }), actions: add(T('保存', 'Save')), validate: (x) => { const v = String(x.v).trim(); return v === '' || (/^\d+(\.\d{1,2})?$/.test(v) && +v <= 1000000) ? '' : T('填 0 到 1,000,000 之间的金额，至多两位小数', 'Enter an amount from 0 to 1,000,000 with at most two decimals'); } }); if (d && fresh()) { const v = String(d.v).trim(); S().prefs.budget = v === '' ? null : +v; commit(); } });
   const tokenDialog = (title, token, cmd) => dialog({ title, wide: true, body: `<p class="muted">${T('只显示这一次，请现在复制。', 'Shown only once. Copy it now.')}</p><code class="token">${esc(token)}</code>${cmd ? `<p class="muted">${T('在内网那台机器上运行：', 'On the machine in your network, run:')}</p><code class="token">${esc(cmd)}</code>` : ''}`, actions: [{ label: T('复制令牌', 'Copy token'), value: 'copy' }, { label: T('我已保存', 'Saved it'), value: 'ok', kind: 'primary' }] }).then((v) => { if (v === 'copy') U.copy(token); });
   const mkToken = (p) => p + Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
   const connCmd = (tok) => `export ZHICANG_SERVER_URL=${location.protocol === 'file:' ? 'https://zhicang.example.com' : location.origin}\nexport ZHICANG_CONNECTOR_TOKEN=${tok}\nexport ZHICANG_MODEL_URL=http://127.0.0.1:11434/v1\nexport ZHICANG_MODEL_NAME=qwen2.5:14b\npython3 zhicang_connector.py`;

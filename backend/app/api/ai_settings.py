@@ -48,8 +48,9 @@ Where a remote address actually leads is checked when something is sent, not her
 getAISettings shows the settings' revision, which every save moves on (ADR-042). A request may name it in If-Match
 (docs/07, as precondition reads it); under the settings row's lock, a revision that is no longer the stored one is 412
 precondition_failed and changes nothing, so a page that read the settings before another save cannot overwrite that
-save unseen. It comes after a key's own 422s and 503, which do not depend on what is stored, and before every rule that
-does. A request without If-Match is checked against nothing, as before.
+save unseen. Only a request with a non-empty key on an instance without a secret_key meets something first: the key's
+own 422s and the 503 above, which no stored state can change. Every other 422, the key's own included when the instance
+has a secret_key, and every 409 come after it. A request without If-Match is checked against nothing, as before.
 
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
@@ -119,7 +120,8 @@ PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's id
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 # ADR-042: the settings' revision, the settings row's updated_at in microseconds since the Unix epoch. Every save moves
 # updated_at on (set_ai_settings), so a revision names one saved state of the workspace's settings; a workspace that
-# never saved reads the defaults, revision 1, which no saved state has.
+# never saved reads the defaults, revision 1, which no saved state has. The API gives it as a decimal string: past 2**53
+# a JSON number would not come back from a browser as it was sent.
 REVISION = "CAST(EXTRACT(EPOCH FROM {row}.updated_at) * 1000000 AS bigint)"
 UNSAVED = 1
 
@@ -186,7 +188,7 @@ def read_settings(conn: Connection, ws: UUID, hosts: Iterable[HostModel]) -> sch
     hosts = tuple(hosts)
     offered: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in hosts}
     return schemas.AISettings(
-        revision=row.revision if row.stored else UNSAVED,
+        revision=str(row.revision if row.stored else UNSAVED),
         enabled=s["enabled"],
         remote_content_policy=s["remote_content_policy"],
         daily_budget=None if s["daily_budget"] is None else float(s["daily_budget"]),
