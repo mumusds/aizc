@@ -171,6 +171,16 @@ test('each entry shows its place, role, model, prices and one state, in the orde
   assert.deepEqual(notes(container), [zh['settings.models.retired_note'].replace('{name}', '本机')]);
 });
 
+test('the table scrolls sideways on a narrow screen, and the keyboard can reach it by the name of the section', async () => {
+  server(() => json(200, settings([entry({ model_name: 'm'.repeat(200) })])));
+  const container = await open();
+  const region = container.querySelector('.table-wrap');
+  assert.equal(region?.getAttribute('tabindex'), '0');
+  assert.equal(region?.getAttribute('role'), 'region');
+  const named = document.getElementById(region?.getAttribute('aria-labelledby') ?? '');
+  assert.equal(named?.textContent, zh['settings.section.models']);
+});
+
 test('twenty entries, the most a workspace keeps, say so above the table', async () => {
   server(() => json(200, settings(Array.from({ length: 20 }, () => entry({})))));
   const container = await open();
