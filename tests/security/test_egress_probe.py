@@ -178,6 +178,7 @@ def test_an_attempt_the_model_did_not_answer_ends_none(
         send(engine, live_config, attempt(account, entry, job), fake=Fake())
     ((ended, _, result),) = job_runs(live_db, job)
     assert (ended, result["probe_outcome"]) == (state, outcome)
+    assert stamps(live_db, job) == [("none", TIMEOUT, False)]  # not definite: not dated
 
 
 @pytest.mark.parametrize(
