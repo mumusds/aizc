@@ -972,8 +972,12 @@ test('while a save is on its way the delete buttons and the retired button wait 
   ];
   assert.equal(all.length, 3);
   assert.ok(all.every((each) => each.disabled));
-  await act(async () => answer(json(200, { ...read, revision: '2' })));
-  assert.ok(buttons(container, 'settings.models.delete').every((each) => !each.disabled));
+  const [kept, one] = read.providers;
+  await act(async () => answer(json(200, { ...read, providers: [kept, { ...one, enabled: false }], revision: '2' })));
+  const after = buttons(container, 'settings.models.delete');
+  assert.equal(after.length, 2);
+  assert.ok(after.every((each) => !each.disabled));
+  assert.deepEqual(buttons(container, 'settings.models.retired_off_all'), []);
 });
 
 test('a page brought back before the next reading was due reads once: the reading due before it left is dropped', async () => {
