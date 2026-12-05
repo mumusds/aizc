@@ -17,9 +17,11 @@ from typing import Any
 
 import psycopg
 import pytest
-from conftest import Account, LiveDatabase
+from conftest import Account, Contract, LiveDatabase
 from sqlalchemy import Engine
 from test_ai_policy import add_resource
+from test_ai_settings_api import AI, FAKE_REMOTE, add_profile, as_read, put, refused, signed_in
+from test_ai_settings_api import settings as settings_body
 from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
 from test_outbound import Recorder, allow
 
@@ -28,6 +30,7 @@ from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake, vector
 from app.config import AppConfig, HostModel
 from app.db import create_db_engine
+from app.main import create_app
 
 PRICES = {"input": 1.25, "output": 2.5}  # dollars per million tokens
 NOWHERE = "http://127.0.0.1:9/v1"  # a host fake's listed address: nothing connects to it
@@ -938,3 +941,65 @@ def test_a_reply_that_cannot_be_read_leaves_the_run_unknown_not_running(
         send(engine, live_config, made(account, entry), fake=Fake())
     assert settled(live_db, account) == ("unknown", None, None, None)
     assert runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})
+
+
+def test_with_all_twenty_entries_used_one_is_removed_or_changed_and_a_new_model_is_added_and_called(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    contract: Contract, remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-036 point 7 (its acceptance for the 20 entries): each run names the model it used itself (`result.model`),
+    so with every one of a workspace's 20 entries used by a run, one is removed and a new model added in its place
+    through setAISettings, and the new one answers; the removed entry's run stays, its entry set to null, naming the
+    model, and today's spend is the same. One only runs refer to may become another model; one an embedding profile
+    refers to is still 409, removed or changed."""
+    fake = Fake()
+    app = create_app(live_config, fake=fake)  # the fake registered with the app and the egress alike
+    try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        on: dict[str, Any] = {"enabled": True, "remote_content_policy": "public_only"}
+        twenty = [FAKE_REMOTE | {"name": f"m{i}", "model_name": f"fake-m{i}"} for i in range(20)]
+        saved = contract.check("setAISettings", put(page, csrf, settings_body(twenty, **on)))["providers"]
+        for entry in saved:
+            send(engine, live_config, made(account, uuid.UUID(entry["id"])), fake=fake)
+        assert len(fake.calls) == 20
+        spent = contract.check("getAISettings", page.get(AI))["daily_spent"]
+        new = FAKE_REMOTE | {"name": "new", "model_name": "fake-new"}
+        full = put(page, csrf, settings_body([*map(as_read, saved), new], **on))
+        assert refused(full, contract) == ["body.providers"]  # 21 entries: no room for another
+        gone, kept = saved[0], saved[1:]
+        swapped = contract.check("setAISettings", put(page, csrf, settings_body([*map(as_read, kept), new], **on)))
+        (added,) = (e for e in swapped["providers"] if e["name"] == "new")
+        assert [e["id"] for e in swapped["providers"]] == [e["id"] for e in kept] + [added["id"]]
+        assert contract.check("getAISettings", page.get(AI))["daily_spent"] == spent
+        send(engine, live_config, made(account, uuid.UUID(added["id"])), fake=fake)
+        assert fake.calls[-1] == (uuid.UUID(added["id"]), "summarize")
+        # Another model for an entry only runs refer to.
+        changed = [as_read(kept[0], model_name="fake-other"), *map(as_read, swapped["providers"][1:])]
+        assert put(page, csrf, settings_body(changed, **on)).status_code == 200
+        with live_db.admin() as su:
+            named = dict(
+                su.execute(
+                    "SELECT result->'model'->>'model_name', provider_config_id FROM ai_runs WHERE workspace_id = %s"
+                    " AND result->'model'->>'model_name' = ANY(%s)",
+                    (account.workspace_id, [gone["model_name"], kept[0]["model_name"]]),
+                ).fetchall()
+            )
+            model = su.execute(
+                "SELECT result->'model' FROM ai_runs WHERE workspace_id = %s AND provider_config_id IS NULL",
+                (account.workspace_id,),
+            ).fetchall()
+        assert named == {gone["model_name"]: None, kept[0]["model_name"]: uuid.UUID(kept[0]["id"])}
+        identity = ("location", "role", "provider_type", "base_url", "model_name", "connector_id")
+        assert model == [({key: gone[key] for key in identity},)]
+        # An embedding profile still holds its entry.
+        held = kept[1]
+        add_profile(live_db, account, held["id"])
+        current = contract.check("getAISettings", page.get(AI))["providers"]
+        rest = [as_read(e) for e in current if e["id"] != held["id"]]
+        assert refused(put(page, csrf, settings_body(rest, **on)), contract, status=409) == []
+        other = [as_read(e, model_name="fake-x") if e["id"] == held["id"] else as_read(e) for e in current]
+        assert refused(put(page, csrf, settings_body(other, **on)), contract, status=409) == []
+        assert contract.check("getAISettings", page.get(AI))["providers"] == current
+    finally:
+        app.state.engine.dispose()
