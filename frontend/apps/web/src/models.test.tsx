@@ -2602,6 +2602,13 @@ for (const [what, stored, base_url, change, allowed] of [
   ['an address changed to http', false, 'https://api.example.com/v1', { [URL_]: 'http://api.example.com/v1' }, false],
   ['a fake entry without an address', false, '', {}, true],
   ['an https address changed, a key stored', true, 'https://a.example/v1', { [URL_]: ' https://b.example/v1 ' }, true],
+  [
+    'an http address left as it was, a key stored, a new one typed and the stored one deleted',
+    true,
+    'http://in.example/v1',
+    { [KEY]: 'sk-new', drop: 'yes' },
+    true,
+  ],
 ] as const) {
   test(`an edit with ${what} is ${allowed ? 'saved' : 'refused: the address must start with https://'}`, async () => {
     const one = entry({
@@ -3169,3 +3176,64 @@ for (const moved of [false, true]) {
     assert.equal(document.activeElement, moved ? elsewhere : editButton(container, 0));
   });
 }
+
+for (const [input, output, sent] of [
+  ['0', '', [0, null]],
+  ['', '0.0000', [null, 0]],
+] as const) {
+  test(`a price of 0 is a price known, not none: ${JSON.stringify(input)} and ${JSON.stringify(output)} send ${JSON.stringify(sent)}`, async () => {
+    const read = settings([]);
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, { ...read, revision: '2' })),
+    );
+    const container = await open();
+    await click(barButton(container, 'settings.models.add_remote'));
+    await fill(NAME, '零');
+    await fill(URL_, 'https://api.example.com/v1');
+    await fill(MODEL, 'm');
+    await fill(INPUT, input);
+    await fill(OUTPUT, output);
+    await click(dialogButton('settings.models.add'));
+    const added = saved(sends[0]).body.providers[0];
+    assert.deepEqual([added?.input_price, added?.output_price], sent);
+  });
+}
+
+for (const [label, whole] of [
+  [URL_, `https://api.example.com/${'p'.repeat(2000 - 'https://api.example.com/'.length)}`],
+  [MODEL, 'm'.repeat(200)],
+  [NAME, 'n'.repeat(100)],
+] as const) {
+  test(`a ${label === URL_ ? 'address' : label === MODEL ? 'model name' : 'name'} as long as allowed, pasted with a space before it, is kept whole`, async () => {
+    const read = settings([]);
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(200, { ...read, revision: '2' })),
+    );
+    const container = await open();
+    await click(barButton(container, 'settings.models.add_remote'));
+    await fill(NAME, '名');
+    await fill(MODEL, 'm');
+    await fill(label, ` ${whole}`);
+    await click(dialogButton('settings.models.add'));
+    const added = saved(sends[0]).body.providers[0];
+    assert.equal(label === URL_ ? added?.base_url : label === MODEL ? added?.model_name : added?.name, whole);
+  });
+}
+
+test('a host model named as long as allowed, pasted with a space before it, keeps the whole name', async () => {
+  const read = { ...settings([]), host_models: [HOST] };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, revision: '2' })),
+  );
+  const container = await open();
+  await click(barButton(container, 'settings.models.add_host'));
+  await fill(NAME, ` ${'h'.repeat(100)}`);
+  await click(dialogButton('settings.models.add'));
+  assert.equal(saved(sends[0]).body.providers[0]?.name, 'h'.repeat(100));
+});

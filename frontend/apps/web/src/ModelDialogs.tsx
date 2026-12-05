@@ -17,7 +17,9 @@ const NAME_MOST = 100;
 const MODEL_MOST = 200;
 const URL_MOST = 2000;
 const KEY_MOST = 4096;
-const fit = (value: string, most: number) => [...value].slice(0, most).join('');
+// The spaces before a value are left out as it is entered (they would go when it is saved), so they take none of its
+// characters: a value pasted with a space before it, as long as allowed, is kept whole.
+const fit = (value: string, most: number) => [...value.trimStart()].slice(0, most).join('');
 
 /** The price the field holds: null when it is left empty (not known), undefined when it is not a price allowed. */
 export function price(entered: string): number | null | undefined {
@@ -77,8 +79,7 @@ export function RemoteDialog({
   const stored = entry?.api_key_configured === true;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    // A key pasted with spaces or a line end around it is the key; only spaces are no key (the stored one is kept). The
-    // spaces before it are left out as it is entered, so they take none of its 4096 characters.
+    // A key pasted with spaces or a line end around it is the key; only spaces are no key (the stored one is kept).
     const typed = drop ? '' : key.trim();
     const keyed = typed !== '' || (stored && !drop);
     // An address left as it was goes back as it was; a new one, without the spaces pasted around it.
@@ -155,7 +156,7 @@ export function RemoteDialog({
           value={key}
           autoComplete="off"
           help={text(stored ? 'settings.models.key_kept' : 'settings.models.key_new')}
-          onChange={(event) => setKey(fit(event.target.value.trimStart(), KEY_MOST))}
+          onChange={(event) => setKey(fit(event.target.value, KEY_MOST))}
         />
         {stored && (
           <div className="checks">
