@@ -123,7 +123,7 @@ from app.ai import adapter, fingerprint, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import Fake, address_taken
 from app.ai.fake import Request as FakeRequest
-from app.config import AppConfig, plain_http_url, shown_url
+from app.config import AppConfig, shown_url
 from app.db import RuntimeRoleError, set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
@@ -572,7 +572,8 @@ def _decide_and_record(
         unknown_resource = reason == "resource_not_found"
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
-        if reason is None and entry.keyed and _plain_http(entry.base_url) and plain_http_url(entry.base_url):
+        taken = address_taken(entry.location, entry.provider_type, entry.base_url)  # else bad_url (4c-3b R2-04)
+        if reason is None and entry.keyed and _plain_http(entry.base_url) and taken:
             # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
             # refused by the last hop as bad_url, whatever else holds
             reason = "insecure_transport"

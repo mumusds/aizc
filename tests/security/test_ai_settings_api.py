@@ -467,6 +467,9 @@ def test_fake_entries_are_written_only_while_a_fake_is_registered(
         # fake entry, an entry changed into one, and a slot that newly names one.
         renamed = [off[0] | {"name": "renamed"}, *off[1:]]
         assert refused(put(page, csrf, settings(renamed, routed)), contract) == ["body.providers.0.provider_type"]
+        # ADR-030 point 2: a base_url left out compares as null, not as the stored "" (R2-01).
+        no_address = [{key: value for key, value in off[0].items() if key != "base_url"}, *off[1:]]
+        assert refused(put(page, csrf, settings(no_address, routed)), contract) == ["body.providers.0.provider_type"]
         switched = [off[0], off[1] | {"enabled": True}, off[2]]
         assert refused(put(page, csrf, settings(switched, routed)), contract) == ["body.providers.1.provider_type"]
         added = [*off, FAKE_REMOTE | {"name": "another", "enabled": False}]
@@ -480,6 +483,32 @@ def test_fake_entries_are_written_only_while_a_fake_is_registered(
         # With the fake registered again they may be switched back on and routed to.
         page, csrf = signed_in(registered, account)
         assert contract.check("setAISettings", put(page, csrf, settings(entries, routed, **on)))["routing"] == routed
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
+
+
+def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R2-03: a key goes only to an https address (ADR-036 point 1) and a remote fake entry has none, so one
+    holding a key (written around the API) is refused with the key kept, switched on or off, and saved once the key
+    is deleted. Without the fake registered, carried as it is and switched off, it never stops a save."""
+    registered, plain = create_app(live_config, fake=Fake()), create_app(live_config)
+    try:
+        account = make_account()
+        page, csrf = signed_in(registered, account)
+        saved = put(page, csrf, settings([FAKE_REMOTE | {"enabled": False}]))
+        (entry,) = contract.check("setAISettings", saved)["providers"]
+        with live_db.admin() as su:
+            su.execute("UPDATE provider_configs SET secret_ciphertext = '\\x00'::bytea WHERE id = %s", (entry["id"],))
+        on, off = as_read(entry, enabled=True), as_read(entry)
+        for written in (on, off):
+            assert refused(put(page, csrf, settings([written])), contract) == ["body.providers.0.base_url"]
+        other, other_csrf = signed_in(plain, account)
+        assert put(other, other_csrf, settings([off])).status_code == 200
+        deleted = contract.check("setAISettings", put(page, csrf, settings([on | {"api_key": ""}])))["providers"]
+        assert [(e["enabled"], e["api_key_configured"]) for e in deleted] == [(True, False)]
     finally:
         registered.state.engine.dispose()
         plain.state.engine.dispose()

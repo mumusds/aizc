@@ -398,9 +398,10 @@ def _check_entries(
     hosts: set[HostKey],
     connectors: Mapping[UUID, str],
     fake_registered: bool,
+    left_out: set[int],
 ) -> tuple[list[str], set[UUID]]:
     """Problems as field paths, and the ids of kept entries exempt from the host, connector or fake rule they now
-    break."""
+    break. `left_out`: the items sent without a base_url, which ADR-030 point 2 compares as null."""
     problems: list[str] = []
     stale: set[UUID] = set()
     seen: set[UUID] = set()
@@ -411,7 +412,7 @@ def _check_entries(
                 problems.append(f"{at}.id")
             seen.add(item.id)
         if item.provider_type == FAKE and not fake_registered:  # ADR-036 point 10
-            if item.id is not None and _kept_as_host(item, stored):
+            if item.id is not None and i not in left_out and _kept_as_host(item, stored):  # R2-01
                 stale.add(item.id)
             else:
                 problems.append(f"{at}.provider_type")
@@ -424,12 +425,12 @@ def _check_entries(
             stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
         elif live is not None:
             problems.append(f"{at}.{live}" if live else at)
-        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept: "" deletes it and saves the
-        # rest. An entry kept as stored because the settings no longer take its address (`stale`) can only be sent
-        # back as it is, api_key null (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not
-        # refused, so it never stops a save (R2-02).
-        plain = _plain(item) and f"{at}.base_url" not in problems
-        if plain and _key_kept(item, stored) and item.id not in stale:
+        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept, so a kept one needs an https
+        # address (a remote fake has none, 4c-3b R2-03): "" deletes it and saves the rest. An entry kept as stored
+        # because the settings no longer take its address (`stale`) can only be sent back as it is, api_key null
+        # (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not refused, so it never stops a
+        # save (R2-02).
+        if _key_kept(item, stored) and not _https(item.base_url) and item.id not in stale:
             problems.append(f"{at}.base_url")
     return list(dict.fromkeys(problems)), stale  # a field once, if two rules refuse it
 
@@ -442,12 +443,11 @@ def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
     if not item.api_key:
         return []
     fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
-    https = plain_http_url(item.base_url) and urlsplit(item.base_url).scheme == "https"
-    return [*fields, "base_url"] if item.location == "remote" and not https else fields
+    return [*fields, "base_url"] if item.location == "remote" and not _https(item.base_url) else fields
 
 
-def _plain(item: schemas.AIProviderWrite) -> bool:
-    return item.location == "remote" and item.base_url.split(":", 1)[0].lower() == "http"
+def _https(address: str) -> bool:
+    return plain_http_url(address) and urlsplit(address).scheme == "https"
 
 
 def _refuse_model_changes_of_referenced(
@@ -630,7 +630,9 @@ def set_ai_settings(
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
     connectors = _connector_states(conn, ws, items, stored, body.routing, before)
-    problems, stale = _check_entries(items, stored, hosts, connectors, ctx.request.app.state.fake is not None)
+    fake_registered = ctx.request.app.state.fake is not None
+    left_out = {i for i, item in enumerate(body.providers) if "base_url" not in item.model_fields_set}
+    problems, stale = _check_entries(items, stored, hosts, connectors, fake_registered, left_out)
     saved: dict[UUID, Any] = {}
     if not problems:
         saved = _save_entries(conn, ws, items, stored, master)

@@ -12,8 +12,8 @@ from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any
 
 from app.ai.adapter import EXACT
-from app.ai.fake import address_taken
-from app.config import shown_url
+from app.ai.fake import PROVIDER_TYPE as FAKE
+from app.config import plain_http_url, shown_url
 
 MOST_STORED = 256  # characters of a stored value read as they are
 
@@ -69,18 +69,19 @@ def _price(stored: str | dict[str, str] | None) -> str | dict[str, str] | None:
 def version(entry: Mapping[str, Any]) -> str:
     """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
     digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
-    version. The address counts as getAISettings shows it, with whether the stored one (`stored_base_url`) is one the
-    settings take (`address_taken`: an http(s) address, none for a remote fake, 4c-3b R1-01): one they do not take may
-    hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must not hash it
-    (R3-06). A connector's address is the connector's own, so it does not count. The
+    version. The address counts as getAISettings shows it, with whether the stored one (`stored_base_url`) is plain: a
+    stored address that is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the
+    fingerprint must not hash it (R3-06). A remote fake entry's only address is none (`fake.address_taken`), which
+    keeps the version it had before that rule; one with any address is marked, so it is told apart from the empty one
+    (both may show as "") and from every version given before the rule (4c-3b R1-01, R2-02). A connector's address is
+    the connector's own, so it does not count. The
     prices count as the amounts stored (`_price`); a stored value too long to read counts as its digest (`_bounded`)."""
     address_stored = entry["stored_base_url"]
-    location = entry["location"]
     address = (
-        ["", True]
-        if location == "connector"
-        else [shown_url(address_stored), address_taken(location, entry["provider_type"], address_stored)]
+        ["", True] if entry["location"] == "connector" else [shown_url(address_stored), plain_http_url(address_stored)]
     )
+    if entry["location"] == "remote" and entry["provider_type"] == FAKE and address_stored != "":
+        address.append("fake_with_an_address")
     canonical = [
         entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
         None if entry["connector_id"] is None else str(entry["connector_id"]),
