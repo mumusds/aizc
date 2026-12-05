@@ -246,8 +246,11 @@ test('a page left shows nothing of the settings when it comes back; a new readin
   );
   const container = await open();
   assert.equal(rows(container)[0]?.[0], '原来的');
-  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
-  assert.ok(container.querySelector('table') === null, 'not kept in the back-forward cache');
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true }));
+    // at once, before pagehide is over: the back-forward cache keeps the page as it is then
+    assert.ok(container.querySelector('table') === null, 'not kept in the back-forward cache');
+  });
   await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
   assert.ok(container.querySelector('table') === null, 'the reading failed: nothing of the old settings');
   assert.ok(notices().includes(zh['auth.unavailable']));
@@ -286,4 +289,22 @@ test('an answer that comes while the page is away is not shown, then or when it 
     rows(container).map((row) => row[0]),
     ['回来以后读到的'],
   );
+});
+
+test('a late 401 to a reading sent before the page was left ends no session once a newer reading was answered', async () => {
+  let answer: (response: Response) => void = () => {};
+  server(
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, settings([entry({ name: '回来以后读到的' })])),
+  );
+  const container = await open();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  assert.deepEqual(
+    rows(container).map((row) => row[0]),
+    ['回来以后读到的'],
+  );
+  assert.ok(!notices().includes(zh['auth.unavailable']));
 });
