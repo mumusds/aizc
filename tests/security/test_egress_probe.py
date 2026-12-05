@@ -1352,13 +1352,14 @@ def test_a_lease_that_runs_out_before_the_fake_receives_is_lease_lost(
     it, R1C-02), the run settled at 0."""
     account, entry, job = remote
     between(monkeypatch, a_second_left(live_db, job))
-    by_deadline = egress._by_deadline
+    by_deadline, started = egress._by_deadline, []
 
     def late(work: Callable[[], Any], end: float, *, written: bool) -> Any:
         if written:  # the answer, once written: as it is
             return by_deadline(work, end, written=written)
 
         def later_on() -> Any:
+            started.append(True)  # the receiving thread did start, late (re-check 2's follow-up)
             time.sleep(1.5)
             return work()
 
@@ -1368,6 +1369,6 @@ def test_a_lease_that_runs_out_before_the_fake_receives_is_lease_lost(
     fake = Receiving(lambda: "received")
     with pytest.raises(Blocked) as refused:
         send(later, live_config, attempt(account, entry, job), fake=fake)
-    assert refused.value.reason == "lease_lost" and fake.seen is None and fake.calls == []
+    assert refused.value.reason == "lease_lost" and started == [True] and fake.seen is None and fake.calls == []
     assert job_runs(live_db, job) == [("failed", CEILING, {"error": "lease_lost", "probe_outcome": "none"})]
     assert settled_at(live_db, job) == [Decimal(0)]
