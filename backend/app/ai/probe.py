@@ -1,9 +1,9 @@
 """AI probes (testAIProvider, ADR-036 point 6): what a probe job holds and what each of its attempts sends.
 
 A probe is an `ai_probe` job, at most MAX_ATTEMPTS attempts. Its payload holds references only (T019): the entry, the
-version the user confirmed (the entry's fingerprint, `ai_settings.version`), the total the user allowed for the probe
-and its retries in whole cents (0 to 100, from the validated two-decimal amount), and who asked. Its dedupe key is the
-request's Idempotency-Key within the workspace, so a retried request finds the job its first try queued.
+version the user confirmed (the entry's fingerprint, app.ai.fingerprint.version), the total the user allowed for the
+probe and its retries in whole cents (0 to 100, from the validated two-decimal amount), and who asked. Its dedupe key
+is the request's Idempotency-Key within the workspace, so a retried request finds the job its first try queued.
 
 Each attempt sends a synthetic request that holds no resource content, through every check of the egress: a user
 message `ping` with `max_tokens` 1 for a generation entry, the input `ping` for an embedding entry, and `ping` as

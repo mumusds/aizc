@@ -14,15 +14,26 @@ from typing import Any
 from app.ai.adapter import EXACT
 from app.config import plain_http_url, shown_url
 
+MOST_STORED = 256  # characters of a stored value read as they are
+
+
+def _bounded(value: str, name: str) -> str:
+    """A stored value as it is, up to MOST_STORED characters; a longer one (only ever written around the API) as its
+    SHA-256, worked out by the database: never read in full, and still told apart from another."""
+    return (
+        f"CASE WHEN length({value}) <= {MOST_STORED} THEN {value}"
+        f" ELSE 'sha256:' || encode(sha256(convert_to({value}, 'UTF8')), 'hex') END AS {name}"
+    )
+
 
 def stored(alias: str = "") -> str:
     """SQL over provider_configs (`alias` with its dot, if any): each price's stored JSON text, to its last digit (JSON
-    null and a missing price are both NULL), and the keyed digest of the key."""
-    return (
-        f"NULLIF(({alias}capabilities->'prices'->'input')::text, 'null') AS input_price_stored, "
-        f"NULLIF(({alias}capabilities->'prices'->'output')::text, 'null') AS output_price_stored, "
-        f"{alias}capabilities->>'key_mac' AS key_digest"
-    )
+    null and a missing price are both NULL), and the keyed digest of the key, each bounded (`_bounded`)."""
+    return ", ".join((
+        _bounded(f"NULLIF(({alias}capabilities->'prices'->'input')::text, 'null')", "input_price_stored"),
+        _bounded(f"NULLIF(({alias}capabilities->'prices'->'output')::text, 'null')", "output_price_stored"),
+        _bounded(f"{alias}capabilities->>'key_mac'", "key_digest"),
+    ))  # fmt: skip
 
 
 def _price(stored: str | None) -> str | None:
