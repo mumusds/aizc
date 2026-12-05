@@ -35,6 +35,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 
 from app import jobs, worker
 from app.ai import adapter, egress, fingerprint
@@ -78,10 +79,13 @@ def _ends(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mappin
     return jobs.Verdict("waiting") if runs.in_flight else None
 
 
-# A time as the database writes one into JSON (to_jsonb of a timestamptz, as settling a run and RECORD write it): a
-# date, a time and its offset, one fixed, finite instant. PostgreSQL takes `now`, `today`, `infinity` and the like as
-# a timestamptz too; none of them is when a result was checked (R1-02).
-WRITTEN_TIME = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}(:[0-9]{2}){0,2})$"
+# A time as the database writes one into JSON (to_jsonb of a timestamptz, as settling a run writes it): a date (a year
+# of four digits or more, ` BC` after the offset for one before the first), a time and its offset, one fixed, finite
+# instant. PostgreSQL takes `now`, `today`, `infinity` and the like as a timestamptz too; none of them is when a result
+# was checked (R1-02, R3-02).
+WRITTEN_TIME = (
+    r"^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}(:[0-9]{2}){0,2})( BC)?$"
+)
 
 
 def _time_in(obj: str, key: str) -> str:
@@ -113,17 +117,29 @@ KEEPS_HEALTH = frozenset({"provider_changed"})
 # How long writing a result waits for its entry's row, held by a save of the entry or by a last hop writing another
 # probe's request (at most its call's time limit): past it, the job's end is not written now (the worker writes its
 # outcome back once more, then leaves it to its lease and the reaper, which writes it once the row is free). A shorter
-# wait already set (the reaper's) stands.
+# wait already set (the reaper's) stands. It bounds the whole statement that takes the row, as its statement_timeout
+# too: lock_timeout times each wait apart, and the row may be held by several transactions at once (last hops, FOR
+# SHARE) that let it go one after another, or that more keep joining (R3-01). Past it, a last try that does not wait:
+# the row still held raises LockNotAvailable, as one wait running out does, which the worker and the reaper take as a
+# row held (the reaper raises any other error). The statement's time limit is set back once the row is taken.
 RECORD_LOCK_WAIT = TIMEOUT + 5.0  # seconds
 RECORD_LOCK_TIMEOUT = """SELECT set_config('lock_timeout', CASE
     WHEN current_setting('lock_timeout')::interval > interval '0'
          AND current_setting('lock_timeout')::interval <= make_interval(secs => :most)
     THEN current_setting('lock_timeout') ELSE CAST(CAST(:most * 1000 AS bigint) AS text) END, true)"""
+STATEMENT_TIMEOUT_NOW = "SELECT current_setting('statement_timeout')"
+RECORD_STATEMENT_TIMEOUT = """SELECT set_config('statement_timeout', CASE
+    WHEN current_setting('statement_timeout')::interval > interval '0'
+         AND current_setting('statement_timeout')::interval <= current_setting('lock_timeout')::interval
+    THEN current_setting('statement_timeout') ELSE current_setting('lock_timeout') END, true)"""
+STATEMENT_TIMEOUT_BACK = "SELECT set_config('statement_timeout', :was, true)"
+QUERY_CANCELED = "57014"  # statement_timeout ran out
 # The entry, its row locked, as its fingerprint is worked out (app.ai.fingerprint): after the job's row, as settling a
 # run and reserving an attempt take them.
 ENTRY_FOR_RECORD = f"""SELECT location, role, provider_type, base_url AS stored_base_url, model_name, connector_id,
                               {fingerprint.stored()}
                        FROM provider_configs WHERE workspace_id = :ws AND id = :id FOR NO KEY UPDATE"""  # noqa: S608
+ENTRY_FOR_RECORD_NOWAIT = ENTRY_FOR_RECORD + " NOWAIT"
 # Whether the entry's capabilities hold a result as RECORD writes one: all five of its fields, each of its kind (R1-01).
 _PROBE = "capabilities->'probe'"
 WRITTEN_RESULT = " AND ".join([
@@ -167,8 +183,7 @@ def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapp
     if decided is None:
         return
     entry = payload["provider_config_id"]
-    writes.execute(text(RECORD_LOCK_TIMEOUT), {"most": RECORD_LOCK_WAIT})
-    found = writes.execute(text(ENTRY_FOR_RECORD), {"ws": workspace_id, "id": entry}).mappings().one_or_none()
+    found = _entry_for_record(writes, workspace_id, entry)
     if found is None or fingerprint.version(dict(found)) != payload["provider_version"]:
         return  # gone, or another version: the result is not this entry's (ADR-036 point 6)
     writes.execute(
@@ -176,6 +191,28 @@ def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapp
         {"ws": workspace_id, "id": entry, "healthy": outcome == "ok", "checked_at": decided.checked_at,
          "checked_text": decided.checked_at, "job": job_id, "run": decided.id, "version": payload["provider_version"]},
     )  # fmt: skip
+
+
+def _entry_for_record(writes: jobs.Writes, workspace_id: UUID, entry: UUID) -> Any:
+    """The entry, its row locked (ENTRY_FOR_RECORD), waited for at most RECORD_LOCK_WAIT (or the shorter wait already
+    set) in all: past it, one last try that does not wait. A savepoint keeps the transaction going past the statement
+    cancelled, its time limit set back with it."""
+    params = {"ws": workspace_id, "id": entry}
+    writes.execute(text(RECORD_LOCK_TIMEOUT), {"most": RECORD_LOCK_WAIT})
+    was = writes.execute(text(STATEMENT_TIMEOUT_NOW)).scalar_one()
+    writes.execute(text("SAVEPOINT entry_for_record"))
+    writes.execute(text(RECORD_STATEMENT_TIMEOUT))
+    try:
+        found = writes.execute(text(ENTRY_FOR_RECORD), params).mappings().one_or_none()
+    except OperationalError as error:
+        if getattr(error.orig, "sqlstate", None) != QUERY_CANCELED:
+            raise
+        writes.execute(text("ROLLBACK TO SAVEPOINT entry_for_record"))  # its statement_timeout set back too
+        found = writes.execute(text(ENTRY_FOR_RECORD_NOWAIT), params).mappings().one_or_none()
+    else:
+        writes.execute(text(STATEMENT_TIMEOUT_BACK), {"was": was})
+    writes.execute(text("RELEASE SAVEPOINT entry_for_record"))
+    return found
 
 
 JOB = jobs.JobType(

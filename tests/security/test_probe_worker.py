@@ -1534,6 +1534,8 @@ THERE: dict[str, tuple[int | str, str, dict[str, Any]]] = {
     "later, healthy no boolean": (1, "same", {"healthy": "yes"}), "later, bad job": (1, "same", {"job_id": "x"}),
     "later, no job": (1, "same", {"job_id": None}), "later, bad version": (1, "same", {"version": "x"}),
     "later, no version": (1, "same", {"version": None}),
+    "much later": ("10000-01-01T00:59:59+00:00", "same", {}),
+    "much older": ("0001-12-31T10:00:00+00:00 BC", "same", {}),
 }  # fmt: skip
 
 
@@ -1556,6 +1558,8 @@ THERE: dict[str, tuple[int | str, str, dict[str, Any]]] = {
         ("later, no job", True),
         ("later, bad version", True),
         ("later, no version", True),
+        ("much later", False),
+        ("much older", True),
         ("not a result", True),
     ],
 )
@@ -1564,7 +1568,8 @@ def test_only_an_older_result_on_the_entry_is_overwritten(
 ) -> None:
     """A reaper ending an old job does not overwrite a later probe's result: the result there is kept if it was checked
     later, or at the same time by a run whose id is not smaller. One that is not a result as written counts as older:
-    one of its fields left out or not of its kind (R1-01), or a time that is no fixed instant (R1-02)."""
+    one of its fields left out or not of its kind (R1-01), or a time that is no fixed instant (R1-02). A time as
+    PostgreSQL writes one into JSON is one, its year past four digits or before the first too (R3-02)."""
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1660,23 +1665,31 @@ def test_writing_a_result_waits_for_a_save_of_its_entry(
     assert probe_record(live_db, provider) == expected
 
 
-def lock_waits(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+def lock_waits(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[str, str]], list[bool]]:
     """For each write of a probe's result: the lock_timeout before the write-back sets its own, and the one in force
-    as the entry's row is taken, each read in the write-back's own transaction (R1-03, R2-02)."""
-    executing, before, seen = jobs.Writes.execute, [], []
+    as the entry's row is taken (R1-03, R2-02); and, as the result is written, whether the statement_timeout is set
+    back to what it was (R3-01). Each read in the write-back's own transaction."""
+    executing = jobs.Writes.execute
+    before: list[tuple[str, str]] = []
+    seen: list[tuple[str, str]] = []
+    set_back: list[bool] = []
+    settings = text("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
 
     def execute(self: jobs.Writes, statement: Any, parameters: Any = None) -> Any:
         sql = getattr(statement, "text", None)
-        if sql in (probe.RECORD_LOCK_TIMEOUT, probe.ENTRY_FOR_RECORD):
-            now = executing(self, text("SELECT current_setting('lock_timeout')")).scalar_one()
+        if sql in (probe.RECORD_LOCK_TIMEOUT, probe.ENTRY_FOR_RECORD, probe.RECORD):
+            found: Any = executing(self, settings).one()
+            lock, statement_now = str(found[0]), str(found[1])
             if sql == probe.RECORD_LOCK_TIMEOUT:
-                before.append(now)
+                before.append((lock, statement_now))
+            elif sql == probe.ENTRY_FOR_RECORD:
+                seen.append((before[-1][0], lock))
             else:
-                seen.append((before[-1], now))
+                set_back.append(statement_now == before[-1][1])
         return executing(self, statement, parameters)
 
     monkeypatch.setattr(jobs.Writes, "execute", execute)
-    return seen
+    return seen, set_back
 
 
 def test_a_result_whose_entry_stays_held_past_the_wait_is_written_by_the_reaper(
@@ -1688,7 +1701,7 @@ def test_a_result_whose_entry_stays_held_past_the_wait_is_written_by_the_reaper(
     then left to its lease. Once the row is let go and the lease has run out, the reaper ends the job succeeded and
     writes the result. R2-02: each write-back waits for the entry's row half a second, from no limit before."""
     monkeypatch.setattr(probe, "RECORD_LOCK_WAIT", 0.5)
-    waits = lock_waits(monkeypatch)
+    waits, set_back = lock_waits(monkeypatch)
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1715,7 +1728,7 @@ def test_a_result_whose_entry_stays_held_past_the_wait_is_written_by_the_reaper(
                 holder.execute("ROLLBACK")
     with live_db.admin() as su:
         su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
-    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_id in jobs.reap(engine, account.workspace_id) and set_back == [True]
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
     run, checked_at = deciding(live_db, job_id, "ok")
     assert probe_record(live_db, provider) == as_recorded(True, checked_at, job_id, run, version)
@@ -1797,7 +1810,7 @@ def test_the_reaper_waits_for_a_held_entry_no_longer_than_for_any_row(
     the save, which lets the row go after at most 2.5 seconds, before the reaping is joined, however long it takes.
     Once the row is let go, the next round ends the job and writes its result."""
     monkeypatch.setattr(probe, "RECORD_LOCK_WAIT", 5.0)
-    waits = lock_waits(monkeypatch)
+    waits, set_back = lock_waits(monkeypatch)
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1825,7 +1838,8 @@ def test_the_reaper_waits_for_a_held_entry_no_longer_than_for_any_row(
             reaping.join(10)
     assert ended_while_held and reaped == [[]] and waits == [("200ms", "200ms")]
     assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
-    assert job_id in jobs.reap(engine, account.workspace_id) and waits == [("200ms", "200ms")] * 2
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert waits == [("200ms", "200ms")] * 2 and set_back == [True]
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
     assert probe_record(live_db, provider) == as_recorded(True, checked(live_db, run), job_id, run, version)
 
@@ -1852,13 +1866,17 @@ def test_capabilities_that_are_no_object_give_way_to_one_holding_the_result(
 
 
 @pytest.mark.parametrize(
-    "at", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+14:00"], ids=["after 9999 in UTC", "before 1 in UTC"]
-)
+    "at",
+    ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+14:00", "10000-01-01T00:59:59+00:00",
+     "0001-12-31T10:00:00+00:00 BC"],
+    ids=["after 9999 in UTC", "before 1 in UTC", "in 10000", "before Christ"],
+)  # fmt: skip
 def test_a_check_time_no_python_datetime_holds_is_written_as_the_run_recorded_it(
     at: str, engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
 ) -> None:
     """R2-01: the deciding run was checked at a time PostgreSQL holds but a Python datetime does not (in UTC, the year
-    10000 or the year 0). The job ends, and the result holds the run's own text, the same instant."""
+    10000 or the year 0). The job ends, and the result holds the run's own text, the same instant; as PostgreSQL
+    writes such a time into JSON in UTC too (R3-02)."""
     account, provider = entry()
     version = confirmed(live_db, provider)
     job_id = queued(engine, live_db, account, provider)
@@ -1869,3 +1887,57 @@ def test_a_check_time_no_python_datetime_holds_is_written_as_the_run_recorded_it
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ("succeeded", 3, None)
     assert probe_record(live_db, provider) == as_recorded(True, at, job_id, run, version)
+
+
+def test_the_reaper_waits_for_its_entry_no_longer_in_all_however_many_hold_it(
+    engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-01: two transactions hold the entry's row (FOR SHARE, as two last hops do). The one the reaper waits for lets
+    it go within the reaper's wait (made 2 seconds here), the other later: each wait alone is within the limit, both
+    are not. The limit bounds the whole statement that takes the row: the job is left to the next round when it runs
+    out, not ended once both let go."""
+    monkeypatch.setattr(jobs, "REAP_LOCK_TIMEOUT", text("SET LOCAL lock_timeout = '2s'"))
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    job = expired_last_claim(engine, live_db, account, job_id)
+    run = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=5)
+    settled_now(live_db, run, *SETTLED["ok"])
+    reaped: list[object] = []
+
+    def reap() -> None:
+        try:
+            reaped.append(jobs.reap(engine, account.workspace_id))
+        except Exception as exc:  # inspected below
+            reaped.append(exc)
+
+    with live_db.admin() as one, live_db.admin() as other, live_db.admin() as watcher:
+        holders = {one.info.backend_pid: one, other.info.backend_pid: other}
+        for holder in holders.values():
+            holder.execute("BEGIN")
+            holder.execute("SELECT 1 FROM provider_configs WHERE id = %s FOR SHARE", (provider,))
+        reaping = threading.Thread(target=reap)
+        started, waited_on = time.monotonic(), None
+        try:
+            reaping.start()
+            while waited_on is None and time.monotonic() < started + 1.0:
+                for pid in holders:
+                    found = watcher.execute(
+                        "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", (pid,)
+                    ).fetchone()
+                    if found != (0,):
+                        waited_on = pid
+                time.sleep(0.01)
+            assert waited_on is not None
+            time.sleep(max(0.0, started + 1.4 - time.monotonic()))
+            holders.pop(waited_on).execute("COMMIT")  # within the wait; the other is waited for from now
+            reaping.join(max(0.0, started + 2.8 - time.monotonic()))
+            ended_while_held = not reaping.is_alive()
+        finally:
+            for holder in holders.values():
+                holder.execute("COMMIT")
+            reaping.join(10)
+    assert ended_while_held and reaped == [[]]
+    assert job_row(live_db, job_id) == ("running", 3, None) and probe_record(live_db, provider) is None
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
