@@ -3,21 +3,30 @@ import { AccessTokens } from './AccessTokens.tsx';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
+import { Models } from './Models.tsx';
 import { PasswordDialog } from './PasswordDialog.tsx';
 import { useNotify } from './notices.tsx';
 import { navigate } from './router.ts';
 import { useSession } from './session.tsx';
 import { Button } from './ui/Button.tsx';
 
-type Section = 'prefs' | 'tokens';
+type Section = 'prefs' | 'models' | 'tokens';
 /** The sections served so far, by address, in the prototype's order; the other seven come with their own tasks. */
-export const SECTIONS: Partial<Record<string, Section>> = { '/settings': 'prefs', '/settings/tokens': 'tokens' };
-const NAMES: Record<Section, MessageKey> = { prefs: 'settings.section.prefs', tokens: 'settings.section.tokens' };
+export const SECTIONS: Partial<Record<string, Section>> = {
+  '/settings': 'prefs',
+  '/settings/models': 'models',
+  '/settings/tokens': 'tokens',
+};
+const NAMES: Record<Section, MessageKey> = {
+  prefs: 'settings.section.prefs',
+  models: 'settings.section.models',
+  tokens: 'settings.section.tokens',
+};
 
 /**
  * Settings (w18-settings). Preferences: the interface language, and the account, where the sign-in password is changed
- * and this device signs out. Access tokens (T015): the tokens for the extension, the CLI and MCP, and the signed-in
- * devices.
+ * and this device signs out. Models (T029): the workspace's model entries. Access tokens (T015): the tokens for the
+ * extension, the CLI and MCP, and the signed-in devices.
  */
 export function Settings({ section }: { section: Section }) {
   const text = useText();
@@ -62,6 +71,8 @@ export function Settings({ section }: { section: Section }) {
         </nav>
         {section === 'tokens' ? (
           <AccessTokens />
+        ) : section === 'models' ? (
+          <Models />
         ) : (
           <div className="stack">
             <section className="panel">
