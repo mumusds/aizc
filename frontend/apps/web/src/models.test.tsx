@@ -176,3 +176,35 @@ test('a session gone when the settings are read shows the sign-in page', async (
   assert.equal(container.querySelector('[role="alert"]')?.textContent, zh['auth.session_ended']);
   assert.ok(!notices().includes(zh['auth.unavailable']), 'the sign-in page says it; no second notice');
 });
+
+test('a page brought back from the back-forward cache reads the settings again; an older answer coming last is not shown', async () => {
+  let first: (answer: Response) => void = () => {};
+  const asked = server(
+    () => new Promise<Response>((resolve) => (first = resolve)) as unknown as Response,
+    () => json(200, settings([entry({ name: '后来的' })])),
+  );
+  const container = await open();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: false })));
+  assert.deepEqual(asked, ['GET /api/v1/settings/ai'], 'a page shown for the first time is not read twice');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  assert.deepEqual(asked, ['GET /api/v1/settings/ai', 'GET /api/v1/settings/ai']);
+  assert.equal(rows(container)[0]?.[0], '后来的');
+  await act(async () => first(json(200, settings([entry({ name: '先前的' })]))));
+  assert.deepEqual(
+    rows(container).map((row) => row[0]),
+    ['后来的'],
+  );
+});
+
+test('a reading that fails after the section closed says nothing', async () => {
+  let fail: () => void = () => {};
+  server(
+    () => new Promise<Response>((_, reject) => (fail = () => reject(new TypeError('offline')))) as unknown as Response,
+  );
+  const container = await open();
+  globalThis.fetch = (async () => json(200, { items: [] })) as typeof fetch; // the tokens section's own readings
+  await act(async () => (container.querySelectorAll('.subnav a')[2] as HTMLElement).click());
+  assert.equal(dom.window.location.pathname, '/settings/tokens');
+  await act(async () => fail());
+  assert.ok(!notices().includes(zh['auth.unavailable']));
+});
