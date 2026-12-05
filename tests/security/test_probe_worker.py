@@ -965,16 +965,26 @@ def test_checks_after_all_that_cannot_be_made_in_time_leave_the_refusal_as_it_wa
         assert held.wait(10)
 
     between(monkeypatch, hold)
+    attempted, attempting = [], probe.run
+
+    def timed(*args: Any, **kwargs: Any) -> worker.Outcome:
+        try:
+            return attempting(*args, **kwargs)
+        finally:  # the attempt's end, the row still held; writing it back waits for the row (T029 slice 4c-2b)
+            attempted.append((time.monotonic() - started, holder.is_alive()))
+            release.set()
+
+    monkeypatch.setattr(probe, "run", timed)
     try:
         started = time.monotonic()
         run_once(engine, config, account, None)
-        took, still_held = time.monotonic() - started, holder.is_alive()
     finally:
         release.set()
         holder.join(10)
-    assert still_held and took < 5
+    assert len(attempted) == 1 and attempted[0][0] < 5 and attempted[0][1]
     assert job_row(live_db, job) == ("failed", 1, "address_not_allowed")
     assert outcomes(live_db, job) == [("failed", "failed")]
+    assert probe_record(live_db, provider) is None  # the entry's model changed meanwhile: not this version's result
 
 
 def test_what_checks_after_all_find_in_time_counts_however_long_the_connection_takes_to_let_go(
@@ -1393,3 +1403,263 @@ def test_the_reaper_waits_for_a_run_in_flight_beside_one_that_ended_failed(
                        (probe.TIMEOUT + egress.PROBE_GRACE + 10, still))  # fmt: skip
     assert job_id in jobs.reap(engine, account.workspace_id)
     assert job_row(live_db, job_id) == ended
+
+
+# T029 slice 4c-2b: how a probe job ended is written to its entry's capabilities (`probe`), in the transaction that
+# ends it, by the run that decided it, only for the version confirmed, and only over an older result (ADR-036 point 6,
+# write-back).
+
+
+def probe_record(live_db: LiveDatabase, entry: uuid.UUID) -> Any:
+    with live_db.admin() as su:
+        found = su.execute("SELECT capabilities->'probe' FROM provider_configs WHERE id = %s", (entry,)).fetchone()
+    assert found is not None
+    return found[0]
+
+
+def deciding(live_db: LiveDatabase, job_id: uuid.UUID, outcome: str) -> tuple[uuid.UUID, str]:
+    """The first run of the job that ended so, and when it was checked, as the run records it."""
+    with live_db.admin() as su:
+        found = su.execute(
+            "SELECT id, result->>'checked_at' FROM ai_runs WHERE job_id = %s AND result->>'probe_outcome' = %s"
+            " ORDER BY created_at, id LIMIT 1",
+            (job_id, outcome),
+        ).fetchone()
+    assert found is not None and found[1] is not None
+    return found[0], found[1]
+
+
+def as_recorded(live_db: LiveDatabase, healthy: bool, checked_at: str, job_id: uuid.UUID, run: uuid.UUID,
+                version: str) -> dict[str, Any]:  # fmt: skip
+    """The record as the database writes it: its time as jsonb renders a timestamptz."""
+    with live_db.admin() as su:
+        found = su.execute(
+            "SELECT jsonb_build_object('healthy', %s::boolean, 'checked_at', %s::timestamptz, 'job_id', %s::uuid,"
+            " 'run_id', %s::uuid, 'version', %s::text)",
+            (healthy, checked_at, job_id, run, version),
+        ).fetchone()
+    assert found is not None
+    return cast(dict[str, Any], found[0])
+
+
+@pytest.mark.parametrize("ended", ["ok", "failed"])
+def test_how_a_probe_ended_on_its_entry_is_written_to_the_entry(
+    ended: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """Answered: the job succeeded, written back by complete, and the entry is healthy. Refused on the entry (disabled):
+    the job failed, written back by fail, and the entry is not healthy. Either way the record holds when the deciding
+    run was checked, the job's and the run's ids, and the version probed."""
+    account, provider = entry()
+    version = confirmed(live_db, provider)
+    job_id = queued(engine, live_db, account, provider)
+    if ended == "failed":
+        with live_db.admin() as su:
+            su.execute("UPDATE provider_configs SET enabled = false WHERE id = %s", (provider,))
+    run_once(engine, live_config, account, Fake())
+    assert job_row(live_db, job_id)[0] == ("succeeded" if ended == "ok" else "failed")
+    run, checked_at = deciding(live_db, job_id, ended)
+    expected = as_recorded(live_db, ended == "ok", checked_at, job_id, run, version)
+    assert probe_record(live_db, provider) == expected
+
+
+@pytest.mark.parametrize("how", ["another model", "too little allowed", "reaped with no run"])
+def test_a_probe_that_ended_on_no_result_of_its_entry_leaves_the_entry_s_record(
+    how: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]],
+) -> None:  # fmt: skip
+    """`provider_changed`, `max_cost_exhausted`, `lease_expired`: nothing was learnt of the entry, and the result an
+    earlier probe wrote stays as it was."""
+    account, provider = entry()
+    earlier = {"healthy": True, "checked_at": "2026-01-01T00:00:00+00:00", "job_id": str(uuid.uuid4()),
+               "run_id": str(uuid.uuid4()), "version": confirmed(live_db, provider)}  # fmt: skip
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb)"
+                   " WHERE id = %s", (json.dumps(earlier), provider))  # fmt: skip
+    job_id = queued(engine, live_db, account, provider, cents=5 if how == "too little allowed" else 29)
+    if how == "reaped with no run":
+        expired_last_claim(engine, live_db, account, job_id)
+        assert job_id in jobs.reap(engine, account.workspace_id)
+    else:
+        if how == "another model":
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+        run_once(engine, live_config, account, Fake())
+    code = {"another model": "provider_changed", "too little allowed": "max_cost_exhausted"}.get(how, "lease_expired")
+    assert job_row(live_db, job_id)[0::2] == ("failed", code)
+    assert probe_record(live_db, provider) == earlier
+
+
+def test_a_result_of_the_version_confirmed_is_not_written_to_an_entry_changed_since(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """An earlier attempt's run ended ok; the entry was given another model before the job was written back. The job
+    succeeds on that run (ADR-036 point 6), but the result is the old version's: the entry's record is not written."""
+    account, provider = entry()
+    job_id = queued(engine, live_db, account, provider)
+    run = earlier_run(live_db, account, provider, of_job(job_id), "running", reserved=str(CEILING), age=5)
+    settled_now(live_db, run, "succeeded", {"probe_outcome": "ok", "status": 200})
+    with live_db.admin() as su:
+        su.execute("UPDATE provider_configs SET model_name = 'other' WHERE id = %s", (provider,))
+    fake = Fake()
+    run_once(engine, live_config, account, fake)
+    assert job_row(live_db, job_id) == ("succeeded", 1, None) and fake.calls == []
+    assert probe_record(live_db, provider) is None
+
+
+SMALLEST, LARGEST = "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"
+# The result there: its time, seconds from when the deciding run was checked (or a text that is no time), and its run
+# (the deciding run's own id, or another), or no result at all.
+THERE = {
+    "older": (-1, "same"), "later": (1, "same"), "same time smaller run": (0, SMALLEST),
+    "same time larger run": (0, LARGEST), "the same": (0, "same"), "bad time": ("not a time", "same"),
+    "bad run": (0, "not an id"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("there", "written"),
+    [
+        ("older", True),
+        ("later", False),
+        ("same time smaller run", True),
+        ("same time larger run", False),
+        ("the same", False),
+        ("bad time", True),
+        ("bad run", True),
+        ("not a result", True),
+    ],
+)
+def test_only_an_older_result_on_the_entry_is_overwritten(
+    there: str, written: bool, engine: Engine, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]]
+) -> None:
+    """A reaper ending an old job does not overwrite a later probe's result: the result there is kept if it was checked
+    later, or at the same time by a run whose id is not smaller. One that is not a result as written counts as older."""
+    account, provider = entry()
+    version = confirmed(live_db, provider)
+    job_id = queued(engine, live_db, account, provider)
+    job = last_claim(engine, live_db, account, job_id)
+    run = earlier_run(live_db, account, provider, job, "running", reserved=str(CEILING), age=5)
+    settled_now(live_db, run, "succeeded", {"probe_outcome": "ok", "status": 200})
+    _, checked_at = deciding(live_db, job_id, "ok")
+    with live_db.admin() as su:
+        stored: Any = "not a result"
+        if there in THERE:
+            shift, of_run = THERE[there]
+            at: Any = shift
+            if isinstance(shift, int):
+                found = su.execute("SELECT to_jsonb(%s::timestamptz + make_interval(secs => %s))", (checked_at, shift))
+                at = found.fetchone()[0]  # type: ignore[index]
+            stored = {"healthy": False, "checked_at": at, "job_id": str(uuid.uuid4()),
+                      "run_id": str(run) if of_run == "same" else of_run, "version": version}  # fmt: skip
+        su.execute("UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb)"
+                   " WHERE id = %s", (json.dumps(stored), provider))  # fmt: skip
+        su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+    expected = as_recorded(live_db, True, checked_at, job_id, run, version) if written else stored
+    assert probe_record(live_db, provider) == expected
+
+
+def entry_saved_first(
+    live_db: LiveDatabase, monkeypatch: pytest.MonkeyPatch, provider: uuid.UUID, change: str
+) -> list[bool]:
+    """As the worker writes the job's success back (jobs.complete), another transaction saves the entry (`change`, its
+    row's lock taken), and commits once a session waits for that row, or after 10 seconds. Returns a list that holds,
+    once it committed, whether one was seen waiting."""
+    completing, seen = jobs.complete, []
+
+    def complete(*args: Any, **kwargs: Any) -> None:
+        with live_db.admin() as holder, live_db.admin() as watcher:
+            holder.execute("BEGIN")
+            holder.execute(change, (provider,))
+
+            def commit_once_waited() -> None:
+                waited, deadline = False, time.monotonic() + 10
+                try:
+                    while not waited and time.monotonic() < deadline:
+                        found = watcher.execute(
+                            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                            (holder.info.backend_pid,),
+                        ).fetchone()
+                        waited = found != (0,)
+                        time.sleep(0.02)
+                finally:
+                    holder.execute("COMMIT")
+                    seen.append(waited)
+
+            releasing = threading.Thread(target=commit_once_waited)
+            releasing.start()
+            try:
+                completing(*args, **kwargs)
+            finally:
+                releasing.join(15)
+
+    monkeypatch.setattr(jobs, "complete", complete)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("change", "written"),
+    [
+        ("UPDATE provider_configs SET enabled = enabled WHERE id = %s", True),
+        ("UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{prices,input}', '200') WHERE id = %s",
+         False),
+    ],
+    ids=["same version", "another price"],
+)  # fmt: skip
+def test_writing_a_result_waits_for_a_save_of_its_entry(
+    change: str, written: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    entry: Callable[..., tuple[Account, uuid.UUID]], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The entry is being saved as the probe's success is written back: the write-back waits for the save, and then
+    writes the result only if the entry is still the version probed (another price is another version)."""
+    account, provider = entry()
+    version = confirmed(live_db, provider)
+    job_id = queued(engine, live_db, account, provider)
+    waited = entry_saved_first(live_db, monkeypatch, provider, change)
+    run_once(engine, live_config, account, Fake())
+    assert waited == [True] and job_row(live_db, job_id) == ("succeeded", 1, None)
+    run, checked_at = deciding(live_db, job_id, "ok")
+    expected = as_recorded(live_db, True, checked_at, job_id, run, version) if written else None
+    assert probe_record(live_db, provider) == expected
+
+
+def test_a_result_whose_entry_stays_held_past_the_wait_is_written_by_the_reaper(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, entry: Callable[..., tuple[Account, uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The probe's last attempt is answered, but its entry's row stays held (a save that does not end) past the
+    write-back's wait (cut to half a second): the job's success is not written, its outcome written back once more,
+    then left to its lease. Once the row is let go and the lease has run out, the reaper ends the job succeeded and
+    writes the result."""
+    monkeypatch.setattr(probe, "RECORD_LOCK_WAIT", 0.5)
+    account, provider = entry()
+    version = confirmed(live_db, provider)
+    job_id = queued(engine, live_db, account, provider)
+    last_attempt(live_db, job_id)
+    completing = jobs.complete
+    writes: list[float] = []
+    with live_db.admin() as holder:
+
+        def complete(*args: Any, **kwargs: Any) -> None:
+            if not writes:  # the entry's row taken as the success is first written back
+                holder.execute("BEGIN")
+                holder.execute("UPDATE provider_configs SET enabled = enabled WHERE id = %s", (provider,))
+            writes.append(time.monotonic())
+            completing(*args, **kwargs)
+
+        monkeypatch.setattr(jobs, "complete", complete)
+        try:
+            run_once(engine, live_config, account, Fake())
+            assert len(writes) == 2 and job_row(live_db, job_id) == ("running", 3, None)
+            assert probe_record(live_db, provider) is None
+        finally:
+            if writes:
+                holder.execute("ROLLBACK")
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = %s", (job_id,))
+    assert job_id in jobs.reap(engine, account.workspace_id)
+    assert job_row(live_db, job_id) == ("succeeded", 3, None)
+    run, checked_at = deciding(live_db, job_id, "ok")
+    assert probe_record(live_db, provider) == as_recorded(live_db, True, checked_at, job_id, run, version)
