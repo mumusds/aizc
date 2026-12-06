@@ -769,6 +769,11 @@ def test_a_key_echoed_back_is_not_shown_where_it_is_refused(
         check(dataclasses.replace(seen, recorded=[*seen.recorded, {"echoed": KEY}]), model)
     assert KEY not in str(refused.getrepr(style="long", funcargs=True, tbfilter=False))
     assert repr(seen) == "Seen(...)"
+    deep: Any = {"echoed": KEY}  # nested deeper than a recursive walk goes: found all the same (R4-03)
+    for _ in range(100_000):
+        deep = [deep]
+    with pytest.raises(AssertionError, match="the key is recorded"):
+        check(dataclasses.replace(seen, recorded=[*seen.recorded, deep]), model)
 
 
 def test_a_call_that_fails_once_sent_still_leaves_its_evidence(
