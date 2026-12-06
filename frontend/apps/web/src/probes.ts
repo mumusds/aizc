@@ -76,16 +76,24 @@ export function outcomeOf(failure: unknown, again = false): Outcome {
 export const FOLLOW_FIRST_MS = 1000;
 export const FOLLOW_FIRST_FOR_MS = 10_000;
 export const FOLLOW_LATER_MS = 5000;
-const STATUS_URL = /^\/api\/v1(\/jobs\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+// getJob's address: the path as written, the job's UUID in either case.
+const STATUS_URL = /^\/api\/v1(\/jobs\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))$/;
 const ENDED = new Set(['succeeded', 'failed', 'cancelled']);
 
-/** getJob's path from a 202's JobReceipt (its status_url), or null when the receipt names no job of this API. */
-export function jobPath(receipt: unknown): string | null {
+/**
+ * The job a 202's JobReceipt names by its status_url: getJob's path (as api() takes it) and the job's id; null when
+ * the receipt names no job of this API.
+ */
+export function jobOf(receipt: unknown): { path: string; id: string } | null {
   const url = typeof receipt === 'object' && receipt !== null ? (receipt as { status_url?: unknown }).status_url : null;
-  return typeof url === 'string' ? (STATUS_URL.exec(url)?.[1] ?? null) : null;
+  const found = typeof url === 'string' ? STATUS_URL.exec(url) : null;
+  return found?.[1] && found[2] ? { path: found[1], id: found[2].toLowerCase() } : null;
 }
 
-/** A test's job as it ended (getJob), or `lost` when getJob says it cannot be read (403, 404, 422). */
+/**
+ * A test's job as it ended (getJob), or `lost` when getJob says it cannot be read (403, 404, 422): its row cleared, or
+ * the browser's session now another account's (signed in from another tab), whose workspace does not have it.
+ */
 export type Ending = { state: 'succeeded' | 'failed' | 'cancelled'; error_code: string | null } | 'lost';
 
 /** Waits `ms`; false when `over` aborts first. */
@@ -106,19 +114,21 @@ const pause = (ms: number, over: AbortSignal) =>
 /**
  * Reads a test's job (`read`, getJob) until it ends, then gives how; null once `over` aborts (the page left, the
  * section closed, as it is when the session ends). An answer that says nothing sure (none, a 503, a 429, a body not a
- * job) is read again at the next turn.
+ * job, another job than `id`) is read again at the next turn.
  */
 export async function followed(
   read: (signal: AbortSignal) => Promise<unknown>,
+  id: string,
   over: AbortSignal,
 ): Promise<Ending | null> {
   const start = Date.now();
   for (;;) {
     if (!(await pause(Date.now() - start < FOLLOW_FIRST_FOR_MS ? FOLLOW_FIRST_MS : FOLLOW_LATER_MS, over))) return null;
     try {
-      const job = (await read(over)) as { state?: unknown; error_code?: unknown } | null;
+      const job = (await read(over)) as { id?: unknown; state?: unknown; error_code?: unknown } | null;
       const code = job?.error_code;
-      if (typeof job?.state === 'string' && ENDED.has(job.state) && (typeof code === 'string' || code === null))
+      const its = typeof job?.id === 'string' && job.id.toLowerCase() === id;
+      if (its && typeof job?.state === 'string' && ENDED.has(job.state) && (typeof code === 'string' || code === null))
         return { state: job.state as 'succeeded' | 'failed' | 'cancelled', error_code: code };
     } catch (failure) {
       if (failure instanceof ApiFailure && [403, 404, 422].includes(failure.status)) return 'lost';
@@ -141,12 +151,9 @@ const OWN = new Map<string, MessageKey>([
   ['provider_changed', 'settings.models.probe.provider_changed'],
 ]);
 
-/**
- * What a test's end says (ADR-042 point 5), or null for nothing: a job cancelled was not tested, and none of these is
- * its; one that could not be read shows in the status once the settings are read.
- */
-export function endingSaid(ending: Ending): MessageKey | null {
-  if (ending === 'lost' || ending.state === 'cancelled') return null;
+/** What a test's end says (ADR-042 point 5), or null for nothing: a job cancelled was not tested. */
+export function endingSaid(ending: Exclude<Ending, 'lost'>): MessageKey | null {
+  if (ending.state === 'cancelled') return null;
   if (ending.state === 'succeeded') return 'settings.models.probe.ok';
   const code = ending.error_code ?? '';
   if (BLOCKED.has(code)) return 'settings.models.probe.blocked';

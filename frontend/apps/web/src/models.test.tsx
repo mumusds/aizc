@@ -4276,9 +4276,9 @@ test("changed (409) and a new day's reading taking over fails without a word (sa
 
 // 5d-2a: a queued test's job is followed (ADR-042 point 5).
 const JOB = `GET ${RECEIPT.status_url}`;
-const job = (state: string, error_code: string | null = null, status = 200) =>
+const job = (state: string, error_code: string | null = null, status = 200, id: string = RECEIPT.job_id) =>
   json(status, {
-    id: RECEIPT.job_id,
+    id,
     state,
     stage: 'ai_probe',
     attempt: 1,
@@ -4389,6 +4389,8 @@ for (const [what, answer] of [
   ['a body that is not a job', () => json(200, { state: 'succeeded' })],
   ['a state outside the contract', () => job('finished')],
   ['a yes outside the contract (203)', () => job('succeeded', null, 203)],
+  ['the end of another job', () => job('succeeded', null, 200, '00000000-0000-4000-8000-0000000000ef')],
+  ['an end that names no job', () => json(200, { state: 'succeeded', error_code: null })],
 ] as const) {
   test(`a job read answered with ${what} is read again at the next turn`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -4439,7 +4441,8 @@ test('a job read with no whole answer in 30 seconds is given up, and read again'
 });
 
 for (const status of [403, 404, 422]) {
-  test(`a job that cannot be read (${status}) is no longer read: nothing is said, the settings are read again`, async () => {
+  // The browser's session may be another account's now (signed in from another tab): the settings would be its.
+  test(`a job that cannot be read (${status}) is no longer read: nothing is said, nor are the settings read`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const asked = server(
       () => json(200, settings([entry({ name: '云' })])),
@@ -4451,10 +4454,11 @@ for (const status of [403, 404, 422]) {
     await click(testButton(container, 0));
     await click(confirmButton());
     await tick(1000);
-    assert.deepEqual(asked, [GET, TEST, JOB, GET]);
+    assert.deepEqual(asked, [GET, TEST, JOB]);
     assert.deepEqual(notices(), [testing('云')]);
+    assert.equal(rows(container)[0]?.[0], '云', 'the settings shown stay');
     await tick(60_000);
-    assert.deepEqual(asked, [GET, TEST, JOB, GET], 'not read again');
+    assert.deepEqual(asked, [GET, TEST, JOB], 'nothing more read');
   });
 }
 
@@ -4555,6 +4559,8 @@ for (const [what, receipt] of [
   ['names no job', { job_id: RECEIPT.job_id }],
   ['names another place', { ...RECEIPT, status_url: `https://elsewhere.example${RECEIPT.status_url}` }],
   ['names no job of this API', { ...RECEIPT, status_url: '/api/v1/ingestions/00000000-0000-4000-8000-0000000000ab' }],
+  ['writes the path in other case', { ...RECEIPT, status_url: RECEIPT.status_url.toUpperCase() }],
+  ['writes the jobs in other case', { ...RECEIPT, status_url: RECEIPT.status_url.replace('jobs', 'JOBS') }],
 ] as const) {
   test(`a receipt that ${what} is not followed: the status shows the outcome when the settings are read`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -4586,7 +4592,7 @@ test('two tests followed at once are each said with their own name', async () =>
     () => json(202, RECEIPT),
     () => json(202, other),
     () => job('succeeded'),
-    () => job('failed', 'provider_http_4xx'),
+    () => job('failed', 'provider_http_4xx', 200, other.job_id),
     () => json(200, read), // for the first to end
     () => json(200, read), // for the second: the first reading was on its way as it ended
   );
@@ -4601,4 +4607,21 @@ test('two tests followed at once are each said with their own name', async () =>
     said('settings.models.probe.ok', '本一'),
     said('settings.models.probe.down', '本二'),
   ]);
+});
+
+test("a receipt naming its job's UUID in capitals is followed: the job read is that one", async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const upper = `/api/v1/jobs/${RECEIPT.job_id.toUpperCase()}`;
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(202, { ...RECEIPT, status_url: upper }),
+    () => job('succeeded'), // getJob writes the id as the database does: in small letters
+    () => json(200, settings([entry({ name: '云' })])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, `GET ${upper}`, GET]);
+  assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
 });
