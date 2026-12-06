@@ -5,6 +5,7 @@ these stops before any test starts (tests/conftest.py), and each such test check
 
 - `--run-live`, which only the G5 command in quality/gates.json passes;
 - no `--showlocals`: a failing test's locals could hold the key;
+- assertions on (no python -O): the checks below are assertions;
 - TECHVAULT_RUN_LIVE_TESTS=1;
 - the model and its money, all named: TECHVAULT_LIVE_BASE_URL (an https address with a host and nothing that could
   hold a secret), TECHVAULT_LIVE_MODEL, TECHVAULT_LIVE_API_KEY (a key of its own with a spending cap, docs/40),
@@ -16,9 +17,11 @@ these stops before any test starts (tests/conftest.py), and each such test check
   on origin's main fetched now and here (scripts/approvals.py, ADR-018), origin's main not moved since (docs/40
   section 7: a withdrawal on main stops a branch that has not merged it). Asked last: it fetches.
 
-tests/evaluation runs whole or not at all (`filtered`): G5 passes only on the evaluation set (ADR-025), so a run that
-leaves part of it out (-k, -m, --deselect, --ignore, a path within it) stops too. No refusal quotes a value given,
-and the environment is handed around wrapped (`Env`): a traceback shows a frame's arguments.
+tests/evaluation runs whole or not at all (`filtered`), and with --run-live alone: G5 passes only on the evaluation
+set (ADR-025), so a run that leaves part of it out (-k, -m, --deselect, --ignore, -o python_files, a path within it;
+the tests in REQUIRED, each once) or adds other tests stops too. No refusal quotes a value given, and the environment
+is handed around wrapped (`Env`): a traceback shows a frame's arguments. The approval is asked of this repository
+alone, whatever GIT_ variables say (a hook's GIT_DIR, say).
 
 A call is checked to have gone through the production adapter and not the fake (`check`): the app and the egress get
 no fake, the entry is an openai_compatible one, the request went over the network (outbound.post_json), never to the
@@ -35,14 +38,16 @@ import importlib.util
 import json
 import os
 import secrets
+import shutil
+import subprocess
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from fnmatch import fnmatch
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -84,6 +89,13 @@ ALLOW_REMOTE = (
 NO_ROUTING = dict.fromkeys(("generation_public", "generation_private", "embedding", "rerank"))
 # Synthetic text only: nothing of anyone's content goes to the model (AGENTS.md).
 PAYLOAD = {"messages": [{"role": "user", "content": "Reply with the single word: ok"}], "max_tokens": 16}
+# The tests G5 is, each to run once (R3-01): its file under tests/evaluation and its name. T099 adds the evaluation
+# set's own when it replaces the one that stands for it.
+REQUIRED = (
+    "test_evaluation_set.py::test_the_signed_evaluation_set_meets_its_targets",
+    "test_live_model.py::test_a_real_model_answers_through_the_production_adapter",
+)
+GIT = shutil.which("git") or "git"
 
 
 @dataclass(frozen=True)
@@ -126,9 +138,34 @@ def _script(root: Path, name: str) -> ModuleType:
     return module
 
 
+def _local_git_variables() -> list[str] | None:
+    """The variables that point git at a repository other than the one it runs in (GIT_DIR, GIT_INDEX_FILE,
+    GIT_CONFIG_PARAMETERS...), as git itself lists them; None if it cannot be asked."""
+    clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    try:
+        listed = subprocess.run(
+            [GIT, "rev-parse", "--local-env-vars"], capture_output=True, text=True, timeout=30, env=clean, check=True
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return listed.stdout.split()
+
+
 def approved(root: Path = ROOT) -> bool:
     """Whether a real model may be paid for now, decided as scripts/run_gates.py decides before it starts G5: the
-    approval valid on origin's main fetched now (main_billing), then here, then origin's main not moved since."""
+    approval valid on origin's main fetched now (main_billing), then here, then origin's main not moved since. Asked
+    of root's repository and its origin alone: none of the variables that would point git elsewhere (a hook's
+    GIT_DIR) reaches the steps, and they are as they were afterwards (R3-04)."""
+    names = _local_git_variables()
+    if names is None:
+        return False
+    with pytest.MonkeyPatch.context() as patch:
+        for name in names:
+            patch.delenv(name, raising=False)
+        return _approved(root)
+
+
+def _approved(root: Path) -> bool:
     gates = _script(root, "run_gates")
     blocked, main_sha = gates.main_billing(root)
     if blocked is not None:
@@ -168,7 +205,12 @@ def _https(url: str) -> bool:
 
 
 def refusal(
-    run_live: bool, env: Mapping[str, str], is_approved: Callable[[], bool], *, showlocals: bool = False
+    run_live: bool,
+    env: Mapping[str, str],
+    is_approved: Callable[[], bool],
+    *,
+    showlocals: bool = False,
+    optimized: bool = False,
 ) -> str | None:
     """Why tests/evaluation must not run, or None. The values given are never quoted (the key among them). The
     approval is asked last: it fetches origin's main."""
@@ -176,6 +218,8 @@ def refusal(
         return "tests/evaluation calls a real model: only as G5, with --run-live (scripts/run_gates.py --gates G5)"
     if showlocals:
         return "tests/evaluation does not run with --showlocals (-l): a failing test's locals could hold the key"
+    if optimized:
+        return "tests/evaluation does not run with python -O: its checks are assertions, which -O removes"
     if env.get(SWITCH) != "1":
         return f"tests/evaluation calls a real model: {SWITCH}=1 is not set"
     missing = [name for name in ENV.values() if not env.get(name)]
@@ -193,8 +237,10 @@ def refusal(
 
 def refusal_for(config: pytest.Config) -> str | None:
     """`refusal` for this run: its options and its environment."""
-    showlocals = bool(config.getoption("showlocals"))
-    return refusal(config.getoption("--run-live"), Env(os.environ), approved, showlocals=showlocals)
+    showlocals, optimized = bool(config.getoption("showlocals")), sys.flags.optimize > 0
+    return refusal(
+        config.getoption("--run-live"), Env(os.environ), approved, showlocals=showlocals, optimized=optimized
+    )
 
 
 def evaluating(items: list[pytest.Item]) -> list[pytest.Item]:
@@ -202,20 +248,33 @@ def evaluating(items: list[pytest.Item]) -> list[pytest.Item]:
     return [item for item in items if item.path.resolve().is_relative_to(EVALUATION)]
 
 
-def filtered(config: pytest.Config, collected: list[pytest.Item], running: list[pytest.Item]) -> str | None:
-    """Why the tests/evaluation a run would run are not all of it, or None: `collected` before any plugin filtered the
-    items, `running` after all of them. Every test file there must be collected, and none of its items left out."""
-    if not running:
-        return None  # none of it runs: no model is called
-    patterns = config.getini("python_files")
-    files = {path.resolve() for path in EVALUATION.rglob("*.py") if any(fnmatch(path.name, p) for p in patterns)}
+def _test_id(item: pytest.Item) -> str:
+    """An item of tests/evaluation as REQUIRED names it: its file there and its test's name, whatever the run's root."""
+    name = getattr(item, "originalname", item.name)
+    return f"{item.path.resolve().relative_to(EVALUATION).as_posix()}::{name}"
+
+
+def filtered(config: pytest.Config, collected: list[pytest.Item], items: list[pytest.Item]) -> str | None:
+    """Why the run is not G5 run whole, or None: `collected` is tests/evaluation's items before any plugin filtered
+    them, `items` the run's after all of them. A run with --run-live runs tests/evaluation alone, and all of it: every
+    test in REQUIRED once, every file there with its items, none of them left out (R3-01, R3-02). A run without it that
+    runs none of tests/evaluation (G2, G3, G6) is not G5."""
+    running = evaluating(items)
+    live = bool(config.getoption("--run-live"))
+    if not running and not live:
+        return None
+    counted = Counter(_test_id(item) for item in running)
+    files = {path.resolve() for path in EVALUATION.rglob("*.py") if path.name not in ("__init__.py", "conftest.py")}
     whole = {item.nodeid for item in running} == {item.nodeid for item in collected}
-    if not whole or files - {item.path.resolve() for item in running}:
-        return (
-            "tests/evaluation runs whole as G5 or not at all: part of it was left out"
-            " (-k, -m, --deselect, --ignore, --lf, a path within it); G5 passes only on the evaluation set (ADR-025)"
-        )
-    return None
+    every = all(counted[name] == 1 for name in REQUIRED) and not files - {item.path.resolve() for item in running}
+    alone = not live or len(running) == len(items)
+    if whole and every and alone:
+        return None
+    return (
+        "tests/evaluation runs whole as G5, and alone with --run-live: part of it was left out or other tests added"
+        " (-k, -m, --deselect, --ignore, -o python_files, a path within it or beside it); G5 passes only on the"
+        " evaluation set (ADR-025)"
+    )
 
 
 def model_from(env: Mapping[str, str]) -> LiveModel:
@@ -232,9 +291,10 @@ def model_from(env: Mapping[str, str]) -> LiveModel:
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Seen:
-    """What one call through the egress came to."""
+    """What one call through the egress came to. Shown as nothing: what the reply and the database hold (a key the
+    provider echoes) would be printed with any frame that has it as an argument (R3-03)."""
 
     failed: str | None  # what the call raised instead of answering, if it did: the type, a Blocked's fixed reason
     status: int | None
@@ -242,7 +302,10 @@ class Seen:
     sent: list[str]  # the provider_type of each target the production adapter sent to over the network
     fake_hops: int  # last hops taken to the fake
     runs: list[dict[str, Any]]  # the workspace's runs
-    recorded: list[Any] = field(repr=False)  # the workspace's runs and entries, decoded, to look for the key in
+    recorded: list[Any]  # the workspace's runs and entries, decoded, to look for the key in
+
+    def __repr__(self) -> str:
+        return "Seen(...)"
 
 
 @contextmanager
@@ -263,13 +326,16 @@ def _remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
 
 
 @contextmanager
-def _watched(sent: list[str], hops: list[None]) -> Iterator[None]:
-    """Notes each network send of the production adapter and each last hop to the fake, and lets them go on."""
+def _watched(sent: list[str], hops: list[None], replies: list[outbound.Reply]) -> Iterator[None]:
+    """Notes each network send of the production adapter, the reply it got and each last hop to the fake, and lets
+    them go on: a reply the egress then refuses is still what the provider said (R3-06)."""
     post, hop = outbound.post_json, egress._fake_hop
 
     def posting(config: AppConfig, target: Any, *args: Any, **kwargs: Any) -> Any:
         sent.append(target.provider_type)
-        return post(config, target, *args, **kwargs)
+        reply = post(config, target, *args, **kwargs)
+        replies.append(reply)
+        return reply
 
     def hopping(*args: Any, **kwargs: Any) -> Any:
         hops.append(None)
@@ -348,11 +414,12 @@ def _called(
     engine = create_db_engine(config.database_url, pool_size=2)  # the runtime role, as the worker's
     sent: list[str] = []
     hops: list[None] = []
+    replies: list[outbound.Reply] = []
     reply: outbound.Reply | None = None
     failed: str | None = None
     try:
         made = Call(account.workspace_id, account.user_id, uuid.UUID(saved["id"]), (), "summarize", "g5", PAYLOAD)
-        with _watched(sent, hops):
+        with _watched(sent, hops, replies):
             reply = send(engine, config, made, timeout=60, trust=trust)
     except Blocked as blocked:  # its reason is a fixed code
         failed = f"Blocked: {blocked.reason}"
@@ -373,7 +440,8 @@ def _called(
         ).fetchone()
     keys = ("state", "entry", "model_version", "input_tokens", "output_tokens", "reserved", "actual_cost", "result")
     runs = [dict(zip(keys, row, strict=True)) | {"saved": saved["id"]} for row in rows]
-    status, named = (None, None) if reply is None else (reply.status, _reply_model(reply.body))
+    answered = reply if reply is not None else (replies[-1] if replies else None)  # what the provider said, if it did
+    status, named = (None, None) if answered is None else (answered.status, _reply_model(answered.body))
     return Seen(failed, status, named, sent, len(hops), runs, list(recorded or ()))
 
 
@@ -419,8 +487,8 @@ def check(seen: Seen, model: LiveModel) -> None:
     assert run["output_tokens"] is not None and run["output_tokens"] > 0, "the usage is kept"
     assert Decimal(run["reserved"]) <= model.daily_budget, "the call's ceiling was reserved within the day's budget"
     assert run["actual_cost"] is not None, "the cost is kept"
-    leaked = _holds(seen.recorded, model.api_key.get_secret_value())
-    assert not leaked, "the key is recorded"
+    if _holds(seen.recorded, model.api_key.get_secret_value()):  # not an assertion: python -O would remove it
+        raise AssertionError("the key is recorded")
 
 
 def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
@@ -449,8 +517,8 @@ def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
     }
     key = model.api_key.get_secret_value()
     text = json.dumps(evidence, ensure_ascii=False, indent=1)
-    leaked = _holds(evidence, key) or _holds(text, key)
-    assert not leaked, "the key would be written"
+    if _holds(evidence, key) or _holds(text, key):  # not an assertion: python -O would remove it (R3-05)
+        raise AssertionError("the key would be written")
     into.mkdir(parents=True, exist_ok=True)
     path = into / f"{at.replace(':', '')}-{uuid.uuid4().hex[:8]}.json"
     path.write_text(text, encoding="utf-8")

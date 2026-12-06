@@ -24,7 +24,6 @@ import pytest
 from conftest import ROOT, Account, LiveDatabase
 from live_model import (
     ENV,
-    PAYLOAD,
     SWITCH,
     LiveModel,
     Seen,
@@ -102,6 +101,8 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         assert reason is not None and named in reason, (named, reason)
         given = [value for value in env.values() if value not in ("", "0", "1", "-1")]
         assert not any(value in reason for value in given), reason
+    optimized = refusal(True, full, yes, optimized=True)  # python -O: the checks are assertions
+    assert optimized is not None and "python -O" in optimized
     assert refusal(True, full, yes) is None
     assert refusal(True, {**full, price: "10000", ENV["output_price"]: "0.0001", budget: "1000000"}, yes) is None
     assert refusal(True, {**full, budget: "0.01"}, yes) is None
@@ -165,10 +166,12 @@ def approved_unsigned(tmp_path: Path) -> bool:
     """What approved() says of a repository whose main, here and on its origin, sets extra_billable_test_api_calls to
     true in a commit nobody signed."""
     with outside_git():
-        return _approved_unsigned(tmp_path)
+        return approved(unsigned(tmp_path))
 
 
-def _approved_unsigned(tmp_path: Path) -> bool:
+def unsigned(tmp_path: Path) -> Path:
+    """A repository whose main, here and on its origin (a bare one beside it), sets extra_billable_test_api_calls to
+    true in a commit nobody signed."""
     work, origin = tmp_path / "work", tmp_path / "origin.git"
     (work / "scripts").mkdir(parents=True)
     for script in ("approvals.py", "run_gates.py"):
@@ -184,7 +187,7 @@ def _approved_unsigned(tmp_path: Path) -> bool:
     subprocess.run([GIT, "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     git(work, "remote", "add", "origin", str(origin))
     git(work, "push", "-q", "origin", "main")
-    return approved(work)
+    return work
 
 
 def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
@@ -210,11 +213,32 @@ def test_the_temporary_repository_leaves_the_callers_git_alone(tmp_path: Path, m
     assert not (dot / "refs" / "heads" / "main").exists(), "nothing committed there"
 
 
+def test_the_approval_is_asked_of_root_whatever_git_variables_say(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started from another repository's hook, GIT_DIR and GIT_INDEX_FILE naming it, approved(root) fetches root's
+    origin into root, not that repository's into it, and leaves the variables as they were (R3-04)."""
+    caller = tmp_path / "caller"
+    with outside_git():
+        work = unsigned(tmp_path / "case")
+        git(tmp_path, "init", "-q", "-b", "main", str(caller))
+    dot = caller / ".git"
+    before = {name: (dot / name).read_bytes() for name in ("config", "HEAD")}
+    monkeypatch.setenv("GIT_DIR", str(dot))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(dot / "index"))
+    assert approved(work) is False
+    assert (work / ".git" / "refs" / "remotes" / "origin" / "main").exists(), "root's origin fetched into root"
+    assert not (dot / "refs" / "remotes").exists() and not (dot / "FETCH_HEAD").exists(), "nothing fetched there"
+    assert {name: (dot / name).read_bytes() for name in before} == before
+    assert os.environ["GIT_DIR"] == str(dot) and os.environ["GIT_INDEX_FILE"] == str(dot / "index")
+
+
 # A stand-in for scripts/run_gates.py with what its three steps say read from answers.json, each step noted in
 # asked.json: approved() is checked to put them together as run_gates puts them before G5 (the steps themselves are
 # validation/'s to test).
 STAND_IN = """
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -225,6 +249,9 @@ def _say(step):
     asked = HERE / "asked.json"
     steps = json.loads(asked.read_text()) if asked.exists() else []
     asked.write_text(json.dumps([*steps, step]))
+    git = HERE / "git.json"  # the GIT_ variables the step sees
+    seen = json.loads(git.read_text()) if git.exists() else []
+    git.write_text(json.dumps([*seen, sorted(name for name in os.environ if name.startswith("GIT_"))]))
     return json.loads((HERE / "answers.json").read_text())[step]
 
 
@@ -275,11 +302,43 @@ def test_the_approval_is_decided_as_the_gate_runner_decides_it(
     assert json.loads((tmp_path / "asked.json").read_text(encoding="utf-8")) == asked
 
 
-def run_pytest(args: list[str], env: dict[str, str], cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
-    """pytest in a process of its own, with none of this environment's switch or model."""
+def test_no_step_of_the_approval_sees_a_variable_that_points_git_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each of the three steps runs without the variables git lists as pointing it at another repository; others
+    (GIT_TERMINAL_PROMPT) are left alone, and all are back afterwards (R3-04)."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
+    answers = {
+        "main_billing": [None, "a" * 40],
+        "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": True}},
+        "remote_main": "a" * 40,
+    }
+    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    pointing = {"GIT_DIR": "/elsewhere/.git", "GIT_INDEX_FILE": "/elsewhere/index", "GIT_WORK_TREE": "/elsewhere",
+                "GIT_COMMON_DIR": "/elsewhere/.git", "GIT_CONFIG_PARAMETERS": "'remote.origin.url'='/elsewhere'",
+                "GIT_CONFIG_COUNT": "1", "GIT_OBJECT_DIRECTORY": "/elsewhere/objects"}  # fmt: skip
+    for name, value in {**pointing, "GIT_TERMINAL_PROMPT": "0"}.items():
+        monkeypatch.setenv(name, value)
+    try:
+        assert approved(tmp_path) is True
+    finally:
+        sys.modules.pop("run_gates", None)
+    seen = json.loads((tmp_path / "git.json").read_text(encoding="utf-8"))
+    assert seen == [["GIT_TERMINAL_PROMPT"]] * 3
+    assert all(os.environ.get(name) == value for name, value in pointing.items()), "put back"
+
+
+def run_pytest(
+    args: list[str], env: dict[str, str], cwd: Path = ROOT, python: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
+    """pytest in a process of its own, with none of this environment's switch or model; `python`: the interpreter's
+    own options."""
     clean = {k: v for k, v in os.environ.items() if k != SWITCH and k not in ENV.values() and k != "PYTEST_ADDOPTS"}
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args],
+        [sys.executable, *python, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args],
         cwd=cwd,
         env={**clean, **GIVEN, **env},
         capture_output=True,
@@ -314,6 +373,34 @@ def test_a_run_that_collects_tests_evaluation_stops_before_any_test(
     stopped(run_pytest(["tests/evaluation", *args], env), named)
 
 
+def test_a_run_with_assertions_off_stops_before_any_test() -> None:
+    """python -O removes assertions, the checks among them: with all else there but the approval, the run ends as a
+    usage error before any test, before the approval is asked (R3-05)."""
+    stopped(run_pytest(["tests/evaluation", "--run-live"], {SWITCH: "1"}, python=("-O",)), "python -O")
+
+
+def test_the_key_check_before_writing_holds_with_assertions_off(tmp_path: Path) -> None:
+    """Under python -O, record still refuses evidence that holds the key, and writes nothing (R3-05)."""
+    into = tmp_path / "kept"
+    script = f"""
+import sys
+sys.path[:0] = [{str(ROOT / "tests")!r}]
+from decimal import Decimal
+from pathlib import Path
+from pydantic import SecretStr
+from live_model import LiveModel, Seen, record
+assert False, "assertions are on"
+model = LiveModel("https://m.example.com/v1", "m", SecretStr("sk-o-key"), Decimal(1), Decimal(1), Decimal(1))
+try:
+    record(Seen(None, 200, "sk-o-key", [], 0, [], []), model, into=Path({str(into)!r}))
+except AssertionError as refused:
+    print("refused:", refused)
+"""
+    ran = subprocess.run([sys.executable, "-O", "-c", script], capture_output=True, text=True, timeout=120, cwd=ROOT)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "refused: the key would be written" and not into.exists()
+
+
 EVALUATION_SET = "tests/evaluation/test_evaluation_set.py"
 
 
@@ -325,6 +412,10 @@ EVALUATION_SET = "tests/evaluation/test_evaluation_set.py"
         (["tests/evaluation", "--deselect", f"{EVALUATION_SET}::test_the_signed_evaluation_set_meets_its_targets"], {}),
         (["tests/evaluation", f"--ignore={EVALUATION_SET}"], {}),
         (["tests/evaluation/test_live_model.py"], {}),
+        (["tests/evaluation", "-o", "python_files=test_live_model.py"], {}),  # what counts as a test file (R3-01)
+        # other tests beside it, and tests/evaluation all filtered out: no G5 at all (R3-02)
+        (["tests/evaluation", "tests/unit/test_precondition.py", "-k", "not evaluation_set and not real"], {}),
+        (["tests/unit/test_precondition.py"], {}),
     ],
 )
 def test_a_run_that_leaves_part_of_tests_evaluation_out_stops(args: list[str], env: dict[str, str]) -> None:
@@ -334,16 +425,33 @@ def test_a_run_that_leaves_part_of_tests_evaluation_out_stops(args: list[str], e
     stopped(run_pytest([*args, "--run-live"], {SWITCH: "1", **env}), "runs whole")
 
 
-def test_one_item_left_out_of_a_file_still_collected_is_seen() -> None:
-    """The items are compared, not only the files: a test file with one of its items left out (a parametrized case,
-    a second test) is part of tests/evaluation left out; all of it, and none of it, are not."""
-    config = SimpleNamespace(getini={"python_files": ["test_*.py", "*_test.py"]}.__getitem__)
-    files = sorted(path for path in live_model.EVALUATION.glob("test_*.py"))
-    collected = [SimpleNamespace(nodeid=f"{path.name}::{case}", path=path) for path in files for case in ("a", "b")]
-    leave_one_out = [item for item in collected if item.nodeid != collected[0].nodeid]
-    assert live_model.filtered(config, collected, leave_one_out) is not None  # type: ignore[arg-type]
-    assert live_model.filtered(config, collected, list(collected)) is None  # type: ignore[arg-type]
-    assert live_model.filtered(config, collected, []) is None  # type: ignore[arg-type]
+def item(path: Path, name: str) -> SimpleNamespace:
+    return SimpleNamespace(nodeid=f"{path.name}::{name}", path=path, name=name)
+
+
+def test_what_is_g5_is_decided_on_the_items_themselves() -> None:
+    """The items are compared, not only the files: a second test of a file left out, a test of REQUIRED missing
+    (python_files narrowed before collection) or run twice, other tests beside them, or none of them with --run-live,
+    is not G5 run whole (R3-01, R3-02). All of them, alone, is; and a run without --run-live that runs none of them
+    (G2, G3, G6) is not G5 at all."""
+    live, plain = ({"--run-live": flag}.__getitem__ for flag in (True, False))
+    required = [(live_model.EVALUATION / name.split("::")[0], name.split("::")[1]) for name in live_model.REQUIRED]
+    collected: list[Any] = [item(path, name) for path, name in required]
+    collected += [item(path, "test_other") for path, _ in required]
+    other: Any = item(ROOT / "tests" / "unit" / "test_precondition.py", "test_other")
+    not_g5 = [  # (before any plugin filtered, after)
+        (collected, collected[:-1]),  # a second test of a file left out
+        (collected[1:], collected[1:]),  # a required one missing: before and after alike
+        ([*collected, collected[0]], [*collected, collected[0]]),  # run twice
+        (collected, [*collected, other]),  # other tests beside
+        (collected, []),  # none of it, with --run-live
+        ([], [other]),
+    ]
+    for before, after in not_g5:
+        reason = live_model.filtered(SimpleNamespace(getoption=live), before, after)  # type: ignore[arg-type]
+        assert reason is not None and "runs whole" in reason, (before, after)
+    assert live_model.filtered(SimpleNamespace(getoption=live), collected, collected) is None  # type: ignore[arg-type]
+    assert live_model.filtered(SimpleNamespace(getoption=plain), [], [other]) is None  # type: ignore[arg-type]
 
 
 def test_tests_evaluation_collected_through_a_link_stops_too(tmp_path: Path) -> None:
@@ -412,7 +520,8 @@ def test_the_g5_steps_take_the_production_adapter_over_the_network(
     assert [path for path, _ in endpoint.requests] == ["/v1/chat/completions"]
     assert authorizations(endpoint) == [[f"Bearer {KEY}"]]
     sent = json.loads(endpoint.requests[0][1])
-    assert sent["model"] == "m-g5" and sent["messages"] == PAYLOAD["messages"]
+    assert sent["model"] == "m-g5" and sent["max_tokens"] == 16, "the call's ceiling, as G5 pays for it (R3-07)"
+    assert sent["messages"] == [{"role": "user", "content": "Reply with the single word: ok"}], "synthetic text only"
     assert remote_switch(live_db) == before
     kept = record(seen, local(endpoint), into=tmp_path)
     text = kept.read_text(encoding="utf-8")
@@ -482,6 +591,23 @@ def test_a_key_json_escapes_is_found_as_it_is(
     assert len(list(into.iterdir())) == 1
 
 
+def test_a_key_echoed_back_is_not_shown_where_it_is_refused(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """A key the reply echoes (as its model) or a run keeps: record and check refuse it, and pytest's longest report
+    of the refusal, each frame with its arguments, hidden ones too, does not show it (R3-03)."""
+    seen, model = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0]), local(endpoint)
+    into = tmp_path / "kept"
+    with pytest.raises(AssertionError, match="the key would be written") as refused:
+        record(dataclasses.replace(seen, reply_model=KEY), model, into=into)
+    assert KEY not in str(refused.getrepr(style="long", funcargs=True, tbfilter=False)) and not into.exists()
+    with pytest.raises(AssertionError, match="the key is recorded") as refused:
+        check(dataclasses.replace(seen, recorded=[*seen.recorded, {"echoed": KEY}]), model)
+    assert KEY not in str(refused.getrepr(style="long", funcargs=True, tbfilter=False))
+    assert repr(seen) == "Seen(...)"
+
+
 def test_a_call_that_fails_once_sent_still_leaves_its_evidence(
     live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     request: pytest.FixtureRequest, tmp_path: Path,
@@ -496,11 +622,14 @@ def test_a_call_that_fails_once_sent_still_leaves_its_evidence(
     finally:
         unusable.close()
     assert len(unusable.requests) == 1, "sent"
-    assert seen.failed is not None and seen.failed.startswith("Blocked: ") and seen.status is None
-    (run,) = seen.runs
-    assert run["state"] in ("failed", "unknown")
+    assert seen.failed == "Blocked: bad_reply"
+    assert (seen.status, seen.reply_model) == (200, "m-g5-2026-12-01"), "what the provider said, kept (R3-06)"
     evidence = json.loads(record(seen, model, into=tmp_path).read_text(encoding="utf-8"))
-    assert evidence["failed"] == seen.failed and [kept["state"] for kept in evidence["runs"]] == [run["state"]]
+    assert evidence["failed"] == "Blocked: bad_reply"
+    assert (evidence["status"], evidence["reply_model"]) == (200, "m-g5-2026-12-01")
+    (run,) = evidence["runs"]
+    assert (run["state"], run["input_tokens"], run["output_tokens"]) == ("failed", "9", "1"), "settled on its usage"
+    assert run["actual_cost"] is not None and Decimal(run["actual_cost"]) > 0
     with pytest.raises(AssertionError, match="the call did not answer"):
         check(seen, model)
 
