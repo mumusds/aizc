@@ -72,10 +72,9 @@ export function ProbeDialog({
     const request = sent.current;
     waiting.current = true;
     setProblem(null);
-    const life = open.current.signal;
-    void ask(request.maxCost, request.key, unsure.current, life).then((outcome) => {
+    void ask(request.maxCost, request.key, unsure.current, open.current.signal).then((outcome) => {
       waiting.current = false;
-      if (outcome === null || life.aborted) return;
+      if (outcome === null) return; // the page left, or this dialog closed, meanwhile
       if (outcome === 'short') {
         // A sure answer: this confirmation is over, and its key is not used again.
         sent.current = null;
