@@ -85,7 +85,8 @@ def _script(root: Path, name: str) -> ModuleType:
     """One of root's scripts/, loaded as a module (they are not a package)."""
     spec = importlib.util.spec_from_file_location(name, root / "scripts" / f"{name}.py")
     assert spec is not None and spec.loader is not None
-    module = sys.modules.setdefault(name, importlib.util.module_from_spec(spec))  # dataclasses look themselves up
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look themselves up; one loaded from another root is not reused
     spec.loader.exec_module(module)
     return module
 

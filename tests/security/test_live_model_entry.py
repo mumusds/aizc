@@ -138,6 +138,71 @@ def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
     assert approved(work) is False
 
 
+# A stand-in for scripts/run_gates.py with what its three steps say read from answers.json, each step noted in
+# asked.json: approved() is checked to put them together as run_gates puts them before G5 (the steps themselves are
+# validation/'s to test).
+STAND_IN = """
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parents[1]
+
+
+def _say(step):
+    asked = HERE / "asked.json"
+    steps = json.loads(asked.read_text()) if asked.exists() else []
+    asked.write_text(json.dumps([*steps, step]))
+    return json.loads((HERE / "answers.json").read_text())[step]
+
+
+def main_billing(root):
+    return tuple(_say("main_billing"))
+
+
+def load_approvals(root):
+    report = _say("load_approvals")
+    return SimpleNamespace(violations=report["violations"], approvals=report["approvals"])
+
+
+def remote_main(root):
+    return _say("remote_main")
+"""
+
+
+@pytest.mark.parametrize(
+    ("main", "here", "remote", "asked", "expected"),
+    [
+        # origin's main fetched now says no (withdrawn there): not approved, whatever the branch says
+        (["withdrawn on main", None], True, "a" * 40, ["main_billing"], False),
+        # main says yes, the branch does not
+        ([None, "a" * 40], False, "a" * 40, ["main_billing", "load_approvals"], False),
+        # both say yes, but origin's main moved since it was checked (or could not be asked)
+        ([None, "a" * 40], True, "b" * 40, ["main_billing", "load_approvals", "remote_main"], False),
+        ([None, "a" * 40], True, None, ["main_billing", "load_approvals", "remote_main"], False),
+        # all three
+        ([None, "a" * 40], True, "a" * 40, ["main_billing", "load_approvals", "remote_main"], True),
+    ],
+)
+def test_the_approval_is_decided_as_the_gate_runner_decides_it(
+    tmp_path: Path, main: list[str | None], here: bool, remote: str | None, asked: list[str], expected: bool
+) -> None:
+    """origin's main fetched now first, then the branch, then origin's main not moved since: each must say yes."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
+    answers = {
+        "main_billing": main,
+        "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": here}},
+        "remote_main": remote,
+    }
+    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+    try:
+        assert approved(tmp_path) is expected
+    finally:
+        sys.modules.pop("run_gates", None)  # the stand-in is not the real one for anything after
+    assert json.loads((tmp_path / "asked.json").read_text(encoding="utf-8")) == asked
+
+
 def run_pytest(args: list[str], env: dict[str, str], cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
     """pytest in a process of its own, with none of this environment's switch or model."""
     clean = {k: v for k, v in os.environ.items() if k != SWITCH and k not in ENV.values() and k != "PYTEST_ADDOPTS"}
