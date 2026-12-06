@@ -331,16 +331,38 @@ def test_no_step_of_the_approval_sees_a_variable_that_points_git_elsewhere(
     assert all(os.environ.get(name) == value for name, value in pointing.items()), "put back"
 
 
+def test_no_approval_when_git_cannot_say_what_points_it_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If git cannot list the variables that would point it at another repository, the approval is not asked: not
+    approved, whatever the steps would say."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
+    answers = {
+        "main_billing": [None, "a" * 40],
+        "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": True}},
+        "remote_main": "a" * 40,
+    }
+    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+    monkeypatch.setattr(live_model, "GIT", str(tmp_path / "no-git"))
+    try:
+        assert approved(tmp_path) is False
+    finally:
+        sys.modules.pop("run_gates", None)
+    assert not (tmp_path / "asked.json").exists()
+
+
 def run_pytest(
     args: list[str], env: dict[str, str], cwd: Path = ROOT, python: tuple[str, ...] = ()
 ) -> subprocess.CompletedProcess[str]:
     """pytest in a process of its own, with none of this environment's switch or model; `python`: the interpreter's
-    own options."""
+    own options. Its git reaches no remote (GIT_ALLOW_PROTOCOL names none git has): should a check before the
+    approval be skipped, asking for it fails here rather than fetching origin."""
     clean = {k: v for k, v in os.environ.items() if k != SWITCH and k not in ENV.values() and k != "PYTEST_ADDOPTS"}
     return subprocess.run(
         [sys.executable, *python, "-m", "pytest", "-q", "-p", "no:cacheprovider", *args],
         cwd=cwd,
-        env={**clean, **GIVEN, **env},
+        env={**clean, **GIVEN, "GIT_ALLOW_PROTOCOL": "none", **env},
         capture_output=True,
         text=True,
         timeout=120,
@@ -376,7 +398,7 @@ def test_a_run_that_collects_tests_evaluation_stops_before_any_test(
 def test_a_run_with_assertions_off_stops_before_any_test() -> None:
     """python -O removes assertions, the checks among them: with all else there but the approval, the run ends as a
     usage error before any test, before the approval is asked (R3-05)."""
-    stopped(run_pytest(["tests/evaluation", "--run-live"], {SWITCH: "1"}, python=("-O",)), "python -O")
+    stopped(run_pytest(["tests/evaluation", "--run-live"], {SWITCH: "1"}, python=("-O",)), "its checks are assertions")
 
 
 def test_the_key_check_before_writing_holds_with_assertions_off(tmp_path: Path) -> None:
@@ -452,6 +474,24 @@ def test_what_is_g5_is_decided_on_the_items_themselves() -> None:
         assert reason is not None and "runs whole" in reason, (before, after)
     assert live_model.filtered(SimpleNamespace(getoption=live), collected, collected) is None  # type: ignore[arg-type]
     assert live_model.filtered(SimpleNamespace(getoption=plain), [], [other]) is None  # type: ignore[arg-type]
+
+
+def test_a_file_of_tests_evaluation_with_nothing_running_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every .py file under tests/evaluation runs, not only those REQUIRED names: one with nothing running (not a test
+    file by -o python_files, --ignore'd) is part of it left out, before as after (the evaluation set T099 adds)."""
+    evaluation = tmp_path / "evaluation"
+    evaluation.mkdir()
+    for name in ("test_a.py", "test_b.py", "check_more.py", "__init__.py", "conftest.py"):
+        (evaluation / name).write_text("", encoding="utf-8")
+    monkeypatch.setattr(live_model, "EVALUATION", evaluation)
+    monkeypatch.setattr(live_model, "REQUIRED", ("test_a.py::test_a", "test_b.py::test_b"))
+    config: Any = SimpleNamespace(getoption={"--run-live": True}.__getitem__)
+    both: list[Any] = [item(evaluation / "test_a.py", "test_a"), item(evaluation / "test_b.py", "test_b")]
+    assert live_model.filtered(config, both, both) is not None
+    more: list[Any] = [*both, item(evaluation / "check_more.py", "test_more")]
+    assert live_model.filtered(config, more, more) is None  # __init__.py and conftest.py hold no tests
 
 
 def test_tests_evaluation_collected_through_a_link_stops_too(tmp_path: Path) -> None:
