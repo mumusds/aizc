@@ -156,8 +156,12 @@ export function Models() {
     awaited.current = null;
     then?.(answer);
   };
-  /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
-  const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void) => {
+  /**
+   * Reads the settings; `then`, given, decides what a reading means instead of showing it. `still`, given, says whether
+   * the reading is still wanted when it ends: one that is not ends as one dropped does, giving nothing to a test or a
+   * dialog waiting for a reading (those are read for again: catchUp).
+   */
+  const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void, still?: () => boolean) => {
     const mine = ++asked.current;
     reads.current += 1;
     const after = () => wanted.current !== null && mine > wanted.current; // asked after a test wanted one
@@ -169,11 +173,12 @@ export function Models() {
     const over = () => {
       if (reading.current?.number === mine) reading.current = null;
     };
+    const used = () => !stale() && !dropped && (still?.() ?? true);
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
         over();
         reads.current -= 1;
-        if (!stale() && !dropped) {
+        if (used()) {
           if (after()) wanted.current = null;
           (then ?? show)(answer, on);
           landed(answer);
@@ -184,9 +189,9 @@ export function Models() {
         over();
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
         // reading another has taken over from, or one of a section closed or a page left, says nothing; nor does one
-        // dropped (a 401 to it still ends the session: it is not stale to useApi).
+        // dropped or no longer wanted (a 401 to it still ends the session: it is not stale to useApi).
         reads.current -= 1;
-        if (!stale() && !dropped && !(failure instanceof SessionEnded)) {
+        if (used() && !(failure instanceof SessionEnded)) {
           if (after()) wanted.current = null; // said: not asked again and again
           if (failed) failed();
           else notify('auth.unavailable', 'warn');
@@ -228,12 +233,15 @@ export function Models() {
   };
   const closed = () => opened.current.signal.aborted || away.current; // settled when the section is open again
   /**
-   * The reading a test's answer wanted, once nothing else on its way gives it or would be taken over by it: no save on
-   * its way or not known (its own reading, or its answer, shows the settings; a reading now would take over the one
-   * that judges it), no reading on its way (a 412's, with its word; the next is asked when it ends).
+   * The reading a test's answer wanted, or one for a dialog waiting on a 409 that none on its way will end (the reading
+   * it asked for was taken over by one dropped or no longer wanted when it ended), once nothing else on its way gives it
+   * or would be taken over by it: no save on its way or not known (its own reading, or its answer, shows the settings;
+   * a reading now would take over the one that judges it), no reading on its way (a 412's, with its word; the next is
+   * asked when it ends).
    */
   const catchUp = () => {
-    if (wanted.current === null || sending.current || pendingSave() !== null || reads.current > 0) return;
+    if (wanted.current === null && awaited.current === null) return;
+    if (sending.current || pendingSave() !== null || reads.current > 0) return;
     if (!closed() && epoch() === since) read();
   };
   const later = () => {
@@ -559,17 +567,15 @@ export function Models() {
     const going = reading.current;
     if (going !== null && going.number === asked.current && going.on === today) return;
     // When the answer comes, the settings shown may be of the day it is by then (the clock was set back to their day
-    // meanwhile): the answer then changes nothing, nor does a failure say anything.
+    // meanwhile, and the page has not looked yet): the reading then ends as one dropped does, saying nothing.
     const needed = () => shownDay.current !== utcDay(Date.now());
     read(
-      (answer, on) => {
-        if (needed()) show(answer, on);
-      },
+      undefined,
       () => {
-        if (!needed()) return;
         if (!refreshFailed.current) notify('auth.unavailable', 'warn');
         refreshFailed.current = true; // tried again, quietly, when the time is worked out next
       },
+      needed,
     );
     refreshing.current = reading.current;
     // `now` is here for that next try; `read` and `notify` read only refs and state setters.
