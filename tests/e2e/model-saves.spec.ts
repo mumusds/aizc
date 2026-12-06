@@ -23,6 +23,7 @@ const OWN = '乙的云'; // the entry of the workspace never saved that has one 
 const SECOND = '另一个云'; // model_saves' second remote fake entry (SECOND_ENTRY), switched by another tab
 const HOST_MODEL = 'fake-h'; // the instance's fake host model (FAKE_HOST): added, its entry is named after it
 const SETTINGS = '/api/v1/settings/ai';
+const ME = '/api/v1/auth/me';
 // A 429 as the API gives it (app/errors.py `rate_limited`), for an answer the test makes up.
 const RATE_LIMITED = JSON.stringify({
   error: { code: 'rate_limited', message: '尝试次数过多，请稍后再试。', retryable: true, trace_id: 'e2e', details: {} },
@@ -88,6 +89,17 @@ const entrySwitch = (page: Page, name: string) => page.getByRole('switch', { nam
 const row = (page: Page, name: string) =>
   page.getByRole('row').filter({ has: page.getByRole('switch', { name, exact: true }) });
 const unknownNote = (page: Page) => page.getByText(zh('settings.models.save_unknown'));
+
+/** The entry `name` switched on or off from the page, and saved (if it is not already). */
+async function switchTo(page: Page, name: string, on: boolean) {
+  if ((await entrySwitch(page, name).getAttribute('aria-checked')) === String(on)) return;
+  const saved = page.waitForResponse(
+    (answer) => answer.request().method() === 'PUT' && new URL(answer.url()).pathname === SETTINGS,
+  );
+  await entrySwitch(page, name).click();
+  expect((await saved).status()).toBe(200);
+  await expect(entrySwitch(page, name)).toHaveAttribute('aria-checked', String(on));
+}
 
 /**
  * The page's saves (PUT) and its readings of the settings (GET, by their answers), in the order the browser saw them:
@@ -279,8 +291,18 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
   const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
   const gate = await readGate(page);
+  // What the page reads from the 429 on: who is signed in (asked first), then the settings.
+  const reads: string[] = [];
+  let counting = false;
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (counting && request.method() === 'GET' && (path === SETTINGS || path === ME)) reads.push(path);
+  });
   const { first } = await firstUnanswered(page, async (route) => {
-    gate.shut(); // the page's readings from the 429 on wait for the test
+    gate.shut(); // the page's readings of the settings from the 429 on wait for the test
+    // The page's clock stops as the 429 comes: what it sets to do later waits until the test lets its time go on.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+    counting = true;
     await route.fulfill({
       status: 429,
       contentType: 'application/json',
@@ -291,9 +313,10 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await entrySwitch(page, CLOUD).click();
   await expect.poll(() => seen.saves().length).toBe(2);
   expect((await seen.saves()[1]?.response())?.status()).toBe(429);
-  // Not read again at once: the page waits first (Models.tsx RETRY_MS, 3 seconds this first time).
+  // Not read again at once, nor who is signed in asked: the page waits first (Models.tsx RETRY_MS), on its clock.
   await page.waitForTimeout(QUIET_MS);
-  expect(gate.held).toHaveLength(0);
+  expect(reads).toEqual([]);
+  await page.clock.resume();
   // Read again later (the page's own wait); while that reading waits, it is still not known, and nothing is shown.
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
   expect(await unknownNote(page).isVisible()).toBe(true);
@@ -324,11 +347,10 @@ test('with no master key on the instance, a cloud model added with a key is sent
   page,
 }) => {
   await signIn(page);
+  // One entry on and one off first (saved from the page): settings put back to any one state would show otherwise.
+  await switchTo(page, CLOUD, true);
+  await switchTo(page, SECOND, false);
   const seen = timeline(page);
-  const before = [
-    await entrySwitch(page, CLOUD).getAttribute('aria-checked'),
-    await entrySwitch(page, SECOND).getAttribute('aria-checked'),
-  ];
   const name = '带密钥的云';
   await page.getByRole('button', { name: zh('settings.models.add_remote') }).click();
   const dialog = page.getByRole('dialog', { name: zh('settings.models.add_remote') });
@@ -347,8 +369,8 @@ test('with no master key on the instance, a cloud model added with a key is sent
   expect(answer?.status()).toBe(503);
   expect(((await answer?.json()) as { error: { code: string } }).error.code).toBe('encryption_unavailable');
   // The settings as they were: both entries, each switched as before, and not the one refused.
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(before[0]));
-  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(before[1]));
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', 'true');
+  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', 'false');
   await expect(row(page, name)).toHaveCount(0);
   await expect(unknownNote(page)).toHaveCount(0);
   await later(page);
