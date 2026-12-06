@@ -182,13 +182,19 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   await signIn(page);
   const sent = watch(page, 'POST', TEST_PATH);
   const ASKED = '0.02'; // not the default: the amount confirmed stays, shown and sent, through each answer
-  // Nothing more is sent unless the user presses: not once the answer is in, nor when the page's timers have run.
-  const unasked = async (count: number) => {
-    await page.waitForTimeout(QUIET_MS);
-    await page.clock.runFor(LATER_MS);
-    expect(sent).toHaveLength(count);
+  // The amount confirmed stays shown and locked, as long as the dialog is open.
+  const locked = async () => {
     await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
     await expect(maxCost(page, CLOUD)).not.toBeEditable();
+  };
+  // Nothing more is sent unless the user presses: not once the answer is in, nor when the page's timers have run;
+  // and the amount is locked all along (looked at as soon as the answer is in, and again after).
+  const unasked = async (count: number) => {
+    await page.waitForTimeout(QUIET_MS);
+    await locked();
+    await page.clock.runFor(LATER_MS);
+    expect(sent).toHaveLength(count);
+    await locked();
   };
   const read = jobReads(page);
   const queued: string[] = []; // the job of each receipt the server gave, whether the page got it or not
@@ -208,6 +214,7 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   await confirm(page, CLOUD).click();
   const note = probeDialog(page, CLOUD).getByRole('alert');
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
+  await locked(); // as the answer is said
   // Each time it is the user who sends it again: the dialog waits for the press, and sends nothing by itself.
   await unasked(1);
   await confirm(page, CLOUD).click();
