@@ -328,12 +328,14 @@ class Seen:
     provider echoes) would be printed with any frame that has it as an argument (R3-03)."""
 
     failed: str | None  # what the call raised instead of answering, if it did: the type, a Blocked's fixed reason
-    status: int | None
-    reply_model: str | None  # the model the reply says answered (the provider's version of it), if it says
+    status: int | None  # the status the provider's reply came with, if one came
+    reply_model: str | None  # the model the provider's reply says answered (its version of it), if it says
     sent: list[str]  # the provider_type of each target the production adapter sent to over the network
     fake_hops: int  # last hops taken to the fake
     runs: list[dict[str, Any]]  # the workspace's runs
     recorded: list[Any]  # the workspace's runs and entries, decoded, to look for the key in
+    given_status: int | None = None  # what send gave back to its caller, if it gave back a reply: its status
+    given_model: str | None = None  # and the model it names
 
     def __repr__(self) -> str:
         return "Seen(...)"
@@ -499,13 +501,17 @@ def _called(
         ).fetchone()
     keys = ("state", "entry", "model_version", "input_tokens", "output_tokens", "reserved", "actual_cost", "result")
     runs = [dict(zip(keys, row, strict=True)) | {"saved": saved["id"]} for row in rows]
-    # What the caller got back, if send answered (C-04); else what the provider said, if it said anything.
+    # What the provider said, if it said anything, and apart from it what send gave back to its caller (C-04).
     last = posted[-1] if posted else None
-    status = reply.status if reply is not None else (None if last is None else last.status)
-    body = reply.body if reply is not None else (None if last is None else last.body)
-    named = None if body is None else _reply_model(body)
+    status = None if last is None else last.status
+    named = None if last is None or last.body is None else _reply_model(last.body)
+    given = reply if isinstance(reply, outbound.Reply) else None
+    given_model = None if given is None else _reply_model(given.body)
     sent = [each.provider_type for each in posted if each.written]
-    return Seen(failed, status, named, sent, len(hops), runs, list(recorded or ()))
+    return Seen(
+        failed, status, named, sent, len(hops), runs, list(recorded or ()),
+        None if given is None else given.status, given_model,
+    )  # fmt: skip
 
 
 def _reply_model(body: bytes) -> str | None:
@@ -542,9 +548,11 @@ def check(seen: Seen, model: LiveModel) -> None:
     and its run records the model, its usage and its cost; the key is nowhere in what is recorded. Nothing here quotes
     the key if it fails."""
     assert seen.failed is None, f"the call did not answer: {seen.failed}"
-    assert seen.status == 200
+    assert seen.status == 200, "the provider answered 200"
     named = seen.reply_model
     assert isinstance(named, str) and named.strip(), "the reply names the model's version (docs/18)"
+    assert seen.given_status == seen.status, "send gave its caller a reply, with the provider's status (C-04)"
+    assert seen.given_model == named, "and with the version the provider named"
     assert seen.sent == ["openai_compatible"], "one request over the network, by the production adapter"
     assert seen.fake_hops == 0, "nothing went to the fake"
     assert len(seen.runs) == 1, "one run"
@@ -565,8 +573,9 @@ def check(seen: Seen, model: LiveModel) -> None:
 
 def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
     """What a call to a real model came to, kept after the test database is gone (docs/18: the model's version and
-    the usage): the model asked for and the version the reply names, what the call raised if it did, each run's state,
-    tokens and cost. Nothing of the key or the text: looked for in each value before anything is written (R2-04)."""
+    the usage): the model asked for and the version the provider's reply names, what send gave back to its caller,
+    what the call raised if it did, each run's state, tokens and cost. Nothing of the key or the text: looked for in
+    each value before anything is written (R2-04)."""
     at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     evidence = {
         "at": at,
@@ -575,6 +584,7 @@ def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
         "reply_model": seen.reply_model,
         "failed": seen.failed,
         "status": seen.status,
+        "given": {"status": seen.given_status, "reply_model": seen.given_model},  # what send gave back to its caller
         "sent": seen.sent,
         "fake_hops": seen.fake_hops,
         "runs": [

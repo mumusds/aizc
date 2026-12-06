@@ -704,6 +704,7 @@ def test_the_g5_steps_take_the_production_adapter_over_the_network(
     assert KEY not in text and "Reply with" not in text
     evidence = json.loads(text)
     assert evidence["model_name"] == "m-g5" and evidence["reply_model"] == "m-g5-2026-12-01"
+    assert evidence["given"] == {"status": 200, "reply_model": "m-g5-2026-12-01"}
     (run,) = evidence["runs"]
     assert run["state"] == "succeeded" and run["model_version"] == "m-g5"
     assert (run["input_tokens"], run["output_tokens"]) == ("9", "1") and Decimal(run["actual_cost"]) > 0
@@ -896,23 +897,38 @@ def test_a_call_ended_by_the_last_decision_was_not_sent(
     assert (evidence["sent"], evidence["status"]) == ([], None)
 
 
-@pytest.mark.parametrize("answer", [{"status": 502}, {"body": b'{"choices": []}'}])
-def test_what_send_gives_back_is_what_is_checked(
+def aliased(reply: Any) -> Any:
+    return dataclasses.replace(reply, body=json.dumps({**json.loads(reply.body), "model": "m-g5"}).encode())
+
+
+GIVEN_BACK: list[Callable[[Any], Any]] = [
+    lambda reply: dataclasses.replace(reply, status=502),  # another status
+    lambda reply: dataclasses.replace(reply, body=b'{"choices": []}'),  # no model's version
+    aliased,  # another version, the alias asked for
+    lambda reply: None,  # nothing
+]
+
+
+@pytest.mark.parametrize("given_back", GIVEN_BACK)
+def test_what_send_gives_back_must_be_what_the_provider_said(
     live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any],
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    given_back: Callable[[Any], Any],
 ) -> None:  # fmt: skip
-    """The provider answered well, but what send gives back to its caller does not (another status, no model's
-    version): that is what the check judges, and it fails (C-04)."""
+    """The provider answered well, but send gives its caller something else (another status, no version, another
+    version, nothing): the check fails, and the evidence keeps the version the provider named (C-04)."""
     sending = egress.send  # the one tests/live_model.py calls
 
     def altered(*args: Any, **kwargs: Any) -> Any:
-        return dataclasses.replace(sending(*args, **kwargs), **answer)
+        return given_back(sending(*args, **kwargs))
 
     monkeypatch.setattr(live_model, "send", altered)
     seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
     assert len(endpoint.requests) == 1 and seen.failed is None
     with pytest.raises(AssertionError):
         check(seen, local(endpoint))
+    evidence = json.loads(record(seen, local(endpoint), into=tmp_path).read_text(encoding="utf-8"))
+    assert (evidence["status"], evidence["reply_model"]) == (200, "m-g5-2026-12-01")
 
 
 def test_what_the_call_raises_is_kept_as_its_type_alone(
