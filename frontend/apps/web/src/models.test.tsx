@@ -4609,19 +4609,24 @@ test('two tests followed at once are each said with their own name', async () =>
   ]);
 });
 
-test("a receipt naming its job's UUID in capitals is followed: the job read is that one", async () => {
-  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const upper = `/api/v1/jobs/${RECEIPT.job_id.toUpperCase()}`;
-  const asked = server(
-    () => json(200, settings([entry({ name: '云' })])),
-    () => json(202, { ...RECEIPT, status_url: upper }),
-    () => job('succeeded'), // getJob writes the id as the database does: in small letters
-    () => json(200, settings([entry({ name: '云' })])),
-  );
-  const container = await open();
-  await click(testButton(container, 0));
-  await click(confirmButton());
-  await tick(1000);
-  assert.deepEqual(asked, [GET, TEST, `GET ${upper}`, GET]);
-  assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
-});
+for (const [letters, id] of [
+  ['small letters, as the database writes it', RECEIPT.job_id],
+  ['capitals', RECEIPT.job_id.toUpperCase()],
+] as const) {
+  test(`a receipt naming its job's UUID in capitals is followed: its end read in ${letters} is that job's`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const upper = `/api/v1/jobs/${RECEIPT.job_id.toUpperCase()}`;
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, { ...RECEIPT, status_url: upper }),
+      () => job('succeeded', null, 200, id),
+      () => json(200, settings([entry({ name: '云' })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, `GET ${upper}`, GET]);
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
+  });
+}
