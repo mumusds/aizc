@@ -112,6 +112,8 @@ export function Models() {
   // Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it starts over.
   const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null; at: number } | null>(null);
   const probes = useRef(0); // the number of the last one shown
+  // A dialog waiting for the settings to be read again (409): done by the next reading that ends, whichever asked for it.
+  const awaited = useRef<((answer: AISettings | null) => void) | null>(null);
   const testing = useRef(new Set<string>()); // the entries whose test without a dialog is on its way
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
@@ -138,6 +140,12 @@ export function Models() {
   const show = (answer: AISettings) => {
     if (!away.current) setSettings(answer);
   };
+  // A reading ended (null: it failed, and said so): a dialog waiting for one is done by it.
+  const landed = (answer: AISettings | null) => {
+    const then = awaited.current;
+    awaited.current = null;
+    then?.(answer);
+  };
   /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
   const read = (then?: (answer: AISettings) => void, failed?: () => void) => {
     const mine = ++asked.current;
@@ -145,7 +153,9 @@ export function Models() {
     const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
-        if (!stale()) (then ?? show)(answer);
+        if (stale()) return;
+        (then ?? show)(answer);
+        landed(answer);
       },
       (failure: unknown) => {
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
@@ -153,6 +163,7 @@ export function Models() {
         if (stale() || failure instanceof SessionEnded) return;
         if (failed) failed();
         else notify('auth.unavailable', 'warn');
+        landed(null);
       },
     );
   };
@@ -423,6 +434,7 @@ export function Models() {
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
         setForm(null); // nor an entry being added or edited
         setProbing(null); // nor one being tested
+        awaited.current = null;
         setOvernight(false); // brought back, the settings are read anew
       });
     };
@@ -638,63 +650,74 @@ export function Models() {
       !free.some((each) => same(each, model)),
     );
   /**
-   * One testAIProvider (ADR-042 point 5), given up when the section closes or the page is left. Its answer, once the
-   * page was left, says nothing (null): what became of it shows when the settings are read again.
+   * One testAIProvider (ADR-042 point 5), given up when the section closes, the page is left or `over` (the dialog that
+   * sent it closed). Its answer then says nothing (null), nor does it end the session: what became of the test shows
+   * when the settings are read again. A session just taken before this page of the last one is replaced sends nothing:
+   * the entry shown is not that session's to test (as for saves).
    */
-  const ask = (entry: Provider, maxCost: number, key: string, again = false): Promise<Outcome | null> => {
+  const ask = (
+    entry: Provider,
+    maxCost: number,
+    key: string,
+    again = false,
+    over?: AbortSignal,
+  ): Promise<Outcome | null> => {
+    if (epoch() !== since) return Promise.resolve(null);
     const showing = page.current;
+    const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
       (signal) =>
         call<unknown>('POST', '/settings/ai/test', probeOf(entry, maxCost), {
           signal,
           headers: { 'Idempotency-Key': key },
           status: 202, // any other yes is outside the contract: not known
-          stale: () => showing !== page.current,
+          stale: gone,
         }),
-      AbortSignal.any([opened.current.signal, left.current.signal]),
+      AbortSignal.any([opened.current.signal, left.current.signal, ...(over ? [over] : [])]),
     )
       .then(
         () => 'queued' as const,
         (failure: unknown) => outcomeOf(failure, again),
       )
-      .then((outcome) => (showing === page.current && !closed() ? outcome : null));
+      .then((outcome) => (gone() ? null : outcome));
   };
+  // The settings read again for a test's answer, unless a save is on its way or not known: its own reading shows them
+  // then, and one now would take over the reading that judges it.
+  const reread = () => {
+    if (!sending.current && pendingSave() === null) read();
+  };
+  // The test dialog closed: a reading it waited for no longer opens it again.
+  const endProbe = closes(() => {
+    awaited.current = null;
+    setProbing(null);
+  });
   /**
    * A cloud model changed since its dialog was shown (409): the settings are read again, the dialog waiting, sending
-   * nothing. It then shows the entry as it is now, to be confirmed anew (with a new key), unless that cannot be tested
-   * (or the reading failed): it then goes, and says so. Closed meanwhile, it is not opened again.
+   * nothing. The next reading that ends (this one, or one that took over from it) decides: the dialog shows the entry
+   * as it is now, to be confirmed anew (with a new key), unless that cannot be tested (it then goes, and says so) or
+   * the reading failed (it goes; the reading said why). No save is on its way while the dialog is open.
    */
   const changed = (entry: Provider) => {
-    const end = closes(() => setProbing((current) => (current?.entry === entry ? null : current)));
-    read(
-      (answer) => {
-        show(answer);
-        const now = answer.providers.find((each) => each.id === entry.id);
-        if (now?.location === 'remote' && untestable(now, answer.enabled) === null) {
-          const at = ++probes.current;
-          setProbing((current) =>
-            current?.entry === entry ? { entry: now, said: 'settings.models.probe.changed', at } : current,
-          );
-        } else {
-          end();
-          notify('settings.models.probe.changed', 'danger');
-        }
-      },
-      () => {
-        end();
-        notify('auth.unavailable', 'warn');
-      },
-    );
+    awaited.current = (answer) => {
+      const now = answer?.providers.find((each) => each.id === entry.id);
+      if (answer !== null && now?.location === 'remote' && untestable(now, answer.enabled) === null)
+        setProbing({ entry: now, said: 'settings.models.probe.changed', at: ++probes.current });
+      else {
+        endProbe();
+        if (answer !== null) notify('settings.models.probe.changed', 'danger');
+      }
+    };
+    read();
   };
   // A test's answer, but a cloud model's dialog keeps those it acts on itself (too small an amount, no answer).
   const tested = (entry: Provider, outcome: Outcome) => {
     if (outcome === 'queued') notify('settings.models.probe.testing', 'plain', { name: entry.name });
     else if (outcome === 'gone' || outcome === 'refused') {
-      read();
+      reread();
       notify('settings.models.probe.refused', 'danger');
     } else if (outcome === 'changed') {
       // A model the instance runs has no dialog: the settings are read again, and it is tested when pressed again.
-      read();
+      reread();
       notify('settings.models.probe.changed', 'danger');
     } else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
     else if (outcome === 'short') notify('settings.models.probe.short', 'danger');
@@ -961,13 +984,13 @@ export function Models() {
           entry={probing.entry}
           prices={prices(probing.entry)}
           said={probing.said}
-          ask={(maxCost, key, again) => ask(probing.entry, maxCost, key, again)}
+          ask={(maxCost, key, again, over) => ask(probing.entry, maxCost, key, again, over)}
           onEnd={(outcome) => {
             if (outcome === 'changed') return changed(probing.entry);
-            closes(() => setProbing(null))();
+            endProbe();
             tested(probing.entry, outcome);
           }}
-          onClose={closes(() => setProbing(null))}
+          onClose={endProbe}
         />
       )}
     </div>

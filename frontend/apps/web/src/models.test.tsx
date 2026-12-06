@@ -3450,6 +3450,7 @@ test('a cloud model is tested once confirmed: its model, address and prices are 
     provider_id: cloud.id,
     provider_version: 'c'.repeat(64),
   });
+  assert.ok(String(sends[0]?.body).includes('"max_cost":0.01,'), 'a decimal literal, no exponent');
   assert.equal(dialog(), null);
   assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
   assert.equal(document.activeElement, testButton(container, 0));
@@ -3498,6 +3499,7 @@ test('an amount from 0 to 1 with at most two decimals is sent as entered; any ot
     await fill(MAX, right);
     await click(confirmButton());
     assert.equal(probed(sends[0]).body.max_cost, maxCost, right);
+    assert.ok(String(sends[0]?.body).includes(`"max_cost":${String(maxCost)},`), right);
     for (const root of mounted.splice(0)) await act(async () => root.unmount());
     document.body.replaceChildren();
   }
@@ -3568,6 +3570,7 @@ for (const [what, unknown] of [
     await click(confirmButton());
     const [first, again] = sends.map(probed);
     assert.deepEqual(again, first);
+    assert.equal(String(sends[1]?.body), String(sends[0]?.body), 'the same body, byte for byte');
     assert.equal(first?.body.max_cost, 0.3);
     assert.equal(dialog(), null);
     assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
@@ -3856,4 +3859,154 @@ test('after no answer, too small an amount ends that confirmation: the new one i
   assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
   assert.deepEqual(asked, [GET, TEST, TEST, TEST]);
   assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+});
+
+test('a test dialog cancelled while the settings are read again (409), and opened again, is not reset when they come', async () => {
+  const before = entry({ name: '云', version: 'd'.repeat(64) });
+  let reading: (response: Response) => void = () => {};
+  let answer: (response: Response) => void = () => {};
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([before])),
+    () => failure(409, 'provider_changed'),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (answer = resolve));
+    },
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(
+    [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.cancel'],
+    ),
+  );
+  await click(testButton(container, 0));
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  await act(async () => reading(json(200, settings([{ ...before, version: 'e'.repeat(64) }], { revision: '2' }))));
+  assert.equal(fieldOf(MAX)?.control?.value, '0.5', 'the dialog opened again is kept as it is');
+  assert.equal(locked(), true);
+  assert.equal(dialogNote(), null);
+  await act(async () => answer(json(202, RECEIPT)));
+  assert.equal(dialog(), null);
+  assert.equal(probed(sends[0]).body.max_cost, 0.5);
+  assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
+});
+
+test('a 409 reading taken over by another (a host test refused meanwhile) still ends the wait: the dialog starts over', async () => {
+  const host = entry({ name: '本机', location: 'host' });
+  const cloud = entry({ name: '云', model_name: 'gpt-x' });
+  let hostAnswer: (response: Response) => void = () => {};
+  let first: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([host, cloud])),
+    () => new Promise<Response>((resolve) => (hostAnswer = resolve)),
+    () => failure(409, 'provider_changed'),
+    () => new Promise<Response>((resolve) => (first = resolve)),
+    () => json(200, settings([{ ...cloud, model_name: 'gpt-z', version: 'e'.repeat(64) }], { revision: '2' })),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(testButton(container, 1));
+  await click(confirmButton());
+  await act(async () => hostAnswer(failure(404, 'not_found')));
+  assert.deepEqual(asked, [GET, TEST, TEST, GET, GET]);
+  assert.equal(dialogNote(), zh['settings.models.probe.changed']);
+  assert.equal(dialog()?.querySelectorAll('.kv dd')[0]?.textContent, 'gpt-z');
+  assert.equal(locked(), false);
+  await act(async () => first(json(200, settings([host, cloud]))));
+  assert.equal(dialog()?.querySelectorAll('.kv dd')[0]?.textContent, 'gpt-z', 'the reading taken over says nothing');
+});
+
+test("a host test refused while a save's outcome is being found out does not take that over: the save is settled", async () => {
+  const host = entry({ name: '本机', location: 'host' });
+  const read = settings([host, entry({ name: '甲' })]);
+  let hostAnswer: (response: Response) => void = () => {};
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (hostAnswer = resolve)),
+    offline,
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+    () => json(200, { ...read, revision: '2' }),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(switches(container)[1]);
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  await act(async () => hostAnswer(failure(404, 'not_found')));
+  await act(async () => reading(json(200, read)));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, PUT, GET, PUT]);
+  assert.equal(rows(container).length, 2, 'the settings show again');
+  assert.ok(notices().includes(zh['settings.models.probe.refused']));
+});
+
+test('a test dialog closed gives up what it sent: its late 401 ends no session', async () => {
+  let answer: (response: Response) => void = () => {};
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (answer = resolve)); // as if it came just as it was given up
+    },
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(
+    [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+      (each) => each.textContent === zh['common.cancel'],
+    ),
+  );
+  assert.equal(sends[0]?.signal?.aborted, true, 'given up');
+  await act(async () => answer(failure(401, 'not_authenticated')));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  assert.equal(rows(container)[0]?.[0], '云');
+  assert.deepEqual(notices(), []);
+});
+
+test("a host test pressed on the page of a session just replaced sends nothing: the entry is not the new one's", async () => {
+  const read = settings([entry({ name: '甲' }), entry({ name: '本机', location: 'host' })]);
+  const asked = server(
+    () => json(200, read),
+    () => json(403, { error: { code: 'csrf_failed' } }), // the cookie is another session's: who is in is asked
+    () => json(200, read),
+  );
+  const answers = globalThis.fetch;
+  let answer: (response: Response) => void = () => {};
+  let asking = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 2
+      ? new Promise<Response>((resolve) => (answer = resolve))
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  const old = testButton(container, 1);
+  answer(json(200, { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' }));
+  for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+  assert.ok(old?.isConnected, 'the page of the last session is still there');
+  old?.click();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'no test sent');
+});
+
+test('changed (409) and the settings then not read: the dialog goes, the reading saying why', async () => {
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => failure(409, 'provider_changed'),
+    () => json(503, {}),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  assert.equal(document.activeElement, testButton(container, 0));
 });

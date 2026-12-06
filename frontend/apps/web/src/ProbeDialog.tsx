@@ -28,7 +28,8 @@ export function ProbeDialog({
   entry: Provider;
   prices: string;
   said: MessageKey | null; // why it was opened again, if it was
-  ask: (maxCost: number, key: string, again: boolean) => Promise<Outcome | null>; // null: the page was left meanwhile
+  // null: the page was left, or the dialog closed, meanwhile. `over` gives the request up once the dialog is closed.
+  ask: (maxCost: number, key: string, again: boolean, over: AbortSignal) => Promise<Outcome | null>;
   onEnd: (outcome: Outcome) => void;
   onClose: () => void;
 }) {
@@ -42,12 +43,12 @@ export function ProbeDialog({
   const waiting = useRef(false); // its answer is awaited
   const unsure = useRef(false); // no answer said whether it was queued: it is sent again as it was
   const over = useRef(false); // an answer was handed to the page: nothing more is sent from this dialog
-  const shown = useRef(true); // the dialog is open: an answer that comes once it was closed is not its
+  // The dialog is open: closed, what it sent is given up, and an answer that comes then is not its.
+  const open = useRef(new AbortController());
   useEffect(() => {
-    shown.current = true;
-    return () => {
-      shown.current = false;
-    };
+    const life = new AbortController();
+    open.current = life;
+    return () => life.abort();
   }, []);
   // A refused amount takes the focus, so its error is seen and read out (as in the cloud model dialog).
   const [refusals, setRefusals] = useState(0);
@@ -71,9 +72,10 @@ export function ProbeDialog({
     const request = sent.current;
     waiting.current = true;
     setProblem(null);
-    void ask(request.maxCost, request.key, unsure.current).then((outcome) => {
+    const life = open.current.signal;
+    void ask(request.maxCost, request.key, unsure.current, life).then((outcome) => {
       waiting.current = false;
-      if (outcome === null || !shown.current) return;
+      if (outcome === null || life.aborted) return;
       if (outcome === 'short') {
         // A sure answer: this confirmation is over, and its key is not used again.
         sent.current = null;
