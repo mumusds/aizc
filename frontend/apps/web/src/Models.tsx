@@ -460,12 +460,14 @@ export function Models() {
       from.focus();
   }, [busy]);
 
-  // The day's spend shown is that of the UTC day the settings shown were asked for on. When the page sees another day
-  // (the time is worked out every 15 seconds), the budget row says nothing of it until settings asked for on that day
-  // are shown: they are read, unless a reading of that day is on its way already. A save's answer is awaited first
-  // (one sent on that day is that day's), and one not known shows no settings.
-  const today = utcDay(now);
-  const current = shownOn !== null && shownOn >= today; // asked for on this day, or on the next (ISO dates)
+  // The day's spend shown is that of the UTC day the settings shown were asked for on. On any other day, the budget
+  // row says nothing of it until settings asked for on this one are shown: they are read, unless a reading of this day
+  // is on its way already. A save's answer is awaited first (one sent this day is this day's), and one not known shows
+  // no settings. The day is the time's now, not `now`'s, which only says when to look again (every 15 seconds): a
+  // reading asked just after midnight is of this day before `now` gets there, and settings asked for before the
+  // device's clock was set back across midnight are of another day than this.
+  const today = utcDay(Date.now());
+  const current = shownOn === today;
   useEffect(() => {
     if (current) {
       refreshFailed.current = false;
@@ -473,7 +475,7 @@ export function Models() {
     }
     if (settings === null || busy || doubt) return;
     const going = reading.current;
-    if (going !== null && going.number === asked.current && going.on >= today) return;
+    if (going !== null && going.number === asked.current && going.on === today) return;
     read(undefined, () => {
       if (!refreshFailed.current) notify('auth.unavailable', 'warn');
       refreshFailed.current = true; // tried again, quietly, when the time is worked out next
@@ -709,7 +711,7 @@ export function Models() {
             <div>{text('settings.models.secret')}</div>
             <span className="muted">{text('settings.models.secret_none')}</span>
           </div>
-          <div className="setrow">
+          <div className="setrow setrow--button">
             <div>
               {text('settings.models.budget')}
               {current && (

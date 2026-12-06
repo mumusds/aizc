@@ -2134,8 +2134,8 @@ test('a budget save refused with 412 just before midnight: a reading answered on
   assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
 });
 
-for (const order of ['answered after the page sees the day', 'answered before'] as const)
-  test(`a reading asked just after midnight, before the page works the time out, counts for the new day (${order})`, async () => {
+for (const order of ['answered after the page works the time out', 'answered before'] as const)
+  test(`a reading asked just after midnight is of the new day, whenever the page works the time out (${order})`, async () => {
     mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
     let answer: (response: Response) => void = () => {};
     const asked = server(
@@ -2144,22 +2144,63 @@ for (const order of ['answered after the page sees the day', 'answered before'] 
       () => new Promise<Response>((resolve) => (answer = resolve)),
     );
     const container = await open();
-    mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; the page has not seen it yet
     await click(changeButton(container));
     await type('20');
+    mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; `now` has not been worked out since
     await enter();
     await flush();
     assert.deepEqual(asked, [GET, PUT, GET]);
-    const seen = () => act(async () => mock.timers.tick(15_000)); // the page sees the new day
-    if (order === 'answered after the page sees the day') await seen();
+    const later = () => act(async () => mock.timers.tick(15_000));
+    if (order === 'answered after the page works the time out') await later();
     await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' }))));
     await flush();
     assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
-    if (order === 'answered before') await seen();
+    if (order === 'answered before') await later();
     await flush();
     assert.deepEqual(asked, [GET, PUT, GET], 'asked on the new day: not asked again');
     assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
   });
+
+test('the page takes the day from the clock as it shows: the first showing after midnight reads the new day', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await click(changeButton(container)); // shown again, before `now` is worked out
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  assert.deepEqual(lines(container), []);
+  await act(async () => answer(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+});
+
+test("settings asked for while the device's clock ran ahead past midnight are read again once it is set back", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT + 60_000 }); // two minutes ahead of the server
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })), // the server's day before
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 0 })),
+  );
+  const container = await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT - 60_000); // the clock set right
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET], 'asked for on what is now another day: read again');
+  mock.timers.setTime(MIDNIGHT + 5_000); // the real new day
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
 
 test('a save not known across midnight, judged by a reading of the new day, shows its spend and reads no more', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
