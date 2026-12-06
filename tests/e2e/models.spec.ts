@@ -19,6 +19,8 @@ const TEST_PATH = '/api/v1/settings/ai/test';
 const JOB = /^\/api\/v1\/jobs\/[0-9a-f-]{36}$/;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
+// The page acts on an answer within this: nothing more sent by then is nothing sent unasked, and a press then is taken.
+const QUIET_MS = 1_000;
 // A 503 as the API gives it (app/errors.py `unavailable`), for an answer the test makes up.
 const UNAVAILABLE = JSON.stringify({
   error: { code: 'unavailable', message: '服务暂不可用。', retryable: true, trace_id: 'e2e', details: {} },
@@ -192,15 +194,16 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   const note = probeDialog(page, CLOUD).getByRole('alert');
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
   await expect(maxCost(page, CLOUD)).not.toBeEditable(); // the amount confirmed stays
+  // Each time it is the user who sends it again: the dialog waits for the press, and sends nothing by itself.
+  await page.waitForTimeout(QUIET_MS);
+  expect(sent).toHaveLength(1);
   await confirm(page, CLOUD).click();
   await expect.poll(() => sent.length).toBe(2);
   expect((await sent[1]?.response())?.status()).toBe(503);
-  // Pressed until the page has taken the 503 in and sends again: while an answer is awaited, a press sends nothing.
-  // Once the third is seen it is not pressed again (its answer may have closed the dialog by then).
-  await expect(async () => {
-    if (sent.length === 2) await confirm(page, CLOUD).click({ timeout: 1_000 });
-    await expect.poll(() => sent.length, { timeout: 1_000 }).toBeGreaterThan(2);
-  }).toPass();
+  await page.waitForTimeout(QUIET_MS);
+  expect(sent).toHaveLength(2);
+  await expect(note).toHaveText(zh('settings.models.probe.unknown'));
+  await confirm(page, CLOUD).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('status')).toContainText(say('settings.models.probe.ok', CLOUD), {
     timeout: WORKER_MS,
@@ -240,6 +243,8 @@ test('refused while off, the first arrives once switched on: tested again, it is
   const other = await context.newPage();
   await other.goto('/settings/models');
   await switchEntry(other, CLOUD, false);
+  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED); // what is sent again, as the user sees it
+  await expect(maxCost(page, CLOUD)).not.toBeEditable();
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.probe.refused'));
   expect((await sent[1]?.response())?.status()).toBe(422);
