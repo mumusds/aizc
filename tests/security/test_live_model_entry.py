@@ -5,18 +5,20 @@ recording endpoint, take the production adapter (not the fake) over the network,
 header; its check fails for a call that did not; what the call came to is kept without the key, a call that failed
 once sent included; and nothing the API or the call raises is passed on with the key."""
 
+import base64
 import dataclasses
 import importlib.util
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import live_model
@@ -50,6 +52,8 @@ REPLY = json.dumps(
     }
 ).encode()
 # A reply with usage but no choices: the provider took the call (it may charge for it), the adapter cannot use it.
+# Nested past what json can read: the adapter takes it for a bad reply rather than raising.
+DEEP = b'{"model": "m-g5-2026-12-01", "x": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
 UNUSABLE = json.dumps({"model": "m-g5-2026-12-01", "usage": {"prompt_tokens": 9, "completion_tokens": 1}}).encode()
 # The model and its money, named, as setAISettings takes them: values nothing else prints (a run's time, say), to look
 # for in what is said.
@@ -84,6 +88,12 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
     bad_amounts = ["free", "0", "-1", "NaN", "Infinity", "1e-400", "1e400", "0.1000000000000000000001"]
     bad_amounts += ["0.150013", "10000.0001"]  # more than four decimals; more than 10000
     bad_budgets = ["1e-400", "0.050031", "0.123", "1000000.01"]  # more than two decimals, more than 1000000
+    key = GIVEN[ENV["api_key"]]
+    key_kept = [  # the key where it would be saved and shown in the clear (R4-02)
+        {ENV["model_name"]: f"m-{key}"},
+        {url: f"https://models.example.com/{key}/v1"},
+        {url: "https://models.example.com/" + "".join(f"%{byte:02X}" for byte in key.encode()) + "/v1"},
+    ]
     cases: list[tuple[bool, dict[str, str], Callable[[], bool], bool, str]] = [
         (False, full, yes, False, "--run-live"),
         (True, full, yes, True, "--showlocals"),
@@ -94,6 +104,7 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         *[(True, {**full, price: bad}, yes, False, price) for bad in bad_amounts],
         (True, {**full, ENV["output_price"]: "0"}, yes, False, ENV["output_price"]),
         *[(True, {**full, budget: bad}, yes, False, budget) for bad in bad_budgets],
+        *[(True, {**full, **kept}, yes, False, ENV["api_key"]) for kept in key_kept],
         (True, full, no, False, "extra_billable_test_api_calls"),
     ]
     for run_live, env, is_approved, showlocals, named in cases:
@@ -102,6 +113,7 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         given = [value for value in env.values() if value not in ("", "0", "1", "-1")]
         assert not any(value in reason for value in given), reason
     optimized = refusal(True, full, yes, optimized=True)  # python -O: the checks are assertions
+    assert repr(live_model.model_from(live_model.Env(full))) == "LiveModel(...)"
     assert optimized is not None and "python -O" in optimized
     assert refusal(True, full, yes) is None
     assert refusal(True, {**full, price: "10000", ENV["output_price"]: "0.0001", budget: "1000000"}, yes) is None
@@ -145,6 +157,10 @@ def test_a_traceback_through_the_refusal_shows_no_key(monkeypatch: pytest.Monkey
 
 
 GIT = shutil.which("git") or "git"
+# A signer for the temporary copy: an ed25519 public key whose private half nobody holds (32 zero bytes), so the
+# commit that names it cannot be signed by it and the approval is checked as configured, not as unconfigured.
+_BLOB = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + bytes(32)
+SIGNER = f'agent@example.invalid namespaces="git" ssh-ed25519 {base64.b64encode(_BLOB).decode()}'
 
 
 def git(root: Path, *args: str) -> None:
@@ -152,13 +168,25 @@ def git(root: Path, *args: str) -> None:
     subprocess.run([GIT, "-C", str(root), *identity, *args], check=True, capture_output=True)
 
 
+# No global or system config (hooks, url rewrites, templates) and local transport only (R4-06).
+HERMETIC = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file"}
+
+
+def hermetic(patch: pytest.MonkeyPatch) -> None:
+    """None of the GIT_ variables of whatever started this run (a hook's GIT_INDEX_FILE or GIT_DIR, say) reaches the
+    git run meanwhile, a script's included: it would act on that repository, not the temporary one (R2-03); and git
+    reads no config of the user's or the system's and reaches only local repositories (R4-06)."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        patch.delenv(name)
+    for name, value in HERMETIC.items():
+        patch.setenv(name, value)
+
+
 @contextmanager
 def outside_git() -> Iterator[None]:
-    """None of the GIT_ variables of whatever started this run (a hook's GIT_INDEX_FILE or GIT_DIR, say) reaches the
-    git run meanwhile, a script's included: it would act on that repository, not the temporary one (R2-03)."""
+    """`hermetic`, for a while."""
     with pytest.MonkeyPatch.context() as patch:
-        for name in [name for name in os.environ if name.startswith("GIT_")]:
-            patch.delenv(name)
+        hermetic(patch)
         yield
 
 
@@ -177,6 +205,10 @@ def unsigned(tmp_path: Path) -> Path:
     for script in ("approvals.py", "run_gates.py"):
         shutil.copy(ROOT / "scripts" / script, work / "scripts" / script)
     shutil.copytree(ROOT / ".ai", work / ".ai")
+    with (work / ".ai" / "approvers").open("a", encoding="utf-8") as approvers:
+        approvers.write(SIGNER + "\n")
+    (work / "contracts").mkdir()  # the approval reads the decisions too: without them it fails to parse, not to verify
+    shutil.copy(ROOT / "contracts" / "decisions.json", work / "contracts" / "decisions.json")
     approvals = json.loads((work / ".ai" / "approvals.json").read_text(encoding="utf-8"))
     (work / ".ai" / "approvals.json").write_text(
         json.dumps({**approvals, "extra_billable_test_api_calls": True}), encoding="utf-8"
@@ -187,13 +219,29 @@ def unsigned(tmp_path: Path) -> Path:
     subprocess.run([GIT, "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     git(work, "remote", "add", "origin", str(origin))
     git(work, "push", "-q", "origin", "main")
+    git(work, "update-ref", "-d", "refs/remotes/origin/main")  # only a fetch brings it back (R4-07)
     return work
 
 
-def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
+def rev(root: Path, ref: str) -> str | None:
+    found = subprocess.run([GIT, "-C", str(root), "rev-parse", "--verify", "-q", ref], capture_output=True, text=True)
+    return found.stdout.strip() if found.returncode == 0 else None
+
+
+def test_an_approval_not_signed_does_not_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """extra_billable_test_api_calls set to true in a commit nobody signed, on the branch and on origin's main, is
-    not an approval (ADR-018): checked as scripts/run_gates.py checks it before G5, not read off the file."""
-    assert approved_unsigned(tmp_path) is False
+    not an approval (ADR-018): checked as scripts/run_gates.py checks it before G5, not read off the file; and
+    refused for that, not for files it could not read."""
+    monkeypatch.delitem(sys.modules, "approvals", raising=False)  # scripts/run_gates.py reuses one already loaded
+    try:
+        with outside_git():
+            work = unsigned(tmp_path)
+            assert approved(work) is False
+            violations = live_model._script(work, "approvals").check(work).violations
+    finally:
+        sys.modules.pop("approvals", None)  # this one, loaded from the temporary copy
+    unsigned_root = [v for v in violations if "没有由它列出的" in v]  # the commit naming the signers is not signed
+    assert unsigned_root and not any("无法解析" in v for v in violations), violations
 
 
 def test_the_temporary_repository_leaves_the_callers_git_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,21 +261,47 @@ def test_the_temporary_repository_leaves_the_callers_git_alone(tmp_path: Path, m
     assert not (dot / "refs" / "heads" / "main").exists(), "nothing committed there"
 
 
+def test_the_temporary_repositories_run_no_hook_of_the_users_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user config with core.hooksPath (here a post-commit hook that leaves a mark) runs its hooks on a plain
+    commit; the test's own repositories, commit and push do not read it (R4-06)."""
+    home, hooks, mark = tmp_path / "home", tmp_path / "hooks", tmp_path / "hooked"
+    home.mkdir()
+    hooks.mkdir()
+    (home / ".gitconfig").write_text(f"[core]\n\thooksPath = {hooks}\n", encoding="utf-8")
+    (hooks / "post-commit").write_text(f"#!/bin/sh\ntouch '{mark}'\n", encoding="utf-8")
+    (hooks / "post-commit").chmod(0o755)
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    git(tmp_path, "init", "-q", "-b", "main", str(tmp_path / "plain"))  # control: the hook does run
+    git(tmp_path / "plain", "commit", "-q", "--allow-empty", "-m", "plain")
+    assert mark.exists()
+    mark.unlink()
+    assert approved_unsigned(tmp_path / "case") is False
+    assert not mark.exists()
+
+
 def test_the_approval_is_asked_of_root_whatever_git_variables_say(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Started from another repository's hook, GIT_DIR and GIT_INDEX_FILE naming it, approved(root) fetches root's
     origin into root, not that repository's into it, and leaves the variables as they were (R3-04)."""
     caller = tmp_path / "caller"
-    with outside_git():
-        work = unsigned(tmp_path / "case")
-        git(tmp_path, "init", "-q", "-b", "main", str(caller))
+    hermetic(monkeypatch)
+    work = unsigned(tmp_path / "case")
+    git(tmp_path, "init", "-q", "-b", "main", str(caller))
     dot = caller / ".git"
     before = {name: (dot / name).read_bytes() for name in ("config", "HEAD")}
+    assert rev(work, "refs/remotes/origin/main") is None
     monkeypatch.setenv("GIT_DIR", str(dot))
     monkeypatch.setenv("GIT_INDEX_FILE", str(dot / "index"))
     assert approved(work) is False
-    assert (work / ".git" / "refs" / "remotes" / "origin" / "main").exists(), "root's origin fetched into root"
+    with outside_git():
+        fetched, main = rev(work, "refs/remotes/origin/main"), rev(tmp_path / "case" / "origin.git", "main")
+    assert fetched is not None and fetched == main, "root's origin fetched into root"
     assert not (dot / "refs" / "remotes").exists() and not (dot / "FETCH_HEAD").exists(), "nothing fetched there"
     assert {name: (dot / name).read_bytes() for name in before} == before
     assert os.environ["GIT_DIR"] == str(dot) and os.environ["GIT_INDEX_FILE"] == str(dot / "index")
@@ -249,9 +323,10 @@ def _say(step):
     asked = HERE / "asked.json"
     steps = json.loads(asked.read_text()) if asked.exists() else []
     asked.write_text(json.dumps([*steps, step]))
-    git = HERE / "git.json"  # the GIT_ variables the step sees
+    git = HERE / "git.json"  # the GIT_ and model variables the step sees
     seen = json.loads(git.read_text()) if git.exists() else []
-    git.write_text(json.dumps([*seen, sorted(name for name in os.environ if name.startswith("GIT_"))]))
+    names = sorted(name for name in os.environ if name.startswith(("GIT_", "TECHVAULT_LIVE_")))
+    git.write_text(json.dumps([*seen, names]))
     return json.loads((HERE / "answers.json").read_text())[step]
 
 
@@ -269,6 +344,27 @@ def remote_main(root):
 """
 
 
+YES = {
+    "main_billing": [None, "a" * 40],
+    "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": True}},
+    "remote_main": "a" * 40,
+}
+
+
+def stand_in(root: Path, answers: dict[str, Any], patch: pytest.MonkeyPatch) -> Path:
+    """root as a repository whose own config names its origin, with the stand-in for scripts/run_gates.py answering
+    `answers`; git kept to it (`hermetic`). Returns the origin it names."""
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
+    (root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+    hermetic(patch)
+    origin = root.parent / f"{root.name}-origin.git"
+    git(root.parent, "init", "-q", "-b", "main", str(root))
+    git(root, "remote", "add", "origin", str(origin))
+    patch.setitem(sys.modules, "run_gates", ModuleType("run_gates"))  # after the test, as it was: not the stand-in
+    return origin
+
+
 @pytest.mark.parametrize(
     ("main", "here", "remote", "asked", "expected"),
     [
@@ -284,51 +380,57 @@ def remote_main(root):
     ],
 )
 def test_the_approval_is_decided_as_the_gate_runner_decides_it(
-    tmp_path: Path, main: list[str | None], here: bool, remote: str | None, asked: list[str], expected: bool
-) -> None:
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, main: list[str | None], here: bool, remote: str | None,
+    asked: list[str], expected: bool,
+) -> None:  # fmt: skip
     """origin's main fetched now first, then the branch, then origin's main not moved since: each must say yes."""
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
     answers = {
         "main_billing": main,
         "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": here}},
         "remote_main": remote,
     }
-    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
-    try:
-        assert approved(tmp_path) is expected
-    finally:
-        sys.modules.pop("run_gates", None)  # the stand-in is not the real one for anything after
-    assert json.loads((tmp_path / "asked.json").read_text(encoding="utf-8")) == asked
+    root = tmp_path / "root"
+    stand_in(root, answers, monkeypatch)
+    assert approved(root) is expected
+    assert json.loads((root / "asked.json").read_text(encoding="utf-8")) == asked
+
+
+def test_the_approval_is_asked_of_the_origin_roots_own_config_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A global config that rewrites root's origin into another (url.<base>.insteadOf) or adds a remote.origin.url
+    beside it: no step is asked, not approved. With neither, the steps are asked (R4-01)."""
+    root = tmp_path / "root"
+    origin = stand_in(root, YES, monkeypatch)
+    assert approved(root) is True  # control
+    (root / "asked.json").unlink()
+    elsewhere = tmp_path / "mirror.git"
+    configs = [f'[url "{elsewhere}"]\n\tinsteadOf = {origin}\n', f'[remote "origin"]\n\turl = {elsewhere}\n']
+    for number, text in enumerate(configs):
+        config = tmp_path / f"global-{number}"
+        config.write_text(text, encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+        assert approved(root) is False, text
+        assert not (root / "asked.json").exists(), text
 
 
 def test_no_step_of_the_approval_sees_a_variable_that_points_git_elsewhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each of the three steps runs without the variables git lists as pointing it at another repository; others
-    (GIT_TERMINAL_PROMPT) are left alone, and all are back afterwards (R3-04)."""
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
-    answers = {
-        "main_billing": [None, "a" * 40],
-        "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": True}},
-        "remote_main": "a" * 40,
-    }
-    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
-    for name in [name for name in os.environ if name.startswith("GIT_")]:
-        monkeypatch.delenv(name)
+    """Each of the three steps runs without the variables git lists as pointing it at another repository, and
+    without the model's (the key among them, R4-04); others (GIT_TERMINAL_PROMPT) are left alone, and all are back
+    afterwards (R3-04)."""
+    root = tmp_path / "root"
+    stand_in(root, YES, monkeypatch)
     pointing = {"GIT_DIR": "/elsewhere/.git", "GIT_INDEX_FILE": "/elsewhere/index", "GIT_WORK_TREE": "/elsewhere",
                 "GIT_COMMON_DIR": "/elsewhere/.git", "GIT_CONFIG_PARAMETERS": "'remote.origin.url'='/elsewhere'",
                 "GIT_CONFIG_COUNT": "1", "GIT_OBJECT_DIRECTORY": "/elsewhere/objects"}  # fmt: skip
-    for name, value in {**pointing, "GIT_TERMINAL_PROMPT": "0"}.items():
+    for name, value in {**pointing, **GIVEN, "GIT_TERMINAL_PROMPT": "0"}.items():
         monkeypatch.setenv(name, value)
-    try:
-        assert approved(tmp_path) is True
-    finally:
-        sys.modules.pop("run_gates", None)
-    seen = json.loads((tmp_path / "git.json").read_text(encoding="utf-8"))
-    assert seen == [["GIT_TERMINAL_PROMPT"]] * 3
-    assert all(os.environ.get(name) == value for name, value in pointing.items()), "put back"
+    assert approved(root) is True
+    seen = json.loads((root / "git.json").read_text(encoding="utf-8"))
+    assert seen == [sorted([*HERMETIC, "GIT_TERMINAL_PROMPT"])] * 3
+    assert all(os.environ.get(name) == value for name, value in {**pointing, **GIVEN}.items()), "put back"
 
 
 def test_no_approval_when_git_cannot_say_what_points_it_elsewhere(
@@ -336,20 +438,41 @@ def test_no_approval_when_git_cannot_say_what_points_it_elsewhere(
 ) -> None:
     """If git cannot list the variables that would point it at another repository, the approval is not asked: not
     approved, whatever the steps would say."""
-    (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts" / "run_gates.py").write_text(STAND_IN, encoding="utf-8")
-    answers = {
-        "main_billing": [None, "a" * 40],
-        "load_approvals": {"violations": [], "approvals": {"extra_billable_test_api_calls": True}},
-        "remote_main": "a" * 40,
-    }
-    (tmp_path / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
+    root = tmp_path / "root"
+    stand_in(root, YES, monkeypatch)
     monkeypatch.setattr(live_model, "GIT", str(tmp_path / "no-git"))
-    try:
-        assert approved(tmp_path) is False
-    finally:
-        sys.modules.pop("run_gates", None)
-    assert not (tmp_path / "asked.json").exists()
+    assert approved(root) is False
+    assert not (root / "asked.json").exists()
+
+
+def test_a_failure_inside_the_real_approval_check_shows_no_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real scripts/approvals.py hands the environment on as an argument (to _check_history): what it raises
+    deep inside shows no key in pytest's longest report, the model's variables being out of the environment the steps
+    see; a failure of git or of a file is a refusal, not an exception (R4-04)."""
+    hermetic(monkeypatch)
+    work = unsigned(tmp_path / "case")
+    kept = {name: os.environ[name] for name in ("PATH", "HOME", *HERMETIC)}
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in {ENV["api_key"]: GIVEN[ENV["api_key"]], **kept}.items():  # the key first in it
+        monkeypatch.setenv(name, value)
+    run = subprocess.run
+
+    def failing(failure: type[Exception]) -> Callable[..., Any]:
+        def running(args: Any, *rest: Any, **kwargs: Any) -> Any:
+            if "cat-file" in args:  # verifying the commit that names the signers, inside _check_history
+                raise failure("cannot read the commit")
+            return run(args, *rest, **kwargs)
+
+        return running
+
+    monkeypatch.setattr(subprocess, "run", failing(KeyError))
+    with pytest.raises(KeyError) as raised:
+        approved(work)
+    shown = str(raised.getrepr(style="long", funcargs=True, tbfilter=False))
+    assert "_check_history" in shown and GIVEN[ENV["api_key"]] not in shown
+    monkeypatch.setattr(subprocess, "run", failing(OSError))
+    assert approved(work) is False
 
 
 def run_pytest(
@@ -670,6 +793,58 @@ def test_a_call_that_fails_once_sent_still_leaves_its_evidence(
     (run,) = evidence["runs"]
     assert (run["state"], run["input_tokens"], run["output_tokens"]) == ("failed", "9", "1"), "settled on its usage"
     assert run["actual_cost"] is not None and Decimal(run["actual_cost"]) > 0
+    with pytest.raises(AssertionError, match="the call did not answer"):
+        check(seen, model)
+
+
+def test_a_reply_nested_too_deep_still_leaves_its_evidence(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """A reply nested past what json reads: the adapter takes it for a bad reply, and the steps read it as the
+    adapter does, without raising: what the call came to is kept, the version unknown (R4-03)."""
+    deep = Recorder("127.0.0.1", body=DEEP).tls(*models_test(request)).start()
+    try:
+        seen = ran(live_config, live_db, make_account(), deep, models_test(request)[0])
+        model = local(deep)
+    finally:
+        deep.close()
+    assert (seen.failed, seen.status, seen.reply_model) == ("Blocked: bad_reply", 200, None)
+    evidence = json.loads(record(seen, model, into=tmp_path).read_text(encoding="utf-8"))
+    assert [run["state"] for run in evidence["runs"]] == ["failed"] and evidence["sent"] == ["openai_compatible"]
+    with pytest.raises(AssertionError, match="the call did not answer"):
+        check(seen, model)
+
+
+def test_a_send_refused_before_connecting_was_not_sent(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """The address not allowed (no test address allowed here): refused before connecting, nothing reaches the peer,
+    and the evidence says nothing was sent (R4-05)."""
+    models_test(request)
+    config = live_config.model_copy(update={"secret_key": secret(), "egress_test_allow": allow()})
+    seen = exercise(live_db, config, make_account(), local(endpoint), trust=models_test(request)[0])
+    assert endpoint.requests == [] and seen.failed is not None and seen.failed.startswith("Blocked: ")
+    evidence = json.loads(record(seen, local(endpoint), into=tmp_path).read_text(encoding="utf-8"))
+    assert (evidence["sent"], evidence["status"]) == ([], None)
+
+
+def test_a_reply_cut_short_keeps_its_status(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """The reply shorter than it announced: the request went out and a status came back before the reply failed,
+    and the evidence keeps both (outbound.Unavailable's sent and status, R4-05)."""
+    short = Recorder("127.0.0.1", body=REPLY, announce=len(REPLY) + 100).tls(*models_test(request)).start()
+    try:
+        seen = ran(live_config, live_db, make_account(), short, models_test(request)[0])
+        model = local(short)
+    finally:
+        short.close()
+    assert len(short.requests) == 1 and seen.failed is not None and seen.failed.startswith("Blocked: ")
+    evidence = json.loads(record(seen, model, into=tmp_path).read_text(encoding="utf-8"))
+    assert (evidence["sent"], evidence["status"], evidence["reply_model"]) == (["openai_compatible"], 200, None)
     with pytest.raises(AssertionError, match="the call did not answer"):
         check(seen, model)
 

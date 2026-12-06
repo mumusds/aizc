@@ -8,11 +8,11 @@ these stops before any test starts (tests/conftest.py), and each such test check
 - assertions on (no python -O): the checks below are assertions;
 - TECHVAULT_RUN_LIVE_TESTS=1;
 - the model and its money, all named: TECHVAULT_LIVE_BASE_URL (an https address with a host and nothing that could
-  hold a secret), TECHVAULT_LIVE_MODEL, TECHVAULT_LIVE_API_KEY (a key of its own with a spending cap, docs/40),
-  TECHVAULT_LIVE_INPUT_PRICE and TECHVAULT_LIVE_OUTPUT_PRICE (US dollars per million tokens, what the provider
-  charges), TECHVAULT_LIVE_DAILY_BUDGET (US dollars: the workspace's daily budget, against which each call's
-  ceiling is reserved before it is sent, ADR-036 points 3 and 5); each amount above zero, sent as it is given and
-  one setAISettings takes (app.api.schemas: Price, Budget);
+  hold a secret, the key least of all), TECHVAULT_LIVE_MODEL (nor the key), TECHVAULT_LIVE_API_KEY (a key of its own
+  with a spending cap, docs/40), TECHVAULT_LIVE_INPUT_PRICE and TECHVAULT_LIVE_OUTPUT_PRICE (US dollars per million
+  tokens, what the provider charges), TECHVAULT_LIVE_DAILY_BUDGET (US dollars: the workspace's daily budget, against
+  which each call's ceiling is reserved before it is sent, ADR-036 points 3 and 5); each amount above zero, sent as
+  it is given and one setAISettings takes (app.api.schemas: Price, Budget);
 - the human-signed `extra_billable_test_api_calls`, decided as scripts/run_gates.py decides before it starts G5: valid
   on origin's main fetched now and here (scripts/approvals.py, ADR-018), origin's main not moved since (docs/40
   section 7: a withdrawal on main stops a branch that has not merged it). Asked last: it fetches.
@@ -21,7 +21,8 @@ tests/evaluation runs whole or not at all (`filtered`), and with --run-live alon
 set (ADR-025), so a run that leaves part of it out (-k, -m, --deselect, --ignore, -o python_files, a path within it;
 the tests in REQUIRED, each once) or adds other tests stops too. No refusal quotes a value given, and the environment
 is handed around wrapped (`Env`): a traceback shows a frame's arguments. The approval is asked of this repository
-alone, whatever GIT_ variables say (a hook's GIT_DIR, say).
+and the origin its own config names alone, whatever GIT_ variables say (a hook's GIT_DIR) or a global or system
+config rewrites (url.<base>.insteadOf), and with none of the model's variables in the environment its steps see.
 
 A call is checked to have gone through the production adapter and not the fake (`check`): the app and the egress get
 no fake, the entry is an openai_compatible one, the request went over the network (outbound.post_json), never to the
@@ -45,19 +46,19 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from conftest import Account, LiveDatabase, browser, sign_in, writes
 from pydantic import SecretStr, TypeAdapter, ValidationError
 
-from app.ai import egress, outbound
+from app.ai import adapter, egress, outbound
 from app.ai.egress import Blocked, Call, send
 from app.api.schemas import Budget, Price
 from app.config import AppConfig, plain_http_url
@@ -98,14 +99,19 @@ REQUIRED = (
 GIT = shutil.which("git") or "git"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class LiveModel:
+    """The model named in the environment. Shown as nothing: a traceback prints the arguments of its frames (R4-02)."""
+
     base_url: str
     model_name: str
-    api_key: SecretStr = field(repr=False)
+    api_key: SecretStr
     input_price: Decimal
     output_price: Decimal
     daily_budget: Decimal
+
+    def __repr__(self) -> str:
+        return "LiveModel(...)"
 
 
 class Env(Mapping[str, str]):
@@ -160,9 +166,27 @@ def approved(root: Path = ROOT) -> bool:
     if names is None:
         return False
     with pytest.MonkeyPatch.context() as patch:
-        for name in names:
+        for name in [*names, *ENV.values()]:  # nor the model's: scripts/approvals.py passes the environment on (R4-04)
             patch.delenv(name, raising=False)
-        return _approved(root)
+        try:
+            return _origin_as_configured(root) and _approved(root)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):  # git, a file, a signature tool failed
+            return False
+
+
+def _origin_as_configured(root: Path) -> bool:
+    """Whether git asks the origin root's own config names: one remote.origin.url there, none added from outside it,
+    and no url.<base>.insteadOf (in a global or system config, say) turning it into another (R4-01). The credential
+    helpers of those configs still apply: a private origin needs them."""
+
+    def said(*args: str) -> list[str] | None:
+        asked = subprocess.run([GIT, "-C", str(root), *args], capture_output=True, text=True, timeout=30)
+        return asked.stdout.splitlines() if asked.returncode == 0 else None
+
+    configured = said("config", "--local", "--get-all", "remote.origin.url")
+    if configured is None or len(configured) != 1:
+        return False
+    return said("config", "--get-all", "remote.origin.url") == configured == said("ls-remote", "--get-url", "origin")
 
 
 def _approved(root: Path) -> bool:
@@ -227,6 +251,9 @@ def refusal(
         return f"tests/evaluation needs the model and its money named: {', '.join(missing)} not set"
     if not _https(env[ENV["base_url"]]):
         return f"{ENV['base_url']} is not an https address with a host, without credentials, query or fragment"
+    key, url = env[ENV["api_key"]], env[ENV["base_url"]]
+    if key in url or key in unquote(url) or key in env[ENV["model_name"]]:  # they are saved and shown as they are
+        return f"{ENV['api_key']} is in {ENV['base_url']} or {ENV['model_name']}, which are kept and shown in the clear"
     unpriced = [ENV[key] for key, rule in MONEY.items() if _money(env[ENV[key]], rule) is None]
     if unpriced:
         return f"{', '.join(unpriced)}: not an amount above zero that setAISettings takes as it is given"
@@ -325,16 +352,37 @@ def _remote_allowed(live_db: LiveDatabase) -> Iterator[None]:
                 su.execute(restore, (was[0],))
 
 
+@dataclass(frozen=True, repr=False)
+class _Posted:
+    """What one call of the production adapter's network send came to: whether writing the request had begun, the
+    status if one arrived, and the reply's body if it came whole."""
+
+    provider_type: str
+    written: bool
+    status: int | None
+    body: bytes | None
+
+
 @contextmanager
-def _watched(sent: list[str], hops: list[None], replies: list[outbound.Reply]) -> Iterator[None]:
-    """Notes each network send of the production adapter, the reply it got and each last hop to the fake, and lets
-    them go on: a reply the egress then refuses is still what the provider said (R3-06)."""
+def _watched(posted: list[_Posted], hops: list[None]) -> Iterator[None]:
+    """Notes what each network send of the production adapter came to and each last hop to the fake, and lets them
+    go on: a reply the egress then refuses is still what the provider said (R3-06); a send refused before anything
+    was written was not one, and a reply cut short still had its status (outbound.Unavailable, R4-05)."""
     post, hop = outbound.post_json, egress._fake_hop
 
     def posting(config: AppConfig, target: Any, *args: Any, **kwargs: Any) -> Any:
-        sent.append(target.provider_type)
-        reply = post(config, target, *args, **kwargs)
-        replies.append(reply)
+        try:
+            reply = post(config, target, *args, **kwargs)
+        except outbound.Unavailable as failure:
+            posted.append(_Posted(target.provider_type, failure.sent, failure.status, None))
+            raise
+        except outbound.Refused:  # refused before connecting: nothing written
+            posted.append(_Posted(target.provider_type, False, None, None))
+            raise
+        except BaseException:  # not known how far it got: counted as written, a call that may be paid for
+            posted.append(_Posted(target.provider_type, True, None, None))
+            raise
+        posted.append(_Posted(target.provider_type, True, reply.status, reply.body))
         return reply
 
     def hopping(*args: Any, **kwargs: Any) -> Any:
@@ -412,15 +460,13 @@ def _called(
     """One call to the entry saved, through the egress with no fake; what it came to, a call that raised included:
     once sent it may be paid for, and its runs are read before the test database goes (R2-05)."""
     engine = create_db_engine(config.database_url, pool_size=2)  # the runtime role, as the worker's
-    sent: list[str] = []
+    posted: list[_Posted] = []
     hops: list[None] = []
-    replies: list[outbound.Reply] = []
-    reply: outbound.Reply | None = None
     failed: str | None = None
     try:
         made = Call(account.workspace_id, account.user_id, uuid.UUID(saved["id"]), (), "summarize", "g5", PAYLOAD)
-        with _watched(sent, hops, replies):
-            reply = send(engine, config, made, timeout=60, trust=trust)
+        with _watched(posted, hops):
+            send(engine, config, made, timeout=60, trust=trust)
     except Blocked as blocked:  # its reason is a fixed code
         failed = f"Blocked: {blocked.reason}"
     except Exception as error:  # its message and frames could hold the key: only its type is kept
@@ -440,28 +486,38 @@ def _called(
         ).fetchone()
     keys = ("state", "entry", "model_version", "input_tokens", "output_tokens", "reserved", "actual_cost", "result")
     runs = [dict(zip(keys, row, strict=True)) | {"saved": saved["id"]} for row in rows]
-    answered = reply if reply is not None else (replies[-1] if replies else None)  # what the provider said, if it did
-    status, named = (None, None) if answered is None else (answered.status, _reply_model(answered.body))
+    last = posted[-1] if posted else None  # what the provider said, if it said anything
+    status = None if last is None else last.status
+    named = None if last is None or last.body is None else _reply_model(last.body)
+    sent = [each.provider_type for each in posted if each.written]
     return Seen(failed, status, named, sent, len(hops), runs, list(recorded or ()))
 
 
 def _reply_model(body: bytes) -> str | None:
-    try:
-        named = json.loads(body).get("model")
-    except (ValueError, AttributeError):
-        return None
+    """The model the reply names, read as the adapter reads a reply (adapter.parse: no exception, a reply nested too
+    deep included, R4-03); None if it names none."""
+    parsed = adapter.parse(body)
+    named = parsed.get("model") if isinstance(parsed, dict) else None
     return named if isinstance(named, str) else None
 
 
-def _holds(value: Any, key: str) -> bool:
-    """Whether `key` is in any string of `value`, its mappings' keys included: as it is, or as JSON writes it out (a
-    quote or a backslash escaped) in a string that holds JSON."""
-    if isinstance(value, str):
-        return key in value or json.dumps(key, ensure_ascii=False)[1:-1] in value
-    if isinstance(value, Mapping):
-        return any(_holds(name, key) or _holds(item, key) for name, item in value.items())
-    if isinstance(value, list | tuple):
-        return any(_holds(item, key) for item in value)
+def _holds(value: Any, secret: SecretStr) -> bool:
+    """Whether the key is in any string of `value`, its mappings' keys included: as it is, or as JSON writes it out (a
+    quote or a backslash escaped) in a string that holds JSON. Walked without recursion, however deep, and given the
+    key as a SecretStr: no frame of it shows the key as an argument (R4-03)."""
+    key = secret.get_secret_value()
+    forms = (key, json.dumps(key, ensure_ascii=False)[1:-1])
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if any(form in item for form in forms):
+                return True
+        elif isinstance(item, Mapping):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list | tuple):
+            stack.extend(item)
     return False
 
 
@@ -487,7 +543,7 @@ def check(seen: Seen, model: LiveModel) -> None:
     assert run["output_tokens"] is not None and run["output_tokens"] > 0, "the usage is kept"
     assert Decimal(run["reserved"]) <= model.daily_budget, "the call's ceiling was reserved within the day's budget"
     assert run["actual_cost"] is not None, "the cost is kept"
-    if _holds(seen.recorded, model.api_key.get_secret_value()):  # not an assertion: python -O would remove it
+    if _holds(seen.recorded, model.api_key):  # not an assertion: python -O would remove it
         raise AssertionError("the key is recorded")
 
 
@@ -515,9 +571,8 @@ def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
         "prices": {"input": str(model.input_price), "output": str(model.output_price)},
         "daily_budget": str(model.daily_budget),
     }
-    key = model.api_key.get_secret_value()
     text = json.dumps(evidence, ensure_ascii=False, indent=1)
-    if _holds(evidence, key) or _holds(text, key):  # not an assertion: python -O would remove it (R3-05)
+    if _holds(evidence, model.api_key) or _holds(text, model.api_key):  # not an assertion: -O would remove it (R3-05)
         raise AssertionError("the key would be written")
     into.mkdir(parents=True, exist_ok=True)
     path = into / f"{at.replace(':', '')}-{uuid.uuid4().hex[:8]}.json"
