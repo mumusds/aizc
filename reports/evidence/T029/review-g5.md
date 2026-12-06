@@ -173,7 +173,7 @@ G5 本身（`--run-live`、真实模型）没有运行：没有人签名的计�
 
 ## 结论
 
-4 轮后按收敛检查停审（高、中级 9、7、7、7），收口复核 1 高 3 中，修复后第 1 次复核 1 中、第 2 次复核 1 中，第 3 次复核通过。最后受审的提交是 `1462b23`，之后只有本记录、README 与 `.ai/state.json` 的提交。本片属护栏改动（ADR-036 第 12 条），PR 由人合并。
+4 轮后按收敛检查停审（高、中级 9、7、7、7），收口复核 1 高 3 中，修复后第 1 次复核 1 中、第 2 次复核 1 中，第 3 次复核通过。最后受审的提交是 `1462b23`，之后只有本记录、README 与 `.ai/state.json` 的提交，以及按 merge-pr 第 3 步验证时 G0 发现的一处文档问题（低级）：docs/20 把 `scripts/run_gates.py --gates G5` 整个写在反引号里，`validation/test_contracts.py::test_paths_mentioned_in_docs_exist` 把它当成不存在的路径；改为 `scripts/run_gates.py`（`--gates G5`），并按 `scripts/verify.py --write-manifest` 重新生成 `MANIFEST.json`（只有 docs/20 一项变化）。本片属护栏改动（ADR-036 第 12 条），PR 由人合并。
 
 ## 遗留
 

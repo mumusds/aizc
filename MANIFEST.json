@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-04T19:28:39Z",
+  "created_at": "2026-12-06T07:42:13Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14549208,
+  "total_bytes": 14552889,
   "files": [
     {
       "path": ".gitignore",
@@ -709,8 +709,8 @@
     },
     {
       "path": "docs/20_DEVELOPMENT_GUIDE.md",
-      "bytes": 6562,
-      "sha256": "f38dd19066b63bb35b5722072f6cd69199ce58254e34ecb528ed0a6314d2f520"
+      "bytes": 10243,
+      "sha256": "10bc00afa5b47dbb1816d8418e2d1fb81107912b1dd6d07b10f7ba5349bc69b3"
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
