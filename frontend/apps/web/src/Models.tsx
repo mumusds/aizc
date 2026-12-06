@@ -7,21 +7,19 @@ import {
   type AISettings,
   type Done,
   type HostModel,
-  dropProbe,
+  answerProbe,
   keepOnlyFor,
-  keepProbe,
   keepSave,
   keptProbe,
-  mayBeQueued,
   markOutdated,
   outdatedSession,
   pendingSave,
-  queuedProbe,
   type Provider,
   type ProviderWrite,
   refusal,
   refused,
   type Role,
+  sendProbe,
   type Slot,
   type Unsure,
   type Where,
@@ -31,17 +29,7 @@ import {
 import { BudgetDialog } from './BudgetDialog.tsx';
 import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
 import { ProbeDialog } from './ProbeDialog.tsx';
-import {
-  endingSaid,
-  followed,
-  jobOf,
-  newKey,
-  type Outcome,
-  outcomeOf,
-  probeOf,
-  settles,
-  untestable,
-} from './probes.ts';
+import { endingSaid, factOf, followed, jobOf, newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -701,22 +689,16 @@ export function Models() {
    * when the settings are read again. A session just taken before this page of the last one is replaced sends nothing:
    * the entry shown is not that session's to test (as for saves).
    */
-  const ask = (
-    entry: Provider,
-    maxCost: number,
-    key: string,
-    again = false,
-    over?: AbortSignal,
-  ): Promise<Outcome | null> => {
+  const ask = (entry: Provider, maxCost: number, key: string, over?: AbortSignal): Promise<Outcome | null> => {
     if (epoch() !== since) return Promise.resolve(null);
-    // Sent again only while an earlier sending of the request may have been queued: an answer that came meanwhile to
-    // one of them (to a dialog since closed) may have settled it as not queued (anything but a 202), and then this one
-    // is judged as a first.
-    const resend = again && mayBeQueued(key);
-    // Kept as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed again
-    // meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answer then
-    // changes nothing.
-    const sending = me && keepProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
+    // Recorded as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed
+    // again meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answers then
+    // change nothing. Each answer is recorded whatever became of the page meanwhile (a request given up as the dialog
+    // closed or the page was left may have been queued all the same), and judged with what the request's other
+    // sendings came to by then, as the answers of two sendings may come in any order.
+    const sending = me && sendProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
+    const answered = (outcome: Outcome, receipt?: unknown) =>
+      sending ? answerProbe(key, sending, outcome, factOf(outcome), receipt) : null;
     const showing = page.current;
     const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
@@ -731,20 +713,24 @@ export function Models() {
     )
       .then(
         (receipt) => {
+          answered('queued', receipt);
           if (!gone()) follow(entry, receipt);
           return 'queued' as const;
         },
-        (failure: unknown) => outcomeOf(failure, resend),
+        (failure: unknown): Outcome => {
+          const alone = outcomeOf(failure); // what it says of this sending
+          const known = answered(alone);
+          // It says none of the request's sendings is queued, or no other is known: as it says. (A session it ended
+          // leaves the page: the outcome is not acted on, as `gone`.)
+          if (factOf(alone) === 'never' || known === null) return alone;
+          if (known === 'maybe') return outcomeOf(failure, true); // another may be queued: a refusal says nothing of it
+          if ('never' in known) return known.never; // another's answer said none of them will be queued
+          // Another sending of it was queued, and so was the request: its job is followed.
+          if (!gone()) follow(entry, known.queued);
+          return 'queued';
+        },
       )
-      .then((outcome) => {
-        // Whatever became of the page meanwhile: a request given up as the dialog closed or the page was left may have
-        // been queued all the same, and stays kept.
-        const settled = settles(outcome, resend);
-        if (outcome === 'queued') queuedProbe(key);
-        else if (settled === 'key') dropProbe(key);
-        else if (settled === 'sending' && sending) dropProbe(key, sending);
-        return gone() ? null : outcome;
-      });
+      .then((outcome) => (gone() ? null : outcome));
   };
   /**
    * A queued test is followed (ADR-042 point 5): its job is read until it ends, its end is said, and the settings are
@@ -829,7 +815,7 @@ export function Models() {
     }
     if (testing.current.has(entry.id)) return;
     testing.current.add(entry.id);
-    void ask(entry, kept?.maxCost ?? 0, kept?.key ?? newKey(), kept !== null).then((outcome) => {
+    void ask(entry, kept?.maxCost ?? 0, kept?.key ?? newKey()).then((outcome) => {
       testing.current.delete(entry.id);
       if (outcome !== null) tested(entry, outcome);
     });
@@ -1081,7 +1067,7 @@ export function Models() {
           prices={prices(probing.entry)}
           said={probing.said}
           kept={probing.kept}
-          ask={(maxCost, key, again, over) => ask(probing.entry, maxCost, key, again, over)}
+          ask={(maxCost, key, over) => ask(probing.entry, maxCost, key, over)}
           onEnd={(outcome) => {
             if (outcome === 'changed') return changed(probing.entry);
             endProbe();

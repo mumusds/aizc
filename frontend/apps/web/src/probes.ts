@@ -61,15 +61,16 @@ export function newKey(): string {
  */
 export type Outcome = 'queued' | 'gone' | 'refused' | 'short' | 'changed' | 'not_sent' | 'ended' | 'unknown';
 /**
- * What an answer settles of a test kept (ADR-042 point 5). `key`: whatever was sent with its key: it was queued (202),
- * or it never will be (404: the entry deleted, its id never used again; 422 body.max_cost and 409: judged as any
- * sending of it would be). `sending`: this sending only, the first with its key, whose sure answer (`not_sent`, a 401,
- * a 422 body.provider_id) says nothing of the same request sent again since. null: nothing (no answer that says, or,
- * sent again, a 422 body.provider_id or a 401: the first is queued still if it comes once the entry can be tested).
+ * What an outcome says of the sending answered (ADR-042 point 5): `queued` (202); `never`, no sending of its key is
+ * queued, now or later (404: the entry deleted, its id never used again; 422 body.max_cost and 409: judged as any sending
+ * of it would be); `no`, this sending was not handled (any other sure answer), though another of the same request may
+ * be; `maybe`, nothing sure: it may have been queued.
  */
-export function settles(outcome: Outcome, again: boolean): 'key' | 'sending' | null {
-  if (outcome === 'queued' || outcome === 'gone' || outcome === 'short' || outcome === 'changed') return 'key';
-  return outcome === 'unknown' || again ? null : 'sending';
+export type Fact = 'queued' | 'never' | 'no' | 'maybe';
+export function factOf(outcome: Outcome): Fact {
+  if (outcome === 'queued') return 'queued';
+  if (outcome === 'gone' || outcome === 'short' || outcome === 'changed') return 'never';
+  return outcome === 'unknown' ? 'maybe' : 'no';
 }
 export function outcomeOf(failure: unknown, again = false): Outcome {
   if (failure instanceof SessionEnded) return 'ended';
