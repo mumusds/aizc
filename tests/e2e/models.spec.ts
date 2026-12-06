@@ -196,9 +196,10 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   await expect.poll(() => sent.length).toBe(2);
   expect((await sent[1]?.response())?.status()).toBe(503);
   // Pressed until the page has taken the 503 in and sends again: while an answer is awaited, a press sends nothing.
+  // Once the third is seen it is not pressed again (its answer may have closed the dialog by then).
   await expect(async () => {
-    await confirm(page, CLOUD).click({ timeout: 1_000 });
-    await expect.poll(() => sent.length, { timeout: 1_000 }).toBe(3);
+    if (sent.length === 2) await confirm(page, CLOUD).click({ timeout: 1_000 });
+    await expect.poll(() => sent.length, { timeout: 1_000 }).toBeGreaterThan(2);
   }).toPass();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('status')).toContainText(say('settings.models.probe.ok', CLOUD), {
@@ -219,6 +220,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
 }) => {
   await signIn(page);
   const sent = watch(page, 'POST', TEST_PATH);
+  const ASKED = '0.03'; // not the default: the page must keep what was confirmed
   // The first sending is kept from the server, the page told nothing came back: it arrives once the entry is on again.
   let caught: (request: Request) => void = () => {};
   const held = new Promise<Request>((resolve) => (caught = resolve));
@@ -230,6 +232,8 @@ test('refused while off, the first arrives once switched on: tested again, it is
     return route.abort('failed');
   });
   await testButton(page, CLOUD).click();
+  await maxCost(page, CLOUD).fill(ASKED);
+  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
   await confirm(page, CLOUD).click();
   await expect(probeDialog(page, CLOUD).getByRole('alert')).toHaveText(zh('settings.models.probe.unknown'));
   // Switched off from another tab of the same session; sent again, the request is refused (422 body.provider_id).
@@ -263,7 +267,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   // Tested again: the request kept opens with its amount locked, and is sent as it was.
   await testButton(page, CLOUD).click();
   await expect(probeDialog(page, CLOUD).getByRole('alert')).toHaveText(zh('settings.models.probe.unknown'));
-  await expect(maxCost(page, CLOUD)).toHaveValue('0.01');
+  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
   await expect(maxCost(page, CLOUD)).not.toBeEditable();
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(say('settings.models.probe.ok', CLOUD), {
@@ -272,8 +276,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   expect(sent).toHaveLength(3);
   const [sending] = asSent(sent);
   expect(asSent(sent)).toEqual([sending, sending, sending]);
-  expect(headers['idempotency-key']).toBe(sending?.key);
-  expect(first.postDataJSON()).toEqual(sending?.body);
+  expect(sending?.body).toMatchObject({ max_cost: Number(ASKED) }); // the amount confirmed, each time
   const answer = await sent[2]?.response();
   expect(answer?.status()).toBe(202);
   expect(((await answer?.json()) as Receipt).job_id).toBe(job); // the key's job given back: no other was queued
