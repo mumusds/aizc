@@ -26,6 +26,8 @@ Python 静态检查采用 Ruff 与类型检查器；TypeScript strict；安全 l
 
 门禁由 `scripts/run_gates.py` 按 quality/gates.json 执行与判定（T032）。各门禁的测试目录与入口由负责该能力的任务建立并接入 CI（ADR-020）：tests/unit、tests/contract、tests/integration、tests/security 已有；tests/e2e 与 `npm run test:e2e`（G4）归 T061，tests/evaluation（G5）归 T029，tests/performance 与 `npm run test:quality`（G7）归 T030，tests/operations（G8）归 T021，审计脚本（G9）归 T099。**先有真实用例再创建命令**，不能建返回 0 的占位脚本。入口建立之前对应门禁是 NOT_RUN，挡住列了它的里程碑出关，也不能通过最终门禁。
 
+G5 调用真实模型，会产生费用（ADR-036 第 12 条）。只经 `scripts/run_gates.py --gates G5` 运行：执行器要 `TECHVAULT_RUN_LIVE_TESTS=1` 与分支和 origin 上 main 都有效的人签名计费授权才启动它。`tests/conftest.py` 再挡一次：收集到 tests/evaluation 的运行，缺下面任何一项都在第一个用例之前以用法错误结束，提示里不出现所给的值：`--run-live`；`TECHVAULT_RUN_LIVE_TESTS=1`；按 `scripts/approvals.py` 核验有效的 `extra_billable_test_api_calls`；模型与金额，即 `TECHVAULT_LIVE_BASE_URL`（https）、`TECHVAULT_LIVE_MODEL`、`TECHVAULT_LIVE_API_KEY`（单独的、有额度上限的测试密钥，docs/40）、`TECHVAULT_LIVE_INPUT_PRICE` 与 `TECHVAULT_LIVE_OUTPUT_PRICE`（服务商的价格，美元每百万词元）、`TECHVAULT_LIVE_DAILY_BUDGET`（美元，工作区的每日预算，调用不会超过它）。G5 的用例经正式适配器调用模型，并核对没有用替身：请求由正式适配器经网络发出，没有走替身的最后一跳，运行记下模型、用量与费用，不记密钥（`tests/live_model.py`）。同样的步骤在 G6 里对本机的 https 记录端点验证，不连真实模型、不产生费用（`tests/security/test_live_model_entry.py`）。评测集由人提供（ADR-025），在 T099 接入。
+
 ## 5. AI 协作与上下文
 
 主 agent 维护 `.ai/state.json`、tasks/BACKLOG.json 与 evidence ledger；每轮说明本轮目标、改动、执行测试、结果、下一项。上下文压缩后先读状态与最近真实日志，不重复从头重写计划。

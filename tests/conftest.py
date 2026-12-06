@@ -306,3 +306,27 @@ def writes(csrf: str) -> dict[str, str]:
 
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+# ---------------------------------------------------------------- G5: real models (tests/live_model.py)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-live",
+        action="store_true",
+        default=False,
+        help="run tests/evaluation (G5) against a real model, which costs money: only as scripts/run_gates.py runs G5",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """tests/evaluation calls a real model (G5, ADR-036 point 12): a run that collected any of it without everything
+    that allows it (live_model.refusal) stops here, before any test starts."""
+    import live_model  # here, not at the top: it imports this module
+
+    if not any(item.path.is_relative_to(live_model.EVALUATION) for item in items):
+        return
+    reason = live_model.refusal(config.getoption("--run-live"), os.environ, live_model.approved)
+    if reason is not None:
+        raise pytest.UsageError(reason)
