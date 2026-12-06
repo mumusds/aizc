@@ -60,6 +60,12 @@ export function newKey(): string {
  * was not handled, and the first may still be on its way.
  */
 export type Outcome = 'queued' | 'gone' | 'refused' | 'short' | 'changed' | 'not_sent' | 'ended' | 'unknown';
+/**
+ * The answers after which a test kept (its outcome not known) is no longer: it was queued (202), or it never will be
+ * (404: the entry deleted, its id never used again; 422 body.max_cost and 409: judged as the first would be). A 422
+ * body.provider_id says nothing of the first, which is queued still if it comes once the entry can be tested again.
+ */
+export const SETTLES: ReadonlySet<Outcome> = new Set(['queued', 'gone', 'short', 'changed']);
 export function outcomeOf(failure: unknown, again = false): Outcome {
   if (failure instanceof SessionEnded) return 'ended';
   if (!(failure instanceof ApiFailure)) return 'unknown';

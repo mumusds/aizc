@@ -131,9 +131,50 @@ export const pendingSave = () => unsure;
 export const keepSave = (save: Unsure | null) => {
   unsure = save;
 };
-/** Drops the save kept unless it is this user's in this workspace: it is theirs only (ADR-042 point 7). */
+/**
+ * Drops the save and the tests kept unless they are this user's in this workspace: they are theirs only (ADR-042
+ * points 5 and 7). A test's answer that comes later, for whoever was signed in before, is not kept.
+ */
 export const keepOnlyFor = (user: string, workspace: string) => {
   if (unsure && (unsure.user !== user || unsure.workspace !== workspace)) unsure = null;
+  owner = { user, workspace };
+  probes = probes.filter((probe) => probe.user === user && probe.workspace === workspace);
+};
+
+/**
+ * A test sent whose outcome is not known (ADR-042 point 5): its key, amount and the entry's version, in whose name.
+ * Kept until an answer says it was queued (202) or never will be (404, 422 body.max_cost, 409 provider_changed); while
+ * the entry keeps that version, testing it again sends the same request again, with its key.
+ */
+export interface UnsureProbe {
+  user: string;
+  workspace: string;
+  entry: string;
+  version: string;
+  key: string;
+  maxCost: number;
+}
+let probes: UnsureProbe[] = [];
+let owner: { user: string; workspace: string } | null = null; // whose session the page has, as keepOnlyFor last said
+const mine = (probe: UnsureProbe, user: string, workspace: string, entry: string) =>
+  probe.user === user && probe.workspace === workspace && probe.entry === entry;
+/** The test kept for this entry, if its version is still the one sent; one of another version is dropped. */
+export const keptProbe = (user: string, workspace: string, entry: Pick<Provider, 'id' | 'version'>) => {
+  const found = probes.find((probe) => mine(probe, user, workspace, entry.id));
+  if (found && found.version !== entry.version) probes = probes.filter((probe) => probe !== found);
+  return found && found.version === entry.version ? found : null;
+};
+export const keepProbe = (probe: UnsureProbe) => {
+  if (owner && (owner.user !== probe.user || owner.workspace !== probe.workspace)) return;
+  probes = [...probes.filter((each) => !mine(each, probe.user, probe.workspace, probe.entry)), probe];
+};
+export const dropProbe = (key: string) => {
+  probes = probes.filter((probe) => probe.key !== key);
+};
+/** Forgets every test kept, and whose session it was (the page's memory starting over, as in a test). */
+export const forgetProbes = () => {
+  probes = [];
+  owner = null;
 };
 
 /**

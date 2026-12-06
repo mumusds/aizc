@@ -9,7 +9,8 @@ import { Field } from './ui/Field.tsx';
 
 /**
  * Testing a cloud model (ADR-042 point 5): its model, address and prices, and what the test may spend, 0.01 unless
- * changed. Confirmed, the amount is locked: the key, the amount and the entry's version (as it was when the dialog
+ * changed. Opened for a request kept (its outcome not known, the entry's version the same), that one is confirmed
+ * already: its amount locked, and Test sends it again with its key. Confirmed, the amount is locked: the key, the amount and the entry's version (as it was when the dialog
  * opened) are those of this confirmation, and pressing Test while its answer is awaited sends nothing more. An amount
  * too small for one attempt (422 body.max_cost) ends the confirmation: the amount can be raised, and is confirmed anew
  * with a new key. No answer that says whether it was queued keeps the dialog, the amount still locked: Test sends the
@@ -21,6 +22,7 @@ export function ProbeDialog({
   entry,
   prices,
   said,
+  kept,
   ask,
   onEnd,
   onClose,
@@ -28,6 +30,7 @@ export function ProbeDialog({
   entry: Provider;
   prices: string;
   said: MessageKey | null; // why it was opened again, if it was
+  kept: { maxCost: number; key: string } | null;
   // null: the page was left, or the dialog closed, meanwhile. `over` gives the request up once the dialog is closed.
   ask: (maxCost: number, key: string, again: boolean, over: AbortSignal) => Promise<Outcome | null>;
   onEnd: (outcome: Outcome) => void;
@@ -35,13 +38,13 @@ export function ProbeDialog({
 }) {
   const text = useText();
   const form = useId();
-  const [entered, setEntered] = useState('0.01');
-  const [locked, setLocked] = useState(false);
+  const [entered, setEntered] = useState(kept ? String(kept.maxCost) : '0.01');
+  const [locked, setLocked] = useState(kept !== null);
   const [problem, setProblem] = useState<'bad' | 'short' | null>(null);
   const [note, setNote] = useState(said);
-  const sent = useRef<{ maxCost: number; key: string } | null>(null); // this confirmation's request
+  const sent = useRef(kept); // this confirmation's request
   const waiting = useRef(false); // its answer is awaited
-  const unsure = useRef(false); // no answer said whether it was queued: it is sent again as it was
+  const unsure = useRef(kept !== null); // no answer said whether it was queued: it is sent again as it was
   const over = useRef(false); // an answer was handed to the page: nothing more is sent from this dialog
   // The dialog is open: closed, what it sent is given up, and an answer that comes then is not its.
   const open = useRef(new AbortController());
