@@ -105,8 +105,8 @@ const pause = (ms: number, over: AbortSignal) =>
 
 /**
  * Reads a test's job (`read`, getJob) until it ends, then gives how; null once `over` aborts (the page left, the
- * section closed) or the session ended. An answer that says nothing sure (none, a 503, a 429, a body not a job) is
- * read again at the next turn.
+ * section closed, as it is when the session ends). An answer that says nothing sure (none, a 503, a 429, a body not a
+ * job) is read again at the next turn.
  */
 export async function followed(
   read: (signal: AbortSignal) => Promise<unknown>,
@@ -121,7 +121,6 @@ export async function followed(
       if (typeof job?.state === 'string' && ENDED.has(job.state) && (typeof code === 'string' || code === null))
         return { state: job.state as 'succeeded' | 'failed' | 'cancelled', error_code: code };
     } catch (failure) {
-      if (over.aborted || failure instanceof SessionEnded) return null;
       if (failure instanceof ApiFailure && [403, 404, 422].includes(failure.status)) return 'lost';
     }
   }

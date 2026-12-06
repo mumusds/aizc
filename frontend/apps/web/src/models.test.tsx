@@ -4276,8 +4276,8 @@ test("changed (409) and a new day's reading taking over fails without a word (sa
 
 // 5d-2a: a queued test's job is followed (ADR-042 point 5).
 const JOB = `GET ${RECEIPT.status_url}`;
-const job = (state: string, error_code: string | null = null) =>
-  json(200, {
+const job = (state: string, error_code: string | null = null, status = 200) =>
+  json(status, {
     id: RECEIPT.job_id,
     state,
     stage: 'ai_probe',
@@ -4388,7 +4388,7 @@ for (const [what, answer] of [
   ['a 429', () => failure(429, 'rate_limited')],
   ['a body that is not a job', () => json(200, { state: 'succeeded' })],
   ['a state outside the contract', () => job('finished')],
-  ['a yes outside the contract (204)', () => new Response(null, { status: 204 })],
+  ['a yes outside the contract (203)', () => job('succeeded', null, 203)],
 ] as const) {
   test(`a job read answered with ${what} is read again at the next turn`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
@@ -4476,31 +4476,54 @@ test('a session gone while a test is followed shows the sign-in page; nothing mo
   assert.deepEqual(asked, [GET, TEST, JOB]);
 });
 
-test('a page left stops following a test: nothing is read or said, even back; the status shows it when read', async () => {
+for (const state of ['running', 'succeeded']) {
+  test(`a page left stops following a test (read ${state} as it is left): nothing more is read or said, even back`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let reading: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, RECEIPT),
+      () => new Promise<Response>((resolve) => (reading = resolve)), // read as the page is left
+      () => json(200, settings([entry({ name: '云', healthy: true })])), // read when the page is back
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
+    );
+    await act(async () => reading(job(state)));
+    await tick(1000);
+    assert.deepEqual(notices(), [], 'what came as the page was left is not said (leaving cleared the others)');
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST, JOB], 'nor is the job read again');
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    await flush();
+    assert.deepEqual(notices(), []);
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST, JOB, GET], 'back: the settings are read, the job is not');
+    assert.equal(rows(container)[0]?.[0], '云');
+  });
+}
+
+test('a test dialog cancelled while its answer is awaited is not followed when the 202 comes', async () => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  let reading: (response: Response) => void = () => {};
+  let answer: (response: Response) => void = () => {};
   const asked = server(
     () => json(200, settings([entry({ name: '云' })])),
-    () => json(202, RECEIPT),
-    () => new Promise<Response>((resolve) => (reading = resolve)), // read as the page is left
-    () => json(200, settings([entry({ name: '云', healthy: true })])), // read when the page is back
+    () => new Promise<Response>((resolve) => (answer = resolve)),
   );
   const container = await open();
   await click(testButton(container, 0));
   await click(confirmButton());
-  await tick(1000);
-  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
-  await act(async () => reading(job('succeeded')));
-  await tick(1000);
-  assert.deepEqual(notices(), [], 'its end, come as the page was left, is not said (leaving cleared the others)');
+  await click(cancelButton());
+  await act(async () => answer(json(202, RECEIPT)));
   await tick(60_000);
-  assert.deepEqual(asked, [GET, TEST, JOB], 'nor read again');
-  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
-  await flush();
+  assert.deepEqual(asked, [GET, TEST]);
   assert.deepEqual(notices(), []);
-  await tick(60_000);
-  assert.deepEqual(asked, [GET, TEST, JOB, GET], 'back: the settings are read, the job is not');
-  assert.equal(rows(container)[0]?.[0], '云');
 });
 
 test('a section closed stops following a test: nothing more is read or said', async () => {
