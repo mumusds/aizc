@@ -235,6 +235,14 @@
   color: var(--text-2);
   font-size: var(--fs-sm);
 }
+/* A settings row whose control is a button (the daily budget): as the prototype's rows (design/app.css .setrow), the
+   text column takes what room there is and wraps inside it, and the button stays on its right on a narrow screen. */
+.setrow--button {
+  flex-wrap: nowrap;
+}
+.setrow--button > div:first-child {
+  min-width: 0;
+}
 /* A choice in a settings row: the prototype's routing selects are 260px wide (app2.js models()), and no wider than the
    row on a narrow screen. */
 .setrow__choice {
