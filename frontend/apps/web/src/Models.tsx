@@ -11,11 +11,12 @@ import {
   keepOnlyFor,
   keepProbe,
   keepSave,
-  keptKey,
   keptProbe,
+  mayBeQueued,
   markOutdated,
   outdatedSession,
   pendingSave,
+  queuedProbe,
   type Provider,
   type ProviderWrite,
   refusal,
@@ -708,9 +709,10 @@ export function Models() {
     over?: AbortSignal,
   ): Promise<Outcome | null> => {
     if (epoch() !== since) return Promise.resolve(null);
-    // Sent again only while the request is kept: an answer that came meanwhile to an earlier sending of it (to a dialog
-    // since closed) may have settled it, and then none of them may still be queued, and this one is judged as a first.
-    const resend = again && keptKey(key);
+    // Sent again only while an earlier sending of the request may have been queued: an answer that came meanwhile to
+    // one of them (to a dialog since closed) may have settled it as not queued (anything but a 202), and then this one
+    // is judged as a first.
+    const resend = again && mayBeQueued(key);
     // Kept as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed again
     // meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answer then
     // changes nothing.
@@ -738,7 +740,8 @@ export function Models() {
         // Whatever became of the page meanwhile: a request given up as the dialog closed or the page was left may have
         // been queued all the same, and stays kept.
         const settled = settles(outcome, resend);
-        if (settled === 'key') dropProbe(key);
+        if (outcome === 'queued') queuedProbe(key);
+        else if (settled === 'key') dropProbe(key);
         else if (settled === 'sending' && sending) dropProbe(key, sending);
         return gone() ? null : outcome;
       });

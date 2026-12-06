@@ -158,6 +158,7 @@ export interface UnsureProbe {
 let probes: UnsureProbe[] = [];
 let sendings = 0; // the sendings of tests, numbered across the page's sessions
 let owner: { user: string; workspace: string } | null = null; // whose session the page has, as keepOnlyFor last said
+let queued = new Set<string>(); // the keys of tests a 202 answered: their request was queued
 const mine = (probe: UnsureProbe, user: string, workspace: string, entry: string) =>
   probe.user === user && probe.workspace === workspace && probe.entry === entry;
 /** The test kept for this entry, if its version is still the one sent; one of another version is dropped. */
@@ -166,8 +167,8 @@ export const keptProbe = (user: string, workspace: string, entry: Pick<Provider,
   if (found && found.version !== entry.version) probes = probes.filter((probe) => probe !== found);
   return found && found.version === entry.version ? found : null;
 };
-/** Whether a test sent with `key` is kept: no answer settled it. */
-export const keptKey = (key: string) => probes.some((probe) => probe.key === key);
+/** Whether an earlier sending of the test sent with `key` may have been queued: it is kept, or a 202 answered it. */
+export const mayBeQueued = (key: string) => queued.has(key) || probes.some((probe) => probe.key === key);
 /** Keeps a test as it is sent; gives the number of this sending. */
 export const keepProbe = (probe: Omit<UnsureProbe, 'sending'>) => {
   const sending = ++sendings;
@@ -179,10 +180,16 @@ export const keepProbe = (probe: Omit<UnsureProbe, 'sending'>) => {
 export const dropProbe = (key: string, sending?: number) => {
   probes = probes.filter((probe) => probe.key !== key || (sending !== undefined && probe.sending !== sending));
 };
+/** Drops the test sent with `key`: a 202 answered it, so its request was queued. */
+export const queuedProbe = (key: string) => {
+  queued.add(key);
+  dropProbe(key);
+};
 /** Forgets every test kept, and whose session it was (the page's memory starting over, as in a test). */
 export const forgetProbes = () => {
   probes = [];
   owner = null;
+  queued = new Set();
 };
 
 /**
