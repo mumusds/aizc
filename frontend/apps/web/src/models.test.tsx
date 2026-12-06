@@ -5036,3 +5036,49 @@ test("a host test's late answer does not replace the cloud test the entry was ma
   assert.deepEqual(probed(sends[2]), probed(sends[1]));
   assert.equal(probed(sends[1]).body.provider_version, 'e'.repeat(64));
 });
+
+test('a first test refused as not testable now (422 body.provider_id) is not kept: the next one is new', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => failure(422, 'x', ['body.provider_id'])),
+    () => json(200, settings([cloud])), // read again for the refusal: testable again, the same version
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialog(), null);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false);
+  await click(confirmButton());
+  assert.notEqual(probed(sends[1]).key, probed(sends[0]).key);
+});
+
+test('a test kept, sent again and answered 401 as the session ends, is kept: signed in again as them, sent as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const read = settings([cloud]);
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => failure(401, 'not_authenticated')),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  await click(confirmButton());
+  assert.equal(dom.window.location.pathname, '/login');
+  // Signed in again: a new page whose session is the same user in the same workspace.
+  server(
+    () => json(200, read),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  whoami = { ...ME, csrf_token: 't2' };
+  const container = await reopen();
+  await click(testButton(container, 0));
+  assert.equal(locked(), true);
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
+});
