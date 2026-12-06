@@ -5,6 +5,7 @@ import { act, StrictMode } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
 import {
+  dropProbe,
   forgetProbes,
   type HostModel,
   keepOnlyFor,
@@ -4862,7 +4863,7 @@ test('a test kept, sent again and too small (422 body.max_cost), is no longer ke
 
 test('a test kept, sent again and changed (409), is no longer kept: the dialog starts over, new', async () => {
   const before = entry({ name: '云' });
-  const after = { ...before, version: 'e'.repeat(64) };
+  const after = { ...before }; // read with the version it had (changed and back): not kept all the same
   const sends: (RequestInit | undefined)[] = [];
   server(
     () => json(200, settings([before])),
@@ -4940,4 +4941,35 @@ test("a test's answer that comes once another account signed in is not kept for 
   keepProbe({ user: 'u1', workspace: 'w1', entry: cloud.id, version: cloud.version, key: 'k', maxCost: 0.01 });
   assert.equal(keptProbe('u1', 'w1', cloud)?.key, 'k', 'theirs once their session is the page’s');
   assert.equal(keptProbe('u1', 'w2', cloud), null, 'in their workspace only');
+  assert.equal(keptProbe('u2', 'w1', cloud), null, 'for them only');
+  keepProbe({ user: 'u1', workspace: 'w1', entry: cloud.id, version: cloud.version, key: 'k2', maxCost: 0.5 });
+  assert.equal(keptProbe('u1', 'w1', cloud)?.key, 'k2', 'one kept for an entry: the latest');
+  dropProbe('k2');
+  assert.equal(keptProbe('u1', 'w1', cloud), null, 'the one before it is not left behind');
 });
+
+for (const [what, answer] of [
+  ['a 429', () => failure(429, 'rate_limited')],
+  ['a 403', () => failure(403, 'forbidden')],
+] as const) {
+  test(`a test kept, its dialog opened again, sent again and answered ${what}: still not known, the dialog stays`, async () => {
+    const cloud = entry({ name: '云' });
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([cloud])),
+      keep(sends, () => json(503, {})),
+      keep(sends, answer),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await click(cancelButton());
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    assert.ok(dialog() !== null, 'still open');
+    assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+    assert.equal(locked(), true);
+    assert.deepEqual(notices(), []);
+    assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  });
+}
