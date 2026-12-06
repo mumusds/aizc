@@ -901,22 +901,24 @@ def aliased(reply: Any) -> Any:
     return dataclasses.replace(reply, body=json.dumps({**json.loads(reply.body), "model": "m-g5"}).encode())
 
 
-GIVEN_BACK: list[Callable[[Any], Any]] = [
-    lambda reply: dataclasses.replace(reply, status=502),  # another status
-    lambda reply: dataclasses.replace(reply, body=b'{"choices": []}'),  # no model's version
-    aliased,  # another version, the alias asked for
-    lambda reply: None,  # nothing
+# What send gives back in place of the provider's reply, and what the evidence must then say it gave back.
+GIVEN_BACK: list[tuple[Callable[[Any], Any], dict[str, Any]]] = [
+    (lambda reply: dataclasses.replace(reply, status=502), {"status": 502, "reply_model": "m-g5-2026-12-01"}),
+    (lambda reply: dataclasses.replace(reply, body=b'{"choices": []}'), {"status": 200, "reply_model": None}),
+    (aliased, {"status": 200, "reply_model": "m-g5"}),  # another version, the alias asked for
+    (lambda reply: None, {"status": None, "reply_model": None}),  # nothing
 ]
 
 
-@pytest.mark.parametrize("given_back", GIVEN_BACK)
+@pytest.mark.parametrize(("given_back", "given"), GIVEN_BACK, ids=["status", "no-version", "alias", "nothing"])
 def test_what_send_gives_back_must_be_what_the_provider_said(
     live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    given_back: Callable[[Any], Any],
+    given_back: Callable[[Any], Any], given: dict[str, Any],
 ) -> None:  # fmt: skip
     """The provider answered well, but send gives its caller something else (another status, no version, another
-    version, nothing): the check fails, and the evidence keeps the version the provider named (C-04)."""
+    version, nothing): the check fails, and the evidence keeps both, the provider's reply and what send gave back,
+    each as it was (C-04)."""
     sending = egress.send  # the one tests/live_model.py calls
 
     def altered(*args: Any, **kwargs: Any) -> Any:
@@ -929,6 +931,7 @@ def test_what_send_gives_back_must_be_what_the_provider_said(
         check(seen, local(endpoint))
     evidence = json.loads(record(seen, local(endpoint), into=tmp_path).read_text(encoding="utf-8"))
     assert (evidence["status"], evidence["reply_model"]) == (200, "m-g5-2026-12-01")
+    assert evidence["given"] == given
 
 
 def test_what_the_call_raises_is_kept_as_its_type_alone(
