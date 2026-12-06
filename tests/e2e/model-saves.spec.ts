@@ -34,6 +34,9 @@ const RATE_LIMITED = JSON.stringify({
 const QUIET_MS = 1_000;
 const LATER_MS = 60_000;
 const WAIT_MS = 30_000; // the page's own limit for an answer (timing.ts): with none by then, it is not known
+// The page's first wait before it reads a save not known again (Models.tsx RETRY_MS, 3 seconds), less what the test's
+// own looks at the page's clock may take.
+const WAITED_MS = 2_500;
 test.use({ locale: 'zh-CN' });
 
 async function signIn(page: Page, name: Name = 'model_saves') {
@@ -291,18 +294,17 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
   const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
   const gate = await readGate(page);
-  // What the page reads from the 429 on: who is signed in (asked first), then the settings.
-  const reads: string[] = [];
-  let counting = false;
-  page.on('request', (request) => {
-    const path = new URL(request.url()).pathname;
-    if (counting && request.method() === 'GET' && (path === SETTINGS || path === ME)) reads.push(path);
+  // By the page's clock: when the 429 was answered, and when the page then asked who is signed in (a reading asks
+  // that first, then the settings).
+  let answered: number | undefined;
+  const asked: number[] = [];
+  await page.route(`**${ME}`, async (route) => {
+    if (answered !== undefined) asked.push(await page.evaluate(() => Date.now()));
+    await route.fallback();
   });
   const { first } = await firstUnanswered(page, async (route) => {
     gate.shut(); // the page's readings of the settings from the 429 on wait for the test
-    // The page's clock stops as the 429 comes: what it sets to do later waits until the test lets its time go on.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
-    counting = true;
+    answered = await page.evaluate(() => Date.now());
     await route.fulfill({
       status: 429,
       contentType: 'application/json',
@@ -313,12 +315,11 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await entrySwitch(page, CLOUD).click();
   await expect.poll(() => seen.saves().length).toBe(2);
   expect((await seen.saves()[1]?.response())?.status()).toBe(429);
-  // Not read again at once, nor who is signed in asked: the page waits first (Models.tsx RETRY_MS), on its clock.
-  await page.waitForTimeout(QUIET_MS);
-  expect(reads).toEqual([]);
-  await page.clock.resume();
   // Read again later (the page's own wait); while that reading waits, it is still not known, and nothing is shown.
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
+  // Not read again at once: the page waited first, by its clock.
+  expect(asked.length).toBeGreaterThan(0);
+  expect((asked[0] ?? 0) - (answered ?? Infinity)).toBeGreaterThanOrEqual(WAITED_MS);
   expect(await unknownNote(page).isVisible()).toBe(true);
   expect(await entrySwitch(page, CLOUD).count()).toBe(0);
   // Only now is the first saved: it was waiting (for the settings row's lock, say). Then another tab changes more.
