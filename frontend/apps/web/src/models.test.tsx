@@ -2338,6 +2338,33 @@ test('a 401 to a reading dropped as the clock was set back still ends the sessio
   assert.equal(dom.window.location.pathname, '/login');
 });
 
+test('a dropped reading answered with 401 after the new day was asked: the newer reading ends the session', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 1 })), later, later);
+  await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT - 5_000);
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT + 20_000);
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  await act(async () => answers[0]?.(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  // Taken over by the newer reading, sent in the same session after it: that one answers for the session. (Had another
+  // tab signed in again meanwhile, this older answer must not end the new session.)
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  await act(async () => answers[1]?.(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login');
+});
+
 test('the reading after a 412 is kept when the clock is set back before it answers, and shown', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   const answers: ((response: Response) => void)[] = [];
