@@ -5122,3 +5122,61 @@ test('a test kept, sent again and answered 401 as the session ends, is kept: sig
   await click(confirmButton());
   assert.deepEqual(probed(sends[2]), probed(sends[0]));
 });
+
+test('a test kept for a version is dropped once another is read: the old version back, the test is new', async () => {
+  const v1 = entry({ name: '云' });
+  const v2 = { ...v1, version: 'e'.repeat(64) };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([v1])),
+    keep(sends, () => json(503, {})),
+    () => json(200, settings([v2])), // changed elsewhere
+    () => json(200, settings([v1])), // and changed back: the same version as before
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  const changed = await reopen();
+  await click(testButton(changed, 0));
+  assert.equal(locked(), false, 'not kept for this version');
+  await click(cancelButton()); // nothing sent for it
+  const back = await reopen();
+  await click(testButton(back, 0));
+  assert.equal(locked(), false, 'dropped, not kept for the old version either');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[1]).key, probed(sends[0]).key);
+});
+
+test('a kept test opened again whose first sending is then refused for its amount: sent again, it ends that confirmation', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(422, 'x', ['body.max_cost'])), // the same request, judged the same
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(422, 'x', ['body.max_cost'])));
+  await flush();
+  // The dialog still holds that request: sent again, it is judged as the first was (a 202 would give the first's job
+  // back, where a new key could queue a second test).
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  assert.equal(locked(), false, 'that confirmation is over');
+  assert.equal(fieldOf(MAX)?.error, zh['settings.models.probe.short']);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
