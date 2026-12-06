@@ -37,10 +37,11 @@ from live_model import (
     refusal,
 )
 from pydantic import SecretStr
+from sqlalchemy.exc import DBAPIError
 from test_egress_keys import KEY, address, authorizations, models_test, saved, secret
 from test_outbound import Recorder, allow, certificate, dns  # noqa: F401  (fixtures, asked for by name)
 
-from app.ai import keys, outbound
+from app.ai import egress, keys, outbound
 from app.config import AppConfig
 
 # A reply with usage and the model's version, as a provider gives it: the run is settled at the entry's prices.
@@ -93,6 +94,7 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         {ENV["model_name"]: f"m-{key}"},
         {url: f"https://models.example.com/{key}/v1"},
         {url: "https://models.example.com/" + "".join(f"%{byte:02X}" for byte in key.encode()) + "/v1"},
+        {ENV["model_name"]: "m-" + key.replace("-", "%2D", 1)},  # one character of it encoded (C-01)
     ]
     cases: list[tuple[bool, dict[str, str], Callable[[], bool], bool, str]] = [
         (False, full, yes, False, "--run-live"),
@@ -418,19 +420,30 @@ def test_no_step_of_the_approval_sees_a_variable_that_points_git_elsewhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each of the three steps runs without the variables git lists as pointing it at another repository, and
-    without the model's (the key among them, R4-04); others (GIT_TERMINAL_PROMPT) are left alone, and all are back
-    afterwards (R3-04)."""
+    without any TECHVAULT_LIVE_ one (the key among them, and one not named in ENV), nor does any git the check runs,
+    its first included (R4-04, C-02); others (GIT_TERMINAL_PROMPT) are left alone, and all are back afterwards
+    (R3-04)."""
     root = tmp_path / "root"
     stand_in(root, YES, monkeypatch)
+    run, model_seen = subprocess.run, list[list[str]]()
+
+    def running(args: Any, *rest: Any, **kwargs: Any) -> Any:
+        env = kwargs.get("env")
+        model_seen.append([name for name in (os.environ if env is None else env) if name.startswith("TECHVAULT_LIVE_")])
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", running)
+    spare = {"TECHVAULT_LIVE_SPARE_KEY": "sk-synthetic-spare"}
     pointing = {"GIT_DIR": "/elsewhere/.git", "GIT_INDEX_FILE": "/elsewhere/index", "GIT_WORK_TREE": "/elsewhere",
                 "GIT_COMMON_DIR": "/elsewhere/.git", "GIT_CONFIG_PARAMETERS": "'remote.origin.url'='/elsewhere'",
                 "GIT_CONFIG_COUNT": "1", "GIT_OBJECT_DIRECTORY": "/elsewhere/objects"}  # fmt: skip
-    for name, value in {**pointing, **GIVEN, "GIT_TERMINAL_PROMPT": "0"}.items():
+    for name, value in {**pointing, **GIVEN, **spare, "GIT_TERMINAL_PROMPT": "0"}.items():
         monkeypatch.setenv(name, value)
     assert approved(root) is True
     seen = json.loads((root / "git.json").read_text(encoding="utf-8"))
     assert seen == [sorted([*HERMETIC, "GIT_TERMINAL_PROMPT"])] * 3
-    assert all(os.environ.get(name) == value for name, value in {**pointing, **GIVEN}.items()), "put back"
+    assert len(model_seen) >= 4 and model_seen == [[]] * len(model_seen), "no git of the check sees them"
+    assert all(os.environ.get(name) == value for name, value in {**pointing, **GIVEN, **spare}.items()), "put back"
 
 
 def test_no_approval_when_git_cannot_say_what_points_it_elsewhere(
@@ -769,6 +782,12 @@ def test_a_key_echoed_back_is_not_shown_where_it_is_refused(
         check(dataclasses.replace(seen, recorded=[*seen.recorded, {"echoed": KEY}]), model)
     assert KEY not in str(refused.getrepr(style="long", funcargs=True, tbfilter=False))
     assert repr(seen) == "Seen(...)"
+    encoded = "".join(f"%{byte:02X}" for byte in KEY.encode())
+    with pytest.raises(AssertionError, match="the key would be written"):  # percent-encoded in the reply (C-01)
+        record(dataclasses.replace(seen, reply_model=f"m/{encoded}"), model, into=into)
+    assert not into.exists()
+    lone = record(dataclasses.replace(seen, reply_model="m-\ud800"), model, into=into)  # a lone surrogate
+    assert json.loads(lone.read_text(encoding="utf-8"))["reply_model"] == "m-\ud800"
     deep: Any = {"echoed": KEY}  # nested deeper than a recursive walk goes: found all the same (R4-03)
     for _ in range(100_000):
         deep = [deep]
@@ -852,6 +871,48 @@ def test_a_reply_cut_short_keeps_its_status(
     assert (evidence["sent"], evidence["status"], evidence["reply_model"]) == (["openai_compatible"], 200, None)
     with pytest.raises(AssertionError, match="the call did not answer"):
         check(seen, model)
+
+
+def test_a_call_ended_by_the_last_decision_was_not_sent(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:  # fmt: skip
+    """The last decision before anything is written raises (the database lost, say): nothing reaches the endpoint,
+    and the evidence says nothing was sent (C-03)."""
+    decided_again = egress._decided_again
+
+    def lost(*args: Any, **kwargs: Any) -> Any:
+        _, ready = decided_again(*args, **kwargs)
+
+        def deciding(until: float) -> Any:
+            raise DBAPIError("SELECT ... FOR UPDATE", None, Exception("connection lost"))
+
+        return deciding, ready
+
+    monkeypatch.setattr(egress, "_decided_again", lost)
+    seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
+    assert endpoint.requests == [] and seen.failed is not None
+    evidence = json.loads(record(seen, local(endpoint), into=tmp_path).read_text(encoding="utf-8"))
+    assert (evidence["sent"], evidence["status"]) == ([], None)
+
+
+@pytest.mark.parametrize("answer", [{"status": 502}, {"body": b'{"choices": []}'}])
+def test_what_send_gives_back_is_what_is_checked(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any],
+) -> None:  # fmt: skip
+    """The provider answered well, but what send gives back to its caller does not (another status, no model's
+    version): that is what the check judges, and it fails (C-04)."""
+    sending = egress.send  # the one tests/live_model.py calls
+
+    def altered(*args: Any, **kwargs: Any) -> Any:
+        return dataclasses.replace(sending(*args, **kwargs), **answer)
+
+    monkeypatch.setattr(live_model, "send", altered)
+    seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
+    assert len(endpoint.requests) == 1 and seen.failed is None
+    with pytest.raises(AssertionError):
+        check(seen, local(endpoint))
 
 
 def test_what_the_call_raises_is_kept_as_its_type_alone(

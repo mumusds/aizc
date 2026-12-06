@@ -69,6 +69,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EVALUATION = ROOT / "tests" / "evaluation"
 EVIDENCE = ROOT / "reports" / "runtime" / "g5"
 SWITCH = "TECHVAULT_RUN_LIVE_TESTS"
+MODEL_VARIABLES = "TECHVAULT_LIVE_"  # the model's, the key among them, and any other of its kind
 ENV = {
     "base_url": "TECHVAULT_LIVE_BASE_URL",
     "model_name": "TECHVAULT_LIVE_MODEL",
@@ -161,12 +162,15 @@ def approved(root: Path = ROOT) -> bool:
     """Whether a real model may be paid for now, decided as scripts/run_gates.py decides before it starts G5: the
     approval valid on origin's main fetched now (main_billing), then here, then origin's main not moved since. Asked
     of root's repository and its origin alone: none of the variables that would point git elsewhere (a hook's
-    GIT_DIR) reaches the steps, and they are as they were afterwards (R3-04)."""
-    names = _local_git_variables()
-    if names is None:
-        return False
+    GIT_DIR) reaches the steps, nor any TECHVAULT_LIVE_ variable any git it runs, and they are as they were
+    afterwards (R3-04, R4-04)."""
     with pytest.MonkeyPatch.context() as patch:
-        for name in [*names, *ENV.values()]:  # nor the model's: scripts/approvals.py passes the environment on (R4-04)
+        for name in [name for name in os.environ if name.startswith(MODEL_VARIABLES)]:  # before any git (R4-04, C-02):
+            patch.delenv(name)  # scripts/approvals.py passes the environment on as an argument
+        names = _local_git_variables()
+        if names is None:
+            return False
+        for name in names:
             patch.delenv(name, raising=False)
         try:
             return _origin_as_configured(root) and _approved(root)
@@ -251,8 +255,8 @@ def refusal(
         return f"tests/evaluation needs the model and its money named: {', '.join(missing)} not set"
     if not _https(env[ENV["base_url"]]):
         return f"{ENV['base_url']} is not an https address with a host, without credentials, query or fragment"
-    key, url = env[ENV["api_key"]], env[ENV["base_url"]]
-    if key in url or key in unquote(url) or key in env[ENV["model_name"]]:  # they are saved and shown as they are
+    clear = [env[ENV["base_url"]], env[ENV["model_name"]]]  # saved and shown as they are
+    if _holds(clear, SecretStr(env[ENV["api_key"]])):  # as it is, percent-decoded or JSON-escaped (C-01)
         return f"{ENV['api_key']} is in {ENV['base_url']} or {ENV['model_name']}, which are kept and shown in the clear"
     unpriced = [ENV[key] for key, rule in MONEY.items() if _money(env[ENV[key]], rule) is None]
     if unpriced:
@@ -366,21 +370,29 @@ class _Posted:
 @contextmanager
 def _watched(posted: list[_Posted], hops: list[None]) -> Iterator[None]:
     """Notes what each network send of the production adapter came to and each last hop to the fake, and lets them
-    go on: a reply the egress then refuses is still what the provider said (R3-06); a send refused before anything
-    was written was not one, and a reply cut short still had its status (outbound.Unavailable, R4-05)."""
+    go on: a reply the egress then refuses is still what the provider said (R3-06); a send refused, or ended by the
+    last decision, before anything was written was not one, and a reply cut short still had its status
+    (outbound.Unavailable, R4-05, C-03)."""
     post, hop = outbound.post_json, egress._fake_hop
 
     def posting(config: AppConfig, target: Any, *args: Any, **kwargs: Any) -> Any:
+        given, began = kwargs.get("ready"), list[None]()
+
+        def ready() -> None:  # outbound calls it right before anything is written (with the last decision's locks)
+            if given is not None:
+                given()
+            began.append(None)
+
         try:
-            reply = post(config, target, *args, **kwargs)
+            reply = post(config, target, *args, **{**kwargs, "ready": ready})
         except outbound.Unavailable as failure:
             posted.append(_Posted(target.provider_type, failure.sent, failure.status, None))
             raise
         except outbound.Refused:  # refused before connecting: nothing written
             posted.append(_Posted(target.provider_type, False, None, None))
             raise
-        except BaseException:  # not known how far it got: counted as written, a call that may be paid for
-            posted.append(_Posted(target.provider_type, True, None, None))
+        except BaseException:  # written if it got past ready(): the last decision raising is not a send (C-03)
+            posted.append(_Posted(target.provider_type, bool(began), None, None))
             raise
         posted.append(_Posted(target.provider_type, True, reply.status, reply.body))
         return reply
@@ -462,11 +474,12 @@ def _called(
     engine = create_db_engine(config.database_url, pool_size=2)  # the runtime role, as the worker's
     posted: list[_Posted] = []
     hops: list[None] = []
+    reply: outbound.Reply | None = None
     failed: str | None = None
     try:
         made = Call(account.workspace_id, account.user_id, uuid.UUID(saved["id"]), (), "summarize", "g5", PAYLOAD)
         with _watched(posted, hops):
-            send(engine, config, made, timeout=60, trust=trust)
+            reply = send(engine, config, made, timeout=60, trust=trust)
     except Blocked as blocked:  # its reason is a fixed code
         failed = f"Blocked: {blocked.reason}"
     except Exception as error:  # its message and frames could hold the key: only its type is kept
@@ -486,9 +499,11 @@ def _called(
         ).fetchone()
     keys = ("state", "entry", "model_version", "input_tokens", "output_tokens", "reserved", "actual_cost", "result")
     runs = [dict(zip(keys, row, strict=True)) | {"saved": saved["id"]} for row in rows]
-    last = posted[-1] if posted else None  # what the provider said, if it said anything
-    status = None if last is None else last.status
-    named = None if last is None or last.body is None else _reply_model(last.body)
+    # What the caller got back, if send answered (C-04); else what the provider said, if it said anything.
+    last = posted[-1] if posted else None
+    status = reply.status if reply is not None else (None if last is None else last.status)
+    body = reply.body if reply is not None else (None if last is None else last.body)
+    named = None if body is None else _reply_model(body)
     sent = [each.provider_type for each in posted if each.written]
     return Seen(failed, status, named, sent, len(hops), runs, list(recorded or ()))
 
@@ -502,16 +517,17 @@ def _reply_model(body: bytes) -> str | None:
 
 
 def _holds(value: Any, secret: SecretStr) -> bool:
-    """Whether the key is in any string of `value`, its mappings' keys included: as it is, or as JSON writes it out (a
-    quote or a backslash escaped) in a string that holds JSON. Walked without recursion, however deep, and given the
-    key as a SecretStr: no frame of it shows the key as an argument (R4-03)."""
+    """Whether the key is in any string of `value`, its mappings' keys included: as it is, as JSON writes it out (a
+    quote or a backslash escaped) in a string that holds JSON, or in the string percent-decoded once (an address, a
+    model name, C-01). Walked without recursion, however deep, and given the key as a SecretStr: no frame of it shows
+    the key as an argument (R4-03)."""
     key = secret.get_secret_value()
     forms = (key, json.dumps(key, ensure_ascii=False)[1:-1])
     stack = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, str):
-            if any(form in item for form in forms):
+            if any(form in text for text in (item, unquote(item)) for form in forms):
                 return True
         elif isinstance(item, Mapping):
             stack.extend(item.keys())
@@ -571,7 +587,7 @@ def record(seen: Seen, model: LiveModel, into: Path = EVIDENCE) -> Path:
         "prices": {"input": str(model.input_price), "output": str(model.output_price)},
         "daily_budget": str(model.daily_budget),
     }
-    text = json.dumps(evidence, ensure_ascii=False, indent=1)
+    text = json.dumps(evidence, indent=1)  # ASCII: a reply's lone surrogate is written escaped, not refused by UTF-8
     if _holds(evidence, model.api_key) or _holds(text, model.api_key):  # not an assertion: -O would remove it (R3-05)
         raise AssertionError("the key would be written")
     into.mkdir(parents=True, exist_ok=True)
