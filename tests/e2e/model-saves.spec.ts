@@ -34,9 +34,8 @@ const RATE_LIMITED = JSON.stringify({
 const QUIET_MS = 1_000;
 const LATER_MS = 60_000;
 const WAIT_MS = 30_000; // the page's own limit for an answer (timing.ts): with none by then, it is not known
-// The page's first wait before it reads a save not known again (Models.tsx RETRY_MS, 3 seconds), less what the test's
-// own looks at the page's clock may take.
-const WAITED_MS = 2_500;
+// The page's first wait before it reads a save not known again (Models.tsx RETRY_MS, 3 seconds), by its own clock.
+const WAITED_MS = 3_000;
 test.use({ locale: 'zh-CN' });
 
 async function signIn(page: Page, name: Name = 'model_saves') {
@@ -92,6 +91,35 @@ const entrySwitch = (page: Page, name: string) => page.getByRole('switch', { nam
 const row = (page: Page, name: string) =>
   page.getByRole('row').filter({ has: page.getByRole('switch', { name, exact: true }) });
 const unknownNote = (page: Page) => page.getByText(zh('settings.models.save_unknown'));
+
+interface Fetch {
+  at: number; // by the page's clock
+  method: string;
+  path: string;
+  status?: number; // its answer's, once it came; none when the page made the request
+}
+
+/**
+ * The page's requests and their answers, as the page itself makes and gets them, by its own clock (`fetched`): no
+ * time the test takes to look is in between.
+ */
+async function logFetches(page: Page) {
+  await page.addInitScript(() => {
+    const log: Fetch[] = [];
+    (window as unknown as { fetches: Fetch[] }).fetches = log;
+    const send = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      const path = new URL(url, location.href).pathname;
+      log.push({ at: Date.now(), method, path });
+      const answer = await send(input, init);
+      log.push({ at: Date.now(), method, path, status: answer.status });
+      return answer;
+    };
+  });
+}
+const fetched = (page: Page) => page.evaluate(() => (window as unknown as { fetches: Fetch[] }).fetches);
 
 /** The entry `name` switched on or off from the page, and saved (if it is not already). */
 async function switchTo(page: Page, name: string, on: boolean) {
@@ -289,22 +317,14 @@ test('no answer within the time the page waits, and the first never arrives: giv
 test('no answer, and the one sent again gets 429 while the first waits: still not known; read again later, judged by what is saved', async ({
   page,
 }) => {
+  await logFetches(page);
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
   const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
   const gate = await readGate(page);
-  // By the page's clock: when the 429 was answered, and when the page then asked who is signed in (a reading asks
-  // that first, then the settings).
-  let answered: number | undefined;
-  const asked: number[] = [];
-  await page.route(`**${ME}`, async (route) => {
-    if (answered !== undefined) asked.push(await page.evaluate(() => Date.now()));
-    await route.fallback();
-  });
   const { first } = await firstUnanswered(page, async (route) => {
     gate.shut(); // the page's readings of the settings from the 429 on wait for the test
-    answered = await page.evaluate(() => Date.now());
     await route.fulfill({
       status: 429,
       contentType: 'application/json',
@@ -318,8 +338,12 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   // Read again later (the page's own wait); while that reading waits, it is still not known, and nothing is shown.
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
   // Not read again at once: the page waited first, by its clock.
-  expect(asked.length).toBeGreaterThan(0);
-  expect((asked[0] ?? 0) - (answered ?? Infinity)).toBeGreaterThanOrEqual(WAITED_MS);
+  const fetches = await fetched(page);
+  const answer = fetches.findIndex((each) => each.method === 'PUT' && each.status === 429);
+  const next = fetches.slice(answer + 1).find((each) => each.status === undefined); // the next request it made
+  expect(answer).toBeGreaterThanOrEqual(0);
+  expect(next?.path).toBe(ME); // a reading asks who is signed in first
+  expect((next?.at ?? 0) - (fetches[answer]?.at ?? Infinity)).toBeGreaterThanOrEqual(WAITED_MS);
   expect(await unknownNote(page).isVisible()).toBe(true);
   expect(await entrySwitch(page, CLOUD).count()).toBe(0);
   // Only now is the first saved: it was waiting (for the settings row's lock, say). Then another tab changes more.
