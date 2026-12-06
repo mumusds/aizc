@@ -114,6 +114,9 @@ export function Models() {
   const probes = useRef(0); // the number of the last one shown
   // A dialog waiting for the settings to be read again (409): done by the next reading that ends, whichever asked for it.
   const awaited = useRef<((answer: AISettings | null) => void) | null>(null);
+  const reads = useRef(0); // the readings on their way
+  // A test's answer wants the settings read again (`asked` then): a reading asked after that does it.
+  const wanted = useRef<number | null>(null);
   const testing = useRef(new Set<string>()); // the entries whose test without a dialog is on its way
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
@@ -149,21 +152,31 @@ export function Models() {
   /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
   const read = (then?: (answer: AISettings) => void, failed?: () => void) => {
     const mine = ++asked.current;
+    reads.current += 1;
+    const after = () => wanted.current !== null && mine > wanted.current; // asked after a test wanted one
     const closed = opened.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
-        if (stale()) return;
-        (then ?? show)(answer);
-        landed(answer);
+        reads.current -= 1;
+        if (!stale()) {
+          if (after()) wanted.current = null;
+          (then ?? show)(answer);
+          landed(answer);
+        }
+        catchUp();
       },
       (failure: unknown) => {
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
         // reading another has taken over from, or one of a section closed or a page left, says nothing.
-        if (stale() || failure instanceof SessionEnded) return;
-        if (failed) failed();
-        else notify('auth.unavailable', 'warn');
-        landed(null);
+        reads.current -= 1;
+        if (!stale() && !(failure instanceof SessionEnded)) {
+          if (after()) wanted.current = null; // said: not asked again and again
+          if (failed) failed();
+          else notify('auth.unavailable', 'warn');
+          landed(null);
+        }
+        catchUp();
       },
     );
   };
@@ -186,6 +199,7 @@ export function Models() {
     retry.current.wait = RETRY_MS;
     show(answer);
     for (const [key, values] of notices) notify(key, 'plain', values);
+    catchUp();
   };
   // A yes whose body never came whole: the save was made, but what it made is not known until it is read.
   const madeUnseen = (notices: Done[]) => {
@@ -197,6 +211,15 @@ export function Models() {
     for (const [key, values] of notices) notify(key, 'plain', values);
   };
   const closed = () => opened.current.signal.aborted || away.current; // settled when the section is open again
+  /**
+   * The reading a test's answer wanted, once nothing else on its way gives it or would be taken over by it: no save on
+   * its way or not known (its own reading, or its answer, shows the settings; a reading now would take over the one
+   * that judges it), no reading on its way (a 412's, with its word; the next is asked when it ends).
+   */
+  const catchUp = () => {
+    if (wanted.current === null || sending.current || pendingSave() !== null || reads.current > 0) return;
+    if (!closed() && epoch() === since) read();
+  };
   const later = () => {
     if (closed()) return;
     retry.current.timer = setTimeout(settle, retry.current.wait);
@@ -387,6 +410,7 @@ export function Models() {
         if (showing !== page.current) return; // the page was left: `hidden` let the controls go
         sending.current = false;
         setBusy(false);
+        catchUp();
       });
   };
 
@@ -435,6 +459,7 @@ export function Models() {
         setForm(null); // nor an entry being added or edited
         setProbing(null); // nor one being tested
         awaited.current = null;
+        wanted.current = null; // brought back, the settings are read anew
         setOvernight(false); // brought back, the settings are read anew
       });
     };
@@ -681,10 +706,10 @@ export function Models() {
       )
       .then((outcome) => (gone() ? null : outcome));
   };
-  // The settings read again for a test's answer, unless a save is on its way or not known: its own reading shows them
-  // then, and one now would take over the reading that judges it.
+  // The settings read again for a test's answer: now, or once what is on its way has ended (catchUp).
   const reread = () => {
-    if (!sending.current && pendingSave() === null) read();
+    wanted.current = asked.current;
+    catchUp();
   };
   // The test dialog closed: a reading it waited for no longer opens it again.
   const endProbe = closes(() => {
