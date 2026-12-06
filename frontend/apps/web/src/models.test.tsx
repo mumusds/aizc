@@ -5317,3 +5317,34 @@ test('a kept test opened again whose two sendings are both rate limited is not k
   assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
 });
+
+test('a kept test opened again whose first sending is then told it changed, sent and too small, is told so itself', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(422, 'x', ['body.max_cost'])), // the latest answer, of this sending: too small
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(409, 'provider_changed')));
+  await flush();
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST, TEST], 'not read again for the first sending');
+  assert.equal(locked(), false, 'that confirmation is over');
+  assert.equal(fieldOf(MAX)?.error, zh['settings.models.probe.short']);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
