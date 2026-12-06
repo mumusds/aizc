@@ -2258,6 +2258,32 @@ for (const outcome of ['answered', 'failed'] as const)
       assert.deepEqual(asked, [GET, GET], 'nothing more read');
     });
 
+test('a reading asked while the clock ran ahead is not waited for once it is set back and the real day begins', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 10 })), later, later);
+  const container = await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000); // a few seconds ahead of the server: asked before the server's midnight
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT - 2_000); // set right
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT + 20_000); // the real new day
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'read for the real new day, not waited for the one asked before');
+  await act(async () => answers[0]?.(json(200, settings([], { daily_budget: 10, daily_spent: 10 }))));
+  await flush();
+  assert.deepEqual(lines(container), [], "the day before's spend is not shown");
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
+
 test('the reading after a 412 is kept when the clock is set back before it answers, and shown', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   const answers: ((response: Response) => void)[] = [];

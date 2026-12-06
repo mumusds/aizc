@@ -474,6 +474,13 @@ export function Models() {
   useEffect(() => {
     if (current) {
       refreshFailed.current = false;
+      // The clock set back to the day shown: a reading of another day still on its way is dropped, or a new day
+      // would wait for it (asked for while the clock ran ahead, it may hold the day before's spend).
+      const going = reading.current;
+      if (settings !== null && going !== null && going.number === asked.current && going.on !== today) {
+        asked.current += 1;
+        reading.current = null;
+      }
       return;
     }
     if (settings === null || busy || doubt) return;
