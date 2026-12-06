@@ -37,7 +37,7 @@ import {
   type Outcome,
   outcomeOf,
   probeOf,
-  SETTLES,
+  stillUnsure,
   untestable,
 } from './probes.ts';
 import { useNotify } from './notices.tsx';
@@ -707,7 +707,10 @@ export function Models() {
     over?: AbortSignal,
   ): Promise<Outcome | null> => {
     if (epoch() !== since) return Promise.resolve(null);
-    const from = me; // in whose name it is sent
+    // Kept as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed again
+    // meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answer then
+    // changes nothing.
+    if (me) keepProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
     const showing = page.current;
     const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
@@ -728,11 +731,9 @@ export function Models() {
         (failure: unknown) => outcomeOf(failure, again),
       )
       .then((outcome) => {
-        // Kept whatever became of the page meanwhile (a request given up as the dialog closed or the page was left
-        // may have been queued all the same), until an answer settles it; any other answer leaves it as it was.
-        if (outcome === 'unknown' && from)
-          keepProbe({ ...from, entry: entry.id, version: entry.version, key, maxCost });
-        if (SETTLES.has(outcome)) dropProbe(key);
+        // Whatever became of the page meanwhile: a request given up as the dialog closed or the page was left may have
+        // been queued all the same, and stays kept.
+        if (!stillUnsure(outcome, again)) dropProbe(key);
         return gone() ? null : outcome;
       });
   };

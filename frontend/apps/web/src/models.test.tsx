@@ -4190,12 +4190,13 @@ test('a test dialog closed gives up what it sent: its late 403 for the token ask
   await click(testButton(container, 0));
   await click(confirmButton());
   await click(cancelButton());
-  await click(testButton(container, 0));
-  await fill(MAX, '0.4');
+  await click(testButton(container, 0)); // opened again with the request kept (5d-2b), its answer not come
+  assert.equal(locked(), true);
   await act(async () => answer(json(403, { error: { code: 'csrf_failed' } })));
   await flush();
   assert.equal(asking, before, 'no one asked who is signed in');
-  assert.equal(fieldOf(MAX)?.control?.value, '0.4', 'the dialog opened since is kept');
+  assert.ok(dialog() !== null, 'the dialog opened since is kept');
+  assert.equal(locked(), true);
 });
 
 test('a cloud model is tested as its dialog showed it, though the settings were read anew meanwhile', async () => {
@@ -4780,10 +4781,12 @@ test('a host test not known is kept: tested again, it is sent again as it was; q
   await click(testButton(container, 0));
   assert.deepEqual(notices(), [zh['settings.models.probe.lost'], zh['settings.models.probe.lost']]);
   await click(testButton(container, 0));
-  const [first, second, third, fourth] = sends.map(probed);
+  const [first, second, third] = sends.map(probed);
   assert.deepEqual([second, third], [first, first]);
   await click(testButton(container, 0));
-  assert.notEqual(fourth?.key, first?.key);
+  assert.equal(sends.length, 4);
+  assert.match(String(probed(sends[3]).key), UUID_V4);
+  assert.notEqual(probed(sends[3]).key, first?.key);
   assert.deepEqual(notices().slice(-2), [testing('本机'), testing('本机')]);
 });
 
@@ -4973,3 +4976,63 @@ for (const [what, answer] of [
     assert.deepEqual(probed(sends[1]), probed(sends[0]));
   });
 }
+
+test('a test is kept as it is sent: reopened before the answer of the one given up comes, it is sent again as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // its answer comes only once the dialog is opened again
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.2');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'locked before any answer came');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.2');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  await act(async () => late(json(503, {})));
+  assert.deepEqual(notices(), [testing('云')], 'the answer of the one given up says nothing');
+});
+
+test("a host test's late answer does not replace the cloud test the entry was made since: that one stays kept", async () => {
+  const host = entry({ name: '甲', location: 'host' });
+  const remote = entry({ id: host.id, name: '甲', version: 'e'.repeat(64) }); // made a cloud model elsewhere
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([host])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the host test, answered last
+    },
+    () => json(200, settings([remote])), // read when the page is back
+    keep(sends, () => json(503, {})), // the cloud test: not known
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.4');
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+  await click(cancelButton());
+  await act(async () => late(json(503, {}))); // the host test's answer: not known either
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'the cloud test is still the one kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.4');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[1]));
+  assert.equal(probed(sends[1]).body.provider_version, 'e'.repeat(64));
+});

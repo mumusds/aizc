@@ -143,8 +143,8 @@ export const keepOnlyFor = (user: string, workspace: string) => {
 
 /**
  * A test sent whose outcome is not known (ADR-042 point 5): its key, amount and the entry's version, in whose name.
- * Kept until an answer says it was queued (202) or never will be (404, 422 body.max_cost, 409 provider_changed); while
- * the entry keeps that version, testing it again sends the same request again, with its key.
+ * Kept from its sending until an answer settles it (probes.ts stillUnsure); while the entry keeps that version,
+ * testing it again sends the same request again, with its key. One per entry: the latest sent.
  */
 export interface UnsureProbe {
   user: string;
