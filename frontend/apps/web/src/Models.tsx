@@ -11,6 +11,7 @@ import {
   keepOnlyFor,
   keepProbe,
   keepSave,
+  keptKey,
   keptProbe,
   markOutdated,
   outdatedSession,
@@ -121,9 +122,9 @@ export function Models() {
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
   const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
-  // The cloud model being tested, and why its dialog was opened again (it changed), if it was.
-  // Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it starts over.
-  // The cloud model being tested: as its dialog shows it, why it was opened (again), and the request kept for it.
+  // The cloud model being tested: as its dialog shows it, why it was opened again (it changed, or a request of it is
+  // kept), and that request. Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it
+  // starts over.
   const [probing, setProbing] = useState<{
     entry: Provider;
     said: MessageKey | null;
@@ -707,6 +708,9 @@ export function Models() {
     over?: AbortSignal,
   ): Promise<Outcome | null> => {
     if (epoch() !== since) return Promise.resolve(null);
+    // Sent again only while the request is kept: an answer that came meanwhile to an earlier sending of it (to a dialog
+    // since closed) may have settled it, and then none of them may still be queued, and this one is judged as a first.
+    const resend = again && keptKey(key);
     // Kept as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed again
     // meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answer then
     // changes nothing.
@@ -728,12 +732,12 @@ export function Models() {
           if (!gone()) follow(entry, receipt);
           return 'queued' as const;
         },
-        (failure: unknown) => outcomeOf(failure, again),
+        (failure: unknown) => outcomeOf(failure, resend),
       )
       .then((outcome) => {
         // Whatever became of the page meanwhile: a request given up as the dialog closed or the page was left may have
         // been queued all the same, and stays kept.
-        const settled = settles(outcome, again);
+        const settled = settles(outcome, resend);
         if (settled === 'key') dropProbe(key);
         else if (settled === 'sending' && sending) dropProbe(key, sending);
         return gone() ? null : outcome;

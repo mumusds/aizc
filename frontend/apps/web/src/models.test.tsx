@@ -5180,3 +5180,35 @@ test('a kept test opened again whose first sending is then refused for its amoun
   assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
 });
+
+test('a kept test opened again whose first sending is then refused for its amount, sent and rate limited, is not kept', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(429, 'rate_limited')), // this one not handled; the first is settled: neither is queued
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(422, 'x', ['body.max_cost'])));
+  await flush();
+  await click(confirmButton());
+  assert.equal(dialog(), null, 'judged as a first sending: not sent');
+  assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false, 'nothing kept: the amount can be raised');
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});

@@ -166,6 +166,8 @@ export const keptProbe = (user: string, workspace: string, entry: Pick<Provider,
   if (found && found.version !== entry.version) probes = probes.filter((probe) => probe !== found);
   return found && found.version === entry.version ? found : null;
 };
+/** Whether a test sent with `key` is kept: no answer settled it. */
+export const keptKey = (key: string) => probes.some((probe) => probe.key === key);
 /** Keeps a test as it is sent; gives the number of this sending. */
 export const keepProbe = (probe: Omit<UnsureProbe, 'sending'>) => {
   const sending = ++sendings;
