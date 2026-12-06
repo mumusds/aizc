@@ -5393,31 +5393,37 @@ test('a kept test opened again whose first sending is then told it changed, sent
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
 });
 
-test('a kept test whose receipt never came whole is followed by the whole receipt of the same request sent again', async () => {
-  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
-  const cloud = entry({ name: '云' });
-  const answers: ((response: Response) => void)[] = [];
-  const asked = server(
-    () => json(200, settings([cloud])),
-    ...[0, 1, 2].map(() => () => new Promise<Response>((resolve) => answers.push(resolve))),
-    () => job('succeeded'),
-    () => json(200, settings([entry({ name: '云', healthy: true })])),
-  );
-  const container = await open();
-  await click(testButton(container, 0));
-  await click(confirmButton());
-  for (let again = 0; again < 2; again += 1) {
-    await click(cancelButton());
+const broken = () => new Response('{"job_id":', { status: 202, headers: { 'content-type': 'application/json' } });
+const unfollowable = () => json(202, { job_id: RECEIPT.job_id }); // whole, but with no status_url to read
+for (const [what, answered] of [
+  ['a receipt that never came whole', [broken, () => json(202, RECEIPT), () => failure(429, 'rate_limited')]],
+  ['a receipt with no status_url', [unfollowable, () => json(202, RECEIPT), () => failure(429, 'rate_limited')]],
+  ['the whole receipt of another', [() => json(202, RECEIPT), unfollowable]],
+] as const) {
+  test(`a kept test sent again is followed by the receipt that can be read, given ${what}`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const cloud = entry({ name: '云' });
+    const answers: ((response: Response) => void)[] = [];
+    const asked = server(
+      () => json(200, settings([cloud])),
+      ...answered.map(() => () => new Promise<Response>((resolve) => answers.push(resolve))),
+      () => job('succeeded'),
+      () => json(200, settings([entry({ name: '云', healthy: true })])),
+    );
+    const container = await open();
     await click(testButton(container, 0));
     await click(confirmButton());
-  }
-  const broken = () => new Response('{"job_id":', { status: 202, headers: { 'content-type': 'application/json' } });
-  await act(async () => answers[0]?.(broken()));
-  await act(async () => answers[1]?.(json(202, RECEIPT)));
-  await act(async () => answers[2]?.(failure(429, 'rate_limited')));
-  await flush();
-  assert.ok(dialog() === null);
-  await tick(1000);
-  assert.deepEqual(asked, [GET, TEST, TEST, TEST, JOB, GET], 'followed once, by the receipt that came whole');
-  assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
-});
+    for (let again = 1; again < answered.length; again += 1) {
+      await click(cancelButton());
+      await click(testButton(container, 0));
+      await click(confirmButton());
+    }
+    for (const [at, answer] of answered.entries()) await act(async () => answers[at]?.(answer()));
+    await flush();
+    assert.ok(dialog() === null);
+    await tick(1000);
+    const tests = answered.map(() => TEST);
+    assert.deepEqual(asked, [GET, ...tests, JOB, GET], 'followed once, by the receipt that can be read');
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
+  });
+}
