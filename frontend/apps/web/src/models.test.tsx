@@ -2253,6 +2253,35 @@ for (const outcome of ['answered', 'failed'] as const)
     assert.deepEqual(asked, [GET, GET], 'nothing more read');
   });
 
+test('the reading after a 412 is kept when the clock is set back before it answers, and shown', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1, revision: '1' })),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    later,
+    later,
+  );
+  const container = await open();
+  await click(changeButton(container));
+  await type('20');
+  mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs past midnight
+  await enter();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  mock.timers.setTime(MIDNIGHT - 5_000); // and is set back to the day shown before the 412
+  await act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  await flush();
+  await act(async () => answers[0]?.(json(200, settings([], { daily_budget: 5, daily_spent: 1, revision: '2' }))));
+  await flush();
+  assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']], 'the settings read after the 412 are shown');
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'asked for on another day than this: this day is read');
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 5, daily_spent: 1, revision: '2' }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$1.00 / US$5.00']);
+});
+
 test('the time cloud models start again is the next midnight from the clock now, across a change of summer time', async () => {
   const zone = process.env.TZ;
   process.env.TZ = 'America/Los_Angeles'; // summer time begins on 8 March 2026: 00:00 UTC is 16:00, then 17:00
