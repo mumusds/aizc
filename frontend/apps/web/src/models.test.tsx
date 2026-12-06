@@ -3588,7 +3588,7 @@ for (const [what, answer, read, shown] of [
   [
     'not testable now (422 body.provider_id)',
     () => failure(422, 'invalid_request', ['body.provider_id']),
-    () => json(200, settings([entry({ name: '云', enabled: false, version: 'f'.repeat(64) })])),
+    (before: Provider) => json(200, settings([{ ...before, enabled: false, version: 'f'.repeat(64) }])), // the same entry
     (container: Element) =>
       assert.deepEqual(
         [testButton(container, 0)?.disabled, testButton(container, 0)?.title],
@@ -3597,7 +3597,12 @@ for (const [what, answer, read, shown] of [
   ],
 ] as const) {
   test(`an entry ${what}: the settings are read again and it cannot be tested now`, async () => {
-    const asked = server(() => json(200, settings([entry({ name: '云' })])), answer, read);
+    const before = entry({ name: '云' });
+    const asked = server(
+      () => json(200, settings([before])),
+      answer,
+      () => read(before),
+    );
     const container = await open();
     await click(testButton(container, 0));
     await click(confirmButton());
