@@ -4391,6 +4391,8 @@ for (const [what, answer] of [
   ['a yes outside the contract (203)', () => job('succeeded', null, 203)],
   ['the end of another job', () => job('succeeded', null, 200, '00000000-0000-4000-8000-0000000000ef')],
   ['an end that names no job', () => json(200, { state: 'succeeded', error_code: null })],
+  ['an end without its error_code', () => json(200, { id: RECEIPT.job_id, state: 'succeeded' })],
+  ['an end whose error_code is a number', () => json(200, { id: RECEIPT.job_id, state: 'failed', error_code: 7 })],
 ] as const) {
   test(`a job read answered with ${what} is read again at the next turn`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
