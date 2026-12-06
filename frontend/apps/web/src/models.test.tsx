@@ -3354,6 +3354,7 @@ test('each entry but a connector one has Test, waiting with the first reason it 
     [{ name: '撤下', location: 'host', retired: true, enabled: false }, 'settings.models.probe.retired'],
     [{ name: '停用', enabled: false, input_price: null }, 'settings.models.probe.need_on'],
     [{ name: '缺价', output_price: null }, 'settings.models.probe.need_price'],
+    [{ name: '缺入价', input_price: null }, 'settings.models.probe.need_price'],
     [{ name: '嵌入', location: 'host', role: 'embedding' }, null],
   ];
   server(() => json(200, settings(cases.map(([fields]) => entry(fields)))));
@@ -3577,22 +3578,32 @@ for (const [what, unknown] of [
   });
 }
 
-for (const [what, answer] of [
-  ['deleted (404)', () => failure(404, 'not_found')],
-  ['not testable now (422 body.provider_id)', () => failure(422, 'invalid_request', ['body.provider_id'])],
+for (const [what, answer, read, shown] of [
+  [
+    'deleted (404)',
+    () => failure(404, 'not_found'),
+    () => json(200, settings([])),
+    (container: Element) => assert.deepEqual(rows(container), [[zh['settings.models.empty']]]),
+  ],
+  [
+    'not testable now (422 body.provider_id)',
+    () => failure(422, 'invalid_request', ['body.provider_id']),
+    () => json(200, settings([entry({ name: '云', enabled: false, version: 'f'.repeat(64) })])),
+    (container: Element) =>
+      assert.deepEqual(
+        [testButton(container, 0)?.disabled, testButton(container, 0)?.title],
+        [true, zh['settings.models.probe.need_on']],
+      ),
+  ],
 ] as const) {
   test(`an entry ${what}: the settings are read again and it cannot be tested now`, async () => {
-    const asked = server(
-      () => json(200, settings([entry({ name: '云' })])),
-      answer,
-      () => json(200, settings([])),
-    );
+    const asked = server(() => json(200, settings([entry({ name: '云' })])), answer, read);
     const container = await open();
     await click(testButton(container, 0));
     await click(confirmButton());
     assert.equal(dialog(), null);
     assert.deepEqual(asked, [GET, TEST, GET]);
-    assert.deepEqual(rows(container).length, 1, 'the table as read again: no entry');
+    shown(container); // the table as read again
     assert.deepEqual(notices(), [zh['settings.models.probe.refused']]);
   });
 }
@@ -3672,6 +3683,37 @@ for (const [what, answers, said, reads] of [
     assert.equal(dialog(), null);
   });
 }
+
+test("a host model's test refused for its amount was made a cloud model elsewhere: read again, it is confirmed anew", async () => {
+  const host = entry({ name: '本机', location: 'host' });
+  const remote = entry({ id: host.id, name: '本机', version: 'f'.repeat(64) }); // the same id, priced, enabled
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, settings([host])),
+    keep(sends, () => failure(422, 'invalid_request', ['body.max_cost'])), // judged before the version
+    () => json(200, settings([remote])),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  assert.deepEqual(asked, [GET, TEST, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.probe.changed']]);
+  assert.equal(probed(sends[0]).body.max_cost, 0);
+  await click(testButton(container, 0));
+  assert.ok(dialog() !== null, 'a cloud model now: its dialog opens');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.01');
+  assert.equal(locked(), false);
+  assert.deepEqual(asked, [GET, TEST, GET], 'nothing sent before it is confirmed');
+  await click(confirmButton());
+  const again = probed(sends[1]);
+  assert.deepEqual(again.body, {
+    allow_billable: true,
+    max_cost: 0.01,
+    provider_id: host.id,
+    provider_version: remote.version,
+  });
+  assert.notEqual(again.key, probed(sends[0]).key);
+});
 
 test('the test dialog goes when the page is left, and an answer that comes then is not acted on', async () => {
   let answer: (response: Response) => void = () => {};

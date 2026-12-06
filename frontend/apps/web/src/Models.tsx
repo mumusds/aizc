@@ -741,12 +741,13 @@ export function Models() {
     else if (outcome === 'gone' || outcome === 'refused') {
       reread();
       notify('settings.models.probe.refused', 'danger');
-    } else if (outcome === 'changed') {
-      // A model the instance runs has no dialog: the settings are read again, and it is tested when pressed again.
+    } else if (outcome === 'changed' || outcome === 'short') {
+      // A model the instance runs has no dialog: the settings are read again, and it is tested when pressed again. It
+      // costs nothing, so too small an amount (judged before the version) says it is a cloud model now: once read, its
+      // Test opens the dialog, to be confirmed at its prices.
       reread();
       notify('settings.models.probe.changed', 'danger');
     } else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
-    else if (outcome === 'short') notify('settings.models.probe.short', 'danger');
     else if (outcome === 'unknown') notify('settings.models.probe.lost', 'danger');
   };
   // A cloud model is tested once its dialog is confirmed; a model the instance runs costs nothing, so it is asked for at
