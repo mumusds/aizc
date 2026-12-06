@@ -29,6 +29,20 @@ test('a write carries the session’s CSRF token and its body as JSON; a read ca
   assert.equal(write?.init.body, '{"username":"u"}');
   assert.deepEqual(read?.init.headers, {});
   assert.equal(read?.init.body, undefined);
+  assert.deepEqual([write?.init.redirect, read?.init.redirect], ['error', 'error'], 'a redirect is not followed');
+});
+
+test('a refusal brings the request fields its details name, strings only; none named is none', async () => {
+  answer(422, { error: { code: 'invalid_request', details: { fields: ['body.max_cost', 3, null] } } });
+  await assert.rejects(api('POST', '/settings/ai/test', {}), (e: unknown) => {
+    assert.ok(e instanceof ApiFailure);
+    assert.deepEqual(e.fields, ['body.max_cost']);
+    return true;
+  });
+  answer(422, { error: { code: 'invalid_request', details: { fields: 'body.max_cost' } } });
+  await assert.rejects(api('POST', '/settings/ai/test', {}), { fields: [] });
+  answer(404, { error: { code: 'not_found', details: {} } });
+  await assert.rejects(api('POST', '/settings/ai/test', {}), { fields: [] });
 });
 
 test('a refusal comes back with its status and Error code; no answer at all is "unreachable"', async () => {

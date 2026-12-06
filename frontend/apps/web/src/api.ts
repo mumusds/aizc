@@ -44,6 +44,9 @@ export async function api<T>(
     response = await fetch(`/api/v1${path}`, {
       method,
       credentials: 'same-origin',
+      // The API answers for itself (the contract lists no redirect): one is not followed, so a write's body never goes
+      // elsewhere and the status read is the operation's own. It fails as no answer.
+      redirect: 'error',
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       ...(signal ? { signal } : {}),

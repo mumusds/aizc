@@ -719,8 +719,9 @@ export function Models() {
   /**
    * A cloud model changed since its dialog was shown (409): the settings are read again, the dialog waiting, sending
    * nothing. The next reading that ends (this one, or one that took over from it) decides: the dialog shows the entry
-   * as it is now, to be confirmed anew (with a new key), unless that cannot be tested (it then goes, and says so) or
-   * the reading failed (it goes; the reading said why). No save is on its way while the dialog is open.
+   * as it is now, to be confirmed anew (with a new key), unless that cannot be tested or the reading failed: it then
+   * goes, saying the model changed (a failed day's reading may have said nothing this time). No save is on its way
+   * while the dialog is open.
    */
   const changed = (entry: Provider) => {
     awaited.current = (answer) => {
@@ -729,7 +730,7 @@ export function Models() {
         setProbing({ entry: now, said: 'settings.models.probe.changed', at: ++probes.current });
       else {
         endProbe();
-        if (answer !== null) notify('settings.models.probe.changed', 'danger');
+        notify('settings.models.probe.changed', 'danger');
       }
     };
     read();

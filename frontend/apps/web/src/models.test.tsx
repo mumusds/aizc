@@ -4010,7 +4010,7 @@ test('changed (409) and the settings then not read: the dialog goes, the reading
   await click(testButton(container, 0));
   await click(confirmButton());
   assert.equal(dialog(), null);
-  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  assert.deepEqual(notices(), [zh['auth.unavailable'], zh['settings.models.probe.changed']]);
   assert.equal(document.activeElement, testButton(container, 0));
 });
 
@@ -4141,4 +4141,48 @@ test("a host test's reading that fails is said once, and not asked again and aga
   assert.deepEqual(asked, [GET, TEST, GET]);
   assert.deepEqual(notices(), [zh['settings.models.probe.refused'], zh['auth.unavailable']]);
   assert.equal(rows(container)[0]?.[0], '本机', 'the settings shown before stay');
+});
+
+test('a test redirected is not followed: no answer of its own, the dialog stays and sends the same request again', async () => {
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    (init) => {
+      sends.push(init);
+      // fetch with redirect 'error' fails on a redirect, whatever the page it leads to
+      return init?.redirect === 'error' ? Promise.reject(new TypeError('redirected')) : failure(404, 'not_found');
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+  await click(confirmButton());
+  assert.equal(probed(sends[1]).key, probed(sends[0]).key);
+  assert.equal(dialog(), null);
+});
+
+test("changed (409) and a new day's reading taking over fails without a word (said before): the dialog goes, saying so", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let first: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(503, {}),
+    () => failure(409, 'provider_changed'),
+    () => new Promise<Response>((resolve) => (first = resolve)),
+    () => json(503, {}),
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'the new day not read: said once');
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, TEST, GET, GET]);
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['auth.unavailable'], zh['settings.models.probe.changed']]);
+  await act(async () => first(json(200, settings([]))));
 });
