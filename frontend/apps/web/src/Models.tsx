@@ -126,11 +126,18 @@ export function Models() {
   /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
   const read = (then?: (answer: AISettings) => void, failed?: () => void) => {
     const mine = ++asked.current;
+    const on = utcDay(Date.now()); // the UTC day the server counts the spend in its answer by
     const closed = opened.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
-        if (!stale()) (then ?? show)(answer);
+        if (stale()) return;
+        if (on === day.current) {
+          // Asked on the day the page counts now, whatever asked for it: the spend it gives is this day's.
+          refreshFailed.current = false;
+          setOvernight(false);
+        }
+        (then ?? show)(answer);
       },
       (failure: unknown) => {
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
@@ -463,20 +470,13 @@ export function Models() {
   }, [now]);
   useEffect(() => {
     if (!overnight || settings === null || busy || doubt || refresh.current === asked.current) return;
-    read(
-      (answer) => {
-        refreshFailed.current = false;
-        show(answer);
-        setOvernight(false);
-      },
-      () => {
-        if (!refreshFailed.current) notify('auth.unavailable', 'warn');
-        refreshFailed.current = true;
-        refresh.current = -1; // tried again when the time is worked out next
-      },
-    );
+    read(undefined, () => {
+      if (!refreshFailed.current) notify('auth.unavailable', 'warn');
+      refreshFailed.current = true;
+      refresh.current = -1; // tried again when the time is worked out next
+    });
     refresh.current = asked.current;
-    // `now` is here for that next try; `read`, `show` and `notify` read only refs and state setters.
+    // `now` is here for that next try; `read` and `notify` read only refs and state setters.
   }, [overnight, settings, busy, doubt, now]);
 
   // Prices in US dollars as the interface language writes them, with as many decimals as were entered (up to four).
