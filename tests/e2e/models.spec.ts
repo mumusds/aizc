@@ -21,6 +21,9 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
 // The page acts on an answer within this: nothing more sent by then is nothing sent unasked, and a press then is taken.
 const QUIET_MS = 1_000;
+// The page's clock is then run on by this, firing whatever it set to do later: longer than any wait it backs off by
+// (the model settings' saves wait at most 30 seconds before reading again, Models.tsx RETRY_MOST_MS).
+const LATER_MS = 60_000;
 // A 503 as the API gives it (app/errors.py `unavailable`), for an answer the test makes up.
 const UNAVAILABLE = JSON.stringify({
   error: { code: 'unavailable', message: '服务暂不可用。', retryable: true, trace_id: 'e2e', details: {} },
@@ -175,8 +178,18 @@ test('a model the instance runs, added from the page, is tested at once with not
 test('its answer lost once queued, sent again with the same key: a 503, then the first receipt; one job', async ({
   page,
 }) => {
+  await page.clock.install(); // time goes on as it does, and the test can run it on (`unasked`)
   await signIn(page);
   const sent = watch(page, 'POST', TEST_PATH);
+  const ASKED = '0.02'; // not the default: the amount confirmed stays, shown and sent, through each answer
+  // Nothing more is sent unless the user presses: not once the answer is in, nor when the page's timers have run.
+  const unasked = async (count: number) => {
+    await page.waitForTimeout(QUIET_MS);
+    await page.clock.runFor(LATER_MS);
+    expect(sent).toHaveLength(count);
+    await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
+    await expect(maxCost(page, CLOUD)).not.toBeEditable();
+  };
   const read = jobReads(page);
   const queued: string[] = []; // the job of each receipt the server gave, whether the page got it or not
   let calls = 0;
@@ -190,18 +203,17 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
     return calls === 1 ? route.abort('failed') : route.fulfill({ response });
   });
   await testButton(page, CLOUD).click();
+  await maxCost(page, CLOUD).fill(ASKED);
+  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
   await confirm(page, CLOUD).click();
   const note = probeDialog(page, CLOUD).getByRole('alert');
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
-  await expect(maxCost(page, CLOUD)).not.toBeEditable(); // the amount confirmed stays
   // Each time it is the user who sends it again: the dialog waits for the press, and sends nothing by itself.
-  await page.waitForTimeout(QUIET_MS);
-  expect(sent).toHaveLength(1);
+  await unasked(1);
   await confirm(page, CLOUD).click();
   await expect.poll(() => sent.length).toBe(2);
   expect((await sent[1]?.response())?.status()).toBe(503);
-  await page.waitForTimeout(QUIET_MS);
-  expect(sent).toHaveLength(2);
+  await unasked(2);
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -210,6 +222,7 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   });
   const [first] = asSent(sent);
   expect(first?.key).toMatch(UUID_V4);
+  expect(first?.body).toMatchObject({ max_cost: Number(ASKED) });
   expect(asSent(sent)).toEqual([first, first, first]);
   expect(queued).toEqual([queued[0], queued[0]]); // the key's job given back: no other was queued
   expect(read.paths()).toEqual(read.paths().map(() => `/api/v1/jobs/${queued[0]}`));
