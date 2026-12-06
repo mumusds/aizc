@@ -103,3 +103,28 @@ R3-01：与 5b-1 第 5 轮 R5-01 的结论相同（`review-5b1.md`）。ADR-042 
 - `spec1.json` 没跑的 26 个变异（`403-unknown` 到 `focus-not-back`）：机器内存不足时被停下，按要求不自行重跑，用户要求时再跑。
 - 跨标签页换账号以后读取显示新账号的数据（R3-01、第 4 轮跟进）：在会话层统一处理，已记在 `tasks/IDEAS.md`。
 - 5d-2：202 之后轮询任务、按结局提示并重读；结果未知过的请求在确认框关掉以后仍记着。
+
+## 合进 5b-4 的最终版以后
+
+5b-4 收口复核通过以后，按叠放顺序往上合并（5b-4 → 5c → 5d-1）。5c 合进来没有冲突（`fdd573b` 与之后的 5b-4 收窄），5d-1 在 `Models.tsx` 的 `read()` 与离开页面的处理上有冲突，合并提交 `4b3ded1`：`read()` 同时保留 5d-1 的在途读取计数、测试要求的重读（`wanted`）与等着 409 的确认框（`awaited`），以及 5b-4 的读取日期与作废；被作废的读取照样算结束，但不清 `wanted`、不交给 `awaited`；离开页面不再有 `setOvernight`（5b-4 已用“显示的设置记着它是哪一天要的”取代）。用例“changed (409) and a new day's reading taking over”原来假设跨日重读取代任何在途读取，5b-4 的最终设计会等今天发出的读取，所以改为 409 的重读在那一天结束前发出，并新增“409 的重读在新的一天发出时被等待”的用例。
+
+合并后的变异发现一处缺陷：409 的重读被跨日重读取代、时钟又被校回、跨日重读被作废以后，没有读取会结束确认框的等待。`9f849e7` 在作废时为等着的确认框再读一次，并补了作废的读取仍算结束、测试要求的重读照发的用例。
+
+| 批次 | 提交 | 变异 | 结果 | 日志 SHA-256 |
+|---|---|---|---|---|
+| batch1 | `4b3ded1` | 7 个：取代任何读取、等任何一天的读取、作废的回应与失败不计结束、作废的回应交给确认框、作废的回应清 `wanted`、回应后不补读 | 3 个抓到，4 个没抓到，引出 `9f849e7` 的修复与用例 | `c7105f32a6389952dc45d2f7961db1f5c8c08cc660216a347cd19349e49b8373` |
+| batch2 | `9f849e7` | 7 个：作废时不为确认框读、作废时总读、上面 4 个、作废的失败清 `wanted` | 6 个抓到；“作废的回应交给确认框”等价，理由见下 | `f5606ef22642a82e9e5c785f04a525d9d3034ae9a06a387a6fdaf2e5294fc72f` |
+| batch3 | `00d5524` | 5 个：忽略 `still`、跨日重读不传 `needed`、`catchUp` 不为确认框补读、`catchUp` 不等在途读取、不再需要的失败照样提示 | 全部抓到 | `982fee903cb75e026ae88e8d654b0b3fc690d8e8a10dfe1879ece7b373e7f1a0` |
+| batch4 | `251169a` | 1 个：作废已经结束的跨日重读 | 抓到 | `d32750545dcb7be867e2786bf9afe009c00311b66cfa16c2fc409d14e2adec32` |
+
+batch2 的等价变异：作废时有确认框在等就立即 `read()`，被作废的那次随即过期；确认框是在作废之后才等的，`changed()` 也会自己 `read()`。所以被作废、又没有过期、又有确认框在等的读取不会出现，让它的回应交给确认框，结果相同。
+
+复核（Codex，high，只读）：
+
+- 收口复核，审 `24ae75f..9f849e7`，合同 `reports/runtime/t029-5d1-merge-mutants/contract-merge.txt`（SHA-256 `d45b0bcf2f86c80299c9d4ff753c56a760d651b48cd5b1e3b4d0fb421618687f`）。结果 `reports/runtime/codex-review-20261206T155357Z-rclosing.zHMJnS/review.json`（SHA-256 `fd1e5b0dd587c3b6e0fdedd1aca6328e9ba6bb57eed69163f4f72a649c8b63b6`）：0 高 1 中。C-01：时钟校回以后、页面再看日期之前跨日重读结束，它没被作废，回应不显示却清掉了测试要求的重读、交给了等着 409 的确认框。成立，`00d5524`：`read()` 多一个 `still`（结束时是否仍被需要），跨日重读传 `needed`，不再需要的与作废的一样只算结束；`catchUp` 在确认框等着而没有在途读取时也补读。
+- 第 1 次复核，审 `9f849e7..00d5524`，合同 `contract-merge2.txt`（SHA-256 `71383ad6da86e33434d95c41de48c034b32efec8f1ae5d86abb40652022840be`）。结果 `reports/runtime/codex-review-20261206T160214Z-rclosing.6HIBz4/review.json`（SHA-256 `f0bf2886b84f7d756dbabaf030062801f74c043258b520b082a9ef62204a6f48`）：0 高 1 中。C-01：跨日重读结束以后 `refreshing` 仍指着它，页面再看日期时又被“作废”一次，为确认框提前补读。成立，`251169a`：只作废仍在途的那次（`going === reading.current`），用例在两次结束之间插一次日期检查。
+- 第 2 次复核，审 `00d5524..251169a`，合同 `contract-merge3.txt`（SHA-256 `ea5c9e17b50edb314b0d394bc8f015da79816e8fe2f36034bc179a428b9e42b7`）。结果 `reports/runtime/codex-review-20261206T160618Z-rclosing.gRqMpJ/review.json`（SHA-256 `a01fcbbb1a9fa7ce8ec11eca613c41c2d5d9783142e124ce558ce6c369e37e1e`）：**通过**，0 高 0 中 0 低。
+
+最终验证（`251169a`，Node v26.8.1，`NODE_OPTIONS=--max-old-space-size=4096`）：`npm run lint`、`npm run format:check`、`npm run typecheck`、`npm test`（`frontend`）退出码都是 0，两组用例 679 个与 3 个全部通过。日志 `reports/runtime/t029-5d1-merge-mutants/final-web-251169a.log`（SHA-256 `0a9146a4c4b6e1479eef64bce3cf7de1448c77d3eac14d47f1ca058c00863069`）。
+
+教训：下层的作废机制只在下层审核，上层的等待（测试要求的重读、409 的确认框）是在合并时才和它碰上的。见 5b-4 记录的教训。
