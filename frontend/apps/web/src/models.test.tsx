@@ -3639,6 +3639,7 @@ for (const [what, answer] of [
   ['429', () => failure(429, 'rate_limited')],
   ['403', () => failure(403, 'forbidden')],
   ['409 other than provider_changed', () => failure(409, 'idempotency_conflict')],
+  ['422 whose body never came whole', () => new Response('{"error":{"code":"validation', { status: 422 })],
 ] as const) {
   test(`a ${what} was not handled: the dialog closes, saying it was not sent`, async () => {
     const asked = server(() => json(200, settings([entry({ name: '云' })])), answer);
@@ -3773,6 +3774,11 @@ test('while a save is on its way an entry cannot be tested', async () => {
 for (const [what, answer] of [
   ['a 429', () => failure(429, 'rate_limited')],
   ['a 403', () => failure(403, 'forbidden')],
+  ['a 409 other than provider_changed', () => failure(409, 'idempotency_conflict')],
+  [
+    'a 422 whose body never came whole',
+    () => new Response('{"error":{"code":"validation_error","details":{"fie', { status: 422 }),
+  ],
 ] as const) {
   test(`sent again after no answer, ${what} says no more: the dialog stays, and the same request goes once more`, async () => {
     const sends: (RequestInit | undefined)[] = [];
@@ -3795,6 +3801,40 @@ for (const [what, answer] of [
     assert.equal(dialog(), null);
   });
 }
+
+test('a test with no whole answer in 30 seconds is given up: not known, locked, and Test sends it again as it was', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([entry({ name: '云' })])),
+    (init) => {
+      sends.push(init);
+      return noAnswer(init);
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.4');
+  await click(confirmButton());
+  await act(async () => mock.timers.tick(29_999));
+  await click(confirmButton());
+  assert.equal(sends.length, 1, 'its answer is still awaited: nothing more is sent');
+  assert.equal(sends[0]?.signal?.aborted, false);
+  await act(async () => mock.timers.tick(1));
+  mock.timers.reset();
+  await flush();
+  assert.equal(sends[0]?.signal?.aborted, true, 'given up');
+  assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+  assert.equal(locked(), true);
+  await click(confirmButton());
+  const [first, again] = sends.map(probed);
+  assert.deepEqual(again, first);
+  assert.equal(String(sends[1]?.body), String(sends[0]?.body), 'the same body, byte for byte');
+  assert.equal(first?.body.max_cost, 0.4);
+  assert.equal(dialog(), null);
+  assert.deepEqual(notices(), [zh['settings.models.probe.testing'].replace('{name}', '云')]);
+});
 
 test('changed (409): while the settings are read again the dialog waits and sends nothing; closed then, it is not opened again', async () => {
   let reading: (response: Response) => void = () => {};
