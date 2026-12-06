@@ -102,6 +102,7 @@ export function Models() {
   const [busy, setBusy] = useState(false); // a save is on its way: the controls wait
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   const opener = useRef<HTMLElement | null>(null); // the button that opened it
+  const openedOn = useRef<string | null>(null); // and the revision of the settings shown then
   const regain = useRef<HTMLElement | null>(null); // where focus was when the save on its way was sent
   const day = useRef(utcDay(now)); // the UTC day as the page saw it last
   const [overnight, setOvernight] = useState(false); // a day began since the settings shown were asked for
@@ -416,6 +417,11 @@ export function Models() {
       if (!event.persisted) return;
       away.current = false;
       left.current = new AbortController();
+      // What is read now is today's, whenever the page was left: the day is counted from here (the time worked out
+      // again as the page shows may have seen a new day already), and a failure of a later day's reading is said.
+      day.current = utcDay(Date.now());
+      refreshFailed.current = false;
+      setOvernight(false);
       start();
     };
     start();
@@ -452,6 +458,7 @@ export function Models() {
     const today = utcDay(now);
     if (today === day.current) return;
     day.current = today;
+    refresh.current = -1; // a reading of the day before, still on its way, is not this day's: it is asked again
     setOvernight(true);
   }, [now]);
   useEffect(() => {
@@ -559,6 +566,7 @@ export function Models() {
     if (first) notify('settings.models.retired_first', 'warn', { name: first.name });
     else {
       opener.current = button;
+      openedOn.current = settings.revision;
       setBudgeting(true);
     }
   };
@@ -734,7 +742,12 @@ export function Models() {
         <BudgetDialog
           budget={budget}
           onClose={() => setBudgeting(false)}
-          onSave={(next) => save((body) => ({ ...body, daily_budget: next }), [], opener.current)}
+          onSave={(next) => {
+            // Read again while the dialog was open (a new day began) and changed elsewhere since: the amount was
+            // entered against settings no longer shown, so it is not saved over the newer ones (ADR-042 point 7).
+            if (settings.revision !== openedOn.current) notify('settings.models.changed_elsewhere', 'warn');
+            else save((body) => ({ ...body, daily_budget: next }), [], opener.current);
+          }}
         />
       )}
     </div>
