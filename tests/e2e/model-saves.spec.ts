@@ -23,10 +23,16 @@ const SETTINGS = '/api/v1/settings/ai';
 const RATE_LIMITED = JSON.stringify({
   error: { code: 'rate_limited', message: '尝试次数过多，请稍后再试。', retryable: true, trace_id: 'e2e', details: {} },
 });
+// What the page does on an answer it does within QUIET_MS; the page's clock is then run on by LATER_MS, firing whatever
+// it set to do later (longer than any wait it backs off by: at most 30 seconds, Models.tsx RETRY_MOST_MS). Nothing
+// more sent by then is nothing more sent.
+const QUIET_MS = 1_000;
+const LATER_MS = 60_000;
 test.use({ locale: 'zh-CN' });
 
 async function signIn(page: Page, name: Name = 'model_saves') {
   const { username, password } = account(name);
+  await page.clock.install(); // time goes on as it does, and the test can run it on (`later`)
   await page.goto('/login');
   await page.getByLabel(zh('auth.username')).fill(username);
   await page.getByLabel(zh('auth.password'), { exact: true }).fill(password);
@@ -63,6 +69,12 @@ async function addHost(page: Page) {
   const dialog = page.getByRole('dialog', { name: zh('settings.models.add_host') });
   await expect(dialog.getByLabel(zh('settings.models.host_model'))).toContainText(HOST_MODEL);
   await dialog.getByRole('button', { name: zh('settings.models.add') }).click();
+}
+
+/** Lets the page act on what it has, and run whatever it set to do later. */
+async function later(page: Page) {
+  await page.waitForTimeout(QUIET_MS);
+  await page.clock.runFor(LATER_MS);
 }
 
 // An entry's switch is labelled with its name alone; its row, by the switch (a row's text runs its cells together).
@@ -148,6 +160,9 @@ test('no answer, the settings read unchanged, then the first save arrives: the o
   expect(after.length).toBeGreaterThan(0);
   expect(after).not.toContain(sent?.ifMatch); // read again after the 412: saved since
   await expect(unknownNote(page)).toHaveCount(0);
+  await later(page);
+  expect(seen.saves()).toHaveLength(2); // never replayed
+  expect(late).toEqual([200]);
 });
 
 test('no answer, and the first never arrives: the one sent again, read unchanged, is saved', async ({ page }) => {
@@ -163,6 +178,8 @@ test('no answer, and the first never arrives: the one sent again, read unchanged
   expect((await seen.saves()[1]?.response())?.status()).toBe(200);
   await expect(page.getByRole('status')).not.toContainText(zh('settings.models.check_change'));
   await expect(unknownNote(page)).toHaveCount(0);
+  await later(page);
+  expect(seen.saves()).toHaveLength(2);
   await page.reload(); // what the server keeps
   await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
 });
@@ -197,6 +214,8 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   expect(seen.sent()).toEqual([sent, sent]);
   expect(await seen.readAfter(1)).not.toContain(sent?.ifMatch);
   await expect(page.getByRole('status')).not.toContainText(zh('settings.not_saved'));
+  await later(page);
+  expect(seen.saves()).toHaveLength(2); // not a third time
 });
 
 test('with no master key on the instance, a cloud model added with a key is sent once, refused, said; the settings stay', async ({
@@ -224,6 +243,8 @@ test('with no master key on the instance, a cloud model added with a key is sent
   await expect(row(page, CLOUD)).toBeVisible(); // the settings as they were
   await expect(row(page, name)).toHaveCount(0);
   await expect(unknownNote(page)).toHaveCount(0);
+  await later(page);
+  expect(seen.saves()).toHaveLength(1); // not sent again later either
 });
 
 /** The page's first save is held, unanswered, until `release()`; then it gets no answer, kept from the server. */
@@ -257,6 +278,7 @@ test('two workspaces never saved: a save with no answer in one is dropped unsent
   await expect(row(page, OWN)).toBeVisible(); // the other workspace's settings, as the session is its account's now
   await expect(row(page, HOST_MODEL)).toHaveCount(0);
   await expect(unknownNote(page)).toHaveCount(0);
+  await later(page);
   expect(seen.saves()).toHaveLength(1); // not sent again
   expect(await stored(page)).toEqual({ revision: '1', names: [OWN] }); // the other workspace's settings as they were
 });
@@ -278,6 +300,9 @@ test('a save with no answer, the same account signed in again meanwhile: judged 
   expect(sent?.ifMatch).toBe('"1"');
   expect(seen.sent()).toEqual(seen.sent().map(() => sent)); // each sent as it was
   expect((await seen.saves().at(-1)?.response())?.status()).toBe(200);
+  const made = seen.saves().length;
+  await later(page);
+  expect(seen.saves()).toHaveLength(made); // made: nothing more sent
   const now = await stored(page);
   expect(now.names).toEqual([HOST_MODEL]);
   expect(now.revision).not.toBe('1');
