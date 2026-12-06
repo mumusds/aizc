@@ -110,6 +110,7 @@ export function Models() {
   const shownDay = useRef<string | null>(null); // the same, for an answer that comes between two showings
   // The latest reading, while it is on its way; `drop` makes its answer and failure change nothing.
   const reading = useRef<{ number: number; on: string; drop: () => void } | null>(null);
+  const refreshing = useRef<typeof reading.current>(null); // the reading asked for a new day's spend, the same
   const refreshFailed = useRef(false); // a reading of a new day failed: said once, then tried again quietly
   const sending = useRef(false); // the same, at once (a second click in the same turn)
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
@@ -477,10 +478,11 @@ export function Models() {
   useEffect(() => {
     if (current) {
       refreshFailed.current = false;
-      // The clock set back to the day shown: a reading of another day still on its way is dropped, or a new day
-      // would wait for it (asked for while the clock ran ahead, it may hold the day before's spend).
-      const going = reading.current;
-      if (settings !== null && going !== null && going.number === asked.current && going.on !== today) {
+      // The clock set back to the day shown: the reading asked for another day's spend, still on its way, is dropped,
+      // or a new day would wait for it (asked for while the clock ran ahead, it may hold the day before's spend). Any
+      // other reading is wanted for what it reads, whatever the day.
+      const going = refreshing.current;
+      if (going !== null && going.number === asked.current && going.on !== today) {
         going.drop();
         reading.current = null;
       }
@@ -502,6 +504,7 @@ export function Models() {
         refreshFailed.current = true; // tried again, quietly, when the time is worked out next
       },
     );
+    refreshing.current = reading.current;
     // `now` is here for that next try; `read` and `notify` read only refs and state setters.
   }, [current, settings, busy, doubt, today, now]);
 
