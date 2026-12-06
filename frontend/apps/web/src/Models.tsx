@@ -697,8 +697,9 @@ export function Models() {
     // closed or the page was left may have been queued all the same), and judged with what the request's other
     // sendings came to by then, as the answers of two sendings may come in any order.
     const sending = me && sendProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
+    // A receipt is recorded only if it came whole: one that did not cannot be followed.
     const answered = (outcome: Outcome, receipt?: unknown) =>
-      sending ? answerProbe(key, sending, outcome, factOf(outcome), receipt) : null;
+      sending ? answerProbe(key, sending, outcome, factOf(outcome), jobOf(receipt) ? receipt : undefined) : null;
     const showing = page.current;
     const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
@@ -713,21 +714,26 @@ export function Models() {
     )
       .then(
         (receipt) => {
-          answered('queued', receipt);
-          if (!gone()) follow(entry, receipt);
+          const known = answered('queued', receipt);
+          // Its job is followed, by this receipt or, if it did not come whole, by another sending's that did.
+          const own = jobOf(receipt) !== null || known === null || known === 'maybe' || !('queued' in known);
+          if (!gone()) follow(entry, own ? receipt : known.queued);
           return 'queued' as const;
         },
         (failure: unknown): Outcome => {
           const alone = outcomeOf(failure); // what it says of this sending
           const known = answered(alone);
+          if (known !== null && known !== 'maybe' && 'queued' in known) {
+            // A sending of it was queued (this one, its receipt not come whole, or another), and so was the request:
+            // whatever this answer says, its job is followed.
+            if (!gone()) follow(entry, known.queued);
+            return 'queued';
+          }
           // It says none of the request's sendings is queued, or no other is known: as it says. (A session it ended
           // leaves the page: the outcome is not acted on, as `gone`.)
           if (factOf(alone) === 'never' || known === null) return alone;
           if (known === 'maybe') return outcomeOf(failure, true); // another may be queued: a refusal says nothing of it
-          if ('never' in known) return known.never; // another's answer said none of them will be queued
-          // Another sending of it was queued, and so was the request: its job is followed.
-          if (!gone()) follow(entry, known.queued);
-          return 'queued';
+          return known.never; // an answer that came after it was sent said none will be
         },
       )
       .then((outcome) => (gone() ? null : outcome));

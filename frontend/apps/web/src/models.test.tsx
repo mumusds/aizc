@@ -4981,6 +4981,14 @@ test("a sending of a test is judged with what the request's other sendings came 
   assert.deepEqual(answerProbe('s', again, 'unknown', 'maybe'), 'maybe');
   assert.deepEqual(answerProbe('s', short, 'short', 'never'), { never: 'short' });
   assert.equal(kept(), null, 'none of them will be queued');
+  const after = sent('s'); // sent once that answer came: it says nothing of this one
+  assert.equal(kept(), 's');
+  assert.equal(answerProbe('s', after, 'unknown', 'maybe'), null);
+  assert.equal(kept(), 's', 'not known: kept');
+  const [broken, whole, limited] = [sent('r'), sent('r'), sent('r')];
+  assert.deepEqual(answerProbe('r', broken, 'queued', 'queued'), { queued: undefined }, 'its receipt not come whole');
+  assert.deepEqual(answerProbe('r', whole, 'queued', 'queued', RECEIPT), { queued: RECEIPT });
+  assert.deepEqual(answerProbe('r', limited, 'changed', 'never'), { queued: RECEIPT }, 'queued, by the whole receipt');
   assert.equal(answerProbe('x', 99, 'unknown', 'maybe'), null, 'a request not recorded says nothing');
 });
 
@@ -5204,7 +5212,7 @@ test('a kept test opened again whose first sending is then refused for its amoun
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
 });
 
-test('a kept test opened again whose first sending is then refused for its amount, sent and rate limited, ends that confirmation', async () => {
+test('a kept test opened again whose first sending is then refused for its amount, sent and rate limited, is not sent', async () => {
   const cloud = entry({ name: '云' });
   const sends: (RequestInit | undefined)[] = [];
   let late: (response: Response) => void = () => {};
@@ -5214,7 +5222,7 @@ test('a kept test opened again whose first sending is then refused for its amoun
       sends.push(init);
       return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
     },
-    keep(sends, () => failure(429, 'rate_limited')), // this one not handled; the first said none of them is queued
+    keep(sends, () => failure(429, 'rate_limited')), // not handled; sent after the first was refused: neither is queued
     keep(sends, () => json(202, RECEIPT)),
   );
   const container = await open();
@@ -5226,21 +5234,57 @@ test('a kept test opened again whose first sending is then refused for its amoun
   await act(async () => late(failure(422, 'x', ['body.max_cost'])));
   await flush();
   await click(confirmButton());
-  assert.ok(dialog() !== null, 'judged with what the first sending was told: too small');
-  assert.equal(locked(), false, 'that confirmation is over: the amount can be raised');
-  assert.equal(fieldOf(MAX)?.error, zh['settings.models.probe.short']);
-  assert.deepEqual(notices(), []);
+  assert.ok(dialog() === null, 'judged by its own answer: not sent');
+  assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false, 'nothing kept: the amount can be raised');
   await fill(MAX, '0.5');
   await click(confirmButton());
   assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
 });
 
-for (const [what, before] of [
-  ['before it is sent again', true],
-  ['while it is sent again', false],
+test('a kept test opened again whose first sending is then told it changed is kept once sent again: still not known', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>(() => {}); // sent again once that answer came: the entry may be that version again
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(409, 'provider_changed')));
+  await flush();
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'the one sent since is kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.3');
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST, TEST, TEST], 'not read again for the first sending');
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
+});
+
+for (const [what, before, then] of [
+  ['before it is sent again, then rate limited', true, () => failure(429, 'rate_limited')],
+  ['while it is sent again, then rate limited', false, () => failure(429, 'rate_limited')],
+  ['while it is sent again, then told it changed (409)', false, () => failure(409, 'provider_changed')],
+  ['while it is sent again, then too small (422)', false, () => failure(422, 'x', ['body.max_cost'])],
 ] as const) {
-  test(`a kept test opened again whose first sending is queued ${what}, then rate limited, is that job: followed`, async () => {
+  test(`a kept test opened again whose first sending is queued ${what}, is that job: followed`, async () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const cloud = entry({ name: '云' });
     const sends: (RequestInit | undefined)[] = [];
@@ -5269,7 +5313,7 @@ for (const [what, before] of [
     await click(confirmButton());
     assert.deepEqual(probed(sends[1]), probed(sends[0]), 'sent again as it was');
     if (!before) await act(async () => late(json(202, RECEIPT)));
-    await act(async () => resent(failure(429, 'rate_limited')));
+    await act(async () => resent(then()));
     await flush();
     assert.ok(dialog() === null, 'queued by the first sending: no longer awaited');
     assert.deepEqual(notices(), [testing('云')]);
@@ -5347,4 +5391,33 @@ test('a kept test opened again whose first sending is then told it changed, sent
   await click(confirmButton());
   assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
   assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
+
+test('a kept test whose receipt never came whole is followed by the whole receipt of the same request sent again', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const cloud = entry({ name: '云' });
+  const answers: ((response: Response) => void)[] = [];
+  const asked = server(
+    () => json(200, settings([cloud])),
+    ...[0, 1, 2].map(() => () => new Promise<Response>((resolve) => answers.push(resolve))),
+    () => job('succeeded'),
+    () => json(200, settings([entry({ name: '云', healthy: true })])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  for (let again = 0; again < 2; again += 1) {
+    await click(cancelButton());
+    await click(testButton(container, 0));
+    await click(confirmButton());
+  }
+  const broken = () => new Response('{"job_id":', { status: 202, headers: { 'content-type': 'application/json' } });
+  await act(async () => answers[0]?.(broken()));
+  await act(async () => answers[1]?.(json(202, RECEIPT)));
+  await act(async () => answers[2]?.(failure(429, 'rate_limited')));
+  await flush();
+  assert.ok(dialog() === null);
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, TEST, TEST, JOB, GET], 'followed once, by the receipt that came whole');
+  assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
 });

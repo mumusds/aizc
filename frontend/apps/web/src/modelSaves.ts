@@ -155,13 +155,16 @@ export interface SentProbe {
   maxCost: number;
 }
 /** A sending of it: on its way or answered with nothing sure (`maybe`), queued (its receipt), or not handled (`no`). */
-type Sending = { fact: 'maybe' | 'no' } | { fact: 'queued'; receipt: unknown };
+type Queued = { fact: 'queued'; receipt: unknown };
+type Sending = { fact: 'maybe' | 'no' } | Queued;
 /**
- * The request with what each of its sendings came to, and the outcome of an answer that said none of them is queued
- * (`never`). One per entry: a request of another key replaces it, and the answers of the one replaced change nothing.
+ * The request with what each of its sendings came to, and the latest answer that said none of them is queued
+ * (`never`): its outcome, and the last sending made before it came (`upTo`). It says nothing of a sending made after: an
+ * entry changed back to the version sent (a 409 before) takes the request then. One per entry: a request of another
+ * key replaces it, and the answers of the one replaced change nothing.
  */
 interface Probe extends SentProbe {
-  never: Outcome | null;
+  never: { outcome: Outcome; upTo: number } | null;
   sendings: Map<number, Sending>;
 }
 /** What the sendings of a request say once one is answered: queued (its receipt), never, `maybe`, or neither (null). */
@@ -171,11 +174,12 @@ let sendings = 0; // the sendings of tests, numbered across the page's sessions
 let owner: { user: string; workspace: string } | null = null; // whose session the page has, as keepOnlyFor last said
 const mine = (probe: Probe, user: string, workspace: string, entry: string) =>
   probe.user === user && probe.workspace === workspace && probe.entry === entry;
-/** Not known, so kept: a sending of it may have been queued, none was (a 202), and no answer said none will be. */
-const unknown = (probe: Probe) => {
-  const each = [...probe.sendings.values()];
-  return probe.never === null && !each.some((one) => one.fact === 'queued') && each.some((one) => one.fact === 'maybe');
-};
+/** Whether an answer that came after the sending numbered `number` was made said it is not queued. */
+const covered = (probe: Probe, number: number) => probe.never !== null && number <= probe.never.upTo;
+/** Not known, so kept: none of its sendings was queued (a 202), and one may have been, as no answer said otherwise. */
+const unknown = (probe: Probe) =>
+  ![...probe.sendings.values()].some((one) => one.fact === 'queued') &&
+  [...probe.sendings].some(([number, one]) => one.fact === 'maybe' && !covered(probe, number));
 /** The test kept for this entry, if its version is still the one sent; one of another version is dropped. */
 export const keptProbe = (user: string, workspace: string, entry: Pick<Provider, 'id' | 'version'>) => {
   const found = probes.find((probe) => mine(probe, user, workspace, entry.id));
@@ -199,18 +203,20 @@ export const sendProbe = (sent: SentProbe) => {
 };
 /**
  * Records what an answer (`fact`, of `outcome`) said of a sending, and gives what the request's sendings say then: one
- * was queued (its receipt), an answer said none will be (its outcome), another may have been queued (`maybe`), or none
- * of these (null; also for a request no longer recorded).
+ * was queued (a receipt that came whole, if any did: `receipt` is given only then), an answer said none made before
+ * this one will be (its outcome), another may have been queued (`maybe`), or none of these (null; also for a request no
+ * longer recorded).
  */
 export const answerProbe = (key: string, sending: number, outcome: Outcome, fact: Fact, receipt?: unknown): Known => {
   const probe = probes.find((each) => each.key === key && each.sendings.has(sending));
   if (!probe) return null;
-  if (fact === 'never' && probe.never === null) probe.never = outcome;
+  if (fact === 'never') probe.never = { outcome, upTo: sendings };
   probe.sendings.set(sending, fact === 'queued' ? { fact, receipt } : { fact: fact === 'maybe' ? 'maybe' : 'no' });
-  const queued = [...probe.sendings.values()].find((each) => each.fact === 'queued');
-  if (queued?.fact === 'queued') return { queued: queued.receipt };
-  if (probe.never !== null) return { never: probe.never };
-  return [...probe.sendings].some(([number, each]) => number !== sending && each.fact === 'maybe') ? 'maybe' : null;
+  const queued = [...probe.sendings.values()].filter((each): each is Queued => each.fact === 'queued');
+  if (queued.length > 0) return { queued: queued.find((each) => each.receipt !== undefined)?.receipt };
+  if (probe.never !== null && covered(probe, sending)) return { never: probe.never.outcome };
+  const others = [...probe.sendings].filter(([number]) => number !== sending && !covered(probe, number));
+  return others.some(([, each]) => each.fact === 'maybe') ? 'maybe' : null;
 };
 /** Forgets every test kept, and whose session it was (the page's memory starting over, as in a test). */
 export const forgetProbes = () => {
