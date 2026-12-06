@@ -10,7 +10,9 @@
 // No answer is made here by aborting the request ('timedout'): what the page does when its own time runs out is the
 // same (a request with no whole answer is not known, timing.ts), and the test needs no 30 seconds for it. The first
 // save is kept from the server; a test that wants it saved late sends it as it was, in the same session, from here.
-import { expect, type Page, type Request, type Response, type Route, test } from '@playwright/test';
+// Where the page is to show what is saved, that is made to differ from what the page asked for (another tab switched
+// the entry back, or saved it switched off), so a page that showed its own change would not pass.
+import { type APIResponse, expect, type Page, type Request, type Response, type Route, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
 
@@ -118,20 +120,37 @@ function timeline(page: Page) {
 
 /**
  * Sends a request the page sent, as it was, in the browser's session: it arrives late. `csrf`, the token of a session
- * signed in since, makes it that session's (the same change saved from another tab).
+ * signed in since, makes it that session's; with `ifMatch` and `body` it is another change made on top of a revision,
+ * as from another tab.
  */
-async function deliver(page: Page, request: Request, csrf?: string) {
+async function deliver(page: Page, request: Request, other: { csrf?: string; ifMatch?: string; body?: unknown } = {}) {
   const headers = await request.allHeaders();
   return page.request.fetch(request.url(), {
     method: request.method(),
     headers: {
       'Content-Type': 'application/json',
-      'If-Match': headers['if-match'] ?? '',
-      'X-CSRF-Token': csrf ?? headers['x-csrf-token'] ?? '',
+      'If-Match': other.ifMatch ?? headers['if-match'] ?? '',
+      'X-CSRF-Token': other.csrf ?? headers['x-csrf-token'] ?? '',
       Origin: new URL(page.url()).origin,
     },
-    data: request.postData() ?? '',
+    data: other.body === undefined ? (request.postData() ?? '') : JSON.stringify(other.body),
   });
+}
+
+/** The revision a save that was made (200) gave, as an If-Match names it. */
+async function madeAt(answer: APIResponse) {
+  expect(answer.status()).toBe(200);
+  return `"${((await answer.json()) as { revision: string }).revision}"`;
+}
+
+/** The body of a save the page sent, with the entry `name` switched the other way: not what the page asked for. */
+function switchedBack(request: Request, name: string) {
+  const body = request.postDataJSON() as { providers: { name: string; enabled: boolean }[] };
+  expect(body.providers.map((each) => each.name)).toContain(name);
+  return {
+    ...body,
+    providers: body.providers.map((each) => (each.name === name ? { ...each, enabled: !each.enabled } : each)),
+  };
 }
 
 /** Holds the page's readings of the settings from `shut()` on, each until `open()`; then each goes on as it was. */
@@ -176,21 +195,24 @@ async function firstUnanswered(page: Page, after: (route: Route, first: Request)
   return { first: sent };
 }
 
-test('no answer, the settings read unchanged, then the first save arrives: the one sent again gets 412, and what is saved is shown with a word to look', async ({
+test('no answer, the settings read unchanged, then the first save arrives and is undone from another tab: the one sent again gets 412, and what is saved is shown with a word to look', async ({
   page,
 }) => {
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
-  const late: number[] = []; // what the first got when it arrived
+  const late: number[] = []; // what the first got when it arrived, and the change made after it
   await firstUnanswered(page, async (route, first) => {
-    late.push((await deliver(page, first)).status());
+    const arrived = await deliver(page, first);
+    late.push(arrived.status());
+    const back = await deliver(page, first, { ifMatch: await madeAt(arrived), body: switchedBack(first, CLOUD) });
+    late.push(back.status());
     await route.continue();
   });
   await entrySwitch(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false')); // the first's
-  expect(late).toEqual([200]);
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was)); // what is saved, not the page's
+  expect(late).toEqual([200, 200]);
   const [sent] = seen.sent();
   expect(seen.sent()).toEqual([sent, sent]);
   expect((await seen.saves()[1]?.response())?.status()).toBe(412);
@@ -201,7 +223,7 @@ test('no answer, the settings read unchanged, then the first save arrives: the o
   await expect(unknownNote(page)).toHaveCount(0);
   await later(page);
   expect(seen.saves()).toHaveLength(2); // never replayed
-  expect(late).toEqual([200]);
+  expect(late).toEqual([200, 200]);
 });
 
 test('no answer within the time the page waits, and the first never arrives: given up, read unchanged, sent again, saved', async ({
@@ -262,16 +284,19 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
   expect(await unknownNote(page).isVisible()).toBe(true);
   expect(await entrySwitch(page, CLOUD).count()).toBe(0);
-  // Only now is the first saved: it was waiting (for the settings row's lock, say).
+  // Only now is the first saved: it was waiting (for the settings row's lock, say). Then another tab switches it back.
   const arrived = await deliver(page, await first);
-  expect(arrived.status()).toBe(200);
-  const saved = ((await arrived.json()) as { revision: string }).revision;
+  const back = await deliver(page, await first, {
+    ifMatch: await madeAt(arrived),
+    body: switchedBack(await first, CLOUD),
+  });
+  const saved = await madeAt(back);
   gate.open();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false')); // the first's
-  const reading = await gate.held[0]?.response(); // the one asked for after the 429 gave what the first saved
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was)); // what is saved, not the page's
+  const reading = await gate.held[0]?.response(); // the one asked for after the 429 gave what is saved
   expect(reading?.status()).toBe(200);
-  expect(((await reading?.json()) as { revision: string }).revision).toBe(saved);
+  expect(`"${((await reading?.json()) as { revision: string }).revision}"`).toBe(saved);
   const [sent] = seen.sent();
   expect(seen.sent()).toEqual([sent, sent]);
   await expect(page.getByRole('status')).not.toContainText(zh('settings.not_saved'));
@@ -323,7 +348,7 @@ async function holdFirst(page: Page) {
   return release;
 }
 
-test('two workspaces never saved: a save with no answer in one is dropped unsent once another account signed in to the other, whose settings are shown', async ({
+test('two workspaces never saved: a save with no answer in one is dropped unsent once another account signed in to the other, whose settings are shown; not sent once the first is back either', async ({
   page,
 }) => {
   await signIn(page, 'unsaved');
@@ -342,6 +367,26 @@ test('two workspaces never saved: a save with no answer in one is dropped unsent
   await later(page);
   expect(seen.saves()).toHaveLength(1); // not sent again
   expect(await stored(page)).toEqual({ revision: '1', names: [OWN] }); // the other workspace's settings as they were
+  // The first account signs in again (from another tab). The page learns it from its next write, refused for the
+  // token of the session it had: it takes the first account's session and reads its settings. The save dropped is not
+  // kept for it, even with its user and workspace the session's again (its If-Match, "1", would still let it in).
+  await signInElsewhere(page, 'unsaved');
+  const reread = page.waitForResponse(
+    (answer) =>
+      answer.request().method() === 'GET' && new URL(answer.url()).pathname === SETTINGS && answer.status() === 200,
+  );
+  await entrySwitch(page, OWN).click();
+  await expect.poll(() => seen.saves().length).toBe(2);
+  const refused = await seen.saves()[1]?.response();
+  expect(refused?.status()).toBe(403);
+  expect(((await refused?.json()) as { error: { code: string } }).error.code).toBe('csrf_failed');
+  expect(((await (await reread).json()) as { providers: unknown[] }).providers).toEqual([]); // its own, read anew
+  await expect(row(page, OWN)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: zh('settings.models.add_remote') })).toBeVisible();
+  await later(page);
+  expect(seen.saves()).toHaveLength(2); // the dropped save not sent, nor the refused one again
+  await expect(row(page, HOST_MODEL)).toHaveCount(0);
+  expect(await stored(page)).toEqual({ revision: '1', names: [] });
 });
 
 test('a save with no answer, the same account signed in again meanwhile: the revision is read first, unchanged, and it is sent again as it was and made', async ({
@@ -379,7 +424,7 @@ test('a save with no answer, the same account signed in again meanwhile: the rev
   expect(now.revision).not.toBe('1');
 });
 
-test('a save with no answer, the same account signed in again, and the change saved from there meanwhile: the revision read is new, so it is shown with a word to look, not sent again', async ({
+test('a save with no answer, the same account signed in again, and another change saved from there meanwhile: the revision read is new, so what is saved is shown with a word to look, not sent again', async ({
   page,
 }) => {
   await signIn(page, 'unsaved_moved');
@@ -393,15 +438,17 @@ test('a save with no answer, the same account signed in again, and the change sa
   gate.shut();
   release();
   await expect.poll(() => gate.held.length).toBeGreaterThan(0);
-  // While the page reads, the same change is saved from the new session (another tab): a new revision.
-  const elsewhere = await deliver(page, seen.saves()[0] as Request, csrf);
-  expect(elsewhere.status()).toBe(200);
-  const saved = ((await elsewhere.json()) as { revision: string }).revision;
+  // While the page reads, the new session (another tab) saves the model added but switched off: a new revision.
+  const first = seen.saves()[0] as Request;
+  expect(first.postDataJSON()).toMatchObject({ providers: [{ name: HOST_MODEL, enabled: true }] }); // the page's
+  const elsewhere = await deliver(page, first, { csrf, body: switchedBack(first, HOST_MODEL) });
+  const saved = await madeAt(elsewhere);
   gate.open();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  await expect(row(page, HOST_MODEL)).toBeVisible();
+  await expect(entrySwitch(page, HOST_MODEL)).toHaveAttribute('aria-checked', 'false'); // what is saved
   await expect(unknownNote(page)).toHaveCount(0);
   await later(page);
   expect(seen.saves()).toHaveLength(1); // never sent again
-  expect(await stored(page)).toEqual({ revision: saved, names: [HOST_MODEL] });
+  expect(await stored(page)).toEqual({ revision: saved.slice(1, -1), names: [HOST_MODEL] });
+  await expect(entrySwitch(page, HOST_MODEL)).toHaveAttribute('aria-checked', 'false');
 });
