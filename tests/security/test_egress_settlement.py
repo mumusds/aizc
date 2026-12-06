@@ -166,6 +166,32 @@ def test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake(
     assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
 
 
+def test_a_remote_fake_entry_with_an_address_is_refused_by_the_last_hop(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """4c-3b: a remote fake entry's only address is none, as the settings take it (ADR-036 point 10); one written
+    around the API with an address, whatever it is, is refused by the last hop as bad_url, a keyed one at an http
+    address too (not insecure_transport: no address of its is taken, R2-04), and the fake takes nothing."""
+    account = make_account()
+    settings(live_db, account)
+    fake = Fake()
+    for model, address, key_mac in (
+        ("fake-a", NOWHERE, None), ("fake-b", "https://llm.example.com/v1", None), ("fake-c", NOWHERE, "mac-of-a-key"),
+    ):  # fmt: skip
+        entry = add_entry(live_db, account, "remote", address, model=model)
+        if key_mac is not None:
+            with live_db.admin() as su:
+                su.execute(
+                    "UPDATE provider_configs SET capabilities = capabilities || jsonb_build_object('key_mac', %s::text)"
+                    " WHERE id = %s",
+                    (key_mac, entry),
+                )
+        assert blocked(engine, live_config, made(account, entry), fake) == "bad_url"
+    assert fake.calls == []
+    assert runs(live_db, account) == [("failed", {"error": "bad_url"})] * 3
+
+
 def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     remote_allowed: None,
