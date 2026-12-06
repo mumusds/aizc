@@ -197,39 +197,44 @@ async function firstUnanswered(page: Page, after: (route: Route, first: Request)
   return { first: sent };
 }
 
-test('no answer, the settings read unchanged, then the first save arrives and another tab changes more: the one sent again gets 412, and what is saved is shown with a word to look', async ({
-  page,
-}) => {
-  await signIn(page);
-  const seen = timeline(page);
-  const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
-  const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
-  const late: number[] = []; // what the first got when it arrived, and the change made after it
-  await firstUnanswered(page, async (route, first) => {
-    const arrived = await deliver(page, first);
-    late.push(arrived.status());
-    const more = await deliver(page, first, { ifMatch: await madeAt(arrived), body: switched(first, SECOND) });
-    late.push(more.status());
-    await route.continue();
+// The first arrives alone (what is saved is then what the page asked for: the word comes all the same, ADR-042 point
+// 7), or another tab changes more after it (what is saved is then neither what the page asked for nor what it read).
+for (const more of [false, true]) {
+  test(`no answer, the settings read unchanged, then the first save arrives${more ? ' and another tab changes more' : ' alone'}: the one sent again gets 412, and what is saved is shown with a word to look`, async ({
+    page,
+  }) => {
+    await signIn(page);
+    const seen = timeline(page);
+    const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
+    const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
+    const late: number[] = []; // what the first got when it arrived, and the change made after it
+    await firstUnanswered(page, async (route, first) => {
+      const arrived = await deliver(page, first);
+      late.push(arrived.status());
+      if (more) {
+        const other = await deliver(page, first, { ifMatch: await madeAt(arrived), body: switched(first, SECOND) });
+        late.push(other.status());
+      }
+      await route.continue();
+    });
+    await entrySwitch(page, CLOUD).click();
+    await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
+    await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false')); // the first's
+    await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(more ? second === 'false' : second));
+    expect(late).toEqual(more ? [200, 200] : [200]);
+    const [sent] = seen.sent();
+    expect(seen.sent()).toEqual([sent, sent]);
+    expect((await seen.saves()[1]?.response())?.status()).toBe(412);
+    expect((await seen.readAfter(0)).at(-1)).toBe(sent?.ifMatch); // read unchanged before it was sent again
+    const after = await seen.readAfter(1);
+    expect(after.length).toBeGreaterThan(0);
+    expect(after).not.toContain(sent?.ifMatch); // read again after the 412: saved since
+    await expect(unknownNote(page)).toHaveCount(0);
+    await later(page);
+    expect(seen.saves()).toHaveLength(2); // never replayed
+    expect(late).toEqual(more ? [200, 200] : [200]);
   });
-  await entrySwitch(page, CLOUD).click();
-  await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  // What is saved: the first's change, and the other tab's (neither what the page asked for nor what it had read).
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
-  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(second === 'false'));
-  expect(late).toEqual([200, 200]);
-  const [sent] = seen.sent();
-  expect(seen.sent()).toEqual([sent, sent]);
-  expect((await seen.saves()[1]?.response())?.status()).toBe(412);
-  expect((await seen.readAfter(0)).at(-1)).toBe(sent?.ifMatch); // read unchanged before it was sent again
-  const after = await seen.readAfter(1);
-  expect(after.length).toBeGreaterThan(0);
-  expect(after).not.toContain(sent?.ifMatch); // read again after the 412: saved since
-  await expect(unknownNote(page)).toHaveCount(0);
-  await later(page);
-  expect(seen.saves()).toHaveLength(2); // never replayed
-  expect(late).toEqual([200, 200]);
-});
+}
 
 test('no answer within the time the page waits, and the first never arrives: given up, read unchanged, sent again, saved', async ({
   page,
@@ -286,6 +291,9 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await entrySwitch(page, CLOUD).click();
   await expect.poll(() => seen.saves().length).toBe(2);
   expect((await seen.saves()[1]?.response())?.status()).toBe(429);
+  // Not read again at once: the page waits first (Models.tsx RETRY_MS, 3 seconds this first time).
+  await page.waitForTimeout(QUIET_MS);
+  expect(gate.held).toHaveLength(0);
   // Read again later (the page's own wait); while that reading waits, it is still not known, and nothing is shown.
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
   expect(await unknownNote(page).isVisible()).toBe(true);
@@ -317,6 +325,10 @@ test('with no master key on the instance, a cloud model added with a key is sent
 }) => {
   await signIn(page);
   const seen = timeline(page);
+  const before = [
+    await entrySwitch(page, CLOUD).getAttribute('aria-checked'),
+    await entrySwitch(page, SECOND).getAttribute('aria-checked'),
+  ];
   const name = '带密钥的云';
   await page.getByRole('button', { name: zh('settings.models.add_remote') }).click();
   const dialog = page.getByRole('dialog', { name: zh('settings.models.add_remote') });
@@ -334,7 +346,9 @@ test('with no master key on the instance, a cloud model added with a key is sent
   const answer = await seen.saves()[0]?.response();
   expect(answer?.status()).toBe(503);
   expect(((await answer?.json()) as { error: { code: string } }).error.code).toBe('encryption_unavailable');
-  await expect(row(page, CLOUD)).toBeVisible(); // the settings as they were
+  // The settings as they were: both entries, each switched as before, and not the one refused.
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(before[0]));
+  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(before[1]));
   await expect(row(page, name)).toHaveCount(0);
   await expect(unknownNote(page)).toHaveCount(0);
   await later(page);
