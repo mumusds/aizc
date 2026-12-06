@@ -53,6 +53,14 @@ const maxCost = (page: Page, name: string) => probeDialog(page, name).getByLabel
 const confirm = (page: Page, name: string) =>
   probeDialog(page, name).getByRole('button', { name: zh('settings.models.test') });
 const entrySwitch = (page: Page, name: string) => page.getByRole('switch', { name, exact: true });
+/**
+ * The dialog shows `amount`, and it cannot be changed: read once, as it is now (a web-first assertion would wait for
+ * it, and miss a field unlocked for a while).
+ */
+async function lockedAt(page: Page, name: string, amount: string) {
+  expect(await maxCost(page, name).inputValue()).toBe(amount);
+  expect(await maxCost(page, name).isEditable()).toBe(false);
+}
 
 /** Switches the entry on or off from the page, and waits for the server to have saved it. */
 async function switchEntry(page: Page, name: string, on: boolean) {
@@ -183,10 +191,7 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   const sent = watch(page, 'POST', TEST_PATH);
   const ASKED = '0.02'; // not the default: the amount confirmed stays, shown and sent, through each answer
   // The amount confirmed stays shown and locked, as long as the dialog is open.
-  const locked = async () => {
-    await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
-    await expect(maxCost(page, CLOUD)).not.toBeEditable();
-  };
+  const locked = () => lockedAt(page, CLOUD, ASKED);
   // Nothing more is sent unless the user presses: not once the answer is in, nor when the page's timers have run;
   // and the amount is locked all along (looked at as soon as the answer is in, and again after).
   const unasked = async (count: number) => {
@@ -263,8 +268,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   const other = await context.newPage();
   await other.goto('/settings/models');
   await switchEntry(other, CLOUD, false);
-  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED); // what is sent again, as the user sees it
-  await expect(maxCost(page, CLOUD)).not.toBeEditable();
+  await lockedAt(page, CLOUD, ASKED); // what is sent again, as the user sees it
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.probe.refused'));
   expect((await sent[1]?.response())?.status()).toBe(422);
@@ -292,8 +296,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   // Tested again: the request kept opens with its amount locked, and is sent as it was.
   await testButton(page, CLOUD).click();
   await expect(probeDialog(page, CLOUD).getByRole('alert')).toHaveText(zh('settings.models.probe.unknown'));
-  await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
-  await expect(maxCost(page, CLOUD)).not.toBeEditable();
+  await lockedAt(page, CLOUD, ASKED);
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(say('settings.models.probe.ok', CLOUD), {
     timeout: WORKER_MS,
