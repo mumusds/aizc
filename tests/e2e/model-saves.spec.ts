@@ -28,6 +28,7 @@ const RATE_LIMITED = JSON.stringify({
 // more sent by then is nothing more sent.
 const QUIET_MS = 1_000;
 const LATER_MS = 60_000;
+const WAIT_MS = 30_000; // the page's own limit for an answer (timing.ts): with none by then, it is not known
 test.use({ locale: 'zh-CN' });
 
 async function signIn(page: Page, name: Name = 'model_saves') {
@@ -46,13 +47,14 @@ async function signIn(page: Page, name: Name = 'model_saves') {
  * Another tab signs in as `name` (as one left on the sign-in page would): the browser's session is that account's
  * now, and the page under test is not told.
  */
-async function signInElsewhere(page: Page, name: Name) {
+async function signInElsewhere(page: Page, name: Name): Promise<string> {
   const { username, password } = account(name);
   const answer = await page.context().request.post('/api/v1/auth/login', {
     headers: { Origin: new URL(page.url()).origin },
     data: { username, password },
   });
   expect(answer.status()).toBe(200);
+  return ((await answer.json()) as { csrf_token: string }).csrf_token; // that session's, for its writes
 }
 
 /** The settings of the browser's session, as the server keeps them: their revision and their entries' names. */
@@ -100,41 +102,78 @@ function timeline(page: Page) {
     saves,
     /** Each save's If-Match and body: a save sent again is the same. */
     sent: () => saves().map((each) => ({ ifMatch: each.headers()['if-match'], body: each.postDataJSON() as unknown })),
-    /** The revisions the readings between the nth save (from 0) and the next one gave, or after it if it is the last. */
+    /**
+     * The revisions the readings that came whole (200) between the nth save (from 0) and the next one gave, or after it
+     * if it is the last.
+     */
     readAfter: async (n: number) => {
       const from = seen.indexOf(saves()[n] as Request);
       const next = saves()[n + 1];
       const to = next === undefined ? seen.length : seen.indexOf(next);
-      const readings = seen.slice(from + 1, to) as Response[];
+      const readings = (seen.slice(from + 1, to) as Response[]).filter((each) => each.status() === 200);
       return Promise.all(readings.map(async (each) => `"${((await each.json()) as { revision: string }).revision}"`));
     },
   };
 }
 
-/** Sends a request the page sent, as it was, in the same session: it arrives late. */
-async function deliver(page: Page, request: Request) {
+/**
+ * Sends a request the page sent, as it was, in the browser's session: it arrives late. `csrf`, the token of a session
+ * signed in since, makes it that session's (the same change saved from another tab).
+ */
+async function deliver(page: Page, request: Request, csrf?: string) {
   const headers = await request.allHeaders();
   return page.request.fetch(request.url(), {
     method: request.method(),
     headers: {
       'Content-Type': 'application/json',
       'If-Match': headers['if-match'] ?? '',
-      'X-CSRF-Token': headers['x-csrf-token'] ?? '',
+      'X-CSRF-Token': csrf ?? headers['x-csrf-token'] ?? '',
       Origin: new URL(page.url()).origin,
     },
     data: request.postData() ?? '',
   });
 }
 
-/** The page's first save gets no answer and is kept from the server; `after` decides what becomes of each later one. */
+/** Holds the page's readings of the settings from `shut()` on, each until `open()`; then each goes on as it was. */
+async function readGate(page: Page) {
+  let shut = false;
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  const held: Request[] = [];
+  await page.route(`**${SETTINGS}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    if (shut) {
+      held.push(route.request());
+      await opened;
+    }
+    return route.continue();
+  });
+  return {
+    held,
+    shut: () => (shut = true),
+    open: () => {
+      shut = false;
+      open();
+    },
+  };
+}
+
+/**
+ * The page's first save gets no answer and is kept from the server; `after` decides what becomes of each later one.
+ * `first` gives that first save once it is sent.
+ */
 async function firstUnanswered(page: Page, after: (route: Route, first: Request) => Promise<void>) {
   let first: Request | undefined;
+  let caught: (request: Request) => void = () => {};
+  const sent = new Promise<Request>((resolve) => (caught = resolve));
   await page.route(`**${SETTINGS}`, async (route) => {
     if (route.request().method() !== 'PUT') return route.fallback();
     if (first !== undefined) return after(route, first);
     first = route.request();
+    caught(first);
     return route.abort('timedout');
   });
+  return { first: sent };
 }
 
 test('no answer, the settings read unchanged, then the first save arrives: the one sent again gets 412, and what is saved is shown with a word to look', async ({
@@ -165,17 +204,33 @@ test('no answer, the settings read unchanged, then the first save arrives: the o
   expect(late).toEqual([200]);
 });
 
-test('no answer, and the first never arrives: the one sent again, read unchanged, is saved', async ({ page }) => {
+test('no answer within the time the page waits, and the first never arrives: given up, read unchanged, sent again, saved', async ({
+  page,
+}) => {
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
-  await firstUnanswered(page, (route) => route.continue());
+  // The first gets no answer at all (nor an error) until the test is done: only the page's own limit ends it.
+  let release = () => {};
+  const kept = new Promise<void>((resolve) => (release = resolve));
+  let saves = 0;
+  await page.route(`**${SETTINGS}`, async (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    saves += 1;
+    if (saves > 1) return route.continue();
+    await kept;
+    return route.abort('timedout');
+  });
   await entrySwitch(page, CLOUD).click();
+  await expect.poll(() => seen.saves().length).toBe(1);
+  await page.clock.runFor(WAIT_MS + QUIET_MS);
+  // The page gave it up by itself: it read the settings and sent it again, the first still unanswered.
   await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
   const [sent] = seen.sent();
   expect(seen.sent()).toEqual([sent, sent]);
   expect((await seen.readAfter(0)).at(-1)).toBe(sent?.ifMatch);
   expect((await seen.saves()[1]?.response())?.status()).toBe(200);
+  release();
   await expect(page.getByRole('status')).not.toContainText(zh('settings.models.check_change'));
   await expect(unknownNote(page)).toHaveCount(0);
   await later(page);
@@ -190,10 +245,9 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
-  const late: number[] = [];
-  await firstUnanswered(page, async (route, first) => {
-    // The first, which was waiting (for the settings row's lock, say), is saved; the one sent again is turned away.
-    late.push((await deliver(page, first)).status());
+  const gate = await readGate(page);
+  const { first } = await firstUnanswered(page, async (route) => {
+    gate.shut(); // the page's readings from the 429 on wait for the test
     await route.fulfill({
       status: 429,
       contentType: 'application/json',
@@ -204,15 +258,22 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await entrySwitch(page, CLOUD).click();
   await expect.poll(() => seen.saves().length).toBe(2);
   expect((await seen.saves()[1]?.response())?.status()).toBe(429);
-  await expect(unknownNote(page)).toBeVisible(); // a 429 says nothing of the first
-  await expect(entrySwitch(page, CLOUD)).toHaveCount(0);
-  // Read again later: saved since, so shown with a word to look, and not sent a third time.
-  await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'), { timeout: 10_000 });
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
-  expect(late).toEqual([200]);
+  // Read again later (the page's own wait); while that reading waits, it is still not known, and nothing is shown.
+  await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
+  expect(await unknownNote(page).isVisible()).toBe(true);
+  expect(await entrySwitch(page, CLOUD).count()).toBe(0);
+  // Only now is the first saved: it was waiting (for the settings row's lock, say).
+  const arrived = await deliver(page, await first);
+  expect(arrived.status()).toBe(200);
+  const saved = ((await arrived.json()) as { revision: string }).revision;
+  gate.open();
+  await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false')); // the first's
+  const reading = await gate.held[0]?.response(); // the one asked for after the 429 gave what the first saved
+  expect(reading?.status()).toBe(200);
+  expect(((await reading?.json()) as { revision: string }).revision).toBe(saved);
   const [sent] = seen.sent();
   expect(seen.sent()).toEqual([sent, sent]);
-  expect(await seen.readAfter(1)).not.toContain(sent?.ifMatch);
   await expect(page.getByRole('status')).not.toContainText(zh('settings.not_saved'));
   await later(page);
   expect(seen.saves()).toHaveLength(2); // not a third time
@@ -283,22 +344,32 @@ test('two workspaces never saved: a save with no answer in one is dropped unsent
   expect(await stored(page)).toEqual({ revision: '1', names: [OWN] }); // the other workspace's settings as they were
 });
 
-test('a save with no answer, the same account signed in again meanwhile: judged by the revision read, as before; unchanged, it is sent again and made', async ({
+test('a save with no answer, the same account signed in again meanwhile: the revision is read first, unchanged, and it is sent again as it was and made', async ({
   page,
 }) => {
-  await signIn(page, 'unsaved');
+  await signIn(page, 'unsaved_again');
   expect(await stored(page), 'the workspace has never saved its settings').toEqual({ revision: '1', names: [] });
   const seen = timeline(page);
+  const gate = await readGate(page);
   const release = await holdFirst(page);
   await addHost(page);
   await expect.poll(() => seen.saves().length).toBe(1);
-  await signInElsewhere(page, 'unsaved'); // a new session of the same user, in the same workspace
+  await signInElsewhere(page, 'unsaved_again'); // a new session of the same user, in the same workspace
+  gate.shut();
   release();
+  // It reads the settings before it sends anything again.
+  await expect.poll(() => gate.held.length).toBeGreaterThan(0);
+  await page.waitForTimeout(QUIET_MS);
+  expect(seen.saves()).toHaveLength(1);
+  gate.open();
   await expect(row(page, HOST_MODEL)).toBeVisible({ timeout: 15_000 });
   await expect(unknownNote(page)).toHaveCount(0);
   const [sent] = seen.sent();
   expect(sent?.ifMatch).toBe('"1"');
   expect(seen.sent()).toEqual(seen.sent().map(() => sent)); // each sent as it was
+  // Each sent again after a reading that came whole and gave the revision it names (a 403 for the old session's
+  // token, if any, is followed by another reading).
+  for (let n = 1; n < seen.saves().length; n += 1) expect((await seen.readAfter(n - 1)).at(-1)).toBe(sent?.ifMatch);
   expect((await seen.saves().at(-1)?.response())?.status()).toBe(200);
   const made = seen.saves().length;
   await later(page);
@@ -306,4 +377,31 @@ test('a save with no answer, the same account signed in again meanwhile: judged 
   const now = await stored(page);
   expect(now.names).toEqual([HOST_MODEL]);
   expect(now.revision).not.toBe('1');
+});
+
+test('a save with no answer, the same account signed in again, and the change saved from there meanwhile: the revision read is new, so it is shown with a word to look, not sent again', async ({
+  page,
+}) => {
+  await signIn(page, 'unsaved_moved');
+  expect(await stored(page), 'the workspace has never saved its settings').toEqual({ revision: '1', names: [] });
+  const seen = timeline(page);
+  const gate = await readGate(page);
+  const release = await holdFirst(page);
+  await addHost(page);
+  await expect.poll(() => seen.saves().length).toBe(1);
+  const csrf = await signInElsewhere(page, 'unsaved_moved');
+  gate.shut();
+  release();
+  await expect.poll(() => gate.held.length).toBeGreaterThan(0);
+  // While the page reads, the same change is saved from the new session (another tab): a new revision.
+  const elsewhere = await deliver(page, seen.saves()[0] as Request, csrf);
+  expect(elsewhere.status()).toBe(200);
+  const saved = ((await elsewhere.json()) as { revision: string }).revision;
+  gate.open();
+  await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
+  await expect(row(page, HOST_MODEL)).toBeVisible();
+  await expect(unknownNote(page)).toHaveCount(0);
+  await later(page);
+  expect(seen.saves()).toHaveLength(1); // never sent again
+  expect(await stored(page)).toEqual({ revision: saved, names: [HOST_MODEL] });
 });
