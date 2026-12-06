@@ -2222,6 +2222,57 @@ test('a reading asked for a day the clock has since gone back from is not waited
   assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
 });
 
+for (const outcome of ['answered', 'failed'] as const)
+  test(`a reading asked for a day the clock has since gone back from, ${outcome}, leaves the day shown as it is`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    let answer: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    );
+    const container = await open();
+    const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+    mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs past midnight
+    await time();
+    await flush();
+    assert.deepEqual(asked, [GET, GET]);
+    mock.timers.setTime(MIDNIGHT - 5_000); // and is set back to the day shown
+    await time();
+    await flush();
+    assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+    await act(async () =>
+      answer(
+        outcome === 'answered'
+          ? json(200, settings([], { daily_budget: 10, daily_spent: 0 }))
+          : json(503, { error: { code: 'unavailable' } }),
+      ),
+    );
+    await flush();
+    assert.deepEqual(lines(container), ['US$1.00 / US$10.00'], 'the day shown stays');
+    assert.deepEqual(notices(), []);
+    assert.deepEqual(asked, [GET, GET], 'nothing more read');
+  });
+
+test('the time cloud models start again is the next midnight from the clock now, across a change of summer time', async () => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles'; // summer time begins on 8 March 2026: 00:00 UTC is 16:00, then 17:00
+  try {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-03-07T23:59:50Z') });
+    const zero = () => json(200, settings([], { daily_budget: 0, daily_spent: 0 }));
+    server(zero, zero);
+    const container = await open();
+    const used = (time: string) => zh['settings.models.used_up'].replace('{time}', time);
+    assert.deepEqual(lines(container), ['US$0.00 / US$0.00', used('16:00')]);
+    mock.timers.setTime(Date.parse('2026-03-08T00:00:01Z'));
+    await click(changeButton(container)); // shown again before `now` is worked out
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$0.00', used('17:00')]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
 test('a save not known across midnight, judged by a reading of the new day, shows its spend and reads no more', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   let answer: (response: Response) => void = () => {};

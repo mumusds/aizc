@@ -466,11 +466,19 @@ export function Models() {
   // no settings. The day is the time's now, not `now`'s, which only says when to look again (every 15 seconds): a
   // reading asked just after midnight is of this day before `now` gets there, and settings asked for before the
   // device's clock was set back across midnight are of another day than this.
-  const today = utcDay(Date.now());
+  const at = Date.now(); // one reading of the clock for the day and for the next midnight shown
+  const today = utcDay(at);
   const current = shownOn === today;
   useEffect(() => {
     if (current) {
       refreshFailed.current = false;
+      // A reading of another day still on its way (the clock was set back to the day shown since it was asked for)
+      // is not this day's: dropped, so that it neither replaces the settings shown nor says it failed.
+      const going = reading.current;
+      if (settings !== null && going !== null && going.number === asked.current && going.on !== today) {
+        asked.current += 1;
+        reading.current = null;
+      }
       return;
     }
     if (settings === null || busy || doubt) return;
@@ -574,7 +582,7 @@ export function Models() {
       setBudgeting(true);
     }
   };
-  const midnight = new Date(now);
+  const midnight = new Date(at);
   midnight.setUTCHours(24, 0, 0, 0);
   const resume = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(
     midnight,
