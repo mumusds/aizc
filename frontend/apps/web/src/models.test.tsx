@@ -2113,6 +2113,28 @@ test('a budget save refused with 412 just before midnight: a reading answered on
   assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
 });
 
+test('a reading asked just after midnight, before the page works the time out again, counts for the new day', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; the page has not seen it yet
+  await click(changeButton(container));
+  await type('20');
+  await enter();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  await act(async () => mock.timers.tick(15_000)); // the page sees the new day
+  await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' }))));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'asked on the new day: not asked again');
+  assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+});
+
 test('a failure of a later day is said again once a reading of the day before came in', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   const asked = server(
