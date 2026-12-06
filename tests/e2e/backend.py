@@ -83,6 +83,10 @@ FAKE_REMOTE = ("替身云", "fake-m", '{"input": 1, "output": 1}')
 # (tests/e2e/model-saves.spec.ts, ADR-042's acceptance item 7).
 UNSAVED_OWN = ("unsaved_other",)
 OWN_ENTRY = "乙的云"
+# Accounts with a second remote fake entry, switched on, under this name: another tab switches it while a save of the
+# first gets no answer, so what is saved then differs both from what the page asked for and from what it had read.
+SECOND = ("model_saves",)
+SECOND_ENTRY = "另一个云"
 # A model the instance runs, the fake's: a host entry may be added for it from the page. The fake connects nowhere.
 FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
@@ -177,10 +181,11 @@ def released(holds: Path | None, username: str) -> bool:
     return False
 
 
-def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID]) -> None:
+def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], second: list[UUID]) -> None:
     """Remote models allowed on the instance, and in each of `workspaces` AI on, remote calls for public content, and
     the remote fake entry (FAKE_REMOTE), switched on: what the model tests test. In each of `unsaved`, the fake entry
-    alone, named OWN_ENTRY: no settings row, so its settings read as never saved."""
+    alone, named OWN_ENTRY: no settings row, so its settings read as never saved. In each of `second`, another such
+    entry, named SECOND_ENTRY."""
     name, model, prices = FAKE_REMOTE
     entry = (
         "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
@@ -198,6 +203,8 @@ def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID]) -
             su.execute(entry, (workspace, name, model, prices))
         for workspace in unsaved:
             su.execute(entry, (workspace, OWN_ENTRY, model, prices))
+        for workspace in second:
+            su.execute(entry, (workspace, SECOND_ENTRY, model, prices))
 
 
 def handlers(
@@ -276,7 +283,7 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
     def workspaces(names: tuple[str, ...]) -> list[UUID]:
         return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
 
-    with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN))
+    with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN), workspaces(SECOND))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:

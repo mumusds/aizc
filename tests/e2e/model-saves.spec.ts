@@ -10,8 +10,9 @@
 // No answer is made here by aborting the request ('timedout'): what the page does when its own time runs out is the
 // same (a request with no whole answer is not known, timing.ts), and the test needs no 30 seconds for it. The first
 // save is kept from the server; a test that wants it saved late sends it as it was, in the same session, from here.
-// Where the page is to show what is saved, that is made to differ from what the page asked for (another tab switched
-// the entry back, or saved it switched off), so a page that showed its own change would not pass.
+// Where the page is to show what is saved, that is made to differ both from what the page asked for and from what it
+// had read before (another tab switched a second entry, or saved the one added switched off), so a page that showed
+// its own change, or the settings it had, would not pass.
 import { type APIResponse, expect, type Page, type Request, type Response, type Route, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
 import { copy } from './copy.ts';
@@ -19,6 +20,7 @@ import { copy } from './copy.ts';
 const zh = copy('zh-CN');
 const CLOUD = '替身云'; // the remote fake entry (tests/e2e/backend.py, FAKE_REMOTE)
 const OWN = '乙的云'; // the entry of the workspace never saved that has one (OWN_ENTRY)
+const SECOND = '另一个云'; // model_saves' second remote fake entry (SECOND_ENTRY), switched by another tab
 const HOST_MODEL = 'fake-h'; // the instance's fake host model (FAKE_HOST): added, its entry is named after it
 const SETTINGS = '/api/v1/settings/ai';
 // A 429 as the API gives it (app/errors.py `rate_limited`), for an answer the test makes up.
@@ -144,7 +146,7 @@ async function madeAt(answer: APIResponse) {
 }
 
 /** The body of a save the page sent, with the entry `name` switched the other way: not what the page asked for. */
-function switchedBack(request: Request, name: string) {
+function switched(request: Request, name: string) {
   const body = request.postDataJSON() as { providers: { name: string; enabled: boolean }[] };
   expect(body.providers.map((each) => each.name)).toContain(name);
   return {
@@ -195,23 +197,26 @@ async function firstUnanswered(page: Page, after: (route: Route, first: Request)
   return { first: sent };
 }
 
-test('no answer, the settings read unchanged, then the first save arrives and is undone from another tab: the one sent again gets 412, and what is saved is shown with a word to look', async ({
+test('no answer, the settings read unchanged, then the first save arrives and another tab changes more: the one sent again gets 412, and what is saved is shown with a word to look', async ({
   page,
 }) => {
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
+  const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
   const late: number[] = []; // what the first got when it arrived, and the change made after it
   await firstUnanswered(page, async (route, first) => {
     const arrived = await deliver(page, first);
     late.push(arrived.status());
-    const back = await deliver(page, first, { ifMatch: await madeAt(arrived), body: switchedBack(first, CLOUD) });
-    late.push(back.status());
+    const more = await deliver(page, first, { ifMatch: await madeAt(arrived), body: switched(first, SECOND) });
+    late.push(more.status());
     await route.continue();
   });
   await entrySwitch(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was)); // what is saved, not the page's
+  // What is saved: the first's change, and the other tab's (neither what the page asked for nor what it had read).
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
+  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(second === 'false'));
   expect(late).toEqual([200, 200]);
   const [sent] = seen.sent();
   expect(seen.sent()).toEqual([sent, sent]);
@@ -267,6 +272,7 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await signIn(page);
   const seen = timeline(page);
   const was = await entrySwitch(page, CLOUD).getAttribute('aria-checked');
+  const second = await entrySwitch(page, SECOND).getAttribute('aria-checked');
   const gate = await readGate(page);
   const { first } = await firstUnanswered(page, async (route) => {
     gate.shut(); // the page's readings from the 429 on wait for the test
@@ -284,16 +290,18 @@ test('no answer, and the one sent again gets 429 while the first waits: still no
   await expect.poll(() => gate.held.length, { timeout: 10_000 }).toBeGreaterThan(0);
   expect(await unknownNote(page).isVisible()).toBe(true);
   expect(await entrySwitch(page, CLOUD).count()).toBe(0);
-  // Only now is the first saved: it was waiting (for the settings row's lock, say). Then another tab switches it back.
+  // Only now is the first saved: it was waiting (for the settings row's lock, say). Then another tab changes more.
   const arrived = await deliver(page, await first);
-  const back = await deliver(page, await first, {
+  const more = await deliver(page, await first, {
     ifMatch: await madeAt(arrived),
-    body: switchedBack(await first, CLOUD),
+    body: switched(await first, SECOND),
   });
-  const saved = await madeAt(back);
+  const saved = await madeAt(more);
   gate.open();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
-  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was)); // what is saved, not the page's
+  // What is saved: the first's change, and the other tab's (neither what the page asked for nor what it had read).
+  await expect(entrySwitch(page, CLOUD)).toHaveAttribute('aria-checked', String(was === 'false'));
+  await expect(entrySwitch(page, SECOND)).toHaveAttribute('aria-checked', String(second === 'false'));
   const reading = await gate.held[0]?.response(); // the one asked for after the 429 gave what is saved
   expect(reading?.status()).toBe(200);
   expect(`"${((await reading?.json()) as { revision: string }).revision}"`).toBe(saved);
@@ -375,8 +383,14 @@ test('two workspaces never saved: a save with no answer in one is dropped unsent
     (answer) =>
       answer.request().method() === 'GET' && new URL(answer.url()).pathname === SETTINGS && answer.status() === 200,
   );
+  const own = await entrySwitch(page, OWN).getAttribute('aria-checked');
   await entrySwitch(page, OWN).click();
   await expect.poll(() => seen.saves().length).toBe(2);
+  // The write refused is that click, the other workspace's entry switched (and nothing of the save dropped).
+  expect(seen.sent()[1]).toEqual({
+    ifMatch: '"1"',
+    body: expect.objectContaining({ providers: [expect.objectContaining({ name: OWN, enabled: own === 'false' })] }),
+  });
   const refused = await seen.saves()[1]?.response();
   expect(refused?.status()).toBe(403);
   expect(((await refused?.json()) as { error: { code: string } }).error.code).toBe('csrf_failed');
@@ -441,7 +455,7 @@ test('a save with no answer, the same account signed in again, and another chang
   // While the page reads, the new session (another tab) saves the model added but switched off: a new revision.
   const first = seen.saves()[0] as Request;
   expect(first.postDataJSON()).toMatchObject({ providers: [{ name: HOST_MODEL, enabled: true }] }); // the page's
-  const elsewhere = await deliver(page, first, { csrf, body: switchedBack(first, HOST_MODEL) });
+  const elsewhere = await deliver(page, first, { csrf, body: switched(first, HOST_MODEL) });
   const saved = await madeAt(elsewhere);
   gate.open();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.check_change'));
