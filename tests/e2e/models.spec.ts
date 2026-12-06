@@ -62,6 +62,23 @@ async function lockedAt(page: Page, name: string, amount: string) {
   expect(await maxCost(page, name).isEditable()).toBe(false);
 }
 
+/**
+ * Watches the dialog's amount field from now on, in the page: the function returned says whether, once locked (its
+ * readonly attribute set), it was ever unlocked, for however short a time (each change of the attribute is recorded,
+ * with what it was before). Points in time could miss that; the user could change the amount meanwhile.
+ */
+async function watchUnlock(page: Page, name: string) {
+  const mark = `unlocked-${name}`;
+  await maxCost(page, name).evaluate((field, mark) => {
+    const marks = window as unknown as Record<string, boolean>;
+    marks[mark] = false;
+    new MutationObserver((changes) => {
+      if (changes.some((change) => change.oldValue !== null)) marks[mark] = true; // it was there, and was taken away
+    }).observe(field, { attributes: true, attributeFilter: ['readonly'], attributeOldValue: true });
+  }, mark);
+  return () => page.evaluate((mark) => (window as unknown as Record<string, boolean>)[mark], mark);
+}
+
 /** Switches the entry on or off from the page, and waits for the server to have saved it. */
 async function switchEntry(page: Page, name: string, on: boolean) {
   const saved = page.waitForResponse(
@@ -216,6 +233,7 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   await testButton(page, CLOUD).click();
   await maxCost(page, CLOUD).fill(ASKED);
   await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
+  const unlocked = await watchUnlock(page, CLOUD);
   await confirm(page, CLOUD).click();
   const note = probeDialog(page, CLOUD).getByRole('alert');
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
@@ -227,6 +245,7 @@ test('its answer lost once queued, sent again with the same key: a 503, then the
   expect((await sent[1]?.response())?.status()).toBe(503);
   await unasked(2);
   await expect(note).toHaveText(zh('settings.models.probe.unknown'));
+  expect(await unlocked(), 'the amount was locked from the first press on').toBe(false);
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByRole('status')).toContainText(say('settings.models.probe.ok', CLOUD), {
@@ -262,6 +281,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   await testButton(page, CLOUD).click();
   await maxCost(page, CLOUD).fill(ASKED);
   await expect(maxCost(page, CLOUD)).toHaveValue(ASKED);
+  const unlocked = await watchUnlock(page, CLOUD);
   await confirm(page, CLOUD).click();
   await expect(probeDialog(page, CLOUD).getByRole('alert')).toHaveText(zh('settings.models.probe.unknown'));
   // Switched off from another tab of the same session; sent again, the request is refused (422 body.provider_id).
@@ -269,6 +289,7 @@ test('refused while off, the first arrives once switched on: tested again, it is
   await other.goto('/settings/models');
   await switchEntry(other, CLOUD, false);
   await lockedAt(page, CLOUD, ASKED); // what is sent again, as the user sees it
+  expect(await unlocked(), 'the amount was locked from the first press on').toBe(false);
   await confirm(page, CLOUD).click();
   await expect(page.getByRole('status')).toContainText(zh('settings.models.probe.refused'));
   expect((await sent[1]?.response())?.status()).toBe(422);
