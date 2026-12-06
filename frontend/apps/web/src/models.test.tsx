@@ -4579,36 +4579,77 @@ for (const [what, receipt] of [
   });
 }
 
-test('two tests followed at once are each said with their own name', async () => {
+test('two tests followed at once are each said; the second to end waits for the reading on its way, then reads', async () => {
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const other = {
     job_id: '00000000-0000-4000-8000-0000000000cd',
     status_url: '/api/v1/jobs/00000000-0000-4000-8000-0000000000cd',
   };
-  const read = settings([
-    entry({ name: '本一', location: 'host' }),
-    entry({ name: '本二', location: 'host', model_name: 'm2' }),
-  ]);
+  const one = entry({ name: '本一', location: 'host' });
+  const two = entry({ name: '本二', location: 'host', model_name: 'm2' });
+  let second: (response: Response) => void = () => {};
+  let reading: (response: Response) => void = () => {};
   const asked = server(
-    () => json(200, read),
+    () => json(200, settings([one, two])),
     () => json(202, RECEIPT),
     () => json(202, other),
     () => job('succeeded'),
-    () => job('failed', 'provider_http_4xx', 200, other.job_id),
-    () => json(200, read), // for the first to end
-    () => json(200, read), // for the second: the first reading was on its way as it ended
+    () => new Promise<Response>((resolve) => (second = resolve)), // the second job's end, held
+    () => new Promise<Response>((resolve) => (reading = resolve)), // the reading for the first, held
+    () =>
+      json(
+        200,
+        settings([
+          { ...one, healthy: true },
+          { ...two, healthy: false },
+        ]),
+      ), // the reading for the second
   );
   const container = await open();
   await click(testButton(container, 0));
   await click(testButton(container, 1));
   await tick(1000);
-  assert.deepEqual(asked, [GET, TEST, TEST, JOB, `GET ${other.status_url}`, GET, GET]);
+  assert.deepEqual(asked, [GET, TEST, TEST, JOB, `GET ${other.status_url}`, GET]);
+  await act(async () => second(job('failed', 'provider_http_4xx', 200, other.job_id)));
+  await flush();
+  assert.deepEqual(asked.length, 6, 'a reading is on its way: the second waits for it, sending nothing');
   assert.deepEqual(notices(), [
     testing('本一'),
     testing('本二'),
     said('settings.models.probe.ok', '本一'),
     said('settings.models.probe.down', '本二'),
   ]);
+  // Sent before the second job ended, that reading may not show its end: the settings are read once more after it.
+  await act(async () => reading(json(200, settings([{ ...one, healthy: true }, two]))));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, TEST, JOB, `GET ${other.status_url}`, GET, GET]);
+  assert.deepEqual(
+    rows(container).map((row) => row[4]),
+    [zh['settings.models.ok'], zh['settings.models.down']],
+  );
+});
+
+test('a test that ends while a save is on its way reads the settings once that save has ended', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const host = entry({ name: '本机', location: 'host' });
+  let saving: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([host])),
+    () => json(202, RECEIPT),
+    () => new Promise<Response>((resolve) => (saving = resolve)), // the save, held
+    () => job('succeeded'),
+    () => json(200, settings([{ ...host, name: '本机新', enabled: false, healthy: true }])), // once the save has ended
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(switches(container)[0]);
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, PUT, JOB], 'the save on its way: nothing read yet');
+  assert.deepEqual(notices().at(-1), said('settings.models.probe.ok', '本机'));
+  await act(async () => saving(json(200, settings([{ ...host, enabled: false }]))));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, PUT, JOB, GET]);
+  assert.equal(rows(container)[0]?.[0], '本机新', 'what was read is shown');
 });
 
 for (const [letters, id] of [
