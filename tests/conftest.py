@@ -325,8 +325,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     that allows it (live_model.refusal) stops here, before any test starts."""
     import live_model  # here, not at the top: it imports this module
 
-    if not any(item.path.is_relative_to(live_model.EVALUATION) for item in items):
+    if not any(item.path.resolve().is_relative_to(live_model.EVALUATION) for item in items):  # links resolved
         return
-    reason = live_model.refusal(config.getoption("--run-live"), os.environ, live_model.approved)
+    reason = live_model.refusal_for(config, os.environ)
     if reason is not None:
         raise pytest.UsageError(reason)
