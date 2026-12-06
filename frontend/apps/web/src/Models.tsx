@@ -549,6 +549,9 @@ export function Models() {
       if (going !== null && going.number === asked.current && going.on !== today) {
         going.drop();
         reading.current = null;
+        // A test's dialog waiting on a 409 is done by the next reading that ends, but not by one dropped: the settings
+        // are read again for it (it took over the 409's own reading, if that was still on its way).
+        if (awaited.current !== null) read();
       }
       return;
     }
