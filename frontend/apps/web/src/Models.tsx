@@ -108,7 +108,8 @@ export function Models() {
   // spend in its answer by it.
   const [shownOn, setShownOn] = useState<string | null>(null);
   const shownDay = useRef<string | null>(null); // the same, for an answer that comes between two showings
-  const reading = useRef<{ number: number; on: string } | null>(null); // the latest reading, while it is on its way
+  // The latest reading, while it is on its way; `drop` makes its answer and failure change nothing.
+  const reading = useRef<{ number: number; on: string; drop: () => void } | null>(null);
   const refreshFailed = useRef(false); // a reading of a new day failed: said once, then tried again quietly
   const sending = useRef(false); // the same, at once (a second click in the same turn)
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
@@ -132,7 +133,8 @@ export function Models() {
   const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void) => {
     const mine = ++asked.current;
     const on = utcDay(Date.now());
-    reading.current = { number: mine, on };
+    let dropped = false;
+    reading.current = { number: mine, on, drop: () => (dropped = true) };
     const closed = opened.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
     const over = () => {
@@ -141,13 +143,14 @@ export function Models() {
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
         over();
-        if (!stale()) (then ?? show)(answer, on);
+        if (!stale() && !dropped) (then ?? show)(answer, on);
       },
       (failure: unknown) => {
         over();
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
-        // reading another has taken over from, or one of a section closed or a page left, says nothing.
-        if (stale() || failure instanceof SessionEnded) return;
+        // reading another has taken over from, or one of a section closed or a page left, says nothing; nor does one
+        // dropped (a 401 to it still ends the session: it is not stale to useApi).
+        if (stale() || dropped || failure instanceof SessionEnded) return;
         if (failed) failed();
         else notify('auth.unavailable', 'warn');
       },
@@ -478,7 +481,7 @@ export function Models() {
       // would wait for it (asked for while the clock ran ahead, it may hold the day before's spend).
       const going = reading.current;
       if (settings !== null && going !== null && going.number === asked.current && going.on !== today) {
-        asked.current += 1;
+        going.drop();
         reading.current = null;
       }
       return;

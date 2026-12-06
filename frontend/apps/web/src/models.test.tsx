@@ -2284,6 +2284,60 @@ test('a reading asked while the clock ran ahead is not waited for once it is set
   assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
 });
 
+for (const outcome of ['answered', 'failed'] as const)
+  test(`a reading dropped as the clock was set back, ${outcome} on the real new day before the page shows, changes nothing`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const answers: ((response: Response) => void)[] = [];
+    const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+    const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 1 })), later, later);
+    const container = await open();
+    const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+    mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs ahead past midnight
+    await time();
+    await flush();
+    mock.timers.setTime(MIDNIGHT - 5_000); // set back: the reading is dropped
+    await time();
+    await flush();
+    mock.timers.setTime(MIDNIGHT + 20_000); // the real new day, not yet shown
+    await act(async () =>
+      answers[0]?.(
+        outcome === 'answered'
+          ? json(200, settings([], { daily_budget: 10, daily_spent: 10 }))
+          : json(503, { error: { code: 'unavailable' } }),
+      ),
+    );
+    await flush();
+    assert.deepEqual(notices(), []);
+    await time();
+    await flush();
+    assert.deepEqual(asked, [GET, GET, GET], 'the real new day is read');
+    assert.deepEqual(lines(container), []);
+    await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  });
+
+test('a 401 to a reading dropped as the clock was set back still ends the session', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT - 5_000);
+  await time();
+  await flush();
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login');
+});
+
 test('the reading after a 412 is kept when the clock is set back before it answers, and shown', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   const answers: ((response: Response) => void)[] = [];
