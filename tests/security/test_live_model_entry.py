@@ -334,6 +334,18 @@ def test_a_run_that_leaves_part_of_tests_evaluation_out_stops(args: list[str], e
     stopped(run_pytest([*args, "--run-live"], {SWITCH: "1", **env}), "runs whole")
 
 
+def test_one_item_left_out_of_a_file_still_collected_is_seen() -> None:
+    """The items are compared, not only the files: a test file with one of its items left out (a parametrized case,
+    a second test) is part of tests/evaluation left out; all of it, and none of it, are not."""
+    config = SimpleNamespace(getini={"python_files": ["test_*.py", "*_test.py"]}.__getitem__)
+    files = sorted(path for path in live_model.EVALUATION.glob("test_*.py"))
+    collected = [SimpleNamespace(nodeid=f"{path.name}::{case}", path=path) for path in files for case in ("a", "b")]
+    leave_one_out = [item for item in collected if item.nodeid != collected[0].nodeid]
+    assert live_model.filtered(config, collected, leave_one_out) is not None  # type: ignore[arg-type]
+    assert live_model.filtered(config, collected, list(collected)) is None  # type: ignore[arg-type]
+    assert live_model.filtered(config, collected, []) is None  # type: ignore[arg-type]
+
+
 def test_tests_evaluation_collected_through_a_link_stops_too(tmp_path: Path) -> None:
     """The same tests collected by a path that runs through a symbolic link are still tests/evaluation's."""
     (tmp_path / "tests").symlink_to(ROOT / "tests", target_is_directory=True)
