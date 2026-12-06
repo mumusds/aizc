@@ -107,6 +107,7 @@ export function Models() {
   // The UTC day the settings shown were asked for on (Date.now when the request went): the server counts the day's
   // spend in its answer by it.
   const [shownOn, setShownOn] = useState<string | null>(null);
+  const shownDay = useRef<string | null>(null); // the same, for an answer that comes between two showings
   const reading = useRef<{ number: number; on: string } | null>(null); // the latest reading, while it is on its way
   const refreshFailed = useRef(false); // a reading of a new day failed: said once, then tried again quietly
   const sending = useRef(false); // the same, at once (a second click in the same turn)
@@ -125,6 +126,7 @@ export function Models() {
     if (away.current) return;
     setSettings(answer);
     setShownOn(on);
+    shownDay.current = on;
   };
   /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
   const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void) => {
@@ -472,22 +474,24 @@ export function Models() {
   useEffect(() => {
     if (current) {
       refreshFailed.current = false;
-      // A reading of another day still on its way (the clock was set back to the day shown since it was asked for)
-      // is not this day's: dropped, so that it neither replaces the settings shown nor says it failed.
-      const going = reading.current;
-      if (settings !== null && going !== null && going.number === asked.current && going.on !== today) {
-        asked.current += 1;
-        reading.current = null;
-      }
       return;
     }
     if (settings === null || busy || doubt) return;
     const going = reading.current;
     if (going !== null && going.number === asked.current && going.on === today) return;
-    read(undefined, () => {
-      if (!refreshFailed.current) notify('auth.unavailable', 'warn');
-      refreshFailed.current = true; // tried again, quietly, when the time is worked out next
-    });
+    // When the answer comes, the settings shown may be of the day it is by then (the clock was set back to their day
+    // meanwhile): the answer then changes nothing, nor does a failure say anything.
+    const needed = () => shownDay.current !== utcDay(Date.now());
+    read(
+      (answer, on) => {
+        if (needed()) show(answer, on);
+      },
+      () => {
+        if (!needed()) return;
+        if (!refreshFailed.current) notify('auth.unavailable', 'warn');
+        refreshFailed.current = true; // tried again, quietly, when the time is worked out next
+      },
+    );
     // `now` is here for that next try; `read` and `notify` read only refs and state setters.
   }, [current, settings, busy, doubt, today, now]);
 
