@@ -1993,12 +1993,12 @@ test('a new UTC day reads the spend again; until then the row says nothing of th
   assert.deepEqual(asked, [GET, GET, GET, GET], 'read once for the day');
 });
 
-test('the new day is read after a save on its way; a reading asked before a save is not shown', async () => {
+test("a save sent on the new day shows that day's spend; a reading asked before it is not shown", async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   const answers: ((response: Response) => void)[] = [];
   const later = () => new Promise<Response>((resolve) => answers.push(resolve));
   const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10 });
-  const asked = server(() => json(200, read), later, later, later);
+  const asked = server(() => json(200, read), later, later);
   const container = await open();
   await act(async () => mock.timers.tick(15_000));
   await flush();
@@ -2008,11 +2008,32 @@ test('the new day is read after a save on its way; a reading asked before a save
   await flush();
   assert.deepEqual(lines(container), [], 'asked before the save: not shown');
   assert.deepEqual(asked, [GET, GET, PUT], 'nothing read while the save is on its way');
-  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0, revision: '2' })));
+  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
   await flush();
   assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
-  assert.deepEqual(asked, [GET, GET, PUT, GET]);
-  await act(async () => answers[2]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, PUT], "sent on the new day: its answer is that day's");
+});
+
+test('a save sent before midnight and answered after it: the new day is read', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10 });
+  const asked = server(() => json(200, read), later, later);
+  const container = await open();
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT], 'nothing read while the save is on its way');
+  await act(async () => answers[0]?.(json(200, { ...read, enabled: false, revision: '2' })));
+  await flush();
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(lines(container), []);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
   await flush();
   assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
 });
@@ -2113,27 +2134,84 @@ test('a budget save refused with 412 just before midnight: a reading answered on
   assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
 });
 
-test('a reading asked just after midnight, before the page works the time out again, counts for the new day', async () => {
+for (const order of ['answered after the page sees the day', 'answered before'] as const)
+  test(`a reading asked just after midnight, before the page works the time out, counts for the new day (${order})`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    let answer: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
+      () => json(412, { error: { code: 'precondition_failed' } }),
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    );
+    const container = await open();
+    mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; the page has not seen it yet
+    await click(changeButton(container));
+    await type('20');
+    await enter();
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET]);
+    const seen = () => act(async () => mock.timers.tick(15_000)); // the page sees the new day
+    if (order === 'answered after the page sees the day') await seen();
+    await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' }))));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+    if (order === 'answered before') await seen();
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET], 'asked on the new day: not asked again');
+    assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+  });
+
+test('a save not known across midnight, judged by a reading of the new day, shows its spend and reads no more', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10, revision: '1' });
   const asked = server(
-    () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
-    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => json(200, read),
     () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, { ...read, daily_spent: 0.5, revision: '2' }),
   );
   const container = await open();
-  mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; the page has not seen it yet
-  await click(changeButton(container));
-  await type('20');
-  await enter();
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => mock.timers.tick(15_000)); // the new day while the save is on its way
+  await act(async () => answer(json(502, {})));
   await flush();
   assert.deepEqual(asked, [GET, PUT, GET]);
-  await act(async () => mock.timers.tick(15_000)); // the page sees the new day
-  await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' }))));
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
   await flush();
-  assert.deepEqual(asked, [GET, PUT, GET], 'asked on the new day: not asked again');
-  assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+  assert.deepEqual(asked, [GET, PUT, GET], 'read on the new day: not read again');
 });
+
+for (const what of ['reading', 'resend'] as const)
+  test(`a save not known, whose ${what} goes before midnight and answers after it: the new day is read`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const answers: ((response: Response) => void)[] = [];
+    const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+    const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10, revision: '1' });
+    const off = { ...read, enabled: false, revision: '2' };
+    const asked = server(
+      () => json(200, read),
+      () => json(502, {}),
+      what === 'reading' ? later : () => json(200, read), // the reading that judges the save
+      later, // the resend, or the new day's reading
+      later,
+    );
+    const container = await open();
+    await click(aiSwitch(container) ?? undefined);
+    await flush();
+    const before = what === 'reading' ? [GET, PUT, GET] : [GET, PUT, GET, PUT];
+    assert.deepEqual(asked, before);
+    await act(async () => mock.timers.tick(15_000)); // the new day
+    await act(async () => answers[0]?.(json(200, off)));
+    await flush();
+    assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+    assert.deepEqual(lines(container), [], "the day before's spend is not shown");
+    assert.deepEqual(asked, [...before, GET], 'the new day is read');
+    await act(async () => answers[1]?.(json(200, { ...off, daily_spent: 0.5 })));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  });
 
 test('a failure of a later day is said again once a reading of the day before came in', async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });

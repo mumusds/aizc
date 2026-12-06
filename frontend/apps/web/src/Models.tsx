@@ -104,10 +104,11 @@ export function Models() {
   const opener = useRef<HTMLElement | null>(null); // the button that opened it
   const openedOn = useRef<string | null>(null); // and the revision of the settings shown then
   const regain = useRef<HTMLElement | null>(null); // where focus was when the save on its way was sent
-  const day = useRef(utcDay(now)); // the UTC day as the page saw it last
-  const [overnight, setOvernight] = useState(false); // a day began since the settings shown were asked for
-  const refresh = useRef(-1); // the reading asked for to read the new day's spend (its number), while it is on its way
-  const refreshFailed = useRef(false); // and it failed: said once, then tried again quietly
+  // The UTC day the settings shown were asked for on (Date.now when the request went): the server counts the day's
+  // spend in its answer by it.
+  const [shownOn, setShownOn] = useState<string | null>(null);
+  const reading = useRef<{ number: number; on: string } | null>(null); // the latest reading, while it is on its way
+  const refreshFailed = useRef(false); // a reading of a new day failed: said once, then tried again quietly
   const sending = useRef(false); // the same, at once (a second click in the same turn)
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
   const page = useRef(0); // the page's showing: left and brought back is another, and earlier answers are not its
@@ -120,26 +121,28 @@ export function Models() {
   const asking = useRef(false); // the page is asking who is signed in, to take that session
   const retry = useRef<{ timer?: ReturnType<typeof setTimeout>; wait: number }>({ wait: RETRY_MS });
 
-  const show = (answer: AISettings) => {
-    if (!away.current) setSettings(answer);
+  const show = (answer: AISettings, on: string) => {
+    if (away.current) return;
+    setSettings(answer);
+    setShownOn(on);
   };
   /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
-  const read = (then?: (answer: AISettings) => void, failed?: () => void) => {
+  const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void) => {
     const mine = ++asked.current;
-    const on = utcDay(Date.now()); // the UTC day the server counts the spend in its answer by
+    const on = utcDay(Date.now());
+    reading.current = { number: mine, on };
     const closed = opened.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current; // taken over, closed or left
+    const over = () => {
+      if (reading.current?.number === mine) reading.current = null;
+    };
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
-        if (stale()) return;
-        if (on === day.current) {
-          // Asked on the day the page counts now, whatever asked for it: the spend it gives is this day's.
-          refreshFailed.current = false;
-          setOvernight(false);
-        }
-        (then ?? show)(answer);
+        over();
+        if (!stale()) (then ?? show)(answer, on);
       },
       (failure: unknown) => {
+        over();
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
         // reading another has taken over from, or one of a section closed or a page left, says nothing.
         if (stale() || failure instanceof SessionEnded) return;
@@ -161,11 +164,11 @@ export function Models() {
         }),
       opened.current.signal,
     );
-  const settled = (answer: AISettings, notices: Done[] = []) => {
+  const settled = (answer: AISettings, on: string, notices: Done[] = []) => {
     keepSave(null);
     setDoubt(false);
     retry.current.wait = RETRY_MS;
-    show(answer);
+    show(answer, on);
     for (const [key, values] of notices) notify(key, 'plain', values);
   };
   // A yes whose body never came whole: the save was made, but what it made is not known until it is read.
@@ -214,8 +217,9 @@ export function Models() {
    * only this page's sign-ins: so who is signed in is asked again after the settings, and the reading counts only if
    * it is the same session (its CSRF token is its secret's HMAC), no tab having signed in or out meanwhile.
    */
-  const readAs = (kept: Unsure, then: (current: AISettings) => void) => {
+  const readAs = (kept: Unsure, then: (current: AISettings, on: string) => void) => {
     const mine = ++asked.current;
+    let on = ''; // the UTC day the settings were asked for on
     const closed = opened.current.signal;
     const leaving = left.current.signal;
     const stale = () => mine !== asked.current || closed.aborted || away.current;
@@ -226,6 +230,7 @@ export function Models() {
       const theirs = (user: User) => user.id === kept.user && user.workspace_id === kept.workspace;
       const before = await who();
       if (!theirs(before)) return 'other' as const;
+      on = utcDay(Date.now());
       const current = await call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 });
       const after = await who();
       // Someone else by then: dropped as well. The same user and workspace in another session: read again.
@@ -243,7 +248,7 @@ export function Models() {
           markOutdated(since); // remembered past this opening: the section reads nothing in this session
           retry.current.wait = RETRY_MS;
           takeOver();
-        } else then(current);
+        } else then(current, on);
       },
       (failure: unknown) => {
         if (!stale() && !(failure instanceof SessionEnded)) later(); // read again later, saying nothing
@@ -257,16 +262,16 @@ export function Models() {
     // A try starts: the wait after a refusal for the token, if there was one, is over.
     const { refused: over, ...kept } = found;
     if (over) keepSave(kept);
-    readAs(kept, (current) => {
+    readAs(kept, (current, on) => {
       if (current.revision !== kept.revision) {
         // Something was saved since: maybe this, maybe another's. Shown, with a word to look; never replayed.
-        settled(current);
+        settled(current, on);
         notify('settings.models.check_change', 'warn');
         return;
       }
       if (!kept.again) {
         // A resend was refused for the instance's missing key, and nothing was saved since: it is not sent again.
-        settled(current);
+        settled(current, on);
         notify('settings.models.key_unavailable', 'warn');
         return;
       }
@@ -276,9 +281,10 @@ export function Models() {
       // the opening of that session to keep or drop.
       if (epoch() !== since) return;
       const showing = page.current;
+      const sent = utcDay(Date.now());
       put(kept.body, kept.revision, showing).then(
         (answer) => {
-          if (showing === page.current) settled(answer, kept.done);
+          if (showing === page.current) settled(answer, sent, kept.done);
         },
         (failure: unknown) => {
           if (showing !== page.current) return;
@@ -293,7 +299,7 @@ export function Models() {
             keepSave({ ...kept, again: false });
             settle();
           } else if (failure.status === 409 || failure.status === 422) {
-            settled(current);
+            settled(current, on);
             notify(refusal(failure), 'warn');
           } else if (failure.code === 'csrf_failed' && token !== null) {
             // Refused for this page's token: who is signed in is asked (useApi), and the section opened again for
@@ -330,12 +336,13 @@ export function Models() {
     inflight.current = unsure;
     // An answer that comes after the page was left is not acted on: the save was kept as not known then (`hidden`).
     const showing = page.current;
+    const sent = utcDay(Date.now());
     put(body, unsure.revision, showing)
       .then(
         (answer) => {
           if (showing !== page.current) return;
           inflight.current = null;
-          settled(answer, done);
+          settled(answer, sent, done);
         },
         (failure: unknown) => {
           if (showing !== page.current) return;
@@ -347,8 +354,8 @@ export function Models() {
             // saved from them; the word comes with the newer ones.
             setSettings(null);
             read(
-              (answer) => {
-                show(answer);
+              (answer, on) => {
+                show(answer, on);
                 notify('settings.models.changed_elsewhere', 'warn');
               },
               () => {
@@ -413,7 +420,6 @@ export function Models() {
         setSettings(null); // now: a page kept in the back-forward cache is kept as it is
         setBusy(false);
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
-        setOvernight(false); // brought back, the settings are read anew
       });
     };
     // A save kept from before is settled with the page's session, as at the start: if another tab has signed in since,
@@ -424,11 +430,6 @@ export function Models() {
       if (!event.persisted) return;
       away.current = false;
       left.current = new AbortController();
-      // What is read now is today's, whenever the page was left: the day is counted from here (the time worked out
-      // again as the page shows may have seen a new day already), and a failure of a later day's reading is said.
-      day.current = utcDay(Date.now());
-      refreshFailed.current = false;
-      setOvernight(false);
       start();
     };
     start();
@@ -459,25 +460,26 @@ export function Models() {
       from.focus();
   }, [busy]);
 
-  // The day's spend shown is that of the UTC day it was read on: when another begins, it is read again, and until
-  // then the budget row says nothing of it. A save's answer is awaited first, and one not known shows no settings.
+  // The day's spend shown is that of the UTC day the settings shown were asked for on. When the page sees another day
+  // (the time is worked out every 15 seconds), the budget row says nothing of it until settings asked for on that day
+  // are shown: they are read, unless a reading of that day is on its way already. A save's answer is awaited first
+  // (one sent on that day is that day's), and one not known shows no settings.
+  const today = utcDay(now);
+  const current = shownOn !== null && shownOn >= today; // asked for on this day, or on the next (ISO dates)
   useEffect(() => {
-    const today = utcDay(now);
-    if (today === day.current) return;
-    day.current = today;
-    refresh.current = -1; // a reading of the day before, still on its way, is not this day's: it is asked again
-    setOvernight(true);
-  }, [now]);
-  useEffect(() => {
-    if (!overnight || settings === null || busy || doubt || refresh.current === asked.current) return;
+    if (current) {
+      refreshFailed.current = false;
+      return;
+    }
+    if (settings === null || busy || doubt) return;
+    const going = reading.current;
+    if (going !== null && going.number === asked.current && going.on >= today) return;
     read(undefined, () => {
       if (!refreshFailed.current) notify('auth.unavailable', 'warn');
-      refreshFailed.current = true;
-      refresh.current = -1; // tried again when the time is worked out next
+      refreshFailed.current = true; // tried again, quietly, when the time is worked out next
     });
-    refresh.current = asked.current;
     // `now` is here for that next try; `read` and `notify` read only refs and state setters.
-  }, [overnight, settings, busy, doubt, now]);
+  }, [current, settings, busy, doubt, today, now]);
 
   // Prices in US dollars as the interface language writes them, with as many decimals as were entered (up to four).
   const dollars = new Intl.NumberFormat(locale, {
@@ -710,7 +712,7 @@ export function Models() {
           <div className="setrow">
             <div>
               {text('settings.models.budget')}
-              {!overnight && (
+              {current && (
                 <>
                   <small>
                     {text('settings.models.spent', {
