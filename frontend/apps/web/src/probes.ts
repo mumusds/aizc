@@ -71,3 +71,85 @@ export function outcomeOf(failure: unknown, again = false): Outcome {
   if ([401, 403, 409, 422, 429].includes(failure.status)) return again ? 'unknown' : 'not_sent';
   return 'unknown';
 }
+
+// ADR-042 point 5: a queued test's job is read each second for its first ten seconds, then every five.
+export const FOLLOW_FIRST_MS = 1000;
+export const FOLLOW_FIRST_FOR_MS = 10_000;
+export const FOLLOW_LATER_MS = 5000;
+const STATUS_URL = /^\/api\/v1(\/jobs\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const ENDED = new Set(['succeeded', 'failed', 'cancelled']);
+
+/** getJob's path from a 202's JobReceipt (its status_url), or null when the receipt names no job of this API. */
+export function jobPath(receipt: unknown): string | null {
+  const url = typeof receipt === 'object' && receipt !== null ? (receipt as { status_url?: unknown }).status_url : null;
+  return typeof url === 'string' ? (STATUS_URL.exec(url)?.[1] ?? null) : null;
+}
+
+/** A test's job as it ended (getJob), or `lost` when getJob says it cannot be read (403, 404, 422). */
+export type Ending = { state: 'succeeded' | 'failed' | 'cancelled'; error_code: string | null } | 'lost';
+
+/** Waits `ms`; false when `over` aborts first. */
+const pause = (ms: number, over: AbortSignal) =>
+  new Promise<boolean>((done) => {
+    if (over.aborted) return done(false);
+    const stop = () => {
+      clearTimeout(timer);
+      done(false);
+    };
+    const timer = setTimeout(() => {
+      over.removeEventListener('abort', stop);
+      done(true);
+    }, ms);
+    over.addEventListener('abort', stop, { once: true });
+  });
+
+/**
+ * Reads a test's job (`read`, getJob) until it ends, then gives how; null once `over` aborts (the page left, the
+ * section closed) or the session ended. An answer that says nothing sure (none, a 503, a 429, a body not a job) is
+ * read again at the next turn.
+ */
+export async function followed(
+  read: (signal: AbortSignal) => Promise<unknown>,
+  over: AbortSignal,
+): Promise<Ending | null> {
+  const start = Date.now();
+  for (;;) {
+    if (!(await pause(Date.now() - start < FOLLOW_FIRST_FOR_MS ? FOLLOW_FIRST_MS : FOLLOW_LATER_MS, over))) return null;
+    try {
+      const job = (await read(over)) as { state?: unknown; error_code?: unknown } | null;
+      const code = job?.error_code;
+      if (typeof job?.state === 'string' && ENDED.has(job.state) && (typeof code === 'string' || code === null))
+        return { state: job.state as 'succeeded' | 'failed' | 'cancelled', error_code: code };
+    } catch (failure) {
+      if (over.aborted || failure instanceof SessionEnded) return null;
+      if (failure instanceof ApiFailure && [403, 404, 422].includes(failure.status)) return 'lost';
+    }
+  }
+}
+
+// The refusals of the egress for the entry's or the workspace's settings, met after the test was queued.
+const BLOCKED = new Set([
+  'workspace_ai_disabled',
+  'entry_disabled',
+  'instance_remote_disabled',
+  'workspace_remote_disabled',
+  'host_model_not_configured',
+]);
+const OWN = new Map<string, MessageKey>([
+  ['max_cost_exhausted', 'settings.models.probe.max_cost_exhausted'],
+  ['budget_exhausted', 'settings.models.probe.budget_exhausted'],
+  ['spend_unknown', 'settings.models.probe.spend_unknown'],
+  ['provider_changed', 'settings.models.probe.provider_changed'],
+]);
+
+/**
+ * What a test's end says (ADR-042 point 5), or null for nothing: a job cancelled was not tested, and none of these is
+ * its; one that could not be read shows in the status once the settings are read.
+ */
+export function endingSaid(ending: Ending): MessageKey | null {
+  if (ending === 'lost' || ending.state === 'cancelled') return null;
+  if (ending.state === 'succeeded') return 'settings.models.probe.ok';
+  const code = ending.error_code ?? '';
+  if (BLOCKED.has(code)) return 'settings.models.probe.blocked';
+  return OWN.get(code) ?? 'settings.models.probe.down';
+}

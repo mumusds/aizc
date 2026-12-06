@@ -26,7 +26,7 @@ import {
 import { BudgetDialog } from './BudgetDialog.tsx';
 import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
 import { ProbeDialog } from './ProbeDialog.tsx';
-import { newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
+import { endingSaid, followed, jobPath, newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -701,10 +701,33 @@ export function Models() {
       AbortSignal.any([opened.current.signal, left.current.signal, ...(over ? [over] : [])]),
     )
       .then(
-        () => 'queued' as const,
+        (receipt) => {
+          if (!gone()) follow(entry, receipt);
+          return 'queued' as const;
+        },
         (failure: unknown) => outcomeOf(failure, again),
       )
       .then((outcome) => (gone() ? null : outcome));
+  };
+  /**
+   * A queued test is followed (ADR-042 point 5): its job is read until it ends, its end is said, and the settings are
+   * read again. Leaving the page or closing the section stops it; the status shows the outcome once they are read.
+   */
+  const follow = (entry: Provider, receipt: unknown) => {
+    const path = jobPath(receipt);
+    if (path === null) return; // the receipt did not come whole: the status shows the outcome once read
+    const showing = page.current;
+    const gone = () => showing !== page.current || closed() || epoch() !== since;
+    void followed(
+      (signal) =>
+        waited((limit) => call<unknown>('GET', path, undefined, { signal: limit, stale: gone, status: 200 }), signal),
+      AbortSignal.any([opened.current.signal, left.current.signal]),
+    ).then((ending) => {
+      if (ending === null || gone()) return;
+      const said = endingSaid(ending);
+      if (said !== null) notify(said, said === 'settings.models.probe.ok' ? 'plain' : 'danger', { name: entry.name });
+      reread();
+    });
   };
   // The settings read again for a test's answer: now, or once what is on its way has ended (catchUp).
   const reread = () => {
