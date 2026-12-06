@@ -4989,6 +4989,12 @@ test("a sending of a test is judged with what the request's other sendings came 
   assert.deepEqual(answerProbe('r', broken, 'queued', 'queued'), { queued: undefined }, 'its receipt not come whole');
   assert.deepEqual(answerProbe('r', whole, 'queued', 'queued', RECEIPT), { queued: RECEIPT });
   assert.deepEqual(answerProbe('r', limited, 'changed', 'never'), { queued: RECEIPT }, 'queued, by the whole receipt');
+  const [one, two] = [sent('g'), sent('g')];
+  answerProbe('g', two, 'gone', 'never');
+  answerProbe('g', one, 'changed', 'never'); // an earlier sending's answer, come late
+  const since = sent('g');
+  assert.deepEqual(answerProbe('g', since, 'unknown', 'maybe'), { never: 'gone' }, 'deleted: every sending, since too');
+  assert.equal(kept(), null);
   assert.equal(answerProbe('x', 99, 'unknown', 'maybe'), null, 'a request not recorded says nothing');
 });
 
@@ -5427,3 +5433,32 @@ for (const [what, answered] of [
     assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
   });
 }
+
+test('a kept test opened again whose first sending is then told the entry is gone (404) is gone when sent again', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(503, 'unavailable')), // sent once that answer came: the id is never used again
+    () => json(200, settings([])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(404, 'not_found')));
+  await flush();
+  await click(confirmButton());
+  assert.ok(dialog() === null, 'the entry is gone: nothing is awaited');
+  assert.deepEqual(asked, [GET, TEST, TEST, GET], 'read again');
+  assert.deepEqual(rows(container), [[zh['settings.models.empty']]]);
+  assert.deepEqual(notices(), [zh['settings.models.probe.refused']]);
+  assert.equal(keptProbe(ME.id, ME.workspace_id, cloud), null, 'nor kept');
+});

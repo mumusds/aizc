@@ -160,8 +160,10 @@ type Sending = { fact: 'maybe' | 'no' } | Queued;
 /**
  * The request with what each of its sendings came to, and the latest answer that said none of them is queued
  * (`never`): its outcome, and the last sending made before it came (`upTo`). It says nothing of a sending made after: an
- * entry changed back to the version sent (a 409 before) takes the request then. One per entry: a request of another
- * key replaces it, and the answers of the one replaced change nothing.
+ * entry changed back to the version sent (a 409 before) takes the request then. A 404 is the exception: the entry is
+ * deleted and its id never used again, so it holds for every sending, made since too (`upTo` Infinity), and no later
+ * answer replaces it. One per entry: a request of another key replaces it, and the answers of the one replaced change
+ * nothing.
  */
 interface Probe extends SentProbe {
   never: { outcome: Outcome; upTo: number } | null;
@@ -210,7 +212,8 @@ export const sendProbe = (sent: SentProbe) => {
 export const answerProbe = (key: string, sending: number, outcome: Outcome, fact: Fact, receipt?: unknown): Known => {
   const probe = probes.find((each) => each.key === key && each.sendings.has(sending));
   if (!probe) return null;
-  if (fact === 'never') probe.never = { outcome, upTo: sendings };
+  if (fact === 'never' && probe.never?.upTo !== Infinity)
+    probe.never = { outcome, upTo: outcome === 'gone' ? Infinity : sendings };
   probe.sendings.set(sending, fact === 'queued' ? { fact, receipt } : { fact: fact === 'maybe' ? 'maybe' : 'no' });
   const queued = [...probe.sendings.values()].filter((each): each is Queued => each.fact === 'queued');
   if (queued.length > 0) return { queued: queued.find((each) => each.receipt !== undefined)?.receipt };
