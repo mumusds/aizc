@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 import pytest
 from conftest import Account, LiveDatabase
-from live_model import check, exercise, model_from, record, refusal_for
+from live_model import Env, check, exercise, model_from, record, refusal_for
 
 from app.config import AppConfig
 
@@ -17,10 +17,10 @@ from app.config import AppConfig
 def test_a_real_model_answers_through_the_production_adapter(
     live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], request: pytest.FixtureRequest
 ) -> None:
-    reason = refusal_for(request.config, os.environ)  # again, whatever the collection decided
+    reason = refusal_for(request.config)  # again, whatever the collection decided
     if reason is not None:
         pytest.fail(reason)
-    model = model_from(os.environ)
+    model = model_from(Env(os.environ))
     seen = exercise(live_db, live_config, make_account(), model)
-    record(seen, model)  # kept whatever the check finds: the call was made
+    record(seen, model)  # kept whatever the check finds, a call that failed included: it was made
     check(seen, model)

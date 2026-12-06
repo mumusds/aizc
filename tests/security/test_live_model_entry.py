@@ -1,8 +1,9 @@
 """G5's entry (tests/live_model.py, ADR-036 point 12), checked without a real model or any cost: a run that collects
-tests/evaluation stops before any test unless everything that allows a real model is there, and what it says names
-no value given; an approval nobody signed does not count; the G5 test's own steps, pointed at a local https recording
-endpoint, take the production adapter (not the fake) over the network, with the key as the Authorization header; its
-check fails for a call that did not; and what the call came to is kept without the key."""
+tests/evaluation stops before any test unless it runs all of it with everything that allows a real model, and what it
+says names no value given; an approval nobody signed does not count; the G5 test's own steps, pointed at a local https
+recording endpoint, take the production adapter (not the fake) over the network, with the key as the Authorization
+header; its check fails for a call that did not; what the call came to is kept without the key, a call that failed
+once sent included; and nothing the API or the call raises is passed on with the key."""
 
 import dataclasses
 import importlib.util
@@ -12,11 +13,13 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import live_model
 import pytest
 from conftest import ROOT, Account, LiveDatabase
 from live_model import (
@@ -25,6 +28,7 @@ from live_model import (
     SWITCH,
     LiveModel,
     Seen,
+    _remote_allowed,
     approved,
     check,
     exercise,
@@ -32,9 +36,10 @@ from live_model import (
     refusal,
 )
 from pydantic import SecretStr
-from test_egress_keys import KEY, address, authorizations, models_test, secret
+from test_egress_keys import KEY, address, authorizations, models_test, saved, secret
 from test_outbound import Recorder, allow, certificate, dns  # noqa: F401  (fixtures, asked for by name)
 
+from app.ai import keys, outbound
 from app.config import AppConfig
 
 # A reply with usage and the model's version, as a provider gives it: the run is settled at the entry's prices.
@@ -45,15 +50,20 @@ REPLY = json.dumps(
         "usage": {"prompt_tokens": 9, "completion_tokens": 1},
     }
 ).encode()
-# The model and its money, named: values nothing else prints (a run's time, say), to look for in what is said.
+# A reply with usage but no choices: the provider took the call (it may charge for it), the adapter cannot use it.
+UNUSABLE = json.dumps({"model": "m-g5-2026-12-01", "usage": {"prompt_tokens": 9, "completion_tokens": 1}}).encode()
+# The model and its money, named, as setAISettings takes them: values nothing else prints (a run's time, say), to look
+# for in what is said.
 GIVEN = {
     ENV["base_url"]: "https://models.example.com/v1",
     ENV["model_name"]: "m-g5",
     ENV["api_key"]: "sk-synthetic-g5-key",
-    ENV["input_price"]: "0.150013",
-    ENV["output_price"]: "0.600029",
-    ENV["daily_budget"]: "0.050031",
+    ENV["input_price"]: "0.1513",
+    ENV["output_price"]: "0.6029",
+    ENV["daily_budget"]: "8093.71",
 }
+# A key the contract allows (visible ASCII) that JSON escapes: found as it is, not only as written out.
+ESCAPED_KEY = 'sk-g5"quoted\\slashed'
 
 
 @pytest.fixture
@@ -73,6 +83,8 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
     bad_urls = ["https://", "https://[bad/v1", "https://user:pw@models.example.com/v1", "https://m.example.com/v1?k=1",
                 "http://models.example.com/v1", "https://models.example.com/v1#f"]  # fmt: skip
     bad_amounts = ["free", "0", "-1", "NaN", "Infinity", "1e-400", "1e400", "0.1000000000000000000001"]
+    bad_amounts += ["0.150013", "10000.0001"]  # more than four decimals; more than 10000
+    bad_budgets = ["1e-400", "0.050031", "0.123", "1000000.01"]  # more than two decimals, more than 1000000
     cases: list[tuple[bool, dict[str, str], Callable[[], bool], bool, str]] = [
         (False, full, yes, False, "--run-live"),
         (True, full, yes, True, "--showlocals"),
@@ -82,7 +94,7 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         *[(True, {**full, url: bad}, yes, False, url) for bad in bad_urls],
         *[(True, {**full, price: bad}, yes, False, price) for bad in bad_amounts],
         (True, {**full, ENV["output_price"]: "0"}, yes, False, ENV["output_price"]),
-        (True, {**full, budget: "1e-400"}, yes, False, budget),
+        *[(True, {**full, budget: bad}, yes, False, budget) for bad in bad_budgets],
         (True, full, no, False, "extra_billable_test_api_calls"),
     ]
     for run_live, env, is_approved, showlocals, named in cases:
@@ -91,6 +103,8 @@ def test_refusal_says_what_is_missing_and_never_quotes_a_value() -> None:
         given = [value for value in env.values() if value not in ("", "0", "1", "-1")]
         assert not any(value in reason for value in given), reason
     assert refusal(True, full, yes) is None
+    assert refusal(True, {**full, price: "10000", ENV["output_price"]: "0.0001", budget: "1000000"}, yes) is None
+    assert refusal(True, {**full, budget: "0.01"}, yes) is None
 
 
 def test_the_approval_is_asked_last() -> None:
@@ -109,6 +123,26 @@ def test_the_approval_is_asked_last() -> None:
     ]  # asked when all else is there
 
 
+def test_a_traceback_through_the_refusal_shows_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The refusal reads this run's environment wrapped: whatever it raises, pytest's longest report of it, each frame
+    with its arguments, shows none of the environment, the key first in it."""
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    for name, value in {ENV["api_key"]: GIVEN[ENV["api_key"]], SWITCH: "1", **GIVEN}.items():
+        monkeypatch.setenv(name, value)
+
+    def unanswered(root: Path = ROOT) -> bool:
+        raise RuntimeError("origin could not be asked")
+
+    monkeypatch.setattr(live_model, "approved", unanswered)
+    options = {"--run-live": True, "showlocals": False}
+    config = SimpleNamespace(getoption=options.__getitem__)
+    with pytest.raises(RuntimeError) as raised:
+        live_model.refusal_for(config)  # type: ignore[arg-type]
+    shown = str(raised.getrepr(style="long", funcargs=True, tbfilter=False))
+    assert "Env(...)" in shown and GIVEN[ENV["api_key"]] not in shown
+
+
 GIT = shutil.which("git") or "git"
 
 
@@ -117,9 +151,24 @@ def git(root: Path, *args: str) -> None:
     subprocess.run([GIT, "-C", str(root), *identity, *args], check=True, capture_output=True)
 
 
-def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
-    """extra_billable_test_api_calls set to true in a commit nobody signed, on the branch and on origin's main, is
-    not an approval (ADR-018): checked as scripts/run_gates.py checks it before G5, not read off the file."""
+@contextmanager
+def outside_git() -> Iterator[None]:
+    """None of the GIT_ variables of whatever started this run (a hook's GIT_INDEX_FILE or GIT_DIR, say) reaches the
+    git run meanwhile, a script's included: it would act on that repository, not the temporary one (R2-03)."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name in [name for name in os.environ if name.startswith("GIT_")]:
+            patch.delenv(name)
+        yield
+
+
+def approved_unsigned(tmp_path: Path) -> bool:
+    """What approved() says of a repository whose main, here and on its origin, sets extra_billable_test_api_calls to
+    true in a commit nobody signed."""
+    with outside_git():
+        return _approved_unsigned(tmp_path)
+
+
+def _approved_unsigned(tmp_path: Path) -> bool:
     work, origin = tmp_path / "work", tmp_path / "origin.git"
     (work / "scripts").mkdir(parents=True)
     for script in ("approvals.py", "run_gates.py"):
@@ -135,7 +184,30 @@ def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
     subprocess.run([GIT, "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     git(work, "remote", "add", "origin", str(origin))
     git(work, "push", "-q", "origin", "main")
-    assert approved(work) is False
+    return approved(work)
+
+
+def test_an_approval_not_signed_does_not_count(tmp_path: Path) -> None:
+    """extra_billable_test_api_calls set to true in a commit nobody signed, on the branch and on origin's main, is
+    not an approval (ADR-018): checked as scripts/run_gates.py checks it before G5, not read off the file."""
+    assert approved_unsigned(tmp_path) is False
+
+
+def test_the_temporary_repository_leaves_the_callers_git_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run from a git hook, with GIT_DIR and GIT_INDEX_FILE naming the caller's repository and its index, the test's
+    own repository, commit, push and approval check leave that repository as it was (R2-03)."""
+    caller = tmp_path / "caller"
+    with outside_git():
+        git(tmp_path, "init", "-q", "-b", "main", str(caller))
+        (caller / "staged.txt").write_text("staged, not committed\n", encoding="utf-8")
+        git(caller, "add", "staged.txt")
+    dot = caller / ".git"
+    before = {name: (dot / name).read_bytes() for name in ("index", "config", "HEAD")}
+    monkeypatch.setenv("GIT_DIR", str(dot))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(dot / "index"))
+    assert approved_unsigned(tmp_path / "case") is False
+    assert {name: (dot / name).read_bytes() for name in before} == before
+    assert not (dot / "refs" / "heads" / "main").exists(), "nothing committed there"
 
 
 # A stand-in for scripts/run_gates.py with what its three steps say read from answers.json, each step noted in
@@ -242,6 +314,26 @@ def test_a_run_that_collects_tests_evaluation_stops_before_any_test(
     stopped(run_pytest(["tests/evaluation", *args], env), named)
 
 
+EVALUATION_SET = "tests/evaluation/test_evaluation_set.py"
+
+
+@pytest.mark.parametrize(
+    ("args", "env"),
+    [
+        (["tests/evaluation", "-k", "real_model"], {}),
+        (["tests/evaluation"], {"PYTEST_ADDOPTS": "-k real_model"}),  # as the gate runner passes it on
+        (["tests/evaluation", "--deselect", f"{EVALUATION_SET}::test_the_signed_evaluation_set_meets_its_targets"], {}),
+        (["tests/evaluation", f"--ignore={EVALUATION_SET}"], {}),
+        (["tests/evaluation/test_live_model.py"], {}),
+    ],
+)
+def test_a_run_that_leaves_part_of_tests_evaluation_out_stops(args: list[str], env: dict[str, str]) -> None:
+    """With everything else that allows a real model there but the approval, a run that would call it without the
+    evaluation set's test (ADR-025: G5 does not pass on the adapter's call alone) ends as a usage error before any
+    test, before the approval is asked (it would fetch origin's main)."""
+    stopped(run_pytest([*args, "--run-live"], {SWITCH: "1", **env}), "runs whole")
+
+
 def test_tests_evaluation_collected_through_a_link_stops_too(tmp_path: Path) -> None:
     """The same tests collected by a path that runs through a symbolic link are still tests/evaluation's."""
     (tmp_path / "tests").symlink_to(ROOT / "tests", target_is_directory=True)
@@ -304,6 +396,7 @@ def test_the_g5_steps_take_the_production_adapter_over_the_network(
     before = remote_switch(live_db)
     seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
     check(seen, local(endpoint))
+    assert [len(rows) for rows in seen.recorded] == [1, 1], "looked for the key in: the run and the entry, decoded"
     assert [path for path, _ in endpoint.requests] == ["/v1/chat/completions"]
     assert authorizations(endpoint) == [[f"Bearer {KEY}"]]
     sent = json.loads(endpoint.requests[0][1])
@@ -341,10 +434,104 @@ def test_the_g5_check_fails_for_a_call_that_did_not_go_through_the_production_ad
         dataclasses.replace(seen, runs=[{**run, "reserved": Decimal("0.02")}]),  # reserved past the day's budget
         dataclasses.replace(seen, runs=[{**run, "state": "unknown"}]),
         dataclasses.replace(seen, runs=[run, run]),
-        dataclasses.replace(seen, recorded=seen.recorded + KEY),
+        dataclasses.replace(seen, recorded=[*seen.recorded, {"echoed": f"Bearer {KEY}"}]),
+        dataclasses.replace(seen, recorded=[*seen.recorded, [{f"Bearer {KEY}": None}]]),
+        dataclasses.replace(seen, reply_model=None),  # the reply names no version
+        dataclasses.replace(seen, reply_model=""),
+        dataclasses.replace(seen, reply_model=" "),
+        dataclasses.replace(seen, failed="Blocked: provider_error", status=None),
     ]
     for each in wrong:
         with pytest.raises(AssertionError) as failed:
             check(each, model)
         assert KEY not in str(failed.value)
     check(seen, model)  # control
+
+
+def test_a_key_json_escapes_is_found_as_it_is(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """A key with a quote and a backslash, echoed by the reply or kept by a run, is found as it is, not only once
+    escaped: the check fails and nothing is written (R2-04)."""
+    seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
+    model = dataclasses.replace(local(endpoint), api_key=SecretStr(ESCAPED_KEY))
+    for kept in ({"echoed": ESCAPED_KEY}, {"logged": json.dumps({"key": ESCAPED_KEY})}):
+        with pytest.raises(AssertionError, match="the key is recorded") as failed:
+            check(dataclasses.replace(seen, recorded=[*seen.recorded, kept]), model)
+        assert ESCAPED_KEY not in str(failed.value)
+    into = tmp_path / "kept"
+    echoing = [dataclasses.replace(seen, reply_model=ESCAPED_KEY), dataclasses.replace(seen, failed=f"x {ESCAPED_KEY}")]
+    for echoed in echoing:
+        with pytest.raises(AssertionError, match="the key would be written") as failed:
+            record(echoed, model, into=into)
+        assert ESCAPED_KEY not in str(failed.value) and not into.exists()
+    record(seen, model, into=into)  # control: nothing of the key, written
+    assert len(list(into.iterdir())) == 1
+
+
+def test_a_call_that_fails_once_sent_still_leaves_its_evidence(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    request: pytest.FixtureRequest, tmp_path: Path,
+) -> None:  # fmt: skip
+    """The provider took the call (with usage) but its reply is no use: the egress records the run and raises; the
+    steps still give what it came to, kept in the evidence, and the check fails on it (R2-05)."""
+    trust = models_test(request)[0]
+    unusable = Recorder("127.0.0.1", body=UNUSABLE).tls(*models_test(request)).start()
+    try:
+        seen = ran(live_config, live_db, make_account(), unusable, trust)
+        model = local(unusable)
+    finally:
+        unusable.close()
+    assert len(unusable.requests) == 1, "sent"
+    assert seen.failed is not None and seen.failed.startswith("Blocked: ") and seen.status is None
+    (run,) = seen.runs
+    assert run["state"] in ("failed", "unknown")
+    evidence = json.loads(record(seen, model, into=tmp_path).read_text(encoding="utf-8"))
+    assert evidence["failed"] == seen.failed and [kept["state"] for kept in evidence["runs"]] == [run["state"]]
+    with pytest.raises(AssertionError, match="the call did not answer"):
+        check(seen, model)
+
+
+def test_what_the_call_raises_is_kept_as_its_type_alone(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:  # fmt: skip
+    """Whatever the call raises, its message (here holding the key) goes nowhere: the steps keep its type, the check
+    fails on it, the evidence holds it (R2-02, R2-05)."""
+
+    def posting(*_: Any, **__: Any) -> Any:
+        raise RuntimeError(f"Authorization: Bearer {KEY}")
+
+    monkeypatch.setattr(outbound, "post_json", posting)
+    seen = ran(live_config, live_db, make_account(), endpoint, models_test(request)[0])
+    assert seen.failed == "RuntimeError" and endpoint.requests == []
+    with pytest.raises(AssertionError, match="the call did not answer: RuntimeError") as failed:
+        check(seen, local(endpoint))
+    text = record(seen, local(endpoint), into=tmp_path).read_text(encoding="utf-8")
+    assert KEY not in str(failed.value) and KEY not in text and json.loads(text)["failed"] == "RuntimeError"
+
+
+def test_what_the_api_raises_on_saving_is_passed_on_without_the_key(
+    live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account], endpoint: Recorder,
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """An exception setAISettings raises while it holds the key (here sealing it) reaches the test as its type alone:
+    pytest's longest report of it, each frame with its arguments, hidden ones too, quotes no key; met as it is, the
+    same exception's report does (R2-02)."""
+
+    def sealing(master: bytes, api_key: str, associated: bytes) -> bytes:
+        raise RuntimeError("could not seal")
+
+    monkeypatch.setattr(keys, "seal", sealing)
+    account = make_account()
+    with pytest.raises(AssertionError, match="setAISettings raised RuntimeError") as failed:
+        ran(live_config, live_db, account, endpoint, models_test(request)[0])
+    assert failed.value.__cause__ is None and failed.value.__context__ is None
+    shown = str(failed.getrepr(style="long", funcargs=True, tbfilter=False))
+    assert KEY not in shown and endpoint.requests == []
+    entry = {"name": "G5", "location": "remote", "role": "generation", "provider_type": "openai_compatible",
+             "base_url": address(endpoint), "model_name": "m-g5", "enabled": True, "api_key": KEY}  # fmt: skip
+    with _remote_allowed(live_db), pytest.raises(RuntimeError) as met:  # control: the scenario does show it
+        saved(live_config, account, entry)
+    assert KEY in str(met.getrepr(style="long", funcargs=True, tbfilter=False))

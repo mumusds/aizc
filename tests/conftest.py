@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -320,13 +320,19 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """tests/evaluation calls a real model (G5, ADR-036 point 12): a run that collected any of it without everything
-    that allows it (live_model.refusal) stops here, before any test starts."""
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> Generator[None, None, None]:
+    """tests/evaluation calls a real model (G5, ADR-036 point 12): a run that would run any of it stops here, before
+    any test starts, unless it runs all of it (live_model.filtered: G5 passes only on the evaluation set, ADR-025)
+    with everything that allows a real model (live_model.refusal). The outermost of the hook's wrappers, it sees the
+    items before any plugin filters them (-k, -m, --deselect, --lf) and after all of them."""
     import live_model  # here, not at the top: it imports this module
 
-    if not any(item.path.resolve().is_relative_to(live_model.EVALUATION) for item in items):  # links resolved
-        return
-    reason = live_model.refusal_for(config, os.environ)
+    collected = live_model.evaluating(items)
+    yield
+    running = live_model.evaluating(items)
+    reason = live_model.filtered(config, collected, running)
+    if reason is None and running:
+        reason = live_model.refusal_for(config)
     if reason is not None:
         raise pytest.UsageError(reason)
