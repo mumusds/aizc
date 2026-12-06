@@ -4952,6 +4952,10 @@ test("changed (409), its reading taken over by a new day's that answers once the
   await flush();
   assert.deepEqual(asked, [GET, TEST, GET, GET], 'an answer no longer wanted gives the dialog nothing');
   assert.notEqual(dialog(), null, 'it waits, as a test does, for the reading still on its way');
+  await time(); // the page looks: the new day's reading has ended, nothing is dropped or read for it
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, GET, GET]);
+  assert.notEqual(dialog(), null);
   await act(async () => first(json(200, settings([entry({ name: '云' })], { daily_budget: 10, daily_spent: 1 }))));
   await flush();
   assert.deepEqual(asked, [GET, TEST, GET, GET, GET], 'that one taken over: read again for the dialog');

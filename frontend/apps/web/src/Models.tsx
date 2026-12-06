@@ -554,7 +554,7 @@ export function Models() {
       // or a new day would wait for it (asked for while the clock ran ahead, it may hold the day before's spend). Any
       // other reading is wanted for what it reads, whatever the day.
       const going = refreshing.current;
-      if (going !== null && going.number === asked.current && going.on !== today) {
+      if (going !== null && going === reading.current && going.number === asked.current && going.on !== today) {
         going.drop();
         reading.current = null;
         // A test's dialog waiting on a 409 is done by the next reading that ends, but not by one dropped: the settings
