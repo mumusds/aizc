@@ -64,8 +64,10 @@ async function lockedAt(page: Page, name: string, amount: string) {
 
 /**
  * Watches the dialog's amount field from now on, in the page: the function returned says whether, once locked (its
- * readonly attribute set), it was ever unlocked, for however short a time (each change of the attribute is recorded,
- * with what it was before). Points in time could miss that; the user could change the amount meanwhile.
+ * readonly attribute set), it was ever unlocked, for however short a time. Each change of the attribute is recorded
+ * with what it was before; what it was after is the next change's before, or (the last one) what it is now. Only
+ * there-then-gone counts: the attribute written again while it stays is no unlock. Points in time could miss an
+ * unlock; the user could change the amount meanwhile.
  */
 async function watchUnlock(page: Page, name: string) {
   const mark = `unlocked-${name}`;
@@ -73,7 +75,10 @@ async function watchUnlock(page: Page, name: string) {
     const marks = window as unknown as Record<string, boolean>;
     marks[mark] = false;
     new MutationObserver((changes) => {
-      if (changes.some((change) => change.oldValue !== null)) marks[mark] = true; // it was there, and was taken away
+      changes.forEach((change, at) => {
+        const after = at + 1 < changes.length ? changes[at + 1]?.oldValue : field.getAttribute('readonly');
+        if (change.oldValue !== null && after === null) marks[mark] = true;
+      });
     }).observe(field, { attributes: true, attributeFilter: ['readonly'], attributeOldValue: true });
   }, mark);
   return () => page.evaluate((mark) => (window as unknown as Record<string, boolean>)[mark], mark);
