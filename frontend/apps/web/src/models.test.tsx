@@ -4128,3 +4128,17 @@ test('a cloud model is tested as its dialog showed it, though the settings were 
   await click(confirmButton());
   assert.equal(probed(sends[0]).body.provider_version, 'c'.repeat(64));
 });
+
+test("a host test's reading that fails is said once, and not asked again and again", async () => {
+  const asked = server(
+    () => json(200, settings([entry({ name: '本机', location: 'host' })])),
+    () => failure(404, 'not_found'),
+    () => json(503, {}),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.probe.refused'], zh['auth.unavailable']]);
+  assert.equal(rows(container)[0]?.[0], '本机', 'the settings shown before stay');
+});
