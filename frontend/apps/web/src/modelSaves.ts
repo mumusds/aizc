@@ -142,9 +142,9 @@ export const keepOnlyFor = (user: string, workspace: string) => {
 };
 
 /**
- * A test sent whose outcome is not known (ADR-042 point 5): its key, amount and the entry's version, in whose name.
- * Kept from its sending until an answer settles it (probes.ts stillUnsure); while the entry keeps that version,
- * testing it again sends the same request again, with its key. One per entry: the latest sent.
+ * A test sent whose outcome is not known (ADR-042 point 5): its key, amount and the entry's version, in whose name, and
+ * the number of its latest sending. Kept from its sending until an answer settles it (probes.ts settles); while the
+ * entry keeps that version, testing it again sends the same request again, with its key. One per entry: the latest.
  */
 export interface UnsureProbe {
   user: string;
@@ -153,8 +153,10 @@ export interface UnsureProbe {
   version: string;
   key: string;
   maxCost: number;
+  sending: number;
 }
 let probes: UnsureProbe[] = [];
+let sendings = 0; // the sendings of tests, numbered across the page's sessions
 let owner: { user: string; workspace: string } | null = null; // whose session the page has, as keepOnlyFor last said
 const mine = (probe: UnsureProbe, user: string, workspace: string, entry: string) =>
   probe.user === user && probe.workspace === workspace && probe.entry === entry;
@@ -164,12 +166,16 @@ export const keptProbe = (user: string, workspace: string, entry: Pick<Provider,
   if (found && found.version !== entry.version) probes = probes.filter((probe) => probe !== found);
   return found && found.version === entry.version ? found : null;
 };
-export const keepProbe = (probe: UnsureProbe) => {
-  if (owner && (owner.user !== probe.user || owner.workspace !== probe.workspace)) return;
-  probes = [...probes.filter((each) => !mine(each, probe.user, probe.workspace, probe.entry)), probe];
+/** Keeps a test as it is sent; gives the number of this sending. */
+export const keepProbe = (probe: Omit<UnsureProbe, 'sending'>) => {
+  const sending = ++sendings;
+  if (owner && (owner.user !== probe.user || owner.workspace !== probe.workspace)) return sending;
+  probes = [...probes.filter((each) => !mine(each, probe.user, probe.workspace, probe.entry)), { ...probe, sending }];
+  return sending;
 };
-export const dropProbe = (key: string) => {
-  probes = probes.filter((probe) => probe.key !== key);
+/** Drops the test sent with `key`; given `sending`, only if no later sending of it was made since. */
+export const dropProbe = (key: string, sending?: number) => {
+  probes = probes.filter((probe) => probe.key !== key || (sending !== undefined && probe.sending !== sending));
 };
 /** Forgets every test kept, and whose session it was (the page's memory starting over, as in a test). */
 export const forgetProbes = () => {

@@ -37,7 +37,7 @@ import {
   type Outcome,
   outcomeOf,
   probeOf,
-  stillUnsure,
+  settles,
   untestable,
 } from './probes.ts';
 import { useNotify } from './notices.tsx';
@@ -710,7 +710,7 @@ export function Models() {
     // Kept as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed again
     // meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answer then
     // changes nothing.
-    if (me) keepProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
+    const sending = me && keepProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
     const showing = page.current;
     const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
@@ -733,7 +733,9 @@ export function Models() {
       .then((outcome) => {
         // Whatever became of the page meanwhile: a request given up as the dialog closed or the page was left may have
         // been queued all the same, and stays kept.
-        if (!stillUnsure(outcome, again)) dropProbe(key);
+        const settled = settles(outcome, again);
+        if (settled === 'key') dropProbe(key);
+        else if (settled === 'sending' && sending) dropProbe(key, sending);
         return gone() ? null : outcome;
       });
   };

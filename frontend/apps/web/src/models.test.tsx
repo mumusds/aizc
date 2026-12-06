@@ -4949,6 +4949,46 @@ test("a test's answer that comes once another account signed in is not kept for 
   assert.equal(keptProbe('u1', 'w1', cloud)?.key, 'k2', 'one kept for an entry: the latest');
   dropProbe('k2');
   assert.equal(keptProbe('u1', 'w1', cloud), null, 'the one before it is not left behind');
+  const other = entry({ name: '云二' });
+  keepProbe({ user: 'u1', workspace: 'w1', entry: cloud.id, version: cloud.version, key: 'a', maxCost: 0.3 });
+  keepProbe({ user: 'u1', workspace: 'w1', entry: other.id, version: other.version, key: 'b', maxCost: 0.7 });
+  keepProbe({ user: 'u1', workspace: 'w1', entry: other.id, version: other.version, key: 'b2', maxCost: 0.8 });
+  dropProbe('b2');
+  assert.deepEqual(
+    [keptProbe('u1', 'w1', cloud)?.key, keptProbe('u1', 'w1', cloud)?.maxCost, keptProbe('u1', 'w1', other)],
+    ['a', 0.3, null],
+    'each entry keeps its own',
+  );
+});
+
+test("a first sending's late 429 does not drop the same request sent again since, still not known", async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered last
+    },
+    keep(sends, () => json(503, {})), // sent again: not known
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.6');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  await act(async () => late(failure(429, 'rate_limited'))); // says only the first was not handled
+  await flush();
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'still kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.6');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
 });
 
 for (const [what, answer] of [
