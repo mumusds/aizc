@@ -870,6 +870,8 @@ def _decided_again(
                 raise outbound.Refused("timed_out") from None
             if entry is None:
                 reason: str | None = "entry_not_found"
+            elif call.role is not None and entry.role != call.role:  # before the rest of the entry (T053 R2-01)
+                reason = "role_changed"
             elif _target(entry) != target:
                 reason = "entry_changed"
             else:

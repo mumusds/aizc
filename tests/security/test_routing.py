@@ -6,8 +6,10 @@ an endpoint nobody could reach.
 """
 
 import socket
+import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 
@@ -19,9 +21,23 @@ from test_ai_policy import add_resource
 from test_ai_settings_api import AI as AI_SETTINGS
 from test_ai_settings_api import NO_ROUTING, add_connector, as_written, put, signed_in
 from test_ai_settings_api import settings as settings_body
-from test_egress import ADAPTER, call, cfg, entry, host, refused, routing, runs, settings, switch_off, url
+from test_egress import (
+    ADAPTER,
+    call,
+    cfg,
+    entry,
+    host,
+    refused,
+    routing,
+    runs,
+    settings,
+    switch_off,
+    url,
+    waiting_on_a_lock,
+)
 from test_outbound import Recorder, allow
 
+from app.ai import outbound
 from app.ai.egress import send
 from app.ai.policy import ResourceNotFound
 from app.ai.routing import Route, route
@@ -40,6 +56,23 @@ def routed(engine: Engine, account: Account, role: Any, *resources: uuid.UUID) -
 
 def none(reason: str) -> Route:
     return Route(None, None, reason)
+
+
+def name_lookups(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], None]]:
+    """Resolves models.test to this host; the steps in the returned list run on every lookup of it, which the egress
+    makes between its two decisions."""
+    during: list[Callable[[], None]] = []
+    real = socket.getaddrinfo
+
+    def lookup(name: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if name != "models.test":
+            return real(name, port, *args, **kwargs)
+        for step in during:
+            step()
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    return during
 
 
 def test_each_call_is_routed_to_the_slot_of_its_content_with_the_switches_first(
@@ -164,18 +197,8 @@ def test_a_slot_cleared_while_the_model_s_name_is_looked_up_sends_nothing(
     page, csrf = signed_in(app, account)
     (stored,) = page.get(AI_SETTINGS).json()["providers"]
     cleared = settings_body([as_written(stored)], routing=NO_ROUTING, enabled=True)
-    during: list[Callable[[], None]] = []
+    during = name_lookups(monkeypatch)
     saved: list[int] = []
-    real = socket.getaddrinfo
-
-    def lookup(name: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
-        if name != "models.test":
-            return real(name, port, *args, **kwargs)
-        for step in during:
-            step()
-        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", lookup)
     try:
         assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
         during.append(lambda: saved.append(put(page, csrf, cleared).status_code))
@@ -193,41 +216,108 @@ def test_a_slot_cleared_while_the_model_s_name_is_looked_up_sends_nothing(
     ]  # fmt: skip
 
 
+@pytest.mark.parametrize("when", ["before_the_call", "while_its_model_s_name_is_looked_up"])
 def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder],
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:  # fmt: skip
-    """R1-01: a note is routed to the host model in generation_private (positive control: a first call reaches it).
-    Before the next call is sent, the user saves the settings with the slot cleared and the same entry made the
-    instance's embedding model at that address (setAISettings; the entry has only runs, so its identity may change,
-    ADR-036 point 7). The call was made for generation: the egress refuses it (`role_changed`) and the endpoint, which
-    serves both models, gets nothing more. A call carrying content that names no role is not taken at all."""
+    """R1-01, R2-01: a note is routed to the host model in generation_private (positive control: a first call reaches
+    it). Then the user saves the settings with the slot cleared and the same entry made the instance's embedding model
+    at that address (setAISettings; the entry has only runs, so its identity may change, ADR-036 point 7): before the
+    next call, or while its model's name is looked up, between the egress's two decisions. The call was made for
+    generation: the egress refuses it as `role_changed`, at either decision, and the endpoint, which serves both
+    models, gets nothing more. A call carrying content that names no role is not taken at all."""
     account = make_account()
     settings(live_db, account, remote="disabled")
     endpoint = recorders()
-    generator = HostModel(base_url=url(endpoint), provider_type=ADAPTER, role="generation", model_name="g")
-    embedder = HostModel(base_url=url(endpoint), provider_type=ADAPTER, role="embedding", model_name="e")
-    config = cfg(live_config, generator, embedder)
-    to_host = entry(live_db, account, "host", url(endpoint), model="g")
+    base = f"http://models.test:{endpoint.port}/v1"
+    generator = HostModel(base_url=base, provider_type=ADAPTER, role="generation", model_name="g")
+    embedder = HostModel(base_url=base, provider_type=ADAPTER, role="embedding", model_name="e")
+    config = cfg(live_config, generator, embedder, allowed=allow(endpoint))
+    to_host = entry(live_db, account, "host", base, model="g")
     routing(live_db, account, generation_private=to_host)
     note = add_resource(live_db, account, "note")
+    during = name_lookups(monkeypatch)
     assert routed(engine, account, "generation", note) == Route(to_host, "host", None)
     assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
     app = create_app(config)
+    saved: list[int] = []
     try:
         page, csrf = signed_in(app, account)
         (stored,) = page.get(AI_SETTINGS).json()["providers"]
-        changed = as_written(stored, role="embedding", model_name="e")
-        assert put(page, csrf, settings_body([changed], routing=NO_ROUTING, enabled=True)).status_code == 200
+        changed = settings_body([as_written(stored, role="embedding", model_name="e")], routing=NO_ROUTING,
+                                enabled=True)  # fmt: skip
+
+        def save() -> None:
+            saved.append(put(page, csrf, changed).status_code)
+
+        if when == "before_the_call":
+            save()
+        else:
+            during.append(save)
+        assert refused(engine, config, call(account, to_host, note)) == "role_changed"
     finally:
         app.state.engine.dispose()
-    assert refused(engine, config, call(account, to_host, note)) == "role_changed"
-    assert len(endpoint.requests) == 1
+    assert saved == [200] and len(endpoint.requests) == 1
     unnamed = replace(call(account, to_host, note), role=None)
     with pytest.raises(ValueError, match="names the role"):
         send(engine, config, unnamed, timeout=5)
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "role_changed"),
+    ]  # fmt: skip
+
+
+def test_turning_the_instance_switch_off_waits_for_a_host_request_routed_on_it(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-02, ADR-031 points 2 and 3: the public slot holds the host model and the private slot is empty, so an article
+    goes to the host model only while the instance lets content leave. The egress has made its last decision on a call
+    carrying the article and not yet written the request when the instance switch is turned off. The switch waits on
+    the lock the last decision holds until the whole request is written (here after half a second); then the same call
+    is refused (`not_routed`: the article is private now and that slot is empty) and the host model gets nothing
+    more."""
+    account = make_account()
+    settings(live_db, account)
+    local = recorders()
+    config = cfg(live_config, host(local))
+    to_host = entry(live_db, account, "host", url(local))
+    routing(live_db, account, generation_public=to_host, generation_private=None)
+    article = add_resource(live_db, account, "article")
+    waited: list[bool] = []
+    times: dict[str, float] = {}
+    write = outbound._PinnedHTTP.request
+
+    def slow_write(self: Any, *args: Any, **kwargs: Any) -> None:
+        time.sleep(0.5)
+        write(self, *args, **kwargs)
+        times["written"] = time.monotonic()  # the whole request, its body included, is handed to the system
+
+    def switch_off_instance() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE instance_settings SET value = 'false' WHERE key = 'allow_remote_providers'")
+        times["switched"] = time.monotonic()
+
+    monkeypatch.setattr(outbound._PinnedHTTP, "request", slow_write)
+    with ThreadPoolExecutor(1) as pool:
+        switching: list[Any] = []
+
+        def switch_after_the_last_decision(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            if "FROM resources r" in statement and "provider_configs" not in statement and not switching:
+                switching.append(pool.submit(switch_off_instance))  # the last decision's last read
+                waited.append(waiting_on_a_lock(live_db, "UPDATE instance_settings"))
+
+        event.listen(engine, "after_cursor_execute", switch_after_the_last_decision)
+        try:
+            assert send(engine, config, call(account, to_host, article), timeout=5).status == 200
+        finally:
+            event.remove(engine, "after_cursor_execute", switch_after_the_last_decision)
+        switching[0].result(timeout=10)
+    assert waited == [True] and len(local.requests) == 1 and times["switched"] > times["written"]
+    assert refused(engine, config, call(account, to_host, article)) == "not_routed"
+    assert len(local.requests) == 1
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "not_routed"),
     ]  # fmt: skip
 
 
