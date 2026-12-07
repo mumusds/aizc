@@ -256,8 +256,9 @@ T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经�
 
 - #48：描述里记的是 `02095ef`（从 main 的 `5537c79` 切出）上的检查：`verify.py` 六档、`gen_docs.py --check`、`check_contract_adr.py`、`run_gates.py --established`（G0、G1、G2、G3、G6 通过，`gates.json` SHA-256 `8d19b5c547d69183a46cc24815b049f3d32493da72db2716d48ed41452d51bf2`）、授权与检查点。之后分支又合进了 `agent/t037-copy-keys`，最新提交 `332729d` 上的本地检查没有记录。合并时分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。审核与开发中各轮的检查见 `reports/evidence/ADR-036/review.md`。
 - #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
-- #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了全部门禁；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
-- #84 至 #95，以及 T061 的跟进 #96，全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
+- #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了 G0 至 G4 与 G6（CI 不跑 G5：G5 要人签名的计费授权，没有授权时记 NOT_RUN，见 `review-g5.md`）；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
+- #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
+- T061 的跟进 #96 同样检查过（X 为 `2d31fc6`，Y 为 `f7157b5`）。写这份记录时 GitHub Actions 正在故障（githubstatus.com 2026-12-07 的“Disruption with GitHub Actions”），#96 的 CI 没有触发，所以还没有合并。
 
 - ADR-036（合同与最小实现）：#48。
 - 第 1 片：#63。
