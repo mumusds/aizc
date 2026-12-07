@@ -101,7 +101,16 @@ curl -fsS https://你的域名/health/ready
 
 嵌入服务（T053）用 Text Embeddings Inference 的 CPU 镜像（`EMBED_IMAGE`，固定到摘要），服务 Qwen3-Embedding-0.6B，接口与 OpenAI 的 `/v1/embeddings` 兼容，返回 1024 维、已归一化的向量。2026-12-07 用 `cpu-1.9`（摘要记在 `ops/.env.example`）按模板的限制在本机启动过：10001 用户、只读根文件系统、丢弃全部 capabilities、6 GB 内存上限、权重只读挂载、离线。步骤：
 
-1. 把权重放进 embed 挂载的卷的 `Qwen3-Embedding-0.6B/` 目录，并固定到模型仓库的一个版本，放好后核对校验和。2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，其中 `model.safetensors` 的 SHA-256 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`。模板里的 `models` 只是 Compose 的卷名，实际的卷名带项目名前缀（在 `ops` 目录启动时默认是 `ops_models`），所以先建出 embed 容器（不启动），从它的 `/models` 挂载找到卷，再用同一个镜像把权重拷进去（`WEIGHTS` 是下载好的权重目录）。容器以 10001 用户只读挂载这个卷，拷进去的文件要对它可读：
+1. 把权重放进 embed 挂载的卷的 `Qwen3-Embedding-0.6B/` 目录，并固定到模型仓库的一个版本，放好后核对校验和。2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，其中 `model.safetensors` 的 SHA-256 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`。
+
+   `WEIGHTS` 是下载好的权重目录，写绝对路径（`docker run -v` 把不以 `/` 开头的名字当成卷名）。它要自包含：里面都是普通文件，没有符号链接。Hugging Face 缓存里的快照目录，文件是指向同级 `blobs` 的链接，而拷贝的容器只挂载 `WEIGHTS`，看不到链接指向的数据，所以先在宿主机上把快照解析成普通文件，并让 embed 的 10001 用户可读：
+
+   ```bash
+   cp -RL <快照目录> "$WEIGHTS"            # -L：拷链接指向的文件，而不是链接本身
+   test -z "$(find "$WEIGHTS" -type l)" && chmod -R a+rX "$WEIGHTS"   # 没有链接才往下做
+   ```
+
+   模板里的 `models` 只是 Compose 的卷名，实际的卷名带项目名前缀（在 `ops` 目录启动时默认是 `ops_models`），所以先建出 embed 容器（不启动），从它的 `/models` 挂载找到卷，再用同一个镜像的一次性容器把权重拷进去。这些容器也按第 1 节加固（`HARD`）：只有建目录那一步以 root 运行，只给它改属主用的 `CHOWN` 一项 capability；拷贝与校验都以 embed 的 10001 用户运行，校验时只读挂载卷，所以校验通过也说明 embed 读得到。目录先清空再拷，拷的是 `WEIGHTS` 里的内容：中途失败（比如磁盘满了留下半截文件）后原样重试，或换了版本，都不留旧文件，也不会多出一层目录。
 
    ```bash
    cd ops
@@ -110,10 +119,14 @@ curl -fsS https://你的域名/health/ready
    ID=$($C ps -aq embed)
    VOL=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/models"}}{{.Name}}{{end}}{{end}}' "$ID")
    IMAGE=$(docker inspect --format '{{.Config.Image}}' "$ID")
-   docker run --rm --network none --entrypoint sh -v "$VOL:/models" -v "$WEIGHTS:/weights:ro" "$IMAGE" \
-       -c 'cp -R /weights /models/Qwen3-Embedding-0.6B && chmod -R a+rX /models/Qwen3-Embedding-0.6B'
-   docker run --rm --network none --entrypoint sha256sum -v "$VOL:/models:ro" "$IMAGE" \
-       /models/Qwen3-Embedding-0.6B/model.safetensors
+   HARD="--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 1g --pids-limit 64"
+   D=/models/Qwen3-Embedding-0.6B
+   docker run $HARD --user 0:0 --cap-add CHOWN --entrypoint sh -v "$VOL:/models" "$IMAGE" \
+       -c "mkdir -p $D && chown -R 10001:10001 $D"
+   docker run $HARD --user 10001:10001 --entrypoint sh -v "$VOL:/models" -v "$WEIGHTS:/weights:ro" "$IMAGE" \
+       -c "find $D -mindepth 1 -delete && cp -R /weights/. $D/"
+   echo "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd  $D/model.safetensors" |
+       docker run $HARD -i --user 10001:10001 --entrypoint sha256sum -v "$VOL:/models:ro" "$IMAGE" -c -
    ```
 2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
 3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。

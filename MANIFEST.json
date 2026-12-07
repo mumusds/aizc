@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-07T21:04:37Z",
+  "created_at": "2026-12-07T21:30:31Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14657087,
+  "total_bytes": 14658442,
   "files": [
     {
       "path": ".gitignore",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 17453,
-      "sha256": "c60fcb696ad7fc9fb435567ff60f1fe10a3160361ad76fa1112fadab96ca1bd3"
+      "bytes": 18808,
+      "sha256": "b246863e9fc2db212cb104da7079de7bb46aa896bd8fa562238d495675f693ff"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",

@@ -107,12 +107,17 @@ def docker(*args: str) -> Any:
 
 def isolation() -> dict[str, Any]:
     """The container's health, the ports it publishes, and its networks: its address on each, and whether the network
-    is internal (no way out)."""
+    is internal (no way out). Published: the bindings it was given, whether it was to publish every port its image
+    exposes, and the host ports bound now (Docker's own choice among them, for a binding that names none)."""
     (box,) = docker("inspect", CONTAINER)
     networks = box["NetworkSettings"]["Networks"]
     return {
         "health": box["State"]["Health"]["Status"],
-        "published": box["HostConfig"]["PortBindings"] or {},
+        "published": {
+            "given": box["HostConfig"]["PortBindings"] or {},
+            "all": box["HostConfig"]["PublishAllPorts"],
+            "bound": {port: hosts for port, hosts in (box["NetworkSettings"]["Ports"] or {}).items() if hosts},
+        },
         "networks": {
             name: {"address": network["IPAddress"], "internal": docker("network", "inspect", name)[0]["Internal"]}
             for name, network in networks.items()
@@ -191,7 +196,8 @@ def test_the_local_embedding_service_answers_through_routing_and_the_egress(
 ) -> None:
     box = isolation()  # before anything is sent to the address (R3-01): the container given, isolated, at it
     host = urllib.parse.urlsplit(EMBED).hostname
-    assert box["health"] == "healthy" and box["published"] == {} and box["networks"]
+    assert box["health"] == "healthy" and box["networks"]
+    assert box["published"] == {"given": {}, "all": False, "bound": {}}
     assert all(network["internal"] for network in box["networks"].values())
     assert host in {network["address"] for network in box["networks"].values()}
     health, _ = fetch("/health")
