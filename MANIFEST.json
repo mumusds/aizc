@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-07T20:05:03Z",
+  "created_at": "2026-12-07T20:21:49Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14654476,
+  "total_bytes": 14655544,
   "files": [
     {
       "path": ".gitignore",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 14936,
-      "sha256": "bf81a6ac8220e566a4def981c8752db0d0c3bea1f0d0dec5848a6b806aaae529"
+      "bytes": 15910,
+      "sha256": "9f89fd661ac2ff17adc3732eb039f0d9d9d87990eec4020c6134c2239ef8d5e1"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",
@@ -924,8 +924,8 @@
     },
     {
       "path": "ops/README.md",
-      "bytes": 2182,
-      "sha256": "6de56c1ec391df7b47fc12a5be0de785c2ee96012a6eb98cbb592af55b6bea8d"
+      "bytes": 2276,
+      "sha256": "4f85339b7f1bebcd931ae35c6a4d6083c70c7d15165d667915a58b14303a4cf0"
     },
     {
       "path": "ops/compose.infra.yaml",

@@ -105,21 +105,25 @@ curl -fsS https://你的域名/health/ready
 2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
 3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。
 4. api 与 worker 只在启动时读一次 `app_config.json`，所以首次启动时先起 embed、再写配置、最后起 api 与 worker：第 5 节启动 db、执行迁移与授权之后，先 `docker compose -f compose.production.template.yaml --env-file .env up -d embed`，这一步同时建好 models 网络；用 `docker network inspect` 查出它的网段（Compose 的网络名带项目名前缀，如 `ops_models`）。然后在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`；把这个网段加进 `host_networks`。最后再执行第 5 节的 `up -d`。已经在运行的实例改了 `app_config.json`（加模型、换网段，或者网络重建后网段变了）以后，要重建 api 与 worker，它们才会读到：`docker compose -f compose.production.template.yaml --env-file .env up -d --force-recreate api worker`。
-5. 在设置页添加这个本机模型并测试连接。设置页只管两个生成槽位（ADR-042），嵌入槽位要经接口 `setAISettings` 设置：在设置页的访问令牌里新建一个带 `settings:admin` 的令牌，读出设置，把 `routing.embedding` 设为这个条目的 id，连同其余设置与全部条目原样写回，`If-Match` 写读到的 `revision`；写完读回核对，再撤销令牌。
+5. 在设置页添加这个本机模型并测试连接。设置页只管两个生成槽位（ADR-042），嵌入槽位要经接口 `setAISettings` 设置：在设置页的访问令牌里新建一个带 `settings:admin` 的令牌，读出设置，按完整身份选出这个条目（本机、嵌入、`local_tei`、地址 `http://embed:8080/v1`、模型名都相符，启用、没撤下、刚才测试通过），恰好一条才往下做；把 `routing.embedding` 设为它的 id，连同其余设置与全部条目原样写回，`If-Match` 写读到的 `revision`；写完读回，核对 `routing.embedding` 就是选出的 id，再撤销令牌。同名的模型可以有别的地址（比如换过地址后撤下的旧条目），只按模型名选会选错。
 
    ```bash
    API=https://你的域名/api/v1/settings/ai
    curl -fsS -H "Authorization: Bearer $TOKEN" "$API" > ai.json
-   jq '{enabled, remote_content_policy, daily_budget, embedding_dimension, output_locale,
-        routing: (.routing + {embedding: ([.providers[] | select(.location == "host" and .role == "embedding"
-                                                                  and .model_name == "qwen3-embedding-0.6b")][0].id)}),
+   ID=$(jq -er '[.providers[] | select(.location == "host" and .role == "embedding" and .provider_type == "local_tei"
+                                       and .base_url == "http://embed:8080/v1" and .model_name == "qwen3-embedding-0.6b"
+                                       and .enabled and (.retired | not) and .healthy == true)]
+                | if length == 1 then .[0].id else error("匹配的条目有 \(length) 条，要恰好一条") end' ai.json) &&
+   jq --arg id "$ID" '{enabled, remote_content_policy, daily_budget, embedding_dimension, output_locale,
+        routing: (.routing + {embedding: $id}),
         providers: [.providers[] | {id, name, location, role, provider_type, base_url, model_name, connector_id,
-                                    enabled, input_price, output_price}]}' ai.json > ai-write.json
-   curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-        -H "If-Match: \"$(jq -r .revision ai.json)\"" --data @ai-write.json "$API" | jq .routing
+                                    enabled, input_price, output_price}]}' ai.json > ai-write.json &&
+   curl -fsS -o /dev/null -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+        -H "If-Match: \"$(jq -r .revision ai.json)\"" --data @ai-write.json "$API" &&
+   curl -fsS -H "Authorization: Bearer $TOKEN" "$API" | jq -e --arg id "$ID" '.routing.embedding == $id'
    ```
 
-   得到 412 说明这期间设置被别处改过：重新读出再写。`tests/manual/check_local_embedding.py` 按这几步核对过（2026-12-07）。
+   最后一行输出 `true` 才算设好。第一个 jq 报错说明没有或不止一条相符的条目：先在设置页看清再做。PUT 得到 412 说明这期间设置被别处改过：从头重新读出再写。`tests/manual/check_local_embedding.py` 按这几步核对过（2026-12-07，在与模板一样的 internal 网络上，用的就是这里的三个 jq 程序）。
 
 ## 7. 内网模型连接器
 

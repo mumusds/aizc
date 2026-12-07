@@ -7,7 +7,7 @@
 | `Caddyfile` | 反向代理与自动 HTTPS |
 | `.env.example` | 环境变量示例 |
 
-这些是待实现产品的拓扑合同，不是成品安装器。它们通过了静态检查（`validation/test_contracts.py`：只有 caddy 对外、全部容器非 root 与只读、api 与 worker 不在能出网的网络上）。2026-11-29 在本机用真实容器启动过 caddy 与 db，并用替身服务按 api 的配置验证了转发、内容安全策略、上传上限与 api 不能出网（ADR-012）；**整套拓扑没有完整启动过**。`techvault serve`、`techvault worker`、`techvault migrate` 以及 ocr、egress 两个镜像都要在开发中实现；embed 用现成的 Text Embeddings Inference 镜像（T053，2026-12-07 按模板的限制单独启动过，见 `docs/21_DEPLOYMENT.md` 第 6 节）。
+这些是待实现产品的拓扑合同，不是成品安装器。它们通过了静态检查（`validation/test_contracts.py`：只有 caddy 对外、全部容器非 root 与只读、api 与 worker 不在能出网的网络上）。2026-11-29 在本机用真实容器启动过 caddy 与 db，并用替身服务按 api 的配置验证了转发、内容安全策略、上传上限与 api 不能出网（ADR-012）；**整套拓扑没有完整启动过**。`techvault serve`、`techvault worker`、`techvault migrate` 三个命令已有（`backend/app/cli.py`），但还没有打成镜像、在这套拓扑里启动过；ocr、egress 两个镜像要在开发中实现；embed 用现成的 Text Embeddings Inference 镜像（T053，2026-12-07 按模板的限制单独启动过，见 `docs/21_DEPLOYMENT.md` 第 6 节）。
 
 要点：
 
