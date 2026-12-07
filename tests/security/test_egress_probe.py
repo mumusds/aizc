@@ -841,15 +841,20 @@ RUN = """INSERT INTO ai_runs(id, workspace_id, job_id, purpose, input_hash, prom
          VALUES (%(id)s, %(ws)s, %(job)s, 'probe', repeat('0', 64), 'p1', 'm', %(state)s, %(result)s,
                  %(at)s::timestamptz - make_interval(mins => %(age)s))"""
 # The job's runs, in the order they are made: each one's id, how it ended, when it was checked, and how many minutes
-# before the test's time it was made. The ok run made last has the smallest id and was checked first; of the two made
-# at the same earlier time (the larger id first), the one with the smaller id was checked later. That one decided the
-# job: the first by when it was made, then by id; not the first by id alone, nor by when it was checked.
+# before the test's time it was made. The ok run made last has the smallest id and was checked first; the two made at
+# the same earlier time (the larger id first) are checked one way round, then the other (CHECKED). The one of those
+# with the smaller id decided the job: the first by when it was made, then by id; not the first by id alone, nor by
+# when it was checked, earliest or latest.
 LAST, DECIDING, LARGER = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=2**128 - 1)
 JOB_RUNS = (
     (uuid.UUID(int=3), "failed", {"probe_outcome": "none"}, 3),
     (LAST, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 1),
     (LARGER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:01:00Z"}, 2),
     (DECIDING, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:02:00Z"}, 2),
+)
+CHECKED = (
+    {DECIDING: "2026-12-01T00:02:00Z", LARGER: "2026-12-01T00:01:00Z"},
+    {DECIDING: "2026-12-01T00:01:00Z", LARGER: "2026-12-01T00:02:00Z"},
 )
 # A workspace's long history, all of it older than the probe's job: 1,000 runs of no job, and 100 other probe jobs of
 # 10 runs each, every one of them decided ok.
@@ -936,10 +941,18 @@ def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabas
                     su.execute("ANALYZE ai_runs")
             for name, (statement, params) in JOB_READS.items():
                 found[name, history] = by_the_job_s_index(planned(engine, ws, job, statement, params, seqscan=history))
-            with engine.begin() as conn:
-                conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
-                decided = conn.execute(text(probe.DECIDED), {"ws": ws, "job": job, "outcome": "ok"}).one()
-            assert (decided.id, decided.checked_at) == (DECIDING, "2026-12-01T00:02:00Z")
+            for checked in CHECKED:
+                with own_db.admin() as su:
+                    for run, when in checked.items():
+                        su.execute(
+                            "UPDATE ai_runs SET result = jsonb_set(result, '{checked_at}', to_jsonb(%s::text))"
+                            " WHERE id = %s",
+                            (when, run),
+                        )
+                with engine.begin() as conn:
+                    conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
+                    decided = conn.execute(text(probe.DECIDED), {"ws": ws, "job": job, "outcome": "ok"}).one()
+                assert (decided.id, decided.checked_at) == (DECIDING, checked[DECIDING])
     finally:
         engine.dispose()
     assert found == {key: None for key in found}
