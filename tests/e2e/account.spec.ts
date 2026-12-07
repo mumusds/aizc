@@ -78,8 +78,14 @@ test('the interface language is the user’s, kept by the server, and Escape lea
 }) => {
   await signIn(page, account('language').password, 'language');
   await openAccount(page);
+  // The switch shows the language at once and saves it in the background (setPreferences): reload only once the
+  // server has answered the save, or the reload cancels it and the server still has the old language.
+  const saved = page.waitForResponse(
+    (response) => response.url().endsWith('/api/v1/settings/preferences') && response.request().method() === 'PUT',
+  );
   await page.locator('.language-switcher button[lang="en"]').click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(en('nav.settings'));
+  expect((await saved).status()).toBe(200);
   await page.reload();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(en('nav.settings'));
   await page.getByRole('button', { name: en('settings.account.change_password') }).click();
