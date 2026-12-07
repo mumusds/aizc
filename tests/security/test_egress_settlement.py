@@ -155,7 +155,10 @@ def test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake(
         su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (entry,))
     # a resource of another workspace: refused as the fake's all the same, and the run does not name that resource
     elsewhere = add_resource(live_db, make_account(), "article")
-    assert blocked(engine, live_config, replace(made(account, entry), resource_ids=(elsewhere,))) == "fake_unavailable"
+    assert (
+        blocked(engine, live_config, replace(made(account, entry), resource_ids=(elsewhere,), role="generation"))
+        == "fake_unavailable"
+    )
     with live_db.admin() as su:
         named = su.execute(
             "SELECT resource_id FROM ai_runs WHERE workspace_id = %s ORDER BY created_at DESC, id DESC LIMIT 1",

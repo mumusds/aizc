@@ -22,6 +22,7 @@ from app.ai.policy import (
     effective_policies,
     instance_allows_remote,
     refusal,
+    slot,
 )
 from app.config import AppConfig
 from app.db import create_db_engine, set_context
@@ -295,3 +296,37 @@ def test_the_global_switches_come_before_the_resource_setting() -> None:
     assert decide([DISABLED], "remote", mode="disabled") == "workspace_remote_disabled"
     assert decide([SECRET], "remote", mode="disabled") == "workspace_remote_disabled"
     assert decide([DISABLED], "remote") == "policy_disabled"
+
+
+@pytest.mark.parametrize(
+    ("contents", "switches", "expected"),
+    [
+        ([EXPLICIT, INHERITED], {}, "generation_public"),
+        ([], {}, "generation_public"),
+        ([EXPLICIT], {"mode": "explicit_per_resource"}, "generation_public"),
+        ([EXPLICIT, INHERITED], {"mode": "explicit_per_resource"}, "generation_private"),  # a default is not consent
+        ([EXPLICIT], {"mode": "disabled"}, "generation_private"),
+        ([EXPLICIT], {"instance": False}, "generation_private"),
+        ([], {"instance": False}, "generation_private"),
+        ([EXPLICIT, LOCAL], {}, "generation_private"),
+        ([EXPLICIT_LOCAL], {}, "generation_private"),
+        ([EXPLICIT, DISABLED], {}, None),
+        ([LOCAL, SECRET], {"mode": "disabled", "instance": False}, None),
+    ],
+)
+def test_the_routing_slot_is_the_effective_policy_with_the_switches_first(
+    contents: list[Effective], switches: dict[str, Any], expected: str | None
+) -> None:
+    """docs/12 sections 3 and 4 (T053): generation_public takes content that may go to a remote model now; content a
+    switch keeps here, or remote_allowed only by a default under explicit_per_resource, counts as local_only and
+    belongs to generation_private; disabled content has no slot. Whatever the content's order (R6-01)."""
+    for ordered in (contents, contents[::-1]):
+        got = slot(
+            ordered, remote_content_policy=switches.get("mode", "public_only"),
+            remote_providers_allowed=switches.get("instance", True),
+        )  # fmt: skip
+        assert got == expected
+        if expected == "generation_public":
+            assert decide(ordered, "remote", **switches) is None
+        elif expected == "generation_private":
+            assert decide(ordered, "remote", **switches) is not None and decide(ordered, "host", **switches) is None
