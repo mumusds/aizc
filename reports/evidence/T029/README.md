@@ -232,7 +232,12 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - 日志：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0.out`。
 - `gates.json`：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0-runtime/20261207T175845-gates/gates.json`，SHA-256 `6169553df7ac7d554de2ab9e3b429107758d6356f959d1f77aac9df09a729de4`。
 
-之后的每个 PR 合并前，都在各自的最新提交上再跑一次，结果写在各 PR 的描述里。T061 的跟进只改 `tests/e2e/account.spec.ts` 的一个用例；它的分支合进 5e-2 之后（`2d31fc6`）也跑过全套检查，G4 181 个用例通过。`13f52c0` 的状态文件与任务表还是 T029 进行中；这份收尾改了它们，合进了 T061 的跟进与最新的 main，开 PR 前在最新提交上跑全套检查，结果写在收尾 PR 的描述里。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
+之后的每个 PR 合并前都再跑一次，见下面“合并”一节。T061 的跟进只改 `tests/e2e/account.spec.ts` 的一个用例；它的分支合进 5e-2 之后（`2d31fc6`）也跑过全套检查，G0 至 G4、G6 全部通过，G4 181 个用例：
+
+- 日志：`reports/runtime/merge-2026-12-07/flaky-2d31fc6.out`。
+- `gates.json`：`reports/runtime/merge-2026-12-07/flaky-2d31fc6-runtime/20261207T182401-gates/gates.json`，SHA-256 `e42e116896f3c0c680558b0f020980b076f286b2f02882c161c0c8725f8d6cfa`。
+
+`13f52c0` 的状态文件记 T029 为 in_progress，任务表记为 planned；这份收尾把两处都改为完成，合进了 T061 的跟进与最新的 main，开 PR 前在最新提交上跑全套检查，结果写在收尾 PR 的描述里。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
 
 | 验收 | 用例 |
 |---|---|
@@ -247,7 +252,12 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 
 ## 合并
 
-T029 的 PR 都经 merge-pr 合并进 main：每个 PR 先合并当时的 main，在最新提交上跑全套检查，CI 通过后合并。合同与护栏 PR 由人合并，或经人授权由代理合并。
+T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经人授权由代理合并。各 PR 合并前的检查不完全一样，结果都写在各 PR 的描述里：
+
+- #48 合并时，分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。
+- #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
+- #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了全部门禁；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
+- #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
 
 - ADR-036（合同与最小实现）：#48。
 - 第 1 片：#63。
