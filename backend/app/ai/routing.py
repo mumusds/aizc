@@ -1,7 +1,8 @@
 """Routing (docs/12 section 4; decisions D14 to D16): which model entry a call carrying a workspace's content goes to.
 
-`route` reads the workspace's AI settings (its generation switch and the four routing slots), the instance switch and
-the effective policies of the resources whose content the call carries, then the entry in the slot:
+`route` reads, in one statement, the workspace's AI settings (its generation switch and the four routing slots), the
+instance switch, the effective policies of the resources whose content the call carries and the slots' entries; then
+it takes the entry in the call's slot:
 
 - generation: the slot of the content's effective policy with the global switches applied first (`policy.slot`):
   generation_public for content that may go to a remote model now, generation_private for the rest; disabled content
@@ -37,11 +38,14 @@ READ_SETTINGS = f"""
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
-            FROM ({policy.READ_POLICIES}) r) AS resources
+            FROM ({policy.READ_POLICIES}) r) AS resources,
+           -- the slots' entries, in the same statement: a route never pairs a slot with an entry as it was at
+           -- another moment (T053 R1-03)
+           (SELECT json_object_agg(e.id, json_build_array(e.location, e.role, e.enabled)) FROM provider_configs e
+            WHERE e.workspace_id = w.id AND e.id IN (s.routing_generation_public, s.routing_generation_private,
+                                                     s.routing_embedding, s.routing_rerank)) AS entries
     FROM workspaces w LEFT JOIN ai_settings s ON s.workspace_id = w.id
     WHERE w.id = :ws"""  # noqa: S608
-READ_ENTRY = """
-    SELECT e.location, e.role, e.enabled FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id"""
 
 
 @dataclass(frozen=True)
@@ -74,15 +78,13 @@ def route(conn: Connection, ws: UUID, role: Role, resource_ids: Sequence[UUID]) 
         entry_id = getattr(settings, f"routing_{role}")
     if entry_id is None:
         return _none("no_model")
-    entry = conn.execute(text(READ_ENTRY), {"ws": ws, "id": entry_id}).one_or_none()
-    if entry is None:  # deleted since the settings were read
-        return _none("no_model")
+    location, entry_role, enabled = (settings.entries or {})[str(entry_id)]  # a slot's entry exists (foreign key)
     refusal = policy.refusal(
-        contents, location=entry.location, role=entry.role, remote_content_policy=settings.remote_content_policy,
-        remote_providers_allowed=allow_remote, workspace_enabled=settings.enabled, entry_enabled=entry.enabled,
+        contents, location=location, role=entry_role, remote_content_policy=settings.remote_content_policy,
+        remote_providers_allowed=allow_remote, workspace_enabled=settings.enabled, entry_enabled=enabled,
     )  # fmt: skip
     if refusal is not None:
         return _none(refusal)
-    if entry.role != role:  # written around the API: setAISettings puts only an entry of the slot's role in it
+    if entry_role != role:  # written around the API: setAISettings puts only an entry of the slot's role in it
         return _none("role_mismatch")
-    return Route(entry_id, entry.location, None)
+    return Route(entry_id, location, None)

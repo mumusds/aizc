@@ -8,12 +8,13 @@ an endpoint nobody could reach.
 import socket
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
 import test_egress
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from test_ai_policy import add_resource
 from test_ai_settings_api import AI as AI_SETTINGS
 from test_ai_settings_api import NO_ROUTING, add_connector, as_written, put, signed_in
@@ -190,3 +191,73 @@ def test_a_slot_cleared_while_the_model_s_name_is_looked_up_sends_nothing(
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
         ("succeeded", None), ("failed", "not_routed"),
     ]  # fmt: skip
+
+
+def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder],
+) -> None:  # fmt: skip
+    """R1-01: a note is routed to the host model in generation_private (positive control: a first call reaches it).
+    Before the next call is sent, the user saves the settings with the slot cleared and the same entry made the
+    instance's embedding model at that address (setAISettings; the entry has only runs, so its identity may change,
+    ADR-036 point 7). The call was made for generation: the egress refuses it (`role_changed`) and the endpoint, which
+    serves both models, gets nothing more. A call carrying content that names no role is not taken at all."""
+    account = make_account()
+    settings(live_db, account, remote="disabled")
+    endpoint = recorders()
+    generator = HostModel(base_url=url(endpoint), provider_type=ADAPTER, role="generation", model_name="g")
+    embedder = HostModel(base_url=url(endpoint), provider_type=ADAPTER, role="embedding", model_name="e")
+    config = cfg(live_config, generator, embedder)
+    to_host = entry(live_db, account, "host", url(endpoint), model="g")
+    routing(live_db, account, generation_private=to_host)
+    note = add_resource(live_db, account, "note")
+    assert routed(engine, account, "generation", note) == Route(to_host, "host", None)
+    assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
+    app = create_app(config)
+    try:
+        page, csrf = signed_in(app, account)
+        (stored,) = page.get(AI_SETTINGS).json()["providers"]
+        changed = as_written(stored, role="embedding", model_name="e")
+        assert put(page, csrf, settings_body([changed], routing=NO_ROUTING, enabled=True)).status_code == 200
+    finally:
+        app.state.engine.dispose()
+    assert refused(engine, config, call(account, to_host, note)) == "role_changed"
+    assert len(endpoint.requests) == 1
+    unnamed = replace(call(account, to_host, note), role=None)
+    with pytest.raises(ValueError, match="names the role"):
+        send(engine, config, unnamed, timeout=5)
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "role_changed"),
+    ]  # fmt: skip
+
+
+def test_a_route_reads_its_slot_and_the_slot_s_entry_as_of_one_moment(
+    engine: Engine, live_db: LiveDatabase, make_account: Callable[..., Account],
+) -> None:  # fmt: skip
+    """R1-03: the rerank slot points to A, switched off. Right after the route's statement runs, one save points the
+    slot to B and switches A on, and commits. The route answers as of before the save (A, switched off), never A as
+    switched on later; routed again, it takes B."""
+    account = make_account()
+    settings(live_db, account)
+    a = entry(live_db, account, "host", "http://127.0.0.1:9/v1", role="rerank", model="a")
+    b = entry(live_db, account, "host", "http://127.0.0.1:9/v1", role="rerank", model="b")
+    switch_off(live_db, a)
+    routing(live_db, account, rerank=a)
+    note = add_resource(live_db, account, "note")
+    saved: list[bool] = []
+
+    def save_after_the_route_s_read(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "routing_rerank" in statement and not saved:
+            with live_db.admin() as su:
+                su.execute("UPDATE ai_settings SET routing_rerank = %s WHERE workspace_id = %s",
+                           (b, account.workspace_id))  # fmt: skip
+                su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (a,))
+            saved.append(True)
+
+    event.listen(engine, "after_cursor_execute", save_after_the_route_s_read)
+    try:
+        assert routed(engine, account, "rerank", note) == none("entry_disabled")
+    finally:
+        event.remove(engine, "after_cursor_execute", save_after_the_route_s_read)
+    assert saved == [True]
+    assert routed(engine, account, "rerank", note) == Route(b, "host", None)

@@ -309,6 +309,9 @@ class Call:
     prompt_version: str
     payload: Mapping[str, Any]  # the request body for the entry's role; its `model` is the entry's model name
     probe: Probe | None = None  # the probe job this call is an attempt of, if any
+    # The role the call was made for (routing chose its entry for it); a call carrying content must name it, and the
+    # entry must still have it at both decisions, else `role_changed` (T053 R1-01).
+    role: str | None = None
 
 
 class ProbeSettled(Blocked):
@@ -419,7 +422,12 @@ def _verdict(
     4; ADR-031 point 1, the part left to T053): the entry in the slot of its effective policy, the switches applied
     (`policy.slot`), else `not_routed`. So a slot cleared or pointed elsewhere, a switch turned off, or a resource
     tightened before the decision sends nothing to the entry routing chose before. A call with no content (a probe's
-    synthetic text) is not routed."""
+    synthetic text) is not routed. The instance switch counts as off when it has no row (ADR-031 point 2: a row not
+    locked counts as off): content that may go out then belongs to generation_private, the stricter slot. A first
+    INSERT of the switch has no row to wait for, so a request already decided that way is still written to the private
+    slot's entry, never out (T053 R1-02, a stated limit)."""
+    if call.role is not None and entry.role != call.role:  # the entry was given another role since it was routed
+        return "role_changed"
     try:
         contents = policy.effective_from_rows(resources, set(call.resource_ids))
     except policy.ResourceNotFound:
@@ -1094,6 +1102,8 @@ def send(
         raise Blocked("bad_payload") from None
     if tuple(call.resource_ids) != resource_ids:
         raise Blocked("call_changed")
+    if resource_ids and call.role is None:
+        raise ValueError("a call carrying content names the role it was routed for")
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target

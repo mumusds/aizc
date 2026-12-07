@@ -147,7 +147,8 @@ def call(
     account: Account, entry_id: uuid.UUID, *resources: uuid.UUID, text: str = "synthetic text", **body: Any
 ) -> Call:
     payload = {"messages": [{"role": "user", "content": text}], "max_tokens": 16, **body}  # ADR-036 point 3
-    return Call(account.workspace_id, account.user_id, entry_id, resources, "summarize", "p1", payload)
+    role = "generation" if resources else None  # a call carrying content names the role it was routed for (T053)
+    return Call(account.workspace_id, account.user_id, entry_id, resources, "summarize", "p1", payload, role=role)
 
 
 def refused(engine: Engine, config: AppConfig, made: Call) -> str:
