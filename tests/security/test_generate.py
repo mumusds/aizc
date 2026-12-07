@@ -22,7 +22,20 @@ import test_egress
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, event
 from test_ai_settings_api import add_connector
-from test_egress import ADAPTER, cfg, entry, host, received, refused, routing, runs, sent, settings, url
+from test_egress import (
+    ADAPTER,
+    cfg,
+    entry,
+    host,
+    received,
+    refused,
+    routing,
+    runs,
+    sent,
+    settings,
+    url,
+    waiting_on_a_lock,
+)
 from test_outbound import Recorder, allow
 from test_routing import name_lookups
 
@@ -438,16 +451,16 @@ def test_an_attempt_that_lost_its_job_sends_nothing(
     assert lost_once == ([True] if when == "routed" else [])
 
 
-@pytest.mark.parametrize(("when", "reason"), [("routed", "not_a_direct_target"), ("looked_up", "entry_changed")])
+@pytest.mark.parametrize("when", ["routed", "looked_up"])
 def test_an_entry_made_a_connector_s_after_it_was_routed_has_the_job_wait(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch, when: str, reason: str,
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:  # fmt: skip
     """R1-05: the private slot holds a host model, which a first note's job reaches (positive control). A second note's
     job is routed to it; then, keeping its id, the entry is made a connector's (as setAISettings may): right after the
-    route, or while the host model's name is looked up. The egress refuses the call (the entry is no longer one it
-    sends to directly, or no longer the one decided on); the job routes again and waits for the connector. The host
-    model gets nothing more."""
+    route, or while the host model's name is looked up. The egress refuses the call (`entry_changed`: the entry is no
+    longer where it was routed, R3-01, or no longer the one decided on); the job routes again and waits for the
+    connector. The host model gets nothing more."""
     account = make_account()
     settings(live_db, account)
     local = recorders()
@@ -487,7 +500,7 @@ def test_an_entry_made_a_connector_s_after_it_was_routed_has_the_job_wait(
             event.remove(engine, "after_cursor_execute", after_the_route)
     assert made == [True] and received(local) == [sent(control_mark)]
     assert job(live_db, queued) == ("blocked", "waiting_connector")
-    assert outcomes(live_db, account) == [("succeeded", None), ("failed", reason)]
+    assert outcomes(live_db, account) == [("succeeded", None), ("failed", "entry_changed")]
 
 
 def test_the_content_sent_is_the_one_routed(
@@ -679,15 +692,18 @@ def test_a_job_s_lease_that_runs_out_before_the_request_is_written_sends_nothing
     engine: Engine, live_db: LiveDatabase, public_job: PublicJob, monkeypatch: pytest.MonkeyPatch, slow: float,
     sent_out: bool,
 ) -> None:  # fmt: skip
-    """R2-04: while the model's name is looked up, the job's lease is left a second to run, its token kept (as when its
-    renewals stop). Every check of the last decision passes; then giving the headers takes `slow` seconds. Past the
-    lease by then: `lease_lost`, nothing written, the run failed. Within it: sent."""
+    """R2-04, R3-04: while the model's name is looked up, the job's lease is left a second to run, its token kept (as
+    when its renewals stop). Every check of the last decision passes and it hands its headers over; then the adapter's
+    copying them takes `slow` seconds, so only the writer's own look at the lease (`ready()`) is left. Past the lease
+    by then: `lease_lost`, nothing written, the run failed. Within it: sent."""
     it = public_job
-    credentials = egress._credentials
+    copied, seen = outbound._copied, []
 
-    def given(*args: Any) -> Any:
-        time.sleep(slow)
-        return credentials(*args)
+    def copy(given: Any) -> Any:
+        seen.append(given)
+        if len(seen) == 2:  # the headers the last decision gave (the caller's are copied first)
+            time.sleep(slow)
+        return copied(given)
 
     def a_second_left() -> None:
         with live_db.admin() as su:
@@ -695,12 +711,130 @@ def test_a_job_s_lease_that_runs_out_before_the_request_is_written_sends_nothing
                        (it.job.id,))  # fmt: skip
 
     it.during.append(a_second_left)
-    monkeypatch.setattr(egress, "_credentials", given)
+    monkeypatch.setattr(outbound, "_copied", copy)
     if sent_out:
         assert egress.send(engine, it.config, it.call, timeout=5).status == 200
         assert received(it.remote) == [sent(it.control), sent(it.mark)]
         assert outcomes(live_db, it.account) == [("succeeded", None)] * 2
     else:
-        assert refused(engine, it.config, it.call) == "lease_lost"
+        assert refused(engine, it.config, it.call) == "lease_lost" and len(seen) == 2
         assert received(it.remote) == [sent(it.control)]
         assert outcomes(live_db, it.account) == [("succeeded", None), ("failed", "lease_lost")]
+
+
+def test_a_job_s_run_is_settled_after_the_job_s_row(
+    engine: Engine, live_db: LiveDatabase, public_job: PublicJob, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R3-02 (ADR-036 point 5: a remote run with a job_id is settled after the settings row and then the job's row,
+    FOR NO KEY UPDATE): another transaction holds the job's row FOR SHARE, as another attempt's last decision does,
+    when the answered run is to be settled. The settlement waits for it, the run still running; let go, the run is
+    settled succeeded."""
+    it = public_job
+    held: list[psycopg.Connection[Any]] = []
+    finish = egress._finish
+
+    def holding_first(*args: Any, **kwargs: Any) -> Any:
+        if not held:
+            holder = psycopg.connect(live_db.admin_url)
+            holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE", (it.job.id,))
+            held.append(holder)
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(egress, "_finish", holding_first)
+    status: list[int] = []
+    sender = threading.Thread(target=lambda: status.append(egress.send(engine, it.config, it.call, timeout=5).status))
+    sender.start()
+    try:
+        assert waiting_on_a_lock(live_db, "FROM jobs WHERE workspace_id")
+        assert received(it.remote) == [sent(it.control), sent(it.mark)]  # answered; its settlement waits
+        assert outcomes(live_db, it.account) == [("succeeded", None), ("running", None)]
+    finally:
+        for holder in held:
+            holder.close()
+    sender.join(10)
+    assert status == [200] and outcomes(live_db, it.account) == [("succeeded", None)] * 2
+
+
+@pytest.mark.parametrize(("change", "reason"), [("price", "price_changed"), ("day", "day_changed")])
+def test_a_generation_stopped_by_a_new_price_or_a_new_day_is_tried_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, change: str,
+    reason: str,
+) -> None:  # fmt: skip
+    """R3-03 (ADR-036 point 5: an ordinary remote call stopped by price_changed is tried again at the new price;
+    day_changed, reserved anew in the new day): a public article's job reaches the remote model's lookup; meanwhile
+    the entry's prices change, or the run's day passes (the run moved to the day before). The last decision stops it,
+    settled at 0; step routes again and the request is written once, under a run of its own. The job succeeds."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", models_test(remote))
+    routing(live_db, account, generation_public=to_remote)
+    article, mark = marked(live_db, account, "article")
+    during = name_lookups(monkeypatch)
+    changed: list[str] = []
+
+    def once() -> None:
+        if changed:
+            return
+        with live_db.admin() as su:
+            if change == "price":
+                su.execute("UPDATE provider_configs SET capabilities = capabilities || %s WHERE id = %s",
+                           ('{"prices": {"input": 1, "output": 2}}', to_remote))  # fmt: skip
+            else:
+                su.execute("UPDATE ai_runs SET created_at = created_at - interval '1 day' WHERE workspace_id = %s",
+                           (account.workspace_id,))  # fmt: skip
+        changed.append(change)
+
+    during.append(once)
+    queued = queue(engine, account, article)
+    work(engine, config)
+    assert changed == [change] and received(remote) == [sent(mark)]
+    assert job(live_db, queued) == ("succeeded", None)
+    with live_db.admin() as su:
+        costs = su.execute(
+            "SELECT state, result->>'error', actual_cost FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
+            (account.workspace_id,),
+        ).fetchall()
+    assert [(state, error) for state, error, _ in costs] == [("failed", reason), ("succeeded", None)]
+    assert costs[0][2] == 0
+
+
+def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """R3-01: a local_only article with a private title is routed to the host model in the private slot, and its
+    content read for it. Right then, before the egress decides, the user puts a public title on the article and lets
+    it go out (inherit), and the same entry is made a remote model and put in the public slot (its id kept). The egress
+    finds the entry no longer where it was routed (`entry_changed`): the job routes again and reads the article again,
+    and the remote model gets the public title, never the private one read for the host."""
+    account = make_account()
+    settings(live_db, account)
+    remote, local = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    moved = entry(live_db, account, "host", url(local))
+    routing(live_db, account, generation_private=moved)
+    article, private = marked(live_db, account, "article", "local_only")
+    public = f"PUBLIC-{secrets.token_hex(6)}"
+    made: list[str] = []
+
+    def prompt(contents: Sequence[generate.Content]) -> dict[str, Any]:
+        body = titles(contents)
+        if not made:
+            with live_db.admin() as su:
+                su.execute("UPDATE resources SET title = %s, ai_policy = 'inherit' WHERE id = %s", (public, article))
+                su.execute("UPDATE provider_configs SET location = 'remote', base_url = %s WHERE id = %s",
+                           (url(remote), moved))  # fmt: skip
+                su.execute("UPDATE ai_settings SET routing_generation_private = NULL, routing_generation_public = %s"
+                           " WHERE workspace_id = %s", (moved, account.workspace_id))  # fmt: skip
+            made.append(body["messages"][0]["content"])
+        return body
+
+    queued = queue(engine, account, article)
+    work(engine, config, prompt)
+    assert made == [private]  # the first body was made of the private title, read for the host
+    assert received(remote) == [sent(public)]
+    assert job(live_db, queued) == ("succeeded", None)
+    assert outcomes(live_db, account) == [("failed", "entry_changed"), ("succeeded", None)]

@@ -324,6 +324,9 @@ class Call:
     # entry must still have it at both decisions, else `role_changed` (T053 R1-01).
     role: str | None = None
     lease: Lease | None = None  # the job's attempt the call is made for, if a job makes it (not a probe's)
+    # Where the entry was when routing chose it (Route.location), for a call routing made: the content was read for that
+    # place, so an entry moved elsewhere since (made remote, say) is `entry_changed` at either decision (T053 R3-01).
+    location: str | None = None
 
 
 class ProbeSettled(Blocked):
@@ -454,6 +457,8 @@ def _verdict(
         workspace_enabled=enabled,
         entry_enabled=entry.enabled,
     )
+    if reason is None and call.location is not None and entry.location != call.location:
+        return "entry_changed"  # moved elsewhere since it was routed, to a place its content may go to now (R3-01)
     if reason is None and entry.role == "generation" and contents:
         slot = policy.slot(
             contents.values(), remote_content_policy=remote_content_policy,
@@ -979,8 +984,11 @@ def _finish(
             # call's deadline (ADR-031 point 3), so a call refused at its deadline because the row was held ends once
             # the row is let go.
             conn.execute(text(SETTINGS_FOR_SPENDING), {"ws": call.workspace_id})
-        if call.probe is not None:  # then the job's row, as the last hop of another attempt holds it (ADR-036 point 6)
-            conn.execute(text(PROBE_JOB_FOR_SETTLING), {"ws": call.workspace_id, "job": call.probe.job_id})
+        # then the job's row, a probe's or a job's attempt's (ADR-036 points 5 and 6; T053 R3-02), as the last hop of
+        # another attempt holds it
+        job = call.probe.job_id if call.probe is not None else call.lease.job_id if call.lease is not None else None
+        if job is not None:
+            conn.execute(text(PROBE_JOB_FOR_SETTLING), {"ws": call.workspace_id, "job": job})
         conn.execute(
             text(SETTLE),
             {

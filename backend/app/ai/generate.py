@@ -18,13 +18,16 @@ egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: 
   (connector_requests) comes with the connector protocol (T052), which also takes up the waiting jobs once their
   connector is back. Nothing is sent anywhere else (D16).
 - a host or remote entry: the egress sends it for the job's attempt (`lease`: an attempt that no longer holds its job
-  sends nothing, `lease_lost`), deciding again on what it locks, the slot included. When it refuses because something
-  routing rests on changed in between (`REROUTE`: the slot, a switch, the content's policy, the entry switched off,
-  removed, given another role or made another target, a connector's included), the call is routed again, at most
-  `TRIES` times in all: content tightened, or a switch turned off, before the send goes where its slot says now, or
-  nowhere, never to the entry chosen before; an entry made a connector's waits for it. A resource gone or put in the
-  trash meanwhile ends it as `Skipped`. Any other refusal is raised (egress.Blocked) for the handler to end or retry
-  the job, or to drop it on `lease_lost` (the job is no longer the attempt's).
+  sends nothing, `lease_lost`) and for the place routing found the entry at (`Call.location`: the content was read for
+  it), deciding again on what it locks, the slot included. When it refuses because something routing rests on changed in
+  between (`REROUTE`: the slot, a switch, the content's policy, the entry switched off, removed, given another role,
+  moved elsewhere or made another target, a connector's included), the call is routed again and its content read again,
+  at most `TRIES` times in all: content tightened, or a switch turned off, before the send goes where its slot says now,
+  or nowhere, never to the entry chosen before; an entry made a connector's waits for it; an entry made remote gets the
+  content as it is then, read for it. A request stopped for its attempt only (ADR-036 point 5: a new price, a new day)
+  is tried again the same way, reserved anew. A resource gone or put in the trash meanwhile ends it as `Skipped`. Any
+  other refusal is raised (egress.Blocked) for the handler to end or retry the job, or to drop it on `lease_lost` (the
+  job is no longer the attempt's).
 """
 
 import copy
@@ -43,9 +46,12 @@ from app.db import set_context
 WAITING_CONNECTOR = "waiting_connector"  # docs/34 section 5; the job's error_code while it is blocked
 TRIES = 3
 REROUTE = frozenset({
-    "not_routed", "entry_not_found", "entry_disabled", "entry_changed", "role_changed", "not_a_direct_target",
-    "workspace_ai_disabled", "workspace_remote_disabled", "instance_remote_disabled", "policy_disabled",
-    "policy_forbids_remote",
+    # (not_a_direct_target cannot come: an entry made a connector's since it was routed is entry_changed by then)
+    "not_routed", "entry_not_found", "entry_disabled", "entry_changed", "role_changed", "workspace_ai_disabled",
+    "workspace_remote_disabled", "instance_remote_disabled", "policy_disabled", "policy_forbids_remote",
+    # stopped by the last decision for this attempt only (ADR-036 point 5): tried again at the new price, or reserved
+    # anew in the new day
+    "price_changed", "day_changed",
 })  # fmt: skip
 # The content a prompt may be made of, of the resources the call names and no other; none in the trash.
 READ_CONTENT = f"""
@@ -123,7 +129,7 @@ def step(
             body = dict(copy.deepcopy(request.prompt(contents)))  # the egress's own: nothing kept elsewhere changes it
         call = egress.Call(
             workspace_id, user_id, route.entry_id, ids, request.purpose, request.prompt_version, body,
-            role="generation", lease=lease,
+            role="generation", lease=lease, location=route.location,
         )  # fmt: skip
         try:
             return egress.send(engine, config, call, timeout=timeout, fake=fake)
