@@ -7,7 +7,7 @@
 | 1 | 按内容的路由槽位选条目，出口核对槽位 | `agent/t053-routing` | #97 | `review-1.md` |
 | 2 | 任务里的一次生成，T018 出口测试用正式适配器复验 | `agent/t053-generate` | #99 | `review-2.md` |
 | 3 | 本机嵌入服务（TEI，Qwen3-Embedding-0.6B，1024 维）与健康检查 | `agent/t053-embed` | #100 | `review-3.md` |
-| 4 | 设置页路由表的端到端用例，本文件 | `agent/t053-routing-page` | 本 PR | `review-4.md`（审核通过后补） |
+| 4 | 设置页路由表的端到端用例，本文件 | `agent/t053-routing-page` | 本 PR | `review-4.md` |
 
 ADR-043（生成任务的运行也带 `job_id`，更正 ADR-041 的说法）改护栏，在 `agent/t053-adr-job-id` 单独开 PR，由人合并；它不改合同文件，不影响下面的验收。
 
