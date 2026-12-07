@@ -12,6 +12,7 @@ test.use({ locale: 'zh-CN' });
 const DEBOUNCE_MS = 250;
 const QUIET_MS = 1_000; // well past the debounce: a request that was going to be sent has been by then
 const UNTIMED_MS = 24 * 60 * 60 * 1_000; // how long a test with no timeout (--timeout=0) is taken to run at most
+const ANSWER_MS = 10_000; // how long the real API is given to answer a search, the page's clock stopped meanwhile
 
 /**
  * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every request the
@@ -58,7 +59,11 @@ test('search as you type asks once with the final text and finds by title alone 
   }
   await page.waitForTimeout(QUIET_MS); // real time, for a request already made to reach the test
   expect(searches).toEqual([]); // nothing while it was typed, nor at rest one millisecond short of the debounce
-  const answered = page.waitForResponse((response) => response.url().endsWith('/api/v1/search'));
+  // Waited for within a limit of its own: a debounce longer than this one's still rests with the clock stopped, and
+  // the test fails here even when it has no timeout.
+  const answered = page.waitForResponse((response) => response.url().endsWith('/api/v1/search'), {
+    timeout: ANSWER_MS,
+  });
   await page.clock.runFor(1);
   expect((await answered).status()).toBe(200);
   await page.clock.resume(); // time goes on as it does from here
