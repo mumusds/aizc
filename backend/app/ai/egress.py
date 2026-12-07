@@ -186,7 +186,7 @@ INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_rem
 # ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
 # first, which waits for a request being written (FOR SHARE), while foreign key checks (FOR KEY SHARE) do not.
 WORKSPACE_FOR_SHARE = "SELECT 1 FROM workspaces WHERE id = :ws FOR SHARE"
-POLICIES_FOR_SHARE = policy.READ_POLICIES + " ORDER BY r.id FOR SHARE OF r"
+POLICIES_FOR_SHARE = policy.READ_CALLABLE + " ORDER BY r.id FOR SHARE OF r"  # a resource in the trash: not found
 # What changes the day's spending, or checks it, is ordered by the workspace's settings row (ADR-036 point 5): recording
 # a remote run (its budget checked and its ceiling reserved), taking it before the entry as setAISettings does, and
 # settling one. The last decision holds it FOR SHARE while the request is written, so neither comes in between.
@@ -230,7 +230,7 @@ READ_DECISION = f"""
            (e.secret_ciphertext IS NOT NULL OR e.capabilities->'key_mac' IS NOT NULL) AS keyed,
            e.base_url AS stored_base_url, {fingerprint.stored("e.")},  -- what a probe's version is compared with
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
-            FROM ({policy.READ_POLICIES}) r) AS resources
+            FROM ({policy.READ_CALLABLE}) r) AS resources
     -- :settings false: the settings row was to be locked and there was none, so a row saved since does not count
     FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id AND CAST(:settings AS boolean)
     WHERE e.workspace_id = :ws AND e.id = :id"""  # noqa: S608
@@ -295,6 +295,17 @@ class Probe:
     role: str
 
 
+@dataclass(frozen=True)
+class Lease:
+    """The job's attempt a call is made for (T053 R1-04): the job, held by `lease_token`. The egress sends only while
+    the attempt holds it, as for a probe's attempt (ADR-036 point 6): checked at the first decision (else `lease_lost`
+    and nothing recorded) and at the last, which holds the job's row while the request is written and has the writer
+    start only within the lease (`ready()`). A probe's attempt names its job in `Call.probe` instead."""
+
+    job_id: UUID
+    lease_token: UUID
+
+
 PROBE_GRACE = 60.0  # seconds past its call's time limit that a run still in flight is waited for (ADR-036 point 6)
 PROBE_MOST = Decimal(2)  # more than any probe may be allowed (testAIProvider: at most $1)
 
@@ -312,6 +323,7 @@ class Call:
     # The role the call was made for (routing chose its entry for it); a call carrying content must name it, and the
     # entry must still have it at both decisions, else `role_changed` (T053 R1-01).
     role: str | None = None
+    lease: Lease | None = None  # the job's attempt the call is made for, if a job makes it (not a probe's)
 
 
 class ProbeSettled(Blocked):
@@ -590,6 +602,11 @@ def _decide_and_record(
             _bound(conn, end)
             if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is not True:
                 raise Blocked("lease_lost")  # nothing recorded: the job is not this attempt's
+        elif call.lease is not None:  # the same for a job's attempt, without taking its row (T053 R1-04)
+            job = {"ws": call.workspace_id, "job": call.lease.job_id, "token": call.lease.lease_token}
+            _bound(conn, end)
+            if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is not True:
+                raise Blocked("lease_lost")
         # a definite result decides the job before the entry is looked at: its runs outlive it (ON DELETE SET NULL)
         runs = None if probe is None else _probe_runs(conn, call, probe, end)
         _bound(conn, end)
@@ -631,7 +648,7 @@ def _decide_and_record(
             "ws": call.workspace_id,
             # the one resource of the call, if it has one and it is this workspace's
             "resource": call.resource_ids[0] if len(set(call.resource_ids)) == 1 and not unknown_resource else None,
-            "job": None if probe is None else probe.job_id,
+            "job": probe.job_id if probe is not None else call.lease.job_id if call.lease is not None else None,
             "entry": call.provider_config_id,
             "purpose": call.purpose,
             "hash": _request_hash(body),
@@ -765,7 +782,7 @@ def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
     conn.execute(text(MARK_UNREADABLE), {"ws": call.workspace_id, "id": call.provider_config_id, "seen": seen})
 
 
-def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> float:
+def _lease_held(conn: Connection, call: Call, probe: Probe | Lease, end: float) -> float:
     """The attempt's lease, on the database's time now, in a statement of its own: `lease_lost` when gone. Returns
     when it runs out on this process's clock (time.monotonic()), counted from before the statement was sent, so no
     later than it does on the database's."""
@@ -806,8 +823,12 @@ def _decided_again(
 ) -> tuple[Callable[[float], AbstractContextManager[dict[str, str]]], Callable[[], None]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
     which stay locked while the request is written. It gives the headers to send with: the entry's key, if any. With
-    it comes `ready()`, which the writer calls under those locks right before anything is written: a probe's lease
-    run out by then (on this process's clock, from the decision's last look at it) is `lease_lost` (R4-01, R5-01).
+    it comes `ready()`, which the writer calls under those locks right before anything is written: a probe's lease, or
+    a job's (`Call.lease`), run out by then (on this process's clock, from the decision's last look at it) is
+    `lease_lost` (R4-01, R5-01).
+
+    A job's attempt (`Call.lease`) holds its job's row the same way (FOR SHARE, after the settings row and before the
+    entry) and checks the lease right after it and once more after every other lock (else `lease_lost`; T053 R1-04).
 
     A probe's attempt also holds its job's row (FOR SHARE, after the settings row) and checks, on the database's time
     and the values the lock returns, each as soon as it can and before anything else: the lease is still this
@@ -820,7 +841,7 @@ def _decided_again(
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
     probe = call.probe
-    lease_ends: list[float] = []  # a probe's: when its lease runs out on this process's clock, as last decided
+    lease_ends: list[float] = []  # an attempt's: when its lease runs out on this process's clock, as last decided
 
     def ready() -> None:
         if lease_ends and time.monotonic() >= lease_ends[-1]:
@@ -839,6 +860,10 @@ def _decided_again(
                     settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
                 if probe is None:
                     runs = None
+                    if call.lease is not None:  # its job's row, then the lease, as a probe's attempt (T053 R1-04)
+                        _bound(conn, end)
+                        conn.execute(text(PROBE_JOB_FOR_SHARE), {"ws": call.workspace_id, "job": call.lease.job_id})
+                        _lease_held(conn, call, call.lease, end)
                     _bound(conn, end)
                     entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
                 else:
@@ -851,7 +876,7 @@ def _decided_again(
                     _bound(conn, end)
                     conn.execute(text(WORKSPACE_FOR_SHARE), params)
                 _bound(conn, end)
-                resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_POLICIES), ids).all()
+                resources = conn.execute(text(POLICIES_FOR_SHARE if generation else policy.READ_CALLABLE), ids).all()
                 day = None
                 if remote:  # under the settings row, so no reservation or settlement comes in between
                     _bound(conn, end)
@@ -860,9 +885,10 @@ def _decided_again(
                         day = conn.execute(text(TODAY), today).one()
                     else:
                         day = conn.execute(text(RUN_TODAY), {"ws": call.workspace_id, "run": run.run_id}).one()
-                lease_end = None  # a probe's: when its lease runs out, on this process's clock
-                if probe is not None:  # and once more after every wait above: time went on meanwhile (R1-01)
-                    lease_end = _lease_held(conn, call, probe, end)
+                lease_end = None  # an attempt's: when its lease runs out, on this process's clock
+                attempt = probe if probe is not None else call.lease
+                if attempt is not None:  # and once more after every wait above: time went on meanwhile (R1-01)
+                    lease_end = _lease_held(conn, call, attempt, end)
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
@@ -1107,6 +1133,8 @@ def send(
         raise Blocked("call_changed")
     if resource_ids and call.role is None:
         raise ValueError("a call carrying content names the role it was routed for")
+    if call.probe is not None and call.lease is not None:
+        raise ValueError("a probe's attempt names its job in probe")
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target

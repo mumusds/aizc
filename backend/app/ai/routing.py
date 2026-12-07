@@ -12,10 +12,11 @@ it takes the entry in the call's slot:
 
 There is no entry to call (`Route.entry_id` None, `reason` says why) when the slot is empty, or when the egress would
 refuse the entry for these values (`policy.refusal`: the workspace's generation switched off, the entry switched off,
-the content's policy, a secret for embedding). A generation routed to a connector entry (`Route.location` connector)
-is not sent by the egress: the connector fetches its requests (docs/34). Until the connector protocol (T052) carries
-them, a job so routed waits (`blocked`, `waiting_connector`), whether the connector is online or not; it is never
-sent elsewhere (D16).
+the content's policy, a secret for embedding). A call whose resources are not all the workspace's, or one of them in the
+trash (`policy.READ_CALLABLE`), raises policy.ResourceNotFound. A generation routed to a connector entry
+(`Route.location` connector) is not sent by the egress: the connector fetches its requests (docs/34). Until the
+connector protocol (T052) carries them, a job so routed waits (`blocked`, `waiting_connector`), whether the connector is
+online or not; it is never sent elsewhere (D16).
 
 A route is read before the call; the egress decides again on what it locks. For a generation call carrying content that
 includes its slot (`egress._verdict`): the slot is taken again on the values locked, so after a slot is cleared or
@@ -44,7 +45,7 @@ READ_SETTINGS = f"""
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
-            FROM ({policy.READ_POLICIES}) r) AS resources,
+            FROM ({policy.READ_CALLABLE}) r) AS resources,
            -- the slots' entries, in the same statement: a route never pairs a slot with an entry as it was at
            -- another moment (T053 R1-03)
            (SELECT json_object_agg(e.id, json_build_array(e.location, e.role, e.enabled)) FROM provider_configs e

@@ -1,32 +1,38 @@
 """One generation for a job (T053; docs/12 section 4, docs/34 section 5, docs/16's ai_generate): routed by its content's
 slot, then sent through the egress, or left waiting for the connector.
 
-`step` routes the call (`routing.route`) and has its request body made from the same resources, in the same
-transaction, so the body carries only the content of the resources the call names (ADR-031 point 4: the body and its
-resource_ids come from one source, the caller's part). Then:
+`step` routes the call (`routing.route`), then reads the content of the resources the call names itself, in the same
+transaction (`Content`), and has the request body made of that content only: the prompt function (`Request.prompt`)
+gets nothing else, no connection, so the body carries no content but that of the resources the call names and the
+egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the caller's part). The body
+is copied as soon as it is made, so nothing the prompt function keeps can change what is handed to the egress. A
+resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: nothing is generated (`Skipped`,
+`resource_not_found`). Then:
 
 - no entry (`Route.entry_id` None): nothing is generated (`Skipped`, with routing's reason): content that no model may
   take, an empty slot (docs/12 section 4: that content is not generated), generation switched off. Nothing is sent or
-  recorded. So is a call whose resource is gone (`resource_not_found`).
+  recorded.
 - a connector entry: the job waits (`Waiting`: the handler blocks it with `waiting_connector`, docs/34 section 5),
   whether the connector is online or not. A connector fetches its requests; the queue that carries them
   (connector_requests) comes with the connector protocol (T052), which also takes up the waiting jobs once their
   connector is back. Nothing is sent anywhere else (D16).
-- a host or remote entry: the egress sends it, deciding again on what it locks, the slot included. When it refuses
-  because something routing rests on changed in between (`REROUTE`: the slot, a switch, the content's policy, the entry
-  switched off or removed), the call is routed again, at most `TRIES` times in all: content tightened, or a switch
-  turned off, before the send goes where its slot says now, or nowhere, never to the entry chosen before. Any other
-  refusal is raised (egress.Blocked) for the handler to end or retry the job.
-
-The handler must not change the body `step` hands to the egress (ADR-031 point 4): `step` makes it and hands it over.
+- a host or remote entry: the egress sends it for the job's attempt (`lease`: an attempt that no longer holds its job
+  sends nothing, `lease_lost`), deciding again on what it locks, the slot included. When it refuses because something
+  routing rests on changed in between (`REROUTE`: the slot, a switch, the content's policy, the entry switched off,
+  removed, given another role or made another target, a connector's included), the call is routed again, at most
+  `TRIES` times in all: content tightened, or a switch turned off, before the send goes where its slot says now, or
+  nowhere, never to the entry chosen before; an entry made a connector's waits for it. A resource gone or put in the
+  trash meanwhile ends it as `Skipped`. Any other refusal is raised (egress.Blocked) for the handler to end or retry
+  the job, or to drop it on `lease_lost` (the job is no longer the attempt's).
 """
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine
+from sqlalchemy import Connection, Engine, text
 
 from app.ai import egress, outbound, policy, routing
 from app.ai.fake import Fake
@@ -36,20 +42,38 @@ from app.db import set_context
 WAITING_CONNECTOR = "waiting_connector"  # docs/34 section 5; the job's error_code while it is blocked
 TRIES = 3
 REROUTE = frozenset({
-    "not_routed", "entry_not_found", "entry_disabled", "workspace_ai_disabled", "workspace_remote_disabled",
-    "instance_remote_disabled", "policy_disabled", "policy_forbids_remote",
+    "not_routed", "entry_not_found", "entry_disabled", "entry_changed", "role_changed", "not_a_direct_target",
+    "workspace_ai_disabled", "workspace_remote_disabled", "instance_remote_disabled", "policy_disabled",
+    "policy_forbids_remote",
 })  # fmt: skip
+# The content a prompt may be made of, of the resources the call names and no other; none in the trash.
+READ_CONTENT = f"""
+    SELECT r.id, r.type, r.title, r.user_note, v.canonical_ast
+    FROM resources r LEFT JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
+    WHERE r.workspace_id = :ws AND r.id = ANY(:ids) AND {policy.LIVE}"""  # noqa: S608
+
+
+@dataclass(frozen=True)
+class Content:
+    """What `step` read of one resource the call names: its title, the user's note, and the current version's clean
+    body (canonical_ast; None while it has none)."""
+
+    id: UUID
+    type: str
+    title: str
+    user_note: str
+    body: Mapping[str, Any] | None
 
 
 @dataclass(frozen=True)
 class Request:
-    """A generation over some of a workspace's resources. `body` makes the request body from those resources, as the
-    connection it is given reads them; the egress adds the model's name."""
+    """A generation over some of a workspace's resources. `prompt` makes the request body from their content, in the
+    order of `resource_ids`; the egress adds the model's name."""
 
     purpose: str
     prompt_version: str
     resource_ids: Sequence[UUID]
-    body: Callable[[Connection], Mapping[str, Any]]
+    prompt: Callable[[Sequence[Content]], Mapping[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -62,13 +86,22 @@ class Waiting:
     entry_id: UUID  # the connector entry the content is routed to
 
 
+def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tuple[Content, ...] | None:
+    """The content of the resources, in the order of `ids`; None unless every one of them was read."""
+    rows = {row.id: row for row in conn.execute(text(READ_CONTENT), {"ws": workspace_id, "ids": list(ids)})}
+    if set(rows) != set(ids):
+        return None
+    return tuple(Content(i, rows[i].type, rows[i].title, rows[i].user_note, rows[i].canonical_ast) for i in ids)
+
+
 def step(
-    engine: Engine, config: AppConfig, workspace_id: UUID, user_id: UUID, request: Request, *, timeout: float = 60.0,
-    fake: Fake | None = None,
+    engine: Engine, config: AppConfig, workspace_id: UUID, user_id: UUID, request: Request, *,
+    lease: egress.Lease | None, timeout: float = 60.0, fake: Fake | None = None,
 ) -> outbound.Reply | Skipped | Waiting:  # fmt: skip
-    """The generation, routed now (see the module's docstring). Raises egress.Blocked when the egress refuses the
-    call for a reason routing again does not answer, or after TRIES routes."""
-    ids = tuple(request.resource_ids)
+    """The generation, routed now (see the module's docstring). `lease`: the job's attempt it is made for, None only
+    for a call no job makes. Raises egress.Blocked when the egress refuses the call for a reason routing again does
+    not answer, or after TRIES routes."""
+    ids = tuple(dict.fromkeys(request.resource_ids))
     for tried in range(1, TRIES + 1):
         with engine.begin() as conn:
             set_context(conn, workspace_id=workspace_id, user_id=user_id)
@@ -80,15 +113,18 @@ def step(
                 return Skipped(route.reason or "no_model")
             if route.location == "connector":
                 return Waiting(route.entry_id)
-            body = dict(request.body(conn))
+            contents = _contents(conn, workspace_id, ids)
+            if contents is None:  # gone, or put in the trash, since it was routed
+                return Skipped("resource_not_found")
+            body = dict(copy.deepcopy(request.prompt(contents)))  # the egress's own: nothing kept elsewhere changes it
         call = egress.Call(
             workspace_id, user_id, route.entry_id, ids, request.purpose, request.prompt_version, body,
-            role="generation",
+            role="generation", lease=lease,
         )  # fmt: skip
         try:
             return egress.send(engine, config, call, timeout=timeout, fake=fake)
         except egress.Blocked as refused:
-            if refused.reason == "resource_not_found":  # removed since it was routed
+            if refused.reason == "resource_not_found":  # removed, or put in the trash, since it was routed
                 return Skipped(refused.reason)
             if refused.reason not in REROUTE or tried == TRIES:
                 raise
