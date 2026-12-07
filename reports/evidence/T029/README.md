@@ -258,7 +258,7 @@ T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经�
 - #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
 - #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了 G0 至 G4 与 G6（CI 不跑 G5：G5 要人签名的计费授权，没有授权时记 NOT_RUN，见 `review-g5.md`）；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
 - #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
-- T061 的跟进 #96 同样检查过（X 为 `2d31fc6`，Y 为 `f7157b5`）。写这份记录时 GitHub Actions 正在故障（githubstatus.com 2026-12-07 的“Disruption with GitHub Actions”），#96 的 CI 没有触发，所以还没有合并。
+- T061 的跟进 #96 同样检查过（X 为 `2d31fc6`，Y 为 `f7157b5`）。当时 GitHub Actions 正在故障（githubstatus.com 2026-12-07 的“Disruption with GitHub Actions”），#96 的 CI 没有触发；恢复以后它合进了当时的 main（`cb4847e`，T053 第 1 片 #97），最新提交 `26b1716` 上 CI（G0 至 G4、G6）通过后合并（合并提交 `522b543`，第一父 `cb4847e`）。`26b1716` 上本地没有另跑检查。
 
 - ADR-036（合同与最小实现）：#48。
 - 第 1 片：#63。
@@ -275,7 +275,7 @@ T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经�
   - 5a 至 5e 依次是 #85 至 #94；
   - 5e-2 是 #95，2026-12-07 合并（合并提交 `8d51906`，第一父是 #94 的合并提交 `ac1faa1`，第二父是 `b0f1a5d`）。
 - 收尾：
-  - T061 的跟进 #96（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`）；
+  - T061 的跟进 #96（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`），2026-12-07 合并；
   - 这份验收对照与状态（`agent/t029-done`）。
 
 ## 已知边界与后续
