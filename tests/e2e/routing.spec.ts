@@ -24,10 +24,14 @@ const nextRead = (page: Page) =>
       return (await answer.json()) as Settings;
     });
 
-/** The slot (by its name's copy key) is shown, offers `options`, in this order, and has `chosen` chosen. */
+/** The slot (by its name's copy key) is shown with its name, offers `options`, in this order, and has `chosen` chosen. */
 async function shows(page: Page, slot: string, options: string[], chosen: string) {
   const field = page.getByLabel(zh(slot), { exact: true });
   await expect(field).toBeVisible();
+  const id = await field.getAttribute('id');
+  expect(id).toBeTruthy();
+  await expect(page.locator(`label[for="${id}"]`)).toBeVisible(); // its name is seen, not only there for getByLabel
+  await expect(page.locator(`label[for="${id}"]`)).toHaveText(zh(slot));
   await expect(field.locator('option')).toHaveText(options);
   await expect(field.locator('option:checked')).toHaveText(chosen);
 }
@@ -61,7 +65,7 @@ test('the routing table shows which model each kind of content goes to; a model 
   const answer = await saved;
   expect(answer.status()).toBe(200);
   expect(((await answer.json()) as Settings).routing.generation_public).toBe(cloud?.id);
-  await expect(page.getByRole('status')).toContainText(zh('settings.models.routed'));
+  await expect(page.getByRole('status').getByText(zh('settings.models.routed'), { exact: true })).toBeVisible();
 
   const again = nextRead(page);
   await page.reload();
