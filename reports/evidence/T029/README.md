@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`；第 5 片的合同 ADR-042 `review-adr042.md`，界面 `review-5a.md`、`review-5b1.md`、`review-5b2.md`、`review-5b3.md`、`review-5b4.md`、`review-5c.md`、`review-5d1.md`、`review-5d2a.md`、`review-5d2b.md`，端到端 `review-5e.md`、`review-5e2.md`；第 6 片 `review-g5.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`；ADR-041 `review-adr041.md` 与它的执行计划用例 `review-runs-job-plan.md`；第 5 片的合同 ADR-042 `review-adr042.md`，界面 `review-5a.md`、`review-5b1.md`、`review-5b2.md`、`review-5b3.md`、`review-5b4.md`、`review-5c.md`、`review-5d1.md`、`review-5d2a.md`、`review-5d2b.md`，端到端 `review-5e.md`、`review-5e2.md`；第 6 片 `review-g5.md`。
 
 ## 第 1 片做了什么
 
@@ -195,7 +195,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 5d-2b 结果未知过的测试请求由页面记着（使用者、工作区、条目版本、键与金额），再测时原样重发同一个请求。
 - 5e、5e-2 真实浏览器的端到端测试（三种引擎）：确认框与取消、提交的上限与显示一致、队列跑完后条目“正常”、结果未知时的同键重发与锁定的金额；保存结果未知时的各种接续（412、429、换会话、换工作区、没有主密钥）。
 
-叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。#70、#78 随 #83 进 main 以后，5a 到 5e-2 按顺序各自合并 main、重跑全套检查、开 PR 合并。
+叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。5a 到 5e-2 按顺序各自合并 main、重跑全套检查后开 PR 合并（见“合并”一节）。
 
 ## 第 6 片做了什么
 
@@ -208,6 +208,42 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - `tests/evaluation/test_evaluation_set.py` 在人签名的评测集（ADR-025，T099）接入之前一直失败：G5 不会只凭这一次调用通过。
 - G6 的 `tests/security/test_live_model_entry.py`（50 个用例）对本机的 https 记录端点验证同样的步骤，不连真实模型、不产生费用。
 - docs/20 第 4 节写明 G5 怎么运行、要什么、证据在哪里。
+
+## 验收对照
+
+`tasks/BACKLOG.json` 里 T029 的验收逐条对应到用例。后端用例在 G6（`tests/security`）里跑，界面用例在 G1（`frontend/apps/web`）里跑，端到端用例在 G4（`tests/e2e`，三种引擎）里跑；T029 的全部 PR 合并以后，这些门禁在 main 上通过（见下面“合并”一节）。
+
+| 验收 | 用例 |
+|---|---|
+| 可以配置多个模型条目并分别测试 | `tests/security/test_egress_settlement.py::test_with_all_twenty_entries_used_one_is_removed_or_changed_and_a_new_model_is_added_and_called`（4c-3c：经 setAISettings 存下二十个、各调用一次，第二十一个 422，删一个加一个）；`tests/security/test_ai_probe_api.py::test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`；`tests/e2e/models.spec.ts` 的测试按钮用例（三种引擎） |
+| 每日预算用尽后停止远程调用并提示 | `tests/security/test_egress_budget.py::test_a_remote_call_is_reserved_only_within_the_day_s_budget`、`test_the_last_decision_checks_the_prices_and_the_budget_again`、`test_two_entries_of_a_workspace_reserve_from_one_budget_one_at_a_time`；界面的预算一行（已用完时的说明）`frontend/apps/web/src/models.test.tsx` 的 “the budget row for budget …” |
+| 费用未知时记为未知而不是零 | `tests/security/test_egress_budget.py::test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and_is_marked`、`test_after_a_call_of_unknown_cost_a_budget_set_as_the_next_one_goes_stops_it`；`tests/security/test_egress.py::test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown`；`tests/security/test_ai_settings_api.py::test_today_s_spend_is_unbounded_while_a_run_sent_with_no_ceiling_costs_an_unknown_amount`；界面的预算一行（费用未知、无上限） |
+| 提供替身模型，依赖本任务的任务在普通开发测试里都走它，不发出真实模型请求、不产生费用 | `tests/security/test_egress_settlement.py::test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake`、`test_the_fake_is_reached_only_through_every_decision_the_last_one_included`、`test_the_fake_answers_each_role_by_its_fixed_rules`；`tests/security/test_ai_settings_api.py::test_fake_entries_are_written_only_while_a_fake_is_registered` |
+| 真实模型评测（G5）仍需人签名的计费授权 | `tests/security/test_live_model_entry.py::test_an_approval_not_signed_does_not_count`、`test_refusal_says_what_is_missing_and_never_quotes_a_value`（第 6 片，PR #82） |
+| 测试连接走真实的任务队列，用替身完成探测，从返回的 status_url 查到完成状态 | `tests/security/test_ai_probe_api.py::test_a_confirmed_probe_is_queued_and_its_status_url_shows_it`、`test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`；`tests/e2e/models.spec.ts` “confirmed, the amount shown is sent; its job is followed to its end, said, and shown on the entry” |
+| 可能计费的探测要用户看到并确认本次的 max_cost，提交的上限与界面一致，取消时没有探测任务入队 | `tests/e2e/models.spec.ts` “testing a cloud model shows what it may spend; cancelled, nothing is sent” 与上一条；`frontend/apps/web/src/models.test.tsx` “a cloud model is tested once confirmed: … 0.01 is what it may spend”、“cancelled, nothing is sent” |
+| max_cost 跨重试有效：单次授权不够时不调用；首次结果未知、剩余额度又不够时不再调用（用记录调用次数的替身验收） | `tests/security/test_probe_worker.py::test_an_attempt_that_does_not_fit_fails_the_job_uncalled`、`test_a_first_result_not_known_with_too_little_left_is_not_called_again`；`tests/security/test_ai_probe_api.py::test_max_cost_covers_one_attempt_when_it_equals_the_ceiling` |
+
+## 合并
+
+T029 的 PR 都经 merge-pr 合并进 main：每个 PR 先合并当时的 main，在最新提交上跑全套检查，CI 通过后合并。合同与护栏 PR 由人合并，或经人授权由代理合并。
+
+- 第 1 片：#63。
+- 第 2 片：#64。
+- 第 3 片：#65、#66、#67。
+- 第 4 片：
+  - #69、#71、#72、#74、#75、#77、#79、#80、#81；
+  - 跟进小片 #76；
+  - ADR-041 的执行计划用例 #84。
+- 合同与护栏：
+  - ADR-041 #70、ADR-042 #78、第 6 片 G5 的入口 #82、CI 的 db 作业时限 #73；
+  - 这四个经人 2026-12-07 授权，由 #83 一起合并。
+- 第 5 片界面：
+  - 5a 至 5e 依次是 #85 至 #94；
+  - 5e-2（`agent/t029-models-e2e-saves`）随后合并。
+- 收尾：
+  - T061 的跟进（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`）；
+  - 这份验收对照与状态（`agent/t029-done`）。
 
 ## 已知边界与后续
 
