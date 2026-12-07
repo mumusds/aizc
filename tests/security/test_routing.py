@@ -125,9 +125,9 @@ def test_a_call_carrying_content_reaches_only_the_entry_its_content_is_routed_to
     assert send(engine, config, call(account, to_host, note, text="NOTE"), timeout=5).status == 200
     assert refused(engine, config, call(account, to_host, article)) == "not_routed"
     assert refused(engine, config, call(account, to_remote, note)) == "policy_forbids_remote"
-    routing(live_db, account, generation_public=to_host)
+    routing(live_db, account, generation_public=to_host, generation_private=None)
     assert send(engine, config, call(account, to_host, article, text="PUBLIC HERE"), timeout=5).status == 200
-    routing(live_db, account, generation_public=to_remote)
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host)
     settings(live_db, account, remote="disabled")
     assert refused(engine, config, call(account, to_remote, article)) == "workspace_remote_disabled"
     assert send(engine, config, call(account, to_host, article, text="KEPT HERE"), timeout=5).status == 200
