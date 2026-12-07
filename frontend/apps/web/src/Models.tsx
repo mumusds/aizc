@@ -23,6 +23,7 @@ import {
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
+import { Button } from './ui/Button.tsx';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Switch } from './ui/Switch.tsx';
 
@@ -53,9 +54,10 @@ function status(provider: Provider): [MessageKey, PillTone] {
 
 /**
  * Settings → Models (w18-settings, T029, ADR-042): the workspace's model entries as getAISettings gives them, with each
- * one's place, role, model, prices (cloud entries) and state, each switched on and off here. An entry the server
- * stopped running but that is still switched on is named above the table: while it is, the server refuses every save
- * of these settings, so the page holds them back; switching off any such entry switches them all off in one save.
+ * one's place, role, model, prices (cloud entries) and state, each switched on and off, and deleted, here. An entry the
+ * server stopped running but that is still switched on is named above the table: while it is, the server refuses every
+ * save of these settings, so the page holds them back and offers to switch all such entries off in one save; switching
+ * off or deleting any of them switches them all off in the same save.
  *
  * Every change is one whole setAISettings (ADR-042 point 7). A save whose outcome is not known shows only a note
  * until the settings are read again: a newer revision is shown, with a word to check the change; the same revision
@@ -443,6 +445,22 @@ export function Models() {
         providers: body.providers.map((each) => (each.id === provider.id ? { ...each, enabled: !each.enabled } : each)),
       }));
   };
+  // Deleted with no question asked (the prototype's way); the slots naming it are cleared in the same save.
+  const remove = (provider: Provider) => {
+    const others = provider.retired && late.some((each) => each.id !== provider.id);
+    const done: Done[] = [['settings.models.deleted']];
+    if (others) done.push(['settings.models.retired_off']);
+    save((body) => {
+      const after = provider.retired ? allOff(body) : body;
+      return {
+        ...after,
+        providers: after.providers.filter((each) => each.id !== provider.id),
+        routing: Object.fromEntries(
+          Object.entries(after.routing).map(([slot, id]) => [slot, id === provider.id ? null : id]),
+        ) as Write['routing'],
+      };
+    }, done);
+  };
   return (
     <div className="stack">
       <section className="panel">
@@ -456,6 +474,13 @@ export function Models() {
                 {text('settings.models.retired_note', { name: each.name })}
               </p>
             ))}
+            {late.length > 0 && (
+              <div className="inline">
+                <Button small disabled={busy} onClick={() => save(allOff, [['settings.models.retired_off']])}>
+                  {text('settings.models.retired_off_all')}
+                </Button>
+              </div>
+            )}
             {providers.length >= MOST && <p className="note">{text('settings.models.full')}</p>}
           </div>
         )}
@@ -511,6 +536,11 @@ export function Models() {
                     <td>
                       <span className="inline">
                         <Switch on={each.enabled} label={each.name} disabled={busy} onChange={() => toggle(each)} />
+                        {each.location !== 'connector' && (
+                          <Button small variant="ghost" disabled={busy} onClick={() => remove(each)}>
+                            {text('settings.models.delete')}
+                          </Button>
+                        )}
                       </span>
                     </td>
                   </tr>
