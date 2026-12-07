@@ -40,8 +40,21 @@ from typing import Any
 from uuid import UUID
 
 from app.ai import adapter, outbound
+from app.config import plain_http_url
 
 PROVIDER_TYPE = "fake"
+
+
+def address_taken(location: str, provider_type: str, address: str) -> bool:
+    """Whether a stored address is one setAISettings takes for an entry at `location` with `provider_type`, so one the
+    last hop sends to, and the fingerprint counts as such (ADR-036 points 6 and 10): a remote fake entry connects
+    nowhere, so its only address is none (""); any other host or remote entry's is an http(s) address (plain_http_url).
+    A connector entry's address is the connector's own: not asked here."""
+    if location == "remote" and provider_type == PROVIDER_TYPE:
+        return address == ""
+    return plain_http_url(address)
+
+
 STATED_COST = re.compile(r"fake-cost-(\d+(?:\.\d+)?)")
 
 
