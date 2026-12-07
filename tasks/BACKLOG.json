@@ -1740,7 +1740,7 @@
     "requirements": [
       "R053"
     ],
-    "status": "planned",
+    "status": "in_progress",
     "acceptance": "嵌入与重排只在云主机本机完成；remote_allowed 的内容走云端模型；local_only 的内容只走连接器或本机模型，连接器离线时任务进入持久的等待状态（docs/34 的 blocked、waiting_connector，M1 用可控的连接器状态验收），绝不改发云端；路由表在设置页可见；接入适配器与路由后，用正式的适配器（不是替身）连本地受控的记录端点复验 T018 的出口测试：允许外发的合成请求到达记录端点（阳性对照），实际请求体里没有 local_only 与 disabled 夹具的任何片段；同一条 remote_allowed 合成请求，分别关闭工作区的 remote_content_policy 与实例的 allow_remote_providers 后，记录端点新增的请求数都为零；任务在允许外发时入队、发送前才关闭任一开关，或把这条资源的 ai_policy 收紧为 local_only 或 disabled，同样一个请求都不发（发送前重新计算有效策略，docs/12 第 3、4 节）。",
     "reads": [
       "docs/12_AI_PROVIDERS_PROMPTS.md",
