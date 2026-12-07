@@ -38,3 +38,9 @@ def if_match(request: Request) -> str:
     if lines in ([], [""]):  # the contract's minLength 1
         raise ApiError("invalid_request", details={"fields": ["header.if-match"]})
     return ", ".join(lines)
+
+
+def optional_if_match(request: Request) -> str | None:
+    """Dependency for a write that may name the revision it read (setAISettings, ADR-042): None when the header is
+    absent, which checks nothing; otherwise as `if_match`."""
+    return if_match(request) if request.headers.getlist("if-match") else None

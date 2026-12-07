@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-05T01:33:53Z",
+  "created_at": "2026-12-07T13:35:48Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 286,
-  "total_bytes": 14551691,
+  "total_bytes": 14648167,
   "files": [
     {
       "path": ".gitignore",
@@ -79,18 +79,18 @@
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 17894,
-      "sha256": "52daee2da25cafeb94f03d7bd1bf492fb705155ae6f4e6183e35f308a3e14c79"
+      "bytes": 25829,
+      "sha256": "b4041d71551ef32662939297b0810c3c36b3b342d86e75d5c3342e82c6e06596"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
-      "bytes": 115028,
-      "sha256": "ccfd93349b18c1faa1ec083c0a136dbfeb70f6b5582c641883c7271a1211346f"
+      "bytes": 124594,
+      "sha256": "184bc9808eaaa198d738767e4835c9cea8d02fada4847917bbc7bb80344aabeb"
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 17658,
-      "sha256": "e12e028cac91ad17214c456531c2253be049d03175d52d0f188504d69402adf0"
+      "bytes": 25462,
+      "sha256": "b8542b8070977176f293f44b64c297e7643d120431a70fa176cd675c87504c90"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -104,13 +104,13 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 491183,
-      "sha256": "0ab609bc527466bcaa561d1fe4df2bdfde04f2cd78973d933d695e710c7d6f99"
+      "bytes": 495530,
+      "sha256": "d29dc54b887edfcfd49fc720db6510284f15168c84a8facb9f647c63e944b446"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 307616,
-      "sha256": "50d59985fcb03ae97a86d6b1c353de9df0d1021ed2819d6508d5057c39ebfdfe"
+      "bytes": 311021,
+      "sha256": "6f4e37890a1e09aaac027aa0e9da9a3740dd1513c26eafa70f483e6763e5d9de"
     },
     {
       "path": "contracts/requirements.json",
@@ -204,8 +204,8 @@
     },
     {
       "path": "design/app.css",
-      "bytes": 45345,
-      "sha256": "ca647beeea7482176b194f361fb33c61076f78c2c2dbe1b4f170c92a969c115c"
+      "bytes": 45445,
+      "sha256": "33a3aba2ceb5e28d71d499339e0b456dd2e4f20ffe90bf2195dd4890384211b4"
     },
     {
       "path": "design/command-core.js",
@@ -224,8 +224,8 @@
     },
     {
       "path": "design/core.js",
-      "bytes": 25647,
-      "sha256": "c88dde306147450e2b9bd343f96499a8305ee7d5c00806999aeecd9c3a4bb9e9"
+      "bytes": 26062,
+      "sha256": "bb9aed9413bd4237c86c810046b1f3f2cd44916667fcb18c86076e6c28ba42a2"
     },
     {
       "path": "design/extension/app.js",
@@ -404,8 +404,8 @@
     },
     {
       "path": "design/screenshots/dark/w18-settings.png",
-      "bytes": 188379,
-      "sha256": "d31e0892f5f8c4a10f67420ae32340ab11127592448c12112d5e14425689a882"
+      "bytes": 166254,
+      "sha256": "02e6179d7bf8629cb4a027b8e031ead4155b9b2cf9e56fd99d60418877131e4f"
     },
     {
       "path": "design/screenshots/dark/w19-auth.png",
@@ -569,8 +569,8 @@
     },
     {
       "path": "design/screenshots/light/w18-settings.png",
-      "bytes": 187430,
-      "sha256": "1186893a60fb8d3e908d01c8179480a2f5cc69a3a83522a669397d809dffe6c8"
+      "bytes": 165040,
+      "sha256": "c68f204265e1ae32ebb419715c092912fdebc33e2c3121e5c6334ea4df32207f"
     },
     {
       "path": "design/screenshots/light/w19-auth.png",
@@ -584,8 +584,8 @@
     },
     {
       "path": "design/seed.js",
-      "bytes": 21664,
-      "sha256": "f47632edb3a97e4d64364296150345119834be91328e597b84157c76cfbf5303"
+      "bytes": 22419,
+      "sha256": "85012669eb5063560cd81091c8065c0146c3da65f538e1bc55d07eef2dca8950"
     },
     {
       "path": "design/tokens.css",
@@ -594,13 +594,13 @@
     },
     {
       "path": "design/web/app.js",
-      "bytes": 75694,
-      "sha256": "c6f93adbb70a7e56beb6bfcf3128bf89f5183e18eea217f99abac17d9f686615"
+      "bytes": 76764,
+      "sha256": "08eb29bb6b8585909e139538b2576c28056b56bd097f3cee4df23524c9741c06"
     },
     {
       "path": "design/web/app2.js",
-      "bytes": 65734,
-      "sha256": "df2e7a552590ecc123ded9e071563b98b295632712939912ed3be1795fead6d1"
+      "bytes": 88825,
+      "sha256": "337e6714c9b49e9130e8eeaaa4535b05df190e350c4dba760976f3f950e9d4cb"
     },
     {
       "path": "design/web/index.html",
@@ -644,8 +644,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 26937,
-      "sha256": "0da326f4bbff6e6fc1014b7b0edf8cf8f2840719250e2c48f5e9020e02b11e0f"
+      "bytes": 27096,
+      "sha256": "f80f7ae12fa9ace14a417e852bbecea5e53e8ded620d06e7e8811e6fbb68e5a0"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
-      "bytes": 11926,
-      "sha256": "eace314b304c3239a422353bc35f5285df4dac3de36f8df176de80d19c87f991"
+      "bytes": 12200,
+      "sha256": "32ec21d2c8a00f6c4597e4aa3090cdc9cc79cea8021366a6b74cdc1adf246b5f"
     },
     {
       "path": "docs/13_SEARCH_RECOMMENDATIONS.md",
@@ -709,8 +709,8 @@
     },
     {
       "path": "docs/20_DEVELOPMENT_GUIDE.md",
-      "bytes": 6562,
-      "sha256": "f38dd19066b63bb35b5722072f6cd69199ce58254e34ecb528ed0a6314d2f520"
+      "bytes": 10243,
+      "sha256": "10bc00afa5b47dbb1816d8418e2d1fb81107912b1dd6d07b10f7ba5349bc69b3"
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
@@ -739,8 +739,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 229635,
-      "sha256": "4e41d69f67b389277368078c15ba76ba16be10e969026ffa46fb8ddcd1d03f24"
+      "bytes": 268125,
+      "sha256": "53ec0232a623f892b3d885633e3b070cf4b874a083c1a49ab1ad2300c011d304"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -754,8 +754,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 26310,
-      "sha256": "edbc05b73b305c5d9de1f0f2d918986acb2dc05ae8883e196d3a1b023b4a3307"
+      "bytes": 28718,
+      "sha256": "8831d29f0c3ee225535428bff75eba98881eeb56ffbac05bd5da1337ba632363"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_prototype.py",
-      "bytes": 41448,
-      "sha256": "1da5ce0d9853591f00579e56937f2a610b6f6521156b21094e818db0075989d8"
+      "bytes": 78939,
+      "sha256": "a4dbfa60666d19ae0bc93335ef374324e00d3cc006e21c96cf62a7a15c2a138e"
     },
     {
       "path": "validation/test_reference.py",

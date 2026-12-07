@@ -3,10 +3,17 @@
 (function () {
   'use strict';
   const U = window.ZCUI, { $, $$, esc, T, icon, mark, pill, tags, kindOf, kindName, on, go, toast, dialog, confirmBox, field } = U;
+  // 旧版原型存下的数据（ADR-042 之前）缺实例的本机模型清单、设置的版本与几项偏好：按演示数据补齐，已有的条目、路由与别的数据原样保留；
+  // 旧数据的本机条目只记了用途与模型名，补上清单里同用途、同模型名那一条的地址与适配器。
+  const upgrade = (s) => { if (!s || (s.aiRev && s.hostModels && s.hostModels.every((h) => h.url))) return s; const seed = window.ZC_SEED.web();
+    if (!s.hostModels || !s.hostModels.every((h) => h.url)) s.hostModels = seed.hostModels; s.aiRev = s.aiRev || 1; s.prefs = Object.assign({ aiOn: seed.prefs.aiOn, spentUnknown: false, spentUnbounded: false }, s.prefs);
+    (s.providers || []).forEach((p) => { const h = p.location === 'host' && !p.url && s.hostModels.find((m) => m.role === p.role && m.model === p.model); if (h) Object.assign(p, { url: h.url, type: h.type }); }); return s; };
   const db = U.store('zc-web-v21', window.ZC_SEED.web);
+  upgrade(db.state);
   const S = () => db.state, save = () => db.save();
-  window.addEventListener('storage', (e) => { if (e.key !== 'zc-web-v21') return; db.load(); const el = document.activeElement; if (!document.querySelector('.scrim-dialog') && !(el && /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName))) window.WEB.render(); });
+  window.addEventListener('storage', (e) => { if (e.key !== 'zc-web-v21') return; upgrade(db.load()); const el = document.activeElement; if (!document.querySelector('.scrim-dialog') && !(el && /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName))) window.WEB.render(); });
   const W = window.WEB = { db, S, save, views: {}, receipts: [], sel: new Set(), vaultKey: null, vaultUntil: 0, popOpen: false };
+  W.reload = () => upgrade(db.load());  // 重读本机存储（另一个标签页可能刚写过），补齐旧数据
   const items = (f) => S().items.filter(f || (() => true));
   const byId = (id) => S().items.find((x) => x.id === id);
   const live = (it) => it.state === 'saved';

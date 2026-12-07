@@ -19,7 +19,7 @@ and refused as a whole with 422 and the offending field paths unless:
 
 getAISettings shows a stored address without what could hold a key (docs/07 section 6), so an entry sent back with
 its address as shown, at the same location, stands for the stored address; the rules check the address that is
-stored, and saving never alters the address a run or a profile points at.
+stored, and saving it so never alters the stored address.
 
 Some rules can stop holding for an entry already saved: the instance's host_models change, a connector is revoked,
 and a row written around this API may hold an address it refuses. None of these must keep a workspace from saving the
@@ -33,16 +33,18 @@ the others) when it is kept as follows (ADR-030 point 2 for host entries):
 - a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
   bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
 
-An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead), nor be turned
-into another model (location, role, adapter, address, model name or connector; 409; ADR-030): each run and each
-profile keeps pointing at the model it used, and a new model gets a new entry (and a new profile, docs/13). Its name
-and its switch may change. Every 422 comes before any 409: the request is checked as a whole first, routing included.
+An entry an embedding profile refers to cannot be removed (409, disable it instead), nor be turned into another
+model (location, role, adapter, address, model name or connector; 409): its vectors depend on that model, and a new
+model gets a new entry (and a new profile, docs/13). Its name and its switch may change. An entry only AI runs refer to
+may do either (ADR-036 point 7): each run names the model it used itself (`result.model`, written by the egress when it
+records the run), and a removed entry's runs stay, their entry set to null. Every 422 comes before any 409: the request
+is checked as a whole first, routing included.
 Writers of a workspace's settings queue on its settings row. Only the entries that would become another model are
-locked FOR UPDATE, right before their references are checked: that waits for any transaction adding a profile or a run
-(its foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen, while a request
-that changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a
-foreign key check does not wait for, and removing an entry meets its references through the foreign keys. Whoever adds
-a reference must read the entry it records in the same transaction, after its own lock.
+locked FOR UPDATE, right before their profiles are looked for: that waits for any transaction adding a profile (its
+foreign key check holds FOR KEY SHARE on the entry), so a profile committed meanwhile is seen, while a request that
+changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a foreign key
+check does not wait for, and removing an entry meets its profiles through the foreign key. Whoever adds a profile must
+read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 
 Fake entries (provider_type fake, ADR-036 point 10) are taken only while a test registered the fake with the app
@@ -52,6 +54,13 @@ added or switched on as a fake, or changed into one, is refused (422 at its prov
 newly naming a fake entry. A stored fake entry sent back with the same name and identity, switched off, is kept as a
 host entry above is, so it never stops a save, and a slot that already named it may stay (the egress refuses its
 calls, fake_unavailable).
+
+getAISettings shows the settings' revision, which every save moves on (ADR-042). A request may name it in If-Match
+(docs/07, as precondition reads it); under the settings row's lock, a revision that is no longer the stored one is 412
+precondition_failed and changes nothing, so a page that read the settings before another save cannot overwrite that
+save unseen. Only a request with a non-empty key on an instance without a secret_key meets something first: the key's
+own 422s and the 503 above, which no stored state can change. Every other 422, the key's own included when the instance
+has a secret_key, and every 409 come after it. A request without If-Match is checked against nothing, as before.
 
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
@@ -74,7 +83,7 @@ response says only api_key_configured.
 import json
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -86,12 +95,13 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app import precondition
 from app.ai import fingerprint, keys, probe
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import address_taken
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import shown_url
+from app.config import HostModel, shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -121,6 +131,12 @@ WRITTEN = ("name", *IDENTITY, "enabled")
 WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed for these (ADR-036 point 1)
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
+# ADR-042: the settings' revision, the settings row's updated_at in microseconds since the Unix epoch. Every save moves
+# updated_at on (set_ai_settings), so a revision names one saved state of the workspace's settings; a workspace that
+# never saved reads the defaults, revision 1, which no saved state has. The API gives it as a decimal string: past 2**53
+# a JSON number would not come back from a browser as it was sent.
+REVISION = "CAST(EXTRACT(EPOCH FROM {row}.updated_at) * 1000000 AS bigint)"
+UNSAVED = 1
 
 # ADR-036 point 6: an entry's last probe, as the write-back writes one (probe.WRITTEN_RESULT), else none: whether it
 # was healthy, its version, and when it was checked, in UTC, if a Python datetime holds that (R1-01: one written in
@@ -136,7 +152,8 @@ PROBED = f"""CASE WHEN {probe.WRITTEN_RESULT} THEN
 
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
 READ_SETTINGS = f"""
-    SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
+    SELECT s.workspace_id IS NOT NULL AS stored, {REVISION.format(row="s")} AS revision,
+           s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
                      FROM (SELECT created_at, id, name, location, role, provider_type,
@@ -159,7 +176,12 @@ READ_SETTINGS = f"""
             WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next) AS daily_spent,
            EXISTS (SELECT 1 FROM ai_runs r
                    WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
-                     AND r.actual_cost IS NULL) AS daily_spent_unknown
+                     AND r.actual_cost IS NULL) AS daily_spent_unknown,
+           -- ADR-042: a run sent with no ceiling whose cost is still unknown, which stops a budget (egress.TODAY)
+           EXISTS (SELECT 1 FROM ai_runs r
+                   WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
+                     AND r.result -> 'ceiling_unknown' = 'true'::jsonb AND r.actual_cost IS NULL)
+               AS daily_spent_unbounded
     FROM (SELECT CAST(:ws AS uuid) AS id) w
     -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
     CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
@@ -204,24 +226,29 @@ def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, dateti
     return found["healthy"], datetime.fromisoformat(found["checked_at"]).replace(tzinfo=UTC)
 
 
-def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
+def read_settings(conn: Connection, ws: UUID, hosts: Iterable[HostModel]) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
+    hosts = tuple(hosts)
+    offered: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in hosts}
     return schemas.AISettings(
+        revision=str(row.revision if row.stored else UNSAVED),
         enabled=s["enabled"],
         remote_content_policy=s["remote_content_policy"],
         daily_budget=None if s["daily_budget"] is None else float(s["daily_budget"]),
         embedding_dimension=1024,
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
-        providers=[_provider(e) for e in row.providers],
+        providers=[_provider(e, offered) for e in row.providers],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+        daily_spent_unbounded=row.daily_spent_unbounded,
+        host_models=[schemas.HostModelShown(**h.model_dump()) for h in hosts],
     )
 
 
-def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
-    """An entry as getAISettings shows it."""
+def _provider(entry: Mapping[str, Any], offered: set[HostKey]) -> schemas.AIProvider:
+    """An entry as getAISettings shows it; a host entry whose model the instance no longer offers is retired."""
     version = fingerprint.version(entry)
     healthy, checked = _probed(entry, version)
     return schemas.AIProvider(
@@ -230,6 +257,9 @@ def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
         version=version,
         healthy=healthy,
         last_checked_at=checked,
+        # ADR-042: judged on the stored address, which the shown one may not be (shown_url)
+        retired=entry["location"] == "host"
+        and (entry["stored_base_url"], entry["provider_type"], entry["role"], entry["model_name"]) not in offered,
     )
 
 
@@ -460,7 +490,7 @@ def _https(item: schemas.AIProviderWrite) -> bool:
 def _refuse_model_changes_of_referenced(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
-    """409 when an entry that AI runs or an embedding profile refer to would become another model (ADR-030)."""
+    """409 when an entry an embedding profile refers to would become another model (ADR-036 point 7)."""
     changed = sorted(item.id for item in items if item.id is not None and not _unchanged(item, stored))
     if not changed:
         return
@@ -471,13 +501,12 @@ def _refuse_model_changes_of_referenced(
     referenced = conn.execute(
         text(
             """SELECT EXISTS (SELECT 1 FROM embedding_profiles
-                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
-                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
         ),
         {"ws": ws, "ids": changed},
     ).scalar_one()
     if referenced:
-        raise ApiError("provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
+        raise ApiError("provider_in_use", "模型条目被嵌入档案引用，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(
@@ -576,19 +605,8 @@ def _routing_problems(
 
 
 def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
-    # ai_runs no longer blocks the delete itself (ADR-036: it keeps its runs, their entry set to null), but until the
-    # egress records each run's model identity (T029) an entry a run used is kept, as before. Locked first (FOR
-    # UPDATE waits for the egress's FOR KEY SHARE), so no run is recorded between this check and the delete.
-    conn.execute(
-        text("SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
-        {"ws": ws, "ids": ids},
-    )
-    used = conn.execute(
-        text("SELECT EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"),
-        {"ws": ws, "ids": ids},
-    ).scalar_one()
-    if used:
-        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。")
+    # ADR-036 point 7: a run keeps the model it used in its own record, so only an embedding profile keeps an entry
+    # (its foreign key refuses the delete); the entry's runs stay, their entry set to null (ON DELETE SET NULL).
     try:
         conn.execute(
             text("DELETE FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids)"), {"ws": ws, "ids": ids}
@@ -596,20 +614,21 @@ def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != FOREIGN_KEY_VIOLATION:
             raise
-        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。") from None
+        raise ApiError("provider_in_use", "模型条目被嵌入档案引用，不能删除，可以停用。") from None
 
 
 @router.get(PATH, operation_id="getAISettings")
 def get_ai_settings(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(GET_AI_SETTINGS), scope="function")],
 ) -> schemas.AISettings:
-    return read_settings(ctx.conn, ctx.principal.workspace_id)
+    return read_settings(ctx.conn, ctx.principal.workspace_id, ctx.config.host_models)
 
 
 @router.put(PATH, operation_id="setAISettings")
 def set_ai_settings(
     body: schemas.AISettingsWrite,
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(SET_AI_SETTINGS), scope="function")],
+    if_match: Annotated[str | None, Depends(precondition.optional_if_match)],
 ) -> schemas.AISettings:
     conn, ws = ctx.conn, ctx.principal.workspace_id
     master = ctx.config.master_key
@@ -624,15 +643,22 @@ def set_ai_settings(
             raise ApiError("invalid_request", "AI 设置不符合要求。", details={"fields": early})
         raise ApiError("encryption_unavailable")
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
-    conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
+    created = conn.execute(
+        text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING RETURNING true"), {"ws": ws}
+    ).one_or_none()
     row = conn.execute(
         text(
-            """SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank
-               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""
+            f"""SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank,
+                      {REVISION.format(row="ai_settings")} AS revision
+               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""  # noqa: S608  # REVISION is constant SQL
         ),
         {"ws": ws},
     ).one()
-    before = dict(row._mapping)
+    # ADR-042: a request naming another revision than the one now stored meets 412 before any rule judged on the
+    # stored settings, under the row's lock; a row this request created holds the defaults, which it read as UNSAVED.
+    if if_match is not None:
+        precondition.require(if_match, UNSAVED if created is not None else row.revision)
+    before = {k: v for k, v in row._mapping.items() if k != "revision"}
     stored = _stored_entries(conn, ws)
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
@@ -654,7 +680,9 @@ def set_ai_settings(
             """UPDATE ai_settings SET enabled = :enabled, remote_content_policy = :remote_content_policy,
                       daily_budget = :daily_budget, output_locale = :output_locale,
                       routing_generation_public = :generation_public, routing_generation_private = :generation_private,
-                      routing_embedding = :embedding, routing_rerank = :rerank, updated_at = now()
+                      routing_embedding = :embedding, routing_rerank = :rerank,
+                      -- ADR-042: never the same twice, so no later save reads as the revision a client holds
+                      updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
                WHERE workspace_id = :ws"""
         ),
         body.model_dump(include={"enabled", "remote_content_policy", "output_locale"})
@@ -665,4 +693,4 @@ def set_ai_settings(
     removed = list(stored.keys() - saved.keys())
     if removed:  # after the routing update, so the settings row no longer points at them
         _remove_entries(conn, ws, removed)
-    return read_settings(conn, ws)
+    return read_settings(conn, ws, ctx.config.host_models)
