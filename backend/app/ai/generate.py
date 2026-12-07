@@ -4,17 +4,18 @@ slot, then sent through the egress, or left waiting for the connector.
 `step` routes the call (`routing.route`), then reads the content of the resources the call names itself, in the same
 transaction and on the same snapshot (REPEATABLE READ: the content is as it was when routed, never a later version of it
 under the policy read before; T053 R2-02), and has the request body made of that content only: the prompt function
-(`Request.prompt`) gets nothing else, no connection, so the body carries no content but that of the resources the call
-names and the egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the caller's
-part). The body is copied as soon as it is made, so nothing the prompt function keeps can change what is handed to the
-egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: nothing is generated (`Skipped`,
-`resource_not_found`). Then:
+(made by `Request.prompts`) gets nothing else, no connection, so the body carries no content but that of the resources
+the call names and the egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the
+caller's part). The body is copied as soon as it is made, so nothing the prompt function keeps can change what is
+handed to the egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: nothing is generated
+(`Skipped`, `resource_not_found`). Then:
 
 - no entry (`Route.entry_id` None): nothing is generated (`Skipped`, with routing's reason): content that no model may
   take, an empty slot (docs/12 section 4: that content is not generated), generation switched off. Nothing is sent or
   recorded.
 - a connector entry: the job waits (`Waiting`: the handler blocks it with `waiting_connector`, docs/34 section 5),
-  whether the connector is online or not. A connector fetches its requests; the queue that carries them
+  whether the connector is online or not; an entry whose connector was revoked is no entry (routing's
+  `connector_revoked`). A connector fetches its requests; the queue that carries them
   (connector_requests) comes with the connector protocol (T052), which also takes up the waiting jobs once their
   connector is back. Nothing is sent anywhere else (D16).
 - a host or remote entry: the egress sends it for the job's attempt (`lease`: an attempt that no longer holds its job
@@ -29,9 +30,9 @@ egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: 
   other refusal is raised (egress.Blocked) for the handler to end or retry the job, or to drop it on `lease_lost` (the
   job is no longer the attempt's).
 
-The prompt function may keep what it is given (T053 R4-01): once it has had content read for the host, it makes no body
-for a remote entry. When routing again finds a remote entry after that, the attempt ends (`Again`, with the refusal that
-routed it again) for the job to be tried again with a new request, its prompt function made anew for that attempt.
+Each body is made by a prompt function made for it (`Request.prompts`, T053 R4-01, R5-01): content read for the host
+never reaches a body made for a remote entry after routing again, and a body made again (at a new price, say) carries
+the content read for it alone, not that of an earlier one.
 """
 
 import copy
@@ -78,14 +79,15 @@ class Content:
 
 @dataclass(frozen=True)
 class Request:
-    """A generation over some of a workspace's resources. `prompt` makes the request body from their content, in the
-    order of `resource_ids`; the egress adds the model's name. A request is made for one attempt of a job: what its
-    prompt function keeps is not carried into another (see `Again`)."""
+    """A generation over some of a workspace's resources. `prompts` makes a new prompt function each time it is
+    called, one for each body `step` has made: the function makes the request body from the resources' content, in the
+    order of `resource_ids`, and the egress adds the model's name. What one prompt function keeps of what it was given
+    must not reach another (the caller's part, as the body's coming from the content alone is, ADR-031 point 4)."""
 
     purpose: str
     prompt_version: str
     resource_ids: Sequence[UUID]
-    prompt: Callable[[Sequence[Content]], Mapping[str, Any]]
+    prompts: Callable[[], Callable[[Sequence[Content]], Mapping[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -96,14 +98,6 @@ class Skipped:
 @dataclass(frozen=True)
 class Waiting:
     entry_id: UUID  # the connector entry the content is routed to
-
-
-@dataclass(frozen=True)
-class Again:
-    """Routed to a remote entry after the prompt function was given content read for the host: the job is to be tried
-    again with a new request (T053 R4-01)."""
-
-    reason: str  # the egress's refusal that had the call routed again
 
 
 def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tuple[Content, ...] | None:
@@ -117,7 +111,7 @@ def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tupl
 def step(
     engine: Engine, config: AppConfig, workspace_id: UUID, user_id: UUID, request: Request, *,
     lease: egress.Lease | None, timeout: float = 60.0, fake: Fake | None = None,
-) -> outbound.Reply | Skipped | Waiting | Again:  # fmt: skip
+) -> outbound.Reply | Skipped | Waiting:  # fmt: skip
     """The generation, routed now (see the module's docstring). `lease`: the job's attempt it is made for, None only
     for a call no job makes. Raises egress.Blocked when the egress refuses the call for a reason routing again does
     not answer, or after TRIES routes; ValueError for a request naming no resource."""
@@ -125,8 +119,6 @@ def step(
     if not ids:  # a call with no content is not routed by the egress (R2-03): a generation carries some
         raise ValueError("a generation is made over at least one resource")
     snapshot = engine.execution_options(isolation_level="REPEATABLE READ")
-    handed: str | None = None  # where the content the prompt function was last given was read for
-    rerouted = ""  # the refusal that had the call routed again
     for tried in range(1, TRIES + 1):
         with snapshot.begin() as conn:
             set_context(conn, workspace_id=workspace_id, user_id=user_id)
@@ -138,13 +130,11 @@ def step(
                 return Skipped(route.reason or "no_model")
             if route.location == "connector":
                 return Waiting(route.entry_id)
-            if handed is not None and handed != "remote" and route.location == "remote":
-                return Again(rerouted)  # what the prompt function kept of the host's content must not go out (R4-01)
             contents = _contents(conn, workspace_id, ids)
             if contents is None:  # gone, or put in the trash, since it was routed
                 return Skipped("resource_not_found")
-            handed = route.location
-            body = dict(copy.deepcopy(request.prompt(contents)))  # the egress's own: nothing kept elsewhere changes it
+            # made by a prompt function of its own, then copied: the egress's own, nothing kept elsewhere changes it
+            body = dict(copy.deepcopy(request.prompts()(contents)))
         call = egress.Call(
             workspace_id, user_id, route.entry_id, ids, request.purpose, request.prompt_version, body,
             role="generation", lease=lease, location=route.location,
@@ -156,5 +146,4 @@ def step(
                 return Skipped(refused.reason)
             if refused.reason not in REROUTE or tried == TRIES:
                 raise
-            rerouted = refused.reason
     raise AssertionError("unreachable")  # the loop returns or raises on its last try

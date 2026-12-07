@@ -7,6 +7,8 @@ Every "nothing reached it" is shown against an endpoint that also receives a pos
 received is compared whole (`received`, `sent`): no other field, message or fragment rides along.
 """
 
+import copy
+import hashlib
 import json
 import secrets
 import threading
@@ -20,7 +22,8 @@ from typing import Any
 import psycopg
 import pytest
 import test_egress
-from conftest import Account, LiveDatabase
+from conftest import ROOT, Account, LiveDatabase
+from jsonschema import Draft202012Validator, FormatChecker
 from sqlalchemy import Engine, event
 from test_ai_settings_api import add_connector
 from test_egress import (
@@ -56,7 +59,7 @@ jobs.register(
 )  # fmt: skip
 
 Prompt = Callable[[Sequence[generate.Content]], dict[str, Any]]
-Prompts = Callable[[], Prompt]  # makes a new prompt function for each attempt of a job, as generate.Request asks
+Prompts = Callable[[], Prompt]  # makes a new prompt function each time it is called (generate.Request.prompts)
 
 
 @pytest.fixture(autouse=True)
@@ -74,10 +77,29 @@ def titles(contents: Sequence[generate.Content]) -> dict[str, Any]:
     return {"messages": [{"role": "user", "content": " + ".join(c.title for c in contents)}], "max_tokens": 16}
 
 
+def accumulating(made: list[list[str]]) -> Prompts:
+    """Makes prompt functions that each keep the messages of every body they made and add to them, as a caller's own
+    might. `made` gets, for each one made, the titles it was given."""
+
+    def prompts() -> Prompt:
+        messages: list[dict[str, str]] = []
+        given: list[str] = []
+        made.append(given)
+
+        def prompt(contents: Sequence[generate.Content]) -> dict[str, Any]:
+            given.append(" + ".join(c.title for c in contents))
+            messages.append({"role": "user", "content": given[-1]})
+            return {"messages": messages, "max_tokens": 16}
+
+        return prompt
+
+    return prompts
+
+
 def handler(engine: Engine, config: AppConfig, prompts: Prompts = lambda: titles) -> worker.Handler:
     def run(job: jobs.Claimed, lost: Any) -> worker.Outcome:
         resources = [uuid.UUID(job.payload[k]) for k in ("resource_id", "with_id") if k in job.payload]
-        request = generate.Request("summarize", "p1", resources, prompts())
+        request = generate.Request("summarize", "p1", resources, prompts)
         lease = egress.Lease(job.id, job.lease_token)
         requested_by = uuid.UUID(job.payload["requested_by"])
         try:
@@ -86,8 +108,6 @@ def handler(engine: Engine, config: AppConfig, prompts: Prompts = lambda: titles
             return worker.Drop(refused.reason) if refused.reason == "lease_lost" else worker.Fail(refused.reason)
         if isinstance(got, generate.Waiting):
             return worker.Block(generate.WAITING_CONNECTOR)
-        if isinstance(got, generate.Again):
-            return worker.Retry(got.reason)
         return worker.Done()
 
     return worker.Handler(run)
@@ -273,7 +293,9 @@ def test_private_content_routed_to_a_connector_waits_and_never_goes_out(
     a note's job waits, blocked with waiting_connector, and stays so through later worker rounds; nothing is sent to
     the remote model, which the public article's job reaches (positive control), nor to the host model, which a note
     reached while it was in the private slot (positive control), and nothing is queued for the connector yet (T052).
-    With the connector marked online, a second note's job waits the same way."""
+    With the connector marked online, a second note's job waits the same way. R5-02: once the connector is revoked, the
+    same slot names no usable entry: a third note's job ends with nothing generated (`connector_revoked`), sending
+    nothing anywhere; the jobs already waiting stay so (T052 takes them up)."""
     account = make_account()
     settings(live_db, account)
     remote, local = recorders(), recorders()
@@ -295,10 +317,18 @@ def test_private_content_routed_to_a_connector_waits_and_never_goes_out(
         su.execute("UPDATE model_connectors SET last_seen_at = now() WHERE id = %s", (connector,))
     queued.append(queue(engine, account, note))
     work(engine, config)
+    with live_db.admin() as su:
+        su.execute("UPDATE model_connectors SET state = 'revoked', revoked_at = now() WHERE id = %s", (connector,))
+    queued.append(queue(engine, account, note))
+    work(engine, config)
+    request = generate.Request("summarize", "p1", [note], lambda: titles)
+    skipped = generate.step(engine, config, account.workspace_id, account.user_id, request, lease=None, timeout=5)
 
     assert [job(live_db, j) for j in queued] == [
         ("succeeded", None), ("blocked", "waiting_connector"), ("succeeded", None), ("blocked", "waiting_connector"),
+        ("blocked", "waiting_connector"), ("succeeded", None),
     ]  # fmt: skip
+    assert skipped == generate.Skipped("connector_revoked")
     assert received(remote) == [sent(public)] and received(local) == [sent(control_mark)]
     assert outcomes(live_db, account) == [("succeeded", None)] * 2
     with live_db.admin() as su:
@@ -345,8 +375,9 @@ def test_the_body_is_made_of_the_routed_content_only_and_is_the_egress_s_own(
 
 
 def versioned(live_db: LiveDatabase, account: Account, kind: str) -> tuple[uuid.UUID, dict[str, Any]]:
-    """A resource with a note and two versions of its clean body, the later one current; each part carries a fresh
-    mark. Returns the resource and what it holds now (its title, note and current body)."""
+    """A resource with a note and two versions of its clean body (canonical ASTs as contracts/content.schema.json has
+    them), the later one current; each part carries a fresh mark. Returns the resource and what it holds now (its
+    title, note and current body)."""
     resource, title = marked(live_db, account, kind)
     note, old, now = (f"{part}-{secrets.token_hex(6)}" for part in ("NOTE", "OLD", "BODY"))
     with live_db.admin() as su:
@@ -365,8 +396,21 @@ def versioned(live_db: LiveDatabase, account: Account, kind: str) -> tuple[uuid.
     return resource, {"title": title, "note": note, "body": ast(now)}
 
 
+CANONICAL = json.loads((ROOT / "fixtures" / "canonical_article.json").read_text(encoding="utf-8"))
+CONTENT = Draft202012Validator(
+    json.loads((ROOT / "contracts" / "content.schema.json").read_text(encoding="utf-8")), format_checker=FormatChecker()
+)
+
+
 def ast(mark: str) -> dict[str, Any]:
-    return {"type": "doc", "children": [{"type": "paragraph", "children": [{"type": "text", "value": mark}]}]}
+    """The fixture's article (fixtures/canonical_article.json), its title and first paragraph's text the mark, the
+    paragraph's hash made anew; valid by the contract."""
+    doc: dict[str, Any] = copy.deepcopy(CANONICAL)
+    doc["title"] = mark
+    doc["blocks"][0]["text"] = mark
+    doc["blocks"][0]["content_hash"] = hashlib.sha256(mark.encode()).hexdigest()
+    CONTENT.validate(doc)
+    return doc
 
 
 def whole(contents: Sequence[generate.Content]) -> dict[str, Any]:
@@ -619,10 +663,10 @@ def test_a_generation_over_no_resource_is_not_made(
     article, public = marked(live_db, account, "article")
     with pytest.raises(ValueError, match="at least one resource"):
         generate.step(engine, config, account.workspace_id, account.user_id,
-                      generate.Request("summarize", "p1", (), titles), lease=None, timeout=5)  # fmt: skip
+                      generate.Request("summarize", "p1", (), lambda: titles), lease=None, timeout=5)  # fmt: skip
     assert remote.requests == [] and runs(live_db, account) == []
-    got = generate.step(engine, config, account.workspace_id, account.user_id,
-                        generate.Request("summarize", "p1", (article,), titles), lease=None, timeout=5)  # fmt: skip
+    request = generate.Request("summarize", "p1", (article,), lambda: titles)
+    got = generate.step(engine, config, account.workspace_id, account.user_id, request, lease=None, timeout=5)
     assert isinstance(got, outbound.Reply) and received(remote) == [sent(public)]
 
 
@@ -854,7 +898,9 @@ def test_a_generation_stopped_by_a_new_price_or_a_new_day_is_tried_again(
     """R3-03 (ADR-036 point 5: an ordinary remote call stopped by price_changed is tried again at the new price;
     day_changed, reserved anew in the new day): a public article's job reaches the remote model's lookup; meanwhile
     the entry's prices change, or the run's day passes (the run moved to the day before). The last decision stops it,
-    settled at 0; step routes again and the request is written once, under a run of its own. The job succeeds."""
+    settled at 0; step routes again and the request is written once, under a run of its own. The job succeeds. R5-01:
+    each prompt function keeps its messages and adds to them; the body made again is made by a new one, so the one
+    request carries the article once."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -879,8 +925,9 @@ def test_a_generation_stopped_by_a_new_price_or_a_new_day_is_tried_again(
 
     during.append(once)
     queued = queue(engine, account, article)
-    work(engine, config)
-    assert changed == [change] and received(remote) == [sent(mark)]
+    made: list[list[str]] = []
+    work(engine, config, accumulating(made))
+    assert changed == [change] and made == [[mark], [mark]] and received(remote) == [sent(mark)]
     assert job(live_db, queued) == ("succeeded", None)
     with live_db.admin() as su:
         costs = su.execute(
@@ -895,31 +942,33 @@ def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
-    """R3-01, R4-01: a local_only article with a private title is routed to the host model in the private slot, and its
-    content read for it. Right then, before the egress decides, the user puts a public title on the article and lets
-    it go out (inherit), and the same entry is made a remote model and put in the public slot (its id kept). The egress
-    finds the entry no longer where it was routed (`entry_changed`). Each attempt's prompt function keeps the messages
-    of every body it made and adds to them: the one given the private title makes no body for the remote model. The
-    attempt ends to be tried again (`Again`); the next attempt's prompt function reads the article anew, and the remote
-    model gets the public title alone."""
+    """R3-01, R4-01, R5-04: a local_only note's job reaches the host model in the private slot (positive control). A
+    local_only article with a private title is routed to the same entry, and its content read for it. Right then,
+    before the egress decides, the user puts a public title on the article and lets it go out (inherit), and the same
+    entry is made a remote model and put in the public slot (its id kept). The egress finds the entry no longer where
+    it was routed (`entry_changed`): the job routes again and reads the article again. Each prompt function keeps the
+    messages of every body it made and adds to them, and the one given the private title is not asked again: the
+    remote model gets the public title alone, and the host model nothing more than the control."""
     account = make_account()
     settings(live_db, account)
     remote, local = recorders(), recorders()
     config = cfg(live_config, host(local), allowed=allow(remote))
     moved = entry(live_db, account, "host", url(local))
     routing(live_db, account, generation_private=moved)
+    control, control_mark = marked(live_db, account, "note")
+    controlled = queue(engine, account, control)
+    work(engine, config)
+    assert received(local) == [sent(control_mark)]
     article, private = marked(live_db, account, "article", "local_only")
     public = f"PUBLIC-{secrets.token_hex(6)}"
-    made: list[list[str]] = []  # by attempt, the titles each attempt's prompt function was given
+    made: list[list[str]] = []
+    keeping = accumulating(made)
 
     def prompts() -> Prompt:
-        messages: list[dict[str, str]] = []  # kept from one body to the next
-        given: list[str] = []
-        made.append(given)
+        prompt = keeping()
 
-        def prompt(contents: Sequence[generate.Content]) -> dict[str, Any]:
-            given.append(" + ".join(c.title for c in contents))
-            messages.append({"role": "user", "content": given[-1]})
+        def changing(contents: Sequence[generate.Content]) -> dict[str, Any]:
+            body = prompt(contents)
             if made == [[private]]:
                 with live_db.admin() as su:
                     su.execute("UPDATE resources SET title = %s, ai_policy = 'inherit' WHERE id = %s",
@@ -929,19 +978,13 @@ def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
                     su.execute("UPDATE ai_settings SET routing_generation_private = NULL,"
                                " routing_generation_public = %s WHERE workspace_id = %s",
                                (moved, account.workspace_id))  # fmt: skip
-            return {"messages": messages, "max_tokens": 16}
+            return body
 
-        return prompt
+        return changing
 
     queued = queue(engine, account, article)
     work(engine, config, prompts)
-    assert made == [[private]]  # read for the host; the prompt function that kept it was not called for the remote
-    assert job(live_db, queued) == ("retry_wait", "entry_changed")
-    assert received(remote) == [] and received(local) == []
-    with live_db.admin() as su:
-        su.execute("UPDATE jobs SET next_run_at = now() WHERE id = %s", (queued,))
-    work(engine, config, prompts)
-    assert made == [[private], [public]]
-    assert received(remote) == [sent(public)] and received(local) == []
-    assert job(live_db, queued) == ("succeeded", None)
-    assert outcomes(live_db, account) == [("failed", "entry_changed"), ("succeeded", None)]
+    assert made == [[private], [public]]  # read for the host, then read again for the remote model by a new function
+    assert received(remote) == [sent(public)] and received(local) == [sent(control_mark)]
+    assert [job(live_db, j) for j in (controlled, queued)] == [("succeeded", None)] * 2
+    assert outcomes(live_db, account) == [("succeeded", None), ("failed", "entry_changed"), ("succeeded", None)]
