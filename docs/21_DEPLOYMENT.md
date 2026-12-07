@@ -104,7 +104,7 @@ curl -fsS https://你的域名/health/ready
 
 1. 权重放在宿主机上 ops 目录里的 `state/models/Qwen3-Embedding-0.6B/`（部署时才建，不在版本库里；`state/models` 在第 3 节第 5 步建好）。模板把 ops 目录里的 `state/models` 只读挂到 embed 的 `/models`，embed 以 10001 用户读它，所以目录与文件对任何用户可读就行，不用交给 10001，也不用另起容器往卷里拷。权重固定到模型仓库的一个版本：2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，embed 读的每个文件的 SHA-256 都记在 `ops/models.sha256`（其中 `model.safetensors` 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`）。
 
-   这里只写首次放置。`SNAPSHOT` 是下载好的快照目录，写绝对路径；Hugging Face 缓存里的快照也可以，那里的文件是指向同级 `blobs` 的链接，拷的时候换成链接指向的文件。先在一个新的空目录里准备，清单里的文件全部在、全部对，才改名成 embed 读的目录；任何一步失败就停下，embed 读的目录还不存在，失败留下的暂存目录（`state/models/.stage-*`）看过原因后删掉：
+   这里只写首次放置。`SNAPSHOT` 是下载好的快照目录，写绝对路径；Hugging Face 缓存里的快照也可以，那里的文件是指向同级 `blobs` 的链接，拷的时候换成链接指向的文件。先在一个新的空目录里准备，清单里的文件全部在、全部对，才改名成 embed 读的目录；任何一步失败就停下，embed 读的目录不会被改动，失败留下的暂存目录（`state/models/.stage-*`）看过原因后删掉：
 
    ```bash
    cd ops
@@ -116,7 +116,8 @@ curl -fsS https://你的域名/health/ready
      test -z "$(find "$STAGE" -type l)"            # 没有留下链接
      (cd "$STAGE" && sha256sum --strict --quiet -c "$SUMS")   # 清单里的每个文件都在、都对
      chmod -R a+rX "$STAGE"                        # mktemp 建的目录只有自己能读
-     mv "$STAGE" state/models/Qwen3-Embedding-0.6B )
+     mv -nT -- "$STAGE" state/models/Qwen3-Embedding-0.6B   # 目标已在（另一次放置刚放好）就不动它
+     test ! -e "$STAGE" )                          # 没改成名（mv -n 跳过时也返回 0）就是失败
    ```
 
    换模型版本（新版本另放、保留上一个能用的版本、切换、新版本起不来时退回）不在这一步：它和整套拓扑的升级与回滚一起，归部署演练（T036，第 8 节）。
