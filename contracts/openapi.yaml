@@ -2100,6 +2100,14 @@ paths:
       summary: 修改AI配置与预算
       tags:
       - settings
+      parameters:
+      - name: If-Match
+        in: header
+        required: false
+        description: 读到的 AISettings.revision，写成实体标签（"3"）或裸数字。带了就在设置行的锁下核对，不是当前的版本返回 412，什么都不改；不带就不核对（ADR-042）。界面总是带上。
+        schema:
+          type: string
+          minLength: 1
       responses:
         '200':
           description: 成功
@@ -2127,6 +2135,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: 幂等/状态冲突
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '412':
+          description: 资源版本不匹配
           content:
             application/json:
               schema:
@@ -2193,6 +2207,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '403':
           description: 权限不足
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 不存在或无权访问
           content:
             application/json:
               schema:
@@ -8870,6 +8890,43 @@ components:
         daily_spent_unknown:
           type: boolean
           description: 当日已花里有没有按预留计入的未知费用（ADR-036）。只读。
+        daily_spent_unbounded:
+          type: boolean
+          description: 当日（UTC）有没有一次没有费用上限（发出时价格不知道）、费用至今仍未知的云端调用。有的话，设了每日预算的工作区当日不再发往云端，直到它的费用知道或者到下一个 UTC 零点（ADR-036 第 5 条的 spend_unknown）；没设预算的不受影响。只读（ADR-042）。
+        revision:
+          type: string
+          pattern: ^[1-9][0-9]{0,18}$
+          description: 设置的版本，十进制数字写成的字符串，每次保存都变；从没保存过的工作区为 "1"。修改时原样放进 setAISettings 的 If-Match（ADR-042）。它可能大于 2^53，写成 JSON 数字时浏览器读不准，所以是字符串。只读。
+        host_models:
+          type: array
+          items:
+            type: object
+            properties:
+              base_url:
+                type: string
+                minLength: 1
+                maxLength: 2000
+              provider_type:
+                type: string
+                minLength: 1
+                maxLength: 50
+              role:
+                type: string
+                enum:
+                - generation
+                - embedding
+                - rerank
+              model_name:
+                type: string
+                minLength: 1
+                maxLength: 200
+            required:
+            - base_url
+            - provider_type
+            - role
+            - model_name
+            additionalProperties: false
+          description: 实例部署的本机模型（app_config.json 的 host_models），按配置里的顺序；没有时为空数组。工作区只能从中选用 location=host 的条目（ADR-028 第 5 条），四项与其中一条完全一致才能写入；与其中任何一条都不一致的已存 host 条目，就是实例撤下的条目（ADR-030 第 2 条）。地址都是不带用户信息、查询与片段的 http(s) 地址（实例配置拒绝别的写法），原样给出。只读（ADR-042）。
       required:
       - enabled
       - remote_content_policy
@@ -8880,6 +8937,9 @@ components:
       - providers
       - daily_spent
       - daily_spent_unknown
+      - daily_spent_unbounded
+      - revision
+      - host_models
       additionalProperties: false
     AISettingsWrite:
       type: object
@@ -9262,6 +9322,7 @@ components:
           type: string
           minLength: 1
           maxLength: 100
+          pattern: ^[^\u0000]*$
         location: &id019
           type: string
           enum:
@@ -9279,16 +9340,19 @@ components:
           type: string
           minLength: 1
           maxLength: 50
+          pattern: ^[^\u0000]*$
           description: openai_compatible、ollama、local_tei 等实现内定义的适配器名。
         base_url: &id022
           type: string
           minLength: 0
           maxLength: 2000
+          pattern: ^[^\u0000]*$
           description: location=connector 时留空：模型地址写在连接器本机配置里，服务器不知道也不保存。
         model_name: &id023
           type: string
           minLength: 1
           maxLength: 200
+          pattern: ^[^\u0000]*$
         connector_id: *id017
         enabled: *id008
         api_key_configured: *id008
@@ -9316,6 +9380,9 @@ components:
           type: string
           pattern: ^[0-9a-f]{64}$
           description: 条目的版本：模型身份、价格与密钥的指纹，不含密钥本身。探测请求回传它，条目变了就要重新确认（ADR-036）。只读。
+        retired:
+          type: boolean
+          description: 实例撤下的 host 条目：location=host，并且已存的地址、适配器、角色与模型名与 host_models 里的任何一条都不完全一致（ADR-030 第 2 条）；别的条目都为 false。服务端按已存的地址判定，不按 base_url 显示出来的样子。只读（ADR-042）。
       required:
       - id
       - name
@@ -9332,6 +9399,7 @@ components:
       - input_price
       - output_price
       - version
+      - retired
       additionalProperties: false
     AIProviderWrite:
       type: object

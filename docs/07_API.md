@@ -72,7 +72,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 `GET /jobs/{id}`、`POST /jobs/{id}/retry` 可见任务状态；retry 不绕开次数/预算：使用者的重试只接受失败的存入任务，已做的次数不清零，一个任务一共最多做 12 次（ADR-040）。`POST /resources/{id}/refresh` 更新外部信息，与重做正文/AI区分。`POST /exports` 返回耐久任务，`GET /exports/{id}` 返回私有产物。
 
-`GET/PUT /settings/ai` 和 `POST /settings/ai/test` 仅 settings:admin；GET 从不返回明文 Key。`POST/GET/DELETE /tokens` 用于管理令牌。初始化/登录/登出/当前用户为独立 auth 接口，不允许第三方 AI 调用初始化取得管理员权限。
+`GET/PUT /settings/ai` 和 `POST /settings/ai/test` 仅 settings:admin；GET 从不返回明文 Key。PUT 可以带 `If-Match`（GET 读到的 `revision`），不是当前版本返回 412，什么都不改；网页界面总是带上（[ADR-042](26_ADR.md)）。`POST/GET/DELETE /tokens` 用于管理令牌。初始化/登录/登出/当前用户为独立 auth 接口，不允许第三方 AI 调用初始化取得管理员权限。
 
 ## 7. 稳定性与可演进性
 

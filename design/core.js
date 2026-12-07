@@ -111,8 +111,11 @@
         if (v === '' || v === 'false' || v == null) return closeDialog(null);
         const data = {};
         $$('[name]', form).forEach((f) => { data[f.name] = f.type === 'checkbox' ? f.checked : f.value; });
-        if (o.validate) { const err = o.validate(data, v); if (err) { let e = $('.dialog__err', el); if (!e) { e = doc.createElement('div'); e.className = 'dialog__err'; form.appendChild(e); } e.textContent = err; return; } }
-        closeDialog(o.body && $$('[name]', form).length ? Object.assign(data, { _action: v }) : v);
+        const shown = (err) => { let e = $('.dialog__err', el); if (!e) { e = doc.createElement('div'); e.className = 'dialog__err'; form.appendChild(e); } e.textContent = err; };
+        const close = () => closeDialog(o.body && $$('[name]', form).length ? Object.assign(data, { _action: v }) : v);
+        // validate 可以返回 Promise（要等锁或等回应的校验）：有话就留在框里提示，没有就关；等的时候框被关掉了就什么也不做。
+        if (o.validate) { const err = o.validate(data, v); if (err && typeof err.then === 'function') { err.then((m) => { if (!openDialog || openDialog.el !== el) return; if (m) shown(m); else close(); }); return; } if (err) { shown(err); return; } }
+        close();
       };
       el.addEventListener('click', (e) => { const b = e.target.closest('[data-dialog]'); if (b) { e.preventDefault(); finish(b.dataset.dialog); } else if (e.target === el) closeDialog(null); });
       form.addEventListener('submit', (e) => { e.preventDefault(); const primary = $('.dialog__foot .btn--primary, .dialog__foot .btn--danger', el); finish(primary ? primary.dataset.dialog : 'true'); });
