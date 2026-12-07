@@ -12,9 +12,9 @@ import re
 import secrets
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
@@ -88,11 +88,11 @@ def offline_config() -> AppConfig:
 @dataclass(frozen=True)
 class LiveDatabase:
     name: str
-    admin_url: str  # superuser, connected to this database
+    admin_url: str = field(repr=False)  # superuser, connected to this database; with its password, never shown
     migrator: str
-    migrator_url: str
+    migrator_url: str = field(repr=False)
     app_role: str
-    app_url: str
+    app_url: str = field(repr=False)
 
     def admin(self) -> psycopg.Connection[Any]:
         return psycopg.connect(self.admin_url, autocommit=True)
@@ -306,3 +306,33 @@ def writes(csrf: str) -> dict[str, str]:
 
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+# ---------------------------------------------------------------- G5: real models (tests/live_model.py)
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--run-live",
+        action="store_true",
+        default=False,
+        help="run tests/evaluation (G5) against a real model, which costs money: only as scripts/run_gates.py runs G5",
+    )
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> Generator[None, None, None]:
+    """tests/evaluation calls a real model (G5, ADR-036 point 12): a run that would run any of it, or has --run-live,
+    stops here, before any test starts, unless it runs all of it and, with --run-live, nothing else
+    (live_model.filtered: G5 passes only on the evaluation set, ADR-025), with everything that allows a real model
+    (live_model.refusal). The outermost of the hook's wrappers, it sees the items before any plugin filters them (-k,
+    -m, --deselect, --lf) and after all of them."""
+    import live_model  # here, not at the top: it imports this module
+
+    collected = live_model.evaluating(items)
+    yield
+    reason = live_model.filtered(config, collected, items)
+    if reason is None and live_model.evaluating(items):
+        reason = live_model.refusal_for(config)
+    if reason is not None:
+        raise pytest.UsageError(reason)

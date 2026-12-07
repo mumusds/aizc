@@ -10,17 +10,18 @@ job still in flight holds part of it. The run is recorded with its job, and ends
 import dataclasses
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
 import psycopg
 import pytest
-from conftest import Account, LiveDatabase
+from conftest import Account, LiveDatabase, build_database
 from psycopg import sql
 from psycopg.rows import dict_row
 from sqlalchemy import Engine, text
@@ -821,6 +822,141 @@ def test_a_run_dated_before_its_job_still_counts(
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
     assert refused.value.reason == reason and fake.calls == []
+
+
+def plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", []):
+        yield from plan_nodes(child)
+
+
+JOB_READS: dict[str, tuple[str, dict[str, Any]]] = {
+    "what the job's runs settled": (
+        egress.PROBE_RUNS, {"most": egress.PROBE_MOST, "timeout": TIMEOUT, "grace": egress.PROBE_GRACE},
+    ),
+    "the run that decided the job": (probe.DECIDED, {"outcome": "ok"}),
+}  # fmt: skip
+RUN = """INSERT INTO ai_runs(id, workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state,
+                             result, created_at)
+         VALUES (%(id)s, %(ws)s, %(job)s, 'probe', repeat('0', 64), 'p1', 'm', %(state)s, %(result)s,
+                 %(at)s::timestamptz - make_interval(mins => %(age)s))"""
+# The job's runs, in the order they are made: each one's id, how it ended, when it was checked, and how many minutes
+# before the test's time it was made. The ok run made last has the smallest id and was checked first; the two made at
+# the same earlier time (the larger id first) are checked one way round, then the other (CHECKED). The one of those
+# with the smaller id decided the job: the first by when it was made, then by id; not the first by id alone, nor by
+# when it was checked, earliest or latest.
+LAST, DECIDING, LARGER = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=2**128 - 1)
+JOB_RUNS = (
+    (uuid.UUID(int=3), "failed", {"probe_outcome": "none"}, 3),
+    (LAST, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 1),
+    (LARGER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:01:00Z"}, 2),
+    (DECIDING, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:02:00Z"}, 2),
+)
+CHECKED = (
+    {DECIDING: "2026-12-01T00:02:00Z", LARGER: "2026-12-01T00:01:00Z"},
+    {DECIDING: "2026-12-01T00:01:00Z", LARGER: "2026-12-01T00:02:00Z"},
+)
+# A workspace's long history, all of it older than the probe's job: 1,000 runs of no job, and 100 other probe jobs of
+# 10 runs each, every one of them decided ok.
+HISTORY = (
+    """INSERT INTO ai_runs(workspace_id, purpose, input_hash, prompt_version, model_version, state, result, created_at)
+       SELECT %(ws)s, 'generation', repeat('0', 64), 'p1', 'm', 'succeeded', '{}', now() - make_interval(days => n)
+       FROM generate_series(1, 1000) n""",
+    """WITH other AS (INSERT INTO jobs(workspace_id, type, payload, dedupe_key)
+                     SELECT %(ws)s, 'ai_probe', '{}', 'history-' || n FROM generate_series(1, 100) n RETURNING id)
+       INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result,
+                           created_at)
+       SELECT %(ws)s, other.id, 'probe', repeat('0', 64), 'p1', 'm', 'succeeded',
+              '{"probe_outcome": "ok", "checked_at": "2026-01-01T00:00:00Z"}', now() - make_interval(hours => n)
+       FROM other CROSS JOIN generate_series(1, 10) n""",
+)
+
+
+@pytest.fixture
+def own_db() -> Iterator[LiveDatabase]:
+    """A database of one test's own: the planner's statistics are those of what the test puts in it, whatever other
+    tests left in theirs."""
+    with build_database() as db:
+        yield db
+
+
+def planned(
+    engine: Engine, ws: uuid.UUID, job: uuid.UUID, statement: str, params: dict[str, Any], seqscan: bool
+) -> Any:
+    """The plan of a read of the job's runs, made by the worker's role with the workspace set (row-level security)."""
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
+        if not seqscan:
+            conn.execute(text("SET LOCAL enable_seqscan = off"))
+        return conn.execute(text(f"EXPLAIN (FORMAT JSON) {statement}"), {"ws": ws, "job": job, **params}).scalar_one()
+
+
+def by_the_job_s_index(plan: Any) -> str | None:
+    """Why the plan does not read ai_runs by ai_runs_job on both the workspace and the job alone; None if it does."""
+    nodes = list(plan_nodes(plan[0]["Plan"]))
+    indexed = [node for node in nodes if "Index Name" in node]
+    if any(node["Node Type"] == "Seq Scan" for node in nodes) or [n["Index Name"] for n in indexed] != ["ai_runs_job"]:
+        return "scans: " + ", ".join(
+            f"{n['Node Type']} {n.get('Index Name', n.get('Relation Name', ''))}" for n in nodes
+        )
+    condition = indexed[0]["Index Cond"]
+    if not (re.search(r"\bworkspace_id = ", condition) and re.search(r"\bjob_id = ", condition)):
+        return f"index condition: {condition}"
+    return None
+
+
+def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabase) -> None:
+    """ADR-041: a probe reads its job's runs while it holds the settings row and the job's row, so it finds them by
+    the workspace and the job (`ai_runs_job`), not by going through the workspace's history. Both reads, what the
+    job's runs settled and the run that decided the job, are planned by the worker's role, row-level security on,
+    in a database of the test's own and with fresh statistics: first with the job's four runs alone and sequential
+    scans off (the planner would read a table this small whole); then with a long history added, as the planner is
+    set. Each time the one index the plan reads ai_runs by is ai_runs_job, its condition holding both the workspace
+    and the job; and the run that decided the job is still the job's first run that ended ok, by when it was made
+    and then by id."""
+    with own_db.admin() as su:
+        made = su.execute("INSERT INTO workspaces(name) VALUES ('plans') RETURNING id").fetchone()
+        assert made is not None
+        ws = uuid.UUID(str(made[0]))
+        made = su.execute(
+            "INSERT INTO jobs(workspace_id, type, payload, dedupe_key)"
+            " VALUES (%s, 'ai_probe', '{}', 'probe') RETURNING id",
+            (ws,),
+        ).fetchone()
+        assert made is not None
+        job = uuid.UUID(str(made[0]))
+        at = datetime.now(UTC)
+        for run, state, result, age in JOB_RUNS:
+            su.execute(RUN, {"id": run, "ws": ws, "job": job, "state": state, "result": json.dumps(result), "at": at,
+                             "age": age})  # fmt: skip
+        su.execute("ANALYZE ai_runs")
+    engine = create_db_engine(own_db.app_url, pool_size=1)
+    try:
+        found: dict[tuple[str, bool], str | None] = {}
+        for history in (False, True):
+            if history:
+                with own_db.admin() as su:
+                    for part in HISTORY:
+                        su.execute(part, {"ws": ws})
+                    su.execute("ANALYZE ai_runs")
+            for name, (statement, params) in JOB_READS.items():
+                found[name, history] = by_the_job_s_index(planned(engine, ws, job, statement, params, seqscan=history))
+            for checked in CHECKED:
+                with own_db.admin() as su:
+                    for run, when in checked.items():
+                        su.execute(
+                            "UPDATE ai_runs SET result = jsonb_set(result, '{checked_at}', to_jsonb(%s::text))"
+                            " WHERE id = %s",
+                            (when, run),
+                        )
+                with engine.begin() as conn:
+                    conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
+                    decided = conn.execute(text(probe.DECIDED), {"ws": ws, "job": job, "outcome": "ok"}).one()
+                assert (decided.id, decided.checked_at) == (DECIDING, checked[DECIDING])
+    finally:
+        engine.dispose()
+    assert found == {key: None for key in found}
+    assert len(found) == 4
 
 
 # T029 slice 4c-1: the last hop of a probe's attempt holds its job's row (ADR-036 point 6, "写出之前再核对一次"). The
