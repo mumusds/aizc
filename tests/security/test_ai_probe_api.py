@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2 as httpx
@@ -15,11 +16,27 @@ from conftest import Account, Contract, LiveDatabase, bearer, browser, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from test_ai_settings_api import AI, EMBED, LOCAL_GEN, REMOTE, add_connector, as_written, host, put, settings, signed_in
+from test_ai_settings_api import (
+    AI,
+    EMBED,
+    FAKE_REMOTE,
+    LOCAL_GEN,
+    REMOTE,
+    add_connector,
+    as_written,
+    host,
+    put,
+    settings,
+    signed_in,
+)
+from test_egress import remote_allowed  # noqa: F401  # a fixture
 
+from app import jobs, worker
 from app.ai import probe
+from app.ai.fake import Fake
 from app.api import ai_probe
 from app.config import AppConfig
+from app.db import create_db_engine
 from app.main import create_app
 
 TEST = "/api/v1/settings/ai/test"
@@ -280,15 +297,18 @@ def test_a_price_changed_past_a_double_s_precision_is_another_version(
     assert ask(page, csrf, confirm(after)).status_code == 202
 
 
+@pytest.mark.parametrize("input_price", ["1.50", "1.5" + "0" * 300], ids=["1.50", "300 zeros"])
 def test_a_price_written_another_way_is_the_same_version(
-    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
-) -> None:
+    input_price: str, ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase,
+    contract: Contract,
+) -> None:  # fmt: skip
     """1.50 stored around setAISettings is the amount 1.5, and 1e2 is 100: a save that only renames the entry writes
-    them as 1.5 and 100.0, and the version confirmed before still queues (R3-01)."""
+    them as 1.5 and 100.0, and the version confirmed before still queues (R3-01). So for 1.5 with 300 zeros, longer
+    than a stored value is read as it is (4b R2-01)."""
     account = make_account()
     page, csrf = signed_in(ai_app, account)
     (entry,) = save(page, csrf, PRICED)
-    priced_around_the_api(live_db, entry, '{"prices": {"input": 1.50, "output": 1e2}}')
+    priced_around_the_api(live_db, entry, '{"prices": {"input": ' + input_price + ', "output": 1e2}}')
     (before,) = contract.check("getAISettings", page.get(AI))["providers"]
     prices = {"input_price": before["input_price"], "output_price": before["output_price"]}
     (after,) = save(page, csrf, as_written(before, name="renamed") | prices)
@@ -428,3 +448,137 @@ def test_a_request_whose_session_ran_out_while_it_waited_is_401(
     assert response.status_code == 401, response.text
     assert contract.check("testAIProvider", response)["error"]["code"] == "unauthenticated"
     assert [row[0] for row in probe_jobs(live_db, account)] == [job]
+
+
+# T029 slice 4c-3: an entry shows its last probe's result (AIProvider.healthy, last_checked_at) only while the version
+# probed is the entry's own (ADR-036 point 6).
+
+CHECKED = "2026-12-05T12:34:56.123456+00:00"
+
+
+def probed(live_db: LiveDatabase, entry: dict[str, Any], record: Any, extra: str = "") -> None:
+    """The entry's capabilities hold `record` as its probe's result, with `extra` (JSON members) written into it."""
+    written = json.dumps(record)
+    if extra:
+        written = written[:-1] + ", " + extra + "}"
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE provider_configs SET capabilities = jsonb_set(capabilities, '{probe}', %s::jsonb) WHERE id = %s",
+            (written, entry["id"]),
+        )
+
+
+def shown(page: TestClient, contract: Contract, entry: dict[str, Any]) -> tuple[Any, Any]:
+    """The entry's healthy and last_checked_at as getAISettings shows them; the time as a datetime, which is in UTC
+    (R1-03)."""
+    (found,) = [e for e in contract.check("getAISettings", page.get(AI))["providers"] if e["id"] == entry["id"]]
+    when = None if found["last_checked_at"] is None else datetime.fromisoformat(found["last_checked_at"])
+    assert when is None or when.utcoffset() == timedelta(0)
+    return found["healthy"], when
+
+
+def written(entry: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """A probe's result as the write-back writes it, for that entry's version."""
+    return {"healthy": True, "checked_at": CHECKED, "job_id": str(uuid.uuid4()), "run_id": str(uuid.uuid4()),
+            "version": entry["version"]} | changes  # fmt: skip
+
+
+AT = datetime(2026, 12, 5, 12, 34, 56, 123456, tzinfo=UTC)
+LAST = datetime(9999, 12, 31, 23, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, (True, AT)),
+        ({"healthy": False}, (False, AT)),
+        ({"checked_at": "2026-12-05T18:04:56.123456+05:30"}, (True, AT)),  # another offset, the same time
+        ({"version": "0" * 64}, (None, None)),  # another version: the entry changed since
+        ({"run_id": None}, (None, None)),  # not a result as written
+        ({"healthy": "true"}, (None, None)),
+        ({"checked_at": "now"}, (None, None)),
+        ({"checked_at": "10000-01-01T00:59:59+00:00"}, (None, None)),  # no Python datetime holds these
+        ({"checked_at": "9999-12-31T23:59:59-01:00"}, (None, None)),
+        ({"checked_at": "0001-01-01T00:00:00+14:00"}, (None, None)),
+        ({"checked_at": "2026-12-05T12:34:56+00:00 BC"}, (None, None)),
+        ({"checked_at": "10000-01-01T00:30:00+01:00"}, (True, LAST)),  # R1-01: in 9999 in UTC
+        ({"checked_at": "9999-12-31T23:30:00Z"}, (True, LAST)),
+    ],
+    ids=[
+        "ok", "failed", "offset", "another version", "no run", "not a boolean", "now", "10000", "9999 -01",
+        "0001 +14", "BC", "10000 +01", "9999 Z",
+    ],
+)  # fmt: skip
+def test_an_entry_shows_its_last_probe_only_while_it_is_the_version_probed(
+    changes: dict[str, Any], expected: tuple[Any, Any], ai_app: FastAPI, make_account: Callable[..., Account],
+    live_db: LiveDatabase, contract: Contract,
+) -> None:  # fmt: skip
+    """ADR-036 point 6: healthy and last_checked_at come from the probe's result in the entry's capabilities, given
+    only while its version is the entry's current one; a result not as the write-back writes it, or a check time no
+    datetime holds in UTC, shows as never probed. Once the entry's price changes, so does its version, and the result
+    no longer shows."""
+    account = make_account()
+    page, csrf = signed_in(ai_app, account)
+    (entry,) = save(page, csrf, PRICED)
+    assert shown(page, contract, entry) == (None, None)  # never probed
+    probed(live_db, entry, written(entry, **changes))
+    assert shown(page, contract, entry) == expected
+    probed(live_db, entry, written(entry, **changes), extra='"note": ' + "9" * 5000)  # R1-02: other keys not read
+    assert shown(page, contract, entry) == expected
+    (changed,) = save(page, csrf, as_written(entry) | {"input_price": 101})
+    assert changed["version"] != entry["version"] and shown(page, contract, changed) == (None, None)
+
+
+def test_a_remote_fake_entry_s_version_tells_no_address_from_one_get_cannot_show(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R1-01 (ADR-036 point 6): the version counts whether the stored address is one the settings take, which
+    for a remote fake entry is none (""). One written around the API that getAISettings shows as "" too is another
+    version, so the probe result no longer shows; the address put back, it shows again."""
+    app = create_app(live_config, fake=Fake())
+    try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        (entry,) = save(page, csrf, FAKE_REMOTE)
+        probed(live_db, entry, written(entry))
+        assert shown(page, contract, entry) == (True, AT)
+        for address, same in (("ftp://models.example/v1", False), ("", True)):
+            with live_db.admin() as su:
+                su.execute("UPDATE provider_configs SET base_url = %s WHERE id = %s", (address, entry["id"]))
+            (now,) = contract.check("getAISettings", page.get(AI))["providers"]
+            assert now["base_url"] == "" and (now["version"] == entry["version"]) is same
+            assert shown(page, contract, entry) == ((True, AT) if same else (None, None))
+    finally:
+        app.state.engine.dispose()
+
+
+@pytest.mark.usefixtures("remote_allowed")
+def test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry(
+    make_account: Callable[..., Account], live_db: LiveDatabase, live_config: AppConfig, contract: Contract
+) -> None:
+    """T029's acceptance: a remote fake entry saved through setAISettings, with the fake registered with the app and
+    the worker as a test builds them (ADR-036 point 10); testAIProvider queues its probe; the worker does it with the
+    fake; the receipt's status_url then shows the job succeeded, and the entry shows healthy, checked at the time its
+    run recorded."""
+    fake = Fake()
+    app = create_app(live_config, fake=fake)
+    engine = create_db_engine(live_config.database_url, pool_size=2)  # the runtime role, as the worker
+    try:
+        account = make_account()
+        page, csrf = signed_in(app, account)
+        (entry,) = save(page, csrf, FAKE_REMOTE | {"input_price": 100, "output_price": 100})
+        response = ask(page, csrf, confirm(entry))
+        assert response.status_code == 202, response.text
+        receipt = contract.check("testAIProvider", response)
+        claimed_at = time.monotonic()
+        job = jobs.claim(engine, account.workspace_id, [probe.AI_PROBE], lease=jobs.LEASE)
+        assert job is not None and str(job.id) == receipt["job_id"]
+        worker.run_job(engine, job, probe.handler(live_config, engine, fake=fake), jobs.LEASE, claimed_at)
+        assert contract.check("getJob", page.get(receipt["status_url"]))["state"] == "succeeded"
+        assert fake.calls == [(uuid.UUID(entry["id"]), probe.PURPOSE)]
+        with live_db.admin() as su:
+            runs = su.execute("SELECT result->>'checked_at' FROM ai_runs WHERE job_id = %s", (job.id,)).fetchall()
+        assert len(runs) == 1 and shown(page, contract, entry) == (True, datetime.fromisoformat(runs[0][0]))
+    finally:
+        engine.dispose()
+        app.state.engine.dispose()

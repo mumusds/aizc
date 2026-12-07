@@ -33,10 +33,9 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 
 from app import idempotency, jobs
-from app.ai import adapter, probe
+from app.ai import adapter, fingerprint, probe
 from app.ai.egress import _stored_price
 from app.api import schemas
-from app.api.ai_settings import version
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError
 
@@ -52,9 +51,7 @@ ENTRY = text(
     f"""SELECT e.location, e.role, e.provider_type, e.base_url, e.model_name, e.connector_id, e.enabled,
                CASE WHEN e.location = 'connector' THEN '' ELSE e.base_url END AS shown_base_url,
                e.base_url AS stored_base_url,
-               NULLIF((e.capabilities->'prices'->'input')::text, 'null') AS input_price_stored,
-               NULLIF((e.capabilities->'prices'->'output')::text, 'null') AS output_price_stored,
-               e.capabilities->>'key_mac' AS key_digest,
+               {fingerprint.stored("e.")},
                {_stored_price("input")} AS egress_input_price, {_stored_price("output")} AS egress_output_price,
                COALESCE(s.enabled, false) AS workspace_enabled
         FROM provider_configs e LEFT JOIN ai_settings s ON s.workspace_id = e.workspace_id
@@ -126,7 +123,7 @@ def test_ai_provider(
         ceiling = _ceiling(entry) if entry.location == "remote" else None
         if ceiling is not None and ceiling > Decimal(asked[1]).scaleb(-2):
             raise ApiError("invalid_request", MAX_COST_SHORT, details={"fields": ["body.max_cost"]})
-        if version(dict(entry._mapping)) != body.provider_version:
+        if fingerprint.version(dict(entry._mapping)) != body.provider_version:
             raise ApiError("provider_changed")
         payload = {
             "provider_config_id": asked[0],

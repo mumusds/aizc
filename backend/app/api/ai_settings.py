@@ -45,6 +45,14 @@ foreign key check does not wait for, and removing an entry meets its references 
 a reference must read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 
+Fake entries (provider_type fake, ADR-036 point 10) are taken only while a test registered the fake with the app
+(create_app's `fake`; production registers none). A remote fake entry has no address (base_url ""), since the fake
+connects nowhere; a host one must be listed in host_models, as any host entry. Without a fake registered, an entry
+added or switched on as a fake, or changed into one, is refused (422 at its provider_type), and so is a routing slot
+newly naming a fake entry. A stored fake entry sent back with the same name and identity, switched off, is kept as a
+host entry above is, so it never stops a save, and a slot that already named it may stay (the egress refuses its
+calls, fake_unavailable).
+
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
 location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
@@ -63,12 +71,12 @@ digest to tell entries apart is checked; it changes nothing. A key is never retu
 response says only api_key_configured.
 """
 
-import hashlib
 import json
 import math
 import sys
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation, localcontext
+from datetime import UTC, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -78,11 +86,12 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
-from app.ai import keys
-from app.ai.adapter import EXACT
+from app.ai import fingerprint, keys, probe
+from app.ai.fake import PROVIDER_TYPE as FAKE
+from app.ai.fake import address_taken
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import plain_http_url, shown_url
+from app.config import shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -113,8 +122,20 @@ WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed fo
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
 
+# ADR-036 point 6: an entry's last probe, as the write-back writes one (probe.WRITTEN_RESULT), else none: whether it
+# was healthy, its version, and when it was checked, in UTC, if a Python datetime holds that (R1-01: one written in
+# the year 10000 with an offset ahead of UTC may be in 9999 in UTC). Only these three are read: other keys of the
+# object are not (R1-02). CASE takes its branches in order, so nothing is cast before the shape was checked.
+_CHECKED_UTC = "CAST(capabilities->'probe'->>'checked_at' AS timestamptz) AT TIME ZONE 'UTC'"
+PROBED = f"""CASE WHEN {probe.WRITTEN_RESULT} THEN
+                 CASE WHEN extract(year FROM {_CHECKED_UTC}) BETWEEN 1 AND 9999 THEN
+                     jsonb_build_object('healthy', capabilities->'probe'->'healthy', 'checked_at', {_CHECKED_UTC},
+                                        'version', capabilities->'probe'->'version')
+                 END
+             END"""
+
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
-READ_SETTINGS = """
+READ_SETTINGS = f"""
     SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
@@ -125,12 +146,9 @@ READ_SETTINGS = """
                                   secret_ciphertext IS NOT NULL AS api_key_configured,
                                   capabilities->'prices'->'input' AS input_price,  -- ADR-036, null: not known
                                   capabilities->'prices'->'output' AS output_price,
-                                  -- what version hashes: the stored values to their last digit, not as doubles;
-                                  -- JSON null is no price, as a missing one
-                                  NULLIF((capabilities->'prices'->'input')::text, 'null') AS input_price_stored,
-                                  NULLIF((capabilities->'prices'->'output')::text, 'null') AS output_price_stored,
                                   base_url AS stored_base_url,
-                                  capabilities->>'key_mac' AS key_digest  -- ADR-036: never decrypted here
+                                  {fingerprint.stored()},  -- ADR-036: what version hashes; no key decrypted here
+                                  {PROBED} AS probe
                            FROM provider_configs WHERE workspace_id = w.id) p),
                     '[]') AS providers,
            -- ADR-036: today, a UTC day, is what the workspace's runs cost: settled at their actual cost, or at their
@@ -146,7 +164,7 @@ READ_SETTINGS = """
     -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
     CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
                        date_trunc('day', statement_timestamp(), 'UTC') + interval '24 hours' AS next) day
-    LEFT JOIN ai_settings s ON s.workspace_id = w.id"""
+    LEFT JOIN ai_settings s ON s.workspace_id = w.id"""  # noqa: S608  # fingerprint.stored is constant SQL
 
 
 def _decimal(amount: float | None) -> Decimal | None:
@@ -154,39 +172,15 @@ def _decimal(amount: float | None) -> Decimal | None:
     return None if amount is None else Decimal(repr(amount))
 
 
-NOT_SHOWN = ("created_at", "base_url", "stored_base_url", "key_digest", "input_price_stored", "output_price_stored")
-
-
-def _price(stored: str | None) -> str | None:
-    """A stored price (its JSON text) as version hashes it: a number as its exact amount, one way however it is
-    written (1.50 and 1.5 alike: a save rewrites 1.50 as 1.5 and the egress prices them alike), to its last digit
-    (read as doubles, prices stored around setAISettings could differ and hash alike; T029 slice 4a R2-01, R3-01);
-    any other JSON value as its text."""
-    if stored is None:
-        return None
-    try:
-        amount = Decimal(stored)
-    except InvalidOperation:  # a string, true, an object: never a price the egress takes
-        return stored
-    with localcontext(EXACT):  # normalize rounds to the context's precision: none here
-        return str(amount.normalize())
-
-
-def version(entry: Mapping[str, Any]) -> str:
-    """ADR-036: an entry's fingerprint, what a probe is confirmed for: its model identity, its prices and the keyed
-    digest of its key (key_mac), never the key, so encrypting the same key again keeps it. Any change to them is a new
-    version. The address counts as getAISettings shows it, with whether the stored one is plain: a stored address that
-    is not plain may hide a secret in what is not shown, and the last hop never sends to it, so the fingerprint must
-    not hash it (R3-06). A connector's address is the connector's own, so it does not count. The prices count as
-    the amounts stored (`_price`)."""
-    stored = entry["stored_base_url"]
-    address = ["", True] if entry["location"] == "connector" else [shown_url(stored), plain_http_url(stored)]
-    canonical = [
-        entry["location"], entry["role"], entry["provider_type"], *address, entry["model_name"],
-        None if entry["connector_id"] is None else str(entry["connector_id"]),
-        _price(entry["input_price_stored"]), _price(entry["output_price_stored"]), entry["key_digest"],
-    ]  # fmt: skip
-    return hashlib.sha256(json.dumps(canonical, separators=(",", ":")).encode("utf-8")).hexdigest()
+NOT_SHOWN = (
+    "created_at",
+    "base_url",
+    "stored_base_url",
+    "key_digest",
+    "input_price_stored",
+    "output_price_stored",
+    "probe",
+)
 
 
 MOST_SHOWN = Decimal(sys.float_info.max)  # the largest double, exactly
@@ -200,6 +194,16 @@ def _spent_shown(spent: Decimal) -> float:
     return shown if shown > 0 or spent == 0 else math.ulp(0.0)
 
 
+def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, datetime | None]:
+    """An entry's health and when it was checked, in UTC (AIProvider.healthy, last_checked_at): its last probe's
+    result (PROBED), only while the version probed is the entry's own (ADR-036 point 6: changed since, it was another
+    model, price or key), else null, as never probed."""
+    found = entry["probe"]
+    if found is None or found["version"] != version:
+        return None, None
+    return found["healthy"], datetime.fromisoformat(found["checked_at"]).replace(tzinfo=UTC)
+
+
 def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
@@ -210,19 +214,22 @@ def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
         embedding_dimension=1024,
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
-        providers=[
-            # healthy and last_checked_at come from probing, which T029 adds (ADR-036); never probed reads as null.
-            schemas.AIProvider(
-                **{k: v for k, v in e.items() if k not in NOT_SHOWN},
-                base_url=shown_url(e["base_url"]),
-                version=version(e),
-                healthy=None,
-                last_checked_at=None,
-            )
-            for e in row.providers
-        ],
+        providers=[_provider(e) for e in row.providers],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+    )
+
+
+def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
+    """An entry as getAISettings shows it."""
+    version = fingerprint.version(entry)
+    healthy, checked = _probed(entry, version)
+    return schemas.AIProvider(
+        **{k: v for k, v in entry.items() if k not in NOT_SHOWN},
+        base_url=shown_url(entry["base_url"]),
+        version=version,
+        healthy=healthy,
+        last_checked_at=checked,
     )
 
 
@@ -237,6 +244,8 @@ def _stored_entries(conn: Connection, ws: UUID) -> dict[UUID, SimpleNamespace]:
                       CAST(capabilities->'prices'->>'input' AS float8) AS input_price,
                       CAST(capabilities->'prices'->>'output' AS float8) AS output_price,
                       secret_ciphertext IS NOT NULL AS has_key, capabilities->>'key_mac' AS key_mac,
+                      -- key material as the egress counts it: a key_mac without its ciphertext, a JSON null one too
+                      capabilities->'key_mac' IS NOT NULL AS has_mac,
                       -- marked unreadable by the last hop, or no longer the ciphertext its digest was taken of
                       (capabilities ? 'key_unreadable' OR encode(sha256(secret_ciphertext), 'hex')
                           IS DISTINCT FROM capabilities->>'cipher_digest') AS key_damaged
@@ -258,7 +267,8 @@ def _as_stored(
     shows it, in every written field gets that entry's id, the earliest (created_at, id) such entry. Entries with ids
     claim theirs first, then those with a non-empty key, which also need the stored key_mac to be their key's, whether
     or not its ciphertext is still there (R2-04), then those without one (ADR-036 point 2). An address sent back as
-    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02)."""
+    shown, at the same location, is the stored address (closing check C-01; re-check C2-01, C2-02), unless the entry
+    becomes a fake sent with no address, which is what a remote fake has (4c-3b R1-02)."""
     claimed = {item.id for item in items if item.id is not None}
     free = [entry for entry in stored.values() if entry.id not in claimed]
     ids = [item.id for item in items]
@@ -286,7 +296,8 @@ def _as_stored(
             item = item.model_copy(update={"id": matched})
         entry = stored.get(item.id) if item.id is not None else None
         if entry is not None and item.location == entry.location and item.base_url == entry.shown_base_url:
-            item = item.model_copy(update={"base_url": entry.base_url})
+            made_fake = item.provider_type == FAKE != entry.provider_type and item.base_url == ""  # 4c-3b R1-02
+            item = item if made_fake else item.model_copy(update={"base_url": entry.base_url})
         out.append(item)
     return out
 
@@ -297,13 +308,15 @@ def _digest(master: bytes | None, api_key: str | None) -> str | None:
 
 
 def _key_kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
-    """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2)."""
+    """Whether a stored key stays on the entry: none is given, and it goes where it was sealed for (ADR-036 point 2).
+    A key_mac left without its ciphertext (a JSON null one too) counts, as the egress counts it as key material and
+    sends nothing where no key may go (4c-3b R4-01)."""
     entry = stored.get(item.id) if item.id is not None else None
     return (
         item.api_key is None
         and item.location == "remote"  # a host or connector row with a key, written around the API, loses it
         and entry is not None
-        and entry.has_key
+        and (entry.has_key or entry.has_mac)
         and _unchanged(item, stored, WHERE_KEY_GOES)
     )
 
@@ -318,10 +331,16 @@ def _kept(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
     entry = stored.get(item.id) if item.id is not None else None
     if entry is None:
         return False
-    if item.location in ("host", "remote"):
-        fields = ("name", *IDENTITY) if item.location == "host" else IDENTITY
-        return not item.enabled and item.api_key is None and _unchanged(item, stored, fields)
+    if item.location == "host":
+        return _kept_as_host(item, stored)
+    if item.location == "remote":
+        return not item.enabled and item.api_key is None and _unchanged(item, stored)
     return entry.connector_id == item.connector_id and (entry.enabled or not item.enabled)
+
+
+def _kept_as_host(item: schemas.AIProviderWrite, stored: Mapping[UUID, Any]) -> bool:
+    """Kept as a host entry the instance dropped is (ADR-030 point 2): same name and identity, switched off."""
+    return not item.enabled and item.api_key is None and _unchanged(item, stored, ("name", *IDENTITY))
 
 
 def _entry_problems(
@@ -344,9 +363,8 @@ def _entry_problems(
             if bad
         ]
         return fixed, ("connector_id" if state not in (None, "active") else None)
-    return (["connector_id"] if item.connector_id is not None else []), (
-        None if plain_http_url(item.base_url) else "base_url"
-    )
+    address = address_taken("remote", item.provider_type, item.base_url)  # a remote fake has none (ADR-036 point 10)
+    return (["connector_id"] if item.connector_id is not None else []), (None if address else "base_url")
 
 
 def _connector_states(
@@ -383,8 +401,11 @@ def _check_entries(
     stored: Mapping[UUID, Any],
     hosts: set[HostKey],
     connectors: Mapping[UUID, str],
+    fake_registered: bool,
+    left_out: set[int],
 ) -> tuple[list[str], set[UUID]]:
-    """Problems as field paths, and the ids of kept entries exempt from the host or connector rule they now break."""
+    """Problems as field paths, and the ids of kept entries exempt from the host, connector or fake rule they now
+    break. `left_out`: the items sent without a base_url, which ADR-030 point 2 compares as null."""
     problems: list[str] = []
     stale: set[UUID] = set()
     seen: set[UUID] = set()
@@ -394,6 +415,11 @@ def _check_entries(
             if item.id not in stored or item.id in seen:
                 problems.append(f"{at}.id")
             seen.add(item.id)
+        if item.provider_type == FAKE and not fake_registered:  # ADR-036 point 10
+            if item.id is not None and i not in left_out and _kept_as_host(item, stored):  # R2-01
+                stale.add(item.id)
+            else:
+                problems.append(f"{at}.provider_type")
         problems += [f"{at}.{field}" for field in _key_problems(item)]
         if item.location != "remote":  # ADR-036: host and connector entries are not billed
             problems += [f"{at}.{price}" for price in PRICES if getattr(item, price) is not None]
@@ -403,30 +429,32 @@ def _check_entries(
             stale.add(item.id)  # a host model the instance dropped, a revoked connector, an address it refuses
         elif live is not None:
             problems.append(f"{at}.{live}" if live else at)
-        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept: "" deletes it and saves the
-        # rest. An entry kept as stored because the settings no longer take its address (`stale`) can only be sent
-        # back as it is, api_key null (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not
-        # refused, so it never stops a save (R2-02).
-        plain = _plain(item) and f"{at}.base_url" not in problems
-        if plain and _key_kept(item, stored) and item.id not in stale:
+        # A key goes only over HTTPS (ADR-036 point 1), whether entered now or kept, so a kept one needs an https
+        # address (a remote fake has none, 4c-3b R2-03): "" deletes it and saves the rest. An entry kept as stored
+        # because the settings no longer take its address (`stale`) can only be sent back as it is, api_key null
+        # (ADR-036 point 2), and the last hop never sends to it (bad_url): it is not refused, so it never stops a
+        # save (R2-02).
+        if _key_kept(item, stored) and not _https(item) and item.id not in stale:
             problems.append(f"{at}.base_url")
     return list(dict.fromkeys(problems)), stale  # a field once, if two rules refuse it
 
 
 def _key_problems(item: schemas.AIProviderWrite) -> list[str]:
     """The fields a non-empty key refuses, whatever stored entry the item is taken for: only a remote entry takes a
-    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take and
-    whose scheme is https, so not another scheme (R4-01) nor a string that only looks like one (R5-01). The rest of
-    the check refuses such an address too, whatever entry the item is taken for."""
+    key, one the key rule allows (ADR-036 point 2), and only at an https address (point 1): one the settings take for
+    a remote entry of its adapter (none for a fake, 4c-3b R3-02) and whose scheme is https, so not another scheme
+    (R4-01) nor a string that only looks like one (R5-01). The rest of the check refuses such an address too, whatever
+    entry the item is taken for."""
     if not item.api_key:
         return []
     fields = ["api_key"] if item.location != "remote" or not keys.well_formed(item.api_key) else []
-    https = plain_http_url(item.base_url) and urlsplit(item.base_url).scheme == "https"
-    return [*fields, "base_url"] if item.location == "remote" and not https else fields
+    return [*fields, "base_url"] if item.location == "remote" and not _https(item) else fields
 
 
-def _plain(item: schemas.AIProviderWrite) -> bool:
-    return item.location == "remote" and item.base_url.split(":", 1)[0].lower() == "http"
+def _https(item: schemas.AIProviderWrite) -> bool:
+    """Whether the item's address is an https one a remote entry of its adapter may have (a remote fake has none)."""
+    address = item.base_url
+    return address_taken("remote", item.provider_type, address) and urlsplit(address).scheme == "https"
 
 
 def _refuse_model_changes_of_referenced(
@@ -498,7 +526,7 @@ def _save_key(
     entry = stored.get(item.id) if item.id is not None else None
     if item.api_key is None:
         stays = item.location == "remote" and _unchanged(item, stored, WHERE_KEY_GOES)
-        if entry is not None and not stays and (entry.has_key or entry.key_mac is not None):
+        if entry is not None and not stays and (entry.has_key or entry.has_mac):
             # not for the new address, or the entry is not remote: the key goes, and so does a key_mac left without
             # its ciphertext, which the version would otherwise still count (R3-01)
             conn.execute(text(DROP_KEY), {"ws": ws, "id": entry_id})
@@ -609,7 +637,9 @@ def set_ai_settings(
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
     connectors = _connector_states(conn, ws, items, stored, body.routing, before)
-    problems, stale = _check_entries(items, stored, hosts, connectors)
+    fake_registered = ctx.request.app.state.fake is not None
+    left_out = {i for i, item in enumerate(body.providers) if "base_url" not in item.model_fields_set}
+    problems, stale = _check_entries(items, stored, hosts, connectors, fake_registered, left_out)
     saved: dict[UUID, Any] = {}
     if not problems:
         saved = _save_entries(conn, ws, items, stored, master)

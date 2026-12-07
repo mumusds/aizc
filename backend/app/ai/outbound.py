@@ -422,6 +422,7 @@ def post_json(
     end: float | None = None,
     trust: Path | None = None,
     sending: Callable[[float], AbstractContextManager[dict[str, str] | None]] | None = None,
+    ready: Callable[[], None] | None = None,
 ) -> Reply:
     """Posts one JSON body to the target's base_url + path. Raises Refused before connecting when the target or any
     address it resolves to is not allowed, and Unavailable when the exchange fails or the reply cannot be shown complete
@@ -429,7 +430,8 @@ def post_json(
     point 4). The exchange ends at `end`, the caller's monotonic deadline, if given, so time spent before this call
     does not extend it; otherwise `timeout` seconds from now. `sending(end)` is entered once the connection is ready,
     before anything is written, and left once the request is written, before the reply is read; whatever it raises on
-    entry (Refused, say) ends the call with nothing sent. The headers it gives (a model's key) are sent with the
+    entry (Refused, say) ends the call with nothing sent; so does what `ready()` raises, called within it right
+    before anything is written, the headers checked. The headers it gives (a model's key) are sent with the
     request in place of any `headers` of the same name, whatever its case. Credentials go only over https: headers
     `sending` gives, and an Authorization header among `headers`, are refused otherwise (`insecure_transport`), the
     latter before connecting. `headers` is copied once, on entry, so what is checked is what is sent. The TLS context
@@ -474,6 +476,8 @@ def post_json(
                 kept = {name: value for name, value in headers.items() if name.lower() not in given_names}
                 if deadline.passed():  # checked right before anything is written
                     raise TimeoutError("timed out before anything was written")
+                if ready is not None:
+                    ready()
                 writing = True
                 conn.request(
                     "POST",

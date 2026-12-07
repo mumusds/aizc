@@ -18,7 +18,8 @@ from typing import Any
 import psycopg
 import pytest
 from conftest import Account, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
+from sqlalchemy.exc import OperationalError
 from test_ai_policy import add_resource
 from test_egress import VALID, _runs, cfg, runs, settings, url, waiting_on_a_lock
 from test_outbound import Recorder, allow
@@ -27,7 +28,7 @@ from app.ai import adapter, egress, outbound
 from app.ai.egress import Blocked, Call, send
 from app.ai.fake import Fake, vector
 from app.config import AppConfig, HostModel
-from app.db import create_db_engine
+from app.db import RuntimeRoleError, create_db_engine
 
 PRICES = {"input": 1.25, "output": 2.5}  # dollars per million tokens
 NOWHERE = "http://127.0.0.1:9/v1"  # a host fake's listed address: nothing connects to it
@@ -163,6 +164,32 @@ def test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake(
     assert answered(reply)["choices"][0]["message"]["content"] == json.dumps({"fake": True, "purpose": "summarize"})
     assert fake.calls == [(entry, "summarize")]
     assert runs(live_db, account)[-1] == ("succeeded", {"status": 200})
+
+
+def test_a_remote_fake_entry_with_an_address_is_refused_by_the_last_hop(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    remote_allowed: None,
+) -> None:  # fmt: skip
+    """4c-3b: a remote fake entry's only address is none, as the settings take it (ADR-036 point 10); one written
+    around the API with an address, whatever it is, is refused by the last hop as bad_url, a keyed one at an http
+    address too (not insecure_transport: no address of its is taken, R2-04), and the fake takes nothing."""
+    account = make_account()
+    settings(live_db, account)
+    fake = Fake()
+    for model, address, key_mac in (
+        ("fake-a", NOWHERE, None), ("fake-b", "https://llm.example.com/v1", None), ("fake-c", NOWHERE, "mac-of-a-key"),
+    ):  # fmt: skip
+        entry = add_entry(live_db, account, "remote", address, model=model)
+        if key_mac is not None:
+            with live_db.admin() as su:
+                su.execute(
+                    "UPDATE provider_configs SET capabilities = capabilities || jsonb_build_object('key_mac', %s::text)"
+                    " WHERE id = %s",
+                    (key_mac, entry),
+                )
+        assert blocked(engine, live_config, made(account, entry), fake) == "bad_url"
+    assert fake.calls == []
+    assert runs(live_db, account) == [("failed", {"error": "bad_url"})] * 3
 
 
 def test_the_fake_is_reached_only_through_every_decision_the_last_one_included(
@@ -466,6 +493,18 @@ def test_the_fake_answers_each_role_by_its_fixed_rules(
     assert reply["choices"][0]["message"]["content"] == '{"tags": ["rust"]}'
     # tokens: the request's text in UTF-8 bytes (héllo is 6), the reply's for output; the cost at the entry's prices
     assert reply["usage"] == {"prompt_tokens": 6, "completion_tokens": 18, "cost": Decimal("0.0000525")}
+    # a reply longer than max_tokens is cut to whole characters within it (one at least, none for 0), and counts no
+    # more: at 0 it costs its input only (6 tokens at $1.25 a million), as its ceiling allows (R1-04)
+    fake.reply_for("short", "aé€b")  # 1, 2, 3 and 1 bytes
+    for most, content, outputs in ((4, "aé", 3), (1, "a", 1), (0, "", 0)):
+        body = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": most}
+        cut = answered(send(engine, live_config, made(account, priced, "short", **body), fake=fake))
+        assert (cut["choices"][0]["message"]["content"], cut["usage"]["completion_tokens"]) == (content, outputs)
+    assert cut["usage"]["cost"] == Decimal("0.0000075")
+    fake.reply_for("wide", "€b")
+    body = {"messages": [{"role": "user", "content": "héllo"}], "max_tokens": 1}
+    wide = answered(send(engine, live_config, made(account, priced, "wide", **body), fake=fake))
+    assert (wide["choices"][0]["message"]["content"], wide["usage"]["completion_tokens"]) == ("€", 1)
     unpriced = add_entry(live_db, account, "remote", "", model="fake-u")
     assert "cost" not in answered(send(engine, live_config, made(account, unpriced), fake=fake))["usage"]
     # embedding and rerank run on the host only (docs/12 section 4): host fakes the instance lists
@@ -900,3 +939,65 @@ def test_a_reply_that_cannot_be_read_leaves_the_run_unknown_not_running(
         send(engine, live_config, made(account, entry), fake=Fake())
     assert settled(live_db, account) == ("unknown", None, None, None)
     assert runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})
+
+
+def unsafe_last_decision(
+    monkeypatch: pytest.MonkeyPatch, engine: Engine, found: BaseException, *, recording_fails: bool
+) -> list[str]:
+    """The last decision's connection, a new one (the pool emptied once the run was reserved), is refused by a connect
+    hook with `found`, as app.db's hook refuses a role that could bypass row-level security (RuntimeRoleError): that
+    one connection only, made by the thread deciding. Recording a run raises the database's error when
+    `recording_fails`. Returns the states the egress was asked to record runs as."""
+    armed: list[int] = []  # the thread whose next new connection is refused
+
+    def refuse(dbapi_connection: Any, record: Any) -> None:
+        if armed and armed[0] == threading.get_ident():
+            armed.clear()
+            dbapi_connection.close()  # as app.db's hook does: SQLAlchemy does not close it
+            raise found
+
+    event.listen(engine, "connect", refuse)
+    deciding_again, finishing, recorded = egress._decided_again, egress._finish, []
+
+    def at_the_decision(*args: Any) -> Any:
+        deciding, ready = deciding_again(*args)
+
+        def emptied_first(end: float) -> Any:
+            engine.pool.dispose()  # so the decision's connection is a new one
+            armed.append(threading.get_ident())
+            return deciding(end)
+
+        return emptied_first, ready
+
+    def finish(*args: Any, **kwargs: Any) -> Any:
+        recorded.append(args[3])
+        if recording_fails:
+            raise OperationalError("COMMIT", None, Exception("the connection closed"))
+        return finishing(*args, **kwargs)
+
+    monkeypatch.setattr(egress, "_decided_again", at_the_decision)
+    monkeypatch.setattr(egress, "_finish", finish)
+    return recorded
+
+
+@pytest.mark.parametrize("unsafe", [True, False], ids=["role unsafe", "another error"])
+def test_a_role_found_unsafe_by_the_last_decision_goes_on_as_it_is_and_nothing_more_is_written(
+    unsafe: bool, engine: Engine, live_config: AppConfig, live_db: LiveDatabase,
+    make_account: Callable[..., Account], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The last decision's new connection finds the database role unsafe, before anything is written, and recording
+    the run would raise the database's error. Nothing more is written with that role: the run is left as reserved,
+    and the same error goes on, for the worker to stop on it, not the one recording would raise in its place (4b-2
+    closing check's follow-up). Control: another error there is recorded as before, the run unknown, interrupted."""
+    account = make_account()
+    settings(live_db, account)
+    entry = add_entry(live_db, account, "remote", "", prices=PRICES)
+    found = RuntimeRoleError("found by a new connection") if unsafe else RuntimeError("the connection broke")
+    recorded, fake = unsafe_last_decision(monkeypatch, engine, found, recording_fails=unsafe), Fake()
+    with pytest.raises(type(found)) as raised:
+        send(engine, live_config, made(account, entry), fake=fake)
+    assert raised.value is found and fake.calls == []
+    if unsafe:
+        assert recorded == [] and settled(live_db, account) == ("running", None, None, None)
+    else:
+        assert recorded == ["unknown"] and runs(live_db, account)[-1] == ("unknown", {"error": "interrupted"})

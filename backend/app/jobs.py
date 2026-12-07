@@ -18,15 +18,22 @@ The transitions, each one short transaction timed by the database clock:
   (docs/16 section 2); while they run, the heartbeat can still renew the lease, and a lease that runs out can
   still be reaped and taken over.
 - fail: a retryable failure with attempts left waits in retry_wait, with exponential backoff counted from the
-  database's current time; any other failure ends the job failed.
+  database's current time; any other failure ends the job failed. For a job type with `ends`, what its records say,
+  asked under the job's row lock, comes first: succeeded ends the job succeeded; failed ends a retryable failure
+  failed, with the records' code.
 - block: the job waits for something outside the queue (a connector reply, for example). What it waits for is
   written in the same transaction, the same way complete writes. The lease is cleared; whoever blocked it moves
   it back.
 - reap: a running job whose lease has passed returns to retry_wait, claimable at once, if attempts are left;
-  otherwise it ends failed. Both record error_code lease_expired. Rows another transaction holds are skipped: a
-  worker inside a transition's final statements keeps the row, and its own lease check decides. Nothing else
-  takes an expired job back, so no job stays running past its lease only while something reaps. The worker loop
-  (T019's second slice) reaps each workspace before it claims there.
+  otherwise it ends failed. Both record error_code lease_expired. A job type whose own records say how its jobs end
+  (`JobType.ends`: an AI probe's runs) is asked first, under the job's row lock, how one whose last lease passed ends:
+  succeeded, failed with its code, or not yet, something of it still under way (left to the next round). Rows another
+  transaction holds are skipped: a worker inside a transition's final statements keeps the row, and its own lease
+  check decides. Nothing else takes an expired job back, so no job stays running past its lease only while something
+  reaps. The worker loop (T019's second slice) reaps each workspace before it claims there.
+- A job type with `ends` may also keep its own record of how each of its jobs ended for good (`JobType.ended`: an AI
+  probe's result on its entry), written by complete, fail and reap in the transaction that ends the job, under the
+  job's row lock, once the job's row has its end.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, a fingerprint (64 lowercase hex digits, a SHA-256: an AI probe's model entry version, ADR-036 point 6), or one
@@ -110,11 +117,40 @@ WhenFailed = Callable[["Writes", UUID, Mapping[str, Any], str], None]
 
 
 @dataclass(frozen=True)
+class Verdict:
+    """What a job type's own records say of one of its jobs, read under the job's row lock as it is about to end
+    (`JobType.ends`): `succeeded`; `failed`, with `code`; or `waiting`, something of the job still under way (an AI
+    probe's run in flight within its grace), which keeps a job whose last lease passed from being reaped yet.
+    `under_way` on a failure: something of the job is still under way besides, which may yet succeed; the reaper waits
+    for it as for `waiting` (ADR-036 point 6: a probe is not ended failed while a run of it is in flight within its
+    grace), while a worker writing its failure back ends the job on the failure, as its lease is the job's."""
+
+    state: Literal["succeeded", "failed", "waiting"]
+    code: str | None = None
+    under_way: bool = False
+
+
+# A job type whose own records decide how one of its jobs ends (ADR-036 point 6: an AI probe's runs): asked with the
+# workspace, the job's id and payload, in the transaction that ends the job, once it holds the job's row lock (so
+# whatever takes that lock before changing those records, as settling a probe's run does, is ordered with it). None:
+# they say nothing, and the job ends as the worker or the reaper was to end it. A type has this or `when_failed`.
+Ends = Callable[["Writes", UUID, UUID, Mapping[str, Any]], Verdict | None]
+
+# Such a type's own record of how one of its jobs ended for good (ADR-036 point 6: a probe's result written to its
+# entry): asked with the workspace, the job's id and payload and its end (`succeeded` or `failed`), in the transaction
+# that ends the job, holding the job's row lock, once the job's row says so. Whatever it raises rolls the end back with
+# it. Only a type with `ends` has it.
+Ended = Callable[["Writes", UUID, UUID, Mapping[str, Any], str], None]
+
+
+@dataclass(frozen=True)
 class JobType:
     name: str
     fields: Mapping[str, Kind]
     required: frozenset[str] = field(default_factory=frozenset)
     when_failed: WhenFailed | None = None
+    ends: Ends | None = None
+    ended: Ended | None = None
 
 
 @dataclass(frozen=True)
@@ -145,9 +181,14 @@ def register(job_type: JobType) -> None:
             raise ValueError(
                 f"field {name!r} of job type {job_type.name!r}: a kind is uuid, int, hex64 or a frozenset of str"
             )
+    if job_type.when_failed is not None and job_type.ends is not None:
+        raise ValueError(f"job type {job_type.name!r}: when_failed or ends, not both")
+    if job_type.ended is not None and job_type.ends is None:
+        raise ValueError(f"job type {job_type.name!r}: ended only with ends")
     frozen = JobType(
-        job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed
-    )
+        job_type.name, MappingProxyType(dict(job_type.fields)), frozenset(job_type.required), job_type.when_failed,
+        job_type.ends, job_type.ended,
+    )  # fmt: skip
     if _TYPES.setdefault(frozen.name, frozen) != frozen:  # a copy: later changes to the caller's dict do not count
         raise ValueError(f"job type {job_type.name!r} is already declared differently")
 
@@ -337,6 +378,21 @@ FROM held h WHERE j.id = h.id
 RETURNING j.id
 """)
 
+# A job whose last lease passed, held for its type's `ends` (none held elsewhere is waited for), and how it then ends.
+LOCK_EXPIRED = text("""
+SELECT 1 FROM jobs
+WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
+  AND lease_expires_at <= clock_timestamp()
+FOR NO KEY UPDATE SKIP LOCKED
+""")
+SUCCEED_EXPIRED = text("""
+UPDATE jobs SET state = 'succeeded', lease_token = NULL, lease_expires_at = NULL, error_code = NULL,
+    updated_at = clock_timestamp()
+WHERE id = :id AND workspace_id = :ws AND state = 'running' AND lease_token = :token
+  AND lease_expires_at <= clock_timestamp()
+RETURNING id
+""")
+
 # How long reaping waits for a row another transaction holds (a write-back of the job it reaps, say) before it leaves
 # that job to the next round: the worker's cycle is not held up by one job (closing check F3).
 REAP_LOCK_TIMEOUT = text("SET LOCAL lock_timeout = '200ms'")
@@ -422,7 +478,9 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
     which is the order a worker's write-back takes (the type's rows, then the job's), so the two never wait on each
     other in a circle (R8-04). Reaping does not wait for either: a row another transaction holds past
     REAP_LOCK_TIMEOUT, or a job row held at all, leaves the job to the next round, its record rolled back with it; so
-    does a job that finished, was renewed or was reaped meanwhile.
+    does a job that finished, was renewed or was reaped meanwhile. A job type with `ends` is asked first, holding the
+    job's row (one held elsewhere is left to the next round): succeeded or failed as its records say, a job they say
+    is still under way (`waiting`, or a failure `under_way`) left to the next round, else failed lease_expired.
     """
     with engine.begin() as conn:
         _scope(conn, workspace_id)
@@ -434,15 +492,36 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
             try:
                 _scope(conn, workspace_id)
                 conn.execute(REAP_LOCK_TIMEOUT)
-                _when_failed(conn, row.type, workspace_id, row.payload, LEASE_EXPIRED)
                 params = {"id": row.id, "ws": workspace_id, "token": row.lease_token, "code": LEASE_EXPIRED}
-                failed = conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is not None
+                declared = _TYPES.get(row.type)
+                verdict = None
+                if declared is not None and declared.ends is not None:
+                    if conn.execute(LOCK_EXPIRED, params).scalar_one_or_none() is None:
+                        transaction.rollback()
+                        continue  # held elsewhere, or no longer expired on that lease: the next round
+                    verdict = declared.ends(Writes(conn), workspace_id, row.id, row.payload)
+                if verdict is not None and (
+                    verdict.state == "waiting" or (verdict.state == "failed" and verdict.under_way)
+                ):
+                    transaction.rollback()
+                    continue  # still under way: the next round
+                if verdict is not None and verdict.state == "succeeded":
+                    end = "succeeded"
+                    reaped = conn.execute(SUCCEED_EXPIRED, params).scalar_one_or_none() is not None
+                else:
+                    end = "failed"
+                    if verdict is not None and verdict.code:
+                        params["code"] = _code(verdict.code)
+                    _when_failed(conn, row.type, workspace_id, row.payload, params["code"])
+                    reaped = conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is not None
+                if reaped:
+                    _ended(conn, row.type, workspace_id, row.id, row.payload, end)
             except OperationalError as error:
                 transaction.rollback()
                 if getattr(error.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
                     raise
                 continue  # a row held past the timeout: the next round
-            if not failed:
+            if not reaped:
                 transaction.rollback()
                 continue
             transaction.commit()
@@ -455,6 +534,16 @@ def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: M
     declared = _TYPES.get(job_type)
     if declared is not None and declared.when_failed is not None:
         declared.when_failed(Writes(conn), workspace_id, payload, code)
+
+
+def _ended(
+    conn: Connection, job_type: str, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any], end: str
+) -> None:
+    """The job type's own record of how a job ended for good (`JobType.ended`), in the transaction that ends it, once
+    the job's row says so."""
+    declared = _TYPES.get(job_type)
+    if declared is not None and declared.ended is not None:
+        declared.ended(Writes(conn), workspace_id, job_id, payload, end)
 
 
 def _held(job: Claimed) -> dict[str, Any]:
@@ -523,6 +612,7 @@ def complete(
     with _scoped(engine, job) as conn:
         _write_then(conn, job, write)
         _transition(conn, SUCCEED, _held(job))
+        _ended(conn, job.type, job.workspace_id, job.id, job.payload, "succeeded")
         if before_commit is not None:
             before_commit()
 
@@ -530,7 +620,8 @@ def complete(
 def fail(
     engine: Engine, job: Claimed, error_code: str, *, retryable: bool, before_commit: BeforeCommit | None = None
 ) -> str:
-    """Record a failed attempt; returns the new state, retry_wait or failed. Raises LeaseLost.
+    """Record a failed attempt; returns the new state: retry_wait or failed, or, as a type's `ends` says, succeeded.
+    Raises LeaseLost.
 
     The backoff counts from the database's current time when the failure is recorded. `before_commit` as in complete.
     """
@@ -543,6 +634,23 @@ def fail(
         "code": _code(error_code),
     }
     declared = _TYPES.get(job.type)
+    if declared is not None and declared.ends is not None:
+        ends = declared.ends
+        with _holding(engine, job) as conn:
+            verdict = ends(Writes(conn), job.workspace_id, job.id, job.payload)
+            ended = "succeeded"
+            if verdict is not None and verdict.state == "succeeded":
+                _transition(conn, SUCCEED, _held(job))
+            else:
+                if verdict is not None and verdict.state == "failed" and retryable:
+                    code = _code(verdict.code or error_code)
+                    params |= {"state": "failed", "again": False, "code": code}
+                ended = str(_transition(conn, FAIL, params))
+            if ended != "retry_wait":
+                _ended(conn, job.type, job.workspace_id, job.id, job.payload, ended)
+            if before_commit is not None:
+                before_commit()
+        return ended
     if not again and declared is not None and declared.when_failed is not None:
         # The type's record of the end first, then the job row's lock and the lease checked on the database's time,
         # as complete and block write back: a lease lost while the record waited rolls it all back (R3-03).
