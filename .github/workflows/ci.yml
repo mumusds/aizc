@@ -168,7 +168,8 @@ jobs:
     name: G3 PostgreSQL 17 与 G6 安全
     needs: [spec, authority]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # G3 与 G6 在 GitHub 的运行器上合计约 20 分钟（本机约 9 分钟），留出余量；超时取消的运行不算通过
+    timeout-minutes: 40
     services:
       postgres:
         # pgvector 的 pg17 镜像，与开发虚拟机的 tv-pg17 是同一个摘要；密码只用于这个一次性容器
