@@ -15,6 +15,12 @@ point 6, first item), in the order of docs/12 section 3:
   resource's own; one that comes from a preference or a factory default counts as local_only.
 - embedding and rerank: on this host only (D15), never for a secret; disabled content is still embedded so that it
   can be found.
+
+Which routing slot a generation call's content belongs to (docs/12 section 4) is `slot`: generation_public for content
+whose effective policy, with the global switches applied first (docs/12 section 3), is remote_allowed; that is, content
+`refusal` would let go to a remote model now. Anything else not disabled is generation_private: local_only content,
+and remote_allowed content that may not leave now (a switch off, or explicit_per_resource and the value not the
+resource's own), which counts as local_only. Disabled content has no slot: it goes to no generation model.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -144,3 +150,19 @@ def refusal(
         if any(c.policy != "remote_allowed" or (explicit_only and not c.explicit) for c in contents):
             return "policy_forbids_remote"
     return None
+
+
+Slot = Literal["generation_public", "generation_private"]
+
+
+def slot(contents: Iterable[Effective], *, remote_content_policy: str, remote_providers_allowed: bool) -> Slot | None:
+    """The routing slot of a generation call carrying content with these effective policies, None if any of it is
+    disabled (see the module's docstring)."""
+    contents = list(contents)
+    if any(c.policy == "disabled" for c in contents):
+        return None
+    may_leave = refusal(
+        contents, location="remote", role="generation", remote_content_policy=remote_content_policy,
+        remote_providers_allowed=remote_providers_allowed, workspace_enabled=True, entry_enabled=True,
+    ) is None  # fmt: skip
+    return "generation_public" if may_leave else "generation_private"
