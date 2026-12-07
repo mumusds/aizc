@@ -418,14 +418,15 @@ def _verdict(
     """Why the call may not go to the entry, from the values read; None if it may. `slots`: the settings row read
     (routing_generation_public and _private), None when there is none.
 
-    A generation call that carries content must also go to the entry routing gives that content now (docs/12 section
-    4; ADR-031 point 1, the part left to T053): the entry in the slot of its effective policy, the switches applied
-    (`policy.slot`), else `not_routed`. So a slot cleared or pointed elsewhere, a switch turned off, or a resource
-    tightened before the decision sends nothing to the entry routing chose before. A call with no content (a probe's
+    A generation call that carries content must also go to the entry routing gives that content now (docs/12 section 4;
+    ADR-031 point 1, the part left to T053): the entry in the slot of its effective policy, the switches applied
+    (`policy.slot`), else `not_routed`. The slot is taken again on the values read: after a slot is cleared or pointed
+    elsewhere, a switch turned off or a resource tightened, the call goes to the entry routing chose before only if the
+    content may still go there and the slot it now belongs to still names that entry. A call with no content (a probe's
     synthetic text) is not routed. The instance switch counts as off when it has no row (ADR-031 point 2: a row not
-    locked counts as off): content that may go out then belongs to generation_private, the stricter slot. A first
-    INSERT of the switch has no row to wait for, so a request already decided that way is still written to the private
-    slot's entry, never out (T053 R1-02, a stated limit)."""
+    locked counts as off): content that may go out then belongs to generation_private, the stricter slot. A first INSERT
+    of the switch has no row to wait for, so a request already decided that way is still written to the private slot's
+    entry, never out (T053 R1-02, a stated limit)."""
     if call.role is not None and entry.role != call.role:  # the entry was given another role since it was routed
         return "role_changed"
     try:

@@ -17,11 +17,14 @@ is not sent by the egress: the connector fetches its requests (docs/34). Until t
 them, a job so routed waits (`blocked`, `waiting_connector`), whether the connector is online or not; it is never
 sent elsewhere (D16).
 
-A route is read before the call; the egress decides again on what it locks. For a generation call carrying content
-that includes its slot (`egress._verdict`), so a slot cleared or pointed elsewhere, a switch turned off or a resource
-tightened after the route was read sends nothing to the old entry. Embedding and rerank are checked again on the entry
-only (still switched on, still this role, on this host, no secret): a call routed before their slot was cleared or
-pointed elsewhere may still go to the host entry routing chose, which may take that content all the same.
+A route is read before the call; the egress decides again on what it locks. For a generation call carrying content that
+includes its slot (`egress._verdict`): the slot is taken again on the values locked, so after a slot is cleared or
+pointed elsewhere, a switch turned off or a resource tightened, nothing is written to the old entry when the content may
+no longer go to it, or when its slot now names another entry or none; while the slot it now belongs to still names the
+old entry (both generation slots naming one host model, say), it goes there all the same. Embedding and rerank are
+checked again on the entry only (still switched on, still this role, on this host, no secret): a call routed before
+their slot was cleared or pointed elsewhere may still go to the host entry routing chose, which may take that content
+all the same.
 """
 
 from collections.abc import Sequence
