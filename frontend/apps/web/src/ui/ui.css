@@ -640,6 +640,65 @@ body:has(.statusbar) {
 }
 
 /* State pill: a short state in its tone's colour, a stadium as high as a small mark. */
+/* The prototype's switch: a track the thumb slides along; the track's radius is the pill's. */
+.switch {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-panel);
+  /* Not the prototype's --line-strong: off, the track stands 3:1 from its thumb and the panel (WCAG 1.4.11). */
+  background: var(--text-3);
+  vertical-align: middle;
+  cursor: pointer;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--bg-raised);
+  transition: transform var(--dur-fast) var(--ease);
+}
+.switch.is-on {
+  background: var(--accent);
+}
+.switch.is-on::after {
+  transform: translateX(16px);
+}
+.switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+/* docs/14 §6: on touch screens a switch takes touches a touch target wide and high, centred on its track. */
+@media (any-pointer: coarse) {
+  .switch::before {
+    content: '';
+    position: absolute;
+    top: calc((20px - var(--s-7)) / 2);
+    left: calc((36px - var(--s-7)) / 2);
+    width: var(--s-7);
+    height: var(--s-7);
+  }
+}
+/* Forced colours paint the track and the thumb with one system colour: lines draw both instead, and where the thumb
+   sits says whether the switch is on. */
+@media (forced-colors: active) {
+  .switch,
+  .switch::after {
+    border: 1px solid;
+  }
+  .switch::after {
+    top: 1px;
+    left: 1px;
+  }
+}
 .pill {
   display: inline-flex;
   align-items: center;
@@ -857,6 +916,11 @@ body:has(.statusbar) {
   color: var(--bg);
   font-size: var(--fs-sm);
   pointer-events: auto;
+}
+/* What a notice says may hold a name that is one long word (a model's): it breaks rather than run past the toast. */
+.toast > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .toast--warn {
   background: var(--warn);

@@ -2,7 +2,8 @@
 // styles themselves after the cascade; the focus ring; and the border an empty input is found by (1.4.11).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { colourOf, failures, pairsOf, type Rgba, type Theme, unbounded } from './contrast.testing.ts';
+import { readFileSync } from 'node:fs';
+import { colourOf, contrast, failures, pairsOf, type Rgba, type Theme, unbounded } from './contrast.testing.ts';
 import { rules, rulesOf, tokenBlocks } from './css.testing.ts';
 
 const THEMES: Record<string, Theme> = {
@@ -163,4 +164,46 @@ test('the check passes what a reader can read', () => {
   ]) {
     assert.deepEqual(sample(css), [], css);
   }
+});
+
+test('a switch, on or off, stands 3:1 from its thumb and from the panel it sits on, in both themes (1.4.11)', () => {
+  const ui = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const background = (selector: string) => {
+    const block =
+      new RegExp(`(?:^|\\n)${selector.replace(/[.:]/g, (c) => `\\${c}`)} \\{([^}]*)\\}`).exec(ui)?.[1] ?? '';
+    return /background: ([^;]+);/.exec(block)?.[1] ?? '';
+  };
+  const [off, thumb, on] = ['.switch', '.switch::after', '.switch.is-on'].map(background);
+  assert.ok(off && thumb && on, `${off}, ${thumb}, ${on}`);
+  const failing: string[] = [];
+  for (const [name, theme] of Object.entries(THEMES)) {
+    const colour = (value: string) => colourOf(value, theme, {}) as Rgba;
+    for (const [state, track] of [
+      ['off', off],
+      ['on', on],
+    ] as const) {
+      for (const [against, value] of [
+        ['thumb', thumb],
+        ['panel', 'var(--bg-raised)'],
+      ] as const) {
+        const ratio = contrast(colour(track), colour(value));
+        if (ratio < 3) failing.push(`${name}: ${state} ${track} on ${against} ${value} is ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+  assert.deepEqual(failing, []);
+});
+
+test('under forced colours a switch is drawn by lines, its track and its thumb, so where the thumb sits still shows', () => {
+  const forced = rules.filter(
+    ({ file, context }) => file.endsWith('ui.css') && context === '@media (forced-colors: active)',
+  );
+  const lined = (selector: string) =>
+    forced.some(
+      ({ selector: group, declarations }) =>
+        group.split(',').some((each) => each.trim() === selector) &&
+        declarations.some(({ property, value }) => property === 'border' && /^1px solid$/.test(value.trim())),
+    );
+  assert.ok(lined('.switch'), 'the track');
+  assert.ok(lined('.switch::after'), 'the thumb');
 });

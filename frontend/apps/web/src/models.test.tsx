@@ -1,19 +1,24 @@
 import { dom } from './dom.testing.ts';
 import assert from 'node:assert/strict';
 import { afterEach, mock, test } from 'node:test';
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
+import { keepSave, markOutdated, pendingSave, type Write } from './modelSaves.ts';
 import type { AISettings, Provider } from './Models.tsx';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 
-// Settings → Models (T029, ADR-042 point 3): what the table shows for each entry, and a reading that fails.
+// Settings → Models (T029, ADR-042 points 3 and 7): what the table shows for each entry, a reading that fails, and the
+// saves the switches make.
 const { document } = dom.window;
 const original = globalThis.fetch;
 const mounted: ReactRoot[] = []; // unmounted after each test: a page left open would still follow the address
 afterEach(async () => {
   mock.timers.reset();
+  keepSave(null); // a save left not known by a test is not the next one's
+  markOutdated(null); // nor a session it found outdated (each test's sessions are numbered from 1 again)
+  whoami = ME;
   for (const root of mounted.splice(0)) await act(async () => root.unmount());
   globalThis.fetch = original;
   document.body.replaceChildren();
@@ -22,34 +27,69 @@ const zh = catalogs['zh-CN'];
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const ME = { id: 'u1', workspace_id: 'w1', username: 'lin', csrf_token: 't', locale: 'zh-CN' };
+let whoami = ME; // who currentUser says is signed in: another tab may sign in as someone else
 
 let next = 0;
-const entry = (fields: Partial<Provider>): Provider => ({
-  id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
-  name: 'm',
-  location: 'remote',
-  role: 'generation',
-  provider_type: 'openai_compatible',
-  base_url: 'https://api.example.com/v1',
-  model_name: 'gpt-x',
+/**
+ * An entry as setAISettings keeps it (backend/app/api/ai_settings.py): only a remote one has prices; a connector one
+ * has no address, and names a connector of the workspace.
+ */
+const entry = (fields: Partial<Provider>): Provider => {
+  const location = fields.location ?? 'remote';
+  const remote = location === 'remote';
+  return {
+    id: `00000000-0000-4000-8000-${String((next += 1)).padStart(12, '0')}`,
+    name: 'm',
+    location,
+    role: 'generation',
+    provider_type: 'openai_compatible',
+    base_url: remote ? 'https://api.example.com/v1' : location === 'host' ? 'http://127.0.0.1:8081/v1' : '',
+    model_name: 'gpt-x',
+    connector_id: location === 'connector' ? '00000000-0000-4000-8000-0000000000cc' : null,
+    enabled: true,
+    api_key_configured: remote,
+    healthy: null,
+    last_checked_at: null,
+    input_price: remote ? 0.15 : null,
+    output_price: remote ? 0.6 : null,
+    version: 'a'.repeat(64),
+    retired: false,
+    ...fields,
+  };
+};
+/** AISettings as getAISettings gives them, read-only fields included. */
+type Read = AISettings & {
+  daily_spent: number;
+  daily_spent_unknown: boolean;
+  daily_spent_unbounded: boolean;
+  host_models: unknown[];
+};
+const ROUTING = { generation_public: null, generation_private: null, embedding: null, rerank: null };
+/** The instance's host models are those of the host entries not retired (ai_settings.py read_settings). */
+const settings = (providers: Provider[], fields: Partial<Read> = {}): Read => ({
   enabled: true,
-  api_key_configured: true,
-  healthy: null,
-  last_checked_at: null,
-  input_price: 0.15,
-  output_price: 0.6,
-  version: 'a'.repeat(64),
-  retired: false,
+  remote_content_policy: 'public_only',
+  daily_budget: null,
+  daily_spent: 0,
+  daily_spent_unknown: false,
+  daily_spent_unbounded: false,
+  embedding_dimension: 1024,
+  output_locale: null,
+  routing: ROUTING,
+  host_models: providers
+    .filter((each) => each.location === 'host' && !each.retired)
+    .map(({ base_url, provider_type, role, model_name }) => ({ base_url, provider_type, role, model_name })),
+  providers,
+  revision: '1',
   ...fields,
 });
-const settings = (providers: Provider[]): AISettings => ({ enabled: true, providers, revision: '1' });
 
 /** Answers currentUser, then each other request with the next of `answers`. */
 type Answer = (init?: RequestInit) => Response | Promise<Response>;
 function server(...answers: Answer[]) {
   const asked: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
-    if (url.endsWith('/auth/me')) return json(200, ME);
+    if (url.endsWith('/auth/me')) return json(200, whoami);
     asked.push(`${init?.method} ${url}`);
     const answer = answers.shift();
     if (!answer) throw new Error(`unexpected ${url}`);
@@ -58,18 +98,18 @@ function server(...answers: Answer[]) {
   return asked;
 }
 
-async function open(path = '/settings/models') {
+/** Renders the app at `path`; `strict`, inside StrictMode as main.tsx does (effects mounted twice). */
+async function open(path = '/settings/models', strict = false) {
   dom.window.history.replaceState(null, '', path);
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
   mounted.push(root);
-  await act(async () =>
-    root.render(
-      <Providers locale="zh-CN">
-        <Root />
-      </Providers>,
-    ),
+  const app = (
+    <Providers locale="zh-CN">
+      <Root />
+    </Providers>
   );
+  await act(async () => root.render(strict ? <StrictMode>{app}</StrictMode> : app));
   return container;
 }
 const rows = (container: Element) =>
@@ -92,6 +132,36 @@ const hangingBody: Answer = (init) =>
     { status: 200, headers: { 'content-type': 'application/json' } },
   );
 const notices = () => [...document.querySelectorAll('.toast')].map((t) => t.textContent);
+const switches = (container: Element) => [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+const click = (element: HTMLElement | undefined) => act(async () => element?.click());
+const GET = 'GET /api/v1/settings/ai';
+const PUT = 'PUT /api/v1/settings/ai';
+
+type Body = Record<string, unknown> & { providers: Record<string, unknown>[] };
+const READ_ONLY = new Set(['revision', 'daily_spent', 'daily_spent_unknown', 'daily_spent_unbounded', 'host_models']);
+const ENTRY_READ_ONLY = new Set(['api_key_configured', 'healthy', 'last_checked_at', 'version', 'retired']);
+const without = (fields: object, keys: Set<string>) =>
+  Object.fromEntries(Object.entries(fields).filter(([key]) => !keys.has(key)));
+/** ADR-042 point 7: the settings read, sent back whole, but for the read-only fields. */
+const sent = (read: Read): Body => ({
+  ...without(read, READ_ONLY),
+  providers: read.providers.map((each) => without(each, ENTRY_READ_ONLY)),
+});
+/** A setAISettings request as it was sent: its If-Match and its body. */
+const saved = (init: RequestInit | undefined) => ({
+  ifMatch: (init?.headers as Record<string, string> | undefined)?.['If-Match'],
+  body: JSON.parse(String(init?.body)) as Body,
+});
+/** Answers with `response`, keeping the request in `sends`. */
+const keep =
+  (sends: (RequestInit | undefined)[], response: () => Response): Answer =>
+  (init) => {
+    sends.push(init);
+    return response();
+  };
+const flush = async () => {
+  for (let turn = 0; turn < 5; turn += 1) await act(async () => {});
+};
 
 test('the models section sits between preferences and access tokens, and reads the settings once', async () => {
   const asked = server(() => json(200, settings([])));
@@ -140,21 +210,43 @@ test('each entry shows its place, role, model, prices and one state, in the orde
   const remote = zh['settings.models.remote'];
   const generation = zh['settings.models.role.generation'];
   assert.deepEqual(rows(container), [
-    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine],
-    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down']],
-    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested']],
-    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off']],
-    ['本机', zh['settings.models.host'], zh['settings.models.role.embedding'], 'bge-m3', zh['settings.models.retired']],
-    ['旧的', zh['settings.models.host'], zh['settings.models.role.rerank'], 'gpt-x', zh['settings.models.retired']],
-    ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested']],
+    ['云端', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.ok'] + checkedLine, ''],
+    ['坏的', remote, generation, `gpt-x${price('US$2.50', 'US$10.1234')}`, zh['settings.models.down'], ''],
+    ['没价', remote, generation, `gpt-x${zh['settings.models.no_price']}`, zh['settings.models.untested'], ''],
+    ['停用', remote, generation, `gpt-x${price('US$0.15', 'US$0.60')}`, zh['settings.models.off'], ''],
+    [
+      '本机',
+      zh['settings.models.host'],
+      zh['settings.models.role.embedding'],
+      'bge-m3',
+      zh['settings.models.retired'],
+      '',
+    ],
+    ['旧的', zh['settings.models.host'], zh['settings.models.role.rerank'], 'gpt-x', zh['settings.models.retired'], ''],
+    ['内网', zh['settings.models.connector'], generation, 'gpt-x', zh['settings.models.untested'], ''],
     [
       `替身${zh['settings.models.fake']}`,
       remote,
       generation,
       `gpt-x${price('US$0.15', 'US$0.60')}`,
       zh['settings.models.untested'],
+      '',
     ],
   ]);
+  // Every entry has a switch, named by the entry and showing whether it is on.
+  assert.deepEqual(
+    switches(container).map((each) => [each.getAttribute('aria-label'), each.getAttribute('aria-checked')]),
+    [
+      ['云端', 'true'],
+      ['坏的', 'true'],
+      ['没价', 'true'],
+      ['停用', 'false'],
+      ['本机', 'true'],
+      ['旧的', 'false'],
+      ['内网', 'true'],
+      ['替身', 'true'],
+    ],
+  );
   const tones = [...container.querySelectorAll('tbody .pill')].map((pill) => pill.className);
   assert.deepEqual(tones, [
     'pill pill--ok',
@@ -336,4 +428,1267 @@ test('a 401 whose body is still coming when the section closes ends no session f
   await act(async () => {});
   assert.equal(dom.window.location.pathname, '/settings/tokens');
   assert.ok(!notices().includes(zh['auth.unavailable']));
+});
+
+// Saves (ADR-042 point 7): each switch is one whole setAISettings, from the settings last read.
+
+test('a switch is one whole save of the settings read, with their revision; the answer is shown, its revision sent next', async () => {
+  const a = entry({ name: '甲', healthy: true });
+  // The host entry is one of the instance's host models, as the server reads it: no prices, no key.
+  const host = { base_url: 'http://tei:80', provider_type: 'tei', role: 'embedding', model_name: 'bge-m3' } as const;
+  const b = entry({ name: '乙', location: 'host', ...host });
+  const read = settings([a, b], {
+    routing: { ...ROUTING, generation_public: a.id, embedding: b.id },
+    daily_budget: 5,
+    daily_spent: 1.25,
+    revision: '7',
+  });
+  assert.deepEqual(read.host_models, [host]);
+  assert.deepEqual([b.input_price, b.output_price, b.api_key_configured], [null, null, false]);
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: [{ ...a, enabled: false }, b], revision: '8' })),
+    keep(sends, () => json(200, { ...read, revision: '9' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  const off = sent(read);
+  off.providers[0] = { ...off.providers[0], enabled: false };
+  assert.deepEqual(saved(sends[0]), { ifMatch: '"7"', body: off });
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false', 'the answer is shown');
+  assert.equal(rows(container)[0]?.[4], zh['settings.models.off']);
+  await click(switches(container)[0]);
+  assert.equal(saved(sends[1]).ifMatch, '"8"', 'the revision the answer gave');
+  assert.equal(saved(sends[1]).body.providers[0]?.enabled, true);
+  assert.deepEqual(asked, [GET, PUT, PUT]);
+  assert.deepEqual(notices(), []);
+});
+
+test('while a save is on its way the switches wait, and a second click sends nothing', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' }), entry({ name: '乙' })]);
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await act(async () => {
+    switches(container)[0]?.click();
+    switches(container)[1]?.click(); // the same turn: before the switches are drawn as waiting
+  });
+  assert.ok(switches(container).every((each) => each.disabled));
+  assert.deepEqual(asked, [GET, PUT]);
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.ok(switches(container).every((each) => !each.disabled));
+});
+
+test('a retired entry still on holds other saves back, by name; a retired entry switched off cannot be switched on', async () => {
+  const asked = server(() =>
+    json(
+      200,
+      settings([
+        entry({ name: '别的' }),
+        entry({ name: '撤下的', location: 'host', role: 'embedding', retired: true }),
+        entry({ name: '旧的', location: 'host', role: 'rerank', retired: true, enabled: false }),
+      ]),
+    ),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await click(switches(container)[2]);
+  assert.deepEqual(asked, [GET], 'nothing sent');
+  assert.deepEqual(notices(), [
+    zh['settings.models.retired_first'].replace('{name}', '撤下的'),
+    zh['settings.models.retired_on'],
+  ]);
+});
+
+test('switching off a retired entry switches every retired entry off in the same save; slots naming them stay', async () => {
+  const other = entry({ name: '别的' });
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const two = entry({ name: '二', location: 'host', role: 'rerank', retired: true });
+  const old = entry({ name: '旧', location: 'host', role: 'embedding', retired: true, enabled: false });
+  const read = settings([other, one, two, old], { routing: { ...ROUTING, embedding: one.id, rerank: two.id } });
+  const sends: (RequestInit | undefined)[] = [];
+  const after = [other, { ...one, enabled: false }, { ...two, enabled: false }, old];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(200, { ...read, providers: after, revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[2]);
+  const expected = sent(read);
+  expected.providers = expected.providers.map((each, at) => (at === 0 ? each : { ...each, enabled: false }));
+  assert.deepEqual(saved(sends[0]).body, expected);
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.deepEqual(notes(container), [], 'none left on');
+});
+
+test('a save refused because the settings were saved elsewhere reads them again and says so; it is not sent again', async () => {
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.ok(
+    container.querySelector('table') === null,
+    'the settings read are known to be old: nothing is saved from them',
+  );
+  assert.deepEqual(notices(), [], 'nothing said to have been read yet');
+  await act(async () =>
+    reading(json(200, settings([entry({ name: '别处改过的', enabled: false })], { revision: '5' }))),
+  );
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.equal(rows(container)[0]?.[0], '别处改过的');
+  assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+});
+
+for (const [status, code, key] of [
+  [422, 'body.providers', 'settings.not_saved'],
+  [409, 'provider_in_use', 'settings.models.in_use'],
+  [409, 'conflict', 'settings.not_saved'],
+  [403, 'forbidden', 'settings.not_saved'],
+  [429, 'rate_limited', 'settings.not_saved'],
+  [503, 'encryption_unavailable', 'settings.models.key_unavailable'],
+] as const) {
+  test(`a save refused with ${status} ${code} says why and keeps the settings read; it is not sent again`, async () => {
+    const asked = server(
+      () => json(200, settings([entry({ name: '甲' })])),
+      () => json(status, { error: { code } }),
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    assert.deepEqual(asked, [GET, PUT]);
+    assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'true');
+    assert.deepEqual(notices(), [zh[key]]);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('a yes whose body never came is a save made: the settings are read again to show it', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const asked = server(
+    () => json(200, settings([one])),
+    hangingBody,
+    () => json(200, settings([{ ...one, enabled: false }], { revision: '2' })),
+  );
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => mock.timers.tick(30_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a resend answered yes whose body never came is the save made too: read again to show it', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const asked = server(
+    () => json(200, settings([one])),
+    () => json(502, {}),
+    () => json(200, settings([one])),
+    hangingBody,
+    () => json(200, settings([{ ...one, enabled: false }], { revision: '2' })),
+  );
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => mock.timers.tick(30_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+  assert.ok(pendingSave() === null);
+});
+
+// Not known whether a save was made (ADR-042 point 7): the section shows only a note until the settings are read.
+
+test('a save with no answer shows only a note; read at a newer revision, the settings are shown with a word to check', async () => {
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => new Promise<Response>((resolve) => (reading = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.ok(container.querySelector('table') === null, 'the settings shown before are not shown');
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  await act(async () => reading(json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' }))));
+  assert.deepEqual(asked, [GET, PUT, GET], 'never sent again');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('read at the revision it named, the save is sent again as it was; the yes to that is the save', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '4' });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => {
+      throw new TypeError('offline');
+    }),
+    () => json(200, read),
+    keep(sends, () => json(200, settings([{ ...one, enabled: false }], { revision: '5' }))),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  assert.equal(saved(sends[0]).ifMatch, '"4"');
+  assert.deepEqual(saved(sends[1]), saved(sends[0]), 'the same body, the same If-Match');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']], 'the notice of the save, once it is made');
+  assert.ok(pendingSave() === null);
+});
+
+for (const [status, code, key, shown] of [
+  [412, 'precondition_failed', 'settings.models.check_change', '又读到的'],
+  [409, 'provider_in_use', 'settings.models.in_use', '读到的'],
+  [422, 'body.providers', 'settings.not_saved', '读到的'],
+  [503, 'encryption_unavailable', 'settings.models.key_unavailable', '又读到的'],
+] as const) {
+  test(`sent again and refused with ${status} ${code}: the settings read are shown and it is not sent a third time`, async () => {
+    const at = (name: string, revision: string) => json(200, settings([entry({ name })], { revision }));
+    const asked = server(
+      () => at('甲', '1'),
+      () => json(502, {}),
+      () => at('读到的', '1'),
+      () => json(status, { error: { code } }),
+      () => at('又读到的', status === 412 ? '2' : '1'), // 412 and 503 read again; 409 and 422 show what was read
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    assert.deepEqual(asked, status === 412 || status === 503 ? [GET, PUT, GET, PUT, GET] : [GET, PUT, GET, PUT]);
+    assert.equal(rows(container)[0]?.[0], shown);
+    assert.deepEqual(notices(), [zh[key]]);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('sent again and refused for the missing key, then read at a newer revision: shown with a word to check', async () => {
+  const asked = server(
+    () => json(200, settings([entry({})])),
+    () => json(502, {}),
+    () => json(200, settings([entry({})])),
+    () => json(503, { error: { code: 'encryption_unavailable' } }),
+    () => json(200, settings([entry({ name: '新的' })], { revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(rows(container)[0]?.[0], '新的');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+});
+
+test('while not known, a reading that fails says nothing and is tried after 3 s, then twice as long, up to 30 s', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const down = () => json(503, { error: { code: 'unavailable' } });
+  const asked = server(
+    () => json(200, settings([entry({})])),
+    () => json(502, {}),
+    ...Array.from({ length: 7 }, () => down),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'read at once');
+  for (const wait of [3000, 6000, 12_000, 24_000, 30_000, 30_000]) {
+    const before = asked.length;
+    await act(async () => mock.timers.tick(wait - 1));
+    await flush();
+    assert.equal(asked.length, before, `not before ${wait} ms`);
+    await act(async () => mock.timers.tick(1));
+    await flush();
+    assert.equal(asked.length, before + 1, `read again after ${wait} ms`);
+  }
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  assert.deepEqual(notices(), []);
+});
+
+for (const [status, code] of [
+  [403, 'forbidden'],
+  [429, 'rate_limited'],
+] as const) {
+  test(`sent again and refused with ${status}: still not known, read again later, then settled`, async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const read = settings([entry({})], { revision: '3' });
+    const asked = server(
+      () => json(200, read),
+      () => json(502, {}),
+      () => json(200, read),
+      () => json(status, { error: { code } }),
+      () => json(200, read),
+      () => json(200, settings([entry({ enabled: false })], { revision: '4' })),
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+    assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+    await act(async () => mock.timers.tick(3000));
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+    assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+    assert.deepEqual(notices(), []);
+  });
+}
+
+test('a resend whose 401 ends the session keeps the save; signed in again as the same user and workspace, it is settled', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '3' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(502, {})),
+    () => json(200, read),
+    () => json(401, { error: { code: 'not_authenticated' } }),
+  );
+  const first = await open();
+  await click(switches(first)[0]);
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(pendingSave()?.revision, '3', 'kept');
+  // Signed in again: a new page whose session is the same user in the same workspace.
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+  const asked = server(
+    () => json(200, read),
+    keep(sends, () => json(200, settings([{ ...one, enabled: false }], { revision: '4' }))),
+  );
+  const again = await open();
+  assert.deepEqual(asked, [GET, PUT]);
+  assert.deepEqual(saved(sends[1]), saved(sends[0]), 'the same request');
+  assert.equal(switches(again)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.retired_off']]);
+});
+
+for (const [user, workspace] of [
+  ['u2', 'w1'],
+  ['u1', 'w2'],
+] as const) {
+  test(`a save kept for user ${user} in workspace ${workspace} is dropped for u1 in w1: not sent, not mentioned`, async () => {
+    const body = sent(settings([entry({ name: '别人的' })])) as unknown as Write;
+    keepSave({ user, workspace, body, revision: '1', done: [['settings.models.retired_off']], again: true });
+    const asked = server(() => json(200, settings([entry({ name: '甲' })])));
+    const answers = globalThis.fetch;
+    let asking = 0; // who is signed in: only as the page starts, the save being dropped before it is judged
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/auth/me')) asking += 1;
+      return answers(url, init);
+    }) as typeof fetch;
+    const container = await open();
+    await flush();
+    assert.deepEqual([asking, asked], [1, [GET]]);
+    assert.equal(rows(container)[0]?.[0], '甲');
+    assert.deepEqual(notices(), []);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('a section closed while its save is on its way keeps the save as not known, and settles it when opened again', async () => {
+  const read = settings([entry({ name: '甲' })], { revision: '2' });
+  server(() => json(200, read), noAnswer);
+  const container = await open();
+  await click(switches(container)[0]);
+  const tokens = (async () => json(200, { items: [] })) as typeof fetch; // the tokens section's own readings
+  globalThis.fetch = tokens;
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[2]);
+  await flush();
+  assert.equal(pendingSave()?.revision, '2');
+  const asked = server(() => json(200, { ...read, providers: [entry({ name: '甲', enabled: false })], revision: '3' }));
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await flush();
+  assert.deepEqual(asked, [GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a page left while a save is not known stops reading; brought back, it settles the save', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => json(200, read),
+    () => json(200, { ...read, revision: '7' }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => mock.timers.tick(60_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'nothing read while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT]);
+  assert.ok(pendingSave() === null);
+  assert.ok(container.querySelector('table') !== null);
+});
+
+test('a page brought back before the next reading was due reads once: the reading due before it left is dropped', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // the next reading is due in 3 s
+    noAnswer, // the reading once it is back: still on its way when those 3 s are up
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'not read a second time');
+});
+
+test('a resend refused with 412 while the page is away reads nothing until it comes back', async () => {
+  let resent: (response: Response) => void = () => {};
+  const read = settings([entry({})], { revision: '6' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (resent = resolve)),
+    () => json(200, settings([entry({ enabled: false })], { revision: '7' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => resent(json(412, { error: { code: 'precondition_failed' } })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'nothing read while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+});
+
+test('after a 412, a reading that fails says the change was not saved and the server cannot be reached', async () => {
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => json(503, { error: { code: 'unavailable' } }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['settings.not_saved'], zh['auth.unavailable']]);
+});
+
+test('a yes other than 200 is outside the contract: the save is not known, and so is a resend answered so', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({ name: '甲' })], { revision: '3' });
+  const accepted = () => json(202, settings([entry({ name: '甲', enabled: false })], { revision: '4' }));
+  const asked = server(
+    () => json(200, read),
+    accepted,
+    () => json(200, read),
+    accepted,
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  assert.deepEqual(notes(container), [zh['settings.models.save_unknown']]);
+  assert.equal(pendingSave()?.revision, '3');
+  assert.deepEqual(notices(), []);
+});
+
+for (const [user, workspace, revision] of [
+  ['u2', 'w2', '1'],
+  ['u2', 'w1', '9'],
+  ['u1', 'w2', '1'],
+] as const) {
+  test(`a save kept for u1 in w1 is dropped, unsent, once another tab signed in as ${user} in ${workspace} (revision ${revision} there)`, async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const asked = server(
+      () => json(200, settings([entry({ name: '甲' })])),
+      () => json(502, {}),
+      () => json(503, { error: { code: 'unavailable' } }), // read again later
+      () => json(200, settings([entry({ name: '乙的' })], { revision })), // read as u2's, by u2's page
+    );
+    const container = await open();
+    await click(switches(container)[0]);
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET]);
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
+    );
+    whoami = { ...ME, id: user, workspace_id: workspace, csrf_token: 't2' }; // a session of its own, so a token of its own
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET, GET], 'not judged by their settings, nor sent to them');
+    assert.equal(rows(container)[0]?.[0], '乙的');
+    assert.deepEqual(notices(), []);
+    assert.ok(pendingSave() === null);
+  });
+}
+
+test('settings read while the same user signed in again elsewhere are not judged by: read again, sent in that session', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const tokens: (string | undefined)[] = []; // the CSRF token of each save sent
+  const sends: (RequestInit | undefined)[] = [];
+  // The server checks the token against the session cookie before anything else (backend/app/auth.py).
+  const checked = (answer: () => Response) => (init?: RequestInit) => {
+    const token = (init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token'];
+    tokens.push(token);
+    sends.push(init);
+    return token === whoami.csrf_token ? answer() : json(403, { error: { code: 'csrf_failed' } });
+  };
+  const asked = server(
+    () => json(200, read),
+    checked(() => json(502, {})),
+    () => {
+      whoami = { ...ME, csrf_token: 't2' }; // another session of u1 in w1, in a browser without Web Locks
+      return json(200, read);
+    },
+    () => json(200, read), // read again: the same session before and after, the same revision
+    checked(() => json(200, { ...read, revision: '5' })), // sent again with this page's token: refused
+    () => json(200, read), // judged again by the section opened for the session taken
+    checked(() => json(200, { ...read, revision: '5' })),
+  );
+  const answers = globalThis.fetch;
+  let asking = 0;
+  let answer: (response: Response) => void = () => {};
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 6 // asked again for the token refused: held here
+      ? new Promise<Response>((resolve) => (answer = resolve))
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(notices(), [], 'not judged by what that reading gave');
+  assert.equal(pendingSave()?.revision, '4', 'kept');
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual([asking, tokens], [6, ['t', 't']]);
+  assert.equal(pendingSave()?.revision, '4', 'still kept: refused for its token, not judged');
+  await act(async () => answer(json(200, whoami)));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET, PUT, GET, PUT]);
+  assert.deepEqual(tokens, ['t', 't', 't2'], 'sent again in the session taken');
+  assert.deepEqual(saved(sends[2]), saved(sends[0]), 'as it was: the same body and If-Match');
+  assert.ok(pendingSave() === null);
+  assert.ok(rows(container).length === 1);
+});
+
+test('a save whose check finds another account after the settings drops it then; the first account back reads only', async () => {
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  let phase = 0;
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => {
+      phase = 1; // u2 signs in elsewhere while the settings are read
+      return json(200, settings([entry({ name: '乙的' })], { revision: '4' }));
+    },
+    () => json(200, read), // read for u1, signed in again
+  );
+  const answers = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/auth/me') && phase === 1) {
+      phase = 2;
+      whoami = { ...ME, csrf_token: 't3' }; // and u1 signs in again after that
+      return json(200, { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' });
+    }
+    return answers(url, init);
+  }) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.equal(phase, 2);
+  assert.ok(pendingSave() === null, 'dropped when u2 was found');
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'u1 back: their settings read, nothing sent again');
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), []);
+});
+
+test('a save dropped for another account: who is signed in is asked until the server answers, then theirs are shown', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // read again later
+    () => json(200, settings([entry({ name: '乙的' })], { revision: '1' })), // read by the page opened for u2
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  whoami = { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' };
+  const server2 = globalThis.fetch;
+  let asking = 0; // currentUser, since the page is back: the save's check, then the page taking the session
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && [2, 3].includes((asking += 1))
+      ? json(503, { error: { code: 'unavailable' } })
+      : server2(url, init)) as typeof fetch;
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.equal(asking, 2);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.equal(asking, 3);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'said once, not at each try');
+  await act(async () => mock.timers.tick(6000));
+  await flush();
+  assert.equal(asking, 4);
+  assert.deepEqual(asked, [GET, PUT, GET, GET]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+  assert.ok(pendingSave() === null);
+});
+
+test('a page left while it takes the session of another account takes it when back, not reading the settings first', async () => {
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // read again later
+    () => json(200, settings([entry({ name: '乙的' })], { revision: '1' })), // read by the page opened for u2
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  whoami = { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' };
+  const server2 = globalThis.fetch;
+  let asking = 0; // currentUser, since the page is back
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 2
+      ? json(503, { error: { code: 'unavailable' } })
+      : server2(url, init)) as typeof fetch;
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking, asked], [2, [GET, PUT, GET]]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking, asked], [3, [GET, PUT, GET, GET]], 'who is signed in first, then their settings');
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+/** The page left, another account signed in meanwhile, and the page back: a save kept for u1 is dropped. */
+async function droppedForAnother(failing: Record<number, Answer> = {}) {
+  const asked = server(
+    () => json(200, settings([entry({ name: '甲' })])),
+    () => json(502, {}),
+    () => json(503, { error: { code: 'unavailable' } }), // read again later
+    () => json(200, settings([entry({ name: '乙的' })], { revision: '1' })), // read by the page opened for u2
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  whoami = { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' };
+  const answers = globalThis.fetch;
+  const asking = { count: 0 }; // currentUser, since the page is back: the save's check, then the page taking the session
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (!url.endsWith('/auth/me')) return answers(url, init);
+    const answer = failing[(asking.count += 1)];
+    return answer ? answer(init) : answers(url, init);
+  }) as typeof fetch;
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  return { asked, container, asking };
+}
+
+test('a section opened again while the page takes the session of another account asks who is signed in first', async () => {
+  const { asked, container, asking } = await droppedForAnother({ 2: () => json(503, {}) });
+  assert.deepEqual([asking.count, asked], [2, [GET, PUT, GET]]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]); // the models section again
+  await flush();
+  assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]], 'who is signed in first, then their settings');
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test('a page left while it asks who is signed in gives that up; back, it asks again at once, one asking at a time', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let given = false;
+  const unavailable = () => json(503, { error: { code: 'unavailable' } });
+  const { asked, container, asking } = await droppedForAnother({
+    2: (init) =>
+      new Promise<Response>((_answer, fail) =>
+        init?.signal?.addEventListener('abort', () => {
+          given = true;
+          fail(new DOMException('given up', 'AbortError'));
+        }),
+      ),
+    3: unavailable,
+    4: unavailable,
+  });
+  assert.deepEqual([asking.count, given], [2, false]);
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true }));
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true }));
+  });
+  await flush();
+  assert.equal(given, true, 'given up when the page was left, so the sign-ins are not held back');
+  assert.equal(asking.count, 3, 'asked again once it was back, by one asking');
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.equal(asking.count, 4);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(6000));
+  await flush();
+  assert.equal(asking.count, 5);
+  assert.deepEqual(asked, [GET, PUT, GET, GET]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test('a save on its way when the section is opened again for a new session is judged by the new opening', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '5' });
+  const off = settings([entry({ name: '甲', enabled: false })], { revision: '6' });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, read),
+    () => json(403, { error: { code: 'csrf_failed' } }), // the cookie is another session's: the page asks who is in
+    (init) => {
+      sends.push(init); // the next click's save, on its way
+      return new Promise<Response>((resolve) => (answer = resolve));
+    },
+    () => json(200, read), // read by the new opening: the same revision, so sent again
+    keep(sends, () => json(200, off)),
+  );
+  const answers = globalThis.fetch;
+  let hold = false;
+  let who: (response: Response) => void = () => {};
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    hold && url.endsWith('/auth/me')
+      ? new Promise<Response>((resolve) => (who = resolve))
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  hold = true;
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(notices(), [zh['settings.not_saved']]);
+  await click(switches(container)[0]);
+  assert.deepEqual(asked, [GET, PUT, PUT]);
+  hold = false;
+  whoami = { ...ME, csrf_token: 't2' }; // the same user and workspace, in a new session
+  await act(async () => who(json(200, whoami)));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, PUT, GET, PUT], 'judged by the new opening: read, then sent again');
+  assert.deepEqual(saved(sends[1]), saved(sends[0]));
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  await act(async () => answer(json(200, off)));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, PUT, GET, PUT], 'its own answer, late, changes nothing');
+});
+
+test("a save's 401 answered after the page was left and brought back ends no session", async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '2' });
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read), // read when back: the same revision, so sent again
+    () => json(200, settings([entry({ name: '甲', enabled: false })], { revision: '3' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+});
+
+test('a page left while asking who is signed in for a save gives that up: no settings read then, and the turn is free', async () => {
+  const read = settings([entry({ name: '甲' })], { revision: '2' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read), // read when back: the same revision, so sent again
+    () => json(200, settings([entry({ name: '甲', enabled: false })], { revision: '3' })),
+  );
+  const answers = globalThis.fetch;
+  let hold = false;
+  let who: (response: Response) => void = () => {};
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    hold && url.endsWith('/auth/me')
+      ? new Promise<Response>((resolve, fail) => {
+          who = resolve;
+          init?.signal?.addEventListener('abort', () => fail(new DOMException('given up', 'AbortError')));
+        })
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  hold = true;
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => who(json(200, ME)));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT], 'the settings are not read for a page left');
+  hold = false;
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'judged at once when back: the turn was not kept');
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+});
+
+test('a save on its way when the page is left is judged as not known when it is back; its late answer changes nothing', async () => {
+  let answer: (response: Response) => void = () => {};
+  const a = entry({ name: '甲' });
+  const sends: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, settings([a], { revision: '7' })),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (answer = resolve));
+    },
+    () => json(200, settings([{ ...a, enabled: false }], { revision: '9' })), // saved, and saved elsewhere since
+    keep(sends, () => json(200, settings([a], { revision: '10' }))),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  await act(async () => answer(json(200, settings([{ ...a, enabled: false }], { revision: '8' }))));
+  await flush();
+  assert.equal(switches(container)[0]?.getAttribute('aria-checked'), 'false');
+  await click(switches(container)[0]);
+  assert.equal(saved(sends[1]).ifMatch, '"9"', 'the revision read when back, not the late answer');
+  assert.deepEqual(notices(), [zh['settings.models.check_change']], 'nothing said of the late answer');
+});
+
+test("a notice naming a workspace's model goes when the session ends, and at once when the page is left", async () => {
+  const name = '撤下的那个';
+  const read = settings([entry({ name: '别的' }), entry({ name, location: 'host', retired: true })]);
+  server(() => json(200, read));
+  const first = await open();
+  await click(switches(first)[0]);
+  assert.ok(notices().some((notice) => notice?.includes(name)));
+  await click(first.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences: nothing else there acts on pagehide
+  assert.ok(
+    notices().some((notice) => notice?.includes(name)),
+    'still shown in the session it was given in',
+  );
+  await act(async () => {
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true }));
+    assert.ok(!notices().some((notice) => notice?.includes(name)), 'gone before the page is kept as it is');
+  });
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+
+  server(() => json(200, read));
+  const second = await open();
+  await click(switches(second)[0]);
+  assert.ok(notices().some((notice) => notice?.includes(name)));
+  globalThis.fetch = (async () => json(401, { error: { code: 'not_authenticated' } })) as typeof fetch;
+  await click(second.querySelectorAll<HTMLElement>('.subnav a')[2]); // the tokens section's reading: the session ended
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.ok(!notices().some((notice) => notice?.includes(name)));
+});
+
+test('a resend still on its way when the page is left is not settled by its late yes; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '1' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' })),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(200, settings([entry({ name: '甲', enabled: false })], { revision: '2' }))));
+  assert.equal(pendingSave()?.revision, '1', 'still to be judged');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a resend refused after the page was left says nothing then; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '1' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+    () => json(422, { error: { code: 'body.providers' } }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(422, { error: { code: 'body.providers' } })));
+  assert.deepEqual(notices(), [], 'nothing said while away');
+  assert.equal(pendingSave()?.revision, '1', 'still to be judged');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), [zh['settings.not_saved']]);
+  assert.ok(pendingSave() === null);
+});
+
+test('a first save refused after the page was left says nothing then; it is judged when back', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, read),
+    () => json(422, { error: { code: 'body.providers' } }),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => answer(json(422, { error: { code: 'body.providers' } })));
+  assert.deepEqual(notices(), [], 'nothing said while away');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  assert.equal(rows(container)[0]?.[0], '甲');
+  assert.deepEqual(notices(), [zh['settings.not_saved']]);
+});
+
+test('a reading answered with a yes other than 200 shows nothing and says the server cannot be reached', async () => {
+  server(() => json(202, settings([entry({ name: '甲' })])));
+  const container = await open();
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+});
+
+test('a save kept for u1 is dropped as u2 signs in, though the home page opens; u1 signed in again only reads', async () => {
+  const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
+  const read = settings([one], { revision: '3' });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}),
+    () => json(200, read),
+    () => json(401, { error: { code: 'not_authenticated' } }),
+    () => json(200, { ...ME, id: 'u2', csrf_token: 't2' }), // signing in as u2 on this page
+    () => json(200, {}), // the home page's preferences
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(pendingSave()?.revision, '3', 'kept');
+  const [name, secret] = [...container.querySelectorAll('input')];
+  const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set;
+  await act(async () => {
+    for (const [input, value] of [
+      [name, 'other'],
+      [secret, 'p'],
+    ] as const) {
+      set?.call(input, value);
+      input?.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    }
+  });
+  await click(container.querySelector<HTMLButtonElement>('button[type="submit"]') ?? undefined);
+  await flush();
+  assert.equal(dom.window.location.pathname, '/');
+  assert.deepEqual(asked.slice(4), ['POST /api/v1/auth/login', 'GET /api/v1/settings/preferences']);
+  assert.ok(pendingSave() === null, 'dropped as u2 signed in');
+  // u1 signs in again later and opens the models section: their settings are read, nothing is sent.
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+  const again = server(() => json(200, read));
+  await open();
+  await flush();
+  assert.deepEqual(again, [GET]);
+});
+
+test('a 401 to the asking whose body is still coming as the page is left ends no session; back, it asks again', async () => {
+  const { asked, container, asking } = await droppedForAnother({
+    2: (init) =>
+      new Response(
+        new ReadableStream({
+          start: (stream) =>
+            init?.signal?.addEventListener('abort', () => stream.error(new DOMException('given up', 'AbortError'))),
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  assert.equal(asking.count, 2);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/settings/models', 'no session ended');
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test('closing the section gives its asking up at once: a sign-out from another section does not wait for it', async () => {
+  let given = false;
+  const { asked, container, asking } = await droppedForAnother({
+    2: (init) =>
+      new Promise<Response>((_answer, fail) =>
+        init?.signal?.addEventListener('abort', () => {
+          given = true;
+          fail(new DOMException('given up', 'AbortError'));
+        }),
+      ),
+  });
+  assert.deepEqual([asking.count, given], [2, false]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await flush();
+  assert.equal(given, true, 'given up as the section closed');
+  const signOut = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+    (each) => each.textContent === zh['settings.account.sign_out'],
+  );
+  globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+  await click(signOut);
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login', 'signed out without waiting');
+  assert.deepEqual(asked, [GET, PUT, GET]);
+});
+
+test('a section closed while the yes to its save is still coming keeps the save as not known, and says nothing', async () => {
+  const one = entry({ name: '甲' });
+  const asked = server(() => json(200, settings([one], { revision: '2' })), hangingBody);
+  const container = await open();
+  await click(switches(container)[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await flush();
+  assert.deepEqual(asked, [GET, PUT]);
+  assert.equal(pendingSave()?.revision, '2', 'kept as not known, for the next opening to judge');
+  assert.deepEqual(notices(), []);
+});
+
+test('a yes other than 200 to asking who is signed in is no session: it is asked again later', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const { asked, container, asking } = await droppedForAnother({ 2: () => json(202, {}) });
+  assert.equal(asking.count, 2);
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  assert.ok(container.querySelector('table') === null);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual([asking.count, asked], [3, [GET, PUT, GET, GET]]);
+  assert.equal(rows(container)[0]?.[0], '乙的');
+});
+
+test("a click on the page of a session just replaced sends nothing: its body never goes with the new one's token", async () => {
+  const read = settings([entry({ name: '甲' })]);
+  const sent: (string | undefined)[] = []; // the CSRF token of each save sent
+  const asked = server(
+    () => json(200, read),
+    (init) => {
+      sent.push((init?.headers as Record<string, string> | undefined)?.['X-CSRF-Token']);
+      return json(403, { error: { code: 'csrf_failed' } }); // the cookie is another session's: who is in is asked
+    },
+    (init) => {
+      if (init?.method === 'PUT') sent.push((init.headers as Record<string, string> | undefined)?.['X-CSRF-Token']);
+      return json(200, read); // the settings of u2, read by the page opened for them; or the save it must not send
+    },
+  );
+  const answers = globalThis.fetch;
+  let answer: (response: Response) => void = () => {};
+  let asking = 0;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && (asking += 1) === 2
+      ? new Promise<Response>((resolve) => (answer = resolve))
+      : answers(url, init)) as typeof fetch;
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  assert.deepEqual([asking, sent], [2, ['t']]);
+  const old = switches(container)[0];
+  // The answer comes outside React's turn: the session (its token too) is taken, and the click on the page of the
+  // last one comes before React has replaced it.
+  answer(json(200, { ...ME, id: 'u2', workspace_id: 'w2', csrf_token: 't2' }));
+  for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+  assert.ok(old?.isConnected, 'the page of the last session is still there');
+  old?.click();
+  await flush();
+  assert.deepEqual(sent, ['t'], 'nothing sent with the token of u2');
+  assert.deepEqual(asked, [GET, PUT, GET]);
+});
+
+test('a resend refused for its token while the session asked again is the same one waits as before: not sent at once', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const refusedToken = () => json(403, { error: { code: 'csrf_failed' } });
+  const asked = server(
+    () => json(200, read),
+    () => json(502, {}), // not known
+    () => json(200, read), // the same revision: sent again
+    refusedToken, // refused for its token, though who is signed in gives the same session and token
+    () => json(200, read), // read again when the wait is over
+    refusedToken,
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'neither read nor sent again at once');
+  assert.equal(pendingSave()?.revision, '4');
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.equal(asked.length, 6, 'then twice as long');
+  assert.equal(pendingSave()?.revision, '4');
+  assert.ok(container.querySelector('.note--warn') !== null);
+});
+
+/** A save not known, sent again with the same revision and refused for its token: the section then waits 3000 ms. */
+function refusedForToken() {
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const refusedToken = () => json(403, { error: { code: 'csrf_failed' } });
+  return [
+    () => json(502, {}), // not known
+    () => json(200, read), // the same revision: sent again
+    refusedToken, // refused for its token, though who is signed in gives the same session and token
+    () => json(200, read), // read again when the wait is over
+    refusedToken,
+  ];
+}
+
+test('a resend refused for its token waits out what is left of the wait when the section is left and opened again', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(
+    () => json(200, read),
+    ...refusedForToken(),
+    () => json(200, read),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  await act(async () => mock.timers.tick(1000));
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]); // preferences
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]); // the models section again
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT], 'neither read nor sent again on the way back');
+  await act(async () => mock.timers.tick(1999));
+  await flush();
+  assert.equal(asked.length, 4, 'not before the 3000 ms are over');
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT], 'tried once when they are');
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(5999));
+  await flush();
+  assert.equal(asked.length, 6, 'then twice as long, the section left and opened again or not');
+  assert.equal(pendingSave()?.revision, '4');
+});
+
+test('a resend refused for its token is not sent again at once when the section opened again mounts twice (StrictMode)', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  // StrictMode mounts the first opening twice: its first reading is given up, and the second one is shown.
+  const asked = server(
+    () => json(200, read),
+    () => json(200, read),
+    ...refusedForToken(),
+  );
+  const container = await open('/settings/models', true);
+  await flush();
+  assert.equal(asked.filter((each) => each === GET).length, 2);
+  asked.length = 0;
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [PUT, GET, PUT], 'the opening for the same session, mounted twice, sends nothing at once');
+  await act(async () => mock.timers.tick(2999));
+  await flush();
+  assert.equal(asked.length, 3, 'not before the wait is over');
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [PUT, GET, PUT, GET, PUT], 'then tried once');
+});
+
+test('once the try after the wait has started, the section opened again judges the save at once, as any opening', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(
+    () => json(200, read),
+    ...refusedForToken().slice(0, 4), // not known, sent again, refused for its token, read when the wait is over
+    () => json(502, {}), // the try after the wait: still not known
+    () => json(200, read), // read at once by the section opened again
+    () => json(200, { ...read, revision: '5' }), // sent again: made
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  await act(async () => mock.timers.tick(3000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT, GET, PUT], 'the wait for the refused token is over');
+  assert.equal(pendingSave(), null);
+});
+
+test('a resend refused for its token waits no longer than the next wait when the clock was set back', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 5) });
+  const read = settings([entry({ name: '甲' })], { revision: '4' });
+  const asked = server(() => json(200, read), ...refusedForToken());
+  const container = await open();
+  await click(switches(container)[0]);
+  await flush();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT]);
+  mock.timers.setTime(Date.UTC(2026, 11, 4)); // a day back
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(5000));
+  await flush();
+  assert.equal(asked.length, 4);
+  // Left and opened again: what is left of the 6000 ms set then, not the whole of it again.
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[0]);
+  await click(container.querySelectorAll<HTMLElement>('.subnav a')[1]);
+  await act(async () => mock.timers.tick(999));
+  await flush();
+  assert.equal(asked.length, 4);
+  await act(async () => mock.timers.tick(1));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, PUT, GET, PUT], 'tried after the wait that follows, not a day later');
 });

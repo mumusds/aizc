@@ -1,0 +1,148 @@
+// How Settings → Models saves (ADR-042 point 7): every change is one whole setAISettings, built from the settings last
+// read, with If-Match naming the revision read. A save whose outcome is not known is kept here, in the page's memory,
+// with the user and the workspace it was sent for, until a reading of the settings settles it.
+import { ApiFailure } from './api.ts';
+import type { MessageKey } from './i18n.ts';
+
+export type Where = 'remote' | 'host' | 'connector';
+export type Role = 'generation' | 'embedding' | 'rerank';
+export type Slot = 'generation_public' | 'generation_private' | 'embedding' | 'rerank';
+const SLOTS: readonly Slot[] = ['generation_public', 'generation_private', 'embedding', 'rerank'];
+
+/** AIProvider (contracts/openapi.yaml), as getAISettings gives it; the fields this page uses. */
+export interface Provider {
+  id: string;
+  name: string;
+  location: Where;
+  role: Role;
+  provider_type: string;
+  base_url: string;
+  model_name: string;
+  connector_id: string | null;
+  enabled: boolean;
+  api_key_configured: boolean;
+  healthy: boolean | null;
+  last_checked_at: string | null;
+  input_price: number | null;
+  output_price: number | null;
+  version: string;
+  retired: boolean;
+}
+
+/** AISettings (contracts/openapi.yaml): the fields this page uses. */
+export interface AISettings {
+  enabled: boolean;
+  remote_content_policy: string;
+  daily_budget: number | null;
+  embedding_dimension: number;
+  output_locale: string | null;
+  routing: Record<Slot, string | null>;
+  providers: Provider[];
+  revision: string;
+}
+
+/** AIProviderWrite: an entry as it was read, its key left out so the stored one is kept. */
+export type ProviderWrite = Pick<
+  Provider,
+  | 'id'
+  | 'name'
+  | 'location'
+  | 'role'
+  | 'provider_type'
+  | 'base_url'
+  | 'model_name'
+  | 'connector_id'
+  | 'enabled'
+  | 'input_price'
+  | 'output_price'
+>;
+
+/** AISettingsWrite: the read-only fields (revision, spend, host models, each entry's state) are not sent. */
+export interface Write {
+  enabled: boolean;
+  remote_content_policy: string;
+  daily_budget: number | null;
+  embedding_dimension: number;
+  output_locale: string | null;
+  routing: Record<Slot, string | null>;
+  providers: ProviderWrite[];
+}
+
+export function written(read: AISettings): Write {
+  return {
+    enabled: read.enabled,
+    remote_content_policy: read.remote_content_policy,
+    daily_budget: read.daily_budget,
+    embedding_dimension: read.embedding_dimension,
+    output_locale: read.output_locale,
+    routing: Object.fromEntries(SLOTS.map((slot) => [slot, read.routing[slot] ?? null])) as Record<Slot, string | null>,
+    providers: read.providers.map((each) => ({
+      id: each.id,
+      name: each.name,
+      location: each.location,
+      role: each.role,
+      provider_type: each.provider_type,
+      base_url: each.base_url,
+      model_name: each.model_name,
+      connector_id: each.connector_id,
+      enabled: each.enabled,
+      input_price: each.input_price,
+      output_price: each.output_price,
+    })),
+  };
+}
+
+/** A notice to give once the save is made: its key and the values of its placeholders. */
+export type Done = [MessageKey, Record<string, string>?];
+
+/**
+ * A save sent whose outcome is not known: what was sent, against which revision, and in whose name. `again` is false
+ * once a resend was refused for the instance's missing key: a reading still naming the revision then ends it unsent.
+ * `refused`, once a resend was refused for its CSRF token: that token, when the next try may start (`at`, by the
+ * clock), and the wait after that one. An opening of the section for a session with that very token (the section
+ * opened again for it, or mounted again) waits out what is left, rather than sending again at once; the mark goes when
+ * that try starts.
+ */
+export interface Unsure {
+  user: string;
+  workspace: string;
+  body: Write;
+  revision: string;
+  done: Done[];
+  again: boolean;
+  refused?: { token: string; at: number; wait: number };
+}
+let unsure: Unsure | null = null;
+export const pendingSave = () => unsure;
+export const keepSave = (save: Unsure | null) => {
+  unsure = save;
+};
+/** Drops the save kept unless it is this user's in this workspace: it is theirs only (ADR-042 point 7). */
+export const keepOnlyFor = (user: string, workspace: string) => {
+  if (unsure && (unsure.user !== user || unsure.workspace !== workspace)) unsure = null;
+};
+
+/**
+ * The page's session (its `since`) that a kept save's check found is no longer the browser's: another tab signed in
+ * as someone else. Until the page takes the browser's session (a new `since`), the section reads nothing in it.
+ */
+let outdated: number | null = null;
+export const outdatedSession = () => outdated;
+export const markOutdated = (since: number | null) => {
+  outdated = since;
+};
+
+// The answers that say for sure the save was not made (setAISettings' own statuses), and the 503 that comes before
+// anything is read or written. Anything else (no answer, a body that never came whole, any other 5xx, a status the
+// contract does not list) leaves it unknown.
+const REFUSED = new Set([401, 403, 409, 412, 422, 429]);
+export const refused = (failure: unknown): failure is ApiFailure =>
+  failure instanceof ApiFailure &&
+  (REFUSED.has(failure.status) || (failure.status === 503 && failure.code === 'encryption_unavailable'));
+
+/** The notice for a save the server refused for sure, other than 412 (which reads the settings again). */
+export function refusal(failure: ApiFailure): MessageKey {
+  if (failure.status === 409 && failure.code === 'provider_in_use') return 'settings.models.in_use';
+  if (failure.status === 503) return 'settings.models.key_unavailable';
+  return 'settings.not_saved';
+}
