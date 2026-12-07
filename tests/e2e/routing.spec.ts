@@ -24,9 +24,10 @@ const nextRead = (page: Page) =>
       return (await answer.json()) as Settings;
     });
 
-/** The slot (by its name's copy key) offers `options`, in this order, and has `chosen` chosen. */
+/** The slot (by its name's copy key) is shown, offers `options`, in this order, and has `chosen` chosen. */
 async function shows(page: Page, slot: string, options: string[], chosen: string) {
   const field = page.getByLabel(zh(slot), { exact: true });
+  await expect(field).toBeVisible();
   await expect(field.locator('option')).toHaveText(options);
   await expect(field.locator('option:checked')).toHaveText(chosen);
 }
