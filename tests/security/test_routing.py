@@ -1,0 +1,192 @@
+"""Routing (T053; docs/12 section 4; ADR-031 point 1): a call carrying content goes to the entry in its content's
+routing slot, and the egress checks that slot again, on what it locks, right before anything is written.
+
+Every refusal is shown against an endpoint that also receives a positive control, so "zero requests" cannot come from
+an endpoint nobody could reach.
+"""
+
+import socket
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import test_egress
+from conftest import Account, LiveDatabase
+from sqlalchemy import Engine
+from test_ai_policy import add_resource
+from test_ai_settings_api import AI as AI_SETTINGS
+from test_ai_settings_api import NO_ROUTING, add_connector, as_written, put, signed_in
+from test_ai_settings_api import settings as settings_body
+from test_egress import ADAPTER, call, cfg, entry, host, refused, routing, runs, settings, switch_off, url
+from test_outbound import Recorder, allow
+
+from app.ai.egress import send
+from app.ai.policy import ResourceNotFound
+from app.ai.routing import Route, route
+from app.config import AppConfig, HostModel
+from app.db import set_context
+from app.main import create_app
+
+engine, recorders, remote_allowed = test_egress.engine, test_egress.recorders, test_egress.remote_allowed  # fixtures
+
+
+def routed(engine: Engine, account: Account, role: Any, *resources: uuid.UUID) -> Route:
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+        return route(conn, account.workspace_id, role, resources)
+
+
+def none(reason: str) -> Route:
+    return Route(None, None, reason)
+
+
+def test_each_call_is_routed_to_the_slot_of_its_content_with_the_switches_first(
+    engine: Engine, live_db: LiveDatabase, make_account: Callable[..., Account], remote_allowed: None,
+) -> None:  # fmt: skip
+    """docs/12 section 4: remote_allowed content goes to generation_public, local_only content (alone or with public
+    content) to generation_private, disabled content and secrets to no generation model; embedding and rerank go to
+    their slots, the host's, and a secret is never embedded. A switch turned off, or explicit_per_resource with a value
+    that is only a default, makes public content local_only. An empty slot leaves the content ungenerated; a workspace
+    with generation off, or the slot's entry switched off, routes no generation, while embedding goes on. A private slot
+    holding a connector entry routes to it, as the connector fetches its requests (docs/34)."""
+    account = make_account()
+    settings(live_db, account)
+    to_remote = entry(live_db, account, "remote", "https://models.example/v1")
+    to_host = entry(live_db, account, "host", "http://127.0.0.1:9/v1", model="g")
+    embed = entry(live_db, account, "host", "http://127.0.0.1:9/v1", role="embedding", model="e")
+    rerank = entry(live_db, account, "host", "http://127.0.0.1:9/v1", role="rerank", model="r")
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host, embedding=embed, rerank=rerank)
+    article, note = add_resource(live_db, account, "article"), add_resource(live_db, account, "note")
+    own = add_resource(live_db, account, "article", "remote_allowed")
+    off, secret = add_resource(live_db, account, "article", "disabled"), add_resource(live_db, account, "secret")
+    public, private = Route(to_remote, "remote", None), Route(to_host, "host", None)
+
+    assert routed(engine, account, "generation", article) == public
+    assert routed(engine, account, "generation", note) == private
+    assert routed(engine, account, "generation", article, note) == private
+    assert routed(engine, account, "generation", article, off) == none("policy_disabled")
+    assert routed(engine, account, "generation", secret) == none("policy_disabled")
+    assert routed(engine, account, "embedding", article, note, off) == Route(embed, "host", None)
+    assert routed(engine, account, "embedding", secret) == none("secret")
+    assert routed(engine, account, "rerank", article) == Route(rerank, "host", None)
+
+    settings(live_db, account, remote="explicit_per_resource")
+    assert routed(engine, account, "generation", article) == private  # its remote_allowed is a factory default
+    assert routed(engine, account, "generation", own) == public
+    settings(live_db, account, remote="disabled")
+    assert routed(engine, account, "generation", own) == private
+    settings(live_db, account)
+    with live_db.admin() as su:
+        su.execute("UPDATE instance_settings SET value = 'false' WHERE key = 'allow_remote_providers'")
+    assert routed(engine, account, "generation", own) == private
+    with live_db.admin() as su:
+        su.execute("UPDATE instance_settings SET value = 'true' WHERE key = 'allow_remote_providers'")
+    assert routed(engine, account, "generation", own) == public
+
+    lan = entry(live_db, account, "connector", "", connector=add_connector(live_db, account))
+    routing(live_db, account, generation_private=lan)
+    assert routed(engine, account, "generation", note) == Route(lan, "connector", None)
+    routing(live_db, account, generation_private=None)
+    assert routed(engine, account, "generation", note) == none("no_model")
+    assert routed(engine, account, "generation", article) == public
+    switch_off(live_db, to_remote)
+    assert routed(engine, account, "generation", article) == none("entry_disabled")
+    settings(live_db, account, enabled=False)
+    assert routed(engine, account, "generation", article) == none("workspace_ai_disabled")
+    assert routed(engine, account, "embedding", article) == Route(embed, "host", None)
+    with pytest.raises(ResourceNotFound):
+        routed(engine, account, "embedding", article, uuid.uuid4())
+
+
+def test_a_call_carrying_content_reaches_only_the_entry_its_content_is_routed_to(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """ADR-031 point 1, the part left to T053: before the slots point to them, neither the remote nor the host model
+    gets a call carrying content (`not_routed`), while one with no content (a probe's synthetic text) goes. Routed, a
+    public article reaches the remote model and a local_only note the host model (positive controls). The host model,
+    which could take the article, is not its slot and gets nothing, until the public slot points to it: the last
+    decision reads the instance switch for it too, as the slot depends on it. Once the workspace's switch is off, the
+    article belongs to the private slot and goes to the host model only."""
+    account = make_account()
+    settings(live_db, account)
+    remote, local = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    to_remote, to_host = entry(live_db, account, "remote", url(remote)), entry(live_db, account, "host", url(local))
+    article, note = add_resource(live_db, account, "article"), add_resource(live_db, account, "note")
+
+    assert refused(engine, config, call(account, to_remote, article)) == "not_routed"
+    assert refused(engine, config, call(account, to_host, note)) == "not_routed"
+    assert send(engine, config, call(account, to_remote), timeout=5).status == 200
+    assert send(engine, config, call(account, to_host), timeout=5).status == 200
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host)
+    assert send(engine, config, call(account, to_remote, article, text="ARTICLE"), timeout=5).status == 200
+    assert send(engine, config, call(account, to_host, note, text="NOTE"), timeout=5).status == 200
+    assert refused(engine, config, call(account, to_host, article)) == "not_routed"
+    assert refused(engine, config, call(account, to_remote, note)) == "policy_forbids_remote"
+    routing(live_db, account, generation_public=to_host)
+    assert send(engine, config, call(account, to_host, article, text="PUBLIC HERE"), timeout=5).status == 200
+    routing(live_db, account, generation_public=to_remote)
+    settings(live_db, account, remote="disabled")
+    assert refused(engine, config, call(account, to_remote, article)) == "workspace_remote_disabled"
+    assert send(engine, config, call(account, to_host, article, text="KEPT HERE"), timeout=5).status == 200
+
+    assert [body for _, body in remote.requests][1:] == [b'{"messages":[{"role":"user","content":"ARTICLE"}],'
+                                                         b'"max_tokens":16,"model":"m"}']  # fmt: skip
+    assert [b"NOTE" in body for _, body in local.requests] == [False, True, False, False]
+    assert b"PUBLIC HERE" in local.requests[2][1] and b"KEPT HERE" in local.requests[3][1]
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("failed", "not_routed"), ("failed", "not_routed"), ("succeeded", None), ("succeeded", None),
+        ("succeeded", None), ("succeeded", None), ("failed", "not_routed"), ("failed", "policy_forbids_remote"),
+        ("succeeded", None), ("failed", "workspace_remote_disabled"), ("succeeded", None),
+    ]  # fmt: skip
+
+
+def test_a_slot_cleared_while_the_model_s_name_is_looked_up_sends_nothing(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """ADR-031 point 1's acceptance for T053: while the host model's name is looked up for a local_only note, the user
+    saves the settings with generation_private cleared (setAISettings) and the save commits. The last decision decides
+    on the slot it locks: the host model, which got the same call before (positive control), gets nothing."""
+    account = make_account()
+    settings(live_db, account, remote="disabled")
+    endpoint = recorders()
+    model = HostModel(base_url=f"http://models.test:{endpoint.port}/v1", provider_type=ADAPTER, role="generation",
+                      model_name="m")  # fmt: skip
+    config = cfg(live_config, model, allowed=allow(endpoint))
+    to_host = entry(live_db, account, "host", model.base_url)
+    routing(live_db, account, generation_private=to_host)
+    note = add_resource(live_db, account, "note")
+    app = create_app(config)
+    page, csrf = signed_in(app, account)
+    (stored,) = page.get(AI_SETTINGS).json()["providers"]
+    cleared = settings_body([as_written(stored)], routing=NO_ROUTING, enabled=True)
+    during: list[Callable[[], None]] = []
+    saved: list[int] = []
+    real = socket.getaddrinfo
+
+    def lookup(name: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if name != "models.test":
+            return real(name, port, *args, **kwargs)
+        for step in during:
+            step()
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    try:
+        assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
+        during.append(lambda: saved.append(put(page, csrf, cleared).status_code))
+        assert refused(engine, config, call(account, to_host, note)) == "not_routed"
+    finally:
+        app.state.engine.dispose()
+    assert saved == [200] and len(endpoint.requests) == 1
+    with live_db.admin() as su:
+        slot = su.execute(
+            "SELECT routing_generation_private FROM ai_settings WHERE workspace_id = %s", (account.workspace_id,)
+        ).fetchone()
+    assert slot == (None,)
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "not_routed"),
+    ]  # fmt: skip

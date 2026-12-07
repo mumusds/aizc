@@ -9,10 +9,12 @@ values that were never in force together. The decision is made when the call is 
 once the connection is ready and right before anything is written, so a switch turned off while the name was looked
 up or the connection made still stops the request. That last decision locks the rows it rests on (FOR SHARE, in the
 order setAISettings locks them) and decides on the values those locks return, a missing row counting as off: the
-entry always; for generation also the workspace's settings row, the instance switch (remote generation only), the
-workspace row and the call's resources. It keeps them locked until the request is written, so a change to one of
-them (a switch turned off, a resource's own policy tightened) waits for that write and, once it has returned,
-nothing more is written on the old decision. Members' preferences and memberships are read in the same statement as
+entry always; for generation also the workspace's settings row, the instance switch (remote generation, and any
+generation carrying content, whose routing slot depends on it), the workspace row and the call's resources. It keeps
+them locked until the request is written, so a change to one of them (a switch turned off, a resource's own policy
+tightened, a routing slot changed) waits for that write and, once it has returned, nothing more is written on the old
+decision. A generation call carrying content goes only to the entry in its content's routing slot (`_verdict`;
+ADR-031 point 1). Members' preferences and memberships are read in the same statement as
 the resources; their writers, which come with later tasks, take the workspace row FOR NO KEY UPDATE first and so are
 ordered the same way (ADR-031 point 2); both decisions run in READ COMMITTED, so a read after a lock sees what was
 committed before the lock came. If the database session holding the locks ends while the request is being written,
@@ -176,8 +178,9 @@ PROBE_RUNS = """
                AS in_flight
     FROM ai_runs WHERE workspace_id = :ws AND job_id = :job"""
 # The last decision's locks, in the order setAISettings locks: the settings row, then the entry.
-SETTINGS_FOR_SHARE = """SELECT enabled, remote_content_policy, daily_budget FROM ai_settings
-                        WHERE workspace_id = :ws FOR SHARE"""
+SETTINGS_FOR_SHARE = """SELECT enabled, remote_content_policy, daily_budget,
+                               routing_generation_public, routing_generation_private
+                        FROM ai_settings WHERE workspace_id = :ws FOR SHARE"""
 INSTANCE_FOR_SHARE = "SELECT value FROM instance_settings WHERE key = 'allow_remote_providers' FOR SHARE"
 # Generation also holds the workspace row and the call's resources (ADR-031 point 2): a resource's own ai_policy is
 # ordered by its row; a writer of members' preferences or of memberships takes the workspace row FOR NO KEY UPDATE
@@ -222,7 +225,7 @@ READ_DECISION = f"""
            {_stored_price("output")} AS output_price,
            COALESCE(s.enabled, false) AS workspace_enabled,  -- no settings row: the defaults of ADR-028 point 2
            COALESCE(s.remote_content_policy, 'disabled') AS remote_content_policy,
-           s.daily_budget,
+           s.daily_budget, s.routing_generation_public, s.routing_generation_private,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (e.secret_ciphertext IS NOT NULL OR e.capabilities->'key_mac' IS NOT NULL) AS keyed,
            e.base_url AS stored_base_url, {fingerprint.stored("e.")},  -- what a probe's version is compared with
@@ -406,14 +409,22 @@ def _timed_out(exc: DBAPIError) -> bool:
 
 
 def _verdict(
-    call: Call, entry: Any, enabled: bool, remote_content_policy: str, allow_remote: Any, resources: Iterable[Any]
-) -> str | None:
-    """Why the call may not go to the entry, from the values read; None if it may."""
+    call: Call, entry: Any, enabled: bool, remote_content_policy: str, allow_remote: Any, resources: Iterable[Any],
+    slots: Any,
+) -> str | None:  # fmt: skip
+    """Why the call may not go to the entry, from the values read; None if it may. `slots`: the settings row read
+    (routing_generation_public and _private), None when there is none.
+
+    A generation call that carries content must also go to the entry routing gives that content now (docs/12 section
+    4; ADR-031 point 1, the part left to T053): the entry in the slot of its effective policy, the switches applied
+    (`policy.slot`), else `not_routed`. So a slot cleared or pointed elsewhere, a switch turned off, or a resource
+    tightened before the decision sends nothing to the entry routing chose before. A call with no content (a probe's
+    synthetic text) is not routed."""
     try:
         contents = policy.effective_from_rows(resources, set(call.resource_ids))
     except policy.ResourceNotFound:
         return "resource_not_found"
-    return policy.refusal(
+    reason = policy.refusal(
         contents.values(),
         location=entry.location,
         role=entry.role,
@@ -422,6 +433,15 @@ def _verdict(
         workspace_enabled=enabled,
         entry_enabled=entry.enabled,
     )
+    if reason is None and entry.role == "generation" and contents:
+        slot = policy.slot(
+            contents.values(), remote_content_policy=remote_content_policy,
+            remote_providers_allowed=allow_remote is True,
+        )  # fmt: skip
+        routed = None if slots is None or slot is None else getattr(slots, f"routing_{slot}")
+        if routed != call.provider_config_id:
+            return "not_routed"
+    return reason
 
 
 def _decision(conn: Connection, call: Call, *, settings: bool) -> tuple[Any, str | None]:
@@ -433,7 +453,8 @@ def _decision(conn: Connection, call: Call, *, settings: bool) -> tuple[Any, str
     if row is None:
         return None, "entry_not_found"
     resources = [(UUID(r[0]), r[1], r[2], r[3]) for r in row.resources]
-    return row, _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources)
+    verdict = _verdict(call, row, row.workspace_enabled, row.remote_content_policy, row.allow_remote, resources, row)
+    return row, verdict
 
 
 def _over_budget(budget: Decimal, day: Any, ceiling: Decimal) -> str | None:
@@ -813,7 +834,7 @@ def _decided_again(
                     entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
                 else:
                     runs, entry = _probe_checks(conn, call, probe, end)
-                if generation and remote:
+                if generation and (remote or call.resource_ids):  # a routed call's slot depends on it too
                     _bound(conn, end)
                     allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
                 ids = {"ws": call.workspace_id, "ids": list(set(call.resource_ids))}
@@ -848,7 +869,7 @@ def _decided_again(
                     (settings.enabled, settings.remote_content_policy) if settings else (False, "disabled")
                 )
                 rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
-                reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
+                reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows, settings)
                 if reason is None and remote and probe is not None and runs is not None:
                     with localcontext(adapter.EXACT):
                         reason = "max_cost_exhausted" if runs.spent > probe.max_cost else None

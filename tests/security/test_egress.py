@@ -99,6 +99,17 @@ def settings(live_db: LiveDatabase, account: Account, enabled: bool = True, remo
         )
 
 
+def routing(live_db: LiveDatabase, account: Account, **slots: uuid.UUID | None) -> None:
+    """Points routing slots (generation_public, generation_private, embedding, rerank) of the settings row."""
+    with live_db.admin() as su:
+        for slot, entry_id in slots.items():
+            assert slot in ("generation_public", "generation_private", "embedding", "rerank")
+            su.execute(
+                f"UPDATE ai_settings SET routing_{slot} = %s WHERE workspace_id = %s",  # noqa: S608
+                (entry_id, account.workspace_id),
+            )
+
+
 def entry(
     live_db: LiveDatabase, account: Account, location: str, base_url: str, *, role: str = "generation",
     model: str = "m", connector: str | None = None,
@@ -203,6 +214,7 @@ def test_content_reaches_only_the_models_its_policy_allows(
     remote, local = recorders(), recorders()
     config = cfg(live_config, host(local), allowed=allow(remote))
     to_remote, to_host = entry(live_db, account, "remote", url(remote)), entry(live_db, account, "host", url(local))
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host)
     article, document = add_resource(live_db, account, "article"), add_resource(live_db, account, "document")
     note = add_resource(live_db, account, "note", "disabled")
     mark = {article: f"PUBLIC-{secrets.token_hex(4)}", document: f"LOCAL-{secrets.token_hex(4)}",
@@ -249,6 +261,7 @@ def test_the_workspace_mode_decides_which_inherited_content_may_go_remote(
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
     to_remote = entry(live_db, account, "remote", url(remote))
+    routing(live_db, account, generation_public=to_remote)
     article, document = add_resource(live_db, account, "article"), add_resource(live_db, account, "document")
     mark = {article: f"ARTICLE-{secrets.token_hex(4)}", document: f"DOCUMENT-{secrets.token_hex(4)}"}
 
@@ -300,7 +313,9 @@ def test_an_inherited_policy_follows_the_strictest_member_whoever_sends(
             roles = su.execute("SELECT user_id, role FROM memberships WHERE workspace_id = %s", (account.workspace_id,))
             assert dict(roles.fetchall()) == {account.user_id: "owner", member: "member"}
         settings(live_db, account)
-        return account, member, entry(live_db, account, "remote", url(remote))
+        to_remote = entry(live_db, account, "remote", url(remote))
+        routing(live_db, account, generation_public=to_remote)
+        return account, member, to_remote
 
     def by_owner(account: Account, to_remote: uuid.UUID, resource: uuid.UUID) -> Call:
         return call(account, to_remote, resource, text=f"MARK-{resource}")
@@ -722,6 +737,7 @@ def test_tightening_what_a_request_carries_waits_until_it_is_written(
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
     to_remote = entry(live_db, account, "remote", url(remote))
+    routing(live_db, account, generation_public=to_remote)
     article = add_resource(live_db, account, "article")
     times: dict[str, float] = {}
     write = outbound._PinnedHTTP.request
@@ -782,6 +798,7 @@ def test_a_preference_committed_while_the_last_decision_waits_for_the_workspace_
     remote = recorders()
     config = cfg(live_config, allowed=allow(remote))
     to_remote = entry(live_db, account, "remote", url(remote))
+    routing(live_db, account, generation_public=to_remote)
     article = add_resource(live_db, account, "article")
     assert send(engine, config, call(account, to_remote, article), timeout=5).status == 200  # positive control
     with psycopg.connect(live_db.admin_url) as writer, ThreadPoolExecutor(1) as pool:
@@ -931,7 +948,7 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
 ) -> None:  # fmt: skip
     """ADR-031 point 2. While the model's name is looked up, the article the call carries is tightened from
     remote_allowed to local_only. The last decision decides on the new value: a remote model gets nothing, while a
-    host model, which local_only content may reach, gets the request."""
+    host model, which local_only content may reach and which routing gives both slots (T053), gets the request."""
     account = make_account()
     settings(live_db, account)
     endpoint = recorders()
@@ -939,6 +956,7 @@ def test_a_change_committed_before_the_last_decision_is_decided_on(
     config = cfg(live_config, HostModel(base_url=address, provider_type=ADAPTER, role="generation", model_name="m"),
                  allowed=allow(endpoint))  # fmt: skip
     target = entry(live_db, account, location, address)
+    routing(live_db, account, generation_public=target, generation_private=target if location == "host" else None)
     article = add_resource(live_db, account, "article", "remote_allowed")
     real = socket.getaddrinfo
 
