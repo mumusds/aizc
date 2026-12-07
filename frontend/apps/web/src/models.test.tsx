@@ -4,7 +4,18 @@ import { afterEach, mock, test } from 'node:test';
 import { act, StrictMode } from 'react';
 import { createRoot, type Root as ReactRoot } from 'react-dom/client';
 import { catalogs } from './i18n.ts';
-import { type HostModel, keepSave, markOutdated, pendingSave, type Write } from './modelSaves.ts';
+import {
+  answerProbe,
+  forgetProbes,
+  type HostModel,
+  keepOnlyFor,
+  keepSave,
+  keptProbe,
+  markOutdated,
+  pendingSave,
+  sendProbe,
+  type Write,
+} from './modelSaves.ts';
 import type { AISettings, Provider } from './Models.tsx';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
@@ -20,6 +31,7 @@ afterEach(async () => {
   markOutdated(null); // nor a session it found outdated (each test's sessions are numbered from 1 again)
   whoami = ME;
   for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  forgetProbes(); // nor a test it kept (after the pages close: a request they give up is kept as they do)
   globalThis.fetch = original;
   document.body.replaceChildren();
 });
@@ -4726,12 +4738,13 @@ test('a test dialog closed gives up what it sent: its late 403 for the token ask
   await click(testButton(container, 0));
   await click(confirmButton());
   await click(cancelButton());
-  await click(testButton(container, 0));
-  await fill(MAX, '0.4');
+  await click(testButton(container, 0)); // opened again with the request kept (5d-2b), its answer not come
+  assert.equal(locked(), true);
   await act(async () => answer(json(403, { error: { code: 'csrf_failed' } })));
   await flush();
   assert.equal(asking, before, 'no one asked who is signed in');
-  assert.equal(fieldOf(MAX)?.control?.value, '0.4', 'the dialog opened since is kept');
+  assert.ok(dialog() !== null, 'the dialog opened since is kept');
+  assert.equal(locked(), true);
 });
 
 test('a cloud model is tested as its dialog showed it, though the settings were read anew meanwhile', async () => {
@@ -5222,6 +5235,782 @@ for (const [letters, id] of [
     assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
   });
 }
+
+// 5d-2b: a test whose outcome is not known is kept by the page (ADR-042 point 5).
+/** Closes the pages open and opens the models section anew: the same page's memory, as for a section opened again. */
+const reopen = async () => {
+  for (const root of mounted.splice(0)) await act(async () => root.unmount());
+  document.body.replaceChildren();
+  return open();
+};
+
+test('a cloud test not known, closed, is kept: tested again, its dialog opens locked and sends it again as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => json(202, RECEIPT)),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  assert.equal(dialog(), null);
+  await click(testButton(container, 0));
+  assert.equal(dialogNote(), zh['settings.models.probe.unknown'], 'said why it is locked');
+  assert.equal(locked(), true);
+  assert.equal(fieldOf(MAX)?.control?.value, '0.3');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  assert.equal(String(sends[1]?.body), String(sends[0]?.body), 'the same body, byte for byte');
+  assert.equal(dialog(), null);
+  // Queued: no longer kept, so the next test is a new confirmation with a new key.
+  await click(testButton(container, 0));
+  assert.equal(locked(), false);
+  assert.equal(fieldOf(MAX)?.control?.value, '0.01');
+  assert.equal(dialogNote(), null);
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+});
+
+for (const how of ['cancelled', 'left'] as const) {
+  test(`a cloud test given up as its dialog is ${how} while it is on its way is kept: it may have been queued`, async () => {
+    const cloud = entry({ name: '云' });
+    const read = settings([cloud]);
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      (init) => {
+        sends.push(init);
+        return noAnswer(init);
+      },
+      ...(how === 'left' ? [() => json(200, read)] : []),
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    if (how === 'cancelled') await click(cancelButton());
+    else {
+      await act(async () =>
+        dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
+      );
+      await act(async () =>
+        dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
+      );
+      await flush();
+    }
+    assert.equal(sends[0]?.signal?.aborted, true, 'given up');
+    await click(testButton(container, 0));
+    assert.equal(locked(), true);
+    await click(confirmButton());
+    assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  });
+}
+
+test('a host test not known is kept: tested again, it is sent again as it was; queued, the next one is new', async () => {
+  const host = entry({ name: '本机', location: 'host' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([host])),
+    (init) => {
+      sends.push(init);
+      return offline();
+    },
+    keep(sends, () => failure(429, 'rate_limited')), // sent again: still not known
+    keep(sends, () => json(202, RECEIPT)),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  assert.deepEqual(notices(), [zh['settings.models.probe.lost']]);
+  await click(testButton(container, 0));
+  assert.deepEqual(notices(), [zh['settings.models.probe.lost'], zh['settings.models.probe.lost']]);
+  await click(testButton(container, 0));
+  const [first, second, third] = sends.map(probed);
+  assert.deepEqual([second, third], [first, first]);
+  await click(testButton(container, 0));
+  assert.equal(sends.length, 4);
+  assert.match(String(probed(sends[3]).key), UUID_V4);
+  assert.notEqual(probed(sends[3]).key, first?.key);
+  assert.deepEqual(notices().slice(-2), [testing('本机'), testing('本机')]);
+});
+
+test('a test kept whose entry changed version is no longer kept: the next one is a new confirmation', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => json(503, {})),
+    () => json(200, settings([{ ...cloud, version: 'e'.repeat(64) }])), // read when the section opens again
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  const container = await reopen();
+  await click(testButton(container, 0));
+  assert.equal(locked(), false);
+  assert.equal(dialogNote(), null);
+  await click(confirmButton());
+  const [was, now] = sends.map(probed);
+  assert.notEqual(now?.key, was?.key);
+  assert.equal(now?.body.provider_version, 'e'.repeat(64));
+});
+
+for (const [what, answer, kept] of [
+  [
+    'not testable now (422 body.provider_id): it may still be queued',
+    () => failure(422, 'x', ['body.provider_id']),
+    true,
+  ],
+  ['deleted (404): it never will be', () => failure(404, 'not_found'), false],
+] as const) {
+  test(`a test kept, sent again and refused as ${what}; kept: ${kept}`, async () => {
+    const cloud = entry({ name: '云' });
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([cloud])),
+      keep(sends, () => json(503, {})),
+      keep(sends, answer),
+      () => json(200, settings([cloud])), // read again for the refusal
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await click(confirmButton());
+    assert.equal(dialog(), null);
+    assert.deepEqual(notices(), [zh['settings.models.probe.refused']]);
+    await click(testButton(container, 0));
+    assert.equal(locked(), kept);
+    await click(confirmButton());
+    assert.equal(probed(sends[2]).key === probed(sends[0]).key, kept);
+  });
+}
+
+test('a test kept, sent again and too small (422 body.max_cost), is no longer kept: closed and opened, it is new', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => failure(422, 'x', ['body.max_cost'])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(confirmButton());
+  assert.equal(locked(), false, 'that confirmation is over');
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), false);
+  assert.equal(fieldOf(MAX)?.control?.value, '0.01');
+  assert.equal(dialogNote(), null);
+});
+
+test('a test kept, sent again and changed (409), is no longer kept: the dialog starts over, new', async () => {
+  const before = entry({ name: '云' });
+  const after = { ...before }; // read with the version it had (changed and back): not kept all the same
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([before])),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => failure(409, 'provider_changed')),
+    () => json(200, settings([after])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.changed']);
+  assert.equal(locked(), false);
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), false, 'not kept for the version it had either');
+});
+
+test('a test kept is the same user’s in the same workspace: signed in again as them, it is sent again as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const read = settings([cloud]);
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(503, {})),
+    () => json(200, read), // a new session of the same user and workspace: a new page
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  whoami = { ...ME, csrf_token: 't2' };
+  const container = await reopen();
+  await click(testButton(container, 0));
+  assert.equal(locked(), true);
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+});
+
+for (const [user, workspace] of [
+  ['u2', 'w1'],
+  ['u1', 'w2'],
+] as const) {
+  test(`a test kept for u1 in w1 is dropped once ${user} in ${workspace} signs in: u1 back, it is a new one`, async () => {
+    const cloud = entry({ name: '云' });
+    const read = settings([cloud]);
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, read),
+      keep(sends, () => json(503, {})),
+      () => json(200, read), // read by the other account
+      () => json(200, read), // read by u1, back
+      keep(sends, () => json(202, RECEIPT)),
+    );
+    const first = await open();
+    await click(testButton(first, 0));
+    await click(confirmButton());
+    whoami = { ...ME, id: user, workspace_id: workspace, csrf_token: 't2' };
+    await reopen();
+    whoami = { ...ME, csrf_token: 't3' };
+    const container = await reopen();
+    await click(testButton(container, 0));
+    assert.equal(locked(), false);
+    await click(confirmButton());
+    assert.notEqual(probed(sends[1]).key, probed(sends[0]).key);
+  });
+}
+
+test("a test's answer that comes once another account signed in is not kept for whoever sent it", () => {
+  const cloud = entry({ name: '云' });
+  const sent = (key: string, maxCost: number, which = cloud) =>
+    sendProbe({ user: 'u1', workspace: 'w1', entry: which.id, version: which.version, key, maxCost });
+  keepOnlyFor('u2', 'w1'); // another account's session started meanwhile
+  sent('k', 0.01);
+  keepOnlyFor('u1', 'w1');
+  assert.equal(keptProbe('u1', 'w1', cloud), null);
+  sent('k', 0.01);
+  assert.equal(keptProbe('u1', 'w1', cloud)?.key, 'k', 'theirs once their session is the page’s');
+  assert.equal(keptProbe('u1', 'w2', cloud), null, 'in their workspace only');
+  assert.equal(keptProbe('u2', 'w1', cloud), null, 'for them only');
+  const latest = sent('k2', 0.5);
+  assert.equal(keptProbe('u1', 'w1', cloud)?.key, 'k2', 'one kept for an entry: the latest');
+  answerProbe('k2', latest, 'queued', 'queued', RECEIPT);
+  assert.equal(keptProbe('u1', 'w1', cloud), null, 'the one before it is not left behind');
+  const other = entry({ name: '云二' });
+  sent('a', 0.3);
+  sent('b', 0.7, other);
+  answerProbe('b2', sent('b2', 0.8, other), 'queued', 'queued', RECEIPT);
+  assert.deepEqual(
+    [keptProbe('u1', 'w1', cloud)?.key, keptProbe('u1', 'w1', cloud)?.maxCost, keptProbe('u1', 'w1', other)],
+    ['a', 0.3, null],
+    'each entry keeps its own',
+  );
+});
+
+test("a sending of a test is judged with what the request's other sendings came to, in whatever order", () => {
+  const cloud = entry({ name: '云' });
+  const sent = (key: string) =>
+    sendProbe({ user: 'u1', workspace: 'w1', entry: cloud.id, version: cloud.version, key, maxCost: 0.3 });
+  const kept = () => keptProbe('u1', 'w1', cloud)?.key ?? null;
+  keepOnlyFor('u1', 'w1');
+  const [first, second] = [sent('k'), sent('k')];
+  assert.equal(answerProbe('k', first, 'not_sent', 'no'), 'maybe', 'the other may have been queued');
+  assert.equal(kept(), 'k');
+  assert.equal(answerProbe('k', second, 'not_sent', 'no'), null, 'neither was handled');
+  assert.equal(kept(), null, 'and so it is not kept');
+  const [queued, resent] = [sent('q'), sent('q')];
+  assert.deepEqual(answerProbe('q', queued, 'queued', 'queued', RECEIPT), { queued: RECEIPT });
+  assert.equal(kept(), null, 'queued: no longer kept, though another sending is on its way');
+  assert.deepEqual(answerProbe('q', resent, 'not_sent', 'no'), { queued: RECEIPT }, 'queued by the other');
+  const [short, again] = [sent('s'), sent('s')];
+  assert.deepEqual(answerProbe('s', again, 'unknown', 'maybe'), 'maybe');
+  assert.deepEqual(answerProbe('s', short, 'short', 'never'), { never: 'short' });
+  assert.equal(kept(), null, 'none of them will be queued');
+  const after = sent('s'); // sent once that answer came: it says nothing of this one
+  assert.equal(kept(), 's');
+  assert.equal(answerProbe('s', after, 'unknown', 'maybe'), null);
+  assert.equal(kept(), 's', 'not known: kept');
+  const [broken, whole, limited] = [sent('r'), sent('r'), sent('r')];
+  assert.deepEqual(answerProbe('r', broken, 'queued', 'queued'), { queued: undefined }, 'its receipt not come whole');
+  assert.deepEqual(answerProbe('r', whole, 'queued', 'queued', RECEIPT), { queued: RECEIPT });
+  assert.deepEqual(answerProbe('r', limited, 'changed', 'never'), { queued: RECEIPT }, 'queued, by the whole receipt');
+  const [one, two] = [sent('g'), sent('g')];
+  answerProbe('g', two, 'gone', 'never');
+  answerProbe('g', one, 'changed', 'never'); // an earlier sending's answer, come late
+  const since = sent('g');
+  assert.deepEqual(answerProbe('g', since, 'unknown', 'maybe'), { never: 'gone' }, 'deleted: every sending, since too');
+  assert.equal(kept(), null);
+  assert.equal(answerProbe('x', 99, 'unknown', 'maybe'), null, 'a request not recorded says nothing');
+});
+
+test("a first sending's late 429 does not drop the same request sent again since, still not known", async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered last
+    },
+    keep(sends, () => json(503, {})), // sent again: not known
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.6');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  await act(async () => late(failure(429, 'rate_limited'))); // says only the first was not handled
+  await flush();
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'still kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.6');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
+});
+
+for (const [what, answer] of [
+  ['a 429', () => failure(429, 'rate_limited')],
+  ['a 403', () => failure(403, 'forbidden')],
+] as const) {
+  test(`a test kept, its dialog opened again, sent again and answered ${what}: still not known, the dialog stays`, async () => {
+    const cloud = entry({ name: '云' });
+    const sends: (RequestInit | undefined)[] = [];
+    server(
+      () => json(200, settings([cloud])),
+      keep(sends, () => json(503, {})),
+      keep(sends, answer),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await click(cancelButton());
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    assert.ok(dialog() !== null, 'still open');
+    assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+    assert.equal(locked(), true);
+    assert.deepEqual(notices(), []);
+    assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  });
+}
+
+test('a test is kept as it is sent: reopened before the answer of the one given up comes, it is sent again as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // its answer comes only once the dialog is opened again
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.2');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'locked before any answer came');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.2');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  await act(async () => late(json(503, {})));
+  assert.deepEqual(notices(), [testing('云')], 'the answer of the one given up says nothing');
+});
+
+test("a host test's late answer does not replace the cloud test the entry was made since: that one stays kept", async () => {
+  const host = entry({ name: '甲', location: 'host' });
+  const remote = entry({ id: host.id, name: '甲', version: 'e'.repeat(64) }); // made a cloud model elsewhere
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([host])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the host test, answered last
+    },
+    () => json(200, settings([remote])), // read when the page is back
+    keep(sends, () => json(503, {})), // the cloud test: not known
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.4');
+  await click(confirmButton());
+  assert.equal(dialogNote(), zh['settings.models.probe.unknown']);
+  await click(cancelButton());
+  await act(async () => late(json(503, {}))); // the host test's answer: not known either
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'the cloud test is still the one kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.4');
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[1]));
+  assert.equal(probed(sends[1]).body.provider_version, 'e'.repeat(64));
+});
+
+test('a first test refused as not testable now (422 body.provider_id) is not kept: the next one is new', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([cloud])),
+    keep(sends, () => failure(422, 'x', ['body.provider_id'])),
+    () => json(200, settings([cloud])), // read again for the refusal: testable again, the same version
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.equal(dialog(), null);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false);
+  await click(confirmButton());
+  assert.notEqual(probed(sends[1]).key, probed(sends[0]).key);
+});
+
+test('a test kept, sent again and answered 401 as the session ends, is kept: signed in again as them, sent as it was', async () => {
+  const cloud = entry({ name: '云' });
+  const read = settings([cloud]);
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, read),
+    keep(sends, () => json(503, {})),
+    keep(sends, () => failure(401, 'not_authenticated')),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  await click(confirmButton());
+  assert.equal(dom.window.location.pathname, '/login');
+  // Signed in again: a new page whose session is the same user in the same workspace.
+  server(
+    () => json(200, read),
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  whoami = { ...ME, csrf_token: 't2' };
+  const container = await reopen();
+  await click(testButton(container, 0));
+  assert.equal(locked(), true);
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
+});
+
+test('a test kept for a version is dropped once another is read: the old version back, the test is new', async () => {
+  const v1 = entry({ name: '云' });
+  const v2 = { ...v1, version: 'e'.repeat(64) };
+  const sends: (RequestInit | undefined)[] = [];
+  server(
+    () => json(200, settings([v1])),
+    keep(sends, () => json(503, {})),
+    () => json(200, settings([v2])), // changed elsewhere
+    () => json(200, settings([v1])), // and changed back: the same version as before
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const first = await open();
+  await click(testButton(first, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  const changed = await reopen();
+  await click(testButton(changed, 0));
+  assert.equal(locked(), false, 'not kept for this version');
+  await click(cancelButton()); // nothing sent for it
+  const back = await reopen();
+  await click(testButton(back, 0));
+  assert.equal(locked(), false, 'dropped, not kept for the old version either');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[1]).key, probed(sends[0]).key);
+});
+
+test('a kept test opened again whose first sending is then refused for its amount: sent again, it ends that confirmation', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(422, 'x', ['body.max_cost'])), // the same request, judged the same
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(422, 'x', ['body.max_cost'])));
+  await flush();
+  // The dialog still holds that request: sent again, it is judged as the first was (a 202 would give the first's job
+  // back, where a new key could queue a second test).
+  await click(confirmButton());
+  assert.deepEqual(probed(sends[1]), probed(sends[0]));
+  assert.equal(locked(), false, 'that confirmation is over');
+  assert.equal(fieldOf(MAX)?.error, zh['settings.models.probe.short']);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
+
+test('a kept test opened again whose first sending is then refused for its amount, sent and rate limited, is not sent', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(429, 'rate_limited')), // not handled; sent after the first was refused: neither is queued
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(422, 'x', ['body.max_cost'])));
+  await flush();
+  await click(confirmButton());
+  assert.ok(dialog() === null, 'judged by its own answer: not sent');
+  assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false, 'nothing kept: the amount can be raised');
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
+
+test('a kept test opened again whose first sending is then told it changed is kept once sent again: still not known', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>(() => {}); // sent again once that answer came: the entry may be that version again
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(409, 'provider_changed')));
+  await flush();
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  assert.equal(locked(), true, 'the one sent since is kept');
+  assert.equal(fieldOf(MAX)?.control?.value, '0.3');
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST, TEST, TEST], 'not read again for the first sending');
+  assert.deepEqual(probed(sends[2]), probed(sends[0]));
+});
+
+for (const [what, before, then] of [
+  ['before it is sent again, then rate limited', true, () => failure(429, 'rate_limited')],
+  ['while it is sent again, then rate limited', false, () => failure(429, 'rate_limited')],
+  ['while it is sent again, then told it changed (409)', false, () => failure(409, 'provider_changed')],
+  ['while it is sent again, then too small (422)', false, () => failure(422, 'x', ['body.max_cost'])],
+] as const) {
+  test(`a kept test opened again whose first sending is queued ${what}, is that job: followed`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const cloud = entry({ name: '云' });
+    const sends: (RequestInit | undefined)[] = [];
+    let late: (response: Response) => void = () => {};
+    let resent: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([cloud])),
+      (init) => {
+        sends.push(init);
+        return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+      },
+      (init) => {
+        sends.push(init);
+        return new Promise<Response>((resolve) => (resent = resolve));
+      },
+      () => job('succeeded'),
+      () => json(200, settings([entry({ name: '云', healthy: true })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await fill(MAX, '0.3');
+    await click(confirmButton());
+    await click(cancelButton());
+    await click(testButton(container, 0));
+    if (before) await act(async () => late(json(202, RECEIPT)));
+    await click(confirmButton());
+    assert.deepEqual(probed(sends[1]), probed(sends[0]), 'sent again as it was');
+    if (!before) await act(async () => late(json(202, RECEIPT)));
+    await act(async () => resent(then()));
+    await flush();
+    assert.ok(dialog() === null, 'queued by the first sending: no longer awaited');
+    assert.deepEqual(notices(), [testing('云')]);
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, TEST, JOB, GET], 'its job is followed, once');
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
+    await click(testButton(container, 0));
+    assert.equal(locked(), false, 'not kept: the next test is a new one');
+  });
+}
+
+test('a kept test opened again whose two sendings are both rate limited is not kept: the next test is new', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  let resent: (response: Response) => void = () => {};
+  server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (resent = resolve));
+    },
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await act(async () => late(failure(429, 'rate_limited')));
+  await act(async () => resent(failure(429, 'rate_limited')));
+  await flush();
+  assert.ok(dialog() === null, 'neither sending was handled: not sent');
+  assert.deepEqual(notices(), [zh['settings.models.probe.not_sent']]);
+  await click(testButton(container, 0));
+  assert.equal(locked(), false, 'nothing kept: the amount can be raised');
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
+
+test('a kept test opened again whose first sending is then told it changed, sent and too small, is told so itself', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(422, 'x', ['body.max_cost'])), // the latest answer, of this sending: too small
+    keep(sends, () => json(202, RECEIPT)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(409, 'provider_changed')));
+  await flush();
+  await click(confirmButton());
+  assert.deepEqual(asked, [GET, TEST, TEST], 'not read again for the first sending');
+  assert.equal(locked(), false, 'that confirmation is over');
+  assert.equal(fieldOf(MAX)?.error, zh['settings.models.probe.short']);
+  await fill(MAX, '0.5');
+  await click(confirmButton());
+  assert.notEqual(probed(sends[2]).key, probed(sends[0]).key);
+  assert.equal(probed(sends[2]).body.max_cost, 0.5);
+});
+
+const broken = () => new Response('{"job_id":', { status: 202, headers: { 'content-type': 'application/json' } });
+const unfollowable = () => json(202, { job_id: RECEIPT.job_id }); // whole, but with no status_url to read
+for (const [what, answered] of [
+  ['a receipt that never came whole', [broken, () => json(202, RECEIPT), () => failure(429, 'rate_limited')]],
+  ['a receipt with no status_url', [unfollowable, () => json(202, RECEIPT), () => failure(429, 'rate_limited')]],
+  ['the whole receipt of another', [() => json(202, RECEIPT), unfollowable]],
+] as const) {
+  test(`a kept test sent again is followed by the receipt that can be read, given ${what}`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const cloud = entry({ name: '云' });
+    const answers: ((response: Response) => void)[] = [];
+    const asked = server(
+      () => json(200, settings([cloud])),
+      ...answered.map(() => () => new Promise<Response>((resolve) => answers.push(resolve))),
+      () => job('succeeded'),
+      () => json(200, settings([entry({ name: '云', healthy: true })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    for (let again = 1; again < answered.length; again += 1) {
+      await click(cancelButton());
+      await click(testButton(container, 0));
+      await click(confirmButton());
+    }
+    for (const [at, answer] of answered.entries()) await act(async () => answers[at]?.(answer()));
+    await flush();
+    assert.ok(dialog() === null);
+    await tick(1000);
+    const tests = answered.map(() => TEST);
+    assert.deepEqual(asked, [GET, ...tests, JOB, GET], 'followed once, by the receipt that can be read');
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
+  });
+}
+
+test('a kept test opened again whose first sending is then told the entry is gone (404) is gone when sent again', async () => {
+  const cloud = entry({ name: '云' });
+  const sends: (RequestInit | undefined)[] = [];
+  let late: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([cloud])),
+    (init) => {
+      sends.push(init);
+      return new Promise<Response>((resolve) => (late = resolve)); // the first sending, answered after the reopening
+    },
+    keep(sends, () => failure(503, 'unavailable')), // sent once that answer came: the id is never used again
+    () => json(200, settings([])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await fill(MAX, '0.3');
+  await click(confirmButton());
+  await click(cancelButton());
+  await click(testButton(container, 0));
+  await act(async () => late(failure(404, 'not_found')));
+  await flush();
+  await click(confirmButton());
+  assert.ok(dialog() === null, 'the entry is gone: nothing is awaited');
+  assert.deepEqual(asked, [GET, TEST, TEST, GET], 'read again');
+  assert.deepEqual(rows(container), [[zh['settings.models.empty']]]);
+  assert.deepEqual(notices(), [zh['settings.models.probe.refused']]);
+  assert.equal(keptProbe(ME.id, ME.workspace_id, cloud), null, 'nor kept');
+});
 
 test("changed (409), its reading taken over by a new day's that is then dropped as the clock is set back: read again for the dialog", async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });

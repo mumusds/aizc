@@ -10,6 +10,10 @@ no job, and it answers each with <pid>-<id>.held, made between cycles, so the te
 test lets go of its own hold only; a hold whose process is gone (killed before it let go) is dropped; the worker goes
 on once none is left.
 
+The model tests' accounts (MODELED, T029) have AI on, remote models allowed and a remote fake entry with prices; the
+instance lists a fake host model (FAKE_HOST). One fake model (ADR-036 point 10) is registered with the API and the
+worker, which runs the probe jobs with it: no request leaves for a real model, and nothing is charged.
+
 The retry tests' accounts (FAILING) have their saves fail (T035, ADR-040): in their workspaces a save's job fails for
 good (handler_error, as a handler's failure with no retry of its own) until the test lets them go, in the same
 directory, with a file <pid>-<username>.release of a live process; then their jobs run as anywhere. The double lives
@@ -38,16 +42,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conf
 
 import uvicorn
 from conftest import LiveDatabase, build_database
+from sqlalchemy import Engine
 
 from app import jobs, pipeline, worker
-from app.config import AppConfig
+from app.ai import probe
+from app.ai.fake import Fake
+from app.config import AppConfig, HostModel
 from app.main import create_app
 from app.security.passwords import hash_password
 
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en", "retry", "tokens", "devices",
+    "ingest", "ingest_en", "retry", "tokens", "devices", "models", "model_saves",
+    "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -64,6 +72,23 @@ SEARCH_PREFERENCES = {
     "search_prompt": ("prompt", "search"),
     "search_memo": ("prompt", "memo"),
 }
+# Accounts with AI on and a remote fake entry: to test (tests/e2e/models.spec.ts), and to switch on and off while
+# saves get no answer (tests/e2e/model-saves.spec.ts).
+MODELED = ("models", "model_saves")
+# The remote fake entry: its name, its model, and its prices in US dollars per million tokens (a probe costs a few
+# millionths of a dollar).
+FAKE_REMOTE = ("替身云", "fake-m", '{"input": 1, "output": 1}')
+# Accounts whose workspace has never saved its settings (revision "1", as any such workspace) yet has an entry of its
+# own, the remote fake one under this name: a save meant for another such workspace would replace it
+# (tests/e2e/model-saves.spec.ts, ADR-042's acceptance item 7).
+UNSAVED_OWN = ("unsaved_other",)
+OWN_ENTRY = "乙的云"
+# Accounts with a second remote fake entry, switched on, under this name: another tab switches it while a save of the
+# first gets no answer, so what is saved then differs both from what the page asked for and from what it had read.
+SECOND = ("model_saves",)
+SECOND_ENTRY = "另一个云"
+# A model the instance runs, the fake's: a host entry may be added for it from the page. The fake connects nowhere.
+FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
 FAILED = "handler_error"  # the code their jobs fail with
 ENGINES = ("chromium", "firefox", "webkit")
@@ -112,7 +137,7 @@ def workspaces_of(db: LiveDatabase, usernames: list[str]) -> dict[UUID, str]:
     with db.admin() as su:
         rows = su.execute("SELECT id, name FROM workspaces WHERE name = ANY(%s)", (usernames,)).fetchall()
     found = {row[0]: row[1] for row in rows}
-    assert sorted(found.values()) == sorted(usernames), "a failing account has no workspace"
+    assert sorted(found.values()) == sorted(usernames), "an account has no workspace"
     return found
 
 
@@ -156,9 +181,37 @@ def released(holds: Path | None, username: str) -> bool:
     return False
 
 
-def handlers(failing: Mapping[UUID, str], holds: Path | None) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers, but a save's job (ingest) in a failing account's workspace fails for good until its
-    test lets it go (released); then it runs as the pipeline's own does."""
+def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], second: list[UUID]) -> None:
+    """Remote models allowed on the instance, and in each of `workspaces` AI on, remote calls for public content, and
+    the remote fake entry (FAKE_REMOTE), switched on: what the model tests test. In each of `unsaved`, the fake entry
+    alone, named OWN_ENTRY: no settings row, so its settings read as never saved. In each of `second`, another such
+    entry, named SECOND_ENTRY."""
+    name, model, prices = FAKE_REMOTE
+    entry = (
+        "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+        " enabled, capabilities) VALUES (%s, %s, 'remote', 'generation', 'fake', '', %s, true,"
+        " jsonb_build_object('prices', %s::jsonb))"
+    )
+    with db.admin() as su:
+        su.execute("INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')")
+        for workspace in workspaces:
+            su.execute(
+                "INSERT INTO ai_settings(workspace_id, enabled, remote_content_policy)"
+                " VALUES (%s, true, 'public_only')",
+                (workspace,),
+            )
+            su.execute(entry, (workspace, name, model, prices))
+        for workspace in unsaved:
+            su.execute(entry, (workspace, OWN_ENTRY, model, prices))
+        for workspace in second:
+            su.execute(entry, (workspace, SECOND_ENTRY, model, prices))
+
+
+def handlers(
+    failing: Mapping[UUID, str], holds: Path | None, config: AppConfig, engine: Engine, fake: Fake
+) -> Mapping[str, worker.Handler]:
+    """The pipeline's handlers and the probes' (with the fake), but a save's job (ingest) in a failing account's
+    workspace fails for good until its test lets it go (released); then it runs as the pipeline's own does."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -167,24 +220,30 @@ def handlers(failing: Mapping[UUID, str], holds: Path | None) -> Mapping[str, wo
             return worker.Fail(FAILED)
         return ingest.run(job, lost)
 
-    return {**pipeline.HANDLERS, pipeline.INGEST: worker.Handler(run, ingest.step)}
+    return {
+        **pipeline.HANDLERS,
+        pipeline.INGEST: worker.Handler(run, ingest.step),
+        probe.AI_PROBE: probe.handler(config, engine, fake=fake),
+    }
 
 
 def work(
-    database_url: str,
+    config: AppConfig,
+    fake: Fake,
     failing: Mapping[UUID, str],
     stop: threading.Event,
     ready: threading.Event,
     failed: list[BaseException],
 ) -> None:
-    """The worker for the save tests: the pipeline's jobs, a cycle at a time, as the worker process runs them, until
-    the API stops (before its database is dropped); the failing accounts' saves fail until let go (handlers). `ready`
+    """The worker for the save and model tests: the pipeline's jobs and the probes (with `fake`), a cycle at a time, as
+    the worker process runs them, until the API stops (before its database is dropped); the failing accounts' saves
+    fail until let go (handlers). `ready`
     once a first cycle is done; a failure goes into `failed` and stops the process (SIGTERM: the API shuts down, the
     database is dropped, the exit is not 0)."""
     holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
-    run = handlers(failing, holds)
     try:
-        engine = worker.worker_engine(database_url, jobs.LEASE)
+        engine = worker.worker_engine(config.database_url, jobs.LEASE)
+        run = handlers(failing, holds, config, engine, fake)
         try:
             while not stop.is_set():
                 if ready.is_set() and holds and holding(holds):
@@ -220,15 +279,22 @@ def main() -> None:
 def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
     accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
     failing = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in FAILING])
+
+    def workspaces(names: tuple[str, ...]) -> list[UUID]:
+        return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
+
+    with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN), workspaces(SECOND))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
             json.dump(accounts, out)
-        app = create_app(AppConfig(database_url=db.app_url, public_origin=origin))
+        config = AppConfig(database_url=db.app_url, public_origin=origin, host_models=(FAKE_HOST,))
+        fake = Fake()  # one, for the API (it takes fake entries) and the worker (it answers their probes)
+        app = create_app(config, fake=fake)
         stop, ready = threading.Event(), threading.Event()
         thread = threading.Thread(
-            target=work, args=(db.app_url, failing, stop, ready, failed), daemon=True, name="worker"
+            target=work, args=(config, fake, failing, stop, ready, failed), daemon=True, name="worker"
         )
         thread.start()
         try:

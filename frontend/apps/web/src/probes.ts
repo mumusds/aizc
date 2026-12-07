@@ -60,6 +60,18 @@ export function newKey(): string {
  * was not handled, and the first may still be on its way.
  */
 export type Outcome = 'queued' | 'gone' | 'refused' | 'short' | 'changed' | 'not_sent' | 'ended' | 'unknown';
+/**
+ * What an outcome says of the sending answered (ADR-042 point 5): `queued` (202); `never`, no sending of its key is
+ * queued, now or later (404: the entry deleted, its id never used again; 422 body.max_cost and 409: judged as any sending
+ * of it would be); `no`, this sending was not handled (any other sure answer), though another of the same request may
+ * be; `maybe`, nothing sure: it may have been queued.
+ */
+export type Fact = 'queued' | 'never' | 'no' | 'maybe';
+export function factOf(outcome: Outcome): Fact {
+  if (outcome === 'queued') return 'queued';
+  if (outcome === 'gone' || outcome === 'short' || outcome === 'changed') return 'never';
+  return outcome === 'unknown' ? 'maybe' : 'no';
+}
 export function outcomeOf(failure: unknown, again = false): Outcome {
   if (failure instanceof SessionEnded) return 'ended';
   if (!(failure instanceof ApiFailure)) return 'unknown';

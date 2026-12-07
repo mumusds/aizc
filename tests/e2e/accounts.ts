@@ -22,7 +22,13 @@ export type Name =
   | 'ingest_en'
   | 'retry'
   | 'tokens'
-  | 'devices';
+  | 'devices'
+  | 'models'
+  | 'model_saves'
+  | 'unsaved'
+  | 'unsaved_other'
+  | 'unsaved_again'
+  | 'unsaved_moved';
 
 export function account(name: Name): Account {
   const file = process.env.TV_E2E_ACCOUNTS;
