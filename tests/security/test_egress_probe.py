@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -836,11 +836,20 @@ JOB_READS: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "the run that decided the job": (probe.DECIDED, {"outcome": "ok"}),
 }  # fmt: skip
-RUN = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result,
-                             created_at)
-         VALUES (%(ws)s, %(job)s, 'probe', repeat('0', 64), 'p1', 'm', %(state)s, %(result)s,
-                 now() - make_interval(mins => %(age)s))
-         RETURNING id"""
+RUN = """INSERT INTO ai_runs(id, workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state,
+                             result, created_at)
+         VALUES (%(id)s, %(ws)s, %(job)s, 'probe', repeat('0', 64), 'p1', 'm', %(state)s, %(result)s,
+                 %(at)s::timestamptz - make_interval(mins => %(age)s))"""
+# The job's runs, in the order they are made: each one's id, how it ended, when it was checked, and how many minutes
+# before the test's time it was made. Two ok runs were made at the same time, the larger id first: the one with the
+# smaller id decided the job (the first by when it was made, then by id).
+SMALLER, LARGER = uuid.UUID(int=1), uuid.UUID(int=2**128 - 1)
+JOB_RUNS = (
+    (uuid.uuid4(), "failed", {"probe_outcome": "none"}, 3),
+    (uuid.uuid4(), "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:02:00Z"}, 1),
+    (LARGER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:01:00Z"}, 2),
+    (SMALLER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 2),
+)
 # A workspace's long history, all of it older than the probe's job: 1,000 runs of no job, and 100 other probe jobs of
 # 10 runs each, every one of them decided ok.
 HISTORY = (
@@ -894,10 +903,11 @@ def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabas
     """ADR-041: a probe reads its job's runs while it holds the settings row and the job's row, so it finds them by
     the workspace and the job (`ai_runs_job`), not by going through the workspace's history. Both reads, what the
     job's runs settled and the run that decided the job, are planned by the worker's role, row-level security on,
-    in a database of the test's own and with fresh statistics: first with the job's three runs alone and sequential
+    in a database of the test's own and with fresh statistics: first with the job's four runs alone and sequential
     scans off (the planner would read a table this small whole); then with a long history added, as the planner is
     set. Each time the one index the plan reads ai_runs by is ai_runs_job, its condition holding both the workspace
-    and the job; and the run that decided the job is still the job's first run that ended ok."""
+    and the job; and the run that decided the job is still the job's first run that ended ok, by when it was made
+    and then by id."""
     with own_db.admin() as su:
         made = su.execute("INSERT INTO workspaces(name) VALUES ('plans') RETURNING id").fetchone()
         assert made is not None
@@ -909,16 +919,10 @@ def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabas
         ).fetchone()
         assert made is not None
         job = uuid.UUID(str(made[0]))
-        ran: list[uuid.UUID] = []
-        for state, result, age in (
-            ("failed", {"probe_outcome": "none"}, 3),
-            ("succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 2),
-            ("succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:01:00Z"}, 1),
-        ):
-            made = su.execute(RUN, {"ws": ws, "job": job, "state": state, "result": json.dumps(result), "age": age})
-            row = made.fetchone()
-            assert row is not None
-            ran.append(uuid.UUID(str(row[0])))
+        at = datetime.now(UTC)
+        for run, state, result, age in JOB_RUNS:
+            su.execute(RUN, {"id": run, "ws": ws, "job": job, "state": state, "result": json.dumps(result), "at": at,
+                             "age": age})  # fmt: skip
         su.execute("ANALYZE ai_runs")
     engine = create_db_engine(own_db.app_url, pool_size=1)
     try:
@@ -934,7 +938,7 @@ def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabas
             with engine.begin() as conn:
                 conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
                 decided = conn.execute(text(probe.DECIDED), {"ws": ws, "job": job, "outcome": "ok"}).one()
-            assert (decided.id, decided.checked_at) == (ran[1], "2026-12-01T00:00:00Z")
+            assert (decided.id, decided.checked_at) == (SMALLER, "2026-12-01T00:00:00Z")
     finally:
         engine.dispose()
     assert found == {key: None for key in found}
