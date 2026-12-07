@@ -11,6 +11,8 @@ const en = copy('en');
 test.use({ locale: 'zh-CN' });
 const DEBOUNCE_MS = 250;
 const QUIET_MS = 1_000; // well past the debounce: a request that was going to be sent has been by then
+const UNTIMED_MS = 24 * 60 * 60 * 1_000; // how long a test with no timeout (--timeout=0) is taken to run at most
+const ANSWER_MS = 10_000; // how long the real API is given to answer a search, the page's clock stopped meanwhile
 
 /**
  * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every request the
@@ -18,7 +20,6 @@ const QUIET_MS = 1_000; // well past the debounce: a request that was going to b
  */
 async function home(page: Page, name: Name) {
   const searches: unknown[] = [];
-  const searchedAt: number[] = []; // when each search request left, by the test's clock
   const sent: string[] = [];
   const { username, password } = account(name);
   await page.goto('/login');
@@ -34,24 +35,38 @@ async function home(page: Page, name: Name) {
     sent.push(`${request.method()} ${request.url()}`);
     if (new URL(request.url()).pathname !== '/api/v1/search') return;
     searches.push(request.postDataJSON());
-    searchedAt.push(Date.now());
   });
   const field = page.getByRole('textbox', { name: zh('command.label') });
   await expect(field).toBeVisible();
-  return { field, searches, searchedAt, sent, label: page.locator('.mode-label'), titles: page.locator('.row__title') };
+  return { field, searches, sent, label: page.locator('.mode-label'), titles: page.locator('.row__title') };
 }
 
 test('search as you type asks once with the final text and finds by title alone or by raw input alone', async ({
   page,
 }) => {
-  const { field, searches, searchedAt, titles } = await home(page, 'search');
+  await page.clock.install(); // the page's timers on a clock the test can stop and run on
+  const { field, searches, titles } = await home(page, 'search');
   await expect(page.getByRole('textbox')).toHaveCount(1); // the home page has one main input: the command bar
-  const answered = page.waitForResponse((response) => response.url().endsWith('/api/v1/search'));
-  await field.pressSequentially('向量数据', { delay: DEBOUNCE_MS / 5 }); // each key well inside the debounce
-  const lastKey = Date.now(); // before the last key: the text rests from a moment after this
-  await field.pressSequentially('库');
+  // The page's time stops, so how fast the keys reach it (a busy machine, say) does not matter: between keys it goes
+  // on one millisecond short of the debounce, so the text never rests long enough, though far longer than the
+  // debounce has passed since the first key; once the last key is in, one millisecond more lets it rest.
+  // The stop is further ahead than the whole test may take, so it is still ahead however late it comes.
+  const ahead = (test.info().timeout || UNTIMED_MS) + 1;
+  await page.clock.pauseAt(await page.evaluate((ms) => Date.now() + ms, ahead));
+  for (const key of '向量数据库') {
+    await field.pressSequentially(key);
+    await page.clock.runFor(DEBOUNCE_MS - 1);
+  }
+  await page.waitForTimeout(QUIET_MS); // real time, for a request already made to reach the test
+  expect(searches).toEqual([]); // nothing while it was typed, nor at rest one millisecond short of the debounce
+  // Waited for within a limit of its own: a debounce longer than this one's still rests with the clock stopped, and
+  // the test fails here even when it has no timeout.
+  const answered = page.waitForResponse((response) => response.url().endsWith('/api/v1/search'), {
+    timeout: ANSWER_MS,
+  });
+  await page.clock.runFor(1);
   expect((await answered).status()).toBe(200);
-  expect((searchedAt[0] ?? 0) - lastKey).toBeGreaterThanOrEqual(DEBOUNCE_MS); // not before the text has rested
+  await page.clock.resume(); // time goes on as it does from here
   await expect(titles).toHaveText(['向量数据库入门']); // by its title alone
   await page.waitForTimeout(QUIET_MS);
   expect(searches).toEqual([{ query: '向量数据库', mode: 'keyword', scope: 'all' }]);
