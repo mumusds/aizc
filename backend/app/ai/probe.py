@@ -17,20 +17,28 @@ ends it `provider_changed`. While a run of the job still in flight holds part of
 the request was made for is not the confirmed entry's, the attempt is decided again within the same claim, its locks
 let go and its lease renewed meanwhile, so no attempt is used. An attempt whose lease is lost writes nothing back, and
 the job's last attempt leaves to the reaper what it cannot decide (a run still in flight, the database's error).
+
+However an attempt ends the job other than succeeded, the job's runs have the last word, read under the job's row
+lock in the transaction that ends it (`_ends`, the job type's `ends`), which is the lock settling a run takes first:
+one that ended ok ends it succeeded, one that ended failed ends a retry failed. The reaper asks the same of a job
+whose last lease passed, and leaves it running while a run of it is still in flight within its grace, even beside one
+that ended failed: only an ok ends it sooner (ADR-036 point 6).
 """
 
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import OperationalError
 
 from app import jobs, worker
-from app.ai import adapter, egress
+from app.ai import adapter, egress, fingerprint
 from app.ai.fake import Fake
 from app.config import AppConfig
 from app.db import RuntimeRoleError, set_context
@@ -54,13 +62,173 @@ JOB_FAILURES = frozenset({"provider_changed", "max_cost_exhausted", "budget_exha
 # another version than the one confirmed, so the job ends provider_changed, whichever step saw it (ADR-036 point 6).
 CHANGED = frozenset({"price_changed", "entry_changed", "entry_not_found"})
 READ_ROLE = "SELECT role FROM provider_configs WHERE workspace_id = :ws AND id = :id"
+log = logging.getLogger(__name__)
+
+
+def _ends(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any]) -> jobs.Verdict | None:
+    """How a probe job ends, by its runs as they stand under the job's row lock (ADR-036 point 6; T029 slice 4c-2):
+    one ended ok, succeeded; one ended failed, failed with the first such run's error, `under_way` while another is
+    still in flight within its call's time limit and the grace (it may yet end ok: the reaper waits for it, R3-01); one
+    in flight so, waiting (the reaper leaves the job for its next round); else nothing to say."""
+    params = {"ws": workspace_id, "job": job_id, "most": egress.PROBE_MOST, "timeout": TIMEOUT}
+    runs = writes.execute(text(egress.PROBE_RUNS), params | {"grace": egress.PROBE_GRACE}).one()
+    if runs.ok:
+        return jobs.Verdict("succeeded")
+    if runs.failed:
+        return jobs.Verdict("failed", runs.failed_error or "probe_failed", under_way=runs.in_flight)
+    return jobs.Verdict("waiting") if runs.in_flight else None
+
+
+# A time as the database writes one into JSON (to_jsonb of a timestamptz, as settling a run writes it): a date (a year
+# of four digits or more, ` BC` after the offset for one before the first), a time and its offset, one fixed, finite
+# instant. PostgreSQL takes `now`, `today`, `infinity` and the like as a timestamptz too; none of them is when a result
+# was checked (R1-02, R3-02).
+WRITTEN_TIME = (
+    r"^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}(:[0-9]{2}){0,2})( BC)?$"
+)
+
+
+def _time_in(obj: str, key: str) -> str:
+    """SQL: whether the JSON object `obj` holds at `key` a time as WRITTEN_TIME says."""
+    found = f"{obj}->>'{key}'"
+    return (f"jsonb_typeof({obj}->'{key}') = 'string' AND {found} ~ '{WRITTEN_TIME}'"
+            f" AND pg_input_is_valid({found}, 'timestamptz')")  # fmt: skip
+
+
+def _uuid_in(obj: str, key: str) -> str:
+    """SQL: whether the JSON object `obj` holds a uuid at `key`."""
+    return f"jsonb_typeof({obj}->'{key}') = 'string' AND pg_input_is_valid({obj}->>'{key}', 'uuid')"
+
+
+# The run that decided a probe job's end (ADR-036 point 6, write-back): of its runs that ended ok (it succeeded) or
+# failed (it failed), the first, as PROBE_RUNS takes the error of the first failed one, with when it was checked: the
+# database's time its result was settled, recorded in the run (`checked_at`), whoever ends the job. The time is kept as
+# the run's text, and taken as a timestamptz only in the database: not every time PostgreSQL holds fits a Python
+# datetime (one in the year 9999 with a negative offset is in the year 10000 in UTC, R2-01).
+DECIDED = f"""SELECT id, result->>'checked_at' AS checked_at FROM ai_runs
+              WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
+                AND {_time_in("result", "checked_at")}
+              ORDER BY created_at, id LIMIT 1"""  # noqa: S608
+# How a probe job ended, read in the transaction that ends it: one that ended `provider_changed` leaves its entry's
+# health as it was (ADR-036 point 6), though a run of the version confirmed failed before the entry was changed (and
+# the entry was changed back since, R1-03).
+ENDED_AS = "SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"
+KEEPS_HEALTH = frozenset({"provider_changed"})
+# How long writing a result waits for its entry's row, held by a save of the entry or by a last hop writing another
+# probe's request (at most its call's time limit): past it, the job's end is not written now (the worker writes its
+# outcome back once more, then leaves it to its lease and the reaper, which writes it once the row is free). A shorter
+# wait already set as the transaction's lock_timeout (the reaper's 200 ms) stands.
+RECORD_LOCK_WAIT = TIMEOUT + 5.0  # seconds
+LOCK_WAIT_NOW = "SELECT EXTRACT(epoch FROM current_setting('lock_timeout')::interval)"
+# The locks writing a result takes are each tried without waiting (NOWAIT), and tried again a little later, until that
+# wait runs out (R3-01, R4-01, R5-01, R5-02, R5-03): the entries' table's lock the UPDATE takes (ROW EXCLUSIVE: a
+# SHARE held by an index being built conflicts with it, not with the row's lock), then the entry's row. A wait in the
+# database is timed per lock (lock_timeout), and the row may be held by several transactions at once (last hops, FOR
+# SHARE) that let it go one after another, or that more keep joining; a statement time limit (statement_timeout) gives
+# the same error as a statement cancelled. Past the wait, the last try's LockNotAvailable is raised, as a wait running
+# out raises it, which the worker and the reaper take as a row held; any other error is raised as it is.
+ENTRIES_TABLE_LOCK = "LOCK TABLE provider_configs IN ROW EXCLUSIVE MODE NOWAIT"
+RETRY_PAUSE = 0.02  # seconds before the second try; doubled for each next one, up to RETRY_PAUSE_MOST
+RETRY_PAUSE_MOST = 0.2
+# The entry, its row locked, as its fingerprint is worked out (app.ai.fingerprint): after the job's row, as settling a
+# run and reserving an attempt take them.
+ENTRY_FOR_RECORD = f"""SELECT location, role, provider_type, base_url AS stored_base_url, model_name, connector_id,
+                              {fingerprint.stored()}
+                       FROM provider_configs WHERE workspace_id = :ws AND id = :id
+                       FOR NO KEY UPDATE NOWAIT"""  # noqa: S608
+# Whether the entry's capabilities hold a result as RECORD writes one: all five of its fields, each of its kind (R1-01).
+_PROBE = "capabilities->'probe'"
+WRITTEN_RESULT = " AND ".join([
+    "jsonb_typeof(capabilities) = 'object'", f"jsonb_typeof({_PROBE}) = 'object'",
+    f"jsonb_typeof({_PROBE}->'healthy') = 'boolean'", _time_in(_PROBE, "checked_at"), _uuid_in(_PROBE, "job_id"),
+    _uuid_in(_PROBE, "run_id"), f"jsonb_typeof({_PROBE}->'version') = 'string'",
+    f"{_PROBE}->>'version' ~ '^[0-9a-f]{{64}}$'",
+])  # fmt: skip
+# The probe's result in the entry's capabilities, unless the one there was checked later (or at the same time, by a run
+# whose id is not smaller): a reaper ending an old job does not overwrite a later probe's result. One there that is not
+# a result as written here counts as older. The time is the deciding run's own text (DECIDED), passed twice: one
+# parameter used as text and as a timestamptz would be taken as a timestamptz, and written back as its own rendering.
+RECORD = f"""UPDATE provider_configs
+    SET capabilities = jsonb_set(CASE WHEN jsonb_typeof(capabilities) = 'object' THEN capabilities ELSE '{{}}' END,
+                                 '{{probe}}', jsonb_build_object('healthy', CAST(:healthy AS boolean),
+                                                                 'checked_at', CAST(:checked_text AS text),
+                                                                 'job_id', CAST(:job AS uuid),
+                                                                 'run_id', CAST(:run AS uuid),
+                                                                 'version', CAST(:version AS text)))
+    WHERE workspace_id = :ws AND id = :id
+      AND CASE WHEN {WRITTEN_RESULT}
+               THEN (({_PROBE}->>'checked_at')::timestamptz, ({_PROBE}->>'run_id')::uuid)
+                    < (CAST(:checked_at AS timestamptz), CAST(:run AS uuid))
+               ELSE true END"""  # noqa: S608
+
+
+def _record(writes: jobs.Writes, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any], end: str) -> None:
+    """How a probe job ended, written to its entry's capabilities (`probe`: whether it is healthy, when it was checked,
+    the job's and the deciding run's ids, and the version probed; ADR-036 point 6, write-back): by the run that decided
+    it (DECIDED), only while the entry is still the version the probe was confirmed for, and only over an older result
+    (RECORD). A job that ended on no result of the entry (`lease_expired`, `max_cost_exhausted` and the like) leaves
+    the entry's health as it was, and so does one that ended `provider_changed`, whatever its runs say (ENDED_AS). The
+    entry's row is waited for (a save of it is ordered with the result), up to RECORD_LOCK_WAIT: past it, the end of
+    the job is rolled back and written later."""
+    if end != "succeeded":
+        ended_as = writes.execute(text(ENDED_AS), {"ws": workspace_id, "job": job_id}).scalar_one()
+        if ended_as in KEEPS_HEALTH:
+            return
+    outcome = "ok" if end == "succeeded" else "failed"
+    decided = writes.execute(text(DECIDED), {"ws": workspace_id, "job": job_id, "outcome": outcome}).one_or_none()
+    if decided is None:
+        return
+    entry = payload["provider_config_id"]
+    found = _entry_for_record(writes, workspace_id, entry)
+    if found is None or fingerprint.version(dict(found)) != payload["provider_version"]:
+        return  # gone, or another version: the result is not this entry's (ADR-036 point 6)
+    writes.execute(
+        text(RECORD),
+        {"ws": workspace_id, "id": entry, "healthy": outcome == "ok", "checked_at": decided.checked_at,
+         "checked_text": decided.checked_at, "job": job_id, "run": decided.id, "version": payload["provider_version"]},
+    )  # fmt: skip
+
+
+def _wait_for_record(writes: jobs.Writes) -> float:
+    """How long writing a result waits for its locks, in seconds: RECORD_LOCK_WAIT, or the shorter lock_timeout the
+    transaction already has (the reaper's)."""
+    set_already = float(writes.execute(text(LOCK_WAIT_NOW)).scalar_one())
+    return set_already if 0 < set_already <= RECORD_LOCK_WAIT else RECORD_LOCK_WAIT
+
+
+def _entry_for_record(writes: jobs.Writes, workspace_id: UUID, entry: UUID) -> Any:
+    """The entry, its row locked (ENTRY_FOR_RECORD) after the entries' table's lock (ENTRIES_TABLE_LOCK), each tried
+    without waiting until _wait_for_record runs out. No try starts past it, a pause that ends past it included (its
+    thread woken late, C-01): the lock found held last stands. One savepoint, rolled back to after each try that found
+    a lock held, keeps the transaction going and lets go of what that try took (C-04)."""
+    end = time.monotonic() + _wait_for_record(writes)
+    pause = RETRY_PAUSE
+    writes.execute(text("SAVEPOINT entry_for_record"))
+    while True:
+        try:
+            writes.execute(text(ENTRIES_TABLE_LOCK))
+            found = writes.execute(text(ENTRY_FOR_RECORD), {"ws": workspace_id, "id": entry}).mappings().one_or_none()
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != jobs.LOCK_NOT_AVAILABLE or time.monotonic() >= end:
+                raise
+            writes.execute(text("ROLLBACK TO SAVEPOINT entry_for_record"))
+            time.sleep(min(pause, max(0.0, end - time.monotonic())))
+            if time.monotonic() >= end:
+                raise
+            pause = min(pause * 2, RETRY_PAUSE_MOST)
+            continue
+        writes.execute(text("RELEASE SAVEPOINT entry_for_record"))
+        return found
+
+
 JOB = jobs.JobType(
     AI_PROBE,
     {"provider_config_id": "uuid", "provider_version": "hex64", "max_cost_cents": "int", "requested_by": "uuid"},
     required=frozenset({"provider_config_id", "provider_version", "max_cost_cents", "requested_by"}),
+    ends=_ends,
+    ended=_record,
 )
 jobs.register(JOB)
-log = logging.getLogger(__name__)
 
 
 def dedupe_key(idempotency_key: str) -> str:
@@ -148,8 +316,8 @@ def _unless_settled(
     than retried (ADR-036 point 6, R2-01). A retry on the job's last attempt would end it failed: while a run of the
     job is still in flight it waits for that run within the claim, sending nothing, and past the bound leaves the job to
     the reaper, which waits too (ADR-036 point 6: the last claim does not fail a probe that then succeeds; R4-01).
-    Known limit: a run settled after the last read and before the write-back is not seen; the write-back reading the
-    runs under the job's row lock, which settlement takes first, is T029 slice 4c's."""
+    A run settled after this last read is seen by the write-back, which reads the runs again under the job's row lock
+    (`_ends`)."""
     if isinstance(ending, worker.Done | worker.Drop):
         return ending
     while True:

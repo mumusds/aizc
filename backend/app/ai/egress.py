@@ -75,7 +75,8 @@ stopped by any of these costs 0.
 An entry whose provider_type is `fake` is answered by the fake model a test registered (`fake.Fake`, ADR-036 point 10),
 after the same decisions, in place of the network: it takes the request under the last decision's locks, where a
 request is written, and answers once they are let go, where a reply is read. Without one the entry is refused
-(`fake_unavailable`) and recorded, whatever else would refuse it.
+(`fake_unavailable`) and recorded, whatever else would refuse it. A remote fake entry's only address is none, as the
+settings take it: one with an address (written around the API) is refused by the last hop as bad_url.
 
 An entry's API key (ADR-036 point 1) is decrypted here, in the last decision, under the entry's lock, and nowhere
 else: with the locked entry's own workspace, id, location, adapter and address as associated data, so a ciphertext
@@ -111,7 +112,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
@@ -120,10 +121,10 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.ai import adapter, fingerprint, keys, outbound, policy
 from app.ai.fake import PROVIDER_TYPE as FAKE
-from app.ai.fake import Fake
+from app.ai.fake import Fake, address_taken
 from app.ai.fake import Request as FakeRequest
-from app.config import AppConfig, plain_http_url, shown_url
-from app.db import set_context
+from app.config import AppConfig, shown_url
+from app.db import RuntimeRoleError, set_context
 
 # The entry and its workspace, the rows an ai_runs row must reference: once both are held, recording a run waits for
 # nothing but the key share of its resource.
@@ -144,8 +145,18 @@ RECORD_RUN = """INSERT INTO ai_runs(workspace_id, resource_id, job_id, provider_
 # A probe's attempt (ADR-036 point 6) takes its job's row after the settings row and before the entry, then checks
 # the lease in a statement of its own, so the check uses the time after any wait for the lock (as app.jobs does).
 PROBE_JOB = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR UPDATE"
+# The last hop holds the job's row FOR SHARE while the request is written, and settling a run of the job takes it FOR
+# NO KEY UPDATE first, as do renewing, ending or cancelling the job and taking over its lease: each is ordered with the
+# last hop by this lock, after the settings row (ADR-036 point 6, "写出之前再核对一次").
+PROBE_JOB_FOR_SHARE = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR SHARE"
+PROBE_JOB_FOR_SETTLING = "SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :job FOR NO KEY UPDATE"
 PROBE_LEASE = """SELECT state = 'running' AND lease_token = :token AND lease_expires_at > clock_timestamp()
                  FROM jobs WHERE workspace_id = :ws AND id = :job"""
+# The same, as the seconds the lease has left (none when it is not this attempt's): the last hop starts writing only
+# within them, on its own clock (R4-01).
+PROBE_LEASE_LEFT = """SELECT CASE WHEN state = 'running' AND lease_token = :token
+                                  THEN EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp()) END
+                      FROM jobs WHERE workspace_id = :ws AND id = :job"""
 # What the job's runs settled: whether one is `ok` or `failed` (the first failed one's error), what they spent (each
 # at its actual cost, else its reservation: a run whose result is not known counts at what it reserved; each at most
 # :most, more than a probe may be allowed, so no sum overflows), and whether one is still in flight: not ended, and
@@ -228,7 +239,8 @@ ENTRY_FOR_SHARE = f"""
            sha256(e.secret_ciphertext) AS cipher_sha, e.capabilities->'key_mac' IS NOT NULL AS has_mac,
            -- nor a key_mac longer than a digest: it cannot match
            CASE WHEN length(e.capabilities->>'key_mac') <= {keys.MAC_BYTES * 2} THEN e.capabilities->>'key_mac' END
-               AS key_mac
+               AS key_mac,
+           e.connector_id, e.base_url AS stored_base_url, {fingerprint.stored("e.")}  -- a probe's version, again
     FROM provider_configs e WHERE e.workspace_id = :ws AND e.id = :id FOR SHARE"""  # noqa: S608
 # The day's spending (ADR-036 point 5), the day being the one (UTC) the statement runs in, besides the run :run (none
 # when a call is recorded): what the rest of the day spent, each run counted at no more than a dollar over the largest
@@ -560,7 +572,8 @@ def _decide_and_record(
         unknown_resource = reason == "resource_not_found"
         if entry.provider_type == FAKE and fake is None:
             reason = "fake_unavailable"  # ADR-036 point 10: no test registered the fake, whatever else holds
-        if reason is None and entry.keyed and _plain_http(entry.base_url) and plain_http_url(entry.base_url):
+        taken = address_taken(entry.location, entry.provider_type, entry.base_url)  # else bad_url (4c-3b R2-04)
+        if reason is None and entry.keyed and _insecure(entry) and taken:
             # ADR-036 point 1: refused before anything is connected to; an address the settings would not take is
             # refused by the last hop as bad_url, whatever else holds
             reason = "insecure_transport"
@@ -653,8 +666,21 @@ def _still_affordable(run: _Prepared, entry: Any, settings: Any, day: Any) -> st
     return None if day.today else "day_changed"
 
 
-def _plain_http(base_url: str) -> bool:
-    return base_url.split(":", 1)[0].lower() == "http"  # as setAISettings refuses a key there (422)
+def _insecure(entry: Any) -> bool:
+    """Whether a key may not go to the entry's address (ADR-036 point 1): an http one, as setAISettings refuses a key
+    there (422), or a remote entry's that is not https, such as a remote fake's, which has none (4c-3b R3-01)."""
+    address: str = entry.base_url
+    scheme = address.split(":", 1)[0].lower()
+    return scheme == "http" or (entry.location == "remote" and scheme != "https")
+
+
+class _ProbeDecided(outbound.Refused):
+    """The last hop found a run of the probe's job with a definite result: nothing was sent, and the attempt ends as
+    that run says (ADR-036 point 6), its own run recorded as `probe_settled`."""
+
+    def __init__(self, settled: ProbeSettled) -> None:
+        super().__init__("probe_settled")
+        self.settled = settled
 
 
 class _KeyUnreadable(outbound.Refused):
@@ -672,7 +698,7 @@ def _credentials(master: bytes | None, call: Call, entry: Any) -> dict[str, str]
     seen = None if entry.cipher_sha is None else bytes(entry.cipher_sha)
     if seen is None and not entry.has_mac:
         return {}
-    if _plain_http(entry.base_url):  # before decrypting
+    if _insecure(entry):  # before decrypting
         raise outbound.Refused("insecure_transport")
     if master is None or entry.secret_ciphertext is None:  # no secret_key; none stored, or too long to open
         raise _KeyUnreadable(seen)
@@ -707,14 +733,66 @@ def _mark_unreadable(conn: Connection, call: Call, seen: bytes | None) -> None:
     conn.execute(text(MARK_UNREADABLE), {"ws": call.workspace_id, "id": call.provider_config_id, "seen": seen})
 
 
+def _lease_held(conn: Connection, call: Call, probe: Probe, end: float) -> float:
+    """The attempt's lease, on the database's time now, in a statement of its own: `lease_lost` when gone. Returns
+    when it runs out on this process's clock (time.monotonic()), counted from before the statement was sent, so no
+    later than it does on the database's."""
+    _bound(conn, end)
+    held = {"ws": call.workspace_id, "job": probe.job_id, "token": probe.lease_token}
+    asked = time.monotonic()
+    left = conn.execute(text(PROBE_LEASE_LEFT), held).scalar_one_or_none()
+    if left is None or left <= 0:
+        raise outbound.Refused("lease_lost")
+    return asked + float(left)
+
+
+def _probe_checks(conn: Connection, call: Call, probe: Probe, end: float) -> tuple[Any, Any]:
+    """A probe's own checks, each decided as soon as it can be, before any later lock is waited for (R1-03): its job's
+    row taken FOR SHARE, then the lease (`lease_lost`) and a run of the job with a definite result (`_ProbeDecided`);
+    the entry taken FOR SHARE, then the lease once more, as its lock may have been waited for (R2-03), then the entry
+    (`entry_not_found`) and its version (`provider_changed`). None of them reads the entry's key, address or policy.
+    Returns what the job's runs hold (PROBE_RUNS; nothing settles them while the job's row is held) and the entry."""
+    _bound(conn, end)
+    conn.execute(text(PROBE_JOB_FOR_SHARE), {"ws": call.workspace_id, "job": probe.job_id})
+    _lease_held(conn, call, probe, end)
+    try:
+        runs = _probe_runs(conn, call, probe, end)
+    except ProbeSettled as found:
+        raise _ProbeDecided(found) from None
+    _bound(conn, end)
+    entry = conn.execute(text(ENTRY_FOR_SHARE), {"ws": call.workspace_id, "id": call.provider_config_id}).one_or_none()
+    _lease_held(conn, call, probe, end)
+    if entry is None:
+        raise outbound.Refused("entry_not_found")
+    if fingerprint.version(dict(entry._mapping)) != probe.version:
+        raise outbound.Refused("provider_changed")
+    return runs, entry
+
+
 def _decided_again(
     engine: Engine, call: Call, run: _Prepared, master: bytes | None
-) -> Callable[[float], AbstractContextManager[dict[str, str]]]:
+) -> tuple[Callable[[float], AbstractContextManager[dict[str, str]]], Callable[[], None]]:
     """The last decision, right before anything is written, for the same model: on the values its locks return,
-    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any."""
+    which stay locked while the request is written. It gives the headers to send with: the entry's key, if any. With
+    it comes `ready()`, which the writer calls under those locks right before anything is written: a probe's lease
+    run out by then (on this process's clock, from the decision's last look at it) is `lease_lost` (R4-01, R5-01).
+
+    A probe's attempt also holds its job's row (FOR SHARE, after the settings row) and checks, on the database's time
+    and the values the lock returns, each as soon as it can and before anything else: the lease is still this
+    attempt's (else `lease_lost`); no other run of the job has a definite result (else not sent, and the attempt ends
+    by that run, `_ProbeDecided`); the entry is still the version confirmed (else `provider_changed`, before any other
+    refusal, `price_unknown` included); for a remote entry, the job's runs as they stand, this one at its ceiling,
+    still fit what the user allowed (else `max_cost_exhausted`); and, after every other lock was had, the lease once
+    more. ADR-036 point 6, "写出之前再核对一次"."""
     target = run.target
     generation, remote = target.role == "generation", target.location == "remote"
     params = {"ws": call.workspace_id, "id": call.provider_config_id}
+    probe = call.probe
+    lease_ends: list[float] = []  # a probe's: when its lease runs out on this process's clock, as last decided
+
+    def ready() -> None:
+        if lease_ends and time.monotonic() >= lease_ends[-1]:
+            raise outbound.Refused("lease_lost")
 
     @contextmanager
     def deciding(end: float) -> Iterator[dict[str, str]]:
@@ -727,8 +805,12 @@ def _decided_again(
                 if generation:
                     _bound(conn, end)
                     settings = conn.execute(text(SETTINGS_FOR_SHARE), params).one_or_none()
-                _bound(conn, end)
-                entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                if probe is None:
+                    runs = None
+                    _bound(conn, end)
+                    entry = conn.execute(text(ENTRY_FOR_SHARE), params).one_or_none()
+                else:
+                    runs, entry = _probe_checks(conn, call, probe, end)
                 if generation and remote:
                     _bound(conn, end)
                     allow_remote = conn.execute(text(INSTANCE_FOR_SHARE)).scalar_one_or_none()
@@ -746,6 +828,9 @@ def _decided_again(
                         day = conn.execute(text(TODAY), today).one()
                     else:
                         day = conn.execute(text(RUN_TODAY), {"ws": call.workspace_id, "run": run.run_id}).one()
+                lease_end = None  # a probe's: when its lease runs out, on this process's clock
+                if probe is not None:  # and once more after every wait above: time went on meanwhile (R1-01)
+                    lease_end = _lease_held(conn, call, probe, end)
             except (_OutOfTime, PoolTimeout):
                 raise outbound.Refused("timed_out") from None
             except DBAPIError as exc:
@@ -762,13 +847,30 @@ def _decided_again(
                 )
                 rows = [(r.id, r.type, r.ai_policy, r.preferences) for r in resources]
                 reason = _verdict(call, entry, enabled, policy_name, allow_remote, rows)
+                if reason is None and remote and probe is not None and runs is not None:
+                    with localcontext(adapter.EXACT):
+                        reason = "max_cost_exhausted" if runs.spent > probe.max_cost else None
                 if reason is None and remote:
                     reason = _still_affordable(run, entry, settings, day)
-            if reason is not None:
-                raise outbound.Refused(reason)
-            yield _credentials(master, call, entry)  # the request is written here, under the locks
+            try:
+                if reason is not None:
+                    raise outbound.Refused(reason)
+                headers = _credentials(master, call, entry)
+            except outbound.Refused:
+                # a lease run out by the time a refusal is had comes first: the attempt was no longer the job's, so
+                # its refusal (a key that cannot be opened, say) says nothing of the entry (R5-02)
+                if lease_end is not None and time.monotonic() >= lease_end:
+                    raise outbound.Refused("lease_lost") from None
+                raise
+            if lease_end is not None:
+                lease_ends.append(lease_end)
+            # The job's row, held until the request is written, keeps any other worker from the job and its lease from
+            # being renewed. The lease is looked at here, before the writer's own checks (its deadline, which may have
+            # passed too: the lease comes first, C-01), and again by the writer right before it writes (ready()).
+            ready()
+            yield headers  # the request is written here, under the locks
 
-    return deciding
+    return deciding, ready
 
 
 @dataclass(frozen=True)
@@ -811,6 +913,8 @@ def _finish(
             # call's deadline (ADR-031 point 3), so a call refused at its deadline because the row was held ends once
             # the row is let go.
             conn.execute(text(SETTINGS_FOR_SPENDING), {"ws": call.workspace_id})
+        if call.probe is not None:  # then the job's row, as the last hop of another attempt holds it (ADR-036 point 6)
+            conn.execute(text(PROBE_JOB_FOR_SETTLING), {"ws": call.workspace_id, "job": call.probe.job_id})
         conn.execute(
             text(SETTLE),
             {
@@ -860,7 +964,7 @@ def _by_deadline(work: Callable[[], Any], end: float, *, written: bool) -> Any:
 
 def _fake_hop(
     config: AppConfig, fake: Fake | None, call: Call, run: _Prepared, end: float,
-    sending: Callable[[float], AbstractContextManager[dict[str, str]]],
+    sending: Callable[[float], AbstractContextManager[dict[str, str]]], ready: Callable[[], None],
 ) -> outbound.Reply:  # fmt: skip
     """The last hop to a fake entry: where it may go and the last decision as for any entry, then the fake answers in
     place of the network (ADR-036 point 10)."""
@@ -872,20 +976,23 @@ def _fake_hop(
             raise outbound.Refused("host_model_not_configured")
     elif target.location != "remote":
         raise outbound.Refused("not_a_direct_target")
+    elif not address_taken(target.location, target.provider_type, target.base_url):
+        raise outbound.Refused("bad_url")  # a remote fake's only address is none, as the settings take it (4c-3b)
     with sending(end):  # what a key would be sent with is not given to the fake
         if time.monotonic() >= end:  # checked right before anything is written
             raise outbound.Unavailable("timed_out", sent=False)
+
         # Where a request is written: under the last decision's locks. The fake's receiving it is waited for until
         # the deadline only, so a fake still at it then does not keep the locks; the request is taken here, before
         # they go, once it was received in time, so a request is taken under them or not at all, and one not taken
         # was not written.
-        received: FakeRequest = _by_deadline(
-            lambda: fake.receive(
+        def receiving() -> FakeRequest:
+            ready()  # in the thread that has the fake receive it, right before it does (C-02)
+            return fake.receive(
                 call.provider_config_id, call.purpose, target.role, target.model_name, run.body, run.prices
-            ),
-            end,
-            written=False,
-        )
+            )
+
+        received: FakeRequest = _by_deadline(receiving, end, written=False)
         taken = fake.take(received, end)
     reply: outbound.Reply = _by_deadline(lambda: fake.answer(taken), end, written=True)  # the locks let go
     # the reply is taken as one from the network would be (outbound.post_json): not after the deadline (_by_deadline),
@@ -893,6 +1000,53 @@ def _fake_hop(
     if len(reply.body) > outbound.MAX_REPLY:
         raise outbound.Unavailable("reply_too_large", sent=True, status=reply.status)
     return reply
+
+
+def _record_refused(engine: Engine, call: Call, run: _Prepared, refusal: outbound.Refused) -> str | None:
+    """Records a run its last hop refused, nothing written: failed, settled at 0."""
+    unreadable = refusal if isinstance(refusal, _KeyUnreadable) else None
+    return _finish(engine, call, run, "failed", {"error": refusal.reason}, _unread(run, written=False), unreadable)
+
+
+def _refused(engine: Engine, call: Call, run: _Prepared, refusal: outbound.Refused) -> NoReturn:
+    """Records a run its last hop refused, nothing written, and ends the call: Blocked, or ProbeSettled when the
+    refusal is that a run of the probe's job has a definite result."""
+    ended = _record_refused(engine, call, run, refusal)
+    if isinstance(refusal, _ProbeDecided):
+        raise refusal.settled from None
+    raise Blocked(refusal.reason, ended) from None
+
+
+# Seconds a probe's own checks may take when made for an attempt that ended before its last decision.
+CHECKED_AFTER_ALL = 5.0
+
+
+def _checked_after_all(engine: Engine, call: Call, probe: Probe) -> outbound.Refused | None:
+    """A probe's attempt that ended before its last decision, refused or not connected with nothing written (an
+    address not allowed, say): the probe's own checks (_probe_checks, in a transaction of their own, within
+    CHECKED_AFTER_ALL seconds), made now, come first in how its run is recorded, as they would have had it got that far
+    (ADR-036 point 6: another version than the one confirmed is `provider_changed` whichever step saw it; 4c-1 R1-02).
+    Only those: the key is not read (ADR-036 point 1 has it opened right before writing, R2-01), nor the address or
+    the policy, whose refusal is the attempt's own. None when they pass, or cannot be made in time, what they found
+    included once the time is past (the last of them is worked out after its statement, R3-02): the refusal stands.
+    Any other error of theirs is raised."""
+    end = time.monotonic() + CHECKED_AFTER_ALL
+    found = None
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(READ_COMMITTED))
+            set_context(conn, workspace_id=call.workspace_id, user_id=call.user_id)
+            try:
+                _probe_checks(conn, call, probe, end)
+            except outbound.Refused as refused:  # in time or not as it is found, not once the connection is let go
+                found = refused if time.monotonic() < end else None  # (R4-02)
+    except (_OutOfTime, PoolTimeout):
+        return None
+    except DBAPIError as exc:
+        if not _timed_out(exc):
+            raise
+        return None
+    return found
 
 
 def send(
@@ -920,24 +1074,56 @@ def send(
     call = replace(call, resource_ids=resource_ids, payload=payload)
     run = _prepare(engine, call, end, fake)
     target = run.target
-    deciding = _decided_again(engine, call, run, config.master_key)
+    deciding, ready = _decided_again(engine, call, run, config.master_key)
+    decided: list[bool] = []  # whether the last decision was entered
+
+    def sending(until: float) -> AbstractContextManager[dict[str, str]]:
+        decided.append(True)
+        return deciding(until)
+
+    def after_all(ended: Callable[[], object]) -> outbound.Refused | None:
+        """For a probe's attempt that ended before its last decision, nothing written: what its own checks find
+        (_checked_after_all). Should they raise, the attempt is first recorded as it ended (`ended`): its run is not
+        left reserved (R2-02). Not when they found the database role unsafe: nothing more is written with it, and
+        that error goes on as it is, for the worker to stop (R3-01); the run is left to the job's lease."""
+        if decided or call.probe is None:
+            return None
+        try:
+            return _checked_after_all(engine, call, call.probe)
+        except RuntimeRoleError:
+            raise
+        except BaseException:
+            ended()
+            raise
+
     try:
         if target.provider_type == FAKE:
-            reply = _fake_hop(config, fake, call, run, end, deciding)
+            reply = _fake_hop(config, fake, call, run, end, sending, ready)
         else:
             path = adapter.PATHS[target.role]
-            reply = outbound.post_json(config, target, path, run.body, end=end, sending=deciding, trust=trust)
+            reply = outbound.post_json(
+                config, target, path, run.body, end=end, sending=sending, ready=ready, trust=trust
+            )
     except outbound.Refused as exc:  # the last hop refused: nothing was written
-        unreadable = exc if isinstance(exc, _KeyUnreadable) else None
-        ended = _finish(engine, call, run, "failed", {"error": exc.reason}, _unread(run, written=False), unreadable)
-        raise Blocked(exc.reason, ended) from None
+        refused = exc
+        _refused(engine, call, run, after_all(lambda: _record_refused(engine, call, run, refused)) or exc)
     except outbound.Unavailable as exc:
         unread = _unread(run, written=exc.sent)  # no usable reply
-        if exc.status is not None and not 200 <= exc.status < 300:  # the model answered no; a redirect included
-            ended = _finish(engine, call, run, "failed", {"error": "http_status", "status": exc.status}, unread)
-            raise Blocked("http_status", ended) from None
-        ended = _finish(engine, call, run, "unknown" if exc.sent else "failed", {"error": exc.reason}, unread)
-        raise Blocked(exc.reason, ended) from None
+        answered = exc.status is not None and not 200 <= exc.status < 300  # the model answered no; a redirect too
+        why: dict[str, Any] = {"error": "http_status", "status": exc.status} if answered else {"error": exc.reason}
+        how = "unknown" if exc.sent and not answered else "failed"
+        if not exc.sent:  # not connected: nothing was written
+            found = after_all(lambda: _finish(engine, call, run, how, why, unread))
+            if found is not None:
+                _refused(engine, call, run, found)
+        ended = _finish(engine, call, run, how, why, unread)
+        raise Blocked(str(why["error"]), ended) from None
+    except RuntimeRoleError:
+        # A connection of the last decision found the database role unsafe, before anything was written: nothing more
+        # is written with that role, and the error goes on as it is, for the worker to stop on it, not one that
+        # recording the run would raise in its place. The run is left as reserved, as a worker gone leaves it (to the
+        # job's lease, a probe's).
+        raise
     except BaseException:
         _finish(engine, call, run, "unknown", {"error": "interrupted"}, _unread(run, written=True))
         raise

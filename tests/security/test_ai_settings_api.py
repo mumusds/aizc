@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import event
 
+from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
 from app.main import create_app
 
@@ -51,6 +52,10 @@ REMOTE = {
     "model_name": "cloud-model",
     "enabled": True,
 }
+# Fake entries (ADR-036 point 10): a remote one has no address, a host one is a model the instance lists.
+FAKE_REMOTE = REMOTE | {"name": "stand-in", "provider_type": "fake", "base_url": "", "model_name": "fake-m",
+                        "input_price": 1.5, "output_price": 2}  # fmt: skip
+FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 NO_ROUTING = dict.fromkeys(("generation_public", "generation_private", "embedding", "rerank"))
 WRITE_KEYS = ("id", "name", "location", "role", "provider_type", "base_url", "model_name", "connector_id", "enabled")
 
@@ -415,6 +420,177 @@ def test_a_host_entry_the_instance_no_longer_runs_can_only_be_kept_as_stored_and
         assert refused(put(page, csrf, settings(off, routed)), contract) == newly
     finally:
         retired.state.engine.dispose()
+
+
+def as_read(entry: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """An entry written back as GET shows it, prices included."""
+    return as_written(entry, input_price=entry["input_price"], output_price=entry["output_price"], **changes)
+
+
+def test_fake_entries_are_written_only_while_a_fake_is_registered(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """ADR-036 point 10: with the fake registered, as a test builds the app, a remote fake entry has no address and a
+    host one is a model the instance lists. Without it, as production runs, a fake entry added, switched on or changed
+    into is 422, and so is a slot newly naming one, while stored ones carried as they are and switched off keep their
+    slots and let the same request turn egress off."""
+    config = live_config.model_copy(update={"host_models": (*HOST_MODELS, FAKE_HOST)})
+    registered, plain = create_app(config, fake=Fake()), create_app(config)
+    try:
+        account = make_account()
+        page, csrf = signed_in(registered, account)
+        addressed, unlisted = FAKE_REMOTE | {"base_url": REMOTE["base_url"]}, host(FAKE_HOST, model_name="fake-x")
+        wrong = ["body.providers.0.base_url", "body.providers.1"]
+        assert refused(put(page, csrf, settings([addressed, unlisted])), contract) == wrong
+        nowhere = REMOTE | {"base_url": ""}  # only a fake goes without an address
+        assert refused(put(page, csrf, settings([nowhere])), contract) == ["body.providers.0.base_url"]
+        written = [FAKE_REMOTE, host(FAKE_HOST), REMOTE]
+        saved = contract.check("setAISettings", put(page, csrf, settings(written)))["providers"]
+        stand_in, on_host, cloud = (next(e for e in saved if e["name"] == w["name"]) for w in written)
+        routed = NO_ROUTING | {"generation_public": stand_in["id"], "generation_private": on_host["id"]}
+        entries = [as_read(entry) for entry in (stand_in, on_host, cloud)]
+        on = {"enabled": True, "remote_content_policy": "public_only"}
+        assert put(page, csrf, settings(entries, routed, **on)).status_code == 200
+        # Without the fake both are refused while switched on, sent back as stored or not, egress on or off.
+        page, csrf = signed_in(plain, account)
+        both = ["body.providers.0.provider_type", "body.providers.1.provider_type"]
+        assert refused(put(page, csrf, settings(entries, routed, **on)), contract) == both
+        assert refused(put(page, csrf, settings(entries, routed)), contract) == both
+        # Carried as they are and switched off, they keep their slots, and the same request turns egress off.
+        off = [as_read(stand_in, enabled=False), as_read(on_host, enabled=False), entries[2]]
+        kept = contract.check("setAISettings", put(page, csrf, settings(off, routed)))
+        assert (kept["enabled"], kept["remote_content_policy"], kept["routing"]) == (False, "disabled", routed)
+        assert [entry["enabled"] for entry in kept["providers"]] == [False, False, True]
+        other, _ = signed_in(plain, account)
+        assert contract.check("getAISettings", other.get(AI)) == kept
+        # Any change is checked: a new name (which a remote entry may take, not a fake one), switching one on, a new
+        # fake entry, an entry changed into one, and a slot that newly names one.
+        renamed = [off[0] | {"name": "renamed"}, *off[1:]]
+        assert refused(put(page, csrf, settings(renamed, routed)), contract) == ["body.providers.0.provider_type"]
+        # ADR-030 point 2: a base_url left out compares as null, not as the stored "" (R2-01).
+        no_address = [{key: value for key, value in off[0].items() if key != "base_url"}, *off[1:]]
+        assert refused(put(page, csrf, settings(no_address, routed)), contract) == ["body.providers.0.provider_type"]
+        switched = [off[0], off[1] | {"enabled": True}, off[2]]
+        assert refused(put(page, csrf, settings(switched, routed)), contract) == ["body.providers.1.provider_type"]
+        added = [*off, FAKE_REMOTE | {"name": "another", "enabled": False}]
+        assert refused(put(page, csrf, settings(added, routed)), contract) == ["body.providers.3.provider_type"]
+        changed = [*off[:2], off[2] | {"provider_type": "fake", "base_url": "", "enabled": False}]
+        assert refused(put(page, csrf, settings(changed, routed)), contract) == ["body.providers.2.provider_type"]
+        assert contract.check("getAISettings", page.get(AI)) == kept  # none of them changed anything
+        assert put(page, csrf, settings(off)).status_code == 200
+        newly = ["body.routing.generation_public", "body.routing.generation_private"]
+        assert refused(put(page, csrf, settings(off, routed)), contract) == newly
+        # With the fake registered again they may be switched back on and routed to.
+        page, csrf = signed_in(registered, account)
+        assert contract.check("setAISettings", put(page, csrf, settings(entries, routed, **on)))["routing"] == routed
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
+
+
+KEY_MATERIAL = {  # written around the API
+    "ciphertext": "UPDATE provider_configs SET secret_ciphertext = '\\x00'::bytea WHERE id = %s",
+    "key_mac alone": """UPDATE provider_configs SET capabilities = capabilities || '{"key_mac": "m"}' WHERE id = %s""",
+    "null key_mac": """UPDATE provider_configs SET capabilities = capabilities || '{"key_mac": null}' WHERE id = %s""",
+}
+
+
+@pytest.mark.parametrize("material", list(KEY_MATERIAL))
+def test_a_fake_entry_holding_a_key_is_saved_only_once_the_key_is_deleted(
+    material: str, live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase,
+    contract: Contract,
+) -> None:  # fmt: skip
+    """4c-3b R2-03: a key goes only to an https address (ADR-036 point 1) and a remote fake entry has none, so one
+    holding a key (written around the API) is refused with the key kept, switched on or off, and saved once the key
+    is deleted. A key_mac left without its ciphertext, a JSON null one too, is key material as the egress counts it
+    (R4-01). Without the fake registered, carried as it is and switched off, it never stops a save."""
+    registered, plain = create_app(live_config, fake=Fake()), create_app(live_config)
+    try:
+        account = make_account()
+        page, csrf = signed_in(registered, account)
+        saved = put(page, csrf, settings([FAKE_REMOTE | {"enabled": False}]))
+        (entry,) = contract.check("setAISettings", saved)["providers"]
+        with live_db.admin() as su:
+            su.execute(KEY_MATERIAL[material], (entry["id"],))
+        on, off = as_read(entry, enabled=True), as_read(entry)
+        for written in (on, off):
+            assert refused(put(page, csrf, settings([written])), contract) == ["body.providers.0.base_url"]
+        other, other_csrf = signed_in(plain, account)
+        assert put(other, other_csrf, settings([off])).status_code == 200
+        deleted = contract.check("setAISettings", put(page, csrf, settings([on | {"api_key": ""}])))["providers"]
+        assert [(e["enabled"], e["api_key_configured"]) for e in deleted] == [(True, False)]
+        with live_db.admin() as su:
+            left = su.execute(
+                "SELECT secret_ciphertext IS NULL, capabilities ? 'key_mac' FROM provider_configs WHERE id = %s",
+                (entry["id"],),
+            ).fetchone()
+        assert left == (True, False)  # nothing the egress would take for key material
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
+
+
+def test_a_null_key_mac_goes_with_the_address_it_was_for(
+    ai_app: FastAPI, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R4-01: a key_mac left as a JSON null is key material, so it goes when the entry's address changes without
+    a new key, as a key does (ADR-036 point 2)."""
+    page, csrf = signed_in(ai_app, make_account())
+    (entry,) = contract.check("setAISettings", put(page, csrf, settings([REMOTE])))["providers"]
+    with live_db.admin() as su:
+        su.execute(KEY_MATERIAL["null key_mac"], (entry["id"],))
+    moved = put(page, csrf, settings([as_written(entry, base_url="https://other.example.com/v1")]))
+    assert moved.status_code == 200, moved.text
+    with live_db.admin() as su:
+        left = su.execute("SELECT capabilities ? 'key_mac' FROM provider_configs WHERE id = %s", (entry["id"],))
+        assert left.fetchone() == (False,)
+
+
+def test_a_key_for_a_fake_entry_is_refused_at_its_address_before_the_missing_secret_key(
+    live_config: AppConfig, make_account: Callable[..., Account], contract: Contract
+) -> None:
+    """4c-3b R3-02: a remote fake entry has no https address, whatever address it is sent with, so a key for it is a
+    422 at base_url that comes before the 503 of an instance without a secret_key, as the key's other 422s do; a key
+    for an ordinary remote entry there is the 503."""
+    app = create_app(live_config, fake=Fake())  # no secret_key
+    try:
+        page, csrf = signed_in(app, make_account())
+        for address in ("https://llm.example.com/v1", ""):
+            keyed = FAKE_REMOTE | {"base_url": address, "api_key": "sk-synthetic"}
+            assert refused(put(page, csrf, settings([keyed])), contract) == ["body.providers.0.base_url"]
+        response = put(page, csrf, settings([REMOTE | {"api_key": "sk-synthetic"}]))
+        assert response.status_code == 503, response.text
+        assert contract.check("setAISettings", response)["error"]["code"] == "encryption_unavailable"
+    finally:
+        app.state.engine.dispose()
+
+
+def test_a_remote_entry_whose_address_get_cannot_show_may_become_a_fake_with_none(
+    live_config: AppConfig, make_account: Callable[..., Account], live_db: LiveDatabase, contract: Contract
+) -> None:
+    """4c-3b R1-02: getAISettings shows "" for a stored address the settings do not take. Sent back so with
+    provider_type fake, that "" is the fake's own (no) address, not the stored one; a stored fake entry sent back as
+    shown keeps its stored address, carried as it is (ADR-036 point 10), with the fake registered or not."""
+    registered, plain = create_app(live_config, fake=Fake()), create_app(live_config)
+    raw = "ftp://models.example/v1"
+    try:
+        account = make_account()
+        with live_db.admin() as su:
+            for name, adapter in (("odd", "openai_compatible"), ("odd-fake", "fake")):
+                row = (account.workspace_id, name, "remote", "generation", adapter, raw, "fake-m", False)
+                su.execute(ODD_ROW_SQL, row)
+        page, csrf = signed_in(plain, account)
+        shown = {e["name"]: e for e in contract.check("getAISettings", page.get(AI))["providers"]}
+        assert [e["base_url"] for e in shown.values()] == ["", ""]
+        assert put(page, csrf, settings([as_written(e) for e in shown.values()])).status_code == 200
+        assert stored_rows(live_db, account) == {"odd": ("remote", raw, False), "odd-fake": ("remote", raw, False)}
+        page, csrf = signed_in(registered, account)
+        made = [as_written(shown["odd"], provider_type="fake"), as_written(shown["odd-fake"])]
+        assert put(page, csrf, settings(made)).status_code == 200
+        assert stored_rows(live_db, account) == {"odd": ("remote", "", False), "odd-fake": ("remote", raw, False)}
+    finally:
+        registered.state.engine.dispose()
+        plain.state.engine.dispose()
 
 
 def test_a_connector_entry_never_shows_or_keeps_a_model_address(
