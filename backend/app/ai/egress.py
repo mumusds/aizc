@@ -94,9 +94,11 @@ in it) where the run is settled, so the call takes no more pooled connections (A
 entry still holds what was tried: entering the key again (setAISettings) is not undone. The key is never logged,
 recorded or put in an error.
 
-A run always names the model it used. The entry is locked FOR KEY SHARE before it is read, as setAISettings asks of
-whoever records a reference to it: a change of its model identity that holds the entry waits until this row is
-committed and then meets it (409), and one committed while this lock waited is what the read after the lock sees.
+A run always names the model it used (`result.model`). The entry is locked FOR KEY SHARE before it is read, as
+setAISettings asks of whoever records a reference to it: a change of its model identity (which locks the entry) or its
+removal waits until this row is committed and then goes ahead, as a run does not hold the entry (ADR-036 point 7; a
+removed entry's runs keep the model they name, their entry set to null), and one committed while this lock waited is
+what the read after the lock sees.
 The transaction commits before the network call, and the last decision's locks end once the request is written, so
 no lock is held while a model answers.
 """
