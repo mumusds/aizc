@@ -40,9 +40,10 @@ not hold a long lock). Every wait has a bound:
 - The loop's own log lines are written under the watchdog (LOG_BOUND): a stderr nobody reads ends the worker rather
   than blocking it. The stuck exit writes its note without blocking.
 A worker killed outright (kill -9, a crash, the machine) leaves its job to the lease expiry. Either way no job stays
-running past its lease while some worker runs: every worker reaps before it claims. The one exception is a job whose
+running past its lease while some worker runs: every worker reaps before it claims. The exceptions are a job whose
 type's records say something of it is still under way (an AI probe's run in flight within its grace): reaping leaves
-it running until they say how it ends, or the grace passes (jobs.reap, ADR-036 point 6).
+it running until they say how it ends, or the grace passes; and one whose end its type records on a row held past
+the reaper's wait (an AI probe's result on its entry): the next round ends it (jobs.reap, ADR-036 point 6).
 
 The handler returns what happened (Done, Retry, Fail, Block), or Drop to write nothing back; the write-back refuses the
 others with LeaseLost when the lease is no longer this worker's. An exception from the handler, or from the write-back
