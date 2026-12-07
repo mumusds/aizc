@@ -6,7 +6,7 @@ It is no gate: CI has neither the service nor its weights, and no gate collects 
 test_*.py). The template puts `embed` on the internal network `models` only, with no port published, so it has no way
 out. The check starts the same image on its own with the template's limits on an internal network of its own, with no
 port published either; the host reaches it on that network's bridge. The weights are in MODELS, as docs/21 section 6
-step 1 places them:
+step 1 places them in ops/state/models:
 
     docker network create --internal t053-models
     docker run -d --name t053-embed --network t053-models --user 10001:10001 --pids-limit 128 --memory 6g \

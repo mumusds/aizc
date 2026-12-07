@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-07T21:30:31Z",
+  "created_at": "2026-12-07T21:38:52Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
-  "file_count": 286,
-  "total_bytes": 14658442,
+  "file_count": 287,
+  "total_bytes": 14658844,
   "files": [
     {
       "path": ".gitignore",
@@ -714,8 +714,8 @@
     },
     {
       "path": "docs/21_DEPLOYMENT.md",
-      "bytes": 18808,
-      "sha256": "b246863e9fc2db212cb104da7079de7bb46aa896bd8fa562238d495675f693ff"
+      "bytes": 18119,
+      "sha256": "f41eace06504987e8e4242667dd478d2b3d58df8ebfb1e33ad94471ba7629c84"
     },
     {
       "path": "docs/22_OPERATIONS_BACKUP.md",
@@ -924,8 +924,8 @@
     },
     {
       "path": "ops/README.md",
-      "bytes": 2276,
-      "sha256": "4f85339b7f1bebcd931ae35c6a4d6083c70c7d15165d667915a58b14303a4cf0"
+      "bytes": 2435,
+      "sha256": "26146ae0e563edab1e7cd9bfbee570c23af83c978af350e6679b9cf0bf634bbb"
     },
     {
       "path": "ops/compose.infra.yaml",
@@ -934,8 +934,13 @@
     },
     {
       "path": "ops/compose.production.template.yaml",
-      "bytes": 6928,
-      "sha256": "c5e7ff1b09e299ae4d590355fe227465ca3fd991a704f82bb66be4ae24fcb6db"
+      "bytes": 7019,
+      "sha256": "801adbc818cee3a9ddad4164bc84ba576064c41efa8196301b6eab7751098dac"
+    },
+    {
+      "path": "ops/models.sha256",
+      "bytes": 841,
+      "sha256": "2f0df70974121b6286d288c6b8639b576c4157fc7499fff717984cce3ab72323"
     },
     {
       "path": "prompts/answer.md",

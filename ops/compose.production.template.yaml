@@ -113,8 +113,9 @@ services:
       db: {condition: service_healthy}
     restart: unless-stopped
   embed:
-    # 本机嵌入（T053，docs/21 第 6 节）：Text Embeddings Inference 的 CPU 镜像，按摘要固定；权重事先放进 models 卷，
-    # 运行时不联网下载。对外是 OpenAI 兼容的 /v1/embeddings，app_config.json 的 host_models 里写这一条。
+    # 本机嵌入（T053，docs/21 第 6 节）：Text Embeddings Inference 的 CPU 镜像，按摘要固定；权重事先放进宿主机的
+    # ops/state/models（docs/21 第 6 节第 1 步，清单 models.sha256），只读挂载，运行时不联网下载。对外是 OpenAI 兼容的
+    # /v1/embeddings，app_config.json 的 host_models 里写这一条。
     image: ${EMBED_IMAGE:?Set the local embedding service image digest}
     command: [--model-id, /models/Qwen3-Embedding-0.6B, --port, '8080', --served-model-name, qwen3-embedding-0.6b,
               --max-batch-tokens, '2048']   # 默认的 16384 在 6g 内存里预热时被 OOM 杀掉（2026-12-07 实测）
@@ -127,7 +128,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     tmpfs: ['/tmp:size=256m,mode=1777']
-    volumes: ['models:/models:ro']
+    volumes: ['./state/models:/models:ro']
     networks: [models]
     healthcheck:
       test: [CMD, curl, -fsS, 'http://127.0.0.1:8080/health']   # 模型载入并预热完才回 200
@@ -167,7 +168,6 @@ networks:
 volumes:
   db_data:
   objects:
-  models:
   web_static:
 secrets:
   db_admin_password: {file: ./secrets/db_admin_password}
