@@ -183,7 +183,7 @@ test('a button answers the pointer: the plain one changes its background, the pr
   assert.equal(brightness('brightness(108%) contrast(1.1)'), 1.08);
 });
 
-test('a name that is one long word breaks inside the box that shows it: the notes and the notices', () => {
+test('a name that is one long word breaks inside the box that shows it: the notes, the notices, a dialog title', () => {
   const breaks = (selector: string) =>
     rules.some(
       ({ selector: group, context, declarations }) =>
@@ -193,13 +193,17 @@ test('a name that is one long word breaks inside the box that shows it: the note
     );
   assert.ok(breaks('.note'), 'the notes above the models table');
   assert.ok(breaks('.toast > span'), "a notice's text");
-  // The text is a flex item of the toast: it may shrink below its longest word only with no minimum width.
-  assert.ok(
-    rules.some(
-      ({ selector, context, declarations }) =>
-        context === '' &&
-        selector === '.toast > span' &&
-        declarations.some(({ property, value }) => property === 'min-width' && value === '0'),
-    ),
-  );
+  assert.ok(breaks('.dialog__title'), "a dialog's title (the test dialog names the entry)");
+  // Each is a flex item (of the toast, of the dialog's head): it may shrink below its longest word only with no
+  // minimum width.
+  for (const item of ['.toast > span', '.dialog__title'])
+    assert.ok(
+      rules.some(
+        ({ selector, context, declarations }) =>
+          context === '' &&
+          selector === item &&
+          declarations.some(({ property, value }) => property === 'min-width' && value === '0'),
+      ),
+      item,
+    );
 });

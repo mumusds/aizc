@@ -25,6 +25,8 @@ import {
 } from './modelSaves.ts';
 import { BudgetDialog } from './BudgetDialog.tsx';
 import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
+import { ProbeDialog } from './ProbeDialog.tsx';
+import { newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -106,6 +108,16 @@ export function Models() {
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
   const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
+  // The cloud model being tested, and why its dialog was opened again (it changed), if it was.
+  // Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it starts over.
+  const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null; at: number } | null>(null);
+  const probes = useRef(0); // the number of the last one shown
+  // A dialog waiting for the settings to be read again (409): done by the next reading that ends, whichever asked for it.
+  const awaited = useRef<((answer: AISettings | null) => void) | null>(null);
+  const reads = useRef(0); // the readings on their way
+  // A test's answer wants the settings read again (`asked` then): a reading asked after that does it.
+  const wanted = useRef<number | null>(null);
+  const testing = useRef(new Set<string>()); // the entries whose test without a dialog is on its way
   const opener = useRef<HTMLElement | null>(null); // the button that opened a dialog
   const openedOn = useRef<string | null>(null); // the revision of the settings it was opened on
   const table = useRef<HTMLDivElement>(null); // the entries' table: where focus goes when the opener is gone
@@ -138,9 +150,21 @@ export function Models() {
     setShownOn(on);
     shownDay.current = on;
   };
-  /** Reads the settings; `then`, given, decides what a reading means instead of showing it. */
-  const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void) => {
+  // A reading ended (null: it failed, and said so): a dialog waiting for one is done by it.
+  const landed = (answer: AISettings | null) => {
+    const then = awaited.current;
+    awaited.current = null;
+    then?.(answer);
+  };
+  /**
+   * Reads the settings; `then`, given, decides what a reading means instead of showing it. `still`, given, says whether
+   * the reading is still wanted when it ends: one that is not ends as one dropped does, giving nothing to a test or a
+   * dialog waiting for a reading (those are read for again: catchUp).
+   */
+  const read = (then?: (answer: AISettings, on: string) => void, failed?: () => void, still?: () => boolean) => {
     const mine = ++asked.current;
+    reads.current += 1;
+    const after = () => wanted.current !== null && mine > wanted.current; // asked after a test wanted one
     const on = utcDay(Date.now());
     let dropped = false;
     reading.current = { number: mine, on, drop: () => (dropped = true) };
@@ -149,19 +173,31 @@ export function Models() {
     const over = () => {
       if (reading.current?.number === mine) reading.current = null;
     };
+    const used = () => !stale() && !dropped && (still?.() ?? true);
     waited((signal) => call<AISettings>('GET', '/settings/ai', undefined, { signal, stale, status: 200 }), closed).then(
       (answer) => {
         over();
-        if (!stale() && !dropped) (then ?? show)(answer, on);
+        reads.current -= 1;
+        if (used()) {
+          if (after()) wanted.current = null;
+          (then ?? show)(answer, on);
+          landed(answer);
+        }
+        catchUp();
       },
       (failure: unknown) => {
         over();
         // The sign-in page answers a session that ended; anything else is the server not reached or not able. A
         // reading another has taken over from, or one of a section closed or a page left, says nothing; nor does one
-        // dropped (a 401 to it still ends the session: it is not stale to useApi).
-        if (stale() || dropped || failure instanceof SessionEnded) return;
-        if (failed) failed();
-        else notify('auth.unavailable', 'warn');
+        // dropped or no longer wanted (a 401 to it still ends the session: it is not stale to useApi).
+        reads.current -= 1;
+        if (used() && !(failure instanceof SessionEnded)) {
+          if (after()) wanted.current = null; // said: not asked again and again
+          if (failed) failed();
+          else notify('auth.unavailable', 'warn');
+          landed(null);
+        }
+        catchUp();
       },
     );
   };
@@ -184,6 +220,7 @@ export function Models() {
     retry.current.wait = RETRY_MS;
     show(answer, on);
     for (const [key, values] of notices) notify(key, 'plain', values);
+    catchUp();
   };
   // A yes whose body never came whole: the save was made, but what it made is not known until it is read.
   const madeUnseen = (notices: Done[]) => {
@@ -195,6 +232,18 @@ export function Models() {
     for (const [key, values] of notices) notify(key, 'plain', values);
   };
   const closed = () => opened.current.signal.aborted || away.current; // settled when the section is open again
+  /**
+   * The reading a test's answer wanted, or one for a dialog waiting on a 409 that none on its way will end (the reading
+   * it asked for was taken over by one dropped or no longer wanted when it ended), once nothing else on its way gives it
+   * or would be taken over by it: no save on its way or not known (its own reading, or its answer, shows the settings;
+   * a reading now would take over the one that judges it), no reading on its way (a 412's, with its word; the next is
+   * asked when it ends).
+   */
+  const catchUp = () => {
+    if (wanted.current === null && awaited.current === null) return;
+    if (sending.current || pendingSave() !== null || reads.current > 0) return;
+    if (!closed() && epoch() === since) read();
+  };
   const later = () => {
     if (closed()) return;
     retry.current.timer = setTimeout(settle, retry.current.wait);
@@ -389,6 +438,7 @@ export function Models() {
         if (showing !== page.current) return; // the page was left: `hidden` let the controls go
         sending.current = false;
         setBusy(false);
+        catchUp();
       });
   };
 
@@ -435,6 +485,9 @@ export function Models() {
         setBusy(false);
         setBudgeting(false); // the budget being changed is not shown either, nor opened again when the page is back
         setForm(null); // nor an entry being added or edited
+        setProbing(null); // nor one being tested
+        awaited.current = null;
+        wanted.current = null; // brought back, the settings are read anew
       });
     };
     // A save kept from before is settled with the page's session, as at the start: if another tab has signed in since,
@@ -501,9 +554,12 @@ export function Models() {
       // or a new day would wait for it (asked for while the clock ran ahead, it may hold the day before's spend). Any
       // other reading is wanted for what it reads, whatever the day.
       const going = refreshing.current;
-      if (going !== null && going.number === asked.current && going.on !== today) {
+      if (going !== null && going === reading.current && going.number === asked.current && going.on !== today) {
         going.drop();
         reading.current = null;
+        // A test's dialog waiting on a 409 is done by the next reading that ends, but not by one dropped: the settings
+        // are read again for it (it took over the 409's own reading, if that was still on its way).
+        if (awaited.current !== null) read();
       }
       return;
     }
@@ -511,17 +567,15 @@ export function Models() {
     const going = reading.current;
     if (going !== null && going.number === asked.current && going.on === today) return;
     // When the answer comes, the settings shown may be of the day it is by then (the clock was set back to their day
-    // meanwhile): the answer then changes nothing, nor does a failure say anything.
+    // meanwhile, and the page has not looked yet): the reading then ends as one dropped does, saying nothing.
     const needed = () => shownDay.current !== utcDay(Date.now());
     read(
-      (answer, on) => {
-        if (needed()) show(answer, on);
-      },
+      undefined,
       () => {
-        if (!needed()) return;
         if (!refreshFailed.current) notify('auth.unavailable', 'warn');
         refreshFailed.current = true; // tried again, quietly, when the time is worked out next
       },
+      needed,
     );
     refreshing.current = reading.current;
     // `now` is here for that next try; `read` and `notify` read only refs and state setters.
@@ -664,6 +718,97 @@ export function Models() {
       { ...model, name, location: 'host', connector_id: null, enabled: true, input_price: null, output_price: null },
       !free.some((each) => same(each, model)),
     );
+  /**
+   * One testAIProvider (ADR-042 point 5), given up when the section closes, the page is left or `over` (the dialog that
+   * sent it closed). Its answer then says nothing (null), nor does it end the session: what became of the test shows
+   * when the settings are read again. A session just taken before this page of the last one is replaced sends nothing:
+   * the entry shown is not that session's to test (as for saves).
+   */
+  const ask = (
+    entry: Provider,
+    maxCost: number,
+    key: string,
+    again = false,
+    over?: AbortSignal,
+  ): Promise<Outcome | null> => {
+    if (epoch() !== since) return Promise.resolve(null);
+    const showing = page.current;
+    const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
+    return waited(
+      (signal) =>
+        call<unknown>('POST', '/settings/ai/test', probeOf(entry, maxCost), {
+          signal,
+          headers: { 'Idempotency-Key': key },
+          status: 202, // any other yes is outside the contract: not known
+          stale: gone,
+        }),
+      AbortSignal.any([opened.current.signal, left.current.signal, ...(over ? [over] : [])]),
+    )
+      .then(
+        () => 'queued' as const,
+        (failure: unknown) => outcomeOf(failure, again),
+      )
+      .then((outcome) => (gone() ? null : outcome));
+  };
+  // The settings read again for a test's answer: now, or once what is on its way has ended (catchUp).
+  const reread = () => {
+    wanted.current = asked.current;
+    catchUp();
+  };
+  // The test dialog closed: a reading it waited for no longer opens it again.
+  const endProbe = closes(() => {
+    awaited.current = null;
+    setProbing(null);
+  });
+  /**
+   * A cloud model changed since its dialog was shown (409): the settings are read again, the dialog waiting, sending
+   * nothing. The next reading that ends (this one, or one that took over from it) decides: the dialog shows the entry
+   * as it is now, to be confirmed anew (with a new key), unless that cannot be tested or the reading failed: it then
+   * goes, saying the model changed (a failed day's reading may have said nothing this time). No save is on its way
+   * while the dialog is open.
+   */
+  const changed = (entry: Provider) => {
+    awaited.current = (answer) => {
+      const now = answer?.providers.find((each) => each.id === entry.id);
+      if (answer !== null && now?.location === 'remote' && untestable(now, answer.enabled) === null)
+        setProbing({ entry: now, said: 'settings.models.probe.changed', at: ++probes.current });
+      else {
+        endProbe();
+        notify('settings.models.probe.changed', 'danger');
+      }
+    };
+    read();
+  };
+  // A test's answer, but a cloud model's dialog keeps those it acts on itself (too small an amount, no answer).
+  const tested = (entry: Provider, outcome: Outcome) => {
+    if (outcome === 'queued') notify('settings.models.probe.testing', 'plain', { name: entry.name });
+    else if (outcome === 'gone' || outcome === 'refused') {
+      reread();
+      notify('settings.models.probe.refused', 'danger');
+    } else if (outcome === 'changed' || outcome === 'short') {
+      // A model the instance runs has no dialog: the settings are read again, and it is tested when pressed again. It
+      // costs nothing, so too small an amount (judged before the version) says it is a cloud model now: once read, its
+      // Test opens the dialog, to be confirmed at its prices.
+      reread();
+      notify('settings.models.probe.changed', 'danger');
+    } else if (outcome === 'not_sent') notify('settings.models.probe.not_sent', 'danger');
+    else if (outcome === 'unknown') notify('settings.models.probe.lost', 'danger');
+  };
+  // A cloud model is tested once its dialog is confirmed; a model the instance runs costs nothing, so it is asked for at
+  // once, with nothing to spend (ADR-036 point 6), and pressed again while that is on its way, nothing more is sent.
+  const test = (button: HTMLElement, entry: Provider) => {
+    if (entry.location === 'remote') {
+      opener.current = button;
+      setProbing({ entry, said: null, at: ++probes.current });
+      return;
+    }
+    if (testing.current.has(entry.id)) return;
+    testing.current.add(entry.id);
+    void ask(entry, 0, newKey()).then((outcome) => {
+      testing.current.delete(entry.id);
+      if (outcome !== null) tested(entry, outcome);
+    });
+  };
   const edit = (entry: Provider, remote: Remote) =>
     fromDialog((body) => ({
       ...body,
@@ -742,6 +887,7 @@ export function Models() {
               )}
               {providers.map((each) => {
                 const [state, tone] = status(each);
+                const why = untestable(each, settings.enabled);
                 return (
                   <tr key={each.id}>
                     <td>
@@ -771,6 +917,17 @@ export function Models() {
                     <td>
                       <span className="inline">
                         <Switch on={each.enabled} label={each.name} disabled={busy} onChange={() => toggle(each)} />
+                        {each.location !== 'connector' && (
+                          <Button
+                            small
+                            disabled={busy || why !== null}
+                            title={why === null ? undefined : text(why)}
+                            data-opens={`test ${each.id}`}
+                            onClick={(event) => test(event.currentTarget, each)}
+                          >
+                            {text('settings.models.test')}
+                          </Button>
+                        )}
                         {each.location === 'remote' && (
                           <Button
                             small
@@ -892,6 +1049,21 @@ export function Models() {
         />
       )}
       {form?.kind === 'host' && <HostDialog left={free} onClose={closes(() => setForm(null))} onSave={addHost} />}
+      {probing !== null && (
+        <ProbeDialog
+          key={probing.at}
+          entry={probing.entry}
+          prices={prices(probing.entry)}
+          said={probing.said}
+          ask={(maxCost, key, again, over) => ask(probing.entry, maxCost, key, again, over)}
+          onEnd={(outcome) => {
+            if (outcome === 'changed') return changed(probing.entry);
+            endProbe();
+            tested(probing.entry, outcome);
+          }}
+          onClose={endProbe}
+        />
+      )}
     </div>
   );
 }

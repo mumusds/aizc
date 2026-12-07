@@ -864,9 +864,12 @@ body:has(.statusbar) {
   padding: var(--s-3) var(--s-4) var(--s-2);
 }
 .dialog__title {
+  /* A flex item of the head: a title naming an entry whose name is one long word breaks inside the dialog. */
+  min-width: 0;
   margin: 0;
   font-size: var(--fs-lg);
   font-weight: 650;
+  overflow-wrap: anywhere;
 }
 .dialog__body {
   display: flex;
