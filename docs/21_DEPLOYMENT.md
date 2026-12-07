@@ -47,9 +47,10 @@
 2. 云主机安全组只放行 80、443 与你自己用的 SSH。
 3. 安装 Docker 与 Compose 插件。
 4. 时间同步开启（提醒依赖准确的时钟）。
-5. 建好 Caddy 存证书与 ACME 账号的目录，交给容器里的 10001 用户（Caddy 不以 root 运行，写不了 root 的目录）：
+5. 以部署用户建好 `state` 与放本机模型权重的 `state/models`（在 ops 目录里，第 6 节），权限写明，不随 umask；再建 Caddy 存证书与 ACME 账号的目录，交给容器里的 10001 用户（Caddy 不以 root 运行，写不了 root 的目录）。先用 sudo 建过 Caddy 目录的主机，`state` 已属 root，就用 `sudo install -d -m 755 -o "$USER" ops/state/models` 补建：
 
    ```bash
+   install -d -m 755 ops/state ops/state/models
    sudo install -d -m 700 -o 10001 -g 10001 ops/state/caddy
    ```
 
@@ -101,26 +102,24 @@ curl -fsS https://你的域名/health/ready
 
 嵌入服务（T053）用 Text Embeddings Inference 的 CPU 镜像（`EMBED_IMAGE`，固定到摘要），服务 Qwen3-Embedding-0.6B，接口与 OpenAI 的 `/v1/embeddings` 兼容，返回 1024 维、已归一化的向量。2026-12-07 用 `cpu-1.9`（摘要记在 `ops/.env.example`）按模板的限制在本机启动过：10001 用户、只读根文件系统、丢弃全部 capabilities、6 GB 内存上限、权重只读挂载、离线。步骤：
 
-1. 权重放在宿主机上 ops 目录里的 `state/models/Qwen3-Embedding-0.6B/`（部署时才建，不在版本库里）。模板把 ops 目录里的 `state/models` 只读挂到 embed 的 `/models`，embed 以 10001 用户读它，所以目录与文件对任何用户可读就行，不用交给 10001，也不用另起容器往卷里拷。权重固定到模型仓库的一个版本：2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，embed 读的每个文件的 SHA-256 都记在 `ops/models.sha256`（其中 `model.safetensors` 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`），换版本时连同这个清单一起换。
+1. 权重放在宿主机上 ops 目录里的 `state/models/Qwen3-Embedding-0.6B/`（部署时才建，不在版本库里；`state/models` 在第 3 节第 5 步建好）。模板把 ops 目录里的 `state/models` 只读挂到 embed 的 `/models`，embed 以 10001 用户读它，所以目录与文件对任何用户可读就行，不用交给 10001，也不用另起容器往卷里拷。权重固定到模型仓库的一个版本：2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，embed 读的每个文件的 SHA-256 都记在 `ops/models.sha256`（其中 `model.safetensors` 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`）。
 
-   `SNAPSHOT` 是下载好的快照目录，写绝对路径；Hugging Face 缓存里的快照也可以，那里的文件是指向同级 `blobs` 的链接，拷的时候换成链接指向的文件。每次都在一个新的空目录里准备，清单里的文件全部在、全部对才换上；任何一步失败就停下，正在用的目录不动，失败留下的暂存目录（`state/models/.stage-*`）看过原因后删掉：
+   这里只写首次放置。`SNAPSHOT` 是下载好的快照目录，写绝对路径；Hugging Face 缓存里的快照也可以，那里的文件是指向同级 `blobs` 的链接，拷的时候换成链接指向的文件。先在一个新的空目录里准备，清单里的文件全部在、全部对，才改名成 embed 读的目录；任何一步失败就停下，embed 读的目录还不存在，失败留下的暂存目录（`state/models/.stage-*`）看过原因后删掉：
 
    ```bash
-   cd ops && mkdir -p state/models
+   cd ops
    ( set -euo pipefail
+     test ! -e state/models/Qwen3-Embedding-0.6B   # 首次放置：已经有了就停下
      SUMS=$PWD/models.sha256
      STAGE=$(mktemp -d "$PWD/state/models/.stage-XXXXXX")
-     cp -RL "$SNAPSHOT"/. "$STAGE"/            # 拷快照里的内容（不多一层目录）；-L：拷链接指向的文件
-     test -z "$(find "$STAGE" -type l)"        # 没有留下链接
+     cp -RL "$SNAPSHOT"/. "$STAGE"/                # 拷快照里的内容（不多一层目录）；-L：拷链接指向的文件
+     test -z "$(find "$STAGE" -type l)"            # 没有留下链接
      (cd "$STAGE" && sha256sum --strict --quiet -c "$SUMS")   # 清单里的每个文件都在、都对
-     chmod -R a+rX "$STAGE"                    # mktemp 建的目录只有自己能读
-     cd state/models
-     rm -rf Qwen3-Embedding-0.6B.old
-     if [ -e Qwen3-Embedding-0.6B ]; then mv Qwen3-Embedding-0.6B Qwen3-Embedding-0.6B.old; fi
-     mv "$STAGE" Qwen3-Embedding-0.6B )
+     chmod -R a+rX "$STAGE"                        # mktemp 建的目录只有自己能读
+     mv "$STAGE" state/models/Qwen3-Embedding-0.6B )
    ```
 
-   embed 只在启动时读权重：已经在运行的，换上以后 `docker compose -f compose.production.template.yaml --env-file .env up -d --force-recreate embed`，等它回到 healthy、新版本可用，再删掉 `state/models/Qwen3-Embedding-0.6B.old`。
+   换模型版本（新版本另放、保留上一个能用的版本、切换、新版本起不来时退回）不在这一步：它和整套拓扑的升级与回滚一起，归部署演练（T036，第 8 节）。
 2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
 3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。
 4. api 与 worker 只在启动时读一次 `app_config.json`，所以首次启动时先起 embed、再写配置、最后起 api 与 worker：第 5 节启动 db、执行迁移与授权之后，先 `docker compose -f compose.production.template.yaml --env-file .env up -d embed`，这一步同时建好 models 网络；用 `docker network inspect` 查出它的网段（Compose 的网络名带项目名前缀，如 `ops_models`）。然后在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`；把这个网段加进 `host_networks`。最后再执行第 5 节的 `up -d`。已经在运行的实例改了 `app_config.json`（加模型、换网段，或者网络重建后网段变了）以后，要重建 api 与 worker，它们才会读到：`docker compose -f compose.production.template.yaml --env-file .env up -d --force-recreate api worker`。
