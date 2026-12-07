@@ -19,7 +19,7 @@ and refused as a whole with 422 and the offending field paths unless:
 
 getAISettings shows a stored address without what could hold a key (docs/07 section 6), so an entry sent back with
 its address as shown, at the same location, stands for the stored address; the rules check the address that is
-stored, and saving never alters the address a run or a profile points at.
+stored, and saving it so never alters the stored address.
 
 Some rules can stop holding for an entry already saved: the instance's host_models change, a connector is revoked,
 and a row written around this API may hold an address it refuses. None of these must keep a workspace from saving the
@@ -33,16 +33,18 @@ the others) when it is kept as follows (ADR-030 point 2 for host entries):
 - a connector entry bound to the same connector, not switched on. The connector's state is checked when an entry is
   bound to it or switched on; a revoked connector's token no longer authenticates (docs/34), so nothing reaches it.
 
-An entry that AI runs or an embedding profile refer to cannot be removed (409, disable it instead), nor be turned
-into another model (location, role, adapter, address, model name or connector; 409; ADR-030): each run and each
-profile keeps pointing at the model it used, and a new model gets a new entry (and a new profile, docs/13). Its name
-and its switch may change. Every 422 comes before any 409: the request is checked as a whole first, routing included.
+An entry an embedding profile refers to cannot be removed (409, disable it instead), nor be turned into another
+model (location, role, adapter, address, model name or connector; 409): its vectors depend on that model, and a new
+model gets a new entry (and a new profile, docs/13). Its name and its switch may change. An entry only AI runs refer to
+may do either (ADR-036 point 7): each run names the model it used itself (`result.model`, written by the egress when it
+records the run), and a removed entry's runs stay, their entry set to null. Every 422 comes before any 409: the request
+is checked as a whole first, routing included.
 Writers of a workspace's settings queue on its settings row. Only the entries that would become another model are
-locked FOR UPDATE, right before their references are checked: that waits for any transaction adding a profile or a run
-(its foreign key check holds FOR KEY SHARE on the entry), so a reference committed meanwhile is seen, while a request
-that changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a
-foreign key check does not wait for, and removing an entry meets its references through the foreign keys. Whoever adds
-a reference must read the entry it records in the same transaction, after its own lock.
+locked FOR UPDATE, right before their profiles are looked for: that waits for any transaction adding a profile (its
+foreign key check holds FOR KEY SHARE on the entry), so a profile committed meanwhile is seen, while a request that
+changes no model identity waits for none of them (R3-02). Saving other fields takes only a lock that such a foreign key
+check does not wait for, and removing an entry meets its profiles through the foreign key. Whoever adds a profile must
+read the entry it records in the same transaction, after its own lock.
 Where a remote address actually leads is checked when something is sent, not here (ADR-028 point 6).
 
 Fake entries (provider_type fake, ADR-036 point 10) are taken only while a test registered the fake with the app
@@ -488,7 +490,7 @@ def _https(item: schemas.AIProviderWrite) -> bool:
 def _refuse_model_changes_of_referenced(
     conn: Connection, ws: UUID, items: list[schemas.AIProviderWrite], stored: Mapping[UUID, Any]
 ) -> None:
-    """409 when an entry that AI runs or an embedding profile refer to would become another model (ADR-030)."""
+    """409 when an entry an embedding profile refers to would become another model (ADR-036 point 7)."""
     changed = sorted(item.id for item in items if item.id is not None and not _unchanged(item, stored))
     if not changed:
         return
@@ -499,13 +501,12 @@ def _refuse_model_changes_of_referenced(
     referenced = conn.execute(
         text(
             """SELECT EXISTS (SELECT 1 FROM embedding_profiles
-                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))
-                   OR EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
+                              WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"""
         ),
         {"ws": ws, "ids": changed},
     ).scalar_one()
     if referenced:
-        raise ApiError("provider_in_use", "模型条目已有使用记录或嵌入配置，不能改成别的模型，可以另加一个条目。")
+        raise ApiError("provider_in_use", "模型条目被嵌入档案引用，不能改成别的模型，可以另加一个条目。")
 
 
 def _save_entries(
@@ -604,19 +605,8 @@ def _routing_problems(
 
 
 def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
-    # ai_runs no longer blocks the delete itself (ADR-036: it keeps its runs, their entry set to null), but until the
-    # egress records each run's model identity (T029) an entry a run used is kept, as before. Locked first (FOR
-    # UPDATE waits for the egress's FOR KEY SHARE), so no run is recorded between this check and the delete.
-    conn.execute(
-        text("SELECT 1 FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
-        {"ws": ws, "ids": ids},
-    )
-    used = conn.execute(
-        text("SELECT EXISTS (SELECT 1 FROM ai_runs WHERE workspace_id = :ws AND provider_config_id = ANY(:ids))"),
-        {"ws": ws, "ids": ids},
-    ).scalar_one()
-    if used:
-        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。")
+    # ADR-036 point 7: a run keeps the model it used in its own record, so only an embedding profile keeps an entry
+    # (its foreign key refuses the delete); the entry's runs stay, their entry set to null (ON DELETE SET NULL).
     try:
         conn.execute(
             text("DELETE FROM provider_configs WHERE workspace_id = :ws AND id = ANY(:ids)"), {"ws": ws, "ids": ids}
@@ -624,7 +614,7 @@ def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
     except IntegrityError as exc:
         if getattr(exc.orig, "sqlstate", None) != FOREIGN_KEY_VIOLATION:
             raise
-        raise ApiError("provider_in_use", "模型条目已有使用记录，不能删除，可以停用。") from None
+        raise ApiError("provider_in_use", "模型条目被嵌入档案引用，不能删除，可以停用。") from None
 
 
 @router.get(PATH, operation_id="getAISettings")
