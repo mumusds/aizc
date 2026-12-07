@@ -45,7 +45,7 @@ CODES: Mapping[str, Code] = MappingProxyType(
         "not_found": Code(404, "不存在或无权访问。"),  # also for another workspace's objects: never confirms they exist
         "method_not_allowed": Code(405, "不支持这个请求方法。"),
         "already_initialized": Code(409, "已经初始化过了。"),
-        "provider_in_use": Code(409, "模型条目已有使用记录。"),
+        "provider_in_use": Code(409, "模型条目被嵌入档案引用。"),
         # A save that is no longer in progress cancelled, or a job that is not a failed save job retried, or one that
         # has used its attempts (ADR-040).
         "invalid_state": Code(409, "现在的状态不能这样操作。"),
