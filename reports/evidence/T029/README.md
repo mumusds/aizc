@@ -195,7 +195,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 5d-2b 结果未知过的测试请求由页面记着（使用者、工作区、条目版本、键与金额），再测时原样重发同一个请求。
 - 5e、5e-2 真实浏览器的端到端测试（三种引擎）：确认框与取消、提交的上限与显示一致、队列跑完后条目“正常”、结果未知时的同键重发与锁定的金额；保存结果未知时的各种接续（412、429、换会话、换工作区、没有主密钥）。
 
-叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。5a 到 5e-2 按顺序各自合并 main、重跑全套检查后开 PR 合并（见“合并”一节）。
+叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。5a 到 5e-2 按顺序开 PR 合并，各自合并前跑过的检查见“合并”一节。
 
 ## 第 6 片做了什么
 
@@ -248,13 +248,13 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 | 真实模型评测（G5）仍需人签名的计费授权 | `validation/test_approvals.py::test_live_gate_needs_the_verified_billing_approval_on_main`：门禁执行器启动 G5 之前，核验 origin 上 main 的签名授权；有效时 PASS；撤回之后误合入的未签名回退记为 NOT_RUN，命令没有执行。绕过执行器、直接用 pytest 跑 `tests/evaluation` 的入口分步验证：`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test` 让缺开关、缺地址、带 `--showlocals` 的运行在第一个用例之前停下；`refusal` 的用例在其他条件齐全、授权判定为否时给出 `extra_billable_test_api_calls`，并且最后才问授权（`test_the_approval_is_asked_last`）；`test_an_approval_not_signed_does_not_count` 与 `test_the_approval_is_decided_as_the_gate_runner_decides_it` 验证授权判定本身（未签名的不算，与执行器同样判定）。没有一个用例在其他条件齐全、只缺签名授权时直接跑一次 pytest，边界见“已知边界与后续” |
 | 测试连接走真实的任务队列，用替身完成探测，从返回的 status_url 查到完成状态 | `tests/security/test_ai_probe_api.py::test_a_confirmed_probe_is_queued_and_its_status_url_shows_it`、`test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`；`tests/e2e/models.spec.ts` “confirmed, the amount shown is sent; its job is followed to its end, said, and shown on the entry” |
 | 可能计费的探测要用户看到并确认本次的 max_cost，提交的上限与界面一致，取消时没有探测任务入队 | `tests/e2e/models.spec.ts` “testing a cloud model shows what it may spend; cancelled, nothing is sent” 与上一条；`frontend/apps/web/src/models.test.tsx` “a cloud model is tested once confirmed: … 0.01 is what it may spend”、“cancelled, nothing is sent” |
-| max_cost 跨重试有效：单次授权不够时不调用；首次结果未知、剩余额度又不够时不再调用（用记录调用次数的替身验收） | `tests/security/test_probe_worker.py::test_an_attempt_that_does_not_fit_fails_the_job_uncalled`、`test_a_first_result_not_known_with_too_little_left_is_not_called_again`；`tests/security/test_ai_probe_api.py::test_max_cost_covers_one_attempt_when_it_equals_the_ceiling` |
+| max_cost 跨重试有效：单次授权不够时不调用；首次结果未知、剩余额度又不够时不再调用（用记录调用次数的替身验收） | `tests/security/test_probe_worker.py::test_an_attempt_that_does_not_fit_fails_the_job_uncalled`、`test_a_first_result_not_known_with_too_little_left_is_not_called_again`；`tests/security/test_ai_probe_api.py::test_max_cost_covers_one_attempt_when_it_equals_the_ceiling`。这些用例证明的是发送前的判定：每次尝试之前，按条目填的价格与请求的词元上界算出这次的费用上限，与剩余额度比较，不够就不调用。它们不保证服务商的实际收费不超过确认的金额：价格填低了，或服务商另加的词元超出预留时，第一次调用就可能超收，超出的部分照实记账，之后的尝试按余额拦下（ADR-036 第 3 条，`reports/evidence/ADR-036/review.md`） |
 
 ## 合并
 
 T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经人授权由代理合并。各 PR 合并前的检查不完全一样，结果都写在各 PR 的描述里：
 
-- #48 合并时，分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。
+- #48：描述里记的是 `02095ef`（从 main 的 `5537c79` 切出）上的检查：`verify.py` 六档、`gen_docs.py --check`、`check_contract_adr.py`、`run_gates.py --established`（G0、G1、G2、G3、G6 通过，`gates.json` SHA-256 `8d19b5c547d69183a46cc24815b049f3d32493da72db2716d48ed41452d51bf2`）、授权与检查点。之后分支又合进了 `agent/t037-copy-keys`，最新提交 `332729d` 上的本地检查没有记录。合并时分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。审核与开发中各轮的检查见 `reports/evidence/ADR-036/review.md`。
 - #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
 - #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了全部门禁；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
 - #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
