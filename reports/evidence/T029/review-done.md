@@ -82,3 +82,12 @@ Codex（GPT-6.2-Astra，只读，effort high：收尾只改证据、状态与任
 | 编号 | 级别 | 问题 | 核实 | 处理（本记录所在的提交） |
 |---|---|---|---|---|
 | R8-01 | 低 | G5 一行把“地址格式错误”写成“缺地址” | 成立 | 改为地址格式错误；缺地址由 `refusal` 的 `test_refusal_says_what_is_missing_and_never_quotes_a_value` 在函数层验证 |
+
+## 第 8 轮之后的收口复核
+
+第 8 轮通过以后，本分支又有两个据实更新的提交：`ed182eb`（#96 合并之后，README 的“合并”一节与 state.json）与 `dc4b2ed`（#98 合并、T053 第 2、3 片审核通过之后的 state.json）。它们不在 merge-pr 第 2 步允许的三种提交里，所以对 `9060cd2` 之后的非合并提交做了收口复核（合同在开发虚拟机的 `reports/runtime/t029-done/contract-closing.txt`，合并 main 带进来的改动不在范围内）。
+
+| 复核 | 结果 | 问题与处理 |
+|---|---|---|
+| 收口复核（`9060cd2..dc4b2ed`，只看非合并提交） | `reports/runtime/codex-review-20261207T224604Z-rclosing.YtMWZ9/review.json`（SHA-256 `d8832a4438248caaa0b1b5146086de67ce62c68c0d89ea816baccdfeafd4b8c1`）：1 中 | C-01：state.json 把 T053 标为 in_progress，任务表还是 planned。`628a0ca` 把任务表里的 T053 改为 in_progress（ADR-014 的取值，进行中的任务 1 个，不超过并行上限 2），`validation/test_contracts.py` 183 passed |
+| 复核 1（`dc4b2ed..628a0ca`） | `reports/runtime/codex-review-20261207T224810Z-rclosing.keFyaE/review.json`（SHA-256 `b33286644d30772f29db13ed7f2973369e231979e750477c0172cc66921bd383`）：通过 | 没有问题 |
