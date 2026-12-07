@@ -830,6 +830,27 @@ def plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
         yield from plan_nodes(child)
 
 
+# A workspace's long history, all of it older than the probe's job: 1,000 runs of no job, and 100 other probe jobs of
+# 10 runs each, every one of them decided ok.
+HISTORY = (
+    """INSERT INTO ai_runs(workspace_id, purpose, input_hash, prompt_version, model_version, state, result, created_at)
+       SELECT %(ws)s, 'generation', repeat('0', 64), 'p1', 'm', 'succeeded', '{}', now() - make_interval(days => n)
+       FROM generate_series(1, 1000) n""",
+    """WITH other AS (INSERT INTO jobs(workspace_id, type, payload, dedupe_key)
+                     SELECT %(ws)s, 'ai_probe', '{}', 'history-' || n FROM generate_series(1, 100) n RETURNING id)
+       INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result,
+                           created_at)
+       SELECT %(ws)s, other.id, 'probe', repeat('0', 64), 'p1', 'm', 'succeeded',
+              '{"probe_outcome": "ok", "checked_at": "2026-01-01T00:00:00Z"}', now() - make_interval(hours => n)
+       FROM other CROSS JOIN generate_series(1, 10) n""",
+)
+
+
+@pytest.mark.parametrize(
+    "history",
+    [False, True],
+    ids=["a table this small, sequential scans off", "a long history, the planner as it is set"],
+)
 @pytest.mark.parametrize(
     ("statement", "params"),
     [
@@ -839,17 +860,24 @@ def plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
     ids=["what the job's runs settled", "the run that decided the job"],
 )
 def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(
-    statement: str, params: dict[str, Any], engine: Engine, remote: tuple[Account, uuid.UUID, jobs.Claimed]
-) -> None:
+    statement: str, params: dict[str, Any], history: bool, engine: Engine, live_db: LiveDatabase,
+    remote: tuple[Account, uuid.UUID, jobs.Claimed],
+) -> None:  # fmt: skip
     """ADR-041: a probe reads its job's runs while it holds the settings row and the job's row, so it finds them by
-    the workspace and the job (`ai_runs_job`), not by going through the workspace's whole history. The worker's role
-    plans the read, row-level security on, with sequential scans off (the planner would read a table this small
-    whole): the one index it reads ai_runs by is ai_runs_job, and that index's condition holds both the workspace
-    and the job."""
+    the workspace and the job (`ai_runs_job`), not by going through the workspace's history. The worker's role plans
+    each read, row-level security on, with fresh statistics: on a table as small as the tests leave it, with
+    sequential scans off (the planner would read it whole); and in a workspace with a long history, as the planner
+    is set. The one index it reads ai_runs by is ai_runs_job, and that index's condition holds both the workspace and
+    the job."""
     account, _, job = remote
+    with live_db.admin() as su:
+        for statement_of_history in HISTORY if history else ():
+            su.execute(statement_of_history, {"ws": account.workspace_id})
+        su.execute("ANALYZE ai_runs")
     with engine.begin() as conn:
         conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(account.workspace_id)})
-        conn.execute(text("SET LOCAL enable_seqscan = off"))
+        if not history:
+            conn.execute(text("SET LOCAL enable_seqscan = off"))
         plan = conn.execute(
             text(f"EXPLAIN (FORMAT JSON) {statement}"), {"ws": account.workspace_id, "job": job.id, **params}
         ).scalar_one()
