@@ -104,11 +104,14 @@ def _uuid_in(obj: str, key: str) -> str:
 # failed (it failed), the first, as PROBE_RUNS takes the error of the first failed one, with when it was checked: the
 # database's time its result was settled, recorded in the run (`checked_at`), whoever ends the job. The time is kept as
 # the run's text, and taken as a timestamptz only in the database: not every time PostgreSQL holds fits a Python
-# datetime (one in the year 9999 with a negative offset is in the year 10000 in UTC, R2-01).
-DECIDED = f"""SELECT id, result->>'checked_at' AS checked_at FROM ai_runs
-              WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
-                AND {_time_in("result", "checked_at")}
-              ORDER BY created_at, id LIMIT 1"""  # noqa: S608
+# datetime (one in the year 9999 with a negative offset is in the year 10000 in UTC, R2-01). The job's runs are read
+# first, by the workspace and the job (ai_runs_job, ADR-041), and only then ordered: written as one ORDER BY with a
+# LIMIT, the planner may instead walk the workspace's runs by date (ai_runs_recent) until it meets one of the job's.
+DECIDED = f"""WITH decided AS MATERIALIZED (
+                  SELECT id, created_at, result->>'checked_at' AS checked_at FROM ai_runs
+                  WHERE workspace_id = :ws AND job_id = :job AND result->>'probe_outcome' = :outcome
+                    AND {_time_in("result", "checked_at")})
+              SELECT id, checked_at FROM decided ORDER BY created_at, id LIMIT 1"""  # noqa: S608
 # How a probe job ended, read in the transaction that ends it: one that ended `provider_changed` leaves its entry's
 # health as it was (ADR-036 point 6), though a run of the version confirmed failed before the entry was changed (and
 # the entry was changed back since, R1-03).
