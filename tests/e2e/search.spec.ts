@@ -11,6 +11,7 @@ const en = copy('en');
 test.use({ locale: 'zh-CN' });
 const DEBOUNCE_MS = 250;
 const QUIET_MS = 1_000; // well past the debounce: a request that was going to be sent has been by then
+const UNTIMED_MS = 24 * 60 * 60 * 1_000; // how long a test with no timeout (--timeout=0) is taken to run at most
 
 /**
  * Signs the account in on the home page and waits for its preferences. From then on `sent` lists every request the
@@ -49,7 +50,8 @@ test('search as you type asks once with the final text and finds by title alone 
   // on one millisecond short of the debounce, so the text never rests long enough, though far longer than the
   // debounce has passed since the first key; once the last key is in, one millisecond more lets it rest.
   // The stop is further ahead than the whole test may take, so it is still ahead however late it comes.
-  await page.clock.pauseAt(await page.evaluate((ahead) => Date.now() + ahead, test.info().timeout + 1));
+  const ahead = (test.info().timeout || UNTIMED_MS) + 1;
+  await page.clock.pauseAt(await page.evaluate((ms) => Date.now() + ms, ahead));
   for (const key of '向量数据库') {
     await field.pressSequentially(key);
     await page.clock.runFor(DEBOUNCE_MS - 1);
