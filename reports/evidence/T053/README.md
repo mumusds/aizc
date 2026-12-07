@@ -15,7 +15,7 @@ ADR-043（生成任务的运行也带 `job_id`，更正 ADR-041 的说法）改�
 
 `tasks/BACKLOG.json` 里 T053 的验收逐条对应到用例。后端用例在 G6（`tests/security`）里跑，界面用例在 G1，端到端用例在 G4（三种引擎）。
 
-门禁：包含四片的提交上还没有跑过全套门禁（待补）。合并前在最终候选提交上跑 `run_gates.py --established`，把提交号、命令、退出码、环境、日志位置与 `gates.json` 的 SHA-256 补在本节与 PR 的描述里。已有的运行：第 1、2 片在各自 PR（#97、#99）合并前、各自的最终候选提交上全套门禁通过；`tests/e2e/routing.spec.ts` 在 `4920202` 上单独跑过三种引擎，3 passed（开发虚拟机 `reports/runtime/t053-4-e2e-3.log`），这不代表完整的 G4。
+门禁：全套门禁在本 PR 的最终候选提交上跑（`run_gates.py --established`，带 `TECHVAULT_TEST_DATABASE_URL`，PostgreSQL 17），提交号、命令、退出码、日志位置与 `gates.json` 的 SHA-256 写在 PR 的描述里，合并绑定那个提交；本文件不回填，以免改变验证过的提交。已有的运行：第 1、2 片在各自 PR（#97、#99）合并前、各自的最终候选提交上全套门禁通过；`tests/e2e/routing.spec.ts` 在 `4920202` 上单独跑过三种引擎：`npx playwright test -c tests/e2e/playwright.config.ts routing.spec.ts --reporter=line`，退出码 0，3 passed，日志在开发虚拟机的 `reports/runtime/t053-4-e2e-3.log`（不入库，SHA-256 `6cbb8909649d96e5d9f577700dea7a51842fec9fb05c3ce4acc3f214b631088e`）；这不代表完整的 G4。
 
 | 验收 | 用例 | 证明什么 |
 |---|---|---|
