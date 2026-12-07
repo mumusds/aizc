@@ -188,7 +188,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - getAISettings 遇到绕过设置接口写入的非数字价格（或超出四位小数、超出上限的价格）时，响应校验失败，整个工作区的 AI 设置读不出来（`AIProvider.input_price` 是 StrictFloat）。这是已有的行为，可另行处理这类存量数据（第 4 片第 1 小片第 4 轮审核的跟进意见）。
 - OpenAPI 的 `TestProviderRequest.provider_version` 与 `AIProvider.version` 只有 `pattern: ^[0-9a-f]{64}$`，部分 Draft 2020-12 校验器按 Python 的 `$` 接受末尾换行；运行时拒绝。下一次改合同时补 `maxLength: 64`（第 4 片第 1 小片第 1 轮与第 3 轮的跟进意见）。
 - `tests/security` 与 `tests/integration` 在同一个 pytest 会话里合跑时，`tests/integration/test_database_isolation.py` 按实例计数的用例会数到 security 测试留下的任务行而失败；门禁分开跑这两个目录，不受影响（第 3 小片第 1 轮审核的跟进意见）。
-- ADR-041（PR #70，人合并）进 main 以后，在第 4 片补一条执行计划用例：在启用行级安全的运行角色下，`PROBE_RUNS` 走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`（ADR-041 审核的跟进意见）。
+- ADR-041（PR #70，人合并）的执行计划用例在跟进小片 `agent/t029-runs-job-plan` 做（`review-runs-job-plan.md`）：在启用行级安全的运行角色下，`PROBE_RUNS` 与 `DECIDED` 都走 `ai_runs_job`，Index Cond 同时含 `workspace_id` 与 `job_id`。做的时候发现 `DECIDED` 写成一条 `ORDER BY created_at, id LIMIT 1` 时，规划器可以顺着 `ai_runs_recent` 翻整个工作区的运行，改为先取出任务的运行再排序（ADR-041 审核的跟进意见）。
 - 第 4 片 4c 分三部分。4c-1（最后一跳锁任务行、核对租约、其他运行的确定结果、指纹先于 `price_unknown` 与授权余额；结算先锁任务行）已合并（#74）。4c-2 再分两半：前一半 4c-2a（任务的写回与租约回收在任务行锁下按运行收尾，回收器对宽限期内的在途运行等待）见前面一节（#75）；后一半 4c-2b（`capabilities.probe` 写回：是否正常、检查时间、任务 id、运行 id、指纹；核对指纹；只在更新时覆盖）见前面一节。4c-3 再分三块：4c-3a（`AIProvider.healthy`、`last_checked_at` 与 `status_url` 的整体验收）与 4c-3b（setAISettings 对替身条目的规则，第 10 条）见前面两节；4c-3c 是第 7 条放开只被运行引用的条目改身份与删除。
 - 持有租约的 worker 写回失败时，同一任务一条运行已 `failed`、另一条仍在途，任务按“已有 `failed` 就记为失败”收尾，不等在途那条；回收器遇到同样的组合则等到宽限期满（ADR-036 第 6 条“回收器同样等待”）。处理器在预留与最后一跳看到 `failed` 也立刻失败（4b-2、4c-1），与写回一致（4c-2a 第 3 轮 R3-01 的取舍）。
 - T029 整体验收要串起 `testAIProvider`、worker 与收据里的 `status_url`：使用者从同一张收据读到最终状态（4b-2 第 1 轮的跟进意见）。已在 4c-3a 做（见上）。
