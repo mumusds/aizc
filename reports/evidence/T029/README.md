@@ -218,7 +218,7 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - 界面用例：G1（`frontend/apps/web`）。
 - 端到端用例：G4（`tests/e2e`，三种引擎）。
 
-这些门禁在 `13f52c0` 上全部通过。`13f52c0` 是界面最上层 5e-2 合进下面各片和 main（到 #93）之后的提交，T029 的代码都在里面。结果：
+这些门禁在 `13f52c0` 上全部通过。`13f52c0` 是界面最上层 5e-2 合进下面各片之后的提交，T029 的代码都在里面。它与 #95 的最新提交 `b0f1a5d` 内容相同（`git diff 13f52c0 b0f1a5d` 为空），`b0f1a5d` 以 #94 合并后的 main 为基础。结果：
 
 | 门禁 | 结果 |
 |---|---|
@@ -232,7 +232,7 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - 日志：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0.out`。
 - `gates.json`：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0-runtime/20261207T175845-gates/gates.json`，SHA-256 `6169553df7ac7d554de2ab9e3b429107758d6356f959d1f77aac9df09a729de4`。
 
-之后的每个 PR 合并前，都在各自的最新提交上再跑一次，结果写在各 PR 的描述里。`13f52c0` 的状态文件与任务表还是 T029 进行中；这份收尾改了它们，由收尾 PR 自己的全套检查核对。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
+之后的每个 PR 合并前，都在各自的最新提交上再跑一次，结果写在各 PR 的描述里。T061 的跟进只改 `tests/e2e/account.spec.ts` 的一个用例；它的分支合进 5e-2 之后（`2d31fc6`）也跑过全套检查，G4 181 个用例通过。`13f52c0` 的状态文件与任务表还是 T029 进行中；这份收尾改了它们，合进了 T061 的跟进与最新的 main，开 PR 前在最新提交上跑全套检查，结果写在收尾 PR 的描述里。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
 
 | 验收 | 用例 |
 |---|---|
@@ -262,7 +262,7 @@ T029 的 PR 都经 merge-pr 合并进 main：每个 PR 先合并当时的 main�
   - 这四个经人 2026-12-07 授权，由 #83 一起合并。
 - 第 5 片界面：
   - 5a 至 5e 依次是 #85 至 #94；
-  - 5e-2（`agent/t029-models-e2e-saves`）随后合并。
+  - 5e-2 是 #95。
 - 收尾：
   - T061 的跟进（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`）；
   - 这份验收对照与状态（`agent/t029-done`）。
