@@ -220,8 +220,9 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 
 这些门禁在 `13f52c0` 上全部通过。`13f52c0` 是界面最上层 5e-2 合进下面各片和 main（到 #93）之后的提交，T029 的代码都在里面。结果：
 
-| 门禁 | 用例数 |
+| 门禁 | 结果 |
 |---|---|
+| G0 | PASS（docs、reference、design 三档） |
 | G1 | 757 + 3 |
 | G2 | 723 |
 | G3 | 352 |
@@ -231,7 +232,7 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - 日志：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0.out`。
 - `gates.json`：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0-runtime/20261207T175845-gates/gates.json`，SHA-256 `6169553df7ac7d554de2ab9e3b429107758d6356f959d1f77aac9df09a729de4`。
 
-之后的每个 PR 合并前，都在各自的最新提交上再跑一次，结果写在各 PR 的描述里。
+之后的每个 PR 合并前，都在各自的最新提交上再跑一次，结果写在各 PR 的描述里。`13f52c0` 的状态文件与任务表还是 T029 进行中；这份收尾改了它们，由收尾 PR 自己的全套检查核对。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
 
 | 验收 | 用例 |
 |---|---|
@@ -239,7 +240,7 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 | 每日预算用尽后停止远程调用并提示 | `tests/security/test_egress_budget.py::test_a_remote_call_is_reserved_only_within_the_day_s_budget`、`test_the_last_decision_checks_the_prices_and_the_budget_again`、`test_two_entries_of_a_workspace_reserve_from_one_budget_one_at_a_time`（超出当日预算的远程调用被拒绝、不发出）；界面的预算一行，“已用完”时的说明：`frontend/apps/web/src/models.test.tsx` 的 “the budget row for budget …” |
 | 费用未知时记为未知而不是零 | `tests/security/test_egress_budget.py::test_after_a_call_of_unknown_cost_a_budget_set_as_the_next_one_goes_stops_it`（价格未知的调用结算后，实际费用是 null，不是 0）；`tests/security/test_egress.py::test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown`（只有确知不花钱的才记 0，remote 回复的费用记为 null）；`tests/security/test_ai_settings_api.py::test_today_s_spend_is_unbounded_while_a_run_sent_with_no_ceiling_costs_an_unknown_amount`（当日已花标为无上限）；`tests/security/test_egress_budget.py::test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and_is_marked` 只证明预留：价格未知又没有预算时预留为 0，并标 `ceiling_unknown`；界面预算一行里费用未知与无上限的说明 |
 | 提供替身模型；依赖本任务的任务在普通开发测试里都走它，不发出真实模型请求、不产生费用（T053 的出口复验除外） | 替身与正式适配器走同一个出口、按固定规则回答：`tests/security/test_egress_settlement.py::test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake`、`test_the_fake_is_reached_only_through_every_decision_the_last_one_included`、`test_the_fake_answers_each_role_by_its_fixed_rules`；`tests/security/test_ai_settings_api.py::test_fake_entries_are_written_only_while_a_fake_is_registered`。调用真实模型的用例只在 `tests/evaluation`（G5），pytest 收集到它们就在第一个用例之前停下，除非条件齐全：`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test`、`test_a_run_that_leaves_part_of_tests_evaluation_out_stops`。T053 的出口复验用正式适配器连本机的记录端点，`tests/security/test_outbound.py` 的记录端点就是这种用法。边界见“已知边界与后续” |
-| 真实模型评测（G5）仍需人签名的计费授权 | `validation/test_approvals.py::test_live_gate_needs_the_verified_billing_approval_on_main`：门禁执行器启动 G5 之前，核验 origin 上 main 的签名授权；有效时 PASS；撤回之后误合入的未签名回退记为 NOT_RUN，命令没有执行。`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test`：绕过执行器直接用 pytest 跑，同样在第一个用例之前停下。`test_an_approval_not_signed_does_not_count`：未签名的授权不算 |
+| 真实模型评测（G5）仍需人签名的计费授权 | `validation/test_approvals.py::test_live_gate_needs_the_verified_billing_approval_on_main`：门禁执行器启动 G5 之前，核验 origin 上 main 的签名授权；有效时 PASS；撤回之后误合入的未签名回退记为 NOT_RUN，命令没有执行。绕过执行器、直接用 pytest 跑 `tests/evaluation` 的入口分步验证：`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test` 让缺开关、缺地址、带 `--showlocals` 的运行在第一个用例之前停下；`refusal` 的用例在其他条件齐全、授权判定为否时给出 `extra_billable_test_api_calls`，并且最后才问授权（`test_the_approval_is_asked_last`）；`test_an_approval_not_signed_does_not_count` 与 `test_the_approval_is_decided_as_the_gate_runner_decides_it` 验证授权判定本身（未签名的不算，与执行器同样判定）。没有一个用例在其他条件齐全、只缺签名授权时直接跑一次 pytest，边界见“已知边界与后续” |
 | 测试连接走真实的任务队列，用替身完成探测，从返回的 status_url 查到完成状态 | `tests/security/test_ai_probe_api.py::test_a_confirmed_probe_is_queued_and_its_status_url_shows_it`、`test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`；`tests/e2e/models.spec.ts` “confirmed, the amount shown is sent; its job is followed to its end, said, and shown on the entry” |
 | 可能计费的探测要用户看到并确认本次的 max_cost，提交的上限与界面一致，取消时没有探测任务入队 | `tests/e2e/models.spec.ts` “testing a cloud model shows what it may spend; cancelled, nothing is sent” 与上一条；`frontend/apps/web/src/models.test.tsx` “a cloud model is tested once confirmed: … 0.01 is what it may spend”、“cancelled, nothing is sent” |
 | max_cost 跨重试有效：单次授权不够时不调用；首次结果未知、剩余额度又不够时不再调用（用记录调用次数的替身验收） | `tests/security/test_probe_worker.py::test_an_attempt_that_does_not_fit_fails_the_job_uncalled`、`test_a_first_result_not_known_with_too_little_left_is_not_called_again`；`tests/security/test_ai_probe_api.py::test_max_cost_covers_one_attempt_when_it_equals_the_ceiling` |
@@ -268,6 +269,7 @@ T029 的 PR 都经 merge-pr 合并进 main：每个 PR 先合并当时的 main�
 
 ## 已知边界与后续
 
+- 直接用 pytest 跑 `tests/evaluation` 时，只缺签名授权的那一种情况没有端到端的用例：入口的各段（停下的时机、`refusal` 在授权为否时拒绝、授权判定本身）分别有用例，串起来的那一次没有，因为它要从 origin 取 main 做签名核验。按 G5 的正常方式经执行器运行时，`validation/test_approvals.py` 有端到端的用例（T029 收尾审核 R2-03）。
 - 普通开发测试走替身，靠的是：替身可用，真实模型的用例只在 `tests/evaluation`，并且没有授权时在第一个用例之前停下。测试会话里没有拦截外网的全局开关：下游任务的用例如果给 remote 条目写了真实地址又不注册替身，出口会照常连出去。这一点靠审核把住（T029 收尾审核 R1-03）。
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
 - 第 2 片起，remote 调用按费用上限预留，按每日预算拦截（审核记录 `review-2.md`）；价格未知、又没有预算的照旧记 `ceiling_unknown`，预留为 0。
