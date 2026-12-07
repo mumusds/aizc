@@ -12,10 +12,13 @@ it takes the entry in the call's slot:
 
 There is no entry to call (`Route.entry_id` None, `reason` says why) when the slot is empty, or when the egress would
 refuse the entry for these values (`policy.refusal`: the workspace's generation switched off, the entry switched off,
-the content's policy, a secret for embedding). A generation routed to a connector entry (`Route.location` connector)
-is not sent by the egress: the connector fetches its requests (docs/34). Until the connector protocol (T052) carries
-them, a job so routed waits (`blocked`, `waiting_connector`), whether the connector is online or not; it is never
-sent elsewhere (D16).
+the content's policy, a secret for embedding). A call whose resources are not all the workspace's, or one of them in the
+trash (`policy.READ_CALLABLE`), raises policy.ResourceNotFound. A generation routed to a connector entry
+(`Route.location` connector) is not sent by the egress: the connector fetches its requests (docs/34). Until the
+connector protocol (T052) carries them, a job so routed waits (`blocked`, `waiting_connector`), whether the connector is
+online or not; it is never sent elsewhere (D16). An entry whose connector was revoked is none (`connector_revoked`,
+T053 R5-02): a revoked connector's token no longer authenticates (docs/34 section 4), so it would fetch nothing, ever;
+as with no connector configured (docs/34 section 5), that content is not generated.
 
 A route is read before the call; the egress decides again on what it locks. For a generation call carrying content that
 includes its slot (`egress._verdict`): the slot is taken again on the values locked, so after a slot is cleared or
@@ -44,10 +47,13 @@ READ_SETTINGS = f"""
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            (SELECT value FROM instance_settings WHERE key = 'allow_remote_providers') AS allow_remote,
            (SELECT COALESCE(json_agg(json_build_array(r.id, r.type, r.ai_policy, r.preferences)), '[]')
-            FROM ({policy.READ_POLICIES}) r) AS resources,
+            FROM ({policy.READ_CALLABLE}) r) AS resources,
            -- the slots' entries, in the same statement: a route never pairs a slot with an entry as it was at
            -- another moment (T053 R1-03)
-           (SELECT json_object_agg(e.id, json_build_array(e.location, e.role, e.enabled)) FROM provider_configs e
+           -- and a connector entry's connector state (T053 R5-02)
+           (SELECT json_object_agg(e.id, json_build_array(e.location, e.role, e.enabled, c.state))
+            FROM provider_configs e
+            LEFT JOIN model_connectors c ON c.workspace_id = e.workspace_id AND c.id = e.connector_id
             WHERE e.workspace_id = w.id AND e.id IN (s.routing_generation_public, s.routing_generation_private,
                                                      s.routing_embedding, s.routing_rerank)) AS entries
     FROM workspaces w LEFT JOIN ai_settings s ON s.workspace_id = w.id
@@ -58,7 +64,7 @@ READ_SETTINGS = f"""
 class Route:
     entry_id: UUID | None  # the entry to call; None when there is none
     location: str | None  # where the entry is: host, remote or connector
-    reason: str | None  # why there is no entry: no_model (the slot is empty), or the egress's refusal code
+    reason: str | None  # why there is none: no_model (the slot is empty), connector_revoked, or the egress's refusal
 
 
 def _none(reason: str) -> Route:
@@ -84,7 +90,7 @@ def route(conn: Connection, ws: UUID, role: Role, resource_ids: Sequence[UUID]) 
         entry_id = getattr(settings, f"routing_{role}")
     if entry_id is None:
         return _none("no_model")
-    location, entry_role, enabled = (settings.entries or {})[str(entry_id)]  # a slot's entry exists (foreign key)
+    location, entry_role, enabled, connector = (settings.entries or {})[str(entry_id)]  # it exists (foreign key)
     refusal = policy.refusal(
         contents, location=location, role=entry_role, remote_content_policy=settings.remote_content_policy,
         remote_providers_allowed=allow_remote, workspace_enabled=settings.enabled, entry_enabled=enabled,
@@ -93,4 +99,6 @@ def route(conn: Connection, ws: UUID, role: Role, resource_ids: Sequence[UUID]) 
         return _none(refusal)
     if entry_role != role:  # written around the API: setAISettings puts only an entry of the slot's role in it
         return _none("role_mismatch")
+    if location == "connector" and connector != "active":
+        return _none("connector_revoked")
     return Route(entry_id, location, None)

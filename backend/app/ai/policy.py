@@ -39,6 +39,14 @@ READ_POLICIES = """
             WHERE m.workspace_id = :ws) AS preferences
     FROM resources r WHERE r.workspace_id = :ws AND r.id = ANY(:ids)"""
 
+# A model call carries no content of a resource in the trash: docs/03 J11,
+# "移至回收站后搜索、相关推荐和问答均不可返回资源"; docs/06 section 7, "删除立即从检索/推荐排除". Routing and the
+# egress read a call's resources with READ_CALLABLE, so a resource in the trash is not found there (`ResourceNotFound`,
+# `resource_not_found`) and its content goes nowhere; saving its link again brings it back. READ_POLICIES alone still
+# finds it (a save merging into it reads its policy).
+LIVE = "r.deleted_at IS NULL AND r.library_state <> 'deleted'"
+READ_CALLABLE = f"{READ_POLICIES} AND {LIVE}"
+
 Policy = Literal["remote_allowed", "local_only", "disabled"]
 STRICTNESS: Mapping[str, int] = {"remote_allowed": 0, "local_only": 1, "disabled": 2}
 # contracts/enums.json default_ai_policy_by_type; tests/contract compares the two.
