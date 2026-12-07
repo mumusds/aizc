@@ -373,15 +373,18 @@ def test_content_in_the_trash_or_gone_is_not_sent(
     assert outcomes(live_db, account) == expected
 
 
-@pytest.mark.parametrize("lost", ["cancelled", "taken over"])
+@pytest.mark.parametrize(
+    ("lost", "when"), [("cancelled", "looked_up"), ("taken over", "looked_up"), ("cancelled", "routed")]
+)
 def test_an_attempt_that_lost_its_job_sends_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, lost: str,
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, lost: str, when: str,
 ) -> None:  # fmt: skip
     """R1-04: while the remote model's name is looked up for a public article's job, the job is cancelled, or its lease
     is taken over by another worker. The egress's last decision finds the lease no longer the attempt's: nothing is
-    written (`lease_lost`), and the handler leaves the job to whoever holds it now. Another article's job reached the
-    remote model first (positive control)."""
+    written (`lease_lost`), and the handler leaves the job to whoever holds it now. Cancelled right after the job was
+    routed, the egress's first decision finds it so: nothing is written and no run recorded. Another article's job
+    reached the remote model first (positive control)."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -408,11 +411,26 @@ def test_an_attempt_that_lost_its_job_sends_nothing(
                     (queued,),
                 )
 
-    during.append(lose)
-    work(engine, config)
+    def lose_after_the_route(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "routing_generation_public" in statement and "FOR SHARE" not in statement and not lost_once:
+            lost_once.append(True)
+            lose()
+
+    lost_once: list[bool] = []
+    if when == "looked_up":
+        during.append(lose)
+    else:
+        event.listen(engine, "after_cursor_execute", lose_after_the_route)
+    try:
+        work(engine, config)
+    finally:
+        if when == "routed":
+            event.remove(engine, "after_cursor_execute", lose_after_the_route)
     assert received(remote) == [sent(control_mark)]
     assert job(live_db, queued) == (("cancelled", None) if lost == "cancelled" else ("running", None))
-    assert outcomes(live_db, account) == [("succeeded", None), ("failed", "lease_lost")]
+    recorded = [("failed", "lease_lost")] if when == "looked_up" else []  # refused at the first decision: no run
+    assert outcomes(live_db, account) == [("succeeded", None), *recorded]
+    assert lost_once == ([True] if when == "routed" else [])
 
 
 @pytest.mark.parametrize(("when", "reason"), [("routed", "not_a_direct_target"), ("looked_up", "entry_changed")])
