@@ -4823,6 +4823,406 @@ test("changed (409) a day before and a new day's reading taking over fails witho
   await act(async () => first(json(200, settings([]))));
 });
 
+// 5d-2a: a queued test's job is followed (ADR-042 point 5).
+const JOB = `GET ${RECEIPT.status_url}`;
+const job = (state: string, error_code: string | null = null, status = 200, id: string = RECEIPT.job_id) =>
+  json(status, {
+    id,
+    state,
+    stage: 'ai_probe',
+    attempt: 1,
+    max_attempts: 3,
+    error_code,
+    updated_at: '2026-12-06T00:00:00Z',
+  });
+const tick = async (ms: number) => {
+  await act(async () => mock.timers.tick(ms));
+  await flush();
+};
+const testing = (name: string) => zh['settings.models.probe.testing'].replace('{name}', name);
+const said = (key: keyof typeof zh, name: string) => zh[key].replace('{name}', name);
+
+test('a queued test is read each second for ten seconds, then every five, until it ends; said, then read again', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const running = Array.from({ length: 11 }, () => () => job('running'));
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(202, RECEIPT),
+    ...running,
+    () => job('succeeded'),
+    () => json(200, settings([entry({ name: '云', healthy: true, last_checked_at: '2026-12-06T00:00:20Z' })])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  assert.deepEqual(notices(), [testing('云')]);
+  const jobs = () => asked.filter((each) => each === JOB).length;
+  await tick(999);
+  assert.equal(jobs(), 0, 'nothing before a second');
+  for (let second = 1; second <= 10; second += 1) {
+    await tick(second === 1 ? 1 : 1000);
+    assert.equal(jobs(), second, `read at ${second} s`);
+  }
+  await tick(4999);
+  assert.equal(jobs(), 10, 'then every five seconds');
+  await tick(1);
+  assert.equal(jobs(), 11);
+  await tick(5000);
+  assert.equal(jobs(), 12);
+  assert.deepEqual(asked.slice(-2), [JOB, GET], 'ended: the settings are read again');
+  assert.deepEqual(notices(), [said('settings.models.probe.ok', '云')], 'said as it ended (the first went after 6 s)');
+  assert.equal(document.querySelectorAll('.toast--danger').length, 0);
+  await tick(60_000);
+  assert.equal(jobs(), 12, 'not read once ended');
+});
+
+for (const [state, code, key] of [
+  ['failed', 'max_cost_exhausted', 'settings.models.probe.max_cost_exhausted'],
+  ['failed', 'budget_exhausted', 'settings.models.probe.budget_exhausted'],
+  ['failed', 'spend_unknown', 'settings.models.probe.spend_unknown'],
+  ['failed', 'provider_changed', 'settings.models.probe.provider_changed'],
+  ['failed', 'workspace_ai_disabled', 'settings.models.probe.blocked'],
+  ['failed', 'entry_disabled', 'settings.models.probe.blocked'],
+  ['failed', 'instance_remote_disabled', 'settings.models.probe.blocked'],
+  ['failed', 'workspace_remote_disabled', 'settings.models.probe.blocked'],
+  ['failed', 'host_model_not_configured', 'settings.models.probe.blocked'],
+  ['failed', 'provider_http_4xx', 'settings.models.probe.down'],
+  ['failed', 'toString', 'settings.models.probe.down'],
+  ['failed', null, 'settings.models.probe.down'],
+  ['cancelled', null, null],
+] as const) {
+  test(`a test whose job ended ${state} with ${code}: ${key ?? 'nothing'} is said, and the settings are read again`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, RECEIPT),
+      () => job(state, code),
+      () => json(200, settings([entry({ name: '云' })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, JOB, GET]);
+    assert.deepEqual(notices(), key === null ? [testing('云')] : [testing('云'), said(key, '云')]);
+    assert.equal(
+      document.querySelectorAll('.toast--danger').length,
+      key === null ? 0 : 1,
+      'a failure is said as one (the prototype’s danger)',
+    );
+  });
+}
+
+test('a model the instance runs is followed too; its success is not said as a failure', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const asked = server(
+    () => json(200, settings([entry({ name: '本机', location: 'host' })])),
+    () => json(202, RECEIPT),
+    () => job('queued'),
+    () => job('succeeded'),
+    () => json(200, settings([entry({ name: '本机', location: 'host', healthy: true })])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await tick(1000);
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, JOB, JOB, GET]);
+  assert.deepEqual(notices(), [testing('本机'), said('settings.models.probe.ok', '本机')]);
+  assert.equal(document.querySelectorAll('.toast--danger').length, 0);
+});
+
+for (const [what, answer] of [
+  ['no answer', offline],
+  ['a 503', () => failure(503, 'unavailable')],
+  ['a 429', () => failure(429, 'rate_limited')],
+  ['a body that is not a job', () => json(200, { state: 'succeeded' })],
+  ['a state outside the contract', () => job('finished')],
+  ['a yes outside the contract (203)', () => job('succeeded', null, 203)],
+  ['the end of another job', () => job('succeeded', null, 200, '00000000-0000-4000-8000-0000000000ef')],
+  ['an end that names no job', () => json(200, { state: 'succeeded', error_code: null })],
+  ['an end without its error_code', () => json(200, { id: RECEIPT.job_id, state: 'succeeded' })],
+  ['an end whose error_code is a number', () => json(200, { id: RECEIPT.job_id, state: 'failed', error_code: 7 })],
+] as const) {
+  test(`a job read answered with ${what} is read again at the next turn`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, RECEIPT),
+      answer,
+      () => job('failed', 'budget_exhausted'),
+      () => json(200, settings([entry({ name: '云' })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, JOB]);
+    assert.deepEqual(notices(), [testing('云')]);
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, JOB, JOB, GET]);
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.budget_exhausted', '云')]);
+  });
+}
+
+test('a job read with no whole answer in 30 seconds is given up, and read again', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const reads: (RequestInit | undefined)[] = [];
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(202, RECEIPT),
+    (init) => {
+      reads.push(init);
+      return noAnswer(init);
+    },
+    () => job('succeeded'),
+    () => json(200, settings([entry({ name: '云' })])),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await tick(1000);
+  await tick(29_999);
+  assert.equal(reads[0]?.signal?.aborted, false);
+  await tick(1);
+  assert.equal(reads[0]?.signal?.aborted, true, 'given up at 30 s');
+  assert.deepEqual(notices(), [], 'nothing said of a read given up');
+  await tick(5000); // forty-one seconds after it was queued: every five now
+  assert.deepEqual(asked, [GET, TEST, JOB, JOB, GET]);
+  assert.deepEqual(notices(), [said('settings.models.probe.ok', '云')]);
+});
+
+for (const status of [403, 404, 422]) {
+  // The browser's session may be another account's now (signed in from another tab): the settings would be its.
+  test(`a job that cannot be read (${status}) is no longer read: nothing is said, nor are the settings read`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, RECEIPT),
+      () => failure(status, 'nope'),
+      () => json(200, settings([entry({ name: '云' })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, JOB]);
+    assert.deepEqual(notices(), [testing('云')]);
+    assert.equal(rows(container)[0]?.[0], '云', 'the settings shown stay');
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST, JOB], 'nothing more read');
+  });
+}
+
+test('a session gone while a test is followed shows the sign-in page; nothing more is read or said', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(202, RECEIPT),
+    () => failure(401, 'not_authenticated'),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await tick(1000);
+  assert.equal(dom.window.location.pathname, '/login');
+  assert.equal(container.querySelector('[role="alert"]')?.textContent, zh['auth.session_ended']);
+  assert.deepEqual(notices(), [], 'nothing said of the test (the sign-in page says the session ended)');
+  await tick(60_000);
+  assert.deepEqual(asked, [GET, TEST, JOB]);
+});
+
+for (const state of ['running', 'succeeded']) {
+  test(`a page left stops following a test (read ${state} as it is left): nothing more is read or said, even back`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let reading: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, RECEIPT),
+      () => new Promise<Response>((resolve) => (reading = resolve)), // read as the page is left
+      () => json(200, settings([entry({ name: '云', healthy: true })])), // read when the page is back
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
+    );
+    await act(async () => reading(job(state)));
+    await tick(1000);
+    assert.deepEqual(notices(), [], 'what came as the page was left is not said (leaving cleared the others)');
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST, JOB], 'nor is the job read again');
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    await flush();
+    assert.deepEqual(notices(), []);
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST, JOB, GET], 'back: the settings are read, the job is not');
+    assert.equal(rows(container)[0]?.[0], '云');
+  });
+}
+
+test('a test dialog cancelled while its answer is awaited is not followed when the 202 comes', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await click(cancelButton());
+  await act(async () => answer(json(202, RECEIPT)));
+  await tick(60_000);
+  assert.deepEqual(asked, [GET, TEST]);
+  assert.deepEqual(notices(), []);
+});
+
+test('a section closed stops following a test: nothing more is read or said', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const asked = server(
+    () => json(200, settings([entry({ name: '云' })])),
+    () => json(202, RECEIPT),
+    () => job('running'),
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(confirmButton());
+  await tick(1000);
+  const later: string[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    later.push(`${init?.method} ${url}`);
+    return json(200, { items: [] }); // the tokens section's own readings
+  }) as typeof fetch;
+  await act(async () => (container.querySelectorAll('.subnav a')[2] as HTMLElement).click());
+  assert.equal(dom.window.location.pathname, '/settings/tokens');
+  await tick(1000);
+  assert.deepEqual(notices(), [testing('云')]);
+  await tick(60_000);
+  assert.deepEqual(asked, [GET, TEST, JOB]);
+  assert.ok(!later.includes(JOB), 'not read once the section closed');
+});
+
+for (const [what, receipt] of [
+  ['names no job', { job_id: RECEIPT.job_id }],
+  ['names another place', { ...RECEIPT, status_url: `https://elsewhere.example${RECEIPT.status_url}` }],
+  ['names no job of this API', { ...RECEIPT, status_url: '/api/v1/ingestions/00000000-0000-4000-8000-0000000000ab' }],
+  ['writes the path in other case', { ...RECEIPT, status_url: RECEIPT.status_url.toUpperCase() }],
+  ['writes the jobs in other case', { ...RECEIPT, status_url: RECEIPT.status_url.replace('jobs', 'JOBS') }],
+] as const) {
+  test(`a receipt that ${what} is not followed: the status shows the outcome when the settings are read`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, receipt),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    assert.deepEqual(notices(), [testing('云')]);
+    await tick(60_000);
+    assert.deepEqual(asked, [GET, TEST]);
+  });
+}
+
+test('two tests followed at once are each said; the second to end waits for the reading on its way, then reads', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const other = {
+    job_id: '00000000-0000-4000-8000-0000000000cd',
+    status_url: '/api/v1/jobs/00000000-0000-4000-8000-0000000000cd',
+  };
+  const one = entry({ name: '本一', location: 'host' });
+  const two = entry({ name: '本二', location: 'host', model_name: 'm2' });
+  let second: (response: Response) => void = () => {};
+  let reading: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([one, two])),
+    () => json(202, RECEIPT),
+    () => json(202, other),
+    () => job('succeeded'),
+    () => new Promise<Response>((resolve) => (second = resolve)), // the second job's end, held
+    () => new Promise<Response>((resolve) => (reading = resolve)), // the reading for the first, held
+    () =>
+      json(
+        200,
+        settings([
+          { ...one, healthy: true },
+          { ...two, healthy: false },
+        ]),
+      ), // the reading for the second
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(testButton(container, 1));
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, TEST, JOB, `GET ${other.status_url}`, GET]);
+  await act(async () => second(job('failed', 'provider_http_4xx', 200, other.job_id)));
+  await flush();
+  assert.deepEqual(asked.length, 6, 'a reading is on its way: the second waits for it, sending nothing');
+  assert.deepEqual(notices(), [
+    testing('本一'),
+    testing('本二'),
+    said('settings.models.probe.ok', '本一'),
+    said('settings.models.probe.down', '本二'),
+  ]);
+  // Sent before the second job ended, that reading may not show its end: the settings are read once more after it.
+  await act(async () => reading(json(200, settings([{ ...one, healthy: true }, two]))));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, TEST, JOB, `GET ${other.status_url}`, GET, GET]);
+  assert.deepEqual(
+    rows(container).map((row) => row[4]),
+    [zh['settings.models.ok'], zh['settings.models.down']],
+  );
+});
+
+test('a test that ends while a save is on its way reads the settings once that save has ended', async () => {
+  mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const host = entry({ name: '本机', location: 'host' });
+  let saving: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([host])),
+    () => json(202, RECEIPT),
+    () => new Promise<Response>((resolve) => (saving = resolve)), // the save, held
+    () => job('succeeded'),
+    () => json(200, settings([{ ...host, name: '本机新', enabled: false, healthy: true }])), // once the save has ended
+  );
+  const container = await open();
+  await click(testButton(container, 0));
+  await click(switches(container)[0]);
+  await tick(1000);
+  assert.deepEqual(asked, [GET, TEST, PUT, JOB], 'the save on its way: nothing read yet');
+  assert.deepEqual(notices().at(-1), said('settings.models.probe.ok', '本机'));
+  await act(async () => saving(json(200, settings([{ ...host, enabled: false }]))));
+  await flush();
+  assert.deepEqual(asked, [GET, TEST, PUT, JOB, GET]);
+  assert.equal(rows(container)[0]?.[0], '本机新', 'what was read is shown');
+});
+
+for (const [letters, id] of [
+  ['small letters, as the database writes it', RECEIPT.job_id],
+  ['capitals', RECEIPT.job_id.toUpperCase()],
+] as const) {
+  test(`a receipt naming its job's UUID in capitals is followed: its end read in ${letters} is that job's`, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const upper = `/api/v1/jobs/${RECEIPT.job_id.toUpperCase()}`;
+    const asked = server(
+      () => json(200, settings([entry({ name: '云' })])),
+      () => json(202, { ...RECEIPT, status_url: upper }),
+      () => job('succeeded', null, 200, id),
+      () => json(200, settings([entry({ name: '云' })])),
+    );
+    const container = await open();
+    await click(testButton(container, 0));
+    await click(confirmButton());
+    await tick(1000);
+    assert.deepEqual(asked, [GET, TEST, `GET ${upper}`, GET]);
+    assert.deepEqual(notices(), [testing('云'), said('settings.models.probe.ok', '云')]);
+  });
+}
+
 test("changed (409), its reading taken over by a new day's that is then dropped as the clock is set back: read again for the dialog", async () => {
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
   let first: (response: Response) => void = () => {};
