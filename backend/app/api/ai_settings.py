@@ -55,6 +55,13 @@ newly naming a fake entry. A stored fake entry sent back with the same name and 
 host entry above is, so it never stops a save, and a slot that already named it may stay (the egress refuses its
 calls, fake_unavailable).
 
+getAISettings shows the settings' revision, which every save moves on (ADR-042). A request may name it in If-Match
+(docs/07, as precondition reads it); under the settings row's lock, a revision that is no longer the stored one is 412
+precondition_failed and changes nothing, so a page that read the settings before another save cannot overwrite that
+save unseen. Only a request with a non-empty key on an instance without a secret_key meets something first: the key's
+own 422s and the 503 above, which no stored state can change. Every other 422, the key's own included when the instance
+has a secret_key, and every 409 come after it. A request without If-Match is checked against nothing, as before.
+
 A remote entry may hold an API key (ADR-036 points 1 and 2), sealed with the instance's secret_key (app.ai.keys) for
 the entry's workspace, id, location, adapter and address. api_key absent or null keeps the stored key, unless the
 location, adapter or address changes without a new key: then the stored key is dropped, as a key goes only to the
@@ -76,7 +83,7 @@ response says only api_key_configured.
 import json
 import math
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -88,12 +95,13 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import IntegrityError
 
+from app import precondition
 from app.ai import fingerprint, keys, probe
 from app.ai.fake import PROVIDER_TYPE as FAKE
 from app.ai.fake import address_taken
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
-from app.config import shown_url
+from app.config import HostModel, shown_url
 from app.errors import ApiError
 
 router = APIRouter()
@@ -123,6 +131,12 @@ WRITTEN = ("name", *IDENTITY, "enabled")
 WHERE_KEY_GOES = ("location", "provider_type", "base_url")  # a key is sealed for these (ADR-036 point 1)
 PRICES = ("input_price", "output_price")  # ADR-036: written, not the model's identity
 HostKey = tuple[str, str, str, str]  # base_url, provider_type, role, model_name
+# ADR-042: the settings' revision, the settings row's updated_at in microseconds since the Unix epoch. Every save moves
+# updated_at on (set_ai_settings), so a revision names one saved state of the workspace's settings; a workspace that
+# never saved reads the defaults, revision 1, which no saved state has. The API gives it as a decimal string: past 2**53
+# a JSON number would not come back from a browser as it was sent.
+REVISION = "CAST(EXTRACT(EPOCH FROM {row}.updated_at) * 1000000 AS bigint)"
+UNSAVED = 1
 
 # ADR-036 point 6: an entry's last probe, as the write-back writes one (probe.WRITTEN_RESULT), else none: whether it
 # was healthy, its version, and when it was checked, in UTC, if a Python datetime holds that (R1-01: one written in
@@ -138,7 +152,8 @@ PROBED = f"""CASE WHEN {probe.WRITTEN_RESULT} THEN
 
 # One statement, so the settings and the entries come from one snapshot even under READ COMMITTED.
 READ_SETTINGS = f"""
-    SELECT s.workspace_id IS NOT NULL AS stored, s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
+    SELECT s.workspace_id IS NOT NULL AS stored, {REVISION.format(row="s")} AS revision,
+           s.enabled, s.remote_content_policy, s.daily_budget, s.output_locale,
            s.routing_generation_public, s.routing_generation_private, s.routing_embedding, s.routing_rerank,
            COALESCE((SELECT json_agg(to_json(p) ORDER BY p.created_at, p.id)
                      FROM (SELECT created_at, id, name, location, role, provider_type,
@@ -161,7 +176,12 @@ READ_SETTINGS = f"""
             WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next) AS daily_spent,
            EXISTS (SELECT 1 FROM ai_runs r
                    WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
-                     AND r.actual_cost IS NULL) AS daily_spent_unknown
+                     AND r.actual_cost IS NULL) AS daily_spent_unknown,
+           -- ADR-042: a run sent with no ceiling whose cost is still unknown, which stops a budget (egress.TODAY)
+           EXISTS (SELECT 1 FROM ai_runs r
+                   WHERE r.workspace_id = w.id AND r.created_at >= day.start AND r.created_at < day.next
+                     AND r.result -> 'ceiling_unknown' = 'true'::jsonb AND r.actual_cost IS NULL)
+               AS daily_spent_unbounded
     FROM (SELECT CAST(:ws AS uuid) AS id) w
     -- the day of this statement, not of the transaction: a save that waited past midnight reads the new day (R3-07)
     CROSS JOIN (SELECT date_trunc('day', statement_timestamp(), 'UTC') AS start,
@@ -206,24 +226,29 @@ def _probed(entry: Mapping[str, Any], version: str) -> tuple[bool | None, dateti
     return found["healthy"], datetime.fromisoformat(found["checked_at"]).replace(tzinfo=UTC)
 
 
-def read_settings(conn: Connection, ws: UUID) -> schemas.AISettings:
+def read_settings(conn: Connection, ws: UUID, hosts: Iterable[HostModel]) -> schemas.AISettings:
     row = conn.execute(text(READ_SETTINGS), {"ws": ws, "most_shown": MOST_SHOWN}).one()
     s = row._mapping if row.stored else DEFAULTS
+    hosts = tuple(hosts)
+    offered: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in hosts}
     return schemas.AISettings(
+        revision=str(row.revision if row.stored else UNSAVED),
         enabled=s["enabled"],
         remote_content_policy=s["remote_content_policy"],
         daily_budget=None if s["daily_budget"] is None else float(s["daily_budget"]),
         embedding_dimension=1024,
         output_locale=s["output_locale"],
         routing=schemas.Routing(**{slot: s[f"routing_{slot}"] for slot in SLOTS}),
-        providers=[_provider(e) for e in row.providers],
+        providers=[_provider(e, offered) for e in row.providers],
         daily_spent=_spent_shown(row.daily_spent),
         daily_spent_unknown=row.daily_spent_unknown,
+        daily_spent_unbounded=row.daily_spent_unbounded,
+        host_models=[schemas.HostModelShown(**h.model_dump()) for h in hosts],
     )
 
 
-def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
-    """An entry as getAISettings shows it."""
+def _provider(entry: Mapping[str, Any], offered: set[HostKey]) -> schemas.AIProvider:
+    """An entry as getAISettings shows it; a host entry whose model the instance no longer offers is retired."""
     version = fingerprint.version(entry)
     healthy, checked = _probed(entry, version)
     return schemas.AIProvider(
@@ -232,6 +257,9 @@ def _provider(entry: Mapping[str, Any]) -> schemas.AIProvider:
         version=version,
         healthy=healthy,
         last_checked_at=checked,
+        # ADR-042: judged on the stored address, which the shown one may not be (shown_url)
+        retired=entry["location"] == "host"
+        and (entry["stored_base_url"], entry["provider_type"], entry["role"], entry["model_name"]) not in offered,
     )
 
 
@@ -593,13 +621,14 @@ def _remove_entries(conn: Connection, ws: UUID, ids: list[UUID]) -> None:
 def get_ai_settings(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(GET_AI_SETTINGS), scope="function")],
 ) -> schemas.AISettings:
-    return read_settings(ctx.conn, ctx.principal.workspace_id)
+    return read_settings(ctx.conn, ctx.principal.workspace_id, ctx.config.host_models)
 
 
 @router.put(PATH, operation_id="setAISettings")
 def set_ai_settings(
     body: schemas.AISettingsWrite,
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(SET_AI_SETTINGS), scope="function")],
+    if_match: Annotated[str | None, Depends(precondition.optional_if_match)],
 ) -> schemas.AISettings:
     conn, ws = ctx.conn, ctx.principal.workspace_id
     master = ctx.config.master_key
@@ -614,15 +643,22 @@ def set_ai_settings(
             raise ApiError("invalid_request", "AI 设置不符合要求。", details={"fields": early})
         raise ApiError("encryption_unavailable")
     # Creating the row first gives concurrent writers of this workspace one row to queue on.
-    conn.execute(text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING"), {"ws": ws})
+    created = conn.execute(
+        text("INSERT INTO ai_settings(workspace_id) VALUES (:ws) ON CONFLICT DO NOTHING RETURNING true"), {"ws": ws}
+    ).one_or_none()
     row = conn.execute(
         text(
-            """SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank
-               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""
+            f"""SELECT routing_generation_public, routing_generation_private, routing_embedding, routing_rerank,
+                      {REVISION.format(row="ai_settings")} AS revision
+               FROM ai_settings WHERE workspace_id = :ws FOR UPDATE"""  # noqa: S608  # REVISION is constant SQL
         ),
         {"ws": ws},
     ).one()
-    before = dict(row._mapping)
+    # ADR-042: a request naming another revision than the one now stored meets 412 before any rule judged on the
+    # stored settings, under the row's lock; a row this request created holds the defaults, which it read as UNSAVED.
+    if if_match is not None:
+        precondition.require(if_match, UNSAVED if created is not None else row.revision)
+    before = {k: v for k, v in row._mapping.items() if k != "revision"}
     stored = _stored_entries(conn, ws)
     items = _as_stored(body.providers, stored, master)
     hosts: set[HostKey] = {(m.base_url, m.provider_type, m.role, m.model_name) for m in ctx.config.host_models}
@@ -644,7 +680,9 @@ def set_ai_settings(
             """UPDATE ai_settings SET enabled = :enabled, remote_content_policy = :remote_content_policy,
                       daily_budget = :daily_budget, output_locale = :output_locale,
                       routing_generation_public = :generation_public, routing_generation_private = :generation_private,
-                      routing_embedding = :embedding, routing_rerank = :rerank, updated_at = now()
+                      routing_embedding = :embedding, routing_rerank = :rerank,
+                      -- ADR-042: never the same twice, so no later save reads as the revision a client holds
+                      updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
                WHERE workspace_id = :ws"""
         ),
         body.model_dump(include={"enabled", "remote_content_policy", "output_locale"})
@@ -655,4 +693,4 @@ def set_ai_settings(
     removed = list(stored.keys() - saved.keys())
     if removed:  # after the routing update, so the settings row no longer points at them
         _remove_entries(conn, ws, removed)
-    return read_settings(conn, ws)
+    return read_settings(conn, ws, ctx.config.host_models)
