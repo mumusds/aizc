@@ -7,8 +7,10 @@ import {
   type AISettings,
   type Done,
   type HostModel,
+  answerProbe,
   keepOnlyFor,
   keepSave,
+  keptProbe,
   markOutdated,
   outdatedSession,
   pendingSave,
@@ -17,6 +19,7 @@ import {
   refusal,
   refused,
   type Role,
+  sendProbe,
   type Slot,
   type Unsure,
   type Where,
@@ -26,7 +29,7 @@ import {
 import { BudgetDialog } from './BudgetDialog.tsx';
 import { HostDialog, type Remote, RemoteDialog } from './ModelDialogs.tsx';
 import { ProbeDialog } from './ProbeDialog.tsx';
-import { endingSaid, followed, jobOf, newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
+import { endingSaid, factOf, followed, jobOf, newKey, type Outcome, outcomeOf, probeOf, untestable } from './probes.ts';
 import { useNotify } from './notices.tsx';
 import { SessionEnded, type User, useApi, useSession } from './session.tsx';
 import { ago, useNow, waited } from './timing.ts';
@@ -108,9 +111,15 @@ export function Models() {
   const [budgeting, setBudgeting] = useState(false); // the daily budget dialog is open
   // The dialog adding a cloud model or editing one (`entry`), or adding a model the instance runs, if one is open.
   const [form, setForm] = useState<{ kind: 'remote'; entry: Provider | null } | { kind: 'host' } | null>(null);
-  // The cloud model being tested, and why its dialog was opened again (it changed), if it was.
-  // Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it starts over.
-  const [probing, setProbing] = useState<{ entry: Provider; said: MessageKey | null; at: number } | null>(null);
+  // The cloud model being tested: as its dialog shows it, why it was opened again (it changed, or a request of it is
+  // kept), and that request. Each showing of the dialog is numbered (`at`): shown anew for the entry as it is now, it
+  // starts over.
+  const [probing, setProbing] = useState<{
+    entry: Provider;
+    said: MessageKey | null;
+    at: number;
+    kept: { maxCost: number; key: string } | null;
+  } | null>(null);
   const probes = useRef(0); // the number of the last one shown
   // A dialog waiting for the settings to be read again (409): done by the next reading that ends, whichever asked for it.
   const awaited = useRef<((answer: AISettings | null) => void) | null>(null);
@@ -724,14 +733,17 @@ export function Models() {
    * when the settings are read again. A session just taken before this page of the last one is replaced sends nothing:
    * the entry shown is not that session's to test (as for saves).
    */
-  const ask = (
-    entry: Provider,
-    maxCost: number,
-    key: string,
-    again = false,
-    over?: AbortSignal,
-  ): Promise<Outcome | null> => {
+  const ask = (entry: Provider, maxCost: number, key: string, over?: AbortSignal): Promise<Outcome | null> => {
     if (epoch() !== since) return Promise.resolve(null);
+    // Recorded as it is sent, in whose name, and so not known until an answer says (the test of the entry, pressed
+    // again meanwhile, sends it again as it was): a later request of the entry replaces it, and this one's answers then
+    // change nothing. Each answer is recorded whatever became of the page meanwhile (a request given up as the dialog
+    // closed or the page was left may have been queued all the same), and judged with what the request's other
+    // sendings came to by then, as the answers of two sendings may come in any order.
+    const sending = me && sendProbe({ ...me, entry: entry.id, version: entry.version, key, maxCost });
+    // A receipt is recorded only if it came whole: one that did not cannot be followed.
+    const answered = (outcome: Outcome, receipt?: unknown) =>
+      sending ? answerProbe(key, sending, outcome, factOf(outcome), jobOf(receipt) ? receipt : undefined) : null;
     const showing = page.current;
     const gone = () => showing !== page.current || closed() || epoch() !== since || over?.aborted === true;
     return waited(
@@ -746,10 +758,27 @@ export function Models() {
     )
       .then(
         (receipt) => {
-          if (!gone()) follow(entry, receipt);
+          const known = answered('queued', receipt);
+          // Its job is followed, by this receipt or, if it did not come whole, by another sending's that did.
+          const own = jobOf(receipt) !== null || known === null || known === 'maybe' || !('queued' in known);
+          if (!gone()) follow(entry, own ? receipt : known.queued);
           return 'queued' as const;
         },
-        (failure: unknown) => outcomeOf(failure, again),
+        (failure: unknown): Outcome => {
+          const alone = outcomeOf(failure); // what it says of this sending
+          const known = answered(alone);
+          if (known !== null && known !== 'maybe' && 'queued' in known) {
+            // A sending of it was queued (this one, its receipt not come whole, or another), and so was the request:
+            // whatever this answer says, its job is followed.
+            if (!gone()) follow(entry, known.queued);
+            return 'queued';
+          }
+          // It says none of the request's sendings is queued, or no other is known: as it says. (A session it ended
+          // leaves the page: the outcome is not acted on, as `gone`.)
+          if (factOf(alone) === 'never' || known === null) return alone;
+          if (known === 'maybe') return outcomeOf(failure, true); // another may be queued: a refusal says nothing of it
+          return known.never; // an answer that came after it was sent said none will be
+        },
       )
       .then((outcome) => (gone() ? null : outcome));
   };
@@ -800,7 +829,7 @@ export function Models() {
     awaited.current = (answer) => {
       const now = answer?.providers.find((each) => each.id === entry.id);
       if (answer !== null && now?.location === 'remote' && untestable(now, answer.enabled) === null)
-        setProbing({ entry: now, said: 'settings.models.probe.changed', at: ++probes.current });
+        setProbing({ entry: now, said: 'settings.models.probe.changed', at: ++probes.current, kept: null });
       else {
         endProbe();
         notify('settings.models.probe.changed', 'danger');
@@ -825,15 +854,18 @@ export function Models() {
   };
   // A cloud model is tested once its dialog is confirmed; a model the instance runs costs nothing, so it is asked for at
   // once, with nothing to spend (ADR-036 point 6), and pressed again while that is on its way, nothing more is sent.
+  // A test kept, its outcome not known, for the entry as it is (the same version): its dialog opens with its amount
+  // locked, or (a model the instance runs) it is sent again at once; either way with its key (ADR-042 point 5).
   const test = (button: HTMLElement, entry: Provider) => {
+    const kept = me && keptProbe(me.user, me.workspace, entry);
     if (entry.location === 'remote') {
       opener.current = button;
-      setProbing({ entry, said: null, at: ++probes.current });
+      setProbing({ entry, said: kept ? 'settings.models.probe.unknown' : null, at: ++probes.current, kept });
       return;
     }
     if (testing.current.has(entry.id)) return;
     testing.current.add(entry.id);
-    void ask(entry, 0, newKey()).then((outcome) => {
+    void ask(entry, kept?.maxCost ?? 0, kept?.key ?? newKey()).then((outcome) => {
       testing.current.delete(entry.id);
       if (outcome !== null) tested(entry, outcome);
     });
@@ -1084,7 +1116,8 @@ export function Models() {
           entry={probing.entry}
           prices={prices(probing.entry)}
           said={probing.said}
-          ask={(maxCost, key, again, over) => ask(probing.entry, maxCost, key, again, over)}
+          kept={probing.kept}
+          ask={(maxCost, key, over) => ask(probing.entry, maxCost, key, over)}
           onEnd={(outcome) => {
             if (outcome === 'changed') return changed(probing.entry);
             endProbe();
