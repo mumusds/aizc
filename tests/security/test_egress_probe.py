@@ -841,14 +841,15 @@ RUN = """INSERT INTO ai_runs(id, workspace_id, job_id, purpose, input_hash, prom
          VALUES (%(id)s, %(ws)s, %(job)s, 'probe', repeat('0', 64), 'p1', 'm', %(state)s, %(result)s,
                  %(at)s::timestamptz - make_interval(mins => %(age)s))"""
 # The job's runs, in the order they are made: each one's id, how it ended, when it was checked, and how many minutes
-# before the test's time it was made. Two ok runs were made at the same time, the larger id first: the one with the
-# smaller id decided the job (the first by when it was made, then by id).
-SMALLER, LARGER = uuid.UUID(int=1), uuid.UUID(int=2**128 - 1)
+# before the test's time it was made. The ok run made last has the smallest id and was checked first; of the two made
+# at the same earlier time (the larger id first), the one with the smaller id was checked later. That one decided the
+# job: the first by when it was made, then by id; not the first by id alone, nor by when it was checked.
+LAST, DECIDING, LARGER = uuid.UUID(int=1), uuid.UUID(int=2), uuid.UUID(int=2**128 - 1)
 JOB_RUNS = (
-    (uuid.uuid4(), "failed", {"probe_outcome": "none"}, 3),
-    (uuid.uuid4(), "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:02:00Z"}, 1),
+    (uuid.UUID(int=3), "failed", {"probe_outcome": "none"}, 3),
+    (LAST, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 1),
     (LARGER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:01:00Z"}, 2),
-    (SMALLER, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:00:00Z"}, 2),
+    (DECIDING, "succeeded", {"probe_outcome": "ok", "checked_at": "2026-12-01T00:02:00Z"}, 2),
 )
 # A workspace's long history, all of it older than the probe's job: 1,000 runs of no job, and 100 other probe jobs of
 # 10 runs each, every one of them decided ok.
@@ -938,7 +939,7 @@ def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(own_db: LiveDatabas
             with engine.begin() as conn:
                 conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(ws)})
                 decided = conn.execute(text(probe.DECIDED), {"ws": ws, "job": job, "outcome": "ok"}).one()
-            assert (decided.id, decided.checked_at) == (SMALLER, "2026-12-01T00:00:00Z")
+            assert (decided.id, decided.checked_at) == (DECIDING, "2026-12-01T00:02:00Z")
     finally:
         engine.dispose()
     assert found == {key: None for key in found}
