@@ -317,6 +317,28 @@
 .table__end {
   text-align: end;
 }
+/* The prototype's 2px gap is not a token: the nearest step (as .setrow small). */
+.table td small {
+  display: block;
+  margin-top: var(--s-1);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+/* A note above a table (w18-settings): what holds the section back, or why a control is off. */
+.note {
+  margin: 0;
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--info);
+  border-radius: var(--r-control);
+  background: var(--bg-raised);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere; /* a model's name may be one long word: it breaks rather than widen the page */
+}
+.note--warn {
+  border-inline-start-color: var(--warn);
+}
 .muted {
   color: var(--text-2);
 }

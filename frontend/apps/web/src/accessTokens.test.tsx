@@ -958,10 +958,11 @@ test('the settings sections are reached from each other by their addresses', asy
     links.map((link) => [link.textContent, link.getAttribute('href')]),
     [
       [zh['settings.section.prefs'], '/settings'],
+      [zh['settings.section.models'], '/settings/models'],
       [zh['settings.section.tokens'], '/settings/tokens'],
     ],
   );
-  await click(links[1]);
+  await click(links[2]);
   assert.equal(dom.window.location.pathname, '/settings/tokens');
   assert.equal(container.querySelector('.subnav [aria-current="page"]')?.textContent, zh['settings.section.tokens']);
   assert.equal(rows(0).length, 3);

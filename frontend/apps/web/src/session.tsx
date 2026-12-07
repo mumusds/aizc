@@ -249,6 +249,12 @@ export interface CallOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   status?: number; // the one success status the operation answers (api's `expect`)
+  /**
+   * True once the caller no longer wants this request's answer (a later one has taken over): its 401 then ends no
+   * session. A tab brought back from the back-forward cache keeps its session's number, so a late 401 to a request sent
+   * before it was left would otherwise end the session a newer request has just been answered in.
+   */
+  stale?: () => boolean;
 }
 export type Call = <T>(
   method: 'GET' | 'POST' | 'PUT' | 'DELETE',
@@ -265,7 +271,7 @@ export function useApi(): Call {
       try {
         return await api<T>(method, path, body, options.signal, options.headers, options.status);
       } catch (failure) {
-        if (failure instanceof ApiFailure && failure.status === 401 && ended(from)) {
+        if (failure instanceof ApiFailure && failure.status === 401 && !options.stale?.() && ended(from)) {
           throw new SessionEnded(failure.status, failure.code);
         }
         if (refusedToken(failure)) void recheck(from);
