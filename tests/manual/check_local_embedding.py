@@ -24,17 +24,18 @@ TECHVAULT_TEST_DATABASE_URL set as for the tests:
     TECHVAULT_EMBED_NETWORK=$(docker network inspect t053-models --format '{{(index .IPAM.Config 0).Subnet}}') \
     PYTHONPATH=tests/security uv run --frozen python -m pytest tests/manual/check_local_embedding.py -q -W error
 
-The check reads the container with docker (TECHVAULT_EMBED_CONTAINER, default t053-embed) and fails unless it is
-healthy, publishes no port and sits only on internal networks, one of them at the address it was given. The network
-TECHVAULT_EMBED_NETWORK names is added to the instance's host_networks, as docs/21 section 6 step 4 adds the models
-network; without it the default loopback networks stand.
+Before it sends anything, the check reads the container with docker (TECHVAULT_EMBED_CONTAINER, default t053-embed) and
+stops unless it is healthy, publishes no port and sits only on internal networks, one of them at the address it was
+given. The network TECHVAULT_EMBED_NETWORK names is added to the instance's host_networks, as docs/21 section 6 step 4
+adds the models network; without it the default loopback networks stand.
 
 Then it goes through docs/21 section 6 step 5 with the API the settings page uses. First it adds an entry of the same
-model at another address the instance lists, switched off; a choice by model name alone takes that one. Then it adds
-the service's entry and tests it with testAIProvider, run by the worker, until getAISettings shows it healthy. Then the
-three jq programs of step 5, read from the document, choose the entry, write the settings and read them back; the
-first program's address is replaced by the one the check was given. Then a note is embedded (1024 dimensions,
-normalized), and a secret is routed to no model while the service counts no request for it.
+model at another address the instance lists, switched off; a choice by model name alone takes that one. Then it adds the
+service's entry and tests it with testAIProvider, run by the worker; this test's job succeeded (what the settings page
+waits for before step 5's commands, as healthy may still be an earlier test's), getAISettings shows it healthy. Then the
+three jq programs of step 5, read from the document, choose the entry, write the settings and read them back; the first
+program's address is replaced by the one the check was given. Then a note is embedded (1024 dimensions, normalized), and
+a secret is routed to no model while the service counts no request for it.
 
 What it saw is written to reports/runtime/t053-3/live-embed.json.
 """
@@ -188,7 +189,11 @@ def routed(engine: Engine, account: Account, *resources: uuid.UUID) -> Route:
 def test_the_local_embedding_service_answers_through_routing_and_the_egress(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account]
 ) -> None:
-    box = isolation()
+    box = isolation()  # before anything is sent to the address (R3-01): the container given, isolated, at it
+    host = urllib.parse.urlsplit(EMBED).hostname
+    assert box["health"] == "healthy" and box["published"] == {} and box["networks"]
+    assert all(network["internal"] for network in box["networks"].values())
+    assert host in {network["address"] for network in box["networks"].values()}
     health, _ = fetch("/health")
     _, info = fetch("/info")
     model = HostModel(base_url=f"{EMBED}/v1", provider_type="local_tei", role="embedding", model_name=MODEL)
@@ -227,10 +232,6 @@ def test_the_local_embedding_service_answers_through_routing_and_the_egress(
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(seen, ensure_ascii=False, indent=1) + "\n")
 
-    host = urllib.parse.urlsplit(EMBED).hostname
-    assert box["health"] == "healthy" and box["published"] == {} and box["networks"]
-    assert all(network["internal"] for network in box["networks"].values())
-    assert host in {network["address"] for network in box["networks"].values()}
     assert health == 200 and settled["saves"] == [200, 200] and settled["probe"] == 202
     assert settled["probe_job"] == ("succeeded", 1, None) and settled["probe_job_shown"] == "succeeded"
     assert settled["probe_runs"] == [("succeeded", "ok")] and settled["healthy"] == {"earlier": None, "embed": True}
