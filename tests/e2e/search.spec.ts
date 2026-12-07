@@ -48,7 +48,8 @@ test('search as you type asks once with the final text and finds by title alone 
   // The page's time stops, so how fast the keys reach it (a busy machine, say) does not matter: between keys it goes
   // on one millisecond short of the debounce, so the text never rests long enough, though far longer than the
   // debounce has passed since the first key; once the last key is in, one millisecond more lets it rest.
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+  // The stop is further ahead than the whole test may take, so it is still ahead however late it comes.
+  await page.clock.pauseAt(await page.evaluate((ahead) => Date.now() + ahead, test.info().timeout + 1));
   for (const key of '向量数据库') {
     await field.pressSequentially(key);
     await page.clock.runFor(DEBOUNCE_MS - 1);
