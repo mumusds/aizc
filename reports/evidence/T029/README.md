@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`；跟进小片 `review-role.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`；跟进小片 `review-role.md`；第 5 片的合同 ADR-042 `review-adr042.md`，界面 `review-5a.md`、`review-5b1.md`、`review-5b2.md`、`review-5b3.md`、`review-5b4.md`、`review-5c.md`、`review-5d1.md`、`review-5d2a.md`、`review-5d2b.md`，端到端 `review-5e.md`、`review-5e2.md`。
 
 ## 第 1 片做了什么
 
@@ -170,6 +170,23 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
   - 已存密钥按出口的判据算：有密文，或有 `key_mac` 键（JSON null 也算），作废时也一样；
   - 出口对带密钥的 remote 替身，在记录调用时与解密之前判 `insecure_transport`。
 - 整体验收改为经 setAISettings 保存替身条目，同一个 `Fake` 注册给应用与 worker。
+
+## 第 5 片做了什么
+
+模型设置页（ADR-042）。先写合同 ADR-042（分支 `agent/t029-models-ui-adr`，PR #78，叠在 ADR-041 的 #70 上，人合并）：设置的 `revision` 与 `If-Match`（不匹配 412）、实例本机模型清单 `host_models`、当日无上限的费用未知单独标出（`daily_spent_unbounded`）、探测的确认框与 `max_cost`、结果未知时的处理、模型页的文案键，以及原型（`design/web/app2.js` 的 `models()`）的对应补充。界面再拆成十一个小 PR，逐个叠放，每个都只动界面与它的测试（端到端的两个只改测试）：
+
+- 5a 条目表（只读）：名称、位置、用途、模型与价格、状态（撤下、停用、正常与否，检查时间）；撤下条目与满 20 个的提示；读取的时限、离开页面与往返缓存。
+- 5b-1 启停开关与本页的保存：整体写入、`If-Match`、只认 200、30 秒时限、412 重读、明确拒绝；结果未知时先问会话、读设置、按版本判定或重发，换了使用者或工作区就丢掉。
+- 5b-2 删除（槽位置空，被嵌入档案引用时 409 `provider_in_use`）与“停用全部撤下的模型”。
+- 5b-3 路由面板：AI 生成的总开关、两个生成槽位（仅内网的内容只列 host 与 connector 条目）、密文不用任何模型。
+- 5b-4 每日预算一行与预算对话框：已花与预算，费用未知、无上限、已用完各一行说明；显示的设置记着它是哪个 UTC 日读到的，跨日就重读。
+- 5c 添加与编辑云端模型（价格至多四位小数、只认 https、密钥只在填了时发送、可删除已存的密钥）与添加本机模型（只从实例清单里选）；对话框按打开时的 `revision` 判定，设置已被别处改过就不保存。
+- 5d-1 测试按钮与确认框：不能测试的原因；云端模型先看到并确认 `max_cost`（默认 0.01，至多 1），确认后金额锁定，取消时什么也不发；本机模型直接以 0 请求；随机 UUID 的 `Idempotency-Key`。
+- 5d-2a 入队以后按收据的 `status_url` 轮询任务，按结局提示并重读设置。
+- 5d-2b 结果未知过的测试请求由页面记着（使用者、工作区、条目版本、键与金额），再测时原样重发同一个请求。
+- 5e、5e-2 真实浏览器的端到端测试（三种引擎）：确认框与取消、提交的上限与显示一致、队列跑完后条目“正常”、结果未知时的同键重发与锁定的金额；保存结果未知时的各种接续（412、429、换会话、换工作区、没有主密钥）。
+
+叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。#70、#78 进 main 以后，按 5a 到 5e-2 的顺序合并 main、重跑全套检查、开 PR。
 
 ## 已知边界与后续
 
