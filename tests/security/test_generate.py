@@ -14,9 +14,10 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Any
 
 import psycopg
@@ -58,7 +59,7 @@ jobs.register(
     )
 )  # fmt: skip
 
-Prompt = Callable[[Sequence[generate.Content]], dict[str, Any]]
+Prompt = Callable[[Sequence[generate.Content]], Mapping[str, Any]]
 Prompts = Callable[[], Prompt]  # makes a new prompt function each time it is called (generate.Request.prompts)
 
 
@@ -326,7 +327,7 @@ def test_private_content_routed_to_a_connector_waits_and_never_goes_out(
 
     assert [job(live_db, j) for j in queued] == [
         ("succeeded", None), ("blocked", "waiting_connector"), ("succeeded", None), ("blocked", "waiting_connector"),
-        ("blocked", "waiting_connector"), ("succeeded", None),
+        ("succeeded", None),
     ]  # fmt: skip
     assert skipped == generate.Skipped("connector_revoked")
     assert received(remote) == [sent(public)] and received(local) == [sent(control_mark)]
@@ -341,9 +342,9 @@ def test_the_body_is_made_of_the_routed_content_only_and_is_the_egress_s_own(
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
     """R1-01, R1-02 (ADR-031 point 4): the prompt function is given the content of the job's resource and nothing else,
-    and no connection to read more with. It keeps the messages of the body it made; once the generation's transaction
-    has ended, before the egress takes the body, it adds a note's title to them. The remote model gets the body as it
-    was made: the job's article alone."""
+    and no connection to read more with. It hands the body over read-only (a MappingProxyType, R6-03) and keeps its
+    messages; once the generation's transaction has ended, before the egress takes the body, it adds a note's title to
+    them. The remote model gets the body as it was made: the job's article alone."""
     account = make_account()
     settings(live_db, account)
     remote = recorders()
@@ -353,11 +354,11 @@ def test_the_body_is_made_of_the_routed_content_only_and_is_the_egress_s_own(
     given: list[list[tuple[uuid.UUID, str]]] = []
     kept: list[list[dict[str, str]]] = []
 
-    def keeping(contents: Sequence[generate.Content]) -> dict[str, Any]:
+    def keeping(contents: Sequence[generate.Content]) -> Mapping[str, Any]:
         given.append([(c.id, c.title) for c in contents])
         made = titles(contents)
         kept.append(made["messages"])
-        return made
+        return MappingProxyType(made)
 
     def add_the_note_once_made(_conn: Any) -> None:
         if kept and len(kept[0]) == 1:
@@ -402,14 +403,24 @@ CONTENT = Draft202012Validator(
 )
 
 
+def block_hash(block: Mapping[str, Any]) -> str:
+    """A block's hash as validation/reference.py's block_hash makes it: of its semantic payload (type, text, attrs)."""
+    payload = {k: block[k] for k in ("type", "text", "attrs")}
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def ast(mark: str) -> dict[str, Any]:
     """The fixture's article (fixtures/canonical_article.json), its title and first paragraph's text the mark, the
-    paragraph's hash made anew; valid by the contract."""
+    paragraph's hash made anew; valid by the contract, each block's hash that of its payload."""
+    assert all(block_hash(b) == b["content_hash"] for b in CANONICAL["blocks"])  # the fixture's hashes, made so
     doc: dict[str, Any] = copy.deepcopy(CANONICAL)
     doc["title"] = mark
     doc["blocks"][0]["text"] = mark
-    doc["blocks"][0]["content_hash"] = hashlib.sha256(mark.encode()).hexdigest()
+    doc["blocks"][0]["content_hash"] = block_hash(doc["blocks"][0])
     CONTENT.validate(doc)
+    assert all(block_hash(b) == b["content_hash"] for b in doc["blocks"])
     return doc
 
 
@@ -931,11 +942,12 @@ def test_a_generation_stopped_by_a_new_price_or_a_new_day_is_tried_again(
     assert job(live_db, queued) == ("succeeded", None)
     with live_db.admin() as su:
         costs = su.execute(
-            "SELECT state, result->>'error', actual_cost FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
+            "SELECT state, result->>'error', actual_cost, job_id FROM ai_runs WHERE workspace_id = %s"
+            " ORDER BY created_at",
             (account.workspace_id,),
         ).fetchall()
-    assert [(state, error) for state, error, _ in costs] == [("failed", reason), ("succeeded", None)]
-    assert costs[0][2] == 0
+    assert [(state, error) for state, error, _, _ in costs] == [("failed", reason), ("succeeded", None)]
+    assert costs[0][2] == 0 and [run_job for *_, run_job in costs] == [queued, queued]  # both the job's (R6-04)
 
 
 def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
@@ -967,7 +979,7 @@ def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
     def prompts() -> Prompt:
         prompt = keeping()
 
-        def changing(contents: Sequence[generate.Content]) -> dict[str, Any]:
+        def changing(contents: Sequence[generate.Content]) -> Mapping[str, Any]:
             body = prompt(contents)
             if made == [[private]]:
                 with live_db.admin() as su:

@@ -133,8 +133,9 @@ def step(
             contents = _contents(conn, workspace_id, ids)
             if contents is None:  # gone, or put in the trash, since it was routed
                 return Skipped("resource_not_found")
-            # made by a prompt function of its own, then copied: the egress's own, nothing kept elsewhere changes it
-            body = dict(copy.deepcopy(request.prompts()(contents)))
+            # made by a prompt function of its own, then copied (a read-only mapping too, R6-03): the egress's own,
+            # nothing kept elsewhere changes it
+            body = copy.deepcopy(dict(request.prompts()(contents)))
         call = egress.Call(
             workspace_id, user_id, route.entry_id, ids, request.purpose, request.prompt_version, body,
             role="generation", lease=lease, location=route.location,
