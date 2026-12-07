@@ -257,7 +257,7 @@ T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经�
 - #48：描述里记的是 `02095ef`（从 main 的 `5537c79` 切出）上的检查：`verify.py` 六档、`gen_docs.py --check`、`check_contract_adr.py`、`run_gates.py --established`（G0、G1、G2、G3、G6 通过，`gates.json` SHA-256 `8d19b5c547d69183a46cc24815b049f3d32493da72db2716d48ed41452d51bf2`）、授权与检查点。之后分支又合进了 `agent/t037-copy-keys`，最新提交 `332729d` 上的本地检查没有记录。合并时分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。审核与开发中各轮的检查见 `reports/evidence/ADR-036/review.md`。
 - #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
 - #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了全部门禁；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
-- #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
+- #84 至 #95，以及 T061 的跟进 #96，全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
 
 - ADR-036（合同与最小实现）：#48。
 - 第 1 片：#63。
@@ -272,9 +272,9 @@ T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经�
   - 这四个经人 2026-12-07 授权，由 #83 一起合并。
 - 第 5 片界面：
   - 5a 至 5e 依次是 #85 至 #94；
-  - 5e-2 是 #95。
+  - 5e-2 是 #95，2026-12-07 合并（合并提交 `8d51906`，第一父是 #94 的合并提交 `ac1faa1`，第二父是 `b0f1a5d`）。
 - 收尾：
-  - T061 的跟进（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`）；
+  - T061 的跟进 #96（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`）；
   - 这份验收对照与状态（`agent/t029-done`）。
 
 ## 已知边界与后续
