@@ -2,7 +2,8 @@
 slot, then sent through the egress, or left waiting for the connector.
 
 `step` routes the call (`routing.route`), then reads the content of the resources the call names itself, in the same
-transaction (`Content`), and has the request body made of that content only: the prompt function (`Request.prompt`)
+transaction and on the same snapshot (REPEATABLE READ: the content is as it was when routed, never a later version of
+it under the policy read before; T053 R2-02), and has the request body made of that content only: the prompt function (`Request.prompt`)
 gets nothing else, no connection, so the body carries no content but that of the resources the call names and the
 egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the caller's part). The body
 is copied as soon as it is made, so nothing the prompt function keeps can change what is handed to the egress. A
@@ -100,10 +101,13 @@ def step(
 ) -> outbound.Reply | Skipped | Waiting:  # fmt: skip
     """The generation, routed now (see the module's docstring). `lease`: the job's attempt it is made for, None only
     for a call no job makes. Raises egress.Blocked when the egress refuses the call for a reason routing again does
-    not answer, or after TRIES routes."""
+    not answer, or after TRIES routes; ValueError for a request naming no resource."""
     ids = tuple(dict.fromkeys(request.resource_ids))
+    if not ids:  # a call with no content is not routed by the egress (R2-03): a generation carries some
+        raise ValueError("a generation is made over at least one resource")
+    snapshot = engine.execution_options(isolation_level="REPEATABLE READ")
     for tried in range(1, TRIES + 1):
-        with engine.begin() as conn:
+        with snapshot.begin() as conn:
             set_context(conn, workspace_id=workspace_id, user_id=user_id)
             try:
                 route = routing.route(conn, workspace_id, "generation", ids)

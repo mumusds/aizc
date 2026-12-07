@@ -602,8 +602,14 @@ def _decide_and_record(
             _bound(conn, end)
             if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is not True:
                 raise Blocked("lease_lost")  # nothing recorded: the job is not this attempt's
-        elif call.lease is not None:  # the same for a job's attempt, without taking its row (T053 R1-04)
+        elif call.lease is not None:
+            # A job's attempt (T053 R1-04, R2-01): its job's row too, after the settings row and before the entry, then
+            # the lease in a statement of its own; the row is held FOR SHARE until the run is recorded, so a cancel in
+            # progress (FOR UPDATE) is waited for, within the call's deadline, and then seen, before anything is
+            # recorded; and the run's reference to the job waits for nothing more.
             job = {"ws": call.workspace_id, "job": call.lease.job_id, "token": call.lease.lease_token}
+            _bound(conn, end)
+            conn.execute(text(PROBE_JOB_FOR_SHARE), job)
             _bound(conn, end)
             if conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is not True:
                 raise Blocked("lease_lost")

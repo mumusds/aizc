@@ -8,22 +8,26 @@ received is compared whole (`received`, `sent`): no other field, message or frag
 """
 
 import secrets
+import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+import psycopg
 import pytest
 import test_egress
 from conftest import Account, LiveDatabase
 from sqlalchemy import Engine, event
 from test_ai_settings_api import add_connector
-from test_egress import ADAPTER, cfg, entry, host, received, routing, runs, sent, settings, url
+from test_egress import ADAPTER, cfg, entry, host, received, refused, routing, runs, sent, settings, url
 from test_outbound import Recorder, allow
 from test_routing import name_lookups
 
 from app import jobs, worker
-from app.ai import egress, generate
+from app.ai import egress, generate, outbound
 from app.config import AppConfig, HostModel
 from app.db import set_context
 
@@ -328,8 +332,9 @@ def test_content_in_the_trash_or_gone_is_not_sent(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:  # fmt: skip
-    """R1-03 (docs/03 J11, docs/06 section 7): a public article's job, its article put in the trash after it was queued,
-    or deleted for good after the job routed it and before its content is read, or put in the trash while the remote
+    """R1-03 (docs/03 J11, docs/06 section 7): a public article's job, its article put in the trash after it was queued
+    (routing finds it gone), or deleted for good right after the job routed it (the generation reads its content on
+    the route's snapshot, R2-02; the egress's first decision finds it gone), or put in the trash while the remote
     model's name is looked up (the egress's last decision finds it in the trash). Nothing is sent; the job ends done
     with nothing generated. Another article's job reached the remote model first (positive control)."""
     account = make_account()
@@ -369,7 +374,7 @@ def test_content_in_the_trash_or_gone_is_not_sent(
     assert received(remote) == [sent(control_mark)]
     assert job(live_db, queued) == ("succeeded", None)
     assert deleted == ([True] if when == "routed" else [])
-    expected = [("succeeded", None)] + ([("failed", "resource_not_found")] if when == "looked_up" else [])
+    expected = [("succeeded", None)] + ([] if when == "queued" else [("failed", "resource_not_found")])
     assert outcomes(live_db, account) == expected
 
 
@@ -483,3 +488,219 @@ def test_an_entry_made_a_connector_s_after_it_was_routed_has_the_job_wait(
     assert made == [True] and received(local) == [sent(control_mark)]
     assert job(live_db, queued) == ("blocked", "waiting_connector")
     assert outcomes(live_db, account) == [("succeeded", None), ("failed", reason)]
+
+
+def test_the_content_sent_is_the_one_routed(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """R2-02: a public article's job is routed to the remote model; right after the route is read, the user gives the
+    article a private title and makes it local_only, in one save; once the generation has made its body, before the
+    egress decides, the user puts the title back and the article back on inherit. The egress, deciding on the article
+    as it is then, sends; what it sends is the article as it was routed (read on the route's snapshot), never the
+    private title read under the public policy."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    routing(live_db, account, generation_public=entry(live_db, account, "remote", url(remote)))
+    article, public = marked(live_db, account, "article")
+    private = f"PRIVATE-{secrets.token_hex(6)}"
+    changes: list[str] = []
+
+    def make_it_private(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "routing_generation_public" in statement and "FOR SHARE" not in statement and not changes:
+            with live_db.admin() as su:
+                su.execute(
+                    "UPDATE resources SET title = %s, ai_policy = 'local_only' WHERE id = %s", (private, article)
+                )
+            changes.append("private")
+
+    def put_it_back(_conn: Any) -> None:
+        if changes == ["private"]:
+            with live_db.admin() as su:
+                su.execute("UPDATE resources SET title = %s, ai_policy = 'inherit' WHERE id = %s", (public, article))
+            changes.append("back")
+
+    queued = queue(engine, account, article)
+    event.listen(engine, "after_cursor_execute", make_it_private)
+    event.listen(engine, "commit", put_it_back)
+    try:
+        work(engine, config)
+    finally:
+        event.remove(engine, "after_cursor_execute", make_it_private)
+        event.remove(engine, "commit", put_it_back)
+    assert changes == ["private", "back"]
+    assert received(remote) == [sent(public)]
+    assert job(live_db, queued) == ("succeeded", None)
+
+
+def test_a_generation_over_no_resource_is_not_made(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """R2-03: the egress does not route a call with no content, so step takes none: a request naming no resource is a
+    ValueError, before anything is read, sent or recorded. The same entry gets a request over an article (positive
+    control)."""
+    account = make_account()
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    routing(live_db, account, generation_public=entry(live_db, account, "remote", url(remote)))
+    article, public = marked(live_db, account, "article")
+    with pytest.raises(ValueError, match="at least one resource"):
+        generate.step(engine, config, account.workspace_id, account.user_id,
+                      generate.Request("summarize", "p1", (), titles), lease=None, timeout=5)  # fmt: skip
+    assert remote.requests == [] and runs(live_db, account) == []
+    got = generate.step(engine, config, account.workspace_id, account.user_id,
+                        generate.Request("summarize", "p1", (article,), titles), lease=None, timeout=5)  # fmt: skip
+    assert isinstance(got, outbound.Reply) and received(remote) == [sent(public)]
+
+
+# A job's attempt at the egress (R2-01, R2-04): the call a claimed job makes, sent as step sends it.
+
+
+def claimed(engine: Engine, account: Account, resource: uuid.UUID) -> jobs.Claimed:
+    queue(engine, account, resource)
+    got = jobs.claim(engine, account.workspace_id, [GENERATE], lease=timedelta(seconds=30))
+    assert got is not None
+    return got
+
+
+def attempt(account: Account, entry_id: uuid.UUID, job: jobs.Claimed, resource: uuid.UUID, title: str) -> egress.Call:
+    body = {"messages": [{"role": "user", "content": title}], "max_tokens": 16}
+    lease = egress.Lease(job.id, job.lease_token)
+    return egress.Call(account.workspace_id, account.user_id, entry_id, (resource,), "summarize", "p1", body,
+                       role="generation", lease=lease)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class PublicJob:
+    """A workspace whose public slot holds a remote model at models.test, which a first article's job reached
+    (`control`, its title), and a second article's job, claimed, whose call is `call`. `during`: steps run on each
+    lookup of models.test (name_lookups)."""
+
+    account: Account
+    config: AppConfig
+    remote: Recorder
+    control: str
+    job: jobs.Claimed
+    call: egress.Call
+    mark: str
+    during: list[Callable[[], None]]
+
+
+@pytest.fixture
+def public_job(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> PublicJob:  # fmt: skip
+    account = make_account()
+    during = name_lookups(monkeypatch)
+    settings(live_db, account)
+    remote = recorders()
+    config = cfg(live_config, allowed=allow(remote))
+    to_remote = entry(live_db, account, "remote", models_test(remote))
+    routing(live_db, account, generation_public=to_remote)
+    (control, control_mark), (article, mark) = marked(live_db, account, "article"), marked(live_db, account, "article")
+    first = claimed(engine, account, control)
+    assert (
+        egress.send(engine, config, attempt(account, to_remote, first, control, control_mark), timeout=5).status == 200
+    )
+    assert received(remote) == [sent(control_mark)]
+    job = claimed(engine, account, article)
+    call = attempt(account, to_remote, job, article, mark)
+    return PublicJob(account, config, remote, control_mark, job, call, mark, during)
+
+
+@pytest.mark.parametrize("held", ["cancel commits", "past the deadline"])
+def test_the_first_decision_waits_for_a_cancel_in_progress_within_the_deadline(
+    engine: Engine, live_db: LiveDatabase, public_job: PublicJob, held: str,
+) -> None:  # fmt: skip
+    """R2-01: another transaction holds the job's row as cancelJob does (FOR UPDATE) when the attempt's call starts. The
+    first decision waits for it: once the cancel commits (after half a second), the call is `lease_lost` with nothing
+    recorded; held past the call's one-second deadline, the call ends `timed_out` by then, recording nothing, and the
+    settings row it took first (the day's budget) is free again at once, while the job's row is still held."""
+    it = public_job
+    cancel = held == "cancel commits"
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (it.job.id,))
+        if cancel:
+            holder.execute("UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL"
+                           " WHERE id = %s", (it.job.id,))  # fmt: skip
+        let_go = threading.Timer(0.5, holder.commit) if cancel else threading.Timer(3.0, holder.rollback)
+        let_go.start()  # past the deadline: 3 s, so a wait the deadline does not bound fails the timing, not hangs
+        started = time.monotonic()
+        try:
+            with pytest.raises(egress.Blocked) as caught:
+                egress.send(engine, it.config, it.call, timeout=5 if cancel else 1)
+            took = time.monotonic() - started
+            with live_db.admin() as su:  # the budget's lock, while the job's row may still be held
+                su.execute("SELECT 1 FROM ai_settings WHERE workspace_id = %s FOR NO KEY UPDATE NOWAIT",
+                           (it.account.workspace_id,))  # fmt: skip
+        finally:
+            let_go.cancel()
+    if cancel:
+        assert caught.value.reason == "lease_lost" and took >= 0.4
+    else:
+        assert caught.value.reason == "timed_out" and took < 2.5
+    assert received(it.remote) == [sent(it.control)]
+    assert outcomes(live_db, it.account) == [("succeeded", None)]
+
+
+def test_the_last_decision_holds_the_job_s_row_while_the_request_is_written(
+    engine: Engine, live_db: LiveDatabase, public_job: PublicJob, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R2-04: while the request is written, the job's row is held FOR SHARE: what renews, ends or cancels the job (FOR
+    NO KEY UPDATE) cannot take it; a reader that shares it can."""
+    it = public_job
+    seen: list[tuple[bool, bool]] = []
+    write = outbound._PinnedHTTP.request
+
+    def look_then_write(self: Any, *args: Any, **kwargs: Any) -> None:
+        with live_db.admin() as su:
+            try:
+                su.execute("SELECT 1 FROM jobs WHERE id = %s FOR NO KEY UPDATE NOWAIT", (it.job.id,))
+                writer = True
+            except psycopg.errors.LockNotAvailable:
+                writer = False
+        with live_db.admin() as su:
+            su.execute("SELECT 1 FROM jobs WHERE id = %s FOR SHARE NOWAIT", (it.job.id,))
+        seen.append((writer, True))
+        write(self, *args, **kwargs)
+
+    monkeypatch.setattr(outbound._PinnedHTTP, "request", look_then_write)
+    assert egress.send(engine, it.config, it.call, timeout=5).status == 200
+    assert seen == [(False, True)] and received(it.remote) == [sent(it.control), sent(it.mark)]
+
+
+@pytest.mark.parametrize(("slow", "sent_out"), [(1.5, False), (0.0, True)], ids=["runs out", "holds"])
+def test_a_job_s_lease_that_runs_out_before_the_request_is_written_sends_nothing(
+    engine: Engine, live_db: LiveDatabase, public_job: PublicJob, monkeypatch: pytest.MonkeyPatch, slow: float,
+    sent_out: bool,
+) -> None:  # fmt: skip
+    """R2-04: while the model's name is looked up, the job's lease is left a second to run, its token kept (as when its
+    renewals stop). Every check of the last decision passes; then giving the headers takes `slow` seconds. Past the
+    lease by then: `lease_lost`, nothing written, the run failed. Within it: sent."""
+    it = public_job
+    credentials = egress._credentials
+
+    def given(*args: Any) -> Any:
+        time.sleep(slow)
+        return credentials(*args)
+
+    def a_second_left() -> None:
+        with live_db.admin() as su:
+            su.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE id = %s",
+                       (it.job.id,))  # fmt: skip
+
+    it.during.append(a_second_left)
+    monkeypatch.setattr(egress, "_credentials", given)
+    if sent_out:
+        assert egress.send(engine, it.config, it.call, timeout=5).status == 200
+        assert received(it.remote) == [sent(it.control), sent(it.mark)]
+        assert outcomes(live_db, it.account) == [("succeeded", None)] * 2
+    else:
+        assert refused(engine, it.config, it.call) == "lease_lost"
+        assert received(it.remote) == [sent(it.control)]
+        assert outcomes(live_db, it.account) == [("succeeded", None), ("failed", "lease_lost")]
