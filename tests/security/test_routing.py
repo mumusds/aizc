@@ -30,6 +30,7 @@ from test_egress import (
     refused,
     routing,
     runs,
+    set_policy,
     settings,
     switch_off,
     url,
@@ -226,6 +227,34 @@ def test_a_slot_changed_while_the_model_s_name_is_looked_up_sends_nothing_to_the
     assert [(state, result.get("error")) for state, result in runs(live_db, account)] == expected
 
 
+def test_content_tightened_while_the_model_s_name_is_looked_up_takes_its_new_slot(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """R5-01: only generation_public names the host model; generation_private is empty. A public article reaches the
+    host model (positive control). While its name is looked up for the article again, the article is made local_only:
+    the last decision takes the article's slot again, generation_private, which names no entry, so the call is refused
+    (`not_routed`) and the host model gets nothing more. (Both slots naming one host model, the same change still goes
+    there: test_egress's test_a_change_committed_before_the_last_decision_is_decided_on.)"""
+    account = make_account()
+    settings(live_db, account)
+    endpoint = recorders()
+    model = HostModel(base_url=f"http://models.test:{endpoint.port}/v1", provider_type=ADAPTER, role="generation",
+                      model_name="m")  # fmt: skip
+    config = cfg(live_config, model, allowed=allow(endpoint))
+    to_host = entry(live_db, account, "host", model.base_url)
+    routing(live_db, account, generation_public=to_host, generation_private=None)
+    article = add_resource(live_db, account, "article")
+    during = name_lookups(monkeypatch)
+    assert send(engine, config, call(account, to_host, article), timeout=5).status == 200
+    during.append(lambda: set_policy(live_db, article, "local_only"))
+    assert refused(engine, config, call(account, to_host, article)) == "not_routed"
+    assert len(endpoint.requests) == 1
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
+        ("succeeded", None), ("failed", "not_routed"),
+    ]  # fmt: skip
+
+
 @pytest.mark.parametrize("when", ["before_the_call", "while_its_model_s_name_is_looked_up"])
 def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
@@ -235,8 +264,9 @@ def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
     it). Then the user saves the settings with the slot cleared and the same entry made the instance's embedding model
     at that address (setAISettings; the entry has only runs, so its identity may change, ADR-036 point 7): before the
     next call, or while its model's name is looked up, between the egress's two decisions. The call was made for
-    generation: the egress refuses it as `role_changed`, at either decision, and the endpoint, which serves both
-    models, gets nothing more. A call carrying content that names no role is not taken at all."""
+    generation: the egress refuses it as `role_changed`, at either decision (changed before the call, at the first, so
+    the model's name is not even looked up; R5-02), and the endpoint, which serves both models, gets nothing more. A
+    call carrying content that names no role is not taken at all."""
     account = make_account()
     settings(live_db, account, remote="disabled")
     endpoint = recorders()
@@ -250,6 +280,8 @@ def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
     during = name_lookups(monkeypatch)
     assert routed(engine, account, "generation", note) == Route(to_host, "host", None)
     assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
+    lookups: list[bool] = []
+    during.append(lambda: lookups.append(True))  # the name is looked up only once the first decision let the call on
     app = create_app(config)
     saved: list[int] = []
     try:
@@ -269,6 +301,7 @@ def test_an_entry_given_another_role_after_it_was_routed_gets_nothing(
     finally:
         app.state.engine.dispose()
     assert saved == [200] and len(endpoint.requests) == 1
+    assert lookups == ([] if when == "before_the_call" else [True])  # refused by the first decision, or by the last
     unnamed = replace(call(account, to_host, note), role=None)
     with pytest.raises(ValueError, match="names the role"):
         send(engine, config, unnamed, timeout=5)
