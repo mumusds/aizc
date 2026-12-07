@@ -10,6 +10,7 @@ job still in flight holds part of it. The run is recorded with its job, and ends
 import dataclasses
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -821,6 +822,44 @@ def test_a_run_dated_before_its_job_still_counts(
     with pytest.raises(Blocked) as refused:
         send(engine, live_config, attempt(account, entry, job), fake=fake)
     assert refused.value.reason == reason and fake.calls == []
+
+
+def plan_nodes(node: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield node
+    for child in node.get("Plans", []):
+        yield from plan_nodes(child)
+
+
+@pytest.mark.parametrize(
+    ("statement", "params"),
+    [
+        (egress.PROBE_RUNS, {"most": egress.PROBE_MOST, "timeout": TIMEOUT, "grace": egress.PROBE_GRACE}),
+        (probe.DECIDED, {"outcome": "ok"}),
+    ],
+    ids=["what the job's runs settled", "the run that decided the job"],
+)
+def test_a_job_s_runs_are_found_by_the_workspace_and_the_job(
+    statement: str, params: dict[str, Any], engine: Engine, remote: tuple[Account, uuid.UUID, jobs.Claimed]
+) -> None:
+    """ADR-041: a probe reads its job's runs while it holds the settings row and the job's row, so it finds them by
+    the workspace and the job (`ai_runs_job`), not by going through the workspace's whole history. The worker's role
+    plans the read, row-level security on, with sequential scans off (the planner would read a table this small
+    whole): the one index it reads ai_runs by is ai_runs_job, and that index's condition holds both the workspace
+    and the job."""
+    account, _, job = remote
+    with engine.begin() as conn:
+        conn.execute(text("SELECT set_config('app.workspace_id', :ws, true)"), {"ws": str(account.workspace_id)})
+        conn.execute(text("SET LOCAL enable_seqscan = off"))
+        plan = conn.execute(
+            text(f"EXPLAIN (FORMAT JSON) {statement}"), {"ws": account.workspace_id, "job": job.id, **params}
+        ).scalar_one()
+    nodes = list(plan_nodes(plan[0]["Plan"]))
+    shown = json.dumps(plan, indent=1)
+    assert [node["Node Type"] for node in nodes if node["Node Type"] == "Seq Scan"] == [], shown
+    indexed = [node for node in nodes if "Index Name" in node]
+    assert [node["Index Name"] for node in indexed] == ["ai_runs_job"], shown
+    condition = indexed[0]["Index Cond"]
+    assert re.search(r"\bworkspace_id = ", condition) and re.search(r"\bjob_id = ", condition), shown
 
 
 # T029 slice 4c-1: the last hop of a probe's attempt holds its job's row (ADR-036 point 6, "写出之前再核对一次"). The
