@@ -177,43 +177,53 @@ def test_a_call_carrying_content_reaches_only_the_entry_its_content_is_routed_to
     ]  # fmt: skip
 
 
-def test_a_slot_cleared_while_the_model_s_name_is_looked_up_sends_nothing(
+@pytest.mark.parametrize("change", ["cleared", "pointed_elsewhere"])
+def test_a_slot_changed_while_the_model_s_name_is_looked_up_sends_nothing_to_the_old_entry(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
-    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch,
+    recorders: Callable[..., Recorder], monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:  # fmt: skip
-    """ADR-031 point 1's acceptance for T053: while the host model's name is looked up for a local_only note, the user
-    saves the settings with generation_private cleared (setAISettings) and the save commits. The last decision decides
-    on the slot it locks: the host model, which got the same call before (positive control), gets nothing."""
+    """ADR-031 point 1's acceptance for T053: while host model A's name is looked up for a local_only note, the user
+    saves the settings (setAISettings) with generation_private cleared, or pointed to host model B, which may take the
+    note as well (both switched on, both for generation); the save commits. The last decision decides on the slot it
+    locks: A, which got the same call before (positive control), gets nothing, and neither does B. Pointed to B, the
+    note routed again reaches B (positive control)."""
     account = make_account()
     settings(live_db, account, remote="disabled")
-    endpoint = recorders()
+    endpoint, other = recorders(), recorders()
     model = HostModel(base_url=f"http://models.test:{endpoint.port}/v1", provider_type=ADAPTER, role="generation",
                       model_name="m")  # fmt: skip
-    config = cfg(live_config, model, allowed=allow(endpoint))
-    to_host = entry(live_db, account, "host", model.base_url)
+    config = cfg(live_config, model, host(other), allowed=allow(endpoint))
+    to_host, to_other = entry(live_db, account, "host", model.base_url), entry(live_db, account, "host", url(other))
     routing(live_db, account, generation_private=to_host)
     note = add_resource(live_db, account, "note")
     app = create_app(config)
     page, csrf = signed_in(app, account)
-    (stored,) = page.get(AI_SETTINGS).json()["providers"]
-    cleared = settings_body([as_written(stored)], routing=NO_ROUTING, enabled=True)
+    stored = page.get(AI_SETTINGS).json()["providers"]
+    slots = NO_ROUTING | ({"generation_private": str(to_other)} if change == "pointed_elsewhere" else {})
+    changed = settings_body([as_written(p) for p in stored], routing=slots, enabled=True)
     during = name_lookups(monkeypatch)
     saved: list[int] = []
     try:
         assert send(engine, config, call(account, to_host, note), timeout=5).status == 200
-        during.append(lambda: saved.append(put(page, csrf, cleared).status_code))
+        during.append(lambda: saved.append(put(page, csrf, changed).status_code))
         assert refused(engine, config, call(account, to_host, note)) == "not_routed"
     finally:
         app.state.engine.dispose()
-    assert saved == [200] and len(endpoint.requests) == 1
+    assert saved == [200] and len(endpoint.requests) == 1 and other.requests == []
     with live_db.admin() as su:
         slot = su.execute(
             "SELECT routing_generation_private FROM ai_settings WHERE workspace_id = %s", (account.workspace_id,)
         ).fetchone()
-    assert slot == (None,)
-    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == [
-        ("succeeded", None), ("failed", "not_routed"),
-    ]  # fmt: skip
+    expected = [("succeeded", None), ("failed", "not_routed")]
+    if change == "pointed_elsewhere":
+        assert slot == (to_other,) and routed(engine, account, "generation", note) == Route(to_other, "host", None)
+        during.clear()
+        assert send(engine, config, call(account, to_other, note), timeout=5).status == 200
+        assert len(other.requests) == 1 and len(endpoint.requests) == 1
+        expected.append(("succeeded", None))
+    else:
+        assert slot == (None,)
+    assert [(state, result.get("error")) for state, result in runs(live_db, account)] == expected
 
 
 @pytest.mark.parametrize("when", ["before_the_call", "while_its_model_s_name_is_looked_up"])
@@ -324,9 +334,9 @@ def test_turning_the_instance_switch_off_waits_for_a_host_request_routed_on_it(
 def test_a_route_reads_its_slot_and_the_slot_s_entry_as_of_one_moment(
     engine: Engine, live_db: LiveDatabase, make_account: Callable[..., Account],
 ) -> None:  # fmt: skip
-    """R1-03: the rerank slot points to A, switched off. Right after the route's statement runs, one save points the
-    slot to B and switches A on, and commits. The route answers as of before the save (A, switched off), never A as
-    switched on later; routed again, it takes B."""
+    """R1-03, R4-02: the rerank slot points to A, switched off. The route reads in one statement; right after it runs,
+    one save, in one transaction, points the slot to B and switches A on, and commits. The route answers as of before
+    the save (A, switched off), never A as switched on later; routed again, it takes B."""
     account = make_account()
     settings(live_db, account)
     a = entry(live_db, account, "host", "http://127.0.0.1:9/v1", role="rerank", model="a")
@@ -335,19 +345,27 @@ def test_a_route_reads_its_slot_and_the_slot_s_entry_as_of_one_moment(
     routing(live_db, account, rerank=a)
     note = add_resource(live_db, account, "note")
     saved: list[bool] = []
+    statements: list[str] = []
 
     def save_after_the_route_s_read(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
         if "routing_rerank" in statement and not saved:
-            with live_db.admin() as su:
+            with live_db.admin() as su, su.transaction():
                 su.execute("UPDATE ai_settings SET routing_rerank = %s WHERE workspace_id = %s",
                            (b, account.workspace_id))  # fmt: skip
                 su.execute("UPDATE provider_configs SET enabled = true WHERE id = %s", (a,))
             saved.append(True)
 
+    def counted(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
     event.listen(engine, "after_cursor_execute", save_after_the_route_s_read)
     try:
-        assert routed(engine, account, "rerank", note) == none("entry_disabled")
+        with engine.begin() as conn:
+            set_context(conn, workspace_id=account.workspace_id, user_id=account.user_id)
+            event.listen(conn, "before_cursor_execute", counted)
+            got = route(conn, account.workspace_id, "rerank", (note,))
+            event.remove(conn, "before_cursor_execute", counted)
     finally:
         event.remove(engine, "after_cursor_execute", save_after_the_route_s_read)
-    assert saved == [True]
+    assert got == none("entry_disabled") and saved == [True] and len(statements) == 1
     assert routed(engine, account, "rerank", note) == Route(b, "host", None)
