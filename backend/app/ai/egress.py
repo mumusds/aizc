@@ -702,6 +702,10 @@ def _decide_and_record(
                 text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
             )
             run_id = conn.execute(text(RECORD_RUN), run | {"resource": None}).scalar_one()
+        if call.lease is not None and conn.execute(text(PROBE_LEASE), job).scalar_one_or_none() is not True:
+            # A job's attempt whose lease ran out while the run waited to be recorded (for the entry's lock, or a
+            # resource's key share): rolled back, so no run and no reservation stay (T053 R4-02).
+            raise Blocked("lease_lost")
     if reason is not None:  # after the commit, so the failed row stays
         raise Blocked(reason, ended if probe else None)
     return _Prepared(run_id, _target(entry), body, prices, ceiling)

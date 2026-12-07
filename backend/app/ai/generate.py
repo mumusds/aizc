@@ -28,6 +28,10 @@ egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: 
   is tried again the same way, reserved anew. A resource gone or put in the trash meanwhile ends it as `Skipped`. Any
   other refusal is raised (egress.Blocked) for the handler to end or retry the job, or to drop it on `lease_lost` (the
   job is no longer the attempt's).
+
+The prompt function may keep what it is given (T053 R4-01): once it has had content read for the host, it makes no body
+for a remote entry. When routing again finds a remote entry after that, the attempt ends (`Again`, with the refusal that
+routed it again) for the job to be tried again with a new request, its prompt function made anew for that attempt.
 """
 
 import copy
@@ -75,7 +79,8 @@ class Content:
 @dataclass(frozen=True)
 class Request:
     """A generation over some of a workspace's resources. `prompt` makes the request body from their content, in the
-    order of `resource_ids`; the egress adds the model's name."""
+    order of `resource_ids`; the egress adds the model's name. A request is made for one attempt of a job: what its
+    prompt function keeps is not carried into another (see `Again`)."""
 
     purpose: str
     prompt_version: str
@@ -93,6 +98,14 @@ class Waiting:
     entry_id: UUID  # the connector entry the content is routed to
 
 
+@dataclass(frozen=True)
+class Again:
+    """Routed to a remote entry after the prompt function was given content read for the host: the job is to be tried
+    again with a new request (T053 R4-01)."""
+
+    reason: str  # the egress's refusal that had the call routed again
+
+
 def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tuple[Content, ...] | None:
     """The content of the resources, in the order of `ids`; None unless every one of them was read."""
     rows = {row.id: row for row in conn.execute(text(READ_CONTENT), {"ws": workspace_id, "ids": list(ids)})}
@@ -104,7 +117,7 @@ def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tupl
 def step(
     engine: Engine, config: AppConfig, workspace_id: UUID, user_id: UUID, request: Request, *,
     lease: egress.Lease | None, timeout: float = 60.0, fake: Fake | None = None,
-) -> outbound.Reply | Skipped | Waiting:  # fmt: skip
+) -> outbound.Reply | Skipped | Waiting | Again:  # fmt: skip
     """The generation, routed now (see the module's docstring). `lease`: the job's attempt it is made for, None only
     for a call no job makes. Raises egress.Blocked when the egress refuses the call for a reason routing again does
     not answer, or after TRIES routes; ValueError for a request naming no resource."""
@@ -112,6 +125,8 @@ def step(
     if not ids:  # a call with no content is not routed by the egress (R2-03): a generation carries some
         raise ValueError("a generation is made over at least one resource")
     snapshot = engine.execution_options(isolation_level="REPEATABLE READ")
+    handed: str | None = None  # where the content the prompt function was last given was read for
+    rerouted = ""  # the refusal that had the call routed again
     for tried in range(1, TRIES + 1):
         with snapshot.begin() as conn:
             set_context(conn, workspace_id=workspace_id, user_id=user_id)
@@ -123,9 +138,12 @@ def step(
                 return Skipped(route.reason or "no_model")
             if route.location == "connector":
                 return Waiting(route.entry_id)
+            if handed is not None and handed != "remote" and route.location == "remote":
+                return Again(rerouted)  # what the prompt function kept of the host's content must not go out (R4-01)
             contents = _contents(conn, workspace_id, ids)
             if contents is None:  # gone, or put in the trash, since it was routed
                 return Skipped("resource_not_found")
+            handed = route.location
             body = dict(copy.deepcopy(request.prompt(contents)))  # the egress's own: nothing kept elsewhere changes it
         call = egress.Call(
             workspace_id, user_id, route.entry_id, ids, request.purpose, request.prompt_version, body,
@@ -138,4 +156,5 @@ def step(
                 return Skipped(refused.reason)
             if refused.reason not in REROUTE or tried == TRIES:
                 raise
+            rerouted = refused.reason
     raise AssertionError("unreachable")  # the loop returns or raises on its last try

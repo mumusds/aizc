@@ -7,6 +7,7 @@ Every "nothing reached it" is shown against an endpoint that also receives a pos
 received is compared whole (`received`, `sent`): no other field, message or fragment rides along.
 """
 
+import json
 import secrets
 import threading
 import time
@@ -55,6 +56,7 @@ jobs.register(
 )  # fmt: skip
 
 Prompt = Callable[[Sequence[generate.Content]], dict[str, Any]]
+Prompts = Callable[[], Prompt]  # makes a new prompt function for each attempt of a job, as generate.Request asks
 
 
 @pytest.fixture(autouse=True)
@@ -72,10 +74,10 @@ def titles(contents: Sequence[generate.Content]) -> dict[str, Any]:
     return {"messages": [{"role": "user", "content": " + ".join(c.title for c in contents)}], "max_tokens": 16}
 
 
-def handler(engine: Engine, config: AppConfig, prompt: Prompt = titles) -> worker.Handler:
+def handler(engine: Engine, config: AppConfig, prompts: Prompts = lambda: titles) -> worker.Handler:
     def run(job: jobs.Claimed, lost: Any) -> worker.Outcome:
         resources = [uuid.UUID(job.payload[k]) for k in ("resource_id", "with_id") if k in job.payload]
-        request = generate.Request("summarize", "p1", resources, prompt)
+        request = generate.Request("summarize", "p1", resources, prompts())
         lease = egress.Lease(job.id, job.lease_token)
         requested_by = uuid.UUID(job.payload["requested_by"])
         try:
@@ -84,6 +86,8 @@ def handler(engine: Engine, config: AppConfig, prompt: Prompt = titles) -> worke
             return worker.Drop(refused.reason) if refused.reason == "lease_lost" else worker.Fail(refused.reason)
         if isinstance(got, generate.Waiting):
             return worker.Block(generate.WAITING_CONNECTOR)
+        if isinstance(got, generate.Again):
+            return worker.Retry(got.reason)
         return worker.Done()
 
     return worker.Handler(run)
@@ -111,10 +115,10 @@ def queue(engine: Engine, account: Account, resource: uuid.UUID, also: uuid.UUID
         return jobs.enqueue(conn, account.workspace_id, GENERATE, payload, dedupe_key=f"t053:{uuid.uuid4()}")
 
 
-def work(engine: Engine, config: AppConfig, prompt: Prompt = titles) -> None:
+def work(engine: Engine, config: AppConfig, prompts: Prompts = lambda: titles) -> None:
     """Runs the worker until no job of the type is due."""
     for _ in range(50):
-        if not worker.cycle(engine, {GENERATE: handler(engine, config, prompt)}, timedelta(seconds=30)):
+        if not worker.cycle(engine, {GENERATE: handler(engine, config, prompts)}, timedelta(seconds=30)):
             return
     raise AssertionError("jobs still due after 50 cycles")
 
@@ -332,12 +336,64 @@ def test_the_body_is_made_of_the_routed_content_only_and_is_the_egress_s_own(
     queued = queue(engine, account, article)
     event.listen(engine, "commit", add_the_note_once_made)
     try:
-        work(engine, config, keeping)
+        work(engine, config, lambda: keeping)
     finally:
         event.remove(engine, "commit", add_the_note_once_made)
     assert given == [[(article, public)]] and len(kept[0]) == 2  # the change was made
     assert received(remote) == [sent(public)]
     assert job(live_db, queued) == ("succeeded", None)
+
+
+def versioned(live_db: LiveDatabase, account: Account, kind: str) -> tuple[uuid.UUID, dict[str, Any]]:
+    """A resource with a note and two versions of its clean body, the later one current; each part carries a fresh
+    mark. Returns the resource and what it holds now (its title, note and current body)."""
+    resource, title = marked(live_db, account, kind)
+    note, old, now = (f"{part}-{secrets.token_hex(6)}" for part in ("NOTE", "OLD", "BODY"))
+    with live_db.admin() as su:
+        made = [
+            su.execute(
+                "INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,"
+                " parser_version, pipeline_version, status, author_kind)"
+                " VALUES (%s, %s, %s::jsonb, %s, %s, 'p1', 'p1', 'validated', 'parser') RETURNING id",
+                (account.workspace_id, resource, json.dumps(ast(mark)), secrets.token_hex(32), secrets.token_hex(32)),
+            ).fetchone()
+            for mark in (old, now)
+        ]
+        assert made[1] is not None
+        su.execute("UPDATE resources SET user_note = %s, current_version_id = %s WHERE id = %s",
+                   (note, made[1][0], resource))  # fmt: skip
+    return resource, {"title": title, "note": note, "body": ast(now)}
+
+
+def ast(mark: str) -> dict[str, Any]:
+    return {"type": "doc", "children": [{"type": "paragraph", "children": [{"type": "text", "value": mark}]}]}
+
+
+def whole(contents: Sequence[generate.Content]) -> dict[str, Any]:
+    """A body made of all a prompt function is given of each resource: its title, note and current body."""
+    given = [{"title": c.title, "note": c.user_note, "body": c.body} for c in contents]
+    return {"messages": [{"role": "user", "content": json.dumps(given, sort_keys=True)}], "max_tokens": 16}
+
+
+def test_the_prompt_function_gets_each_resource_s_title_note_and_current_body(
+    engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    recorders: Callable[..., Recorder], remote_allowed: None,
+) -> None:  # fmt: skip
+    """R4-03: a public article and a note each have a note of the user's and two versions of their clean body. Each
+    job's prompt function makes its body of all it is given; the remote model gets the article's title, note and
+    current body, the host model the note's, and nothing of either one's earlier body."""
+    account = make_account()
+    settings(live_db, account)
+    remote, local = recorders(), recorders()
+    config = cfg(live_config, host(local), allowed=allow(remote))
+    to_remote, to_host = entry(live_db, account, "remote", url(remote)), entry(live_db, account, "host", url(local))
+    routing(live_db, account, generation_public=to_remote, generation_private=to_host)
+    (article, public), (note, private) = versioned(live_db, account, "article"), versioned(live_db, account, "note")
+    queued = [queue(engine, account, article), queue(engine, account, note)]
+    work(engine, config, lambda: whole)
+    assert received(remote) == [sent(json.dumps([public], sort_keys=True))]
+    assert received(local) == [sent(json.dumps([private], sort_keys=True))]
+    assert [job(live_db, j) for j in queued] == [("succeeded", None)] * 2
 
 
 @pytest.mark.parametrize("when", ["queued", "routed", "looked_up"])
@@ -722,6 +778,40 @@ def test_a_job_s_lease_that_runs_out_before_the_request_is_written_sends_nothing
         assert outcomes(live_db, it.account) == [("succeeded", None), ("failed", "lease_lost")]
 
 
+@pytest.mark.parametrize(("lease", "sent_out"), [(1, False), (30, True)], ids=["runs out", "holds"])
+def test_a_job_s_lease_that_runs_out_while_its_run_waits_to_be_recorded_records_nothing(
+    engine: Engine, live_db: LiveDatabase, public_job: PublicJob, lease: int, sent_out: bool,
+) -> None:  # fmt: skip
+    """R4-02: the job's lease is left `lease` seconds, its token kept (as when its renewals stop), and another
+    transaction holds the article's row FOR UPDATE (as a save merging into it does) for two seconds, so the run waits
+    that long for the key share it is recorded with, after the lease was checked. Run out by then: `lease_lost`, rolled
+    back, so no run and no reservation stay, and nothing goes out. Left long enough: sent."""
+    it = public_job
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET lease_expires_at = clock_timestamp() + make_interval(secs => %s) WHERE id = %s",
+                   (lease, it.job.id))  # fmt: skip
+    with psycopg.connect(live_db.admin_url) as holder:
+        holder.execute("SELECT 1 FROM resources WHERE id = %s FOR UPDATE", (it.call.resource_ids[0],))
+        let_go = threading.Timer(2.0, holder.rollback)
+        let_go.start()
+        started = time.monotonic()
+        try:
+            if sent_out:
+                assert egress.send(engine, it.config, it.call, timeout=5).status == 200
+            else:
+                assert refused(engine, it.config, it.call) == "lease_lost"
+            took = time.monotonic() - started
+        finally:
+            let_go.cancel()
+    assert took >= 1.5  # it waited for the article's row
+    if sent_out:
+        assert received(it.remote) == [sent(it.control), sent(it.mark)]
+        assert outcomes(live_db, it.account) == [("succeeded", None)] * 2
+    else:
+        assert received(it.remote) == [sent(it.control)]
+        assert outcomes(live_db, it.account) == [("succeeded", None)]
+
+
 def test_a_job_s_run_is_settled_after_the_job_s_row(
     engine: Engine, live_db: LiveDatabase, public_job: PublicJob, monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
@@ -805,11 +895,13 @@ def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
     engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
     recorders: Callable[..., Recorder], remote_allowed: None,
 ) -> None:  # fmt: skip
-    """R3-01: a local_only article with a private title is routed to the host model in the private slot, and its
+    """R3-01, R4-01: a local_only article with a private title is routed to the host model in the private slot, and its
     content read for it. Right then, before the egress decides, the user puts a public title on the article and lets
     it go out (inherit), and the same entry is made a remote model and put in the public slot (its id kept). The egress
-    finds the entry no longer where it was routed (`entry_changed`): the job routes again and reads the article again,
-    and the remote model gets the public title, never the private one read for the host."""
+    finds the entry no longer where it was routed (`entry_changed`). Each attempt's prompt function keeps the messages
+    of every body it made and adds to them: the one given the private title makes no body for the remote model. The
+    attempt ends to be tried again (`Again`); the next attempt's prompt function reads the article anew, and the remote
+    model gets the public title alone."""
     account = make_account()
     settings(live_db, account)
     remote, local = recorders(), recorders()
@@ -818,23 +910,38 @@ def test_an_entry_made_remote_after_its_content_was_read_gets_it_read_again(
     routing(live_db, account, generation_private=moved)
     article, private = marked(live_db, account, "article", "local_only")
     public = f"PUBLIC-{secrets.token_hex(6)}"
-    made: list[str] = []
+    made: list[list[str]] = []  # by attempt, the titles each attempt's prompt function was given
 
-    def prompt(contents: Sequence[generate.Content]) -> dict[str, Any]:
-        body = titles(contents)
-        if not made:
-            with live_db.admin() as su:
-                su.execute("UPDATE resources SET title = %s, ai_policy = 'inherit' WHERE id = %s", (public, article))
-                su.execute("UPDATE provider_configs SET location = 'remote', base_url = %s WHERE id = %s",
-                           (url(remote), moved))  # fmt: skip
-                su.execute("UPDATE ai_settings SET routing_generation_private = NULL, routing_generation_public = %s"
-                           " WHERE workspace_id = %s", (moved, account.workspace_id))  # fmt: skip
-            made.append(body["messages"][0]["content"])
-        return body
+    def prompts() -> Prompt:
+        messages: list[dict[str, str]] = []  # kept from one body to the next
+        given: list[str] = []
+        made.append(given)
+
+        def prompt(contents: Sequence[generate.Content]) -> dict[str, Any]:
+            given.append(" + ".join(c.title for c in contents))
+            messages.append({"role": "user", "content": given[-1]})
+            if made == [[private]]:
+                with live_db.admin() as su:
+                    su.execute("UPDATE resources SET title = %s, ai_policy = 'inherit' WHERE id = %s",
+                               (public, article))  # fmt: skip
+                    su.execute("UPDATE provider_configs SET location = 'remote', base_url = %s WHERE id = %s",
+                               (url(remote), moved))  # fmt: skip
+                    su.execute("UPDATE ai_settings SET routing_generation_private = NULL,"
+                               " routing_generation_public = %s WHERE workspace_id = %s",
+                               (moved, account.workspace_id))  # fmt: skip
+            return {"messages": messages, "max_tokens": 16}
+
+        return prompt
 
     queued = queue(engine, account, article)
-    work(engine, config, prompt)
-    assert made == [private]  # the first body was made of the private title, read for the host
-    assert received(remote) == [sent(public)]
+    work(engine, config, prompts)
+    assert made == [[private]]  # read for the host; the prompt function that kept it was not called for the remote
+    assert job(live_db, queued) == ("retry_wait", "entry_changed")
+    assert received(remote) == [] and received(local) == []
+    with live_db.admin() as su:
+        su.execute("UPDATE jobs SET next_run_at = now() WHERE id = %s", (queued,))
+    work(engine, config, prompts)
+    assert made == [[private], [public]]
+    assert received(remote) == [sent(public)] and received(local) == []
     assert job(live_db, queued) == ("succeeded", None)
     assert outcomes(live_db, account) == [("failed", "entry_changed"), ("succeeded", None)]
