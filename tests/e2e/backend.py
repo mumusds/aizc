@@ -54,7 +54,8 @@ from app.security.passwords import hash_password
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en", "retry", "tokens", "devices", "models",
+    "ingest", "ingest_en", "retry", "tokens", "devices", "models", "model_saves",
+    "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw
@@ -71,10 +72,21 @@ SEARCH_PREFERENCES = {
     "search_prompt": ("prompt", "search"),
     "search_memo": ("prompt", "memo"),
 }
-MODELED = ("models",)  # accounts with AI on and a remote fake entry to test (tests/e2e/models.spec.ts)
+# Accounts with AI on and a remote fake entry: to test (tests/e2e/models.spec.ts), and to switch on and off while
+# saves get no answer (tests/e2e/model-saves.spec.ts).
+MODELED = ("models", "model_saves")
 # The remote fake entry: its name, its model, and its prices in US dollars per million tokens (a probe costs a few
 # millionths of a dollar).
 FAKE_REMOTE = ("替身云", "fake-m", '{"input": 1, "output": 1}')
+# Accounts whose workspace has never saved its settings (revision "1", as any such workspace) yet has an entry of its
+# own, the remote fake one under this name: a save meant for another such workspace would replace it
+# (tests/e2e/model-saves.spec.ts, ADR-042's acceptance item 7).
+UNSAVED_OWN = ("unsaved_other",)
+OWN_ENTRY = "乙的云"
+# Accounts with a second remote fake entry, switched on, under this name: another tab switches it while a save of the
+# first gets no answer, so what is saved then differs both from what the page asked for and from what it had read.
+SECOND = ("model_saves",)
+SECOND_ENTRY = "另一个云"
 # A model the instance runs, the fake's: a host entry may be added for it from the page. The fake connects nowhere.
 FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
@@ -169,10 +181,17 @@ def released(holds: Path | None, username: str) -> bool:
     return False
 
 
-def with_models(db: LiveDatabase, workspaces: list[UUID]) -> None:
+def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], second: list[UUID]) -> None:
     """Remote models allowed on the instance, and in each of `workspaces` AI on, remote calls for public content, and
-    the remote fake entry (FAKE_REMOTE), switched on: what the model tests test."""
+    the remote fake entry (FAKE_REMOTE), switched on: what the model tests test. In each of `unsaved`, the fake entry
+    alone, named OWN_ENTRY: no settings row, so its settings read as never saved. In each of `second`, another such
+    entry, named SECOND_ENTRY."""
     name, model, prices = FAKE_REMOTE
+    entry = (
+        "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
+        " enabled, capabilities) VALUES (%s, %s, 'remote', 'generation', 'fake', '', %s, true,"
+        " jsonb_build_object('prices', %s::jsonb))"
+    )
     with db.admin() as su:
         su.execute("INSERT INTO instance_settings(key, value) VALUES ('allow_remote_providers', 'true')")
         for workspace in workspaces:
@@ -181,12 +200,11 @@ def with_models(db: LiveDatabase, workspaces: list[UUID]) -> None:
                 " VALUES (%s, true, 'public_only')",
                 (workspace,),
             )
-            su.execute(
-                "INSERT INTO provider_configs(workspace_id, name, location, role, provider_type, base_url, model_name,"
-                " enabled, capabilities) VALUES (%s, %s, 'remote', 'generation', 'fake', '', %s, true,"
-                " jsonb_build_object('prices', %s::jsonb))",
-                (workspace, name, model, prices),
-            )
+            su.execute(entry, (workspace, name, model, prices))
+        for workspace in unsaved:
+            su.execute(entry, (workspace, OWN_ENTRY, model, prices))
+        for workspace in second:
+            su.execute(entry, (workspace, SECOND_ENTRY, model, prices))
 
 
 def handlers(
@@ -261,7 +279,11 @@ def main() -> None:
 def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
     accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
     failing = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in FAILING])
-    with_models(db, list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in MODELED])))
+
+    def workspaces(names: tuple[str, ...]) -> list[UUID]:
+        return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
+
+    with_models(db, workspaces(MODELED), workspaces(UNSAVED_OWN), workspaces(SECOND))
     # Readable by this user only, and never over another file: the passwords stay in the run's private directory.
     handle = os.open(accounts_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
