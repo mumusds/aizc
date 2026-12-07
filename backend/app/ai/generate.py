@@ -2,12 +2,12 @@
 slot, then sent through the egress, or left waiting for the connector.
 
 `step` routes the call (`routing.route`), then reads the content of the resources the call names itself, in the same
-transaction and on the same snapshot (REPEATABLE READ: the content is as it was when routed, never a later version of
-it under the policy read before; T053 R2-02), and has the request body made of that content only: the prompt function (`Request.prompt`)
-gets nothing else, no connection, so the body carries no content but that of the resources the call names and the
-egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the caller's part). The body
-is copied as soon as it is made, so nothing the prompt function keeps can change what is handed to the egress. A
-resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: nothing is generated (`Skipped`,
+transaction and on the same snapshot (REPEATABLE READ: the content is as it was when routed, never a later version of it
+under the policy read before; T053 R2-02), and has the request body made of that content only: the prompt function
+(`Request.prompt`) gets nothing else, no connection, so the body carries no content but that of the resources the call
+names and the egress decides on (ADR-031 point 4: the body and its resource_ids come from one source, the caller's
+part). The body is copied as soon as it is made, so nothing the prompt function keeps can change what is handed to the
+egress. A resource gone, or in the trash (`policy.READ_CALLABLE`), is not read: nothing is generated (`Skipped`,
 `resource_not_found`). Then:
 
 - no entry (`Route.entry_id` None): nothing is generated (`Skipped`, with routing's reason): content that no model may
