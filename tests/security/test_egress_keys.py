@@ -25,11 +25,13 @@ from sqlalchemy import Engine, event
 from test_ai_settings_api import REMOTE, as_written, put, signed_in
 from test_ai_settings_api import settings as settings_body
 from test_egress import VALID, call, remote_allowed, runs  # noqa: F401  (remote_allowed: a fixture, used by name)
+from test_egress_settlement import add_entry, made
 from test_outbound import OPENSSL, PAYLOAD, Recorder, allow, certificate, dns  # noqa: F401  (fixtures, asked for by name)
 
 from app.ai import egress as egress_module
 from app.ai import keys, outbound
 from app.ai.egress import send
+from app.ai.fake import Fake, address_taken
 from app.config import AppConfig
 from app.db import create_db_engine, set_context
 from app.main import create_app
@@ -328,6 +330,43 @@ def test_a_keyed_entry_on_http_sends_nothing_and_is_not_decrypted(
         assert "key_unreadable" not in stored(live_db, target["id"])[1]
     finally:
         plain.close()
+
+
+@pytest.mark.parametrize("when", ["before the call", "after the call was recorded"])
+def test_a_keyed_remote_fake_entry_sends_nothing_and_is_not_decrypted(
+    when: str, engine: Engine, live_config: AppConfig, live_db: LiveDatabase, make_account: Callable[..., Account],
+    endpoint: Recorder, monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """4c-3b R3-01: a key goes only over https and a remote fake entry's only address is none, so one holding a key
+    (written around setAISettings, which refuses it) is insecure_transport: not decrypted, and the fake takes
+    nothing, whether the key is there when the call is recorded or comes before its last hop."""
+    account = make_account()
+    (keyed,) = saved(live_config, account, REMOTE | {"base_url": address(endpoint), "api_key": KEY})
+    sealed, capabilities = stored(live_db, keyed["id"])
+    stand_in = add_entry(live_db, account, "remote", "", prices={"input": 1, "output": 1})
+    opened: list[bytes] = []
+    real = address_taken
+    asked: list[str] = []
+
+    def unseal(master: bytes, stored: bytes, associated: bytes) -> str:
+        opened.append(stored)
+        return KEY
+
+    def taken(location: str, provider_type: str, address: str) -> bool:
+        asked.append(address)
+        if when == "after the call was recorded" and len(asked) == 2:  # the fake's last hop
+            plant(live_db, str(stand_in), sealed, capabilities["key_mac"])
+        return real(location, provider_type, address)
+
+    monkeypatch.setattr(keys, "unseal", unseal)
+    monkeypatch.setattr(egress_module, "address_taken", taken)
+    if when == "before the call":
+        plant(live_db, str(stand_in), sealed, capabilities["key_mac"])
+    fake = Fake()
+    with pytest.raises(egress_module.Blocked) as caught:
+        send(engine, config(live_config), made(account, stand_in), timeout=5, fake=fake)
+    assert (caught.value.reason, fake.calls, opened) == ("insecure_transport", [], [])
+    assert len(asked) == (2 if when == "after the call was recorded" else 1)
 
 
 def test_the_mark_spares_a_key_entered_again_meanwhile(
