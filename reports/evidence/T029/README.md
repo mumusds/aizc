@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`；第 6 片 `review-g5.md`。
 
 ## 第 1 片做了什么
 
@@ -180,6 +180,18 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - `provider_in_use` 的文案改为只说嵌入档案，错误码不变。
 - 名额的验收（`tests/security/test_egress_settlement.py`）：20 个 remote 替身条目各有运行，再加一个 422；删掉一个、加一个新模型，新条目经出口调用成功；只被运行引用的条目改模型名成功，旧运行仍记着旧名；被档案引用的条目删除、改模型仍 409。
 
+## 第 6 片做了什么
+
+G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代码；属护栏改动，由人合并。审核记录 `reports/evidence/T029/review-g5.md`：4 轮后按收敛检查停审（高、中级 9、7、7、7），收口复核 1 高 3 中，修复后第 1 次、第 2 次复核各 1 中，第 3 次复核通过。
+
+- `tests/conftest.py` 的 `pytest_collection_modifyitems` 是最外层的包装：收集到 tests/evaluation 的运行，在第一个用例之前按 `tests/live_model.py` 的 `filtered` 与 `refusal` 判定，有理由就以用法错误（退出码 4）结束，理由里不出现所给的值。
+  - `filtered`：带 `--run-live` 的运行只运行 tests/evaluation，并运行它的全部（REQUIRED 的用例各一次，每个 .py 文件都有条目，`-k`、`-m`、`--deselect`、`--lf` 筛选前后条目相同）。
+  - `refusal`：依次要 `--run-live`、不带 `--showlocals`、不用 `python -O`、`TECHVAULT_RUN_LIVE_TESTS=1`、模型与金额（https 地址，密钥不在地址与模型名里，金额是 setAISettings 收的数），最后是人签名的 `extra_billable_test_api_calls`：按 `scripts/run_gates.py` 在启动 G5 之前的做法判定，只问本仓库自己配置的 origin，期间去掉 git 的本地变量与 `TECHVAULT_LIVE_*`，出错就不批准。
+- G5 的连通性用例经 setAISettings 存下唯一的条目，经出口发一次合成文本的调用（`max_tokens` 16，不给替身），核对：请求由正式适配器经网络发出，没有走替身的最后一跳；服务商的回复写明模型版本，`send` 交给调用方的回复与它一致；运行记下模型、用量与费用，预留不超过每日预算；记下的内容里没有密钥。结果写到 `reports/runtime/g5/`，已发出却失败的调用也写，写之前查密钥（原样、JSON 转义、百分号编码）。
+- `tests/evaluation/test_evaluation_set.py` 在人签名的评测集（ADR-025，T099）接入之前一直失败：G5 不会只凭这一次调用通过。
+- G6 的 `tests/security/test_live_model_entry.py`（50 个用例）对本机的 https 记录端点验证同样的步骤，不连真实模型、不产生费用。
+- docs/20 第 4 节写明 G5 怎么运行、要什么、证据在哪里。
+
 ## 已知边界与后续
 
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
@@ -207,4 +219,5 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 写回取锁是轮询：条目行一直有新的 `FOR SHARE` 持有者接力（最后一跳不断开始）时，可能每次都拿不到，直到等待上限，然后按锁被占用处理（worker 再写回一次、交给回收器，回收器下一轮再试）。等待有上限，不会无限期持有任务行（4c-2b 收口修复的取舍）。第一次尝试总会发出，它之前的两次往返（读 `lock_timeout`、建保存点）已用完上限时也一样；这一次是 `NOWAIT`，不在数据库里等待，所以至多比上限多一次往返（收口复核之后第 1 次复核的跟进意见）。
 - `PROBE_RUNS`（4c-2a 的 `ends`）取第一条失败运行的错误码，不看 `checked_at`；`DECIDED`（4c-2b）只取 `checked_at` 是固定时刻的运行。两者只有在运行的 `result` 被绕过出口改坏时才会不一致：任务按前者以 `failed` 收尾，写回找不到合格的 `failed` 运行就不写，条目保持原样（4c-2b 审核时发现）。
 - ADR-036 第 7 条放开了“只被运行引用的条目改模型身份、删除”，setAISettings 原来仍按 ADR-030 的旧规则挡住（4c-2b 审核时发现），4c-3c 已放开。
+- 执行器启动 G5 之后才在收集阶段发现撤权（pytest 退出码 4）时，`scripts/run_gates.py` 记为 FAIL；ADR-036 第 12 条要求未授权记为 NOT_RUN。要在执行器里约定可识别的撤权结果，属护栏改动，交给人决定；FAIL 比 PASS 保守（第 6 片第 2、3、4 轮与收口复核的跟进意见）。
 - 替身条目的版本跨升级：main 的编码把 remote 替身的空地址与显示为空的不合规地址算成同一个版本，4c-3b 保持空地址的版本不变（升级之前的确认仍然有效），所以升级前对不合规地址的替身入队的探测，条目改为空地址后仍会匹配。生产不注册替身，替身条目的探测在生产里总以 `fake_unavailable` 失败，这个方向没有实际后果；测试库每次重建（4c-3b 第 3 轮的跟进意见与第 4 轮 R4-02 的取舍）。
