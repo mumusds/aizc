@@ -88,6 +88,7 @@ docker compose -f compose.production.template.yaml --env-file .env up -d db
 # 以 techvault_bootstrap 执行 database/roles.example.sql 的前半部分：建两个角色、把数据库交给迁移角色、建两个扩展
 docker compose -f compose.production.template.yaml --env-file .env --profile ops run --rm migrate   # 迁移角色执行迁移
 # 再执行 roles.example.sql 的授权部分（必须在建表之后）
+# 用本机嵌入模型时，先按第 6 节第 4 步起 embed、把 models 网段与模型写进 app_config.json，再执行下一行
 docker compose -f compose.production.template.yaml --env-file .env up -d    # migrate 属于 ops profile，不会随之启动
 curl -fsS https://你的域名/health/ready
 ```
@@ -103,7 +104,22 @@ curl -fsS https://你的域名/health/ready
 1. 把权重放进 models 卷的 `Qwen3-Embedding-0.6B/` 目录，并固定到模型仓库的一个版本，放好后核对校验和。2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，其中 `model.safetensors` 的 SHA-256 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`。容器以 10001 用户只读挂载这个卷，文件要对它可读。
 2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
 3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。
-4. 在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`。再把 models 网络的网段加进 `host_networks`：Compose 给它分的网段用 `docker network inspect` 查，网络重建后要再查一次。然后在设置页添加这个本机模型，放进嵌入槽位。
+4. api 与 worker 只在启动时读一次 `app_config.json`，所以首次启动时先起 embed、再写配置、最后起 api 与 worker：第 5 节启动 db、执行迁移与授权之后，先 `docker compose -f compose.production.template.yaml --env-file .env up -d embed`，这一步同时建好 models 网络；用 `docker network inspect` 查出它的网段（Compose 的网络名带项目名前缀，如 `ops_models`）。然后在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`；把这个网段加进 `host_networks`。最后再执行第 5 节的 `up -d`。已经在运行的实例改了 `app_config.json`（加模型、换网段，或者网络重建后网段变了）以后，要重建 api 与 worker，它们才会读到：`docker compose -f compose.production.template.yaml --env-file .env up -d --force-recreate api worker`。
+5. 在设置页添加这个本机模型并测试连接。设置页只管两个生成槽位（ADR-042），嵌入槽位要经接口 `setAISettings` 设置：在设置页的访问令牌里新建一个带 `settings:admin` 的令牌，读出设置，把 `routing.embedding` 设为这个条目的 id，连同其余设置与全部条目原样写回，`If-Match` 写读到的 `revision`；写完读回核对，再撤销令牌。
+
+   ```bash
+   API=https://你的域名/api/v1/settings/ai
+   curl -fsS -H "Authorization: Bearer $TOKEN" "$API" > ai.json
+   jq '{enabled, remote_content_policy, daily_budget, embedding_dimension, output_locale,
+        routing: (.routing + {embedding: ([.providers[] | select(.location == "host" and .role == "embedding"
+                                                                  and .model_name == "qwen3-embedding-0.6b")][0].id)}),
+        providers: [.providers[] | {id, name, location, role, provider_type, base_url, model_name, connector_id,
+                                    enabled, input_price, output_price}]}' ai.json > ai-write.json
+   curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+        -H "If-Match: \"$(jq -r .revision ai.json)\"" --data @ai-write.json "$API" | jq .routing
+   ```
+
+   得到 412 说明这期间设置被别处改过：重新读出再写。`tests/manual/check_local_embedding.py` 按这几步核对过（2026-12-07）。
 
 ## 7. 内网模型连接器
 

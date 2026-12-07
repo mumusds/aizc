@@ -1,6 +1,7 @@
 # 生产拓扑模板（规格 2.1，ADR-012）。techvault 的 serve、worker、migrate 命令与各镜像要在 M0–M6 实现。
 # caddy 与 db 两个服务的加固设置在 2026-11-29 用真实容器启动验证过（见 docs/21_DEPLOYMENT.md 第 1 节）；
-# api、worker、embed、ocr、egress 的镜像还不存在，整套拓扑没有完整启动过。它不是开箱即用的安装器。
+# api、worker、ocr、egress 的镜像还不存在（embed 用现成的 Text Embeddings Inference 镜像，2026-12-07 按本模板的限制单独
+# 启动过，见 docs/21 第 6 节），整套拓扑没有完整启动过。它不是开箱即用的安装器。
 #
 # 网络：edge 是唯一能出入互联网的网络，只有 caddy 在上面（证书申请也走它）；web 连接 caddy 与 api；
 # data 连接数据库；models 连接本机嵌入与文字识别；egress 与 outbound 只给抓取出口代理。
