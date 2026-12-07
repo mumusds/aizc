@@ -29,6 +29,14 @@ export interface Provider {
   retired: boolean;
 }
 
+/** A model the instance runs (AISettings.host_models): a host entry is one of these, all four fields the same. */
+export interface HostModel {
+  base_url: string;
+  provider_type: string;
+  role: Role;
+  model_name: string;
+}
+
 /** AISettings (contracts/openapi.yaml): the fields this page uses. */
 export interface AISettings {
   enabled: boolean;
@@ -41,13 +49,16 @@ export interface AISettings {
   output_locale: string | null;
   routing: Record<Slot, string | null>;
   providers: Provider[];
+  host_models: HostModel[];
   revision: string;
 }
 
-/** AIProviderWrite: an entry as it was read, its key left out so the stored one is kept. */
+/**
+ * AIProviderWrite: an entry as it was read, its key left out so the stored one is kept; a new entry has no `id` yet.
+ * `api_key`, only on an entry added or edited with a key, or with the stored one deleted (an empty string).
+ */
 export type ProviderWrite = Pick<
   Provider,
-  | 'id'
   | 'name'
   | 'location'
   | 'role'
@@ -58,7 +69,7 @@ export type ProviderWrite = Pick<
   | 'enabled'
   | 'input_price'
   | 'output_price'
->;
+> & { id?: string; api_key?: string };
 
 /** AISettingsWrite: the read-only fields (revision, spend, host models, each entry's state) are not sent. */
 export interface Write {
