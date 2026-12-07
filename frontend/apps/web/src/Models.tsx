@@ -15,6 +15,7 @@ import {
   refusal,
   refused,
   type Role,
+  type Slot,
   type Unsure,
   type Where,
   type Write,
@@ -40,6 +41,22 @@ const ROLE: Record<Role, MessageKey> = {
   rerank: 'settings.models.role.rerank',
 };
 const MOST = 20; // AISettingsWrite.providers' maxItems
+// ADR-042 point 6: the two generation slots set here, each with the places its entries may be in. The embedding and
+// rerank slots are not set on this page: they are sent back as read.
+const ROUTES: readonly { slot: Slot; name: MessageKey; note: MessageKey; places: readonly Where[] }[] = [
+  {
+    slot: 'generation_public',
+    name: 'settings.models.public',
+    note: 'settings.models.public_note',
+    places: ['remote', 'host', 'connector'],
+  },
+  {
+    slot: 'generation_private',
+    name: 'settings.models.private',
+    note: 'settings.models.private_note',
+    places: ['host', 'connector'],
+  },
+];
 const RETRY_MS = 3000; // a save not known to be made: the settings are read again after this, then twice as long, …
 const RETRY_MOST_MS = 30_000; // … up to this
 
@@ -57,7 +74,8 @@ function status(provider: Provider): [MessageKey, PillTone] {
  * one's place, role, model, prices (cloud entries) and state, each switched on and off, and deleted, here. An entry the
  * server stopped running but that is still switched on is named above the table: while it is, the server refuses every
  * save of these settings, so the page holds them back and offers to switch all such entries off in one save; switching
- * off or deleting any of them switches them all off in the same save.
+ * off or deleting any of them switches them all off in the same save. Below the table, the routing: AI generation on
+ * or off, and which entry each of the two generation slots names.
  *
  * Every change is one whole setAISettings (ADR-042 point 7). A save whose outcome is not known shows only a note
  * until the settings are read again: a newer revision is shown, with a word to check the change; the same revision
@@ -82,6 +100,7 @@ export function Models() {
   const inflight = useRef<Unsure | null>(null); // the save on its way, kept as not known if the page is left
   const page = useRef(0); // the page's showing: left and brought back is another, and earlier answers are not its
   const heading = useId();
+  const routes = useId();
   const asked = useRef(0); // the latest reading asked for: an earlier one answered later is old
   const opened = useRef(new AbortController()); // this opening of the section; aborted when it closes
   const away = useRef(false); // the page has been left: what comes now is not shown
@@ -461,6 +480,16 @@ export function Models() {
       };
     }, done);
   };
+  // A slot offers the generation entries that are switched on and not retired, in the places it allows. The entry it
+  // names now stays an option whatever its state, so the slot shows as it is (ADR-042 point 6).
+  const choices = (slot: Slot, places: readonly Where[]) =>
+    providers.filter(
+      (each) =>
+        each.id === settings.routing[slot] ||
+        (each.role === 'generation' && each.enabled && !each.retired && places.includes(each.location)),
+    );
+  const route = (slot: Slot, id: string | null) =>
+    save((body) => ({ ...body, routing: { ...body.routing, [slot]: id } }), [['settings.models.routed']]);
   return (
     <div className="stack">
       <section className="panel">
@@ -550,6 +579,50 @@ export function Models() {
           </table>
         </div>
         <p className="panel__foot">{text('settings.models.host_note')}</p>
+      </section>
+      <section className="panel">
+        <h2 className="panel__head">{text('settings.models.routing')}</h2>
+        <div className="panel__body">
+          <div className="setrow">
+            <div>
+              {text('settings.models.ai')}
+              <small>{text('settings.models.ai_note')}</small>
+            </div>
+            <Switch
+              on={settings.enabled}
+              label={text('settings.models.ai')}
+              disabled={busy}
+              onChange={() => save((body) => ({ ...body, enabled: !body.enabled }))}
+            />
+          </div>
+          {ROUTES.map(({ slot, name, note, places }) => (
+            <div className="setrow" key={slot}>
+              <div>
+                <label htmlFor={`${routes}${slot}`}>{text(name)}</label>
+                <small id={`${routes}${slot}-note`}>{text(note)}</small>
+              </div>
+              <select
+                id={`${routes}${slot}`}
+                className="input setrow__choice"
+                aria-describedby={`${routes}${slot}-note`}
+                value={settings.routing[slot] ?? ''}
+                disabled={busy}
+                onChange={(event) => route(slot, event.target.value || null)}
+              >
+                <option value="">{text('settings.models.none')}</option>
+                {choices(slot, places).map((each) => (
+                  <option key={each.id} value={each.id}>
+                    {text('settings.models.option', { where: text(WHERE[each.location]), name: each.name })}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ))}
+          <div className="setrow">
+            <div>{text('settings.models.secret')}</div>
+            <span className="muted">{text('settings.models.secret_none')}</span>
+          </div>
+        </div>
       </section>
     </div>
   );
