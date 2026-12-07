@@ -2,7 +2,7 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
-本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板。2026-11-29（ADR-012）在本机用真实容器启动过其中的 caddy 与 db，并用一个替身服务按 api 的配置验证了转发、内容安全策略、上传上限与“api 不能出网”；api、worker、embed、ocr、egress 的镜像还不存在，**整套拓扑没有完整启动过**。真正的部署演练是任务 T036 的内容。
+本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板。2026-11-29（ADR-012）在本机用真实容器启动过其中的 caddy 与 db，并用一个替身服务按 api 的配置验证了转发、内容安全策略、上传上限与“api 不能出网”；api、worker、ocr、egress 的镜像还不存在（embed 用现成的 Text Embeddings Inference 镜像，2026-12-07 按模板的限制在本机单独启动过，见第 6 节），**整套拓扑没有完整启动过**。真正的部署演练是任务 T036 的内容。
 
 ## 1. 形态
 
@@ -97,6 +97,13 @@ curl -fsS https://你的域名/health/ready
 ## 6. 本机模型
 
 `embed` 与 `ocr` 是两个只在内部网络的服务。首次启动需要下载模型权重：在构建镜像时打包进去，或启动前放进挂载卷，**不在运行时从外网下载**（worker 的出口代理不放行模型仓库）。建议的嵌入模型见 [模型与提示词](12_AI_PROVIDERS_PROMPTS.md)。
+
+嵌入服务（T053）用 Text Embeddings Inference 的 CPU 镜像（`EMBED_IMAGE`，固定到摘要），服务 Qwen3-Embedding-0.6B，接口与 OpenAI 的 `/v1/embeddings` 兼容，返回 1024 维、已归一化的向量。2026-12-07 用 `cpu-1.9`（摘要记在 `ops/.env.example`）按模板的限制在本机启动过：10001 用户、只读根文件系统、丢弃全部 capabilities、6 GB 内存上限、权重只读挂载、离线。步骤：
+
+1. 把权重放进 models 卷的 `Qwen3-Embedding-0.6B/` 目录，并固定到模型仓库的一个版本，放好后核对校验和。2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，其中 `model.safetensors` 的 SHA-256 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`。容器以 10001 用户只读挂载这个卷，文件要对它可读。
+2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
+3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。
+4. 在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`。再把 models 网络的网段加进 `host_networks`：Compose 给它分的网段用 `docker network inspect` 查，网络重建后要再查一次。然后在设置页添加这个本机模型，放进嵌入槽位。
 
 ## 7. 内网模型连接器
 
