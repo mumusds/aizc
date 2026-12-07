@@ -1589,6 +1589,8 @@ test('the routing panel: AI generation, the two generation slots with the entrie
       zh['settings.models.public'] + zh['settings.models.public_note'],
       zh['settings.models.private'] + zh['settings.models.private_note'],
       zh['settings.models.secret'],
+      zh['settings.models.budget'] +
+        zh['settings.models.spent'].replace('{spent}', 'US$0.00').replace('{budget}', zh['settings.models.unset']),
     ],
   );
   assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
@@ -1717,6 +1719,861 @@ test('a slot naming a retired entry lists it while it does; moved off it, the en
   assert.deepEqual(saved(sends[0]).body.routing, { ...ROUTING, generation_private: a.id });
   assert.deepEqual(names(), [zh['settings.models.none'], option('host', '甲')]);
 });
+
+// The daily budget (ADR-042 point 6, ADR-030 point 1).
+const budgetRow = (container: Element) => [...(routingPanel(container)?.querySelectorAll('.setrow') ?? [])][4];
+const lines = (container: Element) =>
+  [...(budgetRow(container)?.querySelectorAll('small') ?? [])].map((each) => each.textContent);
+/** The next UTC midnight in local time, hours and minutes (the prototype's U.hm). */
+const resumes = (now: number) => {
+  const at = new Date(now);
+  at.setUTCHours(24, 0, 0, 0);
+  return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+};
+const changeButton = (container: Element) =>
+  [...(budgetRow(container)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['settings.models.change'],
+  );
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const type = (value: string) =>
+  act(async () => {
+    const input = dialog()?.querySelector('input');
+    if (!input) return;
+    const set = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set;
+    set?.call(input, value);
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  });
+const saveButton = () =>
+  [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['common.save'],
+  );
+/**
+ * Enter in the amount, as a browser takes it: unless a handler takes the key, the form is submitted through its default
+ * button, the first submit button it owns (HTML's implicit submission). jsdom leaves that part out, so it is done here.
+ */
+const enter = () =>
+  act(async () => {
+    const input = dialog()?.querySelector('input');
+    const pressed = input?.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    const owned = [...(input?.form?.elements ?? [])];
+    const button = owned.find((each) => each instanceof dom.window.HTMLButtonElement && each.type === 'submit');
+    assert.equal(button, saveButton(), "Save is the default button of the amount's form");
+    if (pressed) saveButton()?.click();
+  });
+const SUBMITS = [
+  ['Enter', enter],
+  ['Save', () => click(saveButton())],
+] as const;
+
+for (const [budget, spent, unknown, unbounded, expected] of [
+  [null, 0, false, false, ['US$0.00 / ' + zh['settings.models.unset']]],
+  [10, 1.5, false, false, ['US$1.50 / US$10.00']],
+  [10, 1.5, true, false, ['US$1.50 / US$10.00', zh['settings.models.spent_unknown']]],
+  [10, 1.5, false, true, ['US$1.50 / US$10.00', zh['settings.models.unbounded']]],
+  [null, 1.5, false, true, ['US$1.50 / ' + zh['settings.models.unset'], zh['settings.models.unbounded_hint']]],
+  [10, 10, false, false, ['US$10.00 / US$10.00', zh['settings.models.used_up']]],
+  [
+    0,
+    0,
+    true,
+    true,
+    [
+      'US$0.00 / US$0.00',
+      zh['settings.models.spent_unknown'],
+      zh['settings.models.unbounded'],
+      zh['settings.models.used_up'],
+    ],
+  ],
+] as const) {
+  test(`the budget row for budget ${budget}, spent ${spent}${unknown ? ', some unknown' : ''}${unbounded ? ', some unbounded' : ''}`, async () => {
+    server(() =>
+      json(
+        200,
+        settings([], {
+          daily_budget: budget,
+          daily_spent: spent,
+          daily_spent_unknown: unknown,
+          daily_spent_unbounded: unbounded,
+        }),
+      ),
+    );
+    const container = await open();
+    const time = resumes(Date.now());
+    assert.equal(budgetRow(container)?.querySelector('div')?.firstChild?.textContent, zh['settings.models.budget']);
+    assert.deepEqual(
+      lines(container),
+      expected.map((line) => line.replace('{time}', time)),
+    );
+    assert.equal(changeButton(container)?.disabled, false);
+  });
+}
+
+test('the budget dialog: the budget as it is, in US dollars, with its note; cancel sends nothing', async () => {
+  const asked = server(() => json(200, settings([], { daily_budget: 0.29 })));
+  const container = await open();
+  await click(changeButton(container));
+  const named = dialog()?.getAttribute('aria-labelledby');
+  assert.equal(named && document.getElementById(named)?.textContent, zh['settings.models.budget']);
+  const input = dialog()?.querySelector('input');
+  assert.equal(dialog()?.querySelector(`label[for="${input?.id}"]`)?.textContent, zh['settings.models.dollars']);
+  assert.equal(input?.value, '0.29');
+  assert.equal(dialog()?.querySelector('.field__help')?.textContent, zh['settings.models.budget_note']);
+  const cancel = [...(dialog()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(
+    (each) => each.textContent === zh['common.cancel'],
+  );
+  await click(cancel);
+  assert.ok(dialog() === null);
+  assert.deepEqual(asked, [GET]);
+});
+
+for (const [entered, literal, shown] of [
+  ['0.29', '0.29', 'US$0.29'],
+  ['  12.5 ', '12.5', 'US$12.50'],
+  ['0', '0', 'US$0.00'],
+  ['1000000', '1000000', 'US$1,000,000.00'],
+  ['1000000.00', '1000000', 'US$1,000,000.00'],
+  ['', 'null', zh['settings.models.unset']],
+] as const) {
+  for (const [how, submit] of SUBMITS)
+    test(`the budget ${JSON.stringify(entered)} by ${how} is one whole save that sends ${literal}`, async () => {
+      const read = settings([entry({ name: '甲' })], { daily_budget: 3, revision: '7' });
+      const after = { ...read, daily_budget: literal === 'null' ? null : Number(literal), revision: '8' };
+      const sends: (RequestInit | undefined)[] = [];
+      const asked = server(
+        () => json(200, read),
+        keep(sends, () => json(200, after)),
+      );
+      const container = await open();
+      await click(changeButton(container));
+      await type(entered);
+      await submit();
+      assert.ok(dialog() === null);
+      assert.deepEqual(asked, [GET, PUT], 'sent once');
+      assert.equal(saved(sends[0]).ifMatch, '"7"');
+      assert.deepEqual(saved(sends[0]).body, { ...sent(read), daily_budget: after.daily_budget });
+      assert.match(String(sends[0]?.body), new RegExp(`"daily_budget":${literal.replace('.', '\\.')}[,}]`));
+      assert.equal(lines(container)[0], `US$0.00 / ${shown}`);
+      assert.deepEqual(notices(), []);
+    });
+}
+
+for (const entered of ['0.295', '1000000.01', '1000001', '-1', '1e3', '1,000', '.5', '5.', 'abc']) {
+  for (const [how, submit] of SUBMITS)
+    test(`the budget ${JSON.stringify(entered)} by ${how} is not an amount: the dialog says so and keeps the budget`, async () => {
+      const asked = server(() => json(200, settings([], { daily_budget: 3 })));
+      const container = await open();
+      await click(changeButton(container));
+      await type(entered);
+      await submit();
+      assert.ok(dialog() !== null);
+      assert.equal(dialog()?.querySelector('.field__error')?.textContent, zh['settings.models.bad_budget']);
+      assert.equal(dialog()?.querySelector('input')?.getAttribute('aria-invalid'), 'true');
+      assert.deepEqual(asked, [GET]);
+      assert.equal(lines(container)[0], 'US$0.00 / US$3.00');
+    });
+}
+
+test('while a save is on its way the budget cannot be changed', async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })]);
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  await click(switches(container)[0]);
+  assert.equal(changeButton(container)?.disabled, true);
+  await act(async () => answer(json(200, { ...read, revision: '2' })));
+  assert.equal(changeButton(container)?.disabled, false);
+});
+
+test('a retired entry still on holds the budget back, by name, before the dialog opens', async () => {
+  const asked = server(() => json(200, settings([entry({ name: '撤下的', location: 'host', retired: true })])));
+  const container = await open();
+  await click(changeButton(container));
+  assert.ok(dialog() === null);
+  assert.deepEqual(asked, [GET]);
+  assert.deepEqual(notices(), [zh['settings.models.retired_first'].replace('{name}', '撤下的')]);
+  assert.equal(lines(container)[0], 'US$0.00 / ' + zh['settings.models.unset']);
+});
+
+test('the budget dialog goes when the page is left, and is not open when it is back', async () => {
+  const read = settings([]);
+  server(
+    () => json(200, read),
+    () => json(200, read),
+  );
+  const container = await open();
+  await click(changeButton(container));
+  assert.ok(dialog() !== null);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  assert.ok(dialog() === null);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.ok(budgetRow(container) !== undefined);
+  assert.ok(dialog() === null);
+});
+
+test("the budget dialog's save gives focus back to Change once the save ends", async () => {
+  let answer: (response: Response) => void = () => {};
+  const read = settings([], { daily_budget: 3 });
+  server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  changeButton(container)?.focus();
+  await click(changeButton(container));
+  await type('5');
+  await enter();
+  assert.ok(dialog() === null);
+  assert.equal(changeButton(container)?.disabled, true);
+  assert.equal(document.activeElement, document.body, 'Change waits, so the dialog closing could not give it focus');
+  await act(async () => answer(json(200, { ...read, daily_budget: 5, revision: '2' })));
+  assert.equal(document.activeElement, changeButton(container));
+});
+
+test('a control that lost focus while its save was on its way has it back when the save ends, unless put elsewhere', async () => {
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })]);
+  server(() => json(200, read), later, later);
+  const container = await open();
+  const ai = aiSwitch(container) ?? undefined;
+  ai?.focus();
+  await click(ai);
+  ai?.blur(); // a browser moves focus off a control it disables; jsdom does not
+  await act(async () => answers[0]?.(json(200, { ...read, enabled: false, revision: '2' })));
+  assert.equal(document.activeElement, ai);
+  await click(ai);
+  ai?.blur();
+  const elsewhere = container.querySelector<HTMLElement>('.subnav a');
+  elsewhere?.focus();
+  await act(async () => answers[1]?.(json(200, { ...read, revision: '3' })));
+  assert.equal(document.activeElement, elsewhere);
+});
+
+const MIDNIGHT = Date.parse('2026-12-06T00:00:00Z');
+
+test('a new UTC day reads the spend again; until then the row says nothing of the last one; a failure is said once', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  const time = resumes(Date.now());
+  assert.deepEqual(lines(container), ['US$10.00 / US$10.00', zh['settings.models.used_up'].replace('{time}', time)]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  assert.deepEqual(lines(container), []);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'tried again when the time is worked out next');
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'failed again: not said again');
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET], 'not asked again while the reading is on its way');
+  await act(async () => answer(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  assert.deepEqual(notices(), [zh['auth.unavailable']], 'said once');
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET], 'read once for the day');
+});
+
+test("a save sent on the new day shows that day's spend; a reading asked before it is not shown", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10 });
+  const asked = server(() => json(200, read), later, later);
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => answers[0]?.(json(200, { ...read, daily_spent: 0 })));
+  await flush();
+  assert.deepEqual(lines(container), [], 'asked before the save: not shown');
+  assert.deepEqual(asked, [GET, GET, PUT], 'nothing read while the save is on its way');
+  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
+  await flush();
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, PUT], "sent on the new day: its answer is that day's");
+});
+
+test('a save sent before midnight and answered after it: the new day is read', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10 });
+  const asked = server(() => json(200, read), later, later);
+  const container = await open();
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT], 'nothing read while the save is on its way');
+  await act(async () => answers[0]?.(json(200, { ...read, enabled: false, revision: '2' })));
+  await flush();
+  assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+  assert.deepEqual(lines(container), []);
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  await act(async () => answers[1]?.(json(200, { ...read, enabled: false, daily_spent: 0.5, revision: '2' })));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+});
+
+test('a page left before the new day was read reads it once when back', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    noAnswer,
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+});
+
+const DAY = 86_400_000;
+
+test('a reading still on its way when another day begins is not shown; that day is read', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+    later,
+    later,
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000)); // a new day: its reading fails
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT + DAY - 20_000);
+  await act(async () => mock.timers.tick(15_000)); // five seconds before that day ends: tried again
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  await act(async () => mock.timers.tick(15_000)); // the day after begins before it answers
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET], 'the day after is read');
+  await act(async () => answers[0]?.(json(200, settings([], { daily_budget: 10, daily_spent: 10 }))));
+  await flush();
+  assert.deepEqual(lines(container), [], "the day before's spend is not shown");
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
+
+test("a budget save refused with 412 after midnight: the reading that follows is the new day's, and read once", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let refuse: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
+    () => new Promise<Response>((resolve) => (refuse = resolve)),
+    () => json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' })),
+  );
+  const container = await open();
+  await click(changeButton(container));
+  await type('20');
+  await enter();
+  await act(async () => mock.timers.tick(15_000)); // a new day while the save is on its way
+  await flush();
+  assert.deepEqual(asked, [GET, PUT]);
+  await act(async () => refuse(json(412, { error: { code: 'precondition_failed' } })));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(lines(container), ['US$0.00 / US$5.00'], 'read on the new day: shown');
+  assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'not read again');
+});
+
+test('a budget save refused with 412 just before midnight: a reading answered on the new day is read again', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' })),
+  );
+  const container = await open();
+  await click(changeButton(container));
+  await type('20');
+  await enter();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'read again on the day before');
+  await act(async () => mock.timers.tick(15_000)); // a new day before that reading answers
+  await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 9, revision: '2' }))));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'the new day is read');
+  assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+});
+
+for (const order of ['answered after the page works the time out', 'answered before'] as const)
+  test(`a reading asked just after midnight is of the new day, whenever the page works the time out (${order})`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    let answer: (response: Response) => void = () => {};
+    const asked = server(
+      () => json(200, settings([], { daily_budget: 10, daily_spent: 10, revision: '1' })),
+      () => json(412, { error: { code: 'precondition_failed' } }),
+      () => new Promise<Response>((resolve) => (answer = resolve)),
+    );
+    const container = await open();
+    await click(changeButton(container));
+    await type('20');
+    mock.timers.setTime(MIDNIGHT + 1_000); // the new day has begun; `now` has not been worked out since
+    await enter();
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET]);
+    const later = () => act(async () => mock.timers.tick(15_000));
+    if (order === 'answered after the page works the time out') await later();
+    await act(async () => answer(json(200, settings([], { daily_budget: 5, daily_spent: 0, revision: '2' }))));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+    if (order === 'answered before') await later();
+    await flush();
+    assert.deepEqual(asked, [GET, PUT, GET], 'asked on the new day: not asked again');
+    assert.deepEqual(lines(container), ['US$0.00 / US$5.00']);
+  });
+
+test('the page takes the day from the clock as it shows: the first showing after midnight reads the new day', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  const container = await open();
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await click(changeButton(container)); // shown again, before `now` is worked out
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  assert.deepEqual(lines(container), []);
+  await act(async () => answer(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+});
+
+test("settings asked for while the device's clock ran ahead past midnight are read again once it is set back", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT + 60_000 }); // two minutes ahead of the server
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })), // the server's day before
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 0 })),
+  );
+  const container = await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT - 60_000); // the clock set right
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET], 'asked for on what is now another day: read again');
+  mock.timers.setTime(MIDNIGHT + 5_000); // the real new day
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
+
+test('a reading asked for a day the clock has since gone back from is not waited for', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 10 })), later, later);
+  const container = await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + DAY + 1_000); // the clock runs a day ahead
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT + 1_000); // and is set right
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'this day is read now');
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
+
+for (const outcome of ['answered', 'failed'] as const)
+  for (const order of ['shown again first', 'answered first'] as const)
+    test(`a reading asked for a day the clock has since gone back from, ${outcome} (${order}), leaves the day shown`, async () => {
+      mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+      let answer: (response: Response) => void = () => {};
+      const asked = server(
+        () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+        () => new Promise<Response>((resolve) => (answer = resolve)),
+      );
+      const container = await open();
+      const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+      mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs past midnight
+      await time();
+      await flush();
+      assert.deepEqual(asked, [GET, GET]);
+      mock.timers.setTime(MIDNIGHT - 5_000); // and is set back to the day shown
+      if (order === 'shown again first') {
+        await time();
+        await flush();
+        assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+      }
+      await act(async () =>
+        answer(
+          outcome === 'answered'
+            ? json(200, settings([], { daily_budget: 10, daily_spent: 0 }))
+            : json(503, { error: { code: 'unavailable' } }),
+        ),
+      );
+      await flush();
+      await time();
+      await flush();
+      assert.deepEqual(lines(container), ['US$1.00 / US$10.00'], 'the day shown stays');
+      assert.deepEqual(notices(), []);
+      assert.deepEqual(asked, [GET, GET], 'nothing more read');
+    });
+
+test('a reading asked while the clock ran ahead is not waited for once it is set back and the real day begins', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 10 })), later, later);
+  const container = await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000); // a few seconds ahead of the server: asked before the server's midnight
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT - 2_000); // set right
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT + 20_000); // the real new day
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET], 'read for the real new day, not waited for the one asked before');
+  await act(async () => answers[0]?.(json(200, settings([], { daily_budget: 10, daily_spent: 10 }))));
+  await flush();
+  assert.deepEqual(lines(container), [], "the day before's spend is not shown");
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+});
+
+for (const outcome of ['answered', 'failed'] as const)
+  test(`a reading dropped as the clock was set back, ${outcome} on the real new day before the page shows, changes nothing`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const answers: ((response: Response) => void)[] = [];
+    const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+    const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 1 })), later, later);
+    const container = await open();
+    const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+    mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs ahead past midnight
+    await time();
+    await flush();
+    mock.timers.setTime(MIDNIGHT - 5_000); // set back: the reading is dropped
+    await time();
+    await flush();
+    mock.timers.setTime(MIDNIGHT + 20_000); // the real new day, not yet shown
+    await act(async () =>
+      answers[0]?.(
+        outcome === 'answered'
+          ? json(200, settings([], { daily_budget: 10, daily_spent: 10 }))
+          : json(503, { error: { code: 'unavailable' } }),
+      ),
+    );
+    await flush();
+    assert.deepEqual(notices(), []);
+    await time();
+    await flush();
+    assert.deepEqual(asked, [GET, GET, GET], 'the real new day is read');
+    assert.deepEqual(lines(container), []);
+    await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 10, daily_spent: 0 }))));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$10.00']);
+  });
+
+test('a 401 to a reading dropped as the clock was set back still ends the session', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+  );
+  await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET]);
+  mock.timers.setTime(MIDNIGHT - 5_000);
+  await time();
+  await flush();
+  await act(async () => answer(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login');
+});
+
+test('a dropped reading answered with 401 after the new day was asked: the newer reading ends the session', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(() => json(200, settings([], { daily_budget: 10, daily_spent: 1 })), later, later);
+  await open();
+  const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  mock.timers.setTime(MIDNIGHT + 1_000);
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT - 5_000);
+  await time();
+  await flush();
+  mock.timers.setTime(MIDNIGHT + 20_000);
+  await time();
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET]);
+  await act(async () => answers[0]?.(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  // Taken over by the newer reading, sent in the same session after it: that one answers for the session. (Had another
+  // tab signed in again meanwhile, this older answer must not end the new session.)
+  assert.equal(dom.window.location.pathname, '/settings/models');
+  await act(async () => answers[1]?.(json(401, { error: { code: 'not_authenticated' } })));
+  await flush();
+  assert.equal(dom.window.location.pathname, '/login');
+});
+
+test('the reading after a 412 is kept when the clock is set back before it answers, and shown', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const answers: ((response: Response) => void)[] = [];
+  const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1, revision: '1' })),
+    () => json(412, { error: { code: 'precondition_failed' } }),
+    later,
+    later,
+  );
+  const container = await open();
+  await click(changeButton(container));
+  await type('20');
+  mock.timers.setTime(MIDNIGHT + 1_000); // the clock runs past midnight
+  await enter();
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  mock.timers.setTime(MIDNIGHT - 5_000); // and is set back to the day shown before the 412
+  await act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+  await flush();
+  await act(async () => answers[0]?.(json(200, settings([], { daily_budget: 5, daily_spent: 1, revision: '2' }))));
+  await flush();
+  assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']], 'the settings read after the 412 are shown');
+  assert.deepEqual(asked, [GET, PUT, GET, GET], 'asked for on another day than this: this day is read');
+  await act(async () => answers[1]?.(json(200, settings([], { daily_budget: 5, daily_spent: 1, revision: '2' }))));
+  await flush();
+  assert.deepEqual(lines(container), ['US$1.00 / US$5.00']);
+});
+
+test('the time cloud models start again is the next midnight from the clock now, across a change of summer time', async () => {
+  const zone = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles'; // summer time begins on 8 March 2026: 00:00 UTC is 16:00, then 17:00
+  try {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-03-07T23:59:50Z') });
+    const zero = () => json(200, settings([], { daily_budget: 0, daily_spent: 0 }));
+    server(zero, zero);
+    const container = await open();
+    const used = (time: string) => zh['settings.models.used_up'].replace('{time}', time);
+    assert.deepEqual(lines(container), ['US$0.00 / US$0.00', used('16:00')]);
+    mock.timers.setTime(Date.parse('2026-03-08T00:00:01Z'));
+    await click(changeButton(container)); // shown again before `now` is worked out
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.00 / US$0.00', used('17:00')]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test('a save not known across midnight, judged by a reading of the new day, shows its spend and reads no more', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  let answer: (response: Response) => void = () => {};
+  const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10, revision: '1' });
+  const asked = server(
+    () => json(200, read),
+    () => new Promise<Response>((resolve) => (answer = resolve)),
+    () => json(200, { ...read, daily_spent: 0.5, revision: '2' }),
+  );
+  const container = await open();
+  await click(aiSwitch(container) ?? undefined);
+  await act(async () => mock.timers.tick(15_000)); // the new day while the save is on its way
+  await act(async () => answer(json(502, {})));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET]);
+  assert.deepEqual(notices(), [zh['settings.models.check_change']]);
+  assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(asked, [GET, PUT, GET], 'read on the new day: not read again');
+});
+
+for (const what of ['reading', 'resend'] as const)
+  test(`a save not known, whose ${what} goes before midnight and answers after it: the new day is read`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const answers: ((response: Response) => void)[] = [];
+    const later = () => new Promise<Response>((resolve) => answers.push(resolve));
+    const read = settings([entry({ name: '甲' })], { daily_budget: 10, daily_spent: 10, revision: '1' });
+    const off = { ...read, enabled: false, revision: '2' };
+    const asked = server(
+      () => json(200, read),
+      () => json(502, {}),
+      what === 'reading' ? later : () => json(200, read), // the reading that judges the save
+      later, // the resend, or the new day's reading
+      later,
+    );
+    const container = await open();
+    await click(aiSwitch(container) ?? undefined);
+    await flush();
+    const before = what === 'reading' ? [GET, PUT, GET] : [GET, PUT, GET, PUT];
+    assert.deepEqual(asked, before);
+    await act(async () => mock.timers.tick(15_000)); // the new day
+    await act(async () => answers[0]?.(json(200, off)));
+    await flush();
+    assert.equal(aiSwitch(container)?.getAttribute('aria-checked'), 'false');
+    assert.deepEqual(lines(container), [], "the day before's spend is not shown");
+    assert.deepEqual(asked, [...before, GET], 'the new day is read');
+    await act(async () => answers[1]?.(json(200, { ...off, daily_spent: 0.5 })));
+    await flush();
+    assert.deepEqual(lines(container), ['US$0.50 / US$10.00']);
+  });
+
+test('a failure of a later day is said again once a reading of the day before came in', async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  mock.timers.setTime(MIDNIGHT + DAY - 10_000);
+  await act(async () => mock.timers.tick(15_000)); // the day after
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET]);
+  assert.deepEqual(notices(), [zh['auth.unavailable'], zh['auth.unavailable']]);
+});
+
+for (const shown of ['pageshow first', 'the time first'] as const) {
+  test(`a page left before midnight and back after it reads the new day once (${shown})`, async () => {
+    mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+    const asked = server(
+      () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+      () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+    );
+    const container = await open();
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })),
+    );
+    mock.timers.setTime(MIDNIGHT + 60_000);
+    const time = () => act(async () => document.dispatchEvent(new dom.window.Event('visibilitychange')));
+    if (shown === 'the time first') await time();
+    await act(async () =>
+      dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    if (shown === 'pageshow first') await time();
+    await flush();
+    assert.deepEqual(asked, [GET, GET]);
+    assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+    await act(async () => mock.timers.tick(15_000));
+    await flush();
+    assert.deepEqual(asked, [GET, GET], 'read once');
+    assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+  });
+}
+
+test("a new day's reading that fails is said again after the page was left and brought back", async () => {
+  mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+  const asked = server(
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 10 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+    () => json(200, settings([], { daily_budget: 10, daily_spent: 1 })),
+    () => json(503, { error: { code: 'unavailable' } }),
+  );
+  const container = await open();
+  await act(async () => mock.timers.tick(15_000));
+  await flush();
+  assert.deepEqual(notices(), [zh['auth.unavailable']]);
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pagehide', { persisted: true })));
+  await act(async () => dom.window.dispatchEvent(new dom.window.PageTransitionEvent('pageshow', { persisted: true })));
+  await flush();
+  assert.deepEqual(lines(container), ['US$1.00 / US$10.00']);
+  mock.timers.setTime(MIDNIGHT + DAY - 10_000);
+  await act(async () => mock.timers.tick(15_000)); // the day after
+  await flush();
+  assert.deepEqual(asked, [GET, GET, GET, GET]);
+  assert.deepEqual(lines(container), []);
+  assert.deepEqual(notices(), [zh['auth.unavailable'], zh['auth.unavailable']], 'said for this showing of the page');
+});
+
+for (const [name, submit] of SUBMITS)
+  for (const revision of ['2', '1'])
+    test(`a budget entered as the new day's reading came in, by ${name}: ${revision === '2' ? 'changed elsewhere, not saved' : 'unchanged, saved'}`, async () => {
+      mock.timers.enable({ apis: ['setInterval', 'Date'], now: MIDNIGHT - 10_000 });
+      const read = settings([], { daily_budget: 10, daily_spent: 10, revision: '1' });
+      const again = { ...read, daily_budget: revision === '2' ? 3 : 10, daily_spent: 0, revision };
+      const sends: (RequestInit | undefined)[] = [];
+      const asked = server(
+        () => json(200, read),
+        () => json(200, again),
+        keep(sends, () => json(200, { ...again, daily_budget: 20, revision: '3' })),
+      );
+      const container = await open();
+      changeButton(container)?.focus();
+      await click(changeButton(container));
+      await type('20');
+      await act(async () => mock.timers.tick(15_000)); // read again while the dialog is open
+      await flush();
+      await submit();
+      await flush();
+      assert.ok(dialog() === null);
+      if (revision === '2') {
+        assert.deepEqual(asked, [GET, GET], 'not sent');
+        assert.deepEqual(notices(), [zh['settings.models.changed_elsewhere']]);
+        assert.deepEqual(lines(container), ['US$0.00 / US$3.00']);
+        assert.equal(document.activeElement, changeButton(container));
+      } else {
+        assert.deepEqual(asked, [GET, GET, PUT]);
+        assert.equal(saved(sends[0]).ifMatch, '"1"');
+        assert.equal(saved(sends[0]).body.daily_budget, 20);
+        assert.deepEqual(notices(), []);
+        assert.deepEqual(lines(container), ['US$0.00 / US$20.00']);
+      }
+    });
 
 test('a save kept for u1 is dropped as u2 signs in, though the home page opens; u1 signed in again only reads', async () => {
   const one = entry({ name: '一', location: 'host', role: 'embedding', retired: true });
