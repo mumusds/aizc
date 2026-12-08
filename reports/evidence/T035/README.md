@@ -32,7 +32,7 @@ T035 的验收：“后续处理失败时（M1 用测试替身让处理任务失
 ## 已知边界
 
 - 撤销只对 worker 还没写完的存入有效，网页上没有撤销按钮。使用者的重试不清零已做的次数，一个任务一共最多做 12 次；只有管理员的重试（`admin_job_action`）把次数清零（ADR-040）。
-- 失败回执上的“重试”只在提交它的账号与工作区里、第一次提交后 24 小时内、任务还有次数时出现（ADR-040）。次数用完、过了 24 小时，或一项因数据本身失败，只有“放回命令栏”。重试的请求还没有回答、或回 409 以后正在重新读任务与存入时，两个按钮都不显示（`frontend/apps/web/src/receipts.test.tsx` 的“after a 409, no remedy is offered while the save read after the job has not answered”）。
+- 失败回执上的“重试”只在提交它的那次登录里、第一次提交后 24 小时内、任务还有次数时出现（ADR-040）。同一账号在同一工作区重新登录以后，即使还在 24 小时内、任务还有次数，旧回执也只有“放回命令栏”（T001 审核 R3-04 定的“同一用户的新会话不重试旧会话的回执”；`review-ui.md` R1-01；`receipts.test.tsx` 的“signed in again as the same user, a failed save of the earlier session has no retry: it can be put back”）。次数用完、过了 24 小时，或一项因数据本身失败，只有“放回命令栏”。重试的请求还没有回答、或回 409 以后正在重新读任务与存入时，两个按钮都不显示（`frontend/apps/web/src/receipts.test.tsx` 的“after a 409, no remedy is offered while the save read after the job has not answered”）。
 - “只留链接”推迟到 T006；分阶段提交时保留 `ITEM_FAILED`，归 T006、T007（`review-api.md` 文末的后续待办）。
 - `getJob` 回答的 JSON 能解析、却缺 `state` 或 `attempt` 时，重试后的回执停在核对阶段，直到回到首页。合同里这两项是必填，只有服务器出错时才会这样（`review-ui.md` 文末）。
 - 删除被取消的首个任务以前，要先把取消的结局写到存入记录上，否则 `getIngestion` 会退回显示 accepted、processing 或 failed；任务行的保留期清理还没有任务号（M1 报告“留给后续任务的事”）。
