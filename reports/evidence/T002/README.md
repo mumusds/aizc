@@ -4,10 +4,10 @@
 
 | 片 | 内容 | 分支 | PR | 审核记录 |
 |---|---|---|---|---|
-| 合同 | ADR-044：拆分规则与向量（`intent_split.json`），存入管线按规则存 #标签与备注，`IngestionItem.tags`，第 3 条 `intent` 任务的合同文字 | `agent/t002-split-contract` | {PR_CONTRACT}（改合同，人合并） | `review-contract.md` |
-| 3a | `generate.step` 读这次存入的原请求（`Request.ingestion_id`、`Saved`），出口把调用的运行交给调用方（`Reply.run`） | `agent/t002-generate-save` | {PR_3A} | `review-3a.md` |
+| 合同 | ADR-044：拆分规则与向量（`intent_split.json`），存入管线按规则存 #标签与备注，`IngestionItem.tags`，第 3 条 `intent` 任务的合同文字 | `agent/t002-split-contract` | #104（改合同，人合并） | `review-contract.md` |
+| 3a | `generate.step` 读这次存入的原请求（`Request.ingestion_id`、`Saved`），出口把调用的运行交给调用方（`Reply.run`） | `agent/t002-generate-save` | #105 | `review-3a.md` |
 | 3b | `intent` 任务：入队条件、提示词、输出校验、存 AI 标签、`ai_runs.result.output_valid` | `agent/t002-intent-job` | {PR_3B} | `review-3b.md` |
-| 界面 | 回执在已存入的行上显示用户标签，同一资源的行随最新的读取同步 | `agent/t002-receipt-tags` | {PR_UI} | `review-ui.md` |
+| 界面 | 回执在已存入的行上显示用户标签，同一资源的行随最新的读取同步 | `agent/t002-receipt-tags` | #106 | `review-ui.md` |
 | 4 | 显式标签保存率的开发期评测、本文件、任务表与状态 | `agent/t002-done` | {PR_4} | 本片只加评测用例与记录 |
 
 合同 PR 接在 ADR-043（#102，人合并）之后。产品 PR 依次接在合同 PR 之后，合同 PR 合并进 main 以后再按 `merge-pr` 合并。
