@@ -17,7 +17,7 @@ import psycopg
 import pytest
 import test_egress
 from conftest import ROOT, LiveDatabase
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 from test_ai_settings_api import add_connector
 from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
@@ -104,6 +104,13 @@ def ingest_only(engine: Engine) -> None:
         pass
 
 
+DISCARDED = "intent reply discarded: not the contract's twice (job {})"  # the warning of a job ended invalid_output
+
+
+def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == pipeline.log.name]
+
+
 def intent_jobs(saver: Saver, ingestion_id: str) -> list[tuple[Any, ...]]:
     return saver.rows(
         "SELECT id, state, error_code FROM jobs WHERE ingestion_id = %s AND type = 'intent'", ingestion_id
@@ -128,7 +135,7 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
                 {"role": "system", "content": f"{prompt}\n\n{schema}"},
                 {"role": "user", "content": given},
             ],
-            "max_tokens": len(given.encode("utf-8")) + suggest.OUTPUT_ROOM,
+            "max_tokens": len(given.encode("utf-8")) + 4096,  # its UTF-8 bytes, and the room the job gives, written out
             "response_format": {"type": "json_object"},
         }
     ]
@@ -171,13 +178,15 @@ def test_a_reply_off_the_contract_is_asked_for_once_more_then_dropped(
 ) -> None:
     fake.reply_for("intent", answer)
     receipt = saver.save(ACCEPTANCE, **SENT)
-    with caplog.at_level(logging.WARNING, logger=suggest.log.name):
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
         work()
-    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    ((job, state, code),) = intent_jobs(saver, receipt["ingestion_id"])
+    assert (state, code) == ("failed", suggest.INVALID_OUTPUT)
+    assert warned(caplog) == [DISCARDED.format(job)]  # once, its id alone
     assert len(fake.bodies) == suggest.TRIES == 2 and fake.bodies[0] == fake.bodies[1]
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     assert tags_of(saver, item["resource_id"]) == [("ai", "user")]
-    assert "intent reply discarded" in caplog.text and "编程" not in caplog.text
+    assert "编程" not in caplog.text
     assert (
         saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
         == [(False,)] * 2
@@ -291,7 +300,15 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
 
 
-@pytest.mark.parametrize("code", sorted(suggest.UNANSWERED))
+# The egress's codes for a call that gave no reply to read (ADR-036's outcomes: no answer, an HTTP status, a reply cut
+# short, unframed or too large; ADR-044 point 3: its host not found too), written out here, not read from suggest
+RETRIED = [
+    "bad_reply", "connection_failed", "http_status", "incomplete_reply", "reply_too_large", "timed_out",
+    "unframed_reply", "unresolvable",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("code", RETRIED)
 def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
     monkeypatch: pytest.MonkeyPatch, live_config: AppConfig, code: str
 ) -> None:
@@ -311,7 +328,7 @@ def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
     assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Retry(code)
     monkeypatch.setattr(generate, "step", refusing("budget_exhausted"))
     assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Fail("budget_exhausted")
-    assert {"reply_too_large", "unresolvable"} <= suggest.UNANSWERED
+    assert set(RETRIED) == suggest.UNANSWERED  # and nothing else tried again
 
 
 RECORD = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result)
@@ -393,7 +410,7 @@ def test_an_earlier_attempt_s_call_that_ends_with_no_reply_gives_its_try_back(
 
 @pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
 def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
-    saver: Saver, engine: Engine, alone: None, dropped: int, code: str
+    saver: Saver, engine: Engine, alone: None, caplog: pytest.LogCaptureFixture, dropped: int, code: str
 ) -> None:
     """The second reply's check commits before the job's failure is written back; a worker gone in between leaves
     the job to the reaper, which ends it as its records say (JobType.ends), not lease_expired."""
@@ -409,8 +426,45 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
            WHERE id = %s RETURNING id""",
         job,
     )
-    jobs.reap(engine, uuid.UUID(str(ws)))
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        jobs.reap(engine, uuid.UUID(str(ws)))
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", code)]
+    assert warned(caplog) == ([DISCARDED.format(job)] if code == suggest.INVALID_OUTPUT else [])  # as the worker's
+
+
+class Late(Exception):
+    """A write-back's last check failing (its step's deadline passed): the end it was writing rolls back."""
+
+
+def test_a_job_s_end_rolled_back_warns_nothing_and_the_end_that_follows_warns_once(
+    saver: Saver, engine: Engine, alone: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The invalid_output warning follows the end's commit (JobType.ended's AfterCommit, R4-02)."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    for _ in range(suggest.TRIES):
+        saver.rows(RECORD, ws, job, "intent", "succeeded", '{"output_valid": false}')
+    claimed = jobs.claim(engine, ws, [pipeline.INTENT])
+    assert claimed is not None and claimed.id == job
+
+    def late() -> None:
+        raise Late
+
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        with pytest.raises(Late):
+            jobs.fail(engine, claimed, suggest.INVALID_OUTPUT, retryable=False, before_commit=late)
+        assert warned(caplog) == []
+        assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("running", None)]
+        saver.rows(
+            """UPDATE jobs SET attempt = max_attempts, lease_expires_at = now() - interval '1 minute'
+               WHERE id = %s RETURNING id""",
+            job,
+        )
+        jobs.reap(engine, ws)
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert warned(caplog) == [DISCARDED.format(job)]
 
 
 ENVELOPE = {"choices": [{"message": {"role": "assistant"}}]}
@@ -475,6 +529,146 @@ def test_a_confidence_is_stored_as_the_model_wrote_it(saver: Saver, fake: Record
            WHERE rt.resource_id = %s AND rt.assignment_source = 'ai'""",
         item["resource_id"],
     ) == [("编程", "0.123456789012345678901234567890")]
+
+
+def test_a_passing_reply_whose_write_back_raised_once_is_written_back_again(
+    saver: Saver,
+    fake: Recording,
+    work: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The handler keeps its outcome (worker.Handler.keeps_outcome, R5-02): a reply taken after one off the contract,
+    whose tags' transaction PostgreSQL refused once (a serialization failure, gone the next moment), is written back
+    once more in a transaction of its own, with its run's output_valid; it is not dropped, asked for again or counted
+    as spent."""
+    fake.answers = [reply(user_note="改写过的备注"), reply()]
+    stored, tries = suggest._store, []
+
+    def once(w: jobs.Writes, *args: Any, **kwargs: Any) -> None:
+        tries.append(1)
+        if len(tries) == 1:
+            w.execute(text("DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '40001'; END $$"))
+        stored(w, *args, **kwargs)
+
+    monkeypatch.setattr(suggest, "_store", once)
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert len(tries) == 2 and len(fake.bodies) == 2
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    assert saver.rows(
+        "SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
+        saver.account.workspace_id,
+    ) == [(False,), (True,)]
+    assert warned(caplog) == []
+
+
+def test_a_dropped_reply_s_record_refused_once_is_made_again_and_the_job_fails_for_its_replies(
+    saver: Saver,
+    fake: Recording,
+    engine: Engine,
+    work: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The second reply off the contract, on the job's last attempt, has its output_valid=false refused once by the
+    database, a serialization failure that aborts its transaction: the same record is made again in a transaction of
+    its own (R6-02, closing check 2), so the job fails invalid_output, not handler_error, and warns once, each call
+    with its own record."""
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+    checked, made = suggest._checked, []
+
+    def refused_once(w: Any, ws: uuid.UUID, run: uuid.UUID | None, valid: bool) -> None:
+        made.append(valid)
+        if made == [False, False]:  # PostgreSQL's own refusal: its transaction can take no more statements
+            w.execute(text("DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '40001'; END $$"))
+        checked(w, ws, run, valid)
+
+    monkeypatch.setattr(suggest, "_checked", refused_once)
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    saver.rows("UPDATE jobs SET max_attempts = 1 WHERE id = %s RETURNING id", job)
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 2 and made == [False, False, False]
+    assert (
+        saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
+        == [(False,)] * 2
+    )
+    assert warned(caplog) == [DISCARDED.format(job)]
+
+
+def test_a_resource_saved_again_takes_the_model_s_new_confidence_unless_locked(
+    saver: Saver, fake: Recording, work: Callable[[], None]
+) -> None:
+    """R6-03: the same link saved again (merged into its resource) asks the model again; a tag the AI gave it before
+    takes this reply's confidence, but one a user locked keeps its own."""
+    fake.answers = [
+        reply(),
+        reply(suggested_tags=[{**SUGGESTED[0], "confidence": 0.3}, {**SUGGESTED[2], "confidence": 0.6}]),
+    ]
+    first = saver.save(ACCEPTANCE, **SENT)
+    work()
+    (item,) = saver.status(first["ingestion_id"])["items"]
+    saver.rows(
+        """UPDATE resource_tags SET locked = true
+           WHERE resource_id = %s AND assignment_source = 'ai'
+             AND tag_id = (SELECT id FROM tags WHERE workspace_id = resource_tags.workspace_id AND name = '编程')
+           RETURNING tag_id""",
+        item["resource_id"],
+    )
+    again = saver.save(ACCEPTANCE, **SENT)
+    work()
+    assert [row[1:] for row in intent_jobs(saver, again["ingestion_id"])] == [("succeeded", None)]
+    assert len(fake.bodies) == 2
+    assert saver.rows(
+        """SELECT t.name, rt.confidence::text, rt.locked FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.resource_id = %s AND rt.assignment_source = 'ai' ORDER BY t.normalized_name COLLATE "C\"""",
+        item["resource_id"],
+    ) == [("GitHub", "0.6", False), ("编程", "0.8", True)]
+
+
+TWO = ACCEPTANCE + " https://github.com/yyy/yyy"  # a save that makes two resources
+
+
+def test_a_save_of_two_links_has_the_model_s_tags_on_each_but_a_key_one_s_user_gave_it(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """ADR-044 point 3: one call for the save; each suggested tag on every resource it made, with the model's
+    confidence, but on a resource whose user tagged it with that key meanwhile the user's alone stands."""
+    fake.reply_for("intent", reply(
+        raw_input=TWO, resource_urls=["https://github.com/xxx/xxx", "https://github.com/yyy/yyy"],
+        suggested_tags=[SUGGESTED[0], {**SUGGESTED[2], "evidence_end": len(TWO)}],
+    ))  # fmt: skip
+    receipt = saver.save(TWO, **SENT)
+    ingest_only(engine)
+    first, second = (item["resource_id"] for item in saver.status(receipt["ingestion_id"])["items"])
+    ws = saver.account.workspace_id
+    ((tag,),) = saver.rows(
+        "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, '编程', '编程') RETURNING id", ws
+    )
+    saver.rows(
+        """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+           VALUES (%s, %s, %s, 'user') RETURNING tag_id""",
+        ws, second, tag,
+    )  # fmt: skip
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert len(fake.bodies) == 1
+    assert tags_of(saver, first) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    assert tags_of(saver, second) == [("ai", "user"), ("GitHub", "ai"), ("编程", "user")]
+    assert saver.rows(
+        """SELECT rt.resource_id::text, t.name, rt.confidence::text
+           FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.workspace_id = %s AND rt.assignment_source = 'ai'
+           ORDER BY rt.resource_id = %s, t.normalized_name COLLATE "C\"""",
+        ws, second,
+    ) == [(first, "GitHub", "0.25"), (first, "编程", "0.8"), (second, "GitHub", "0.25")]  # fmt: skip
 
 
 def test_a_user_s_tag_of_a_key_the_model_gave_takes_its_place(
@@ -577,6 +771,45 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("[https://hooks.slack.com/services/T0/B0/abc](https://e.org/) 通知", False),
         ("[https://e.org/f?sig=abc](https://e.org/) 文件", False),
         ("[https://e.org/x](https://e.org/y) 看看", True),  # its control
+        # Markdown links side by side: each target ends where the save reads it to (R3-02)
+        ("[主页](https://example.org)[文档](https://example.net) 看看", True),
+        ("[主页](https://example.org)[通知](https://hooks.slack.com/services/T0/B0/abc) 看看", False),
+        # a webhook a browser opens, though the save reads no link in it (R3-01)
+        ("通知 https:\\\\hooks.slack.com\\services\\T0\\B0\\abc", False),
+        ("通知 https:/hooks.slack.com/services/T0/B0/abc", False),
+        ("通知 https://discord.com/x/../api/webhooks/1/abc", False),
+        ("只收 https: 开头的 https://e.org/x", True),  # a scheme with nothing after it is no URL
+        ("看看 https://example.org:70000/doc", False),  # no host a browser reaches (R4-01)
+        ("看看 https://example.123/doc", False),
+        ("看看 https://example.org:8443/doc", True),  # their control
+        ("看看 https://[fe80::1%25eth0]/doc", False),  # in brackets, no IPv6 address a browser takes (R5-01)
+        ("看看 https://[v1.example]/doc", False),
+        ("看看 https://[2001:db8::1]/doc", True),  # their control
+        # HTML markup or a character reference: what a browser or a Markdown renderer reads is not the text as
+        # written, so it is not checked whole and not asked about (re-check 1); a signature or not alike
+        ('<a href="https://e.org/f?a=1&amp;signature=abc">文件</a>', False),
+        ('<a href="https://e.org/f?a=1&amp;page=2">文件</a>', False),
+        ('<a href="https://e.org/f?a=1 b&signature=abc">文件</a>', False),  # a tag, no reference
+        ("[x](https://e.org/f?a=1&amp;signature=abc) 看看", False),  # a reference, no tag: a renderer reads it
+        ("看看 [x](https://example.org/f?a=1&amp;amp;sig=demo)", False),
+        ("看看 https://e&#127;x.org/doc", False),  # a numeric one
+        ("看看 <!-- 注释 --> https://e.org/x", False),  # a comment
+        ('<![CDATA[x> <a title="m"> ]]> https://e.org/x', False),
+        ("x<y 时 https://e.org/x", False),  # read as a tag: the rule errs on the side of not asking
+        ("<x-card.v2>指南</x-card.v2> https://e.org/x", False),  # a tag whatever its name holds (re-check 2)
+        ("版权 &copy 2026 https://e.org/x", False),  # a name HTML5 takes without its semicolon
+        ("看看 https://e.org/?lang=zh&region=cn", False),  # &reg in it, as HTML reads it: not asked
+        ("<zz:a\u0007b> https://e.org/x", False),  # no autolink with an ASCII control in it (re-check 3)
+        ("看看 <https://e.org/a\u00a0?sig=abc>", False),  # an autolink's target checked whole, past its U+00A0
+        ("<https://e.org/x> 看看", True),  # their controls: a Markdown autolink is no tag
+        ("看看 <https://e.org/a\u00a0b>", True),  # U+00A0 an autolink holds
+        ("看看 <https://e.org/r?next=https://e.org/read\u00a0?sig=abc>", False),  # a link nested in it too (re-check 4)
+        ("看看 <https://e.org/r?next=https://e.org/read\u00a0?page=2>", True),
+        ("看看 <https://e.org/r?u=https://>", True),  # a scheme alone is no URL
+        ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
+        ("a < b 时 https://e.org/x", True),
+        ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text
+        ("AT&T https://e.org/x", True),
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
@@ -586,7 +819,8 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
     receipt = saver.save(text)
     while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
         pass
-    assert [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]] == ["succeeded"]
+    statuses = [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]]
+    assert statuses and set(statuses) == {"succeeded"}
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
 
 
@@ -609,6 +843,35 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         ("https://open.larksuite.com/open-apis/bot/v2/hook/abc", True),
         ("https://discord.com/api/webhooks/1/abc", True),
         ("https://discordapp.com/api/webhooks/1/abc", True),
+        # as a browser opens it (R3-01): slashes or backslashes after the scheme, none too; dot segments, escaped or
+        # not, resolved; and as written; a subdomain, a versioned API, any case
+        ("https:///hooks.slack.com/services/T0/B0/abc", True),
+        ("https:\\\\hooks.slack.com\\services\\T0\\B0\\abc", True),
+        ("https:hooks.slack.com/services/T0/B0/abc", True),
+        ("https://discord.com/x/../api/webhooks/1/abc", True),
+        ("https://discord.com/x/%2E%2e/api/webhooks/1/abc", True),
+        ("https://discord.com/api\\webhooks\\1\\abc", True),
+        ("https://discord.com/api/webhooks/1/abc/../../..", True),  # as written: resolved, it is /api/
+        ("https://discord.com/api/x/../webhooks/abc/..", True),  # a last ".." leaves its directory: /api/webhooks/
+        ("https://ptb.discord.com/api/v10/webhooks/1/abc", True),
+        ("https://discord.com/API/Webhooks/1/abc", True),
+        ("https://?a=1", True),  # no host a browser reaches: taken as one (R4-01 for the rest)
+        ("https://example.org:70000/doc", True),  # a port out of range
+        ("https://e.org:8a/doc", True),  # a port that is no number
+        ("https://example.123/doc", True),  # ends in a number, and is no IPv4 address
+        ("https://1.2.3.4.5/doc", True),
+        ("https://08.1/doc", True),  # 08 is no octal number
+        ("https://[fe80::1%25eth0]/doc", True),  # in brackets: an IPv6 address with a zone (R5-01)
+        ("https://[v1.example]/doc", True),  # an IPvFuture
+        ("https://xn--zz.example/doc", True),  # an xn-- label that is no punycode
+        ("https:///e.org/x", False),  # their controls: a host as a browser reaches it, documentation paths
+        ("https://example.org:8443/doc", False),
+        ("https://0x7f.1/doc", False),  # an IPv4 address however written
+        ("https://[2001:db8::1]:8443/doc", False),  # an IPv6 address
+        ("https://bücher.example/doc", False),
+        ("https://discord.com/x/./y/../channels/1", False),
+        ("https://discord.com/developers/docs/resources/webhook", False),
+        ("https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot", False),
         ("https://open.feishu.cn/document/abc", False),
         ("https://discord.com/channels/1/2", False),
         ("https://slack.com/services/T0/B0/abc", False),  # not the webhooks' host

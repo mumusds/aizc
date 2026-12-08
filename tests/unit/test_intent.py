@@ -3,6 +3,7 @@ validation/reference.py's parse_intent passes too), and in linear time."""
 
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -36,20 +37,28 @@ def test_tags_are_found_outside_links_and_the_rest_is_kept(text: str, tags: list
     assert (list(said.tags), said.note) == (tags, note)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "#" + "a" * 2_000_000,  # one run far longer than a tag
-        "#a " * 700_000,  # many tags written again
-        "a#" * 1_000_000,  # many a "#" that starts none
-        " ".join(f"https://e.org/{i}#{i}" for i in range(100_000)),  # many links, each with a fragment
-    ],
-)
-def test_a_long_text_splits_in_linear_time(text: str) -> None:
+def _took(text: str) -> float:
     started = time.perf_counter()
     intent.split(text)
     intent.urls(text)
-    assert time.perf_counter() - started < 3.0
+    return time.perf_counter() - started
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        lambda n: "#" + "a" * (4 * n),  # one run far longer than a tag
+        lambda n: "#a " * (7 * n // 5),  # many tags written again
+        lambda n: "a#" * (2 * n),  # many a "#" that starts none
+        lambda n: " ".join(f"https://e.org/{i}#{i}" for i in range(n // 5)),  # many links, each with a fragment
+    ],
+)
+def test_a_long_text_splits_in_linear_time(written: Callable[[int], str]) -> None:
+    """Four times the text takes less than eight times as long (in quadratic time it would be sixteen): a ratio on
+    one machine, whatever its speed, where a fixed number of seconds failed on a slower CI runner. The longer text is
+    as long as before (500 000 times the unit); each is timed more than once, the fastest run counted."""
+    short, long = written(125_000), written(500_000)
+    assert min(_took(long) for _ in range(2)) < 8 * min(_took(short) for _ in range(3))
 
 
 def test_no_key_is_made_of_a_run_longer_than_a_tag(monkeypatch: pytest.MonkeyPatch) -> None:
