@@ -19,7 +19,7 @@ T035 的验收：“后续处理失败时（M1 用测试替身让处理任务失
 |---|---|
 | 失败以后原始输入仍在，可以重试 | 接口：`tests/security/test_cancel_retry_api.py::test_a_failed_save_job_is_retried_and_makes_its_items_once`、`test_only_a_failed_job_is_retried`、`test_a_job_runs_at_most_twelve_times_however_many_retries_are_asked`；界面：`frontend/apps/web/src/receipts.test.tsx`；三个浏览器引擎：`tests/e2e/retry.spec.ts` 的“a save whose job failed for good is retried from its receipt and followed until it is made” |
 | 撤销不删除别的来源也指向的资源 | `tests/security/test_cancel_retry_api.py::test_cancelling_a_save_deletes_nothing_another_save_points_to`、`test_a_cancel_keeps_each_item_s_result_already_committed`、`test_a_cancel_ends_each_job_of_the_save_not_yet_ended_and_leaves_the_others` |
-| 只有存入者本人、带对应权限才能撤销或重试 | `test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read`、`test_a_failed_job_of_another_type_is_not_the_user_s_to_retry` |
+| 只有同一工作区、带对应权限的调用者能撤销或重试（ADR-040 定的是工作区边界；同一工作区里不再按存入者区分，用例没有验证这一点） | `test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read`、`test_a_failed_job_of_another_type_is_not_the_user_s_to_retry` |
 
 ## 审核
 
@@ -31,8 +31,8 @@ T035 的验收：“后续处理失败时（M1 用测试替身让处理任务失
 
 ## 已知边界
 
-- 撤销只对 worker 还没写完的存入有效，网页上没有撤销按钮。一次存入的任务最多做 12 次（ADR-040）。
-- 失败回执上的“重试”只在发出那次存入的会话里、第一次提交后 24 小时内、任务还有次数时出现；其余情况只剩“放回命令栏”（M1 报告“已知问题”）。
+- 撤销只对 worker 还没写完的存入有效，网页上没有撤销按钮。使用者的重试不清零已做的次数，一个任务一共最多做 12 次；只有管理员的重试（`admin_job_action`）把次数清零（ADR-040）。
+- 失败回执上的“重试”只在提交它的账号与工作区里、第一次提交后 24 小时内、任务还有次数时出现（ADR-040）。次数用完、过了 24 小时，或一项因数据本身失败，只有“放回命令栏”。重试的请求还没有回答、或回 409 以后正在重新读任务与存入时，两个按钮都不显示（`frontend/apps/web/src/receipts.test.tsx` 的“after a 409, no remedy is offered while the save read after the job has not answered”）。
 - “只留链接”推迟到 T006；分阶段提交时保留 `ITEM_FAILED`，归 T006、T007（`review-api.md` 文末的后续待办）。
 - `getJob` 回答的 JSON 能解析、却缺 `state` 或 `attempt` 时，重试后的回执停在核对阶段，直到回到首页。合同里这两项是必填，只有服务器出错时才会这样（`review-ui.md` 文末）。
 - 删除被取消的首个任务以前，要先把取消的结局写到存入记录上，否则 `getIngestion` 会退回显示 accepted、processing 或 failed；任务行的保留期清理还没有任务号（M1 报告“留给后续任务的事”）。
