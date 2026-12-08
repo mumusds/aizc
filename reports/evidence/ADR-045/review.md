@@ -132,10 +132,32 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 | R4-1 | 高 | 把“IP 只认 ASCII 数字”写进参考实现，会撤掉参考实现已有的保护：`１０.０.０.１` 参考实现算 IP、边输边搜不发，产品两份实现放行 | 成立（参考实现 `_IP_RE` 用 `\d`；`backend/app/detect.py` 第 78 行 `_DIGIT = "[0-9]"`） | 第 12 条先定两处窄的方向：IP 的数字四份实现都认 ASCII 与全角 `０`–`９`、点也认全角 `．`；大小写四份都只按 ASCII（Python 的 `re.I` 让 `ſ` 匹配 `s`，JavaScript 不带 `u` 不匹配，已试），记为已知边界。T045 第一步同改 |
 | R4-2 | 中 | “标签只在内存”漏了原型：`design/web/app2.js` 与 `design/extension/app.js` 把标签存进 localStorage（`design/core.js` 的 `store`）；产品也看 `short`（`ingestions.py` 第 65–67 行） | 成立 | 第 12 条分开写产品与原型；原型由 T045 一并改；本记录第 18 行补注 |
 | R4-3 | 中 | 状态栏的同步状态、整理中的数量与三处模型没有任务接上（docs/39 第 5 条）；T029、T053 已完成 | 成立；而且普通使用者现在读不到这些：`getAISettings` 要 `settings:admin`，作业列表只有 `adminListJobs` | 第 4 条：内网模型归 T052（加了步骤）；其余四项归 T063，开工前按改合同流程定来源，定下之前不显示、不编造；R063 与 T063 的验收同改 |
-| R4-4 | 中 | 只说三页基线，漏了首页与命令菜单的英文界面和手机页 `w20-mobile`；760px 以下界面用 `--s-2` 与 `--fs-lg`，原型没有这条 | 成立（`frontend/apps/web/src/ui/ui.css` 第 509–519 行；`design/app.css` 第 308 行起的手机样式里没有 hero 命令栏） | 第 4 条写明原型照界面加上手机宽度的两项、要重新生成的六页；T099 加一步 |
+| R4-4 | 中 | 只说三页基线，漏了首页与命令菜单的英文界面和手机页 `w20-mobile`；760px 以下界面用 `--s-2` 与 `--fs-lg`，原型没有这条 | 成立（`frontend/apps/web/src/ui/ui.css` 第 509–519 行。这里原记“`design/app.css` 第 308 行起的手机样式里没有 hero 命令栏”不对：第 426 行起的另一段 760px 样式里有，内边距 10px、字号 16px，第 5 轮 R5-4 更正） | 第 4 条写明原型照界面加上手机宽度的两项、要重新生成的六页；T099 加一步 |
 
 #### 第 4 轮修复的验证
 
 - 受测提交：`98c13e42636d2acbc7b5a6cb8362de8e0bbfbf8c`，工作区干净；环境同上
 - 原始结果：`reports/runtime/adr045/verify-98c13e4/`（未入库），`run.txt` SHA-256 `9ef424dc960b88481783d3875ebb0d868194e13b926a37355053093e785fee0c`
+- 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
+
+### 第 5 轮
+
+- 审核的提交：`origin/main...f977675`，重点 `8f6a2a9..f977675`
+- 结论：changes_requested；高 1、中 2、低 1
+- 原始结果：`reports/runtime/codex-review-20261208T165209Z-r5.VhyNtA/review.json`（未入库），SHA-256 `6c50616b29dbdc58aa8c9df0b23666905df3aff9274ab3b17aa9cbdd56dd852e`
+- 三个数：高中级 3，误报 0，修复带进来的 2（R5-1、R5-2 出自第 4 轮的修复；R5-3 是第 4 轮补页面没补全，算修复不完整，不计）
+- 各轮高、中级条数：8、8、4、4、3
+- 修复提交：`d7f674d`（合同与文档）、`209b134`（清单）；`c284284` 把 `.ai/state.json` 的“待人决定”改为引用 ADR-045（第 3 轮的跟进），也在这一轮之后送审
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R5-1 | 高 | 第 4 轮只补回全角数字，仍让四份实现放行其他文字的数字与 Unicode 大小写变体；参考实现现在拦 `١٠.٠.٠.١` 与 `toKen: x` | 成立（Python：`re.search(r'\d', '١')` 为真，`re.search('token', 'toKen', re.I)` 为真） | 第 12 条改为原则“参考实现已经拦的不放行”：产品向参考实现看齐，IP 的数字认 Unicode 十进制数字（JavaScript 用带 `u` 的 `\p{Nd}`），大小写按 Unicode 简单折叠（`re.I`、`iu`；`toKen`、`paſſword` 两边结果相同，已试）；全角点是放宽，参考实现加上。运行时 Unicode 版本不同的个别字符记为已知边界与代价。T045 第一步同改 |
+| R5-2 | 中 | 第 4 轮说普通使用者读不到 `getAISettings`，可浏览器会话本来就有 `settings:admin` | 成立（`backend/app/auth.py` 的 `session_scopes` 与 `TOKEN_SCOPES`；设置页 `Models.tsx` 就这样读） | 本机嵌入与云端模型由 T063 读 `getAISettings`；只有同步状态与整理中的数量要改合同定来源。R063 与 T063 的验收、T063 的步骤同改 |
+| R5-3 | 中 | T099 漏了扩展原型：`e02-overlay` 用 hero 命令栏，`e03-capture` 用回执行，都加载 `design/app.css` | 成立 | 第 4 条与 T099 的步骤加上这两页；写明回执行的数值只改回执的行，资料库等列表不变 |
+| R5-4 | 低 | 原型 760px 以下已经有 hero 命令栏的写法（`design/app.css` 第 441–442 行：10px、16px） | 成立 | 第 4 条改为原型改用 `--s-2`、`--fs-lg`，差别只有内边距 2px；第 4 轮的核实记录同改 |
+
+#### 第 5 轮修复的验证
+
+- 受测提交：`209b134b35e608d24976e794b6b6ddb2eda32a71`，工作区干净；环境同上
+- 原始结果：`reports/runtime/adr045/verify-209b134/`（未入库），`run.txt` SHA-256 `3d861300aba03771563dcd3d9ac1aca90502a93a61d8fbf9efd2159f03447b82`
 - 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
