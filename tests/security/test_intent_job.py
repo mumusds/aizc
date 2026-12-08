@@ -792,6 +792,10 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ('<a href="https://e.org/f?title=a&quot;b&amp;signature=abc">文件</a>', False),
         ('<a href="https://e.org/f?title=a&quot;b&amp;page=2">文件</a>', True),  # its control
         ("<a href='https&#58;//hooks.slack.com/services/T0/B0/abc'>通知</a>", False),  # a scheme written as references
+        # a space in the value goes on (a browser escapes it), a line break in it is dropped
+        ('<a href="https://e.org/f?a=1 b&amp;signature=abc">文件</a>', False),
+        ('<a href="https://e.org/f?a=1 b&amp;page=2">文件</a>', True),  # its control
+        ('<a href="https://discord.com/api/web\nhooks/1/abc">通知</a>', False),
         ('看 <a href="https://e.org/f?t=a&quot;b&amp;signature=abc', False),  # in a tag left open, read as written
         ('看 <a href="https://e.org/f?t=a&quot;b&amp;page=2', True),  # its control
     ],

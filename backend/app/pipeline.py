@@ -712,7 +712,8 @@ def _written(input_text: str) -> list[str]:
                 if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
                     end = label
             found.append(source[start:end])
-    return found + [html.unescape(link) for link in found]  # an href in a tag left open: &amp; as a browser reads it
+    # each once; and as an href in a tag left open, its &amp; as a browser reads it
+    return list(dict.fromkeys([*found, *(html.unescape(link) for link in found)]))
 
 
 class _Values(HTMLParser):
