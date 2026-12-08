@@ -92,3 +92,13 @@
 |---|---|---|---|---|
 | C-01 | 中 | 推送前的 `verify-commit` 会放过本机信任的 OpenPGP 签名，与 `scripts/approvals.py` 的核验不一致 | 成立（`Git.verified` 的说明：只看退出码不够，还要 SSH 签名头与名单里的指纹） | 写成 docs/40 第 7 节的签名命令，核验按 `Git.verified` 的两个条件：提交头里有 SSH 签名，`%G?` 是 `G` 且指纹与自己的公钥相同 |
 | C-02 | 中 | 同页重新登录同一账号与工作区，可以复用探测的幂等键 | 成立（`frontend/apps/web/src/models.test.tsx` 第 5685 行起的用例） | 写明条目版本没变时，同页重新登录同一账号、回到同一工作区仍复用原键；整页刷新、另开标签页、换账号或工作区、条目改过版本（即使又改回原样）以后才换键 |
+
+## 再复核 1（`eb09074..fed2e28`）：通过
+
+高 0、中 0、低 1；误报 0；修复带进来的新问题 0。原始结果 `reports/runtime/codex-review-20261208T141709Z-rclosing.sXL5iv/review.json`，SHA-256 `ee98ad4226db66aa109ecc6d765f6099d61ba3c503f76ed446481b5cf2a691b4`。
+
+低级一条（C-02 的处理栏漏写了条目版本的条件；正文也补上“条目改过版本以后换键”，`frontend/apps/web/src/models.test.tsx` 第 5712 行起的用例）在 `2cbc821` 统一修改，不再送审。
+
+**结论：** 第 1–5 轮的高、中级条数是 11、7、6、6、6，按规则 5 停审；收口复核 2 条中级，修复以后再复核 1 通过。受审的最后提交是 `fed2e28`，之后只有低级修改 `2cbc821` 与本记录。
+
+**最终核对**（`2cbc821`，工作区干净，开发虚拟机，PostgreSQL 17 容器 `tv-pg17`）：`verify.py` 六档 PASS（manifest 288 个文件，docs 551、reference 413、design 50、db 31、prototype 56）；`gen_docs.py --check` 与 `check_contract_adr.py --base origin/main` 退出码 0；`approvals.py` 退出码 0；`checkpoint.py` 退出码 2，停在 M1 硬检查点，`approved_commit` 填 `428a2a41ee7a74b6c338d648bc9a7f01cd14d6da`。相对受测提交只改了证据与任务状态（`.ai/state.json`、`MANIFEST.json`、`reports/evidence/` 下的文件）。输出 `reports/runtime/m1/final-checks-2cbc821.out`，SHA-256 `5181c1955eaf4c73bba720a43d502dd16d2ac58fd10335dde02bee5f5037cefa`。门禁本身在受测提交上跑过（`milestone-M1.gates.json`），本 PR 的 CI 再跑一遍。
