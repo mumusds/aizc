@@ -30,6 +30,12 @@ handed to the egress. A resource gone, or in the trash (`policy.READ_CALLABLE`),
   other refusal is raised (egress.Blocked) for the handler to end or retry the job, or to drop it on `lease_lost` (the
   job is no longer the attempt's).
 
+A request about one save (`Request.ingestion_id`, the intent job's: ADR-044 point 3) is made of that save too: its raw
+request's text and type hints (`Saved`; not its command, which is for audit and statistics only), read in the same
+snapshot as the content, only while the resources the call names are every resource the save made or merged into, and
+the save has no item without one (else nothing is generated, `Skipped`, `save_changed`): its text may hold the link of
+an item routing never saw.
+
 Each body is made by a prompt function made for it (`Request.prompts`, T053 R4-01, R5-01): content read for the host
 never reaches a body made for a remote entry after routing again, and a body made again (at a new price, say) carries
 the content read for it alone, not that of an earlier one.
@@ -37,7 +43,7 @@ the content read for it alone, not that of an earlier one.
 
 import copy
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
@@ -63,6 +69,26 @@ READ_CONTENT = f"""
     SELECT r.id, r.type, r.title, r.user_note, v.canonical_ast
     FROM resources r LEFT JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
     WHERE r.workspace_id = :ws AND r.id = ANY(:ids) AND {policy.LIVE}"""  # noqa: S608
+# The save a request is about: its raw request's text and type hints, the resources its items made or merged into, and
+# whether an item has none.
+READ_SAVE = """
+    SELECT g.raw_payload->>'input_text' AS input_text, g.raw_payload #>> '{hints,type_hint}' AS type_hint,
+           g.raw_payload #>> '{hints,subtype}' AS subtype,
+           ARRAY(SELECT DISTINCT i.resource_id FROM ingestion_items i
+                 WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id AND i.resource_id IS NOT NULL) AS made,
+           EXISTS (SELECT 1 FROM ingestion_items i
+                   WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id AND i.resource_id IS NULL) AS unmade
+    FROM ingestions g WHERE g.workspace_id = :ws AND g.id = :id"""
+
+
+@dataclass(frozen=True)
+class Saved:
+    """The save a request is about (`Request.ingestion_id`): its raw request's input text and type hints, as it was
+    sent."""
+
+    input_text: str
+    type_hint: str | None
+    subtype: str | None
 
 
 @dataclass(frozen=True)
@@ -75,6 +101,7 @@ class Content:
     title: str
     user_note: str
     body: Mapping[str, Any] | None
+    saved: Saved | None = None  # the save the request is about, the same for every resource; None for no save
 
 
 @dataclass(frozen=True)
@@ -82,17 +109,19 @@ class Request:
     """A generation over some of a workspace's resources. `prompts` makes a new prompt function each time it is
     called, one for each body `step` has made: the function makes the request body from the resources' content, in the
     order of `resource_ids`, and the egress adds the model's name. What one prompt function keeps of what it was given
-    must not reach another (the caller's part, as the body's coming from the content alone is, ADR-031 point 4)."""
+    must not reach another (the caller's part, as the body's coming from the content alone is, ADR-031 point 4).
+    `ingestion_id`: the save the request is about, every resource of which it names (see the module's docstring)."""
 
     purpose: str
     prompt_version: str
     resource_ids: Sequence[UUID]
     prompts: Callable[[], Callable[[Sequence[Content]], Mapping[str, Any]]]
+    ingestion_id: UUID | None = None
 
 
 @dataclass(frozen=True)
 class Skipped:
-    reason: str  # routing's (Route.reason) or resource_not_found
+    reason: str  # routing's (Route.reason), resource_not_found or save_changed
 
 
 @dataclass(frozen=True)
@@ -106,6 +135,14 @@ def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tupl
     if set(rows) != set(ids):
         return None
     return tuple(Content(i, rows[i].type, rows[i].title, rows[i].user_note, rows[i].canonical_ast) for i in ids)
+
+
+def _saved(conn: Connection, workspace_id: UUID, ingestion: UUID, ids: Sequence[UUID]) -> Saved | None:
+    """The save, when the resources named are every one it made or merged into and none of its items is without one."""
+    row = conn.execute(text(READ_SAVE), {"ws": workspace_id, "id": ingestion}).one_or_none()
+    if row is None or row.unmade or set(row.made) != set(ids) or row.input_text is None:
+        return None
+    return Saved(row.input_text, row.type_hint, row.subtype)
 
 
 def step(
@@ -133,6 +170,11 @@ def step(
             contents = _contents(conn, workspace_id, ids)
             if contents is None:  # gone, or put in the trash, since it was routed
                 return Skipped("resource_not_found")
+            if request.ingestion_id is not None:
+                saved = _saved(conn, workspace_id, request.ingestion_id, ids)
+                if saved is None:
+                    return Skipped("save_changed")
+                contents = tuple(replace(content, saved=saved) for content in contents)
             # made by a prompt function of its own, then copied (a read-only mapping too, R6-03): the egress's own,
             # nothing kept elsewhere changes it
             body = copy.deepcopy(dict(request.prompts()(contents)))

@@ -1131,9 +1131,9 @@ def send(
     engine: Engine, config: AppConfig, call: Call, *, timeout: float = 60.0, fake: Fake | None = None,
     trust: Path | None = None,
 ) -> outbound.Reply:  # fmt: skip
-    """Checks, records and sends one model call; returns a 2xx reply that carries what its role must give back.
-    Raises Blocked otherwise. `fake`: the fake model a test registered, if any (ADR-036 point 10). `trust`: a
-    PEM file of the certificates a test trusts; otherwise the system's."""
+    """Checks, records and sends one model call; returns a 2xx reply that carries what its role must give back, with
+    the id of the call's run (`Reply.run`). Raises Blocked otherwise. `fake`: the fake model a test registered, if any
+    (ADR-036 point 10). `trust`: a PEM file of the certificates a test trusts; otherwise the system's."""
     end = time.monotonic() + timeout  # one deadline for every wait of the call
     # One copy of the body and of its resources is checked, hashed and sent. The caller must not change what it hands
     # over until this returns (ADR-031 point 4, with the body and its resource_ids coming from one source, T053). The
@@ -1224,4 +1224,4 @@ def send(
     ended = _finish(engine, call, run, state, result, settled)
     if state != "succeeded":
         raise Blocked(str(result["error"]), ended)
-    return reply
+    return replace(reply, run=run.run_id)  # its run, where the caller records what it made of the reply
