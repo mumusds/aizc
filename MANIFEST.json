@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T17:02:20Z",
+  "created_at": "2026-12-08T17:14:12Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14739180,
+  "total_bytes": 14740892,
   "files": [
     {
       "path": ".gitignore",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 56015,
-      "sha256": "7ed569739e2bc386e5452bcf14425b95ed4c1a4bb7c078dc05daf2fbc7707278"
+      "bytes": 56038,
+      "sha256": "23b848ec169a25bd07b6ff51c68442edc9e103bba33a31e43d43dca5455f4a22"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 27738,
-      "sha256": "4db345746a3ba0fa0533883c31a46844ad43af107e23f0db9cc5e73842f7388f"
+      "bytes": 27910,
+      "sha256": "8b1632fa7bd787bc7436340db58234d6a051fac9fc4311dafb198d0ef81dab51"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -735,7 +735,7 @@
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6687,
-      "sha256": "8a52b94dcca58b44fd7dd138903f79b3a591341c746ae47c1259718a0f5fdbff"
+      "sha256": "f0391d1f962705086b38c0c030b94b52c659cfa346c00189f3575f90c7188bd5"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 305275,
-      "sha256": "799cf690bdfad7072f71a9f35845f3a8237626bfaf7471369241582e06ffd52b"
+      "bytes": 306598,
+      "sha256": "6d3ecb8f05f0edf685867fc0d4af6b309aeb1d2a6bf0cc1c22fdc348871c8c48"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 85911,
-      "sha256": "ab9b3b46e20dc084be417cb980cc12c7518cd96361e51cddca0a4806644f56ff"
+      "bytes": 86105,
+      "sha256": "6a41af39cf8f9aff34c65d892227574e889fe2028037c3319929ecbd87afcc9e"
     },
     {
       "path": "tasks/IDEAS.md",
