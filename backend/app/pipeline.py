@@ -79,7 +79,8 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 
 jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
 # The next stage of a save with text (ADR-044 point 3): a model's suggested tags (app.ai.suggest runs it). Queued only
-# when every item was made or merged and its text is a short input in which detect_secret finds no signal (`_askable`).
+# when every item was made or merged and its text is a short input in which detect_secret finds no signal and no link
+# carries a credential (`_askable`).
 INTENT = "intent"
 jobs.register(
     jobs.JobType(INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}))

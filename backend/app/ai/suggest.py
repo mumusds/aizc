@@ -1,26 +1,26 @@
 """The intent job (T002, ADR-044 point 3; docs/12 section 6, prompts/intent.md): a model's suggested tags for a save.
 
-The ingest job queues it (pipeline.INTENT) once every item of a save whose text is a short input with no sensitive
-signal (pipeline._askable) was made or merged. It names every resource the save made or merged into in one generation
-(`generate.step` routes it: a private one makes the whole call private), and the body is made of what step read: the
-save's raw request (`generate.Saved`), from which the fields the server settles are worked out as the ingest job did
-(app.intent: the #tags, the note, the links' URLs; the type hints sent; no command, which is for audit and statistics
-only), and the language the saver reads model output in (their preference, the workspace's setting, their
-interface's). The model writes them back unchanged and adds suggested tags (each with its confidence and where in the
-input it found it) and the note's scope.
+The ingest job queues it (pipeline.INTENT) once every item of a save whose text is a short input, as written too, with
+no sensitive signal and no link carrying a credential (pipeline._askable) was made or merged. It names every resource
+the save made or merged into in one generation (`generate.step` routes it: a private one makes the whole call private),
+and the body is made of what step read: the save's raw request (`generate.Saved`), from which the fields the server
+settles are worked out as the ingest job did (app.intent: the #tags, the note, the links' URLs; the type hints sent; no
+command, which is for audit and statistics only), and the language the saver reads model output in (their preference,
+the workspace's setting, their interface's). The model writes them back unchanged and adds suggested tags (each with its
+confidence and where in the input it found it) and the note's scope.
 
 A reply is taken only when it is the contract's (intent.schema.json, `Intent`), with the server's fields exactly as
-given and every suggested tag's evidence within the input; else the model is asked once more, then nothing is taken (no
-lenient reading): the job fails, `invalid_output`, with a warning that holds no content. Each call's run records
-whether its output passed (`ai_runs.result.output_valid`, docs/12 section 7): one that did, in the transaction that
-stores its tags. What is taken is stored on each of the save's resources as tags from AI (`assignment_source='ai'`,
-with the confidence), none the resource has from its user (same key). The evidence is only checked: there is no
-column for it.
+given, every suggested tag's evidence within the input and its name one a tag can have (`storable`); else the model is
+asked once more, then nothing is taken (no lenient reading): the job fails, `invalid_output`, with a warning that holds
+no content. Each call's run records whether its output passed (`ai_runs.result.output_valid`, docs/12 section 7): one
+that did, in the transaction that stores its tags. What is taken is stored on each of the save's resources as tags from
+AI (`assignment_source='ai'`, with the confidence), none the resource has from its user (same key); of suggestions with
+one key, the first. The evidence is only checked: there is no column for it.
 
 No model (none routed, AI off, the content may go nowhere), a resource gone or a save changed since: nothing is
-generated, and the user's tags and note stay as the ingest job wrote them. A connector's entry has the job wait
-(T052). A model that gives no reply to read (not reached, timed out, an answer not 2xx or missing what a generation
-gives) has the job tried again later, as its attempts allow; any other refusal (a budget, a policy) fails it.
+generated, and the user's tags and note stay as the ingest job wrote them. A connector's entry has the job wait (T052).
+A model that gives no reply to read (not reached, timed out, an answer not 2xx or missing what a generation gives) has
+the job tried again later, as its attempts allow; any other refusal (a budget, a policy) fails it.
 """
 
 import functools
