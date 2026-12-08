@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_fetch
@@ -155,14 +156,27 @@ def connect(ip: str, port: int) -> bytes:
 
 
 def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
-    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    proxy: Proxy,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     site = sites()
     site.routes["/a?b=1"] = reply(200, b"through")
-    dns["pages.test"] = [["127.0.0.1"]]
+    dns["pages.test"] = [["127.0.0.1"], [test_fetch.OTHER_LOOPBACK]]  # a second lookup would answer elsewhere
+    looked_up: list[Any] = []
+    answer = socket.getaddrinfo
+
+    def counted(host: Any, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return answer(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", counted)
     page = fetch.fetch(through(allow(offline_config, site), proxy), f"http://pages.test:{site.port}/a?b=1")
     assert page.body == b"through"
     assert proxy.heads == [connect("127.0.0.1", site.port)]  # the checked address, never the name
+    assert looked_up.count("pages.test") == 1  # resolved once: the tunnel goes to the address that was checked
     assert [(path, headers["host"]) for _, path, headers in site.requests] == [("/a?b=1", f"pages.test:{site.port}")]
 
 
@@ -327,7 +341,7 @@ def test_an_ipv6_address_is_named_in_brackets(
 def test_a_candidate_the_proxy_does_not_reach_gives_way_to_the_next(
     offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
 ) -> None:
-    site = sites("0.0.0.0")  # noqa: S104 - reachable at both loopback addresses
+    site = sites(test_fetch.OTHER_LOOPBACK)  # the first address gets the proxy's 502, never a connection
     site.routes["/"] = reply(200, b"second")
     dns["pages.test"] = [["127.0.0.1", test_fetch.OTHER_LOOPBACK]]
     listed = tuple(RecordingEndpoint(ip=ip, port=site.port) for ip in ("127.0.0.1", "127.0.0.2"))  # type: ignore[arg-type]
@@ -341,7 +355,7 @@ def test_a_candidate_the_proxy_does_not_reach_gives_way_to_the_next(
 def test_the_proxy_s_name_is_resolved_for_each_address_tried(
     offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]]
 ) -> None:
-    site = sites("0.0.0.0")  # noqa: S104 - reachable at both loopback addresses
+    site = sites(test_fetch.OTHER_LOOPBACK)  # the first address gets the proxy's 502, never a connection
     site.routes["/"] = reply(200, b"second")
     first = Proxy()
     second = Proxy(test_fetch.OTHER_LOOPBACK, first.port)
@@ -387,21 +401,33 @@ def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
     site.routes["/"] = reply(200, b"ok")
     released, answered = threading.Event(), threading.Event()
 
-    def lookup(*args: object, **kwargs: object) -> list[object]:
-        released.wait(10)  # held until the test is done with it
+    def lookup(host: object, port: object, *args: object, **kwargs: object) -> list[object]:
+        if host == "pages.test":  # the site's name answers at once
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+        released.wait(10)  # the proxy's is held until the test is done with it
         answered.set()
         raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
 
+    deadlines: list[tuple[str, float]] = []
+    resolve = outbound.resolve
+
+    def recorded(host: str, port: int, end: float, pool: str = "remote") -> list[outbound.Candidate]:
+        deadlines.append((host, end))
+        return resolve(host, port, end, pool)
+
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(outbound, "resolve", recorded)
     config = allow(offline_config, site).model_copy(
         update={"egress_proxy": ProxyEndpoint(host="egress.test", port=3128)}
     )
     try:
         with pytest.raises(Failed, match=r"^timed_out$"):
-            fetch.fetch(config, site.url(), timeout=0.5)
+            fetch.fetch(config, f"http://pages.test:{site.port}/", timeout=0.5)
         assert not answered.is_set()  # the fetch ended at its deadline, not when the lookup gave up
     finally:
         released.set()
+    assert [host for host, _ in deadlines] == ["pages.test", "egress.test"]
+    assert deadlines[0][1] == deadlines[1][1]  # the proxy's lookup has the fetch's own deadline, not one of its own
     assert site.requests == []
 
 
