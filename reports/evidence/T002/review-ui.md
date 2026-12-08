@@ -33,3 +33,14 @@ Codex（GPT-6.2-Astra，只读，effort high：只动界面与它的用例）审
 | T002-UI-R3-02 | 低 | 窄屏上长标签名被截成省略号，只差结尾的两个标签看起来一样 | 成立：回执沿用附件标签的截断 | 回执里的标签可以换行，名称整个显示（`overflow-wrap: anywhere`）；样式用例检查它（去掉这条规则时用例失败）（`366da10`） |
 
 修复后：`frontend/apps/web/src/receipts.test.tsx`、`css.test.ts` 131 passed；`npm run lint`、`npm run typecheck`、prettier 通过。
+
+## 第 4 轮
+
+受审 `d78acd1`（第 3 轮的记录）。`raw/codex-review-20261208T020113Z-r4.1neMVy/review.json`，SHA-256 `3f6475c42c128bf0bc3b6bfbafda64ab3c4da3290cc89b78aaaa253f5b2721f5`。高 0、中 2、低 0（2 → 1 → 1 → 2）。第 4 轮不少于第 3 轮、第 3 轮不少于第 2 轮，按停审规则停审，修复后做收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-UI-R4-01 | 中 | 连续空格被折叠，两个不同的用户标签显示成同名 | 成立：`pipeline.tag_key` 只去掉首尾空白，`A B` 与 `A  B` 是两个标签，回执的标签继承 `white-space: normal` | 回执里的标签名称保留写下的每个空格（`white-space: pre-wrap`），仍可换行；样式用例检查它（`9047e82`） |
+| T002-UI-R4-02 | 中 | 乱序读取的用例没有覆盖持有最新标签的回执被挤出 | 成立：原用例释放挂起的读取时两条回执都在，恢复第 3 轮去掉的清理代码也通过 | 新用例：较早的回执再读一次得到最新标签，较晚的回执有一个更早开始、挂起的读取；再存 11 条把较早的回执挤出，释放挂起的读取后剩下的一行仍是最新标签。恢复第 3 轮去掉的清理代码时它失败、原用例仍通过（`9047e82`） |
+
+修复后：`npm test --workspace frontend/apps/web` 761 passed；`npm run check`（构建、格式、类型、ruff、mypy）退出码 0。
