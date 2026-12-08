@@ -13,12 +13,16 @@
   the file already in place, flushed again), and the shard's, the workspace's and the root's directories flushed, so
   the file and the entries that lead to it survive a crash once `put` returns. A collector that removes the file of
   a deleted row under the same row lock cannot remove it from under a `put` that brings the row back.
-- A file already in place is kept only if it is a regular file, 0600, with no other link, holding exactly the bytes;
-  any other file there (changed bytes, another mode, a hard link shared with another workspace, a link, a FIFO) is
-  replaced, never followed or waited on. A directory there is not: the store is unavailable for that content.
+- What is at a key is looked at through a handle that opens nothing (O_PATH), and only a regular file is then opened,
+  through that handle: a link, a FIFO, a socket or a device there is never followed, waited on or opened. A file
+  already in place is kept only if it is a regular file, 0600, with no other link, holding exactly the bytes; anything
+  else there (changed bytes, another mode, a hard link shared with another workspace, a link, a FIFO, a socket) is
+  replaced. A directory there is not: the store is unavailable for that content.
 - The same content saved again in a workspace is the same row, made available again if it was deleted or staged; its
   media type and file name stay the first ones. Content is refused when any row of the workspace with its hash is
-  quarantined, whatever that row's key; a row at the content's key whose hash or size is not the content's is corrupt.
+  quarantined, whatever that row's key. A key is fixed by the workspace and the hash, so a row of the content under
+  another key (a restore gone wrong), or a row at the key whose hash or size is not the content's, is corrupt: put
+  does not guess which row is right, and makes no second one.
 - A transaction that rolls back after `put` leaves a file without a row; removing such files is the collector's
   (ADR-048 point 5).
 - `read` checks the row (row-level security keeps it to the workspace set on the connection, and its key must be
@@ -42,9 +46,7 @@ from app.config import AppConfig
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 HANDLE = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC  # needs no permission on the directory itself
-# O_NONBLOCK: a FIFO in a file's place opens at once instead of waiting for a writer; a regular file ignores it
-FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-MISSING = frozenset({errno.ENOENT, errno.ELOOP, errno.ENOTDIR})  # nothing there, or a link where a name should be
+ENTRY = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC  # whatever is there, a link included, is looked at, not opened
 CHUNK = 1024 * 1024
 
 
@@ -121,6 +123,19 @@ def _subdirectory(parent: int, name: str, *, create: bool) -> int:
         os.close(handle)
 
 
+def _regular(shard: int, name: str) -> int | None:
+    """The file `name`, opened for reading, if it is a regular file; None for anything else there (a link, a
+    directory, a FIFO, a socket, a device), which is never opened. OSError when there is nothing (ENOENT) or the file
+    cannot be read (EACCES)."""
+    handle = os.open(name, ENTRY, dir_fd=shard)
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            return None
+        return os.open(f"/proc/self/fd/{handle}", os.O_RDONLY | os.O_CLOEXEC)  # the inode looked at, not the name
+    finally:
+        os.close(handle)
+
+
 def _contents(fd: int, size: int) -> bytes:
     """At most size + 1 bytes of the open file, read in bounded pieces."""
     pieces: list[bytes] = []
@@ -135,14 +150,16 @@ def _holds(shard: int, name: str, sha256: str, size: int) -> bool:
     """Whether the file `name` is a regular file, 0600, with no other link, holding exactly these bytes. When it is,
     it is flushed: bytes that came another way (a restore, a copy) may be only in the page cache."""
     try:
-        fd = os.open(name, FILE, dir_fd=shard)
+        fd = _regular(shard, name)
     except OSError as error:
-        if error.errno in MISSING or error.errno == errno.EACCES:  # a file not even its owner may read is replaced
+        if error.errno in (errno.ENOENT, errno.EACCES):  # a file not even its owner may read is replaced
             return False
         raise
+    if fd is None:
+        return False
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+        if stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
             return False
         if info.st_size != size or hashlib.sha256(_contents(fd, size)).hexdigest() != sha256:
             return False
@@ -221,9 +238,10 @@ def _put(
     for other in rows:
         if other.state == "quarantined" and other.sha256 == sha256:
             raise Quarantined(str(other.id))
-    row = next(found for found in rows if found.object_key == key)
-    if row.sha256 != sha256 or row.size_bytes != len(data):
-        raise Corrupt(str(row.id))
+    for other in rows:  # another key for the same content, or the key's row for other content
+        if other.object_key != key or other.sha256 != sha256 or other.size_bytes != len(data):
+            raise Corrupt(str(other.id))
+    row = rows[0]  # the only one: the key's
     try:
         with _directories(config, workspace_id, sha256, create=True) as (root, workspace, shard):
             if not _holds(shard, sha256, sha256, len(data)):
@@ -257,17 +275,18 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
         raise Corrupt(str(artifact_id))
     try:
         with _directories(config, workspace_id, row.sha256, create=False) as (*_, shard):
-            fd = os.open(row.sha256, FILE, dir_fd=shard)
-            try:
-                info = os.fstat(fd)  # a directory or a FIFO, or a size the row does not give, is not read at all
-                regular = stat.S_ISREG(info.st_mode) and info.st_size == row.size_bytes
-                data = _contents(fd, row.size_bytes) if regular else b""
+            fd = _regular(shard, row.sha256)
+            if fd is None:
+                raise Corrupt(str(artifact_id))
+            try:  # a size the row does not give is not read at all
+                sized = os.fstat(fd).st_size == row.size_bytes
+                data = _contents(fd, row.size_bytes) if sized else b""
             finally:
                 os.close(fd)
     except OSError as error:
-        if error.errno in MISSING:
+        if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):  # nothing there, or a link for a directory
             raise Corrupt(str(artifact_id)) from None
         raise StorageUnavailable(type(error).__name__) from None
-    if not regular or len(data) != row.size_bytes or hashlib.sha256(data).hexdigest() != row.sha256:
+    if not sized or len(data) != row.size_bytes or hashlib.sha256(data).hexdigest() != row.sha256:
         raise Corrupt(str(artifact_id))
     return Stored(row.id, row.sha256, row.size_bytes, row.media_type), data

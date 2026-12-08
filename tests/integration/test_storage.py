@@ -4,6 +4,7 @@ Runs as the runtime role, so row-level security applies as in production."""
 import errno
 import hashlib
 import os
+import socket
 import stat
 import threading
 import uuid
@@ -332,11 +333,22 @@ def test_a_directory_at_a_key_is_corrupt_for_read_and_unavailable_for_put_and_le
 
 
 def test_a_row_whose_size_is_not_its_file_s_is_corrupt_without_reading_the_file(
-    config: AppConfig, session: Session, make_account: Callable[..., Account]
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     account = make_account()
     with session(account) as conn:
         stored = storage.put(conn, config, account.workspace_id, b"small", "text/plain")
+    assert config.object_store_path is not None
+    inode = (config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)).stat().st_ino
+    reads: list[int] = []
+    real = os.read
+
+    def read(fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == inode:
+            reads.append(n)
+        return real(fd, n)
+
+    monkeypatch.setattr(os, "read", read)
     for size in (2**63 - 1, 6, 4):  # the largest bigint once made the read itself fail
         with session(account) as conn:
             conn.execute(
@@ -344,6 +356,36 @@ def test_a_row_whose_size_is_not_its_file_s_is_corrupt_without_reading_the_file(
             )
         with session(account) as conn, pytest.raises(storage.Corrupt):
             storage.read(conn, config, account.workspace_id, stored.id)
+    assert reads == []
+    with session(account) as conn:  # control: with its own size, the same file is read
+        conn.execute(text("UPDATE artifacts SET size_bytes = 5 WHERE id = :id"), {"id": stored.id})
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == b"small"
+    assert reads
+
+
+def test_a_socket_at_a_key_is_corrupt_for_read_and_replaced_by_put(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A socket cannot even be opened (ENXIO): what is at a key is looked at before anything is opened."""
+    account = make_account()
+    data = b"a socket took my place"
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert config.object_store_path is not None
+    path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    path.unlink()
+    monkeypatch.chdir(path.parent)  # a socket's path is limited to 108 bytes: bound by its name alone
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(path.name)
+        assert stat.S_ISSOCK(path.lstat().st_mode)
+        with session(account) as conn, pytest.raises(storage.Corrupt):
+            storage.read(conn, config, account.workspace_id, stored.id)
+        with session(account) as conn:
+            assert storage.put(conn, config, account.workspace_id, data, "text/plain") == stored
+    assert stat.S_ISREG(path.lstat().st_mode)
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
 
 
 @pytest.mark.parametrize("data", [b"not a pipe", b""])  # empty: a FIFO's size, 0, matches it
@@ -402,28 +444,35 @@ def test_a_deleted_artifact_saved_again_is_available_and_a_quarantined_one_is_re
         storage.read(conn, config, account.workspace_id, bad.id)
 
 
-def test_content_quarantined_under_any_key_is_refused_and_a_row_that_contradicts_its_content_is_corrupt(
-    config: AppConfig, session: Session, make_account: Callable[..., Account]
+@pytest.mark.parametrize("state", ["quarantined", "available", "deleted", "staged"])
+def test_a_row_of_the_content_under_another_key_refuses_the_content_and_makes_no_second_row(
+    state: str, config: AppConfig, session: Session, make_account: Callable[..., Account]
 ) -> None:
-    """Rows restored with a key written another way still carry their quarantine: the content is refused, not stored
-    again under the key it should have had."""
+    """A row restored with a key written another way: quarantined, its quarantine holds; otherwise it is corrupt,
+    since the key is fixed by workspace and hash and put does not guess which row is right."""
     account = make_account()
-    data = b"quarantined, restored under an odd key"
+    data = b"restored under an odd key"
     with session(account) as conn:
-        bad = storage.put(conn, config, account.workspace_id, data, "text/plain")
+        odd = storage.put(conn, config, account.workspace_id, data, "text/plain")
         conn.execute(
-            text("UPDATE artifacts SET state = 'quarantined', object_key = 'restored/elsewhere' WHERE id = :id"),
-            {"id": bad.id},
+            text("UPDATE artifacts SET state = :state, object_key = 'restored/elsewhere' WHERE id = :id"),
+            {"state": state, "id": odd.id},
         )
     assert config.object_store_path is not None
-    file = config.object_store_path / storage.object_key(account.workspace_id, bad.sha256)
+    file = config.object_store_path / storage.object_key(account.workspace_id, odd.sha256)
     file.unlink()
-    with session(account) as conn, pytest.raises(storage.Quarantined):
+    with session(account) as conn, pytest.raises(storage.Quarantined if state == "quarantined" else storage.Corrupt):
         storage.put(conn, config, account.workspace_id, data, "text/plain")
     assert not file.exists()
     with session(account) as conn:
-        assert conn.execute(text("SELECT id FROM artifacts")).scalars().all() == [bad.id]
-    with session(account) as conn:  # control: other content is stored
+        assert conn.execute(text("SELECT id FROM artifacts")).scalars().all() == [odd.id]
+
+
+def test_a_row_at_the_key_that_contradicts_the_content_is_corrupt(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    with session(account) as conn:
         good = storage.put(conn, config, account.workspace_id, b"other content", "text/plain")
     for change in ("sha256 = repeat('0', 64)", "size_bytes = size_bytes + 1"):
         with session(account) as conn:
