@@ -1488,7 +1488,7 @@
       "J14"
     ],
     "steps": [
-      "开工前按改合同流程把 ADR-045 第 12 条的七处约定与收口复核的三点写进 validation/reference_v2.py 与 contracts/vectors/secret_detect.json（每条至少一正一反），四份实现逐条通过：参考实现、后端、网页与原型 design/command-core.js（G0 的 validation/test_design.py 用同一份向量核对原型；原型现在会丢掉长文里的私钥，要一并改）。IP 的数字认 Unicode 十进制数字、点另外认全角 ．，大小写按 Unicode 的简单折叠，参考实现已经拦的不放行（ADR-045 第 12 条）。原型 design/web/app2.js 与 design/extension/app.js 存下的标签同样要清掉敏感值。边输边搜的防护不能关：live_search_guard 设为 false 不改变行为，设置页不提供这个开关（ADR-045 第 5 条）。",
+      "开工前按改合同流程把 ADR-045 第 12 条的七处约定与收口复核的三点写进 validation/reference_v2.py 与 contracts/vectors/secret_detect.json（每条至少一正一反），四份实现逐条通过：参考实现、后端、网页与原型 design/command-core.js（G0 的 validation/test_design.py 用同一份向量核对原型；原型现在会丢掉长文里的私钥，要一并改）。参考实现已经拦的不放行：每处约定都配正例，逐条确认四份实现不比参考实现窄；IP 的数字认 Unicode 十进制数字、点另外认全角 ．，大小写在匹配前把 İ、ı、ſ、K 换成 i、i、s、k、其余只按 ASCII，敏感值里的“非空白”只排除两种运行时都认的空白（ADR-045 第 12 条）。原型 design/web/app2.js 与 design/extension/app.js 存下的标签同样要清掉敏感值。边输边搜的防护不能关：live_search_guard 设为 false 不改变行为，设置页不提供这个开关（ADR-045 第 5 条）。",
       "detect_secret（含脱敏的 label 与 fallback_kind）与发送前拦截已在 T037；自动识别时用它的结果，不另写一套；显式 /加密 的标签按开工前的安全 ADR 实现（长正文、跨行内容、第一行本身是密码都要覆盖）。",
       "加密模式回车后走保险箱：未设置时先引导设置，取消则什么都不存。",
       "撤销：解密后按普通内容重新存入并删除密文。",

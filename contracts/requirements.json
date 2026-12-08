@@ -1598,7 +1598,8 @@
     "operation_ids": [
       "listResources",
       "logout",
-      "currentUser"
+      "currentUser",
+      "getAISettings"
     ],
     "gate": "G4",
     "task_id": "T063",
