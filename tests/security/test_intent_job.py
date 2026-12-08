@@ -370,6 +370,27 @@ def test_an_earlier_attempt_s_reply_checked_late_ends_the_asking(
     assert len(fake.bodies) == 1
 
 
+def test_an_earlier_attempt_s_call_that_ends_with_no_reply_gives_its_try_back(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """Counted again before each call: an earlier attempt's call in flight when the job was taken over counts, until
+    it ends with no reply read (timed out, say): then it is no reply off the contract, and the job asks once more."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ((flying,),) = saver.rows(RECORD, saver.account.workspace_id, job, "intent", "running", "{}")
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+
+    def ends() -> None:  # during the later worker's first call
+        saver.rows("UPDATE ai_runs SET state = 'failed' WHERE id = %s RETURNING id", flying)
+        fake.during = None
+
+    fake.during = ends
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 2
+
+
 @pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
 def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
     saver: Saver, engine: Engine, alone: None, dropped: int, code: str
