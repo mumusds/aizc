@@ -2,10 +2,12 @@
 
 Every input of contracts/vectors/intent_split.json is saved through the API, each by an account of its own (a tag keeps
 the name it was first written with in a workspace, and a link saved before would be merged into), and its ingest job is
-run. Then each #tag the vector names must be a user tag, as written, of every resource the save made; each resource a
-link made must have the vector's note, and a text without a link must be its own content, the request's note its only
-note. The rate is the tags kept over the tags named, once per resource: 100% is the bar, over at least as many tags as
-the vectors name (every save made something)."""
+run. The save must make what the vector says, not what it happened to make (slice 4 R1-02): a resource for each link,
+in the order written, its URL the vector's as the save opens it (`links.canonical_url`), or, with no link, one resource
+of the text's own content. Then each #tag the vector names must be a user tag, as written, of every one of them; each
+a link made must have the vector's note, and a text without a link must be its own content, the request's note its
+only note. The rate is the tags kept over the tags named, once per resource: 100% is the bar, over at least as many
+tags as the vectors name (every save made something)."""
 
 import json
 from collections.abc import Callable
@@ -16,10 +18,17 @@ from fastapi import FastAPI
 from test_ingestions_api import Saver
 from test_intent_tags_api import run_jobs, tags_of
 
+from app import links
+
 __all__ = ["run_jobs"]  # a fixture
 CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/intent_split.json").read_text(encoding="utf-8"))[
     "cases"
 ]
+# A link the save reads whose URL is no URI, which the vector does not list: it takes the pipe right after it, and the
+# host then holds one (the vector's own words). The save keeps it as written.
+UNLISTED = {"|https://example.org| 表格": ["https://example.org|"]}
+STORED = """SELECT r.original_url, r.user_note, s.raw_input FROM resources r
+            JOIN resource_sources s ON s.workspace_id = r.workspace_id AND s.resource_id = r.id WHERE r.id = %s"""
 
 
 def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_note(
@@ -39,16 +48,20 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
         run_jobs()
         items = saver.status(receipt["ingestion_id"])["items"]
         assert items and all(item["status"] in ("succeeded", "duplicate") for item in items), case["input"]
-        for resource in dict.fromkeys(item["resource_id"] for item in items):
+        resources = list(dict.fromkeys(item["resource_id"] for item in items))
+        rows = [saver.rows(STORED, resource) for resource in resources]
+        assert all(len(row) == 1 for row in rows), case["input"]  # one source each
+        urls = [url for ((url, _, _),) in rows]
+        if case["input"] in UNLISTED:
+            assert urls == UNLISTED[case["input"]]
+        elif case["resource_urls"]:
+            assert [url and links.canonical_url(url) for url in urls] == case["resource_urls"], case["input"]
+        else:
+            assert urls == [None], case["input"]  # one resource, the text's own
+        for resource, ((url, note, raw),) in zip(resources, rows, strict=True):
             stored = {name for name, source in tags_of(saver, resource) if source == "user"}
             named += len(case["explicit_tags"])
             kept += len(set(case["explicit_tags"]) & stored)
-            ((url, note, raw),) = saver.rows(
-                """SELECT r.original_url, r.user_note, s.raw_input FROM resources r
-                   JOIN resource_sources s ON s.workspace_id = r.workspace_id AND s.resource_id = r.id
-                   WHERE r.id = %s""",
-                resource,
-            )
             if url is not None and (note or "") != case["user_note"]:
                 wrong.append((case["input"], note, case["user_note"]))
             if url is None and ((note or "") != "" or raw != case["input"]):

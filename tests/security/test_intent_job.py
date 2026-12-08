@@ -111,6 +111,13 @@ def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.name == pipeline.log.name]
 
 
+def kept_as_written(saver: Saver, ingestion_id: str) -> None:
+    """ACCEPTANCE's tag and note as the ingest job wrote them, the user's: whatever the intent job came to."""
+    (item,) = saver.status(ingestion_id)["items"]
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user")]
+    assert saver.rows("SELECT user_note FROM resources WHERE id = %s", item["resource_id"]) == [("编程笔记",)]
+
+
 def intent_jobs(saver: Saver, ingestion_id: str) -> list[tuple[Any, ...]]:
     return saver.rows(
         "SELECT id, state, error_code FROM jobs WHERE ingestion_id = %s AND type = 'intent'", ingestion_id
@@ -184,8 +191,7 @@ def test_a_reply_off_the_contract_is_asked_for_once_more_then_dropped(
     assert (state, code) == ("failed", suggest.INVALID_OUTPUT)
     assert warned(caplog) == [DISCARDED.format(job)]  # once, its id alone
     assert len(fake.bodies) == suggest.TRIES == 2 and fake.bodies[0] == fake.bodies[1]
-    (item,) = saver.status(receipt["ingestion_id"])["items"]
-    assert tags_of(saver, item["resource_id"]) == [("ai", "user")]
+    kept_as_written(saver, receipt["ingestion_id"])
     assert "编程" not in caplog.text
     assert (
         saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
@@ -298,6 +304,7 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
+    kept_as_written(saver, receipt["ingestion_id"])
 
 
 # The egress's codes for a call that gave no reply to read (ADR-036's outcomes: no answer, an HTTP status, a reply cut
@@ -810,6 +817,7 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 <https://e.org/a%20b?next=https%3A%2F%2Fe.org%2Fread%C2%A0%3Fsig%3Dabc>", False),
         ("看看 <https://e.org/a%20b?next=https%3A%2F%2Fe.org%2Fread%C2%A0%3Fpage%3D2>", True),
         ("看看 <https://e.org/x%23\u00a0?sig=abc>", False),  # and as written: unescaped, the field is the fragment's
+        ("看看 <https://e.org/manual/%253Fsn%253Dchapter>", True),  # unescaped once, %3F is no query (slice 4 R1-01)
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
         ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text
