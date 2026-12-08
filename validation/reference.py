@@ -67,10 +67,25 @@ TAG_STOP=set(',;!?()[]{}<>"\'`，。、；：！？（）【】《》〈〉「�
 SPACE={chr(c) for c in range(0x3001) if chr(c).isspace()}|{'\ufeff'}  # 命令栏读作空白的字符（含 JavaScript 的 U+FEFF）
 GAP=''.join(c for c in sorted(SPACE) if len(f'a{c}a'.splitlines())==1)  # 其中不换行的
 
+SENTENCE_MARKS='，。；、！？（）【】「」《》“”‘’'  # 句中链接不含的标点（与服务端 links.SENTENCE_MARKS 相同）
+_LINK=re.compile(r'(?i:https?)://[^\s<>"\ufeff'+SENTENCE_MARKS+r']+|\bgit@[A-Za-z0-9.-]+:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+')
+_OPENS={')':'(',']':'[','}':'{'}
+_QUOTES={'(':')',"'":"'",'[':']'}  # 与服务端 links.QUOTES 相同
+
 def _link_spans(text: str) -> list[tuple[int,int]]:
+    """普通链接（scheme 不分大小写，到空白、<、>、"、中文标点为止；末尾的 .,;:!?' 与没有配对的右括号不算）与
+    git@host:path 地址。Markdown 链接等写法以服务端的 links.link_spans 为准，这里不覆盖。"""
     spans=[]
-    for match in re.finditer(r'https?://[^\s<>]+',text):
-        s=match.group().rstrip('。，；,;')
+    for match in _LINK.finditer(text):
+        s=match.group()
+        before=text[match.start()-1] if match.start() else ''
+        if before in _QUOTES and _QUOTES[before] in s:  # 链接前的括号、引号由它自己之后的那一个闭合
+            s=s[:s.index(_QUOTES[before])]
+        while not s.startswith('git@'):
+            t=s.rstrip(".,;:!?'")
+            if t and t[-1] in _OPENS and t.count(t[-1])>t.count(_OPENS[t[-1]]): t=t[:-1]
+            if t==s: break
+            s=t
         spans.append((match.start(),match.start()+len(s)))
     return spans
 
@@ -109,14 +124,12 @@ def split_note(text: str, spans: list[tuple[int,int]]) -> str:
     for a,b in sorted(spans):
         kept.append(text[at:a]); at=b
     kept.append(text[at:])
-    if not kept[0].strip():
-        i=next((k for k in range(1,len(kept)) if kept[k].strip()),None)
-        if i is None: return ''
-        kept[:i]=['']*i; kept[i]=_after(kept[i])
-    if not kept[-1].strip():
-        j=max(k for k in range(len(kept)) if kept[k].strip())
-        kept[j+1:]=['']*(len(kept)-j-1); kept[j]=_before(kept[j])
-    return ''.join(kept)
+    written=[k for k,part in enumerate(kept) if part.strip(''.join(SPACE))]  # 空白按 SPACE 判断（含 U+FEFF）
+    if not written: return ''
+    i,j=written[0],written[-1]  # 先定下首尾有字的片段，再裁剪
+    if i>0: kept[i]=_after(kept[i])
+    if j<len(kept)-1: kept[j]=_before(kept[j])
+    return ''.join(kept[i:j+1])
 
 def parse_intent(text: str) -> dict:
     # 只识别显式#标签；自然语言推断需生产LLM和独立评测，不能编造推断准确率。

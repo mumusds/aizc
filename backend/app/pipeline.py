@@ -9,11 +9,14 @@ An item with a link becomes a resource of the link's kind (classify_url; a type 
 - a site's root: website, subtype bookmark;
 - anything else: article, to be fetched by T006 and T007; until then it is the link.
 Its title is the link until a later stage reads the real one (docs/31 section 5: "the link first, then the title");
-its note is the text written around the links, with hints.note after it. Its processing state is partial: the link is
-saved, what the later stages make of it is not yet there.
+its note is the text written around the links and its #tags (app.intent, ADR-044), with hints.note after it. Its
+processing state is partial: the link is saved, what the later stages make of it is not yet there.
 
 An item without a link is the text itself: a note, subtype snippet (docs/02 section 2.2); its title is its first line
-(at most TITLE_MAX characters), and its text is the raw input the search reads (T037). It is ready.
+(at most TITLE_MAX characters), and its text, #tags and all, is the raw input the search reads (T037); its note is
+hints.note alone. It is ready.
+
+Every item the save makes gets the user tags its text's #tags and hints.tags name (ADR-044).
 
 Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
 ai_generated, its note the request's hints.note, partial until a later stage makes its body version from the Markdown

@@ -1,5 +1,5 @@
 {
-  "note": "人工编写：期望值按 ADR-044 的规则逐条写出，不是由实现生成。服务端的拆分（backend/app/intent.py）与 validation/reference.py 的 parse_intent 都必须逐条通过。只比较 explicit_tags 与 user_note；这里的链接都是以空白隔开的普通链接。",
+  "note": "人工编写：期望值按 ADR-044 的规则逐条写出，不是由实现生成。服务端的拆分（backend/app/intent.py）与 validation/reference.py 的 parse_intent 都必须逐条通过。只比较 explicit_tags 与 user_note。参考实现的链接查找只覆盖这里用到的写法（普通链接、紧跟中文标点或括号的链接、大写的 scheme、git@ 地址）；Markdown 链接等其余写法以服务端的 links.link_spans 为准。",
   "cases": [
     {
       "input": "#ai 编程笔记 https://github.com/xxx/xxx",
@@ -231,6 +231,65 @@
       "explicit_tags": [],
       "user_note": "#\u3000全角空格",
       "why": "# 之后是空白：空标签不是标签"
+    },
+    {
+      "input": "https://example.org/x，#文档 备注",
+      "explicit_tags": [
+        "文档"
+      ],
+      "user_note": "， 备注",
+      "why": "链接到中文标点为止，标点之后的 # 是标签"
+    },
+    {
+      "input": "HTTPS://Example.org/a #x 大写",
+      "explicit_tags": [
+        "x"
+      ],
+      "user_note": "大写",
+      "why": "scheme 不分大小写"
+    },
+    {
+      "input": "git@github.com:owner/repo.git #x 笔记",
+      "explicit_tags": [
+        "x"
+      ],
+      "user_note": "笔记",
+      "why": "git@ 地址也是链接"
+    },
+    {
+      "input": "看 (https://e.org/x)#ok 读",
+      "explicit_tags": [
+        "ok"
+      ],
+      "user_note": "看 () 读",
+      "why": "链接前的括号由链接之后的右括号闭合，其后的 # 是标签"
+    },
+    {
+      "input": "#a\ufeff#b 正文",
+      "explicit_tags": [
+        "a",
+        "b"
+      ],
+      "user_note": "正文",
+      "why": "U+FEFF 隔开的两个标签都在开头"
+    },
+    {
+      "input": "正文 #a\ufeff#b",
+      "explicit_tags": [
+        "a",
+        "b"
+      ],
+      "user_note": "正文",
+      "why": "U+FEFF 隔开的两个标签都在结尾"
+    },
+    {
+      "input": "#a\ufeff#b",
+      "explicit_tags": [
+        "a",
+        "b"
+      ],
+      "user_note": "",
+      "why": "只有标签"
     }
   ]
 }

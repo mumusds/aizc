@@ -1,6 +1,6 @@
 """A save's #tags and note (T002, ADR-044) against the live database: the tags written in the text are stored as the
-user's on every resource the save makes, the rest but its links is the note, and the receipt shows the tags (browser
-sessions only), the save's before the worker, the resource's after."""
+user's on every resource the save makes, the rest but its links is the note, and the receipt shows each item's
+resource's user tags once it has one (browser sessions only)."""
 
 from collections.abc import Callable, Iterator
 from datetime import timedelta
@@ -55,7 +55,7 @@ def test_the_acceptance_input_keeps_its_tag_and_the_words_as_its_note(
 ) -> None:
     receipt = saver.save(ACCEPTANCE)
     (before,) = saver.status(receipt["ingestion_id"])["items"]
-    assert (before["status"], before["tags"]) == ("queued", ["ai"])  # shown at once, before the worker
+    assert (before["status"], before["tags"]) == ("queued", None)  # no resource yet: no tags
     run_jobs()
     (after,) = saver.status(receipt["ingestion_id"])["items"]
     assert (after["status"], after["tags"]) == ("succeeded", ["ai"])
@@ -72,11 +72,9 @@ def test_every_item_gets_the_text_s_tags_then_the_request_s_each_once_in_their_k
     receipt = saver.save(
         "#Rust 两篇一起看 https://e.org/a https://e.org/b #AI", hints={"tags": ["ai", "向量", "  ", "RUST"]}
     )
-    before = saver.status(receipt["ingestion_id"])["items"]
-    assert [item["tags"] for item in before] == [["AI", "Rust", "向量"]] * 2  # "  " has no name: no tag
     run_jobs()
     after = saver.status(receipt["ingestion_id"])["items"]
-    assert [item["tags"] for item in after] == [["AI", "Rust", "向量"]] * 2
+    assert [item["tags"] for item in after] == [["AI", "Rust", "向量"]] * 2  # "  " has no name: no tag
     for item in after:
         assert tags_of(saver, item["resource_id"]) == [("AI", "user"), ("Rust", "user"), ("向量", "user")]
         assert saver.rows("SELECT user_note FROM resources WHERE id = %s", item["resource_id"]) == [("两篇一起看",)]
@@ -86,8 +84,6 @@ def test_a_merged_item_shows_its_resource_s_user_tags_once_made(saver: Saver, ru
     saver.save("https://e.org/m #旧")
     run_jobs()
     again = saver.save("#新 https://e.org/m")
-    (before,) = saver.status(again["ingestion_id"])["items"]
-    assert before["tags"] == ["新"]  # the save's own until the worker merges it
     run_jobs()
     (after,) = saver.status(again["ingestion_id"])["items"]
     assert (after["status"], after["tags"]) == ("duplicate", ["新", "旧"])
@@ -123,12 +119,27 @@ def test_a_token_reads_no_tag(saver: Saver, live_app: FastAPI, run_jobs: Callabl
         (item,) = saver.contract.check("getIngestion", response)["items"]
         assert item["tags"] is None and "私人标签" not in response.text, when
         (mine,) = saver.status(receipt["ingestion_id"])["items"]
-        assert mine["tags"] == ["私人标签"], when
+        assert mine["tags"] == (None if when == "before" else ["私人标签"]), when
 
 
-def test_the_input_text_is_read_for_tags_only_when_it_holds_a_hash(saver: Saver, live_db: LiveDatabase) -> None:
-    """A link's title is its link: the text (up to 2 MiB) is read for a link save's receipt only when it may hold a
-    tag."""
+def test_a_text_without_a_link_keeps_its_tags_in_it_and_gets_them_too(
+    saver: Saver, run_jobs: Callable[[], None]
+) -> None:
+    """A text alone is the content (a snippet), #tags and all; its note stays the request's (ADR-044 point 1)."""
+    text = "#rust 所有权的笔记\n借用检查器"
+    receipt = saver.save(text, hints={"note": "给自己的"})
+    run_jobs()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert (item["resource_type"], item["resource_subtype"], item["title"], item["tags"]) == (
+        "note", "snippet", "#rust 所有权的笔记", ["rust"]
+    )  # fmt: skip
+    assert saver.rows("SELECT user_note FROM resources WHERE id = %s", item["resource_id"]) == [("给自己的",)]
+    assert saver.rows("SELECT raw_input FROM resource_sources WHERE resource_id = %s", item["resource_id"]) == [(text,)]
+
+
+def test_the_receipt_reads_no_input_text_for_tags(saver: Saver, live_db: LiveDatabase) -> None:
+    """Tags are the resources' (ADR-044 point 2): a link save's status read takes none of its text (it may be 2 MiB),
+    "#" or not."""
     plain, tagged = saver.save("https://e.org/p 备注"), saver.save("https://e.org/q #标签")
     engine = create_db_engine(live_db.app_url, pool_size=1)
     try:
@@ -144,4 +155,4 @@ def test_the_input_text_is_read_for_tags_only_when_it_holds_a_hash(saver: Saver,
     finally:
         engine.dispose()
     assert read[plain["ingestion_id"]].input_text is None
-    assert read[tagged["ingestion_id"]].input_text == "https://e.org/q #标签"
+    assert read[tagged["ingestion_id"]].input_text is None

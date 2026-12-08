@@ -7751,7 +7751,7 @@ components:
             type: string
             minLength: 1
             maxLength: 80
-          description: 这一项的用户标签（ADR-044），按规范化的名称排序。资源建好以后是资源的用户标签（assignment_source 为 user，名称是工作区里这个标签的名称）；之前是这次存入会给它的：输入文字里的 #标签（ADR-044 第 1 条）与 hints.tags，同一个标签只算一次、用第一次的写法；生成的内容只有 hints.tags。与 title 一样只给浏览器会话；调用方是令牌时为 null。
+          description: '这一项的资源的用户标签（ADR-044）：assignment_source 为 user 的标签，名称是工作区里这个标签的名称，按规范化的名称（tags.normalized_name）的码位排序；输入文字里写的 #标签与 hints.tags 由存入任务与资源一起存为用户标签，合并进已有资源时也有它原来的用户标签。这一项还没有资源（排队、处理中、失败、取消）时为 null。与 title 一样只给浏览器会话；调用方是令牌时为 null。'
       required:
       - id
       - status

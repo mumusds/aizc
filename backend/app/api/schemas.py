@@ -635,8 +635,7 @@ class IngestionItem(Body):
         Literal["memo", "snippet", "bookmark", "video", None], Field(json_schema_extra={"type": ["string", "null"]})
     ]
     title: Annotated[str | None, Field(min_length=1, max_length=500)]  # browser sessions only (ADR-037)
-    # the item's user tags: its resource's once made, before that the ones the save gives it (ADR-044); browser
-    # sessions only
+    # its resource's user tags (ADR-044): None before it has a resource, and for a token
     tags: list[Annotated[str, Field(min_length=1, max_length=80)]] | None
 
 

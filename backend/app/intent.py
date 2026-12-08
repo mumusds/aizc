@@ -14,7 +14,6 @@ validation/reference.py's parse_intent states the same rule; both pass every cas
 
 import re
 import unicodedata
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 from app import links
@@ -67,13 +66,3 @@ def split(text: str) -> Split:
                 names.append(name)
             written.append((at, stop))
     return Split(tuple(names), links.without(text, sorted([*spans, *written])))
-
-
-def tags_of(text: str | None, hinted: Iterable[str]) -> list[str]:
-    """The user's tags a save gives each of its items: its text's #tags, then the request's own (hints.tags), each
-    once, as first written; none whose key is empty (`pipeline._tag` stores none)."""
-    shown: dict[str, str] = {}
-    for name in (*(split(text).tags if text else ()), *hinted):
-        if tag := key(name):
-            shown.setdefault(tag, name)
-    return list(shown.values())
