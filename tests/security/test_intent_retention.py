@@ -10,15 +10,17 @@ only note. The rate is the tags kept over the tags named, once per item: 100% is
 tags as the vectors name (every save made something)."""
 
 import json
+import uuid
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from conftest import ROOT, Account, Contract, LiveDatabase, browser, sign_in
 from fastapi import FastAPI
 from test_ingestions_api import Saver
 from test_intent_tags_api import run_jobs, tags_of
 
-from app import links
+from app import links, worker
 
 __all__ = ["run_jobs"]  # a fixture
 CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/intent_split.json").read_text(encoding="utf-8"))[
@@ -37,11 +39,16 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
     make_account: Callable[..., Account],
     contract: Contract,
     run_jobs: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     named = kept = 0
     wrong: list[tuple[str, Any, Any]] = []  # the input, what was stored, what the vector says
     for case in CASES:
         account = make_account()
+        # the worker takes this save's workspace alone: walking every workspace the session has made, 49 times over,
+        # made the evaluation 91 s of G6 on the VM (8 s run alone), and CI's G3 and G6 job ran past its 40 minutes
+        alone = [uuid.UUID(str(account.workspace_id))]
+        monkeypatch.setattr(worker, "_workspaces", lambda _engine, alone=alone: alone)
         page = browser(live_app)
         saver = Saver(page, sign_in(page, account), account, live_db, contract)
         receipt = saver.save(case["input"])
