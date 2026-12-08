@@ -309,6 +309,15 @@ def test_parameters_that_cannot_be_read_fail_with_a_reason_code(
     assert (page.media_type, page.charset, page.body) == (media_type, "utf-8", b"<p>ok</p>")
 
 
+def test_a_status_line_of_64_kib_is_taken(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    """http.client's limit, line end included: 65536 bytes are a status line, 65537 are not (in the failing cases)."""
+    site = sites()
+    line = b"HTTP/1.1 200 " + b"x" * (65536 - 15) + b"\r\n"
+    assert len(line) == 65536
+    site.routes["/"] = line + b"Content-Length: 2\r\n\r\nok"
+    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"ok"
+
+
 def test_framing_fields_are_checked_without_keeping_a_block_s_values() -> None:
     """A header block may hold 100 lines of 64 KiB: its framing values are checked as they come, not kept."""
     agreeing = [b"Content-Length: " + b"00," * 21000 + b"00\r\n"] * 100  # two million values, all zero
@@ -481,6 +490,33 @@ def test_loopback_and_private_addresses_get_nothing_unless_listed(
     assert fetch.fetch(allow(offline_config, site, ip=private), f"http://pages.test:{site.port}/").body == b"ok"
 
 
+def test_a_link_local_address_is_refused_even_when_listed(
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Link-local addresses (169.254.0.0/16, cloud metadata among them) are never reached, even when listed."""
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    dns["pages.test"] = [["169.254.169.254"]]
+    tried: list[Any] = []
+
+    class Recording(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "socket", Recording)
+    with pytest.raises(Refused, match=r"^address_not_allowed$"):
+        fetch.fetch(allow(offline_config, site, ip="169.254.169.254"), f"http://pages.test:{site.port}/")
+    assert tried == []
+    dns["pages.test"] = [["192.0.2.1"]]  # control: a listed address that is not link-local is connected to
+    with pytest.raises(Failed, match=r"^connection_failed$"):
+        fetch.fetch(allow(offline_config, site, ip="192.0.2.1"), f"http://pages.test:{site.port}/")
+    assert tried == [("192.0.2.1", site.port)]
+
+
 def test_the_fetcher_and_the_model_egress_each_reach_only_their_own_test_sites(
     offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
@@ -630,6 +666,10 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/2.0 200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # no HTTP/1.x version
         (b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # past 64 KiB
         (b"x" * 70000, "bad_framing"),  # past 64 KiB, and no line end before the connection closes
+        (
+            b"HTTP/1.1 200 " + b"x" * (65537 - 15) + b"\r\n" + b"Content-Length: 2\r\n\r\nok",
+            "bad_framing",
+        ),  # 65537 bytes
         (
             b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
             "bad_framing",

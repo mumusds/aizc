@@ -175,10 +175,13 @@ class _PageResponse(outbound._BoundedResponse):
         line: bytes = self.fp.readline(http.client._MAXLINE + 1)  # type: ignore[attr-defined]
         if not line:
             raise http.client.RemoteDisconnected("Remote end closed connection without response")
-        if len(line) <= http.client._MAXLINE and not line.endswith(b"\n"):  # type: ignore[attr-defined]
+        if len(line) > http.client._MAXLINE:  # type: ignore[attr-defined]  # line end included
+            self._close_conn()  # type: ignore[attr-defined]
+            raise _BadFraming("status line too long")
+        if not line.endswith(b"\n"):
             self._close_conn()  # type: ignore[attr-defined]
             raise http.client.IncompleteRead(b"")
-        if not STATUS_LINE.fullmatch(line):  # one too long included
+        if not STATUS_LINE.fullmatch(line):
             self._close_conn()  # type: ignore[attr-defined]
             raise _BadFraming("bad status line")
         return line[:8].decode("ascii"), int(line[9:12]), line[13:].rstrip(b"\r\n").decode("iso-8859-1")
