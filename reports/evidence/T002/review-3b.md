@@ -86,3 +86,14 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-R6-03 | 中 | 重复存入同一资源时会静默丢弃新的 AI 置信度 | 成立：`ON CONFLICT DO NOTHING` 留下前一次的置信度 | 同键的 AI 关联已存在且没有锁定时，换成这次回应的置信度（`ON CONFLICT ... DO UPDATE ... WHERE NOT locked`），使用者同键优先的规则不变。新用例：同一链接存两次，第二次的回应给 GitHub 0.6、编程 0.3，编程那条事先锁定；结果 GitHub 0.6，编程仍是 0.8 |
 
 修复在 `d09f858`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 520 passed；ruff、mypy 通过。变异测试 `run8.sh`（在 `d09f858` 上）4 个，全部被杀：不读 HTML 字符引用、不重写记录、冲突时不更新、锁定的也更新。
+
+## 收口复核
+
+只审第 6 轮的修复（`7c968f4..978700c`）。`raw/codex-review-20261208T044413Z-rclosing.MNJqDD/review.json`，SHA-256 `e65b68661570ff74d9bedbab3e28f48c218f3f6e0d06a1dfab0336c087945e33`。高 1、中 1、低 0：不通过，修复之后复核修复差异。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-CLOSE-01 | 高 | HTML 属性值中的转义引号会截掉后续签名字段 | 成立：整段按 HTML 字符引用读过以后，属性值里的 `&quot;` 成了引号，候选在那里截断，后面的 `signature` 漏掉 | 属性值另按 HTML 语法读（`html.parser`，`_attributed`）：整个值、字符引用读过，从每个协议头到值的结尾，去掉制表符与换行、修掉两端，与浏览器读 URL 一样；原文的候选另按字符引用读一份（未闭合的标签）。入队用例加：值里有 `&quot;` 的一对、协议头写成字符引用的一条、未闭合标签的一对，值里有空格的一对与有换行的一条（只有按属性值读才查得到：没有这三条时去掉 `_attributed` 的变异存活过一次） |
+| T002-CLOSE-02 | 中 | 重试测试无法发现复用已中止事务的回归 | 成立：用例在执行 SQL 之前抛出 Python 构造的异常，事务并没有中止 | 两个写回用例都让 PostgreSQL 自己拒绝（`RAISE ... USING ERRCODE = '40001'`），事务随之中止；在同一个事务里重试的实现会失败 |
+
+修复在 `0445ce7`、`5c877d3`（加只有按属性值读才查得到的用例，候选去重）。修复后：`test_intent_job.py` 157 passed（在 `5c877d3` 上），`test_intent_tags_api.py`、`test_ingestions_api.py`、`tests/unit/test_links.py` 连同它共 414 passed（在 `0445ce7` 上）；ruff、mypy 通过。变异测试 `run9.sh`（在 `0445ce7` 上）4 个，去掉 `_attributed` 的存活，其余被杀；加了用例以后 `run9b.sh`（在 `5c877d3` 上）3 个全部被杀：不按属性值读、不按字符引用读候选、在同一个事务里重试。
