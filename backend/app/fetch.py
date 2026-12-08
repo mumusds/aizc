@@ -68,7 +68,7 @@ REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?
 DIGITS = re.compile(rb"[0-9]++")
 # RFC 9112 section 4: the version, a three-digit status code, then a reason phrase after a space (a bare CRLF after
 # the code is taken too, as browsers do)
-STATUS_LINE = re.compile(rb"HTTP/[0-9]\.[0-9] [0-9]{3}(?: [\t\x20-\x7e\x80-\xff]*+)?\r?\n")
+STATUS_LINE = re.compile(rb"HTTP/1\.[0-9] [1-9][0-9]{2}(?: [\t\x20-\x7e\x80-\xff]*+)?\r?\n")
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
 
 
@@ -139,8 +139,9 @@ class _PageResponse(outbound._BoundedResponse):
         self.fp = cast(Any, self._recorded)
         try:
             super().begin()
-            self.headers.get_params()  # a multipart type's the email parser has read already, raising as it does here
-        except ValueError:  # an RFC 2231 continuation number int() refuses (more than 4300 digits)
+            # every parameter is read to find the charset; a multipart type's the email parser has read already
+            self.charset: str | None = self.headers.get_content_charset()
+        except ValueError:  # a continuation number int() refuses (more than 4300 digits), a NUL in a charset's name
             self._close_conn()  # type: ignore[attr-defined]
             raise (
                 http.client.IncompleteRead(b"") if self.cut_off() else _BadFraming("unreadable parameters")
@@ -152,12 +153,7 @@ class _PageResponse(outbound._BoundedResponse):
         block is checked as the final one is, and dropped before the next is read: only one block is ever kept."""
         while True:  # a stream of interim replies ends at the deadline, which shuts the socket down
             self._recorded.lines.clear()
-            try:
-                version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
-            except http.client.BadStatusLine:  # RemoteDisconnected, for no line at all, included
-                self._check_status_line()
-                raise
-            self._check_status_line()
+            version, status, reason = self._status_line()
             self._version = version
             self._recorded.lines.clear()  # the status line is no field line
             if status >= 200:
@@ -171,18 +167,21 @@ class _PageResponse(outbound._BoundedResponse):
                 self._close_conn()  # type: ignore[attr-defined]
                 raise _BadFraming("bad interim header block")
 
-    def _check_status_line(self) -> None:
-        """The status line just read, as RFC 9112 section 4 has it, its code exactly three digits: http.client's int()
-        takes 0200, +200 and 2_00 as 200, and the BadStatusLine it raises itself (20, abc, no HTTP/ version) would pass
-        for a connection that failed. A line ended by the end of the file is a reply cut off; no line at all is no reply
-        (http.client's RemoteDisconnected)."""
-        line = b"".join(self._recorded.lines)
-        if line and not line.endswith(b"\n"):
-            self.close()  # http.client may have closed the connection already
+    def _status_line(self) -> tuple[str, int, str]:
+        """The status line, read here rather than by http.client, as RFC 9112 section 4 has it: HTTP/1.x, a code of
+        three digits from 100 (http.client's int() takes 0200, +200 and 2_00 as 200, and refuses 099, 20 or a line too
+        long as if the connection had failed). No line at all is no reply; a line ended by the end of the file is a
+        reply cut off; any other line that is not a status line is bad framing."""
+        line: bytes = self.fp.readline(http.client._MAXLINE + 1)  # type: ignore[attr-defined]
+        if not line:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        if len(line) <= http.client._MAXLINE and not line.endswith(b"\n"):  # type: ignore[attr-defined]
+            self._close_conn()  # type: ignore[attr-defined]
             raise http.client.IncompleteRead(b"")
-        if line and not STATUS_LINE.fullmatch(line):
-            self.close()  # http.client may have closed the connection already
+        if not STATUS_LINE.fullmatch(line):  # one too long included
+            self._close_conn()  # type: ignore[attr-defined]
             raise _BadFraming("bad status line")
+        return line[:8].decode("ascii"), int(line[9:12]), line[13:].rstrip(b"\r\n").decode("iso-8859-1")
 
     def well_formed(self) -> bool:
         """Whether every line of the header block last read is a field line and its framing fields are
@@ -557,7 +556,7 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         raise Failed("timed_out", response.status)
     if location is not None:
         return location
-    return Page(url, response.status, _media_type(response), response.headers.get_content_charset(), body)
+    return Page(url, response.status, _media_type(response), cast(_PageResponse, response).charset, body)
 
 
 def fetch(

@@ -286,22 +286,26 @@ def test_a_redirect_with_a_status_code_that_is_not_three_digits_is_not_followed(
 
 
 @pytest.mark.parametrize("media_type", ["text/html", "multipart/related"])
+@pytest.mark.parametrize("parameter", ["title*" + "9" * 5000 + "*=x", "charset*=%00''x"])
 def test_parameters_that_cannot_be_read_fail_with_a_reason_code(
-    media_type: str, offline_config: AppConfig, sites: Callable[..., Site]
+    media_type: str, parameter: str, offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
-    """The email parser raises ValueError for an RFC 2231 continuation number int() refuses: for a multipart type while
-    http.client reads the headers (it looks for the boundary), for any other when the charset is asked for."""
+    """The email parser raises ValueError for an RFC 2231 continuation number int() refuses (for a multipart type while
+    http.client reads the headers: it looks for the boundary), and for a NUL in a charset's name when the charset is
+    asked for. An interim reply's Content-Type is never read as MIME: it does not count."""
     site = sites()
     config = allow(offline_config, site)
-    unreadable = f"{media_type}; charset=utf-8; title*{'9' * 5000}*=x"
+    unreadable = f"{media_type}; {parameter}"
     site.routes["/"] = reply(200, b"<p>ok</p>", ("Content-Type", unreadable))
     with pytest.raises(Failed, match=r"^bad_framing$"):
         fetch.fetch(config, site.url())
     site.routes["/"] = b"HTTP/1.1 200 X\r\nContent-Type: " + unreadable.encode() + b"\r\n"  # and cut off
     with pytest.raises(Failed, match=r"^incomplete_reply$"):
         fetch.fetch(config, site.url())
-    site.routes["/"] = reply(200, b"<p>ok</p>", ("Content-Type", f"{media_type}; charset=utf-8; title*0*=x"))
-    page = fetch.fetch(config, site.url())  # control: the same parameters, readable
+    readable = f"{media_type}; charset=utf-8; title*0*=x"
+    interim = b"HTTP/1.1 103 X\r\nContent-Type: " + unreadable.encode() + b"\r\n\r\n"
+    site.routes["/"] = interim + reply(200, b"<p>ok</p>", ("Content-Type", readable))
+    page = fetch.fetch(config, site.url())  # control: readable parameters, after an interim reply's unreadable ones
     assert (page.media_type, page.charset, page.body) == (media_type, "utf-8", b"<p>ok</p>")
 
 
@@ -579,6 +583,7 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (reply(200, gzip.compress(b"x" * 1000)[:-8], ("Content-Encoding", "gzip")), "incomplete_reply"),
         (b"HTTP/1.1 200 X\r\nContent-Length: 2\r\n", "incomplete_reply"),  # headers cut off
         (b"HTTP/1.1 302 X\r\nLocation: /elsewhere\r\n", "incomplete_reply"),  # a redirect's headers cut off
+        (b"HTTP/1.1 404 X\r\nContent-Length: 2\r\n", "incomplete_reply"),  # cut off before its status counts
         (reply(200, b"2\r\nok\r\n0\r\n", ("Transfer-Encoding", "chunked"), length=False), "incomplete_reply"),
         (reply(200, b"not gzip", ("Content-Encoding", "gzip")), "bad_encoding"),
         (reply(200, b"x", ("Content-Encoding", "br")), "unsupported_encoding"),
@@ -621,6 +626,10 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 200 X", "incomplete_reply"),  # a status line cut off
         (b"HTTP/1.1 2", "incomplete_reply"),  # cut off inside the code
         (b"", "connection_failed"),  # no reply at all
+        (b"HTTP/1.1 099 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # three digits, under 100
+        (b"HTTP/2.0 200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # no HTTP/1.x version
+        (b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # past 64 KiB
+        (b"x" * 70000, "bad_framing"),  # past 64 KiB, and no line end before the connection closes
         (
             b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
             "bad_framing",
