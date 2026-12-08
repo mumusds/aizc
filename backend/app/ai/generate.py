@@ -73,11 +73,13 @@ READ_CONTENT = f"""
     SELECT r.id, r.type, r.title, r.user_note, v.canonical_ast
     FROM resources r LEFT JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
     WHERE r.workspace_id = :ws AND r.id = ANY(:ids) AND {policy.LIVE}"""  # noqa: S608
-# The save a request names (:id), while the resources it names (:ids) are every resource the save made or merged into,
-# none of the save's items is without one, and the save has a text (not an empty one, R1-03): no row otherwise.
+# The save a request names (:id), while the resources it names (:ids, at least one: R4-01) are every resource the save
+# made or merged into, none of the save's items is without one, and the save has a text (not an empty one, R1-03): no
+# row otherwise.
 OF_SAVE = """
     FROM ingestions g
     WHERE g.workspace_id = :ws AND g.id = :id AND g.raw_payload->>'input_text' <> ''
+      AND cardinality(CAST(:ids AS uuid[])) > 0
       AND NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
                       AND (i.resource_id IS NULL OR i.resource_id <> ALL(:ids)))
       AND NOT EXISTS (SELECT 1 FROM unnest(CAST(:ids AS uuid[])) AS n(id) WHERE NOT EXISTS (

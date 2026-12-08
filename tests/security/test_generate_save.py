@@ -137,6 +137,39 @@ def test_a_request_about_a_save_naming_no_resource_is_not_made(
         ask(engine, live_config, saver, fake, [], None)
 
 
+def holds(engine: Engine, saver: Saver, save: uuid.UUID, ids: Sequence[uuid.UUID]) -> bool:
+    """What the check read before routing gives for a request naming `ids` about `save`."""
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+        args = {"ws": saver.account.workspace_id, "id": save, "ids": list(ids)}
+        return bool(conn.execute(text(generate.SAVE_HOLDS), args).scalar_one())
+
+
+def test_a_save_with_no_item_is_read_for_no_request(saver: Saver, engine: Engine) -> None:
+    """R4-01: the queries hold the checks themselves, a request naming none included. A save with no item (its items
+    taken away before its job ran) is every resource it made of none: still, neither query takes it."""
+    save = uuid.UUID(saver.save("https://e.org/q 一篇")["ingestion_id"])
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM ingestion_items WHERE ingestion_id = %s", (save,))
+    assert (holds(engine, saver, save, []), read(engine, saver, save, [])) == (False, [])
+
+
+def test_two_saves_of_one_resource_are_each_read_for_their_own_request(
+    saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
+) -> None:
+    """R4-02: the same link saved twice, the second merged into the resource the first made: a request about each save
+    is made of that save's text and hints, not the other's."""
+    first, ids = made(saver, engine, "https://e.org/twice 第一次", hints={"type_hint": "article"})
+    second, again = made(saver, engine, "https://e.org/twice 第二次", hints={"type_hint": "website"})
+    assert again == ids  # merged
+    with saver.db.admin() as su:  # its policy lets it go out (an article is local_only unless said otherwise)
+        su.execute("UPDATE resources SET ai_policy = 'remote_allowed' WHERE id = %s", (ids[0],))
+    for save, words, hint in ((first, "第一次", "article"), (second, "第二次", "website")):
+        got, given = ask(engine, live_config, saver, fake, ids, save)
+        assert isinstance(got, outbound.Reply)
+        assert [c.saved for c in given[0]] == [generate.Saved(f"https://e.org/twice {words}", hint, None)]
+
+
 def test_a_request_naming_some_of_a_save_s_resources_waits_for_no_connector(
     saver: Saver, live_db: LiveDatabase, fake: Fake, engine: Engine, live_config: AppConfig
 ) -> None:
