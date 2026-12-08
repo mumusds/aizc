@@ -277,3 +277,25 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 | R1-03 | 中 | T063 的跨标签页验收漏了从往返缓存恢复的页面：冻结期间错过通知，恢复时可能显示旧账号的内容 | 成立 | R063 与 T063 的验收（逐字相同）与步骤加上 pageshow 的 persisted 恢复：先按当前会话核对，不等旧账号的请求返回才清；组件测试覆盖 |
 | R1-04 | 中 | 三个接口的幂等键上限退回 200，现有测试都发现不了（集成测试的 422 来自列宽，合同测试只看必填） | 成立（把 `createReminder` 改回 200 试过，旧测试通过） | `validation/test_contracts.py` 逐个断言四个创建接口的上下限，上限等于库列宽 128；同样的改动下新断言失败（试过） |
 | R1-05 | 低 | 审核记录写第 12 条有 11 条高、中级意见，逐轮记录是 12 条（9 高 3 中） | 成立 | 已改 |
+
+#### 拆分后第 1 轮修复的验证
+
+- 受测提交：`370f2761318adaf99a873d3fe7f73b70d4cd2794`，工作区干净；环境同上
+- 原始结果：`reports/runtime/adr045/verify-370f276/`（未入库），`run.txt` SHA-256 `a1b97d7fdef69379c0aaf1392d8de2ede8bc572eef80713a4d12781659d0b017`
+- 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
+
+### 拆分后第 2 轮
+
+- 审核的提交：`origin/main...370f276`，重点 `069945d..370f276`（力度 xhigh）
+- 结论：changes_requested；高 1、中 3、低 0
+- 原始结果：`reports/runtime/codex-review-20261208T180339Z-r2.xdG5g3/review.json`（未入库），SHA-256 `f755f953efacc503d8788caceeeed66b98ccee99bf5acf72bd53e3f718a98454`
+- 三个数：高中级 4，误报 0，修复带进来的 3（R2-01 出自第 1 轮改写的下限；R2-02 出自第 1 轮加的往返缓存验收；R2-04 出自第 1 轮加的列宽断言）
+- 各轮高、中级条数（拆分后）：4、4。第 2 轮没有少于第 1 轮；第 3 轮若不少于 4，按审核规则第 5 条停审、做收口复核。
+- 核实方法：`https://example.org/doc?service_%74oken=x` 在后端 `detect_secret` 没有信号、回车模式是存入，`pipeline._credentialed` 为真（不排 `intent`），`service_mode=x` 为假；`session.tsx` 的会话号只在内存里，会话 Cookie 是 `HttpOnly`；`getAISettings`（`backend/app/api/ai_settings.py`）的回答里没有实例的 `allow_remote_providers`，`backend/app/ai/policy.py` 会以它拒绝外发；只把 `reminders` 的列写成 `character varying(64)` 或 `varchar(64)`，第 1 轮的断言仍通过，新断言都失败（两种都试过）。
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 高 | 第 12 条的下限漏了交给模型这条出口：ADR-044 第 3 条靠 `detect_secret` 与带凭据链接的判断决定排不排 `intent`，T045 改窄这些判断，三项下限都不变，含凭据的原文却可能发给模型 | 成立 | 下限加上：`68d4c89` 上不排 `intent` 的输入改完照样不排，断言没有 `intent` 任务、没有模型请求，配无凭据的阳性对照；T045 的第一步同步 |
+| R2-02 | 中 | 冻结的页面错过广播以后，本地没有可比对的会话状态；现有的 `pageshow` 处理会先发请求，恢复时可能先显示旧内容 | 成立 | T063 的步骤：退出、登录、换号时在 localStorage 记一个不含身份的会话变更号，恢复时先同步比对，比对之前子组件不读私人数据；R063 与 T063 的验收（逐字相同）改为“先在本地、不发请求地核对”，组件测试含实际的设置页、网络挂起 |
+| R2-03 | 中 | 状态栏的云端模型只凭 `getAISettings`，读不到实例是否允许外发，实例关掉外发以后仍会显示可用 | 成立 | 第 4 条：本机嵌入照旧读 `getAISettings`、显示上次检查的结果；云端模型与同步状态一样，开工前按改合同流程定下来源，定下之前不显示，工作区允许、实例禁止时不显示为可用；R063、T063 同步 |
+| R2-04 | 中 | 列宽断言只看匹配到的宽度集合，某张表的列换个写法就被跳过 | 成立 | 按接口逐张表（`ingestions`、`vault_items`、`reminders`、`import_sessions`）找那一列，缺了或宽度不是 128 都失败 |

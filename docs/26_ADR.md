@@ -1663,7 +1663,8 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
        - 状态栏的保险箱状态，“最近存入”里保险箱条目的种类与入口：T044；
        - 状态栏的内网模型（`listConnectors`）：T052。
      - 状态栏的其余几项（同步状态、整理中的数量、本机嵌入、云端模型）归 T063，docs/39 第 5 条要状态栏说真话：
-       - 本机嵌入与云端模型：读 `getAISettings`。浏览器会话本来就有 `settings:admin`（`backend/app/auth.py` 的 `session_scopes`，只有 `instance:admin` 归实例管理员），设置页的 `Models.tsx` 就这样读；回答里有外发策略、嵌入的路由与各条目的 `healthy`、`last_checked_at`。
+       - 本机嵌入：读 `getAISettings`。浏览器会话本来就有 `settings:admin`（`backend/app/auth.py` 的 `session_scopes`，只有 `instance:admin` 归实例管理员），设置页的 `Models.tsx` 就这样读；回答里有嵌入的路由与各条目的 `healthy`、`last_checked_at`，状态栏显示的是上次检查的结果，文案写明是上次检查。
+       - 云端模型：能不能用还取决于实例的 `allow_remote_providers`（`backend/app/ai/policy.py`），`getAISettings` 的回答里没有它，管理员关掉实例外发以后，普通会话读到的设置与上次探测仍然一样。所以与下一项一样，T063 开工前按改合同流程定下来源；定下之前这一项不显示，工作区允许、实例禁止时不显示为可用。
        - 同步状态与整理中的数量：现在没有使用者能读的来源（作业列表只有实例管理员的 `adminListJobs`）。T063 开工前按改合同流程定下来源；定下之前这两项不显示，不编造。
 5. **`live_search_guard` 设为关闭的含义：边输边搜的防护不能关。**
    - docs/31 第 4 节的三条总是生效：命中敏感规则的不发，看起来正要输入凭据的不发，用了 `/加密` 的不发。
@@ -1709,7 +1710,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
     - 决定：这七处与参考实现的关系，由 T045 开工前按改合同流程另写 ADR 定，与参考实现、`secret_detect.json` 与 `mode_detect.json` 的向量、四份实现（参考实现、后端、网页，以及原型 `design/command-core.js`：G0 的 `validation/test_design.py` 用同一份向量核对它）的改动放在同一个 PR 里审。本 ADR 不定做法。原型现在会丢掉长文里的私钥（`detectSecret` 认出私钥以后，余下的文字超过短输入上限就直接返回“没有”），T045 一并改。
     - 理由：本 ADR 的第 6–8 轮审核与收口复核，在这一条上报了 9 条高级、3 条中级意见（`reports/evidence/ADR-045/review.md`）。每写定一种做法（换码位、扩大字符类、改空白集合、“不比对照窄”），审核就找出一类新的漏拦输入。检测的语义要靠代码、向量与差分测试一起定，不适合在合同 ADR 里用文字一次写定。不写进向量，几份实现可以在这些输入上各判各的，以后改任何一份都没有合同兜底，所以这一条不能不定，只是换到 T045 去定。
     - 那份 ADR 至少要回答下面几件事，向量逐条覆盖。例子都已在 Python 3.14 与 Node 26 上用参考实现、后端与原型跑过（同一份记录），非 ASCII 的字符在向量里一律用转义写：
-      - 下限：参考实现、`68d4c89` 的产品检测（`backend/app/detect.py` 与网页的 command-core）、原型 `design/command-core.js`，任何一个不让明文出去的输入，新实现也不让：边输边搜不发；回车以后不以明文发去搜索或存入（断言回车以后实际发出的请求，弱、强信号各一例）；存入接口（`createIngestion` 的 `input_text`、生成内容的标题与正文）对 `68d4c89` 回 `422 secret_in_plaintext` 的，照样回 422、不落库、不入队（这一项由检测结果的 `short` 与 `strength` 两项决定，`backend/app/api/ingestions.py`）。例如口令里有 U+001F 的 `redis://` 连接串，只有原型拦。
+      - 下限：参考实现、`68d4c89` 的产品检测（`backend/app/detect.py` 与网页的 command-core）、原型 `design/command-core.js`，任何一个不让明文出去的输入，新实现也不让：边输边搜不发；回车以后不以明文发去搜索或存入（断言回车以后实际发出的请求，弱、强信号各一例）；存入接口（`createIngestion` 的 `input_text`、生成内容的标题与正文）对 `68d4c89` 回 `422 secret_in_plaintext` 的，照样回 422、不落库、不入队（这一项由检测结果的 `short` 与 `strength` 两项决定，`backend/app/api/ingestions.py`）；`68d4c89` 上存得进、但不交给模型的输入，照样不交给模型：ADR-044 第 3 条只在 `detect_secret` 强、弱信号都没有，也没有带凭据的链接（`backend/app/pipeline.py` 的 `_credentialed`，按密钥规则认字段名的 `names_a_key`）时才排 `intent` 任务，断言没有 `intent` 任务、没有模型请求，例如 `https://example.org/doc?service_%74oken=x` 不排，同样形状、没有凭据的 `https://example.org/doc?service_mode=x` 照样排。例如口令里有 U+001F 的 `redis://` 连接串，只有原型拦。
       - 前缀：新认出的密钥字段（例如 U+212A 写的 `service_token=`），从值的第一个字符起就不发边输边搜，与 ASCII 的拼写一样（`tests/unit/test_detect.py` 的 `test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character`）。
       - 显式命令：各实现认定命令的边界不同（`/s`、U+FEFF、`8.8.8.8`：产品认出 `/s`、回车发出搜索，参考实现把 U+FEFF 留在命令词里、回车走加密）。怎么认由那份 ADR 定；不论认成什么，上面的下限照样成立。命令的认定与能不能发出明文分开验收。
       - 标签：不含任何一方认出的敏感片段；重复出现的值按什么边界清除（现有用例清除独立的 `xy`、留下 `xylophone`）；切分有歧义时是否让标签为空、由 `fallback_kind` 命名。
@@ -1748,7 +1749,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **迁移方式。** 不涉及数据。三个 M4 接口还没有实现，`Idempotency-Key` 收紧不影响已有调用方。
 
 **测试。**
-- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）；四个创建接口的 `Idempotency-Key` 上下限，上限等于库里存它的列宽 128（新加的断言）。
+- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）；四个创建接口的 `Idempotency-Key` 上下限，上限等于各自存它的表（`ingestions`、`vault_items`、`reminders`、`import_sessions`）里那一列的宽度 128，缺了哪一列也失败（新加的断言）。
 - 接口模型：`tests/contract/test_auth_contract.py` 比对三个字段的长度上限。
 - 边输边搜的防护：`frontend/apps/web/src/home.test.tsx` 的“what live search may not send is never sent”对已存的 `live_search_guard` 为 true 与 false 各跑一遍。
 - OpenAPI 的改动：生成的 `contracts/openapi.json` 与 docs 档的合同校验。
