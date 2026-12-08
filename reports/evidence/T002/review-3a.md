@@ -35,3 +35,14 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发）审核分支 `age
 | T002-3a-R3-02 | 中 | 连接器的用例看不出路由前有没有读原文 | 成立：把核对改成 `_saved(...) is not None`，原有断言都还成立 | 连接器用例记录对 `ingestions g` 的查询：等待之前只执行了核对，它只给一列布尔值（`55d107d`） |
 
 修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 40 passed；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run4.sh`，在 `55d107d` 上）3 个全部被杀：核对改为先读原文，带存入的空请求抛出，核对放回路由之后。
+
+## 第 4 轮
+
+受审 `31278b2`（第 3 轮的记录）。`raw/codex-review-20261208T014830Z-r4.52sdrT/review.json`，SHA-256 `457b76d90cb22efb83c30b5f69709c5fa85626ad9e2951934a51785413b5316c`。高 0、中 2、低 0（3 → 2 → 2 → 2）。高、中级意见连续三轮没有减少，按停审规则这是最后一轮：修复以后只对修复的差异做一次收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-3a-R4-01 | 中 | 点名零个资源时，读原文的查询仍可能返回一行 | 成立：一条没有存入项的存入，两个 `NOT EXISTS` 对空数组都为真；`step` 的提前返回挡住了它，查询本身没有 | 两条查询共用的条件加上至少点名一个资源（`cardinality(...) > 0`）；用例把一次存入的项删掉，空请求下两条查询都不取它（`443d009`） |
+| T002-3a-R4-02 | 中 | 只有一次存入的用例查不出查询丢了 `g.id = :id` | 成立：工作区里只有一行原请求时，丢了它照样通过 | 用例：同一工作区先存一条别的，再把同一链接存两次（第二次合并进同一资源），两次存入的请求各自拿到自己的原文与类型提示（`443d009`、`e2fbcc8`） |
+
+修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 42 passed（之后加了一次别的存入，`test_generate_save.py` 11 passed）；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run5.sh`，在 `e2fbcc8` 上）3 个全部被杀：去掉至少一个资源的条件，查询不按存入编号，存入项的核对不按存入编号（第一次在 `443d009` 上存活，加了别的存入以后被杀）。
