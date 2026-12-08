@@ -62,3 +62,15 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-R4-03 | 中 | 删除应当重试的错误码会同时删掉对应测试用例 | 成立：参数由 `suggest.UNANSWERED` 生成 | 用例自己列出这 8 个错误码（`RETRIED`），逐个断言 `_ask` 返回 `worker.Retry`，预算拒绝仍是 `worker.Fail`，再断言 `UNANSWERED` 与这份列表相同 |
 
 修复在 `720ab78`；`185ceb8` 让 `reached_host` 直接用 `ascii_host`（T029 给模型出口写的同一条 IDNA 2008 检查），不再重复那段循环。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`test_probe_worker.py`、`test_cancel_retry_api.py`、`tests/integration/test_jobs.py`、`tests/integration/test_worker.py`、`tests/unit/test_intent.py`、`tests/unit/test_links.py` 共 902 passed（在 `720ab78` 上）；`185ceb8` 上 `test_intent_job.py` 与 `test_links.py` 297 passed；ruff、mypy 通过。变异测试 `run6.sh`（在 `720ab78` 上）与 `run6b.sh`（在 `185ceb8` 上）共 7 个，全部被杀：不查端口、不按 IPv4 解析以数字结尾的主机、不查 `xn--` 标签、八进制当十进制读、在事务里直接记 warning、回收器不执行提交后的动作、少一个重试的错误码。
+
+## 第 5 轮
+
+受审 `a9ee79c`（第 4 轮的记录）。`raw/codex-review-20261208T041953Z-r5.pONjkT/review.json`，SHA-256 `bca7fa00ca176fb9e61c2628a38ab1ead3fd72bbf49706f4b576b91244e8666b`。高 1、中 2、低 0（6 → 6 → 4 → 3 → 3）。第 5 轮不少于第 4 轮，但第 4 轮少于第 3 轮，停审规则还不满足，接着审第 6 轮。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R5-01 | 高 | 浏览器拒绝的方括号主机仍能通过 intent 入队检查 | 成立：`[fe80::1%25eth0]`（带区域标识）原样当作 IPv6 返回；`[v1.example]`（IPvFuture）经 `openable` 去掉方括号，成了普通域名 | 方括号里只认不带区域标识的 IPv6 地址（`ipaddress.IPv6Address`），别的都到不了；主机从 `openable` 改写之前的候选读（git@ 地址没有方括号，仍从打开后的地址读）。凭据用例加 2 条与 1 条对照（带端口的 IPv6），入队用例加 2 条与 1 条对照 |
+| T002-R5-02 | 中 | 标签写回首次失败会丢掉已通过校验的回应 | 成立：默认的 `keeps_outcome=False` 让写回出错的结果作废、以 `handler_error` 重排，而这次运行已算作用掉的回应，下次领取直接 `invalid_output` | intent 的 handler 设 `keeps_outcome=True`（与探测任务一样）：写回出错时同一份结果再写一次，再出错就交给租约。新用例：第一份回应不合格、第二份合格，存标签的事务第一次抛出数据库错误，第二次成功；模型只被问两次，任务成功，标签与 `output_valid=true` 一起提交，没有 warning |
+| T002-R5-03 | 中 | 请求体验收没有独立核对固定的 4096 token 余量 | 成立：期望值用了 `suggest.OUTPUT_ROOM` | 期望值写成 `len(given.encode("utf-8")) + 4096`。4096 是本片的实现取值（`OUTPUT_ROOM`），ADR-044 没有写这个数 |
+
+修复在 `63d38a8`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_probe_worker.py`、`tests/integration/test_worker.py`、`tests/integration/test_jobs.py`、`tests/unit/test_links.py` 共 639 passed；ruff、mypy 通过。变异测试 `run7.sh`（在 `63d38a8` 上）5 个，全部被杀：收带区域标识的地址、收 IPvFuture、从打开后的地址读主机、不保留结果、余量改成 8192。
