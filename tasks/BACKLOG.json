@@ -85,7 +85,7 @@
     "requirements": [
       "R002"
     ],
-    "status": "in_progress",
+    "status": "done",
     "acceptance": "输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立；输入“#ai 编程笔记 https://github.com/xxx/xxx”存入后，回执显示 #ai 标签，“编程笔记”存为备注。",
     "reads": [
       "docs/11_ALGORITHMS.md",

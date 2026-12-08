@@ -29,13 +29,15 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
+import logging
 import re
 import threading
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
+from html.entities import html5
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import text
@@ -43,7 +45,9 @@ from sqlalchemy.exc import DataError, IntegrityError
 
 from app import intent, jobs, links, worker
 from app.ai import policy
+from app.detect import LIMITS, detect_secret, names_a_key
 
+log = logging.getLogger(__name__)
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
 
@@ -77,6 +81,47 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 
 
 jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
+# The next stage of a save with text (ADR-044 point 3): a model's suggested tags (app.ai.suggest runs it). Queued only
+# when every item was made or merged and its text is a short input in which detect_secret finds no signal and no link
+# carries a credential (`_askable`).
+INTENT = "intent"
+INTENT_TRIES = 2  # asked once more when a reply does not conform (docs/12 section 6)
+INVALID_OUTPUT = "invalid_output"
+# this job's replies recorded as not passing (ai_runs.result.output_valid, app.ai.suggest), its earlier attempts' too
+INTENT_DROPPED = text(
+    """SELECT count(*) FROM ai_runs
+       WHERE workspace_id = :ws AND job_id = :job AND purpose = :purpose AND result->>'output_valid' = 'false'"""
+)
+
+
+def _intent_ends(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any]) -> jobs.Verdict | None:
+    """An intent job whose replies were dropped as often as it may ask failed for them, however its last lease ended:
+    the reaper ends it invalid_output, not lease_expired (the job's failure is written in a transaction after the
+    record of its last reply)."""
+    dropped = w.execute(INTENT_DROPPED, {"ws": ws, "job": job, "purpose": INTENT}).scalar_one()
+    return jobs.Verdict("failed", INVALID_OUTPUT) if dropped >= INTENT_TRIES else None
+
+
+def _intent_ended(
+    w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any], end: str
+) -> jobs.AfterCommit | None:
+    """An intent job that failed for good with invalid_output, the worker's or the reaper's end alike, says so in a
+    warning with nothing of its content, its id alone (docs/12 section 6), once that end is committed: an end rolled
+    back (a write-back's last check failing) logs nothing, and the end that follows logs the one (R4-02)."""
+    if end != "failed":
+        return None
+    code = w.execute(text("SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"), {"ws": ws, "job": job})
+    if code.scalar_one() != INVALID_OUTPUT:
+        return None
+    return lambda: log.warning("intent reply discarded: not the contract's twice (job %s)", job)
+
+
+jobs.register(
+    jobs.JobType(
+        INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}),
+        ends=_intent_ends, ended=_intent_ended,
+    )
+)  # fmt: skip
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
 DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
@@ -164,7 +209,7 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     head = w.execute(
-        text("SELECT raw_payload, state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
+        text("SELECT raw_payload, state, created_by FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
         {"ws": ws, "id": ingestion},
     ).one_or_none()
     if head is not None and head.state == "failed":
@@ -182,7 +227,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         head = w.execute(
             text(
                 """UPDATE ingestions SET state = 'processing' WHERE workspace_id = :ws AND id = :id
-                   RETURNING raw_payload, state"""
+                   RETURNING raw_payload, state, created_by"""
             ),
             {"ws": ws, "id": ingestion},
         ).one()
@@ -225,6 +270,11 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
             made.append(resource)
     if made:  # no tag for a save none of whose items was made; the text's first, then the request's (ADR-044)
         _tag(w, ws, made, [*said.tags, *((raw.get("hints") or {}).get("tags") or [])])
+    if not generated and _askable(str(raw.get("input_text") or "")) and _all_made(w, ws, ingestion):
+        jobs.enqueue(
+            w, ws, INTENT, {"ingestion_id": str(ingestion), "requested_by": str(head.created_by)},
+            dedupe_key=f"{INTENT}:{ingestion}", ingestion_id=ingestion,
+        )  # fmt: skip
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
@@ -587,12 +637,19 @@ def tag_key(name: str) -> str:
 def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> None:
     """The save's tags on its resources, the user's (its text's, then its request's): one tag per normalized name,
     shown as it was first written, taken in the order of their normalized names, after every item is made, so that two
-    saves never wait on each other's tags or aliases in turn."""
+    saves never wait on each other's tags or aliases in turn. A resource's tag from AI of the same key goes: the user's
+    stands for it (ADR-044 point 3). The resources are locked first, in id order, as the intent job locks them before
+    it stores the AI's (suggest._store): a merge has its resource locked already, one made here is no one else's yet."""
     first: dict[str, str] = {}
     for name in names:
         key = tag_key(name)
         if key:
             first.setdefault(key, name)  # shown as first written, spaces and all
+    if first:
+        w.execute(
+            text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+            {"ws": ws, "ids": sorted(set(resources))},
+        )
     for key in sorted(first):
         w.execute(
             text(
@@ -610,6 +667,169 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
                 ),
                 {"ws": ws, "resource": resource, "key": key},
             )
+            w.execute(
+                text(
+                    """DELETE FROM resource_tags r USING tags t
+                       WHERE r.workspace_id = :ws AND r.resource_id = :resource AND r.assignment_source = 'ai'
+                         AND t.workspace_id = :ws AND t.id = r.tag_id AND t.normalized_name = :key"""
+                ),
+                {"ws": ws, "resource": resource, "key": key},
+            )
+
+
+# Bot webhooks whose credential is in their path, of the services docs/33's reminder channels name (ADR-044 point 3):
+# a host, its subdomains too, and what the webhook's path starts with there, lowercased (None: any path), versioned
+# API paths too (Discord's /api/v10/webhooks/).
+WEBHOOKS: dict[str, re.Pattern[str] | None] = {
+    "hooks.slack.com": None, "api.telegram.org": None, "oapi.dingtalk.com": None, "qyapi.weixin.qq.com": None,
+    "open.feishu.cn": re.compile("/open-apis/bot/"), "open.larksuite.com": re.compile("/open-apis/bot/"),
+    "discord.com": re.compile(r"/api(?:/v[0-9]+)?/webhooks/"),
+    "discordapp.com": re.compile(r"/api(?:/v[0-9]+)?/webhooks/"),
+}  # fmt: skip
+
+
+SCHEME = re.compile(r"(?i:https?):[/\\]*")  # as a browser reads one: any slashes or backslashes after it, or none
+QUERY = re.compile("[?#]")
+
+
+def _written(input_text: str) -> list[str]:
+    """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
+    holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
+    Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
+    R3-02); its label that is a URL ends where the label does ("]("). In a Markdown autolink's target, one from each
+    scheme runs to the target's end: it may hold spaces that end a link in a sentence (U+00A0, re-checks 3, 4). The
+    targets are the text's and the text's unescaped once, and the text's each unescaped once within its own bounds (the
+    text unescaped whole may end one at a %20, re-check 5): none unescaped twice (slice 4 R1-01)."""
+    written = [auto.group()[1:-1] for auto in AUTOLINK.finditer(input_text)]
+    unescaped = [auto.group()[1:-1] for auto in AUTOLINK.finditer(unquote(input_text))]
+    found = [
+        target[scheme.start() :]
+        for target in (*written, *map(unquote, written), *unescaped)
+        for scheme in SCHEME.finditer(target)
+        if scheme.end() < len(target)
+    ]
+    for source in (input_text, unquote(input_text)):
+        for scheme in SCHEME.finditer(source):
+            start = scheme.start()
+            if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):
+                continue  # a scheme alone is no URL
+            end = links.target_end(source, start) if source[start - 2 : start] == "](" else None
+            if end is None:
+                stop = links.HARD_STOP.search(source, start)
+                end = stop.start() if stop else len(source)
+                if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
+                    end = label
+            found.append(source[start:end])
+    return list(dict.fromkeys(found))
+
+
+# HTML markup (a tag, a comment, a declaration, a processing instruction) or a character reference: what a browser or
+# a Markdown renderer reads in such a text, and so the links in it, is not the text as written (an href's &amp; or
+# &quot;, a CDATA a browser reads as a bogus comment, &#127; dropped from a host): the text cannot be checked whole,
+# and is not asked about (ADR-044 point 3, re-check 1). A Markdown autolink <https://...> is no tag (CommonMark: a
+# scheme of 2 to 32 characters, then anything but ASCII controls, the space and angle brackets: U+00A0 it may hold,
+# re-check 3); any other "<" and a letter starts one, as in HTML, whatever the name holds (<x-card.v2>: re-check 2).
+AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>")
+TAG = re.compile(r"</?[A-Za-z]|<[!?]")
+NUMERIC_REFERENCE = re.compile(r"&#(?:[0-9]|[xX][0-9A-Fa-f])")
+NAMED_REFERENCE = re.compile(r"&([A-Za-z][A-Za-z0-9]*)(;?)")
+
+
+def _marked_up(input_text: str) -> bool:
+    """Whether the text has HTML markup or a character reference (see AUTOLINK): a named one as HTML5's table has
+    it, with its semicolon, or a name the table takes without one (&copy, &amp, &reg in &region), a name it has not
+    (&buffer;) being text (re-check 2)."""
+    if TAG.search(AUTOLINK.sub(" ", input_text)) or NUMERIC_REFERENCE.search(input_text):
+        return True
+    for found in NAMED_REFERENCE.finditer(input_text):
+        name, semicolon = found.groups()
+        if semicolon and f"{name};" in html5:
+            return True
+        if any(name[:length] in html5 for length in range(1, len(name) + 1)):  # a legacy name: no semicolon needed
+            return True
+    return False
+
+
+def _browsed(link: str) -> str:
+    """An http(s) link as a browser reads it (the URL standard, for its special schemes): whatever slashes and
+    backslashes follow the scheme, none too, are "//", and a backslash before the query or the fragment is a slash."""
+    scheme = SCHEME.match(link)
+    if scheme is None:
+        return link
+    rest = link[scheme.end() :]
+    query = QUERY.search(rest)
+    cut = query.start() if query else len(rest)
+    return f"{link[: scheme.end()].partition(':')[0].lower()}://{rest[:cut].replace(chr(92), '/')}{rest[cut:]}"
+
+
+def _resolved(path: str) -> str:
+    """A path as a browser opens it (the URL standard): its "." and ".." segments, escaped (%2e) or not, resolved."""
+    kept: list[str] = []
+    segments = path.split("/")[1:]
+    for at, segment in enumerate(segments):
+        dots = segment.lower().replace("%2e", ".")
+        if dots in (".", ".."):
+            if dots == ".." and kept:
+                kept.pop()
+            if at == len(segments) - 1:
+                kept.append("")  # the directory it leaves: /a/b/.. is /a/
+        else:
+            kept.append(segment)
+    return "/" + "/".join(kept)
+
+
+def _askable(input_text: str) -> bool:
+    """Whether a model may be asked about the text (ADR-044 point 3): a short input as docs/32 has it, the only one
+    checked whole, no longer as written than a short one may be (docs/32 counts neither blank lines nor the spaces at
+    its ends; the model copies them all), in which detect_secret finds no signal, strong or weak (a long text is looked
+    at for private-key blocks only), with no HTML markup or character reference (`_marked_up`), and no link carries a
+    credential (`_credentialed`)."""
+    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"] or _marked_up(input_text):
+        return False
+    found = detect_secret(input_text)
+    if not found["short"] or found["strength"] is not None:
+        return False
+    spans = [input_text[start:end] for start, end in links.link_spans(input_text)]
+    # every URL as written too: a Markdown link's label, a redirect's target, is no link the save reads, yet goes to
+    # the model with the text
+    return not any(_credentialed(link) for link in [*spans, *_written(input_text)])
+
+
+def _credentialed(link: str) -> bool:
+    """Whether a link carries a credential, opened as the save opens it: user information, a field of its query or
+    fragment named as a signature's (`links.SIGNED`) or a key's (`names_a_key`), or a bot webhook's path (`WEBHOOKS`).
+    detect_secret sees no signal in it, yet whoever has it may read or post with it. A link that cannot be read is
+    taken as one, and so is one without a host a browser reaches (R3-01). A webhook's path is read as written and as a
+    browser resolves it."""
+    browsed = _browsed(link)
+    opened = links.openable(browsed)
+    try:
+        parts = urlsplit(opened)
+    except ValueError:
+        return True
+    # the host as written, before openable takes an IP literal's brackets off (R5-01); a git@ address has one opened
+    host = (links.reached_host(browsed if SCHEME.match(browsed) else opened) or "").rstrip(".")
+    if not host or "@" in parts.netloc:
+        return True
+    names = {unquote(pair.split("=", 1)[0]) for part in (parts.query, parts.fragment) for pair in part.split("&")}
+    if any(name.lower() in links.SIGNED or names_a_key(name) for name in names):
+        return True
+    for listed, path in WEBHOOKS.items():
+        if host == listed or host.endswith(f".{listed}"):
+            return path is None or any(path.match(seen.lower()) for seen in (parts.path, _resolved(parts.path)))
+    return False
+
+
+def _all_made(w: jobs.Writes, ws: UUID, ingestion: UUID) -> bool:
+    """Whether every item of the save was made or merged: an item without a resource keeps its link from the model's
+    routing, so a save with one gets no suggested tags (ADR-044 point 3)."""
+    return not w.execute(
+        text(
+            """SELECT EXISTS (SELECT 1 FROM ingestion_items
+                              WHERE workspace_id = :ws AND ingestion_id = :id AND resource_id IS NULL)"""
+        ),
+        {"ws": ws, "id": ingestion},
+    ).scalar_one()
 
 
 def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:

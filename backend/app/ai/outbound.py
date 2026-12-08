@@ -52,6 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote, urlsplit
+from uuid import UUID
 
 from app.config import AppConfig, plain_http_url
 from app.links import ascii_host
@@ -102,6 +103,7 @@ class Target:
 class Reply:
     status: int  # 3xx included: a redirect is reported, never followed
     body: bytes
+    run: UUID | None = None  # the ai_runs row of the call it answers, as egress.send returns it (ADR-044 point 3)
 
 
 def is_public(ip: IPAddress) -> bool:

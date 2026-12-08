@@ -20,6 +20,7 @@ export type Name =
   | 'search_memo'
   | 'ingest'
   | 'ingest_en'
+  | 'tags'
   | 'retry'
   | 'tokens'
   | 'devices'

@@ -14,6 +14,7 @@ its de-duplication on the same function.
 
 import ipaddress
 import re
+import string
 from typing import Literal
 from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 
@@ -173,6 +174,13 @@ def _target(text: str, at: int) -> tuple[tuple[int, int] | None, int]:
         else:
             depth -= 1
     return None, len(text)
+
+
+def target_end(text: str, at: int) -> int | None:
+    """Where a Markdown link's destination that starts at `at` ends, as the save reads it; None when it does not
+    close."""
+    target, _ = _target(text, at)
+    return None if target is None else target[0]
 
 
 def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int, tuple[int, int] | None]:
@@ -344,6 +352,72 @@ def _written_host(parts: SplitResult) -> str | None:
         return None
     written = parts.netloc.rpartition("@")[2]  # as urlsplit reads the host and port
     return hostname if written.startswith("[") else written.partition(":")[0]
+
+
+def reached_host(link: str) -> str | None:
+    """The host a browser reaches for an absolute link, as `openable` reads it and the URL standard's host parser takes
+    it; None when it has none it can reach (R4-01): no host, a port out of range or not a number, in brackets anything
+    but an IPv6 address without a zone (an IPvFuture, fe80::1%25eth0: R5-01), a name `ascii_host` refuses (as the
+    model egress does: a host in doubt reaches nowhere), or a host that ends in a number and is no IPv4 address
+    (example.123); an IPv4 address however written (0x7f.1) as its four numbers."""
+    try:
+        parts = urlsplit(link)
+        host, _ = _written_host(parts), parts.port  # urlsplit checks the port is a number in range
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if parts.netloc.rpartition("@")[2].startswith("["):
+        try:
+            address = ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+        return None if address.scope_id is not None else address.compressed
+    reached = ascii_host(host)
+    if reached is None:
+        return None
+    return _ipv4(reached) if _ends_in_a_number(reached) else reached
+
+
+def _ends_in_a_number(host: str) -> bool:
+    """The URL standard's check: the last label (past a trailing dot) is digits, or 0x and hex digits."""
+    labels = host.split(".")
+    if labels[-1] == "" and len(labels) > 1:
+        labels.pop()
+    last = labels[-1]
+    if last and all(c in string.digits for c in last):
+        return True
+    return last[:2] == "0x" and all(c in string.hexdigits for c in last[2:])
+
+
+def _ipv4(host: str) -> str | None:
+    """The URL standard's IPv4 parser: up to four numbers, decimal, octal (a leading 0) or hex (0x), each but the last
+    below 256 and the last filling the bytes left; as its four numbers, or None when it is no address."""
+    parts = host.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    if len(parts) > 4:
+        return None
+    numbers = [_ipv4_number(part) for part in parts]
+    if any(number is None for number in numbers):
+        return None
+    *first, last = [number for number in numbers if number is not None]
+    if any(number > 255 for number in first) or last >= 256 ** (5 - len(parts)):
+        return None
+    address = last + sum(number * 256 ** (3 - at) for at, number in enumerate(first))
+    return ".".join(str(address >> shift & 255) for shift in (24, 16, 8, 0))
+
+
+def _ipv4_number(part: str) -> int | None:
+    digits, radix = part, 10
+    if part[:2] == "0x":
+        digits, radix = part[2:], 16
+    elif len(part) > 1 and part[0] == "0":
+        digits, radix = part[1:], 8
+    if digits == "":
+        return 0 if part else None  # "0x" is zero; an empty part is none
+    allowed = {10: string.digits, 8: string.octdigits, 16: string.hexdigits}[radix]
+    return int(digits, radix) if all(c in allowed for c in digits) else None
 
 
 def _host(host: str) -> str | None:
