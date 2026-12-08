@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T18:03:32Z",
+  "created_at": "2026-12-08T18:15:34Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14744085,
+  "total_bytes": 14746630,
   "files": [
     {
       "path": ".gitignore",
@@ -114,8 +114,8 @@
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 56333,
-      "sha256": "a10d9b56102a5d613263e47e0dbfd00877295e09796fbf0e562deb9e9937cf80"
+      "bytes": 56594,
+      "sha256": "79de53f28a171f83c0b6ceaa4f82ffa752750a819268e1a4d2eb3cfe309417c4"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 307976,
-      "sha256": "22cc42874020c09bb363e25cde0fc1eee63e40aa7f27355650028841a86fad14"
+      "bytes": 309041,
+      "sha256": "9acf29b321f9b70340efb546fc0b9c2f5e01206fb45b46b19defcd8793a2cace"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 86814,
-      "sha256": "e4706a65492ce25867952cf5b1497e2212c9e1c17353c053a27c11c59ae6d4c4"
+      "bytes": 87497,
+      "sha256": "c38932aaa12e42394bb7cb2e68da136f51c97a685539f27bad4c0ce58f770a5c"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1349,8 +1349,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 33206,
-      "sha256": "35349d5ca8a02ad2ba99307556f8d68cd16a2b4f9e1f9f1c48ff838be2b46293"
+      "bytes": 33467,
+      "sha256": "c72b9369aade6620ac3649735fa9f95da7668bb5a13e1931d75d3c156f498adc"
     },
     {
       "path": "validation/README.md",
@@ -1394,8 +1394,8 @@
     },
     {
       "path": "validation/test_contracts.py",
-      "bytes": 34991,
-      "sha256": "44720ae3575ebfbe00525f6eaf89c981c96e4e2423cacd69dee5a3bd2196f14c"
+      "bytes": 35266,
+      "sha256": "efc9a90d0b6cecfe02d26b736d24bd7927838dfdb0ddaffbedb6ece2605932a3"
     },
     {
       "path": "validation/test_database_live.py",
