@@ -785,19 +785,20 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 https://[fe80::1%25eth0]/doc", False),  # in brackets, no IPv6 address a browser takes (R5-01)
         ("看看 https://[v1.example]/doc", False),
         ("看看 https://[2001:db8::1]/doc", True),  # their control
-        # an HTML link: a field after &amp; is the field a browser reads (R6-01)
+        # HTML markup or a character reference: what a browser or a Markdown renderer reads is not the text as
+        # written, so it is not checked whole and not asked about (re-check 1); a signature or not alike
         ('<a href="https://e.org/f?a=1&amp;signature=abc">文件</a>', False),
-        ('<a href="https://e.org/f?a=1&amp;page=2">文件</a>', True),  # its control
-        # the attribute's value whole: an &quot; in it ends nothing (closing check 1)
-        ('<a href="https://e.org/f?title=a&quot;b&amp;signature=abc">文件</a>', False),
-        ('<a href="https://e.org/f?title=a&quot;b&amp;page=2">文件</a>', True),  # its control
-        ("<a href='https&#58;//hooks.slack.com/services/T0/B0/abc'>通知</a>", False),  # a scheme written as references
-        # a space in the value goes on (a browser escapes it), a line break in it is dropped
-        ('<a href="https://e.org/f?a=1 b&amp;signature=abc">文件</a>', False),
-        ('<a href="https://e.org/f?a=1 b&amp;page=2">文件</a>', True),  # its control
-        ('<a href="https://discord.com/api/web\nhooks/1/abc">通知</a>', False),
-        ('看 <a href="https://e.org/f?t=a&quot;b&amp;signature=abc', False),  # in a tag left open, read as written
-        ('看 <a href="https://e.org/f?t=a&quot;b&amp;page=2', True),  # its control
+        ('<a href="https://e.org/f?a=1&amp;page=2">文件</a>', False),
+        ('<a href="https://e.org/f?a=1 b&signature=abc">文件</a>', False),  # a tag, no reference
+        ("[x](https://e.org/f?a=1&amp;signature=abc) 看看", False),  # a reference, no tag: a renderer reads it
+        ("看看 [x](https://example.org/f?a=1&amp;amp;sig=demo)", False),
+        ("看看 https://e&#127;x.org/doc", False),  # a numeric one
+        ("看看 <!-- 注释 --> https://e.org/x", False),  # a comment
+        ('<![CDATA[x> <a title="m"> ]]> https://e.org/x', False),
+        ("x<y 时 https://e.org/x", False),  # read as a tag: the rule errs on the side of not asking
+        ("<https://e.org/x> 看看", True),  # their controls: a Markdown autolink is no tag
+        ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
+        ("a < b 时 https://e.org/x", True),
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(

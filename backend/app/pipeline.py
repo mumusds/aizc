@@ -29,14 +29,12 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
-import html
 import logging
 import re
 import threading
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
-from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
@@ -695,12 +693,11 @@ QUERY = re.compile("[?#]")
 
 def _written(input_text: str) -> list[str]:
     """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
-    holds: a nested one too (a redirect's target in its query), in the text, in it unescaped once (%3A%2F%2F) and in it
-    with its HTML character references read (an href's &amp; between fields, as a browser reads it: R6-01). A
+    holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
     Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
     R3-02); its label that is a URL ends where the label does ("](")."""
     found = []
-    for source in (input_text, unquote(input_text), html.unescape(input_text)):
+    for source in (input_text, unquote(input_text)):
         for scheme in SCHEME.finditer(source):
             start = scheme.start()
             if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):
@@ -712,37 +709,14 @@ def _written(input_text: str) -> list[str]:
                 if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
                     end = label
             found.append(source[start:end])
-    # each once; and as an href in a tag left open, its &amp; as a browser reads it
-    return list(dict.fromkeys([*found, *(html.unescape(link) for link in found)]))
+    return list(dict.fromkeys(found))
 
 
-class _Values(HTMLParser):
-    """The values of the HTML attributes in a text, their character references resolved, as a browser reads them."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.values: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.values += [value for _, value in attrs if value]
-
-
-URL_TRIM = "".join(map(chr, range(0x21)))  # what a browser trims from a URL's ends: C0 controls and the space
-URL_DROPS = re.compile("[\t\n\r]")  # and drops from anywhere in it
-
-
-def _attributed(input_text: str) -> list[str]:
-    """Every http(s) URL in an HTML attribute's value (an href, a src), read as a browser reads one: the value whole,
-    its character references resolved (an &quot; in it ends nothing: closing check 1), from each scheme with
-    something after it to the value's end, tabs and line breaks dropped, its ends trimmed."""
-    values = _Values()
-    values.feed(input_text)
-    values.close()
-    found = []
-    for value in values.values:
-        url = URL_DROPS.sub("", value).strip(URL_TRIM)
-        found += [url[scheme.start() :] for scheme in SCHEME.finditer(url) if scheme.end() < len(url)]
-    return found
+# HTML markup (a tag, a comment, a declaration, a processing instruction) or a character reference: what a browser or
+# a Markdown renderer reads in such a text, and so the links in it, is not the text as written (an href's &amp; or
+# &quot;, a CDATA a browser reads as a bogus comment, &#127; dropped from a host): the text cannot be checked whole,
+# and is not asked about (ADR-044 point 3, re-check 1). A Markdown autolink <https://...> is no tag.
+MARKUP = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|<[!?]|&#[0-9]|&#[xX][0-9A-Fa-f]|&[A-Za-z][A-Za-z0-9]*;")
 
 
 def _browsed(link: str) -> str:
@@ -777,16 +751,17 @@ def _askable(input_text: str) -> bool:
     """Whether a model may be asked about the text (ADR-044 point 3): a short input as docs/32 has it, the only one
     checked whole, no longer as written than a short one may be (docs/32 counts neither blank lines nor the spaces at
     its ends; the model copies them all), in which detect_secret finds no signal, strong or weak (a long text is looked
-    at for private-key blocks only), and no link carries a credential (`_credentialed`)."""
-    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"]:
+    at for private-key blocks only), with no HTML markup or character reference (`MARKUP`), and no link carries a
+    credential (`_credentialed`)."""
+    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"] or MARKUP.search(input_text):
         return False
     found = detect_secret(input_text)
     if not found["short"] or found["strength"] is not None:
         return False
     spans = [input_text[start:end] for start, end in links.link_spans(input_text)]
     # every URL as written too: a Markdown link's label, a redirect's target, is no link the save reads, yet goes to
-    # the model with the text; and every one in an HTML attribute, as a browser reads its value
-    return not any(_credentialed(link) for link in [*spans, *_written(input_text), *_attributed(input_text)])
+    # the model with the text
+    return not any(_credentialed(link) for link in [*spans, *_written(input_text)])
 
 
 def _credentialed(link: str) -> bool:
