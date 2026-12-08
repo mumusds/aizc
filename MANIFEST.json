@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T16:45:04Z",
+  "created_at": "2026-12-08T16:54:07Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14707721,
+  "total_bytes": 14709470,
   "files": [
     {
       "path": ".gitignore",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 11107,
-      "sha256": "57353e5664b112d5d3bf2b5ac27c6039ff61aef1be2136f9f41224472d200984"
+      "bytes": 11935,
+      "sha256": "7aaeb802787e491b94ed508d12f2b8c8171ba76ec0b7c84e57c30f75eb412271"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 152494,
-      "sha256": "2195f8be4ec6f9c37e8c096a2bed35bcadca4b4e5986b677ee91e962272271dc"
+      "bytes": 153415,
+      "sha256": "70e45e78c8df83db7f0972d6991d434df6fdb552bf2dce8672f39de668890427"
     },
     {
       "path": "validation/test_http_probe.py",

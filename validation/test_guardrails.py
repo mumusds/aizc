@@ -223,6 +223,9 @@ def test_verify_counts_an_interrupted_pytest_as_failed(returncode, counts, want)
     lambda m: m['files'][0].update(sha256='0' * 64),
     lambda m: m['files'].append(dict(m['files'][0])),  # 同一个文件列了两次
     lambda m: m.pop('files'),
+    lambda m: m.update(self_hash_excluded=1),  # true 与 1 在 Python 里相等，在 JSON 里不同（再复核 1）
+    lambda m: m.update(unexpected=None),  # 多出的键，值为 null 也不行
+    lambda m: m.pop('root'),
 ])
 def test_the_manifest_check_holds_every_field_but_its_time(tmp_path, monkeypatch, spoil):
     """解冲突时手改的清单，字节数、文件数、总字节数不对也要查出来；只有 created_at 不比（审核规则 PR 第 6 轮 R6-5）。"""
@@ -236,6 +239,21 @@ def test_the_manifest_check_holds_every_field_but_its_time(tmp_path, monkeypatch
         spoil(manifest)
     (tmp_path / 'MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
     assert verify_script.check_manifest()['status'] == ('PASS' if spoil is None else 'FAIL')
+
+
+def test_the_manifest_check_names_an_unlisted_file_without_reading_it(tmp_path, monkeypatch):
+    """没列进清单的文件只报路径：它可能很大，也可能读不了（再复核 1）。"""
+    (tmp_path / 'a.txt').write_text('a\n', encoding='utf-8')
+    monkeypatch.setattr(verify_script, 'R', tmp_path)
+    (tmp_path / 'MANIFEST.json').write_text(json.dumps(verify_script.build_manifest()), encoding='utf-8')
+    unreadable = tmp_path / 'b.bin'
+    unreadable.write_bytes(b'b')
+    unreadable.chmod(0)
+    try:
+        report = verify_script.check_manifest()
+    finally:
+        unreadable.chmod(0o600)
+    assert report['status'] == 'FAIL' and report['unlisted'] == ['b.bin']
 
 
 @pytest.mark.parametrize('argv,kind', [
