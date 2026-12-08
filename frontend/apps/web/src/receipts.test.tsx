@@ -120,6 +120,7 @@ async function home(
     locale = 'zh-CN',
     post,
     statuses = [],
+    held,
     users = [lin()],
     preferences,
     me,
@@ -130,6 +131,7 @@ async function home(
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
     statuses?: (IngestionStatus | 'fail' | 'gone')[];
+    held?: (n: number) => Promise<void> | undefined; // the n-th status read is answered once this settles
     users?: (typeof LIN)[]; // who is signed in first, then who signs in on each sign-in page after
     preferences?: Promise<void>; // the preferences are answered once this settles
     me?: () => typeof LIN; // who GET /auth/me says is signed in, once the page is up (another tab may change it)
@@ -196,7 +198,9 @@ async function home(
           init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError'))),
         );
       }
-      const next = statuses[Math.min(gets.length, statuses.length) - 1];
+      const n = gets.length;
+      await held?.(n);
+      const next = statuses[Math.min(n, statuses.length) - 1];
       if (next === 'gone') return json(404, { error: { code: 'not_found' } }); // none for the browser's session
       if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
       return json(200, next);
@@ -465,6 +469,40 @@ test("a resource's tags read with a later save show on its rows in every receipt
     [tagged('ai'), tagged('rust')],
     [tagged('ai'), tagged('rust')],
   ]); // the later first
+});
+
+test('a read begun before the one that gave a resource its tags, answered after it, takes them back on no row', async (t) => {
+  let release = () => {};
+  const first = new Promise<void>((resolve) => (release = resolve));
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    held: (n) => (n === 1 ? first : undefined), // the first save's read, begun before the second's, answers last
+    statuses: [
+      status('completed', [item({ status: 'succeeded', resource_id: resource(1), tags: ['ai'] })]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), tags: ['ai', 'rust'] }),
+        ]),
+        id: OTHER,
+      },
+    ],
+  });
+  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  await page.type('#rust https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(feet(page), [[tagged('ai'), tagged('rust')], null]); // the first save's row: not read yet
+  release();
+  await page.wait(0);
+  assert.deepEqual(feet(page), [
+    [tagged('ai'), tagged('rust')],
+    [tagged('ai'), tagged('rust')],
+  ]);
 });
 
 test('offline, nothing is sent: the receipt says not saved and the input is back in the bar', async (t) => {
