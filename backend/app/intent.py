@@ -5,9 +5,9 @@ deterministically, no model asked: its links (`links.link_spans`), its #tags, an
   "/", "&" or "#", outside every link (a link's fragment is no tag), then what follows up to a space (the command
   bar's, `commands.SPACE`), a "#", a mark of TAG_STOP or the start of a link; a "." or ":" it ends with is not part of
   it. One longer than TAG_MAX characters as written (its length read first: no key is made of a longer run), or whose
-  key is empty or digits only (an issue number: #123, #①), is no tag and stays in the text. One tag written again
-  (its key: NFKC, case folded, the spaces around it dropped, as `pipeline.tag_key` reads two names as one) counts
-  once, as first written; at most TAGS_MAX different ones, a new one after them stays text.
+  key is empty or digits only (str.isdigit: an issue number, #123, #①, #❶), is no tag and stays in the text. One
+  tag written again (its key: NFKC, case folded, the spaces around it dropped, as `pipeline.tag_key` reads two names as
+  one) counts once, as first written; at most TAGS_MAX different ones, a new one after them stays text.
 - The note is the text without its links and tags, the rest as written (`links.without`).
 - Its URLs (`urls`, the intent's resource_urls, ADR-044 point 3): each link as the save opens it (`links.openable`:
   git@host:path/repo as https://host/path/repo), normalised (`links.canonical_url`), each once; one that is no http(s)
@@ -64,7 +64,7 @@ def split(text: str) -> Split:
             if len(name) > TAG_MAX:
                 continue
             tag = key(name)
-            if not tag or tag.isdecimal():
+            if not tag or tag.isdigit():  # a number: #123, #① (NFKC: 1), #❶
                 continue
             if tag not in seen:
                 if len(seen) == TAGS_MAX:

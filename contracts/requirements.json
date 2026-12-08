@@ -37,7 +37,8 @@
     "milestone": "M1",
     "document": "docs/11_ALGORITHMS.md",
     "operation_ids": [
-      "createIngestion"
+      "createIngestion",
+      "getIngestion"
     ],
     "gate": "G5",
     "task_id": "T002",
@@ -47,7 +48,9 @@
       "J02"
     ],
     "decisions": [],
-    "vectors": [],
+    "vectors": [
+      "contracts/vectors/intent_split.json"
+    ],
     "design": []
   },
   {

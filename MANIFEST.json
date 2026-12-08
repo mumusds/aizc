@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T01:21:16Z",
+  "created_at": "2026-12-08T01:34:06Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14700067,
+  "total_bytes": 14704882,
   "files": [
     {
       "path": ".gitignore",
@@ -74,8 +74,8 @@
     },
     {
       "path": "contracts/examples.json",
-      "bytes": 27440,
-      "sha256": "7115259fa4fca213608aa46fbd3f3f3f9ab4888e31b0005e07ad891efc2e381d"
+      "bytes": 28636,
+      "sha256": "41faa44f51f8dc3a15fbe84ecf2e646a04e704f414cd65f23ce92e2e7598eb73"
     },
     {
       "path": "contracts/i18n/en.json",
@@ -104,18 +104,18 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 496324,
-      "sha256": "401c6a58fffbedb8a6d172fbb7b54e187372f0623f7a473e99110b9c9ffca7c2"
+      "bytes": 496593,
+      "sha256": "f2a0ff52664f5155b524e9a6d95deff40fc3d2a2c34395d096e771398a581ecc"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 311722,
-      "sha256": "87299327a23bfab3af18a2a7790f4d31ced485628ad5478a77fdd6d6bed15ae0"
+      "bytes": 311873,
+      "sha256": "761b61f4fb4363d2c6fe34d8e73c64d568d9a3afdf57f2e8119bc5ccd0febabe"
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 53576,
-      "sha256": "eb7d8740ac77f2e4a6527b822220a7c5fab6250affce541c39fb0631f511d69c"
+      "bytes": 53647,
+      "sha256": "9c4e96524517a33153b19c0834517758f0aafb60710b387085d1a54a0a9b32eb"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -139,8 +139,8 @@
     },
     {
       "path": "contracts/vectors/intent_split.json",
-      "bytes": 11885,
-      "sha256": "f0ba1f28a758b34f7d5cb7f65ca85c424788ddfe4c347037152a76a19e496de3"
+      "bytes": 12939,
+      "sha256": "cb6451e795b5081af11c00ea971f348df4be6a3e705c223278bfedba5ba7c838"
     },
     {
       "path": "contracts/vectors/link_file.json",
@@ -735,7 +735,7 @@
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6548,
-      "sha256": "275bc53eb34f0293028a20e107b37147b163227644a2a3c671271d3bfbb0009b"
+      "sha256": "aee20d500ef3a3e14743cad75b0be4e039f3c625baaddb30ca6968405f73a4fe"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 284454,
-      "sha256": "01924a3d51123976d2d1c859478021a971896ed336331e7da731664fdb047402"
+      "bytes": 285536,
+      "sha256": "6b17b7a4fe1ec553d8f6e48db6d0de9c33fb9872b6b6849dba288f5ac8167151"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/reference.py",
-      "bytes": 15977,
-      "sha256": "ecc670efc1fecfe9ba538e7ae7843219082e1ee3c5dfb8ca68bfe01b020538b6"
+      "bytes": 16969,
+      "sha256": "d77e03ee7c46fcbad01bc04b3d18eb8187c6497d2fb36cd96d149753946edfc6"
     },
     {
       "path": "validation/reference_v2.py",
