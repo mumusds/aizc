@@ -25,6 +25,7 @@ export type Name =
   | 'devices'
   | 'models'
   | 'model_saves'
+  | 'routing'
   | 'unsaved'
   | 'unsaved_other'
   | 'unsaved_again'
