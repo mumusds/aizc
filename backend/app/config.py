@@ -165,11 +165,14 @@ class ProxyEndpoint(BaseModel):
     @field_validator("host")
     @classmethod
     def _host(cls, value: str) -> str:
+        """A host name, or an IP address without a zone: ipaddress takes any text after % as an IPv6 zone."""
         try:
             ipaddress.ip_address(value)
         except ValueError:
             if not HOST_NAME.fullmatch(value):
                 raise ValueError("host must be a host name or an IP address") from None
+        if "%" in value:
+            raise ValueError("host must be an IP address without a zone")
         return value
 
 

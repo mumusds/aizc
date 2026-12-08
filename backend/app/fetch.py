@@ -241,14 +241,15 @@ def _tunnel(proxy: ProxyEndpoint, candidates: list[outbound.Candidate], port: in
     """A tunnel through the egress proxy (RFC 9110 section 9.3.6) to the first checked candidate it connects to.
     CONNECT names the checked address, never the host name: the proxy goes where the fetcher checked, resolving
     nothing itself, and checks the address once more by its own rules. Each candidate gets a connection of its own to
-    the proxy; a reply that opens no tunnel (_tunnelled) is that candidate not accepting, and the next is tried."""
-    try:
-        proxies = outbound.resolve(proxy.host, proxy.port, end, "fetch")
-    except outbound.Unavailable:
-        raise TimeoutError("the proxy's name was not resolved in time") from None
-    except outbound.Refused:
-        raise OSError("the proxy's name does not resolve") from None
+    the proxy, its name resolved anew (a replaced proxy container answers at its new address); a reply that opens no
+    tunnel (_tunnelled) is that candidate not accepting, and the next is tried."""
     for candidate in candidates:
+        try:
+            proxies = outbound.resolve(proxy.host, proxy.port, end, "fetch")
+        except outbound.Unavailable:
+            raise TimeoutError("the proxy's name was not resolved in time") from None
+        except outbound.Refused:
+            raise OSError("the proxy's name does not resolve") from None
         sock = outbound._connect(proxies, end)  # no proxy address accepting: nothing else to try
         host = f"[{candidate.ip}]" if candidate.ip.version == 6 else str(candidate.ip)
         authority = f"{host}:{port}".encode("ascii")
