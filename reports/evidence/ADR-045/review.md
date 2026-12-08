@@ -15,7 +15,7 @@ M1 报告“审核回顾”记了两片停审以后的修复没有再审。2026-
 
 | 级别 | 意见 | 核实 | 处理 |
 |---|---|---|---|
-| 高 | 全角右方括号 `］`、中文右引号 `”` 与省略号 `……` 封住链接时，重复出现的密钥留在明文标签里 | 成立，按意见里的输入推演两份实现的标点表，都没有这三种 | 现在标签只在内存里算出，不存也不发：`backend/app/detect.py` 的调用方（`api/ingestions.py:65`、`pipeline.py:789`、`detect.py:355`、`detect.py:373`）与网页（`App.tsx:232`、`App.tsx:327`）都只用 `strength`。标签要等 T045 接上保险箱、写进 `VaultItemWrite.label` 才落库。所以按 ADR-045 第 12 条，由 T045 的第一步写进向量正例，再改两份实现，不在这里补 |
+| 高 | 全角右方括号 `］`、中文右引号 `”` 与省略号 `……` 封住链接时，重复出现的密钥留在明文标签里 | 成立，按意见里的输入推演两份实现的标点表，都没有这三种 | （第 4 轮 R4-2 补充：这里说的是产品；原型 `design/web/app2.js`、`design/extension/app.js` 会把标签存进本机 localStorage，见 ADR-045 第 12 条）产品里现在标签只在内存里算出，不存也不发：`backend/app/detect.py` 的调用方（`api/ingestions.py:65`、`pipeline.py:789`、`detect.py:355`、`detect.py:373`）与网页（`App.tsx:232`、`App.tsx:327`）都只用 `strength`。标签要等 T045 接上保险箱、写进 `VaultItemWrite.label` 才落库。所以按 ADR-045 第 12 条，由 T045 的第一步写进向量正例，再改两份实现，不在这里补 |
 | 中 | 只登记第一个截点的实现也能通过新增用例 | 成立：新增用例的输入只在第一个标点处截一次 | 同上，写进向量 |
 | 跟进 | Markdown 强调符包住的短值（`__abc__`）留在标签里 | 记下 | 同上 |
 
@@ -117,3 +117,25 @@ M1 报告“审核回顾”记了两片停审以后的修复没有再审。2026-
 | `cd frontend/apps/web && npm test` | 0 | 764 通过，0 失败 |
 
 db、prototype 两档与已建立的门禁（`run_gates.py --established`，含三种浏览器引擎的端到端测试）在通过审核以后、最终候选提交上跑。
+
+### 第 4 轮
+
+- 审核的提交：`origin/main...8f6a2a9`，重点 `05dada0..8f6a2a9`
+- 结论：changes_requested；高 1、中 3、低 0
+- 原始结果：`reports/runtime/codex-review-20261208T163708Z-r4.8sBIt9/review.json`（未入库），SHA-256 `6fccd3f6040e9262baf980fc4d3e2a1acd441f5f9a6e336c0a43acfe20c7836b`
+- 三个数：高中级 4，误报 0，修复带进来的 0（四条的说法都在 `a13b5a1` 里就有）
+- 各轮高、中级条数：8、8、4、4
+- 修复提交：`5c210c3`（合同与文档）、`98c13e4`（清单）
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R4-1 | 高 | 把“IP 只认 ASCII 数字”写进参考实现，会撤掉参考实现已有的保护：`１０.０.０.１` 参考实现算 IP、边输边搜不发，产品两份实现放行 | 成立（参考实现 `_IP_RE` 用 `\d`；`backend/app/detect.py` 第 78 行 `_DIGIT = "[0-9]"`） | 第 12 条先定两处窄的方向：IP 的数字四份实现都认 ASCII 与全角 `０`–`９`、点也认全角 `．`；大小写四份都只按 ASCII（Python 的 `re.I` 让 `ſ` 匹配 `s`，JavaScript 不带 `u` 不匹配，已试），记为已知边界。T045 第一步同改 |
+| R4-2 | 中 | “标签只在内存”漏了原型：`design/web/app2.js` 与 `design/extension/app.js` 把标签存进 localStorage（`design/core.js` 的 `store`）；产品也看 `short`（`ingestions.py` 第 65–67 行） | 成立 | 第 12 条分开写产品与原型；原型由 T045 一并改；本记录第 18 行补注 |
+| R4-3 | 中 | 状态栏的同步状态、整理中的数量与三处模型没有任务接上（docs/39 第 5 条）；T029、T053 已完成 | 成立；而且普通使用者现在读不到这些：`getAISettings` 要 `settings:admin`，作业列表只有 `adminListJobs` | 第 4 条：内网模型归 T052（加了步骤）；其余四项归 T063，开工前按改合同流程定来源，定下之前不显示、不编造；R063 与 T063 的验收同改 |
+| R4-4 | 中 | 只说三页基线，漏了首页与命令菜单的英文界面和手机页 `w20-mobile`；760px 以下界面用 `--s-2` 与 `--fs-lg`，原型没有这条 | 成立（`frontend/apps/web/src/ui/ui.css` 第 509–519 行；`design/app.css` 第 308 行起的手机样式里没有 hero 命令栏） | 第 4 条写明原型照界面加上手机宽度的两项、要重新生成的六页；T099 加一步 |
+
+#### 第 4 轮修复的验证
+
+- 受测提交：`98c13e42636d2acbc7b5a6cb8362de8e0bbfbf8c`，工作区干净；环境同上
+- 原始结果：`reports/runtime/adr045/verify-98c13e4/`（未入库），`run.txt` SHA-256 `9ef424dc960b88481783d3875ebb0d868194e13b926a37355053093e785fee0c`
+- 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
