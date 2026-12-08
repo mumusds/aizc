@@ -1,0 +1,28 @@
+{
+  "milestone": "M1",
+  "commit": "428a2a41ee7a74b6c338d648bc9a7f01cd14d6da",
+  "run_id": "20261208T125722-gates",
+  "recorded_at": "2026-12-08T13:20:29Z",
+  "gates_sha256": "756805ddaf4aac08029c1e49b64069d3cfee5374f39120aa8aef2ae767a64fd2",
+  "results": {
+    "G0": "PASS",
+    "G1": "PASS",
+    "G2": "PASS",
+    "G3": "PASS",
+    "G4": "PASS",
+    "G6": "PASS"
+  },
+  "logs": {
+    "reports/runtime/20261208T125722-gates/G0-1.log": "0aa261690da33fdfb63735e4d384b5641f4e3140d80122e36409003676c07f38",
+    "reports/runtime/20261208T125722-gates/G0-2.log": "2ddc7694a6696e2f2ca25956dde77a1c4c2df8751218190aaef5ebe321087730",
+    "reports/runtime/20261208T125722-gates/G0-3.log": "ef78be03ad47931711d228f42884c5bf64c94c5327f8a24256067b133b3aa2c7",
+    "reports/runtime/20261208T125722-gates/G1-1.log": "41cbc9aed609a8f3efd74a0b102aee531458f4a7698d41f36a657210b3d198b4",
+    "reports/runtime/20261208T125722-gates/G1-2.log": "7874330a40355a9520bbbd125eff7f14a5c8e51088aabac147e93795fd8d041c",
+    "reports/runtime/20261208T125722-gates/G1-3.log": "0907bb4116eab620fd6c871bbf40feefb4dd14b7dd7df87a603bcbdb0e8a2797",
+    "reports/runtime/20261208T125722-gates/G2-1.log": "09a1d1c65940dc2741377f948c6952bbafa11bf1e00586b41cc3b32854ef01a4",
+    "reports/runtime/20261208T125722-gates/G3-1.log": "68cd24b7cfa586070d43cdf0f89e34b287886247c3b65ea17b444473c1d83d92",
+    "reports/runtime/20261208T125722-gates/G3-2.log": "53e03cc875a54c6bb630a4c431843500bd47e2d7262696bda6568bfad54498ed",
+    "reports/runtime/20261208T125722-gates/G4-1.log": "fd4254c19c65bacd1c3fe16df359ad1c5951ab302b542b7181be57277d312db1",
+    "reports/runtime/20261208T125722-gates/G6-1.log": "a51d7dfadc3bff1d85a7a67a04de7c48a8a6d3718c2f9c2ee829368db48a11f8"
+  }
+}
