@@ -293,7 +293,7 @@ def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
     assert intent_jobs(saver, receipt["ingestion_id"]) == []
 
 
-def test_a_model_that_answers_no_has_the_job_tried_again(
+def test_a_model_that_answers_no_has_the_job_tried_again_until_it_fails_the_user_s_tag_and_note_kept(
     saver: Saver, live_db: LiveDatabase, live_config: AppConfig, engine: Engine, remote_allowed: None, alone: None
 ) -> None:
     settings(live_db, saver.account)
@@ -303,7 +303,14 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     handlers = {**pipeline.HANDLERS, pipeline.INTENT: suggest.handler(live_config, engine, fake=Fake())}
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
-    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
+    ((job, state, code),) = intent_jobs(saver, receipt["ingestion_id"])
+    assert (state, code) == ("retry_wait", "http_status")
+    ((attempts,),) = saver.rows("SELECT max_attempts - attempt FROM jobs WHERE id = %s", job)
+    for _ in range(attempts):  # each attempt it has left, its wait passed (slice 4 R2-03)
+        saver.rows("UPDATE jobs SET next_run_at = now() WHERE id = %s AND state = 'retry_wait' RETURNING id", job)
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
+            pass
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", "http_status")]
     kept_as_written(saver, receipt["ingestion_id"])
 
 
@@ -818,6 +825,9 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 <https://e.org/a%20b?next=https%3A%2F%2Fe.org%2Fread%C2%A0%3Fpage%3D2>", True),
         ("看看 <https://e.org/x%23\u00a0?sig=abc>", False),  # and as written: unescaped, the field is the fragment's
         ("看看 <https://e.org/manual/%253Fsn%253Dchapter>", True),  # unescaped once, %3F is no query (slice 4 R1-01)
+        # an autolink only the text unescaped once holds, past a U+00A0 written as it is (slice 4 R2-02)
+        ("看看 %3Chttps://e.org/r?next=https://e.org/read\u00a0?sig=abc%3E", False),
+        ("看看 %3Chttps://e.org/r?next=https://e.org/read\u00a0?page=2%3E", True),
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
         ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text

@@ -27,7 +27,7 @@ CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/intent_split
 # A link the save reads whose URL is no URI, which the vector does not list: it takes the pipe right after it, and the
 # host then holds one (the vector's own words). The save keeps it as written.
 UNLISTED = {"|https://example.org| 表格": ["https://example.org|"]}
-STORED = """SELECT r.original_url, r.user_note, s.raw_input FROM resources r
+STORED = """SELECT r.original_url, r.user_note, s.raw_input, r.type, r.subtype FROM resources r
             JOIN resource_sources s ON s.workspace_id = r.workspace_id AND s.resource_id = r.id WHERE r.id = %s"""
 
 
@@ -51,14 +51,14 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
         resources = list(dict.fromkeys(item["resource_id"] for item in items))
         rows = [saver.rows(STORED, resource) for resource in resources]
         assert all(len(row) == 1 for row in rows), case["input"]  # one source each
-        urls = [url for ((url, _, _),) in rows]
+        urls = [url for ((url, *_),) in rows]
         if case["input"] in UNLISTED:
             assert urls == UNLISTED[case["input"]]
         elif case["resource_urls"]:
             assert [url and links.canonical_url(url) for url in urls] == case["resource_urls"], case["input"]
-        else:
-            assert urls == [None], case["input"]  # one resource, the text's own
-        for resource, ((url, note, raw),) in zip(resources, rows, strict=True):
+        else:  # one item and its resource, a snippet of the text's own (D07; slice 4 R2-01)
+            assert len(items) == 1 and urls == [None] and rows[0][0][3:] == ("note", "snippet"), case["input"]
+        for resource, ((url, note, raw, *_),) in zip(resources, rows, strict=True):
             stored = {name for name, source in tags_of(saver, resource) if source == "user"}
             named += len(case["explicit_tags"])
             kept += len(set(case["explicit_tags"]) & stored)
