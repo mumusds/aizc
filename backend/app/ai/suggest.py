@@ -35,6 +35,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from sqlalchemy import Boolean, Connection, Engine, bindparam, text
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app import intent, jobs, pipeline, worker
 from app.ai import adapter, egress, generate
@@ -202,8 +203,9 @@ def _store(
     w: jobs.Writes, ws: UUID, run: UUID | None, resources: Sequence[UUID], suggested: Sequence[Suggested]
 ) -> None:
     """The call's output passed; each suggested tag on each resource, from AI, unless the resource has it from its
-    user; in key order. The resources are locked first, in id order, as a save merging into one locks it before it
-    writes its user's tags (pipeline._merge, pipeline._tag): a user's tag and the AI's of one key never both stand."""
+    user, with this reply's confidence (one the AI gave it before takes the new one, unless locked: R6-03); in key
+    order. The resources are locked first, in id order, as a save merging into one locks it before it writes its
+    user's tags (pipeline._merge, pipeline._tag): a user's tag and the AI's of one key never both stand."""
     _checked(w, ws, run, True)
     w.execute(
         text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
@@ -230,7 +232,8 @@ def _store(
                          AND NOT EXISTS (SELECT 1 FROM resource_tags u
                                          WHERE u.workspace_id = :ws AND u.resource_id = :resource
                                            AND u.tag_id = t.id AND u.assignment_source = 'user')
-                       ON CONFLICT DO NOTHING"""
+                       ON CONFLICT (workspace_id, resource_id, tag_id, assignment_source) DO UPDATE
+                       SET confidence = EXCLUDED.confidence WHERE NOT resource_tags.locked"""
                 ),
                 {"ws": ws, "resource": resource, "key": key, "confidence": first[key].confidence},
             )
@@ -289,10 +292,23 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
         if got.suggested is not None:
             store = functools.partial(_store, ws=ws, run=got.run, resources=resources, suggested=got.suggested)
             return worker.Done(write=store)
-        with engine.begin() as conn:
-            set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
-            _checked(conn, ws, got.run, False)
+        _dropped(engine, job, got.run)
     return worker.Fail(INVALID_OUTPUT)  # its warning is the job's end's (pipeline._intent_ended), the reaper's too
+
+
+def _dropped(engine: Engine, job: jobs.Claimed, run: UUID | None) -> None:
+    """A reply off the contract says so in its run's record before the job asks again or ends: the same UPDATE made
+    once more when the database refused it for a moment, so the job's records count it when it ends (R6-02); refused
+    again, it raises, as any handler's error."""
+    for again in (False, True):
+        try:
+            with engine.begin() as conn:
+                set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
+                _checked(conn, job.workspace_id, run, False)
+            return
+        except (OperationalError, InterfaceError):
+            if again:
+                raise
 
 
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:

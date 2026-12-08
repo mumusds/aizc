@@ -566,6 +566,72 @@ def test_a_passing_reply_whose_write_back_raised_once_is_written_back_again(
     assert warned(caplog) == []
 
 
+def test_a_dropped_reply_s_record_refused_once_is_made_again_and_the_job_fails_for_its_replies(
+    saver: Saver,
+    fake: Recording,
+    engine: Engine,
+    work: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The second reply off the contract, on the job's last attempt, has its output_valid=false refused once by the
+    database: the same record is made again (R6-02), so the job fails invalid_output, not handler_error, and warns
+    once, each call with its own record."""
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+    checked, made = suggest._checked, []
+
+    def refused_once(w: Any, ws: uuid.UUID, run: uuid.UUID | None, valid: bool) -> None:
+        made.append(valid)
+        if made == [False, False]:
+            raise OperationalError("UPDATE ai_runs", {}, Exception("the connection was reset"))
+        checked(w, ws, run, valid)
+
+    monkeypatch.setattr(suggest, "_checked", refused_once)
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    saver.rows("UPDATE jobs SET max_attempts = 1 WHERE id = %s RETURNING id", job)
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 2 and made == [False, False, False]
+    assert (
+        saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
+        == [(False,)] * 2
+    )
+    assert warned(caplog) == [DISCARDED.format(job)]
+
+
+def test_a_resource_saved_again_takes_the_model_s_new_confidence_unless_locked(
+    saver: Saver, fake: Recording, work: Callable[[], None]
+) -> None:
+    """R6-03: the same link saved again (merged into its resource) asks the model again; a tag the AI gave it before
+    takes this reply's confidence, but one a user locked keeps its own."""
+    fake.answers = [
+        reply(),
+        reply(suggested_tags=[{**SUGGESTED[0], "confidence": 0.3}, {**SUGGESTED[2], "confidence": 0.6}]),
+    ]
+    first = saver.save(ACCEPTANCE, **SENT)
+    work()
+    (item,) = saver.status(first["ingestion_id"])["items"]
+    saver.rows(
+        """UPDATE resource_tags SET locked = true
+           WHERE resource_id = %s AND assignment_source = 'ai'
+             AND tag_id = (SELECT id FROM tags WHERE workspace_id = resource_tags.workspace_id AND name = '编程')
+           RETURNING tag_id""",
+        item["resource_id"],
+    )
+    again = saver.save(ACCEPTANCE, **SENT)
+    work()
+    assert [row[1:] for row in intent_jobs(saver, again["ingestion_id"])] == [("succeeded", None)]
+    assert len(fake.bodies) == 2
+    assert saver.rows(
+        """SELECT t.name, rt.confidence::text, rt.locked FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.resource_id = %s AND rt.assignment_source = 'ai' ORDER BY t.normalized_name COLLATE "C\"""",
+        item["resource_id"],
+    ) == [("GitHub", "0.6", False), ("编程", "0.8", True)]
+
+
 TWO = ACCEPTANCE + " https://github.com/yyy/yyy"  # a save that makes two resources
 
 
@@ -718,6 +784,9 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 https://[fe80::1%25eth0]/doc", False),  # in brackets, no IPv6 address a browser takes (R5-01)
         ("看看 https://[v1.example]/doc", False),
         ("看看 https://[2001:db8::1]/doc", True),  # their control
+        # an HTML link: a field after &amp; is the field a browser reads (R6-01)
+        ('<a href="https://e.org/f?a=1&amp;signature=abc">文件</a>', False),
+        ('<a href="https://e.org/f?a=1&amp;page=2">文件</a>', True),  # its control
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(

@@ -29,6 +29,7 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
+import html
 import logging
 import re
 import threading
@@ -693,11 +694,12 @@ QUERY = re.compile("[?#]")
 
 def _written(input_text: str) -> list[str]:
     """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
-    holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
+    holds: a nested one too (a redirect's target in its query), in the text, in it unescaped once (%3A%2F%2F) and in it
+    with its HTML character references read (an href's &amp; between fields, as a browser reads it: R6-01). A
     Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
     R3-02); its label that is a URL ends where the label does ("](")."""
     found = []
-    for source in (input_text, unquote(input_text)):
+    for source in (input_text, unquote(input_text), html.unescape(input_text)):
         for scheme in SCHEME.finditer(source):
             start = scheme.start()
             if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):
