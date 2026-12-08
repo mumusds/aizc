@@ -156,3 +156,16 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 入队用例加：嵌套链接 U+00A0 之后带 `sig` 不排任务；对照带 `page` 排任务，`<https://e.org/r?u=https://>` 排任务。
 
 修复在 `1b3f62c`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 530 passed（`test_intent_job.py` 170 passed）；ruff、mypy 通过。变异测试 `run13.sh`（在 `1b3f62c` 上）3 个，全部被杀：只取最外层、协议头在末尾也取、不读自动链接。
+
+## 收口复核的复核 5：通过
+
+只审复核 4 的修复（`ae580b7..f22ca17`）。`raw/codex-review-20261208T052910Z-rclosing.vfd2s8/review.json`，SHA-256 `3268481006260734fc719d374a0e7eef0d9ddbcd92b08bc75a0ff3040fde1d87`。高 0、中 0、低 0：通过，受审的提交是 `f22ca17`。
+
+跟进意见：原来就有的一处漏检。自动链接外层路径里有 `%20` 时，整段解码一次以后空格让 `AUTOLINK` 认不出它；嵌套的网址也经过编码时，普通扫描在解码出的 U+00A0 处截断，漏掉后面的签名（`f22ca17` 与之前都放行）。本片的复核次数已用满，修复放在第 4 片（`agent/t002-done`）：自动链接的目标在自己的边界内再解码一次，取嵌套的候选；那里按 xhigh 审核。
+
+### 最终验证
+
+`f22ca17`，开发虚拟机，PostgreSQL 17（`tv-pg17`），`reports/runtime/merge-2026-12-07/verify_all.sh`：
+
+- `verify.py` 的 manifest、docs、reference、design、db、prototype 六档 PASS；`gen_docs.py --check` 退出码 0；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established` 退出码 0：G0、G1（757 + 3）、G2（786）、G3（352）、G4（184）、G6（1588）PASS。`gates.json` 原件复制在主仓库 `reports/runtime/merge-2026-12-07/t002job-f22ca17-runtime/gates.json`，SHA-256 `3040124a4a039b8d56803dafa808948c281b96e8752143a58c4956103c5fabf7`；日志 `reports/runtime/merge-2026-12-07/t002job-verify.out`。
