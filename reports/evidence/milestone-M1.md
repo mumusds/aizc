@@ -114,7 +114,7 @@ rm -f "${D:?}/key.pem" "${D:?}/cert.pem" && rmdir "${D:?}"
   - 57/57 的保存率是合成向量上的开发期结果，不是发布评测。
 - **模型与预算（T029）：**
   - 不保证服务商的实际收费不超过确认的金额；发布前要核对生产拓扑里 remote 探测的出站路径。
-  - 探测结果不明时，那次确认的幂等键只在当前页面里。在原页面按锁定的金额重发会复用它；刷新、另开标签页或重新登录以后再确认，用的是新键，若第一次的请求其实也已排上，两个任务可能各收一次费（ADR-042 代价）。结果不明时先看已有的探测结果，再决定要不要重新确认。
+  - 探测结果不明时，那次确认的幂等键只在当前页面里。同一页面、同一账号与工作区、条目版本没变时，按锁定的金额重发会复用它，中间重新登录同一账号也一样。整页刷新、另开标签页、换了账号或工作区以后再确认，用的是新键；若第一次的请求其实也已排上，两个任务可能各收一次费（ADR-042 代价）。这时先看已有的探测结果，再决定要不要重新确认。
   - 测试会话里没有拦截外网的全局开关。普通测试不外发，靠的是显式注册替身、用测试地址；以后的用例给 remote 条目写了真实地址又不注册替身，出口会照常连出去，这一点靠审核把住。
 - **模型路由（T053）：**
   - 连接器条目的任务只停在 `blocked`、`waiting_connector`（连接器归 T052）。
@@ -225,7 +225,7 @@ M2：内容与阅读，软检查点。
 
 **现在还批准不了。** 受测提交上 `.ai/approvers` 没有签名人行。没有签名人时，`scripts/approvals.py` 要求检查点的批准字段为空，填了会判为违规（docs/40 第 7 节）。按 docs/40 第 7 节的顺序：
 
-1. **先配置签名人（第一次）。** 在你自己的机器上（不是开发虚拟机）生成签名密钥，在 `.ai/approvers` 写一行 `你的邮箱 namespaces="git" <公钥文件的前两段>`（公钥类型与公钥数据；直接贴整行 `.pub` 不对，它缺开头的签名人标识），用这把密钥签名提交。推送之前先在本机核验这个提交：`git -c gpg.ssh.allowedSignersFile=.ai/approvers verify-commit HEAD`。然后直接推到 main。只认 main 第一父链上你签的提交，经 PR 网页合并的不算（ADR-026）。main 设了“必须走 PR”的规则集、人与代理共用一个账号时，推送前临时停用规则集，推完再打开。
+1. **先配置签名人（第一次）。** 在你自己的机器上（不是开发虚拟机）生成签名密钥，在 `.ai/approvers` 写一行 `你的邮箱 namespaces="git" <公钥文件的前两段>`（公钥类型与公钥数据；直接贴整行 `.pub` 不对，它缺开头的签名人标识），用这把密钥按 docs/40 第 7 节的命令签名提交（`gpg.format=ssh`，`user.signingkey` 指向你的签名密钥）。推送之前在本机按 `scripts/approvals.py` 的 `Git.verified` 核验：`git cat-file commit HEAD` 的头里要有 `gpgsig -----BEGIN SSH SIGNATURE-----`（只看 `verify-commit` 的退出码不够，本机信任的 OpenPGP 签名也会通过）；`git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=.ai/approvers log -1 --format="%G? %GF" HEAD` 要输出 `G` 和与 `ssh-keygen -lf <你的签名公钥文件>` 相同的指纹。然后直接推到 main。只认 main 第一父链上你签的提交，经 PR 网页合并的不算（ADR-026）。main 设了“必须走 PR”的规则集、人与代理共用一个账号时，推送前临时停用规则集，推完再打开。
 2. **本报告的 PR 可以照常合并。** 它不改授权内容，只改 `reports/evidence/`、`.ai/state.json` 与 `MANIFEST.json`。
 3. **再签 M1 的批准。** 让本地 main 与 origin/main 一致，在 `.ai/checkpoints.json` 的 M1 一项填 `approved_at`、`approved_by` 与 `approved_commit`，签名提交，直接推到 main。
 
