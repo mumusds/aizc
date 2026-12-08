@@ -204,6 +204,15 @@ test('a name that is one long word breaks inside the box that shows it: the note
     ),
     "a receipt's tag may take more than one line",
   );
+  assert.ok(
+    rules.some(
+      ({ selector, context, declarations }) =>
+        context === '' &&
+        selector === '.row__foot .tag__name' &&
+        declarations.some(({ property, value }) => property === 'white-space' && value === 'pre-wrap'),
+    ),
+    "a receipt's tag keeps its spaces: 'A B' and 'A  B' are two tags (pipeline.tag_key keeps the spaces inside)",
+  );
   // Each is a flex item (of the toast, of the dialog's head): it may shrink below its longest word only with no
   // minimum width.
   for (const item of ['.toast > span', '.dialog__title'])

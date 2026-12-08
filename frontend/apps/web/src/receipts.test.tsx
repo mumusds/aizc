@@ -15,9 +15,11 @@ import {
   forgetReceipts,
   type IngestionItem,
   type IngestionStatus,
+  POLL_FIRST_MS,
   POLL_FOR_MS,
   POLL_LATER_MS,
   READ_WAIT_MS,
+  RECEIPTS_KEPT,
   SAVE_WAIT_MS,
 } from './ingest.ts';
 import { readFileSync } from 'node:fs';
@@ -43,6 +45,7 @@ const SAVED = {
 const ID = '11111111-1111-4111-8111-111111111111';
 const OTHER = '44444444-4444-4444-8444-444444444444'; // a second save's ingestion
 const resource = (n: number) => `55555555-5555-4555-8555-${String(n).padStart(12, '0')}`;
+const save = (n: number) => `66666666-6666-4666-8666-${String(n).padStart(12, '0')}`; // a further save's ingestion
 const RECEIPT = {
   ingestion_id: ID,
   job_id: '22222222-2222-4222-8222-222222222222',
@@ -191,7 +194,7 @@ async function home(
         Promise.resolve(answer).then(resolve, reject);
       });
     }
-    if ((path === `/ingestions/${ID}` || path === `/ingestions/${OTHER}`) && method === 'GET') {
+    if (/^\/ingestions\/[0-9a-f-]{36}$/.test(path) && method === 'GET') {
       gets.push(path);
       if (hangReads) {
         return new Promise<Response>((_, reject) =>
@@ -503,6 +506,45 @@ test('a read begun before the one that gave a resource its tags, answered after 
     [tagged('ai'), tagged('rust')],
     [tagged('ai'), tagged('rust')],
   ]);
+});
+
+test("a resource's latest tags outlive the receipt that read them: a late read of an earlier one takes none back", async (t) => {
+  let release = () => {};
+  const first = new Promise<void>((resolve) => (release = resolve));
+  const ingestion = (n: number) => (n === 1 ? ID : n === 2 ? OTHER : save(n));
+  const others = Array.from({ length: RECEIPTS_KEPT - 1 }, (_, i) => i + 3); // the saves after both, one row each
+  const page = await home(t, {
+    post: (_, n) =>
+      json(202, { ...RECEIPT, ingestion_id: ingestion(n), status_url: `/api/v1/ingestions/${ingestion(n)}` }),
+    held: (n) => (n === 2 ? first : undefined), // the second save's first read, begun before the first save's second
+    statuses: [
+      status('processing', [item({ status: 'processing', resource_id: resource(1), tags: ['ai'] })]),
+      { ...status('completed', [item({ status: 'duplicate', resource_id: resource(1), tags: ['ai'] })]), id: OTHER },
+      status('completed', [item({ status: 'succeeded', resource_id: resource(1), tags: ['ai', 'rust'] })]),
+      ...others.map((n) => ({
+        ...status('completed', [item({ status: 'succeeded', resource_id: resource(n), title: `https://e.org/${n}` })]),
+        id: save(n),
+      })),
+    ],
+  });
+  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  await page.type('#ai https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  await page.wait(POLL_FIRST_MS); // the first save is read again: its resource's tags as they are now
+  for (const n of others) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  const titles = () => page.rows().map((row) => row.title);
+  assert.deepEqual(titles(), [...others.reverse().map((n) => `https://e.org/${n}`), '#ai https://github.com/xxx/xxx']);
+  release(); // the second save's read, the one that gave its row no tags yet, answers last
+  await page.wait(0);
+  assert.deepEqual(titles().at(-1), 'https://github.com/xxx/xxx', 'the second save, read');
+  assert.deepEqual(feet(page).at(-1), [tagged('ai'), tagged('rust')]);
 });
 
 test('offline, nothing is sent: the receipt says not saved and the input is back in the bar', async (t) => {
