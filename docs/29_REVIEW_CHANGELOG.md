@@ -8,7 +8,7 @@
 
 ## 2.1 第二十九批：公网抓取器（2026-12-08）
 
-按 [ADR-047](26_ADR.md)：网页与图片只经 `backend/app/fetch.py` 抓取，沿用模型出口的解析、公网判定与绑定地址的连接；只收 http、https 的默认端口，拒绝用户信息、控制字符、反斜杠、IPv6 区域、改写过的 IPv4 地址与 localhost；GET 只声明 gzip，重定向至多 5 次、每跳重判、Location 补全之前先查；只收 2xx，分帧有歧义即失败，收到与解压后各至多 10 MiB，截断即失败；生产里经出口代理出站由把抓取接进 worker 的那一片做；拒绝与失败各带固定的原因码；`app_config.json` 增加只给测试用的 `fetch_test_allow`，与 `egress_test_allow` 互不放行。
+按 [ADR-047](26_ADR.md)：网页与图片只经 `backend/app/fetch.py` 抓取，沿用模型出口的解析、公网判定与绑定地址的连接；只收 http、https 的默认端口，拒绝用户信息、控制字符、反斜杠、IPv6 区域、改写过的 IPv4 地址与 localhost；GET 只声明 gzip，重定向至多 5 次、每跳重判、Location 补全之前先查、按 RFC 3986 补全；只收 2xx，头部与尾部字段逐行查语法，分帧有歧义即失败（重定向的回复也查），收到与解压后各至多 10 MiB，截断即失败；生产里经出口代理出站由把抓取接进 worker 的那一片做；拒绝与失败各带固定的原因码；`app_config.json` 增加只给测试用的 `fetch_test_allow`，与 `egress_test_allow` 互不放行。
 
 ## 2.1 第二十七批：混合输入的标签与备注（2026-12-07）
 
