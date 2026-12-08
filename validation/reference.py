@@ -109,19 +109,26 @@ _URI_SAFE="!$&'()*+,;=:@/?-._~%"
 
 def _openable(link: str) -> str:
     """按服务端 links.openable 打开链接：git@host:path/repo(.git) 读作 https://host/path/repo；http(s) 链接的主机按
-    UTS #46 非过渡映射、不是 ASCII 的标签转 punycode（faß 是 xn--fa-hia，不是 fass；解码、映射后有分隔符的，如 %2F 解出的 /，原样不动），路径、查询、片段里 URI 不能直接
-    放的字符按 UTF-8 百分号编码（已有的转义保留，落单的 % 转义）。这里不处理用户信息与 IP 字面量（向量里没有）。"""
+    UTS #46 非过渡映射、不是 ASCII 的标签转 punycode（faß 是 xn--fa-hia，不是 fass；解码、映射后有分隔符的，如 %2F
+    解出的 /，整条原样不动），方括号里的 IPv6 字面量只转小写；路径、查询、片段里 URI 不能直接放的字符按 UTF-8 百分号
+    编码（已有的转义保留，落单的 % 转义）。这里不处理用户信息（向量里没有）。"""
     found=_SCP.fullmatch(link)
     if found: return f'https://{found.group(1).lower()}/{found.group(2)}'
     p=urlsplit(link)
     if not p.hostname or p.username is not None: return link
-    host,port=p.netloc.partition(':')[0],p.netloc.partition(':')[2]
-    try: mapped=idna.uts46_remap(unquote(host),std3_rules=False)
-    except idna.IDNAError: return link
-    if any(c in ' #%/:<>?@[\\]^|\x7f' or c<' ' for c in mapped): return link  # 解出了分隔符：没有主机（服务端 links._host）
-    labels=[l if l.isascii() else 'xn--'+l.encode('punycode').decode('ascii') for l in mapped.split('.')]
+    if p.netloc.startswith('['):  # IPv6 字面量：hostname 已转小写、去掉方括号
+        try: port=p.port
+        except ValueError: return link
+        netloc=f'[{p.hostname}]'+(f':{port}' if port is not None else '')
+    else:
+        host,port_text=p.netloc.partition(':')[0],p.netloc.partition(':')[2]
+        try: mapped=idna.uts46_remap(unquote(host),std3_rules=False)
+        except idna.IDNAError: return link
+        if any(c in ' #%/:<>?@[\\]^|\x7f' or c<' ' for c in mapped): return link  # 解出了分隔符：没有主机（links._host）
+        labels=[l if l.isascii() else 'xn--'+l.encode('punycode').decode('ascii') for l in mapped.split('.')]
+        netloc='.'.join(labels)+(':'+port_text if port_text else '')
     esc=lambda part: quote(re.sub(r'%(?![0-9A-Fa-f]{2})','%25',part),safe=_URI_SAFE)
-    return urlunsplit((p.scheme.lower(),'.'.join(labels)+(':'+port if port else ''),esc(p.path),esc(p.query),esc(p.fragment)))
+    return urlunsplit((p.scheme.lower(),netloc,esc(p.path),esc(p.query),esc(p.fragment)))
 
 # RFC 3986 的绝对 http(s) URI（服务端 links.absolute_uri 的这一部分）：主机是注册名或方括号里的 IPv6
 _UNRES=r"[A-Za-z0-9._~-]"; _PCT=r"%[0-9A-Fa-f]{2}"; _SUB=r"[!$&'()*+,;=]"

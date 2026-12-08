@@ -1,5 +1,5 @@
 {
-  "note": "人工编写：期望值按 ADR-044 的规则逐条写出，不是由实现生成。服务端的拆分（backend/app/intent.py）与 validation/reference.py 的 parse_intent 都必须逐条通过。比较 explicit_tags、user_note 与 resource_urls（各条链接按存入打开它的样子规范化，去重，ADR-044 第 3 条）。参考实现的链接查找与打开只覆盖这里用到的写法（普通链接、紧跟中文标点或括号的链接、大写的 scheme、git@ 地址、国际化主机、主机里的“。”、主机里转义的分隔符）；Markdown 链接等其余写法以服务端的 links.link_spans 为准。",
+  "note": "人工编写：期望值按 ADR-044 的规则逐条写出，不是由实现生成。服务端的拆分（backend/app/intent.py）与 validation/reference.py 的 parse_intent 都必须逐条通过。比较 explicit_tags、user_note 与 resource_urls（各条链接按存入打开它的样子规范化，去重，ADR-044 第 3 条）。参考实现的链接查找与打开只覆盖这里用到的写法（普通链接、紧跟中文标点或括号的链接、大写的 scheme、git@ 地址、国际化主机、主机里的“。”、主机里转义的分隔符、方括号里的 IPv6 字面量）；Markdown 链接等其余写法以服务端的 links.link_spans 为准。",
   "cases": [
     {
       "input": "#ai 编程笔记 https://github.com/xxx/xxx",
@@ -395,6 +395,17 @@
         "https://docs.example%2farchive/item"
       ],
       "why": "主机里的 %2F 解出 /：没有可打开的主机，链接原样规范化，不把解出的 / 当成路径的开头"
+    },
+    {
+      "input": "https://[2001:DB8::1]:8080/文档 看 #存档",
+      "explicit_tags": [
+        "存档"
+      ],
+      "user_note": "看",
+      "resource_urls": [
+        "https://[2001:db8::1]:8080/%E6%96%87%E6%A1%A3"
+      ],
+      "why": "方括号里的 IPv6 字面量转小写、端口照留，路径里的中文按 UTF-8 百分号编码"
     },
     {
       "input": "#² 与 #１２３ 编号",
