@@ -17,3 +17,23 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 | T002-07 | 中 | 原输入里没有命令与类型提示 | 成立：网页端把斜杠命令从文字里拿掉、单独发送 | ADR-044 第 3 条：`step` 按 `Request.ingestion_id` 在同一快照读原请求的 `input_text`、`command`、`hints.type_hint`、`hints.subtype`（`d0ef122`） |
 
 修复后：`pytest -W error tests/security/test_intent_tags_api.py tests/security/test_generated_content_api.py tests/security/test_ingestions_api.py tests/integration/test_identity.py tests/unit/test_intent.py tests/unit/test_links.py` 436 passed；`validation/test_reference.py` 121 passed；manifest、docs、reference 三档 PASS；ruff、mypy 通过。
+
+## 第 2 轮
+
+受审 `6fe8d42`。`raw/codex-review-20261208T004400Z-r2.GYbdcn/review.json`，SHA-256 `a4577200fc4a31195e515943f2e452fb4d89ce48632c19045fb2069f26e8f003`。高 2、中 5、低 0（与第 1 轮相同，没有减少）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R2-01 | 高 | 读整段原输入前要核对这次存入的全部资源 | 成立（ADR 的写法）：“请求点名的每一条资源都属于这次存入”放过只点名公开那一条的请求 | ADR-044 第 3 条改为：点名的资源恰好是这次存入建成或合并进的全部资源、且没有一项缺资源时才读，否则 `save_changed` 不发（`3cf7db5`） |
+| T002-R2-02 | 高 | 把 `command` 发给模型违反 OpenAPI 的用途限制 | 成立：`IngestionRequest.command` 写明“只用于审计与统计”，与 `intent.schema.json` 要模型照抄 `command` 矛盾 | ADR-044 背景第 5 条与第 3 条：不读不发，发给模型的 `command` 总是 null；docs/11 同步（`3cf7db5`） |
+| T002-R2-03 | 中 | 参考实现把第二条链接的片段认成标签 | 成立，复现：`finditer` 不从截短后的结尾接着找 | 参考实现从上一条链接实际的结尾接着找，加向量（`3cf7db5`） |
+| T002-R2-04 | 中 | 参考实现把 Git 地址移出备注却不列入资源 | 成立 | 两份实现的 `resource_urls` 都按存入打开链接的样子（git@ 读作 https）规范化、去重（服务端 `intent.urls`）；向量的每一条都写出 `resource_urls`，加 git@ 两条的向量（`3cf7db5`） |
+| T002-R2-05 | 中 | 圈号数字会被当成标签 | 成立：只有数字按写下的名称判断，`#①` 的键是 `1` | 两份实现改按键判断，ADR 写明；加 `#①`、`#²`、`#１２３` 的向量（`3cf7db5`） |
+| T002-R2-06 | 中 | 超长候选在长度检查前就做 Unicode 规范化 | 成立（开销上限的问题；实测 200 万个 U+FDFA 约 1.4 秒） | 先看写下的长度再做键，ADR 写明；补用例 `test_no_key_is_made_of_a_run_longer_than_a_tag`（`3cf7db5`） |
+| T002-R2-07 | 中 | 建议标签的语言要按存入者读 | 成立：`ai_output_locale` 在 `user_settings`（工作区与使用者两个键） | ADR-044 第 3 条：存入者的 `ai_output_locale`，没有时工作区的 `output_locale`，再没有时存入者的界面语言（`3cf7db5`） |
+
+跟进意见（回执界面分片同步 `frontend/apps/web/src/ingest.ts` 的 `IngestionItem` 类型）：回执界面分片已经加上。
+
+同轮另行补进 ADR-044 第 3 条：输入超过 4000 个字符不排 `intent` 任务；两次输出都不合格时任务以 `invalid_output` 失败；模型没有回应时重试。
+
+修复后：`tests/unit/test_intent.py tests/security/test_intent_tags_api.py tests/unit/test_links.py` 216 passed；`validation/test_reference.py -k intent` 41 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。去掉“先看长度”或改回按名称判断数字，各有用例失败（手工变异，3 个用例失败）。
