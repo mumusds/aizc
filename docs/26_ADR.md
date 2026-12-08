@@ -1616,3 +1616,22 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **测试。** `validation/test_reference.py`：`parse_intent` 逐条通过 `intent_split.json`，输出通过 `intent.schema.json`；后端的单元测试逐条通过同一份向量；`getIngestion` 的 `tags` 用 OpenAPI 校验回应（浏览器会话有、令牌为 null）。存入任务按规则存标签与备注、回执显示标签、`intent` 任务的路由与丢弃，由 T002 的实现分片验收。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/examples.json`（`IngestionItem` 的正例与反例）、`contracts/requirements.json`（R002 加上 `getIngestion` 与向量）、`contracts/vectors/intent_split.json`（新，含 `resource_urls`）、`validation/test_drift.py`（向量文件数 9 → 10）、`README.md`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/reference.py`、`validation/requirements.txt`（参考实现直接用 `idna`，按已装的版本固定）、`validation/test_reference.py`、`prompts/intent.md`、`docs/11_ALGORITHMS.md`、`docs/16_BACKEND_JOBS.md`、`docs/31_COMMAND_BAR.md`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；最小实现（第 1、2 条）：`backend/app/intent.py`（新）、`backend/app/links.py`、`backend/app/pipeline.py`、`backend/app/api/ingestions.py`、`backend/app/api/schemas.py` 与它们的测试。回执的界面与第 3 条的 `intent` 任务由 T002 的实现分片做。新增一个接口字段（`IngestionItem.tags`）、一个文案键、一个任务类型（`intent`，`jobs.type` 是文本，不改库）；不新增表、列、命令、枚举值。
+
+## ADR-047｜T006 第一片：公网抓取器的规则与测试端点｜接受
+
+**背景。** T006 的第一步要求抓取经过地址校验与出口限制（docs/17 第 2 节）。模型出口（ADR-028 第 6 条，`backend/app/ai/outbound.py`）只发 POST、不跟随重定向、回复至多 8 MiB，不能直接拿来抓网页与图片：抓取要 GET、跟随至多 5 次重定向、网页解压后与单张图片都至多 10 MiB（docs/09 第 5 节）。docs/17 写了“默认端口 80/443”“拒绝 IP 混淆”，没有写什么算混淆、别的端口怎么办；docs/21 说配置键由实现它们的任务加入。编号说明：ADR-045 与 ADR-046 已被等人决定的 PR #112、#113 与 #110 占用，这里取 047，留下的空号不影响 `check_contract_adr`（只要求格式、不重号、只追加）。
+
+**决定。**
+
+1. **一个抓取器。** 网页与图片（以后的 favicon、PDF 外链也一样）只经 `backend/app/fetch.py` 的 `fetch` 抓取。它沿用模型出口的名称解析、公网判定（`outbound.is_public`）与连接方式：每一跳只解析一次，解析出的地址全部是公网才连接，连接只去这些地址（按解析结果原样，不再解析），TLS 按名称验证证书，不用环境变量里的代理。抓取的名称解析用自己的线程池，慢的网址不占模型调用的解析线程。
+2. **地址规则。** 只收 `http`、`https`，端口只能是协议的默认端口（80、443）。拒绝：用户信息、ASCII 控制字符、反斜杠（浏览器把它读成斜杠，`urlsplit` 不会，两者会读出不同的主机）、IPv6 区域。主机名按浏览器的规则转成 ASCII（`backend/app/links.py` 的 `reached_host`）。“IP 混淆”指以数字结尾的主机没有写成四段十进制的 IPv4 地址：`0x7f.1`、`2130706433`、`127.1`、`0177.0.0.1`、带结尾点的 `127.0.0.1.`、全角数字，一律拒绝，不换算后再判定；以数字结尾却不是 IPv4 地址的（`example.123`）也拒绝。
+3. **请求。** GET，固定的 `User-Agent`（`techvault-fetch/1`）与 `Accept-Encoding: gzip`，不带 Cookie 与任何凭据，`Connection: close`。301、302、303、307、308 至多跟随 5 次，每一跳都按第 1、2 条重新判定；第 6 次重定向不再跟随，整次失败。Location 按 UTF-8 读，相对地址按当前地址补全。
+4. **回复。** 只收 2xx（1xx 跳过）。内容编码只认 identity 与 gzip（可以有多个 gzip 成员），别的整次失败。收到的字节与解压后的字节各至多 10 MiB，超过即停、整次失败，不把截断的正文当成完整的；Content-Length 声明的字节没到齐、头部或分块的尾部在连接结束处截断、gzip 没有结束，都失败。既没有 Content-Length 也不是分块的正文读到连接结束为止（HTTP/1.1 允许），被总时限截断的除外。一个总时限覆盖每一跳的解析、连接与读取。
+5. **结果与失败。** 成功给出最终地址、状态码、媒体类型（小写，没有或不合法时为空）、字符集与解压后的正文。失败分两类，各带固定的原因码：`Refused`（地址不在允许范围，没有向它发出任何请求：`bad_url`、`bad_scheme`、`credentials`、`obfuscated_address`、`port_not_allowed`、`address_not_allowed`）与 `Failed`（发出了或连不上、没有可用的回复：`unresolvable`、`connection_failed`、`certificate_invalid`、`timed_out`、`http_status`（带状态码）、`bad_redirect`、`too_many_redirects`、`too_large`、`incomplete_reply`、`bad_encoding`、`unsupported_encoding`）。原因码到接口错误码与补救（重试、只留链接）的对应由抓取任务那一片定。
+6. **测试端点。** `app_config.json` 增加可选的 `fetch_test_allow`，抓取器可以连接的非公网测试站点，每条写 `ip` 与 `port`，精确到那一个端点，端口规则对它同样放宽；只给开发与测试用，生产环境保持为空（默认）。它与 `egress_test_allow` 分开：模型出口的记录端点不放行抓取，抓取的测试站点也不放行模型调用。
+
+**代价。** 端口不是 80、443 的网页存不进来；以数字结尾的主机名一律拒绝；只发 br、deflate 等编码的站点抓取失败（请求只声明了 gzip，守规矩的服务器不会发别的）。没有长度、靠关闭连接结束的正文，被对方提前正常关闭时分辨不出截断，与浏览器一样当作完整。
+
+**验收。** `tests/security/test_fetch.py` 用本机受控站点（按原始字节回复）验收：正常抓取与请求头；路径与查询的转义；多成员 gzip；重定向 5 次成功、第 6 次失败且只发出 6 个请求；重定向到未列出的地址、带凭据、换算后的回环、别的端口都拒绝，被重定向的站点收到零次，列出后收到一次（阳性对照）；第 2 条的每种写法都在发出任何请求之前拒绝，同一站点用普通写法能抓到；私网与回环地址、多个解析结果里有一个不允许都拒绝；`egress_test_allow` 不放行抓取；解析一次、连接绑定校验过的地址（换绑的第二个地址收到零次）；公网地址在默认配置下走到连接、别的端口不走到；各种上限与截断（含解压炸弹与超大分块）；恰好 10 MiB 的正文能取到；1xx 跳过；逐字节拖延的回复在总时限结束；TLS 按名称验证。变更测试：去掉第 2 至 4 条的每一项检查，都有测试失败。
+
+**影响的文件。** `backend/app/fetch.py`（新）、`backend/app/config.py`（`fetch_test_allow`）、`backend/app/ai/outbound.py`（抓取用的解析线程池）、`tests/security/test_fetch.py`（新）、`docs/21_DEPLOYMENT.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值；T006 的对象存储、抓取任务与图片在后面的分片做，要改合同时另写 ADR。
