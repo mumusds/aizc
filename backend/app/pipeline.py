@@ -600,12 +600,19 @@ def tag_key(name: str) -> str:
 def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> None:
     """The save's tags on its resources, the user's (its text's, then its request's): one tag per normalized name,
     shown as it was first written, taken in the order of their normalized names, after every item is made, so that two
-    saves never wait on each other's tags or aliases in turn."""
+    saves never wait on each other's tags or aliases in turn. A resource's tag from AI of the same key goes: the user's
+    stands for it (ADR-044 point 3). The resources are locked first, in id order, as the intent job locks them before
+    it stores the AI's (suggest._store): a merge has its resource locked already, one made here is no one else's yet."""
     first: dict[str, str] = {}
     for name in names:
         key = tag_key(name)
         if key:
             first.setdefault(key, name)  # shown as first written, spaces and all
+    if first:
+        w.execute(
+            text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+            {"ws": ws, "ids": sorted(set(resources))},
+        )
     for key in sorted(first):
         w.execute(
             text(
@@ -623,6 +630,14 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
                 ),
                 {"ws": ws, "resource": resource, "key": key},
             )
+            w.execute(
+                text(
+                    """DELETE FROM resource_tags r USING tags t
+                       WHERE r.workspace_id = :ws AND r.resource_id = :resource AND r.assignment_source = 'ai'
+                         AND t.workspace_id = :ws AND t.id = r.tag_id AND t.normalized_name = :key"""
+                ),
+                {"ws": ws, "resource": resource, "key": key},
+            )
 
 
 # Bot webhooks whose credential is in their path, of the services docs/33's reminder channels name (ADR-044 point 3):
@@ -632,6 +647,9 @@ WEBHOOKS = {
     "open.feishu.cn": "/open-apis/bot/", "open.larksuite.com": "/open-apis/bot/",
     "discord.com": "/api/webhooks/", "discordapp.com": "/api/webhooks/",
 }  # fmt: skip
+
+
+WRITTEN = re.compile(f"(?i:https?)://[^{re.escape(links.HARD_STOPS)}]+")  # a URL as written, wherever it stands
 
 
 def _askable(input_text: str) -> bool:
@@ -644,7 +662,10 @@ def _askable(input_text: str) -> bool:
     found = detect_secret(input_text)
     if not found["short"] or found["strength"] is not None:
         return False
-    return not any(_credentialed(input_text[start:end]) for start, end in links.link_spans(input_text))
+    spans = [input_text[start:end] for start, end in links.link_spans(input_text)]
+    # every http(s) URL as written, to the first character no link holds, too: a Markdown link's label that is a URL
+    # is no link the save reads (its target is), yet goes to the model with the text
+    return not any(_credentialed(link) for link in [*spans, *WRITTEN.findall(input_text)])
 
 
 def _credentialed(link: str) -> bool:

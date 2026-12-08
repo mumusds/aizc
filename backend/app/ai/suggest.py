@@ -29,11 +29,12 @@ import logging
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from sqlalchemy import Boolean, Connection, Engine, bindparam, text
 
 from app import intent, jobs, worker
@@ -50,15 +51,24 @@ PROMPT_VERSION = "intent-v3"  # prompts/intent.md's own heading
 TRIES = 2  # once more when a reply does not conform (docs/12 section 6)
 OUTPUT_ROOM = 4096  # tokens the model may write beyond what it writes back: its suggested tags, scope, spacing
 INVALID_OUTPUT = "invalid_output"
-# the egress's codes for a model that gave no reply to read (egress.send, outbound.Unavailable): tried again later
+# the egress's codes for a model that gave no reply to read (egress.send, outbound.Unavailable; its host not found,
+# outbound.Refused): tried again later, as the job's attempts allow
 UNANSWERED = frozenset(
-    {"http_status", "bad_reply", "connection_failed", "timed_out", "incomplete_reply", "unframed_reply"}
-)
+    {
+        "http_status", "bad_reply", "connection_failed", "timed_out", "incomplete_reply", "unframed_reply",
+        "reply_too_large", "unresolvable",
+    }
+)  # fmt: skip
+NUMERIC_SCALE = 16383  # the most digits after the point PostgreSQL's numeric holds (resource_tags.confidence)
 SETTLED = (
     "raw_input", "explicit_tags", "user_note", "resource_urls", "command", "type_hint", "subtype", "output_locale",
 )  # fmt: skip
 log = logging.getLogger(__name__)
 
+DROPPED = text(  # this job's replies not taken so far, its earlier attempts' too: a lease lost does not ask anew
+    """SELECT count(*) FROM ai_runs
+       WHERE workspace_id = :ws AND job_id = :job AND purpose = :purpose AND result->>'output_valid' = 'false'"""
+)
 CHECKED = text(
     """UPDATE ai_runs SET result = COALESCE(result, '{}'::jsonb) || jsonb_build_object('output_valid', :valid)
        WHERE workspace_id = :ws AND id = :run"""
@@ -73,12 +83,25 @@ READ_SAVE = text(
 )
 
 
+def _number(value: object) -> object:
+    """A JSON number as the exact decimal it is (`taken` reads a fraction as one): one written as an integer too."""
+    return Decimal(value) if type(value) is int else value  # not a boolean
+
+
+def _whole(value: object) -> object:
+    """A JSON integer as an int: draft 2020-12 counts a number with no fractional part as one, 4.0 as well as 4. One
+    too large to be a place in any input is left as it is, and refused (an int of 1e999999999 would not fit)."""
+    if not isinstance(value, Decimal) or not value.is_finite() or value.adjusted() >= 19:
+        return value
+    return int(value) if value == value.to_integral_value() else value
+
+
 class Suggested(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     value: Annotated[str, Field(min_length=1, max_length=80)]
-    confidence: Annotated[float, Field(ge=0, le=1)]
-    evidence_start: Annotated[int, Field(ge=0)]
-    evidence_end: Annotated[int, Field(ge=0)]
+    confidence: Annotated[Decimal, BeforeValidator(_number), Field(ge=0, le=1)]  # exact: 1.0000000000000001 is over 1
+    evidence_start: Annotated[int, BeforeValidator(_whole), Field(ge=0)]
+    evidence_end: Annotated[int, BeforeValidator(_whole), Field(ge=0)]
 
 
 class Intent(BaseModel):
@@ -123,19 +146,26 @@ def body(fields: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _no_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not JSON")  # NaN, Infinity: Python's json reads them, the contract has no such number
+
+
 def taken(reply: bytes, fields: Mapping[str, Any]) -> list[Suggested] | None:
-    """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other."""
+    """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other. Its
+    numbers are read as written, a fraction as an exact decimal, never rounded to a float on the way."""
     try:
         answer = json.loads(reply)["choices"][0]["message"]["content"]
-        found = Intent.model_validate_json(answer) if isinstance(answer, str) else None
+        if not isinstance(answer, str):
+            return None
+        found = Intent.model_validate(json.loads(answer, parse_float=Decimal, parse_constant=_no_constant))
     except (ValueError, KeyError, IndexError, TypeError, ValidationError):
         return None
-    if found is None or any(getattr(found, field) != fields[field] for field in SETTLED):
+    if any(getattr(found, field) != fields[field] for field in SETTLED):
         return None
     size = len(found.raw_input)
     if any(not 0 <= tag.evidence_start < tag.evidence_end <= size for tag in found.suggested_tags):
         return None
-    if any(not storable(tag.value) for tag in found.suggested_tags):
+    if any(not storable(tag.value) or not held(tag.confidence) for tag in found.suggested_tags):
         return None
     return found.suggested_tags
 
@@ -144,6 +174,13 @@ def storable(name: str) -> bool:
     """Whether a tag's name can be stored (ADR-044 point 3): no control character or surrogate (text the database does
     not hold), and a key that is not empty."""
     return bool(tag_key(name)) and not any(unicodedata.category(c) in ("Cc", "Cs") for c in name)
+
+
+def held(confidence: Decimal) -> bool:
+    """Whether the column holds the confidence as written: numeric keeps at most NUMERIC_SCALE digits after the
+    point, so 1E-16384 (or 0E-20000) is not a value it can store."""
+    exponent = confidence.as_tuple().exponent
+    return isinstance(exponent, int) and exponent >= -NUMERIC_SCALE
 
 
 @dataclass(frozen=True)
@@ -162,8 +199,13 @@ def _store(
     w: jobs.Writes, ws: UUID, run: UUID | None, resources: Sequence[UUID], suggested: Sequence[Suggested]
 ) -> None:
     """The call's output passed; each suggested tag on each resource, from AI, unless the resource has it from its
-    user; in key order."""
+    user; in key order. The resources are locked first, in id order, as a save merging into one locks it before it
+    writes its user's tags (pipeline._merge, pipeline._tag): a user's tag and the AI's of one key never both stand."""
     _checked(w, ws, run, True)
+    w.execute(
+        text("SELECT id FROM resources WHERE workspace_id = :ws AND id = ANY(:ids) ORDER BY id FOR UPDATE"),
+        {"ws": ws, "ids": sorted(set(resources))},
+    )
     first: dict[str, Suggested] = {}
     for tag in suggested:
         if key := tag_key(tag.value):
@@ -228,10 +270,11 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
     with engine.begin() as conn:
         set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
         row = conn.execute(READ_SAVE, {"ws": ws, "id": ingestion, "user": job.payload["requested_by"]}).one()
+        dropped = conn.execute(DROPPED, {"ws": ws, "job": job.id, "purpose": PURPOSE}).scalar_one()
     resources = sorted(row.made)
     if not resources:
         return worker.Done()
-    for _ in range(TRIES):
+    for _ in range(TRIES - dropped):  # none left: the job's replies were not the contract's, as often as it may ask
         got = _ask(engine, config, job, resources, row.locale, fake)
         if not isinstance(got, Answer):
             return got
