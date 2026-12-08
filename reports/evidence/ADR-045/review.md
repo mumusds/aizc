@@ -291,7 +291,7 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 - 原始结果：`reports/runtime/codex-review-20261208T180339Z-r2.xdG5g3/review.json`（未入库），SHA-256 `f755f953efacc503d8788caceeeed66b98ccee99bf5acf72bd53e3f718a98454`
 - 三个数：高中级 4，误报 0，修复带进来的 3（R2-01 出自第 1 轮改写的下限；R2-02 出自第 1 轮加的往返缓存验收；R2-04 出自第 1 轮加的列宽断言）
 - 各轮高、中级条数（拆分后）：4、4。第 2 轮没有少于第 1 轮；第 3 轮若不少于 4，按审核规则第 5 条停审、做收口复核。
-- 核实方法：`https://example.org/doc?service_%74oken=x` 在后端 `detect_secret` 没有信号、回车模式是存入，`pipeline._credentialed` 为真（不排 `intent`），`service_mode=x` 为假；`session.tsx` 的会话号只在内存里，会话 Cookie 是 `HttpOnly`；`getAISettings`（`backend/app/api/ai_settings.py`）的回答里没有实例的 `allow_remote_providers`，`backend/app/ai/policy.py` 会以它拒绝外发；只把 `reminders` 的列写成 `character varying(64)` 或 `varchar(64)`，第 1 轮的断言仍通过，新断言都失败（两种都试过）。
+- 核实方法：`https://example.org/doc?service_%74oken=x` 在后端 `detect_secret` 没有信号、回车模式是存入，`pipeline._credentialed` 为真（不排 `intent`），`service_mode=x` 为假；`session.tsx` 的会话号只在内存里，会话 Cookie 是 `HttpOnly`；`getAISettings`（`backend/app/api/ai_settings.py`）的回答里没有实例的 `allow_remote_providers`，`backend/app/ai/policy.py` 会以它拒绝外发；只把 `reminders` 的列写成 `character varying(64)` 或 `varchar(64)`，新断言都失败（两种都试过）；第 1 轮的断言漏掉前一种（正则匹配不到，宽度集合仍是 `{128}`），后一种它也会失败（宽度集合成了 `{64, 128}`）——这一句第 2 轮的记录原先写成两种都漏，拆分后第 3 轮 R3-04 指出，已改正。
 
 | 编号 | 级别 | 问题 | 核实 | 处理 |
 |---|---|---|---|---|
@@ -299,3 +299,27 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 | R2-02 | 中 | 冻结的页面错过广播以后，本地没有可比对的会话状态；现有的 `pageshow` 处理会先发请求，恢复时可能先显示旧内容 | 成立 | T063 的步骤：退出、登录、换号时在 localStorage 记一个不含身份的会话变更号，恢复时先同步比对，比对之前子组件不读私人数据；R063 与 T063 的验收（逐字相同）改为“先在本地、不发请求地核对”，组件测试含实际的设置页、网络挂起 |
 | R2-03 | 中 | 状态栏的云端模型只凭 `getAISettings`，读不到实例是否允许外发，实例关掉外发以后仍会显示可用 | 成立 | 第 4 条：本机嵌入照旧读 `getAISettings`、显示上次检查的结果；云端模型与同步状态一样，开工前按改合同流程定下来源，定下之前不显示，工作区允许、实例禁止时不显示为可用；R063、T063 同步 |
 | R2-04 | 中 | 列宽断言只看匹配到的宽度集合，某张表的列换个写法就被跳过 | 成立 | 按接口逐张表（`ingestions`、`vault_items`、`reminders`、`import_sessions`）找那一列，缺了或宽度不是 128 都失败 |
+
+#### 拆分后第 2 轮修复的验证
+
+- 受测提交：`9695499c406b5d79df417a3e6ce73ed60190aa5b`，工作区干净；环境同上
+- 原始结果：`reports/runtime/adr045/verify-9695499/`（未入库），`run.txt` SHA-256 `313398842a88570d87f9a614850107d246bf04d378c640b90d6ddb2f8782d354`
+- 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
+
+### 拆分后第 3 轮
+
+- 审核的提交：`origin/main...9695499`，重点 `370f276..9695499`（力度 xhigh）
+- 结论：changes_requested；高 1、中 3、低 0，后续待办 1
+- 原始结果：`reports/runtime/codex-review-20261208T181543Z-r3.lDMScd/review.json`（未入库），SHA-256 `6de838aa646880527712d89e09c46d5cdc1db450fd6184d6794cf73188dde83d`
+- 三个数：高中级 4，误报 0，修复带进来的 4（R3-01、R3-02 出自第 2 轮改写的 T063 跨标签页步骤；R3-03 出自第 2 轮加的模型出口下限；R3-04 出自第 2 轮的记录）
+- 各轮高、中级条数（拆分后）：4、4、4。连续两轮没有减少，按审核规则第 5 条不再加轮：对第 3 轮之后的修复做一次收口复核，通过就合并（仍要等 M1 的签名批准），不通过就记 BLOCKED。
+- 核实方法：`frontend/apps/web/src/receipts.test.tsx` 的 “the same user signed in again in another tab is another session: nothing resent, the draft can come back” 与 ADR-037（第一次提交得到 401 的输入留在页面内存里，同一账号回到同一工作区可取回）；`frontend/apps/web/src/Settings.test.tsx` 的 “a sign-out answered yes whose body never comes is still a sign-out”；`backend/app/pipeline.py` 的 `_askable` 也因原文超过 300 个字符而不排 `intent`；用 Python 在内存里换掉 `reminders` 的列，旧正则的宽度集合分别是 `{128}` 与 `{64, 128}`。
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R3-01 | 高 | T063 的步骤“收到通知就清掉内存里的私人内容”会删掉 ADR-037 留在内存里、同一账号重新登录可取回的草稿 | 成立 | 步骤改为立即移除页面上的私人内容与对话框、停掉旧会话的请求，草稿不显示、不重发，核对使用者与工作区以后再取回或丢弃；R063 与 T063 的验收（逐字相同）加上草稿这一条与同账号可取回、换账号取不回的组件测试 |
+| R3-02 | 中 | 会话变更号没有规定写在请求之前：退出的回答正文挂起时发起页被关，就既没写也没广播 | 成立 | 步骤：发出退出、登录、换号的请求之前就写，结果不知道时按已经变了处理；验收加上这种情形 |
+| R3-03 | 中 | 第 2 轮写的“没有模型请求”太宽：普通长文因为超过 300 个字符不排 `intent`，却可以照隐私策略做本机嵌入 | 成立 | 第 12 条与 T045 的步骤限定为：因为敏感信号或带凭据的链接而不排的输入，没有 `intent` 任务、也不为意图分析发出原文；嵌入等别的用途照 docs/12 第 4 节 |
+| R3-04 | 中 | 第 2 轮记录写“两种写法旧断言都通过”，其实 `varchar(64)` 旧断言也会失败，只有 `character varying(64)` 漏掉 | 成立（在内存里重算过） | 第 2 轮的核实方法改正，注明来由 |
+
+后续待办（交给 T045）：强信号内容撤销加密、按普通内容重新存入时会得到 `422 secret_in_plaintext`；T045 开工前的 ADR 要定下撤销失败时使用者看到什么，并验证原密文仍可取回（`reports/evidence/ADR-023/review.md` 第 56 行已登记）。
