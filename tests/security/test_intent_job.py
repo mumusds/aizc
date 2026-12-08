@@ -16,7 +16,7 @@ from typing import Any, cast
 import psycopg
 import pytest
 import test_egress
-from conftest import ROOT, LiveDatabase
+from conftest import ROOT, LiveDatabase, Stages
 from sqlalchemy import Engine, text
 from test_ai_settings_api import add_connector
 from test_egress import entry, routing, settings
@@ -287,7 +287,10 @@ def test_a_save_with_no_model_to_ask_keeps_the_user_s_tag_and_note(
 
 
 def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
-    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
+    saver: Saver,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    stages: Stages,
 ) -> None:
     """Its text holds a link routing never saw (ADR-044 point 3): an item whose resource the database refuses. No job
     is queued (a request about it is made of no save either: test_generate_save.py)."""
@@ -299,7 +302,8 @@ def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
 
     monkeypatch.setattr(pipeline, "_resource", refused)
     receipt = saver.save(f"{bad} https://e.org/good 两条")
-    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+    handlers = stages(engine)  # the intent job, if any, waits
+    while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     items = saver.status(receipt["ingestion_id"])["items"]
     assert [item["status"] for item in items] == ["failed", "succeeded"]
@@ -853,11 +857,12 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
-    saver: Saver, engine: Engine, text: str, asked: bool
+    saver: Saver, engine: Engine, text: str, asked: bool, stages: Stages
 ) -> None:
     """The one input docs/32 checks whole (ADR-044 point 3): the save is made either way."""
     receipt = saver.save(text)
-    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+    handlers = stages(engine)  # the intent job, if any, waits
+    while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     statuses = [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]]
     assert statuses and set(statuses) == {"succeeded"}

@@ -100,7 +100,10 @@ class Done:
 
 @dataclass(frozen=True)
 class Retry:
+    """A failure worth another attempt; `after`, when given, the least wait before it (a server's Retry-After)."""
+
     code: str
+    after: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -352,7 +355,7 @@ def _write(engine: Engine, job: jobs.Claimed, outcome: Done | Retry | Fail | Blo
     if isinstance(outcome, Done):
         jobs.complete(engine, job, _within(outcome.write, deadline), before_commit=last)
     elif isinstance(outcome, Retry):
-        jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last)
+        jobs.fail(engine, job, outcome.code, retryable=True, before_commit=last, not_before=outcome.after)
     elif isinstance(outcome, Fail):
         jobs.fail(engine, job, outcome.code, retryable=False, before_commit=last)
     else:

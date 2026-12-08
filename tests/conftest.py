@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 import uuid
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,8 +27,9 @@ from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
+from sqlalchemy import Engine
 
-from app import migrate
+from app import fetch, fetching, migrate, pipeline, worker
 from app.config import AppConfig
 from app.main import create_app
 from app.security.passwords import hash_password
@@ -263,6 +264,28 @@ def make_account(live_db: LiveDatabase) -> Callable[..., Account]:
 @pytest.fixture(scope="session")
 def live_config(live_db: LiveDatabase) -> AppConfig:
     return AppConfig(database_url=live_db.app_url, public_origin=TEST_ORIGIN, bootstrap_secret=BOOTSTRAP_SECRET)
+
+
+PAGE = b"<!doctype html><html><head><title>page</title></head><body><p>page</p></body></html>"
+
+
+def page_double(_config: AppConfig, url: str, **_how: Any) -> fetch.Page:
+    """The tests' stand-in for the web (ADR-050 point 7): every link's page is this one, and nothing is sent. The fetch
+    itself is tested against local servers (tests/security/test_fetch*.py)."""
+    return fetch.Page(url=url, status=200, media_type="text/html", charset="utf-8", body=PAGE)
+
+
+Stages = Callable[[Engine], Mapping[str, worker.Handler]]  # the handlers a test's worker cycles run, given its engine
+
+
+@pytest.fixture
+def stages(live_config: AppConfig, tmp_path: Path) -> Stages:
+    """The save's stages as the worker runs them (cli.py): pipeline.HANDLERS and the fetch stage, its pages from
+    page_double and its originals kept under the test's own directory."""
+    root = tmp_path / "objects"
+    root.mkdir(mode=0o700)
+    config = live_config.model_copy(update={"object_store_path": root})
+    return lambda engine: {**pipeline.HANDLERS, pipeline.FETCH: fetching.handler(config, engine, fake=page_double)}
 
 
 # ---------------------------------------------------------------- API clients against the live database

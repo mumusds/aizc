@@ -45,6 +45,7 @@ router = APIRouter()
 CREATE = policy("createIngestion", scopes=("ingest:write",))
 READ = policy("getIngestion", scopes=("jobs:read",))
 CANCEL = policy("cancelIngestion", scopes=("ingest:write",))
+DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back what the save made (ADR-040)
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
@@ -348,12 +349,26 @@ CANCEL_JOBS = text(
     """UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
        WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'retry_wait', 'running', 'blocked')"""
 )
-# The items with work left: not made yet, or failed with their job (its code), waiting for the job queued again. An
-# item's own result, once committed, stays: made, merged, or failed for its data (ITEM_FAILED).
+# The items with work left: not made yet, made and waiting for their page (ADR-050), or failed with their job (its
+# code), waiting for the job queued again. An item's own result, once committed, stays: made, merged, blocked, or
+# failed for its data (ITEM_FAILED). Gives the resources the cancelled items made.
 CANCEL_ITEMS = text(
     """UPDATE ingestion_items SET state = 'cancelled', error_code = NULL
-       WHERE workspace_id = :ws AND ingestion_id = :id AND resource_id IS NULL
-         AND (state IN ('queued', 'processing') OR (state = 'failed' AND error_code IS DISTINCT FROM :own))"""
+       WHERE workspace_id = :ws AND ingestion_id = :id
+         AND (state IN ('queued', 'processing')
+              OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))
+       RETURNING resource_id"""
+)
+# What a cancelled item made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5):
+# only when this save is its one source, no user has changed it (user_revision is still its first), and it has no
+# annotation. Anything else made stays.
+TRASH = text(
+    """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
+                              updated_at = clock_timestamp(), revision = r.revision + 1
+       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL AND r.user_revision = 1
+         AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
+                         AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
+         AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
 )
 
 
@@ -362,15 +377,17 @@ def cancel_ingestion(
     ingestion_id: Annotated[schemas.Uuid, Path(alias="id")],
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(CANCEL), scope="function")],
 ) -> schemas.OK:
-    """Stops a save still in progress: nothing it has committed is deleted (ADR-040, J04).
+    """Stops a save still in progress (ADR-040, J04, ADR-050 point 5).
 
     In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
     and its first job is queued again (retried). The save's row first, then its jobs' (the order the worker's
     write-back takes them in): the save, and each job not yet ended, become cancelled (a running job's lease cleared,
-    so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). In M1 a save's writes and
-    its job's end are one transaction, so a cancel comes either before them (nothing is made) or after (the save is
-    done: 409). One already shown cancelled is answered 200 (a repeat whose answer was lost; or its first job was
-    cancelled by an administrator, and the rest of it is cancelled now); another workspace's, or none, 404.
+    so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). The first job's writes and
+    its end are one transaction, so a cancel comes either before them (nothing is made) or after; after, the save is
+    in progress only while its articles' pages are fetched (ADR-050), and the resources those items made go to the
+    trash when the caller may delete and no one else has a hand in them (TRASH); a caller that may only save leaves
+    them. A save done is 409. One already shown cancelled is answered 200 (a repeat whose answer was lost; or its first
+    job was cancelled by an administrator, and the rest of it is cancelled now); another workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
@@ -390,5 +407,7 @@ def cancel_ingestion(
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
-    conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED})
+    made = [row.resource_id for row in conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED}) if row.resource_id]
+    if made and DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
+        conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)

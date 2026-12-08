@@ -627,19 +627,27 @@ def complete(
 
 
 def fail(
-    engine: Engine, job: Claimed, error_code: str, *, retryable: bool, before_commit: BeforeCommit | None = None
+    engine: Engine,
+    job: Claimed,
+    error_code: str,
+    *,
+    retryable: bool,
+    before_commit: BeforeCommit | None = None,
+    not_before: timedelta | None = None,
 ) -> str:
     """Record a failed attempt; returns the new state: retry_wait or failed, or, as a type's `ends` says, succeeded.
     Raises LeaseLost.
 
-    The backoff counts from the database's current time when the failure is recorded. `before_commit` as in complete.
+    The backoff counts from the database's current time when the failure is recorded; `not_before`, a wait the
+    failure itself asks for (a server's Retry-After), makes it at least that long, at most BACKOFF_CAP.
+    `before_commit` as in complete.
     """
     again = retryable and job.attempt < job.max_attempts
     params = {
         **_held(job),
         "state": "retry_wait" if again else "failed",
         "again": again,
-        "wait": backoff(job.attempt),
+        "wait": backoff(job.attempt) if not_before is None else max(backoff(job.attempt), min(not_before, BACKOFF_CAP)),
         "code": _code(error_code),
     }
     declared = _TYPES.get(job.type)

@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
@@ -100,12 +100,13 @@ def saver(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., 
 
 
 @pytest.fixture
-def run_jobs(live_db: LiveDatabase) -> Iterator[Callable[[], None]]:
-    """Runs the worker's pipeline handlers until no job is left to take."""
+def run_jobs(live_db: LiveDatabase, stages: Stages) -> Iterator[Callable[[], None]]:
+    """Runs the save's stages (conftest.stages) until no job is left to take."""
     engine = create_db_engine(live_db.app_url, pool_size=2)
+    handlers = stages(engine)
 
     def run() -> None:
-        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
 
     yield run

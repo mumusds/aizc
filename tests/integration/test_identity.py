@@ -15,7 +15,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from conftest import Account, Contract, LiveDatabase, browser, sign_in, writes
+from conftest import Account, Contract, LiveDatabase, Stages, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text as sql
@@ -63,12 +63,13 @@ def page(live_app: FastAPI, live_db: LiveDatabase, make_account: Callable[..., A
 
 
 @pytest.fixture
-def run_jobs(live_db: LiveDatabase) -> Iterator[Callable[[], None]]:
-    """Runs the worker's pipeline handlers until no job is left to take."""
+def run_jobs(live_db: LiveDatabase, stages: Stages) -> Iterator[Callable[[], None]]:
+    """Runs the save's stages (conftest.stages) until no job is left to take."""
     engine = create_db_engine(live_db.app_url, pool_size=2)
+    handlers = stages(engine)
 
     def run() -> None:
-        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
 
     yield run
@@ -108,9 +109,10 @@ def test_twenty_saves_of_one_link_at_the_same_time_make_one_resource(page: Page,
         "SELECT count(*) FROM resource_sources WHERE workspace_id = %s AND resource_id = %s", resource
     ) == [(20,)]  # each save one more source
     items = [page.status(ingestion)["items"][0] for ingestion in saved]
-    assert sorted(item["status"] for item in items) == ["duplicate"] * 19 + ["succeeded"]
+    # the save that made it waits for its page (ADR-050); the nineteen merged into it are done
+    assert sorted(item["status"] for item in items) == ["duplicate"] * 19 + ["processing"]
     assert {item["resource_id"] for item in items} == {str(resource)}
-    assert {page.status(ingestion)["status"] for ingestion in saved} == {"completed"}
+    assert sorted(page.status(ingestion)["status"] for ingestion in saved) == ["completed"] * 19 + ["processing"]
     (note,) = page.rows("SELECT user_note FROM resources WHERE workspace_id = %s")[0]
     assert sorted(note.split("\n\n")) == sorted(f"第 {n} 次" for n in range(20))  # each save's note, each once
 

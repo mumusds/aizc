@@ -27,6 +27,8 @@ Refused means nothing was sent to the address it names; Failed means the exchang
 carry a fixed reason code, safe to record, that the fetching job maps to error codes and remedies.
 """
 
+import datetime
+import email.utils
 import functools
 import http.client
 import ipaddress
@@ -82,12 +84,39 @@ class Refused(Exception):
 
 
 class Failed(Exception):
-    """The fetch did not give a usable reply. `status` is that of the last reply whose status line came, if any."""
+    """The fetch did not give a usable reply. `status` is that of the last reply whose status line came, if any;
+    `retry_after`, for a 429 or 503 reply, the seconds its Retry-After field asks the client to wait (_retry_after)."""
 
-    def __init__(self, reason: str, status: int | None = None) -> None:
+    def __init__(self, reason: str, status: int | None = None, retry_after: float | None = None) -> None:
         super().__init__(reason)
         self.reason = reason
         self.status = status
+        self.retry_after = retry_after
+
+
+RETRY_AFTER_STATUSES = frozenset({429, 503})  # the statuses RFC 9110 section 10.2.3 and RFC 6585 give it with
+RETRY_AFTER_MAX = 10**9  # seconds; a longer number is taken as this (the job caps its wait at an hour anyway)
+
+
+def _retry_after(response: http.client.HTTPResponse) -> float | None:
+    """The wait a 429 or 503 reply asks for in its one Retry-After field (RFC 9110 section 10.2.3): a number of
+    seconds, or an HTTP date (seconds from now, none when it has passed). None for any other status, for no field or
+    more than one, and for a value that is neither."""
+    if response.status not in RETRY_AFTER_STATUSES:
+        return None
+    values = response.headers.get_all("Retry-After") or []
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if value.isascii() and value.isdigit():
+        return float(min(int(value[:12]), RETRY_AFTER_MAX))
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:  # "-0000": no zone the date is in
+        return None
+    return max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
 
 
 @dataclass(frozen=True)
@@ -621,7 +650,7 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
                     raise Failed("bad_framing", response.status)
                 redirect = response.status in REDIRECTS
                 if not redirect and not 200 <= response.status < 300:
-                    raise Failed("http_status", response.status)
+                    raise Failed("http_status", response.status, _retry_after(response))
                 body = _body(response)  # a redirect's too, then dropped: one cut off or framed wrongly is not followed
                 if cast(outbound._BoundedResponse, response).cut_off():  # a chunked body's trailer cut off
                     raise Failed("incomplete_reply", response.status)

@@ -122,6 +122,91 @@ jobs.register(
         ends=_intent_ends, ended=_intent_ended,
     )
 )  # fmt: skip
+# The stage after a link's article is made (ADR-050): its page fetched and kept as its original (app.fetching runs it).
+# The item stays processing until the fetch job ends it.
+FETCH = "fetch"
+FETCH_VERSION = 1  # the dedupe key's pipeline version (docs/09 section 3)
+FETCH_BLOCKED = "FETCH_BLOCKED"  # the item's error code when the page could not be had (docs/09 section 6)
+# The ingestion's state from its items (ADR-050 point 1): processing while any has work left; then completed when every
+# one was made or merged, failed when every one failed, and partial otherwise (needs_action among them). A cancelled
+# ingestion keeps its state: what ended it is the cancel's.
+SETTLE = text(
+    """UPDATE ingestions g SET updated_at = now(),
+              state = CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = g.workspace_id
+                                        AND i.ingestion_id = g.id AND i.state IN ('queued', 'processing'))
+                           THEN 'processing'
+                           WHEN NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = g.workspace_id
+                                            AND i.ingestion_id = g.id AND i.state NOT IN ('succeeded', 'duplicate'))
+                           THEN 'completed'
+                           WHEN NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = g.workspace_id
+                                            AND i.ingestion_id = g.id AND i.state <> 'failed')
+                           THEN 'failed'
+                           ELSE 'partial' END
+       WHERE g.workspace_id = :ws AND g.id = :id AND g.state IN ('accepted', 'processing')"""
+)
+# A fetch's item ended: by the fetch job (succeeded, or needs_action with FETCH_BLOCKED) or its failure for good; only
+# an item still processing (a cancel ended it first otherwise). Gives its ingestion when it was.
+END_FETCH = text(
+    """UPDATE ingestion_items SET state = :state, error_code = :code
+       WHERE workspace_id = :ws AND id = :item AND state = 'processing' RETURNING ingestion_id"""
+)
+BLOCK_RESOURCE = text(
+    """UPDATE resources SET processing_state = 'needs_action', updated_at = now()
+       WHERE workspace_id = :ws AND id = :id AND processing_state IN ('queued', 'processing', 'partial')"""
+)
+# The save's row locked before anything of it is written: the order its first job and cancelIngestion take (the save,
+# then its jobs, items and resources), so a fetch's write and a cancel never wait on each other in a circle.
+LOCK_SAVE_OF_ITEM = text(
+    """SELECT g.id FROM ingestions g
+       WHERE g.workspace_id = :ws
+         AND g.id = (SELECT i.ingestion_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.id = :item)
+       FOR UPDATE OF g"""
+)
+
+
+def settle(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
+    """The ingestion's state worked out again from its items (SETTLE)."""
+    w.execute(SETTLE, {"ws": ws, "id": ingestion})
+
+
+def lock_save(w: jobs.Writes, ws: UUID, item: UUID) -> None:
+    """The row of the save an item is of, locked (LOCK_SAVE_OF_ITEM)."""
+    w.execute(LOCK_SAVE_OF_ITEM, {"ws": ws, "item": item})
+
+
+def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: bool) -> None:
+    """A fetch's item ends: succeeded, or needs_action with FETCH_BLOCKED and its resource needs_action (docs/09
+    section 2: only the link, its body not to be had); its ingestion's state follows. An item a cancel ended first
+    stays as the cancel left it, and so do its resource and ingestion."""
+    lock_save(w, ws, item)
+    state, code = ("needs_action", FETCH_BLOCKED) if blocked else ("succeeded", None)
+    ended = w.execute(END_FETCH, {"ws": ws, "item": item, "state": state, "code": code}).one_or_none()
+    if ended is None:
+        return
+    if blocked:
+        w.execute(BLOCK_RESOURCE, {"ws": ws, "id": resource})
+    settle(w, ws, ended.ingestion_id)
+
+
+def _fetch_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
+    """A fetch job failed for good (its handler raised, its storage write failed, or its last lease ran out, each time
+    it was tried): the link is kept, its body not had, as when the fetch was blocked (ADR-050 point 4)."""
+    end_fetch(w, ws, UUID(str(payload["item_id"])), UUID(str(payload["resource_id"])), blocked=True)
+
+
+jobs.register(
+    jobs.JobType(
+        FETCH, {"resource_id": "uuid", "item_id": "uuid"}, frozenset({"resource_id", "item_id"}),
+        when_failed=_fetch_failed,
+    )
+)  # fmt: skip
+
+
+def fetch_key(item: UUID, url: str) -> str:
+    """A fetch job's dedupe key: stage, item, the hash of what is fetched, pipeline version (docs/09 section 3)."""
+    return f"{FETCH}:{item}:{hashlib.sha256(url.encode()).hexdigest()}:{FETCH_VERSION}"
+
+
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
 DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
@@ -275,20 +360,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
             w, ws, INTENT, {"ingestion_id": str(ingestion), "requested_by": str(head.created_by)},
             dedupe_key=f"{INTENT}:{ingestion}", ingestion_id=ingestion,
         )  # fmt: skip
-    w.execute(
-        text(
-            """UPDATE ingestions SET updated_at = now(),
-                      state = CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
-                                                AND i.ingestion_id = :id AND i.state = 'failed')
-                                   THEN CASE WHEN EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws
-                                                          AND i.ingestion_id = :id
-                                                          AND i.state IN ('succeeded', 'duplicate'))
-                                             THEN 'partial' ELSE 'failed' END
-                                   ELSE 'completed' END
-               WHERE workspace_id = :ws AND id = :id"""
-        ),
-        {"ws": ws, "id": ingestion},
-    )
+    settle(w, ws, ingestion)
 
 
 def _item(w: jobs.Writes, item: Any, step: Callable[..., Any], *args: Any) -> Any:
@@ -352,7 +424,13 @@ def _claim(
                 raise ValueError("another link's alias holds this link's hash")
             return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
-    _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    fetched = made["type"] == "article" and made["url"] is not None  # its page is fetched next (ADR-050 point 1)
+    _source(w, ws, ingestion, raw, capture, item, resource, "processing" if fetched else "succeeded")
+    if fetched:
+        jobs.enqueue(
+            w, ws, FETCH, {"resource_id": str(resource), "item_id": str(item.id)},
+            dedupe_key=fetch_key(item.id, made["url"]), ingestion_id=ingestion, item_id=item.id,
+        )  # fmt: skip
     return resource
 
 

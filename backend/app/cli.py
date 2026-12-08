@@ -38,13 +38,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         migrate.upgrade(url)
         log.info("database schema at revision %s", migrate.current(url))
         return 0
+    from app import fetching
     from app.ai import probe, suggest
     from app.config import load_app_config
-    from app.pipeline import HANDLERS, INTENT
+    from app.pipeline import FETCH, HANDLERS, INTENT
     from app.worker import run
 
     config = load_app_config()  # a configuration error ends the process here, as it does for serve and migrate
-    handlers = {**HANDLERS, probe.AI_PROBE: probe.handler(config), INTENT: suggest.handler(config)}
+    handlers = {
+        **HANDLERS,
+        probe.AI_PROBE: probe.handler(config),
+        INTENT: suggest.handler(config),
+        FETCH: fetching.handler(config),
+    }
     return run(handlers, database_url=config.database_url)
 
 
