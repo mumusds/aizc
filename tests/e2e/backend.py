@@ -45,7 +45,7 @@ from conftest import LiveDatabase, build_database
 from sqlalchemy import Engine
 
 from app import jobs, pipeline, worker
-from app.ai import probe
+from app.ai import probe, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
 from app.main import create_app
@@ -210,8 +210,9 @@ def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], s
 def handlers(
     failing: Mapping[UUID, str], holds: Path | None, config: AppConfig, engine: Engine, fake: Fake
 ) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers and the probes' (with the fake), but a save's job (ingest) in a failing account's
-    workspace fails for good until its test lets it go (released); then it runs as the pipeline's own does."""
+    """The pipeline's handlers, the probes' and the intent job's (with the fake), as the worker process has them, but a
+    save's job (ingest) in a failing account's workspace fails for good until its test lets it go (released); then it
+    runs as the pipeline's own does."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -224,6 +225,7 @@ def handlers(
         **pipeline.HANDLERS,
         pipeline.INGEST: worker.Handler(run, ingest.step),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
+        pipeline.INTENT: suggest.handler(config, engine, fake=fake),
     }
 
 

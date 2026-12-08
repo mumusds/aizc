@@ -77,6 +77,13 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 
 
 jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
+# The next stage of a save with text (ADR-044 point 3): a model's suggested tags (app.ai.suggest runs it). Queued only
+# when every item was made or merged, its text no longer than INTENT_MAX characters (the model writes the text back).
+INTENT = "intent"
+INTENT_MAX = 4000
+jobs.register(
+    jobs.JobType(INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}))
+)
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
 DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
@@ -164,7 +171,7 @@ def _resource(raw: Mapping[str, Any], link: str | None, note: str) -> dict[str, 
 
 def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     head = w.execute(
-        text("SELECT raw_payload, state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
+        text("SELECT raw_payload, state, created_by FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE"),
         {"ws": ws, "id": ingestion},
     ).one_or_none()
     if head is not None and head.state == "failed":
@@ -182,7 +189,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         head = w.execute(
             text(
                 """UPDATE ingestions SET state = 'processing' WHERE workspace_id = :ws AND id = :id
-                   RETURNING raw_payload, state"""
+                   RETURNING raw_payload, state, created_by"""
             ),
             {"ws": ws, "id": ingestion},
         ).one()
@@ -224,6 +231,11 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
             made.append(resource)
     if made:  # no tag for a save none of whose items was made; the text's first, then the request's (ADR-044)
         _tag(w, ws, made, [*said.tags, *((raw.get("hints") or {}).get("tags") or [])])
+    if not generated and 0 < len(str(raw.get("input_text") or "")) <= INTENT_MAX and _all_made(w, ws, ingestion):
+        jobs.enqueue(
+            w, ws, INTENT, {"ingestion_id": str(ingestion), "requested_by": str(head.created_by)},
+            dedupe_key=f"{INTENT}:{ingestion}", ingestion_id=ingestion,
+        )  # fmt: skip
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
@@ -609,6 +621,18 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
                 ),
                 {"ws": ws, "resource": resource, "key": key},
             )
+
+
+def _all_made(w: jobs.Writes, ws: UUID, ingestion: UUID) -> bool:
+    """Whether every item of the save was made or merged: an item without a resource keeps its link from the model's
+    routing, so a save with one gets no suggested tags (ADR-044 point 3)."""
+    return not w.execute(
+        text(
+            """SELECT EXISTS (SELECT 1 FROM ingestion_items
+                              WHERE workspace_id = :ws AND ingestion_id = :id AND resource_id IS NULL)"""
+        ),
+        {"ws": ws, "id": ingestion},
+    ).scalar_one()
 
 
 def _ingest(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:

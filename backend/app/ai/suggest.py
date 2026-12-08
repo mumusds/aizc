@@ -1,0 +1,217 @@
+"""The intent job (T002, ADR-044 point 3; docs/12 section 6, prompts/intent.md): a model's suggested tags for a save.
+
+The ingest job queues it (pipeline.INTENT) once every item of a save with text no longer than pipeline.INTENT_MAX was
+made or merged. It names every resource the save made or merged into in one generation (`generate.step` routes it: a
+private one makes the whole call private), and the body is made of what step read: the save's raw request
+(`generate.Saved`), from which the fields the server settles are worked out as the ingest job did (app.intent: the
+#tags, the note, the links' URLs; the type hints sent; no command, which is for audit and statistics only), and the
+language the saver reads model output in (their preference, the workspace's setting, their interface's). The model
+writes them back unchanged and adds suggested tags (each with its confidence and where in the input it found it) and
+the note's scope.
+
+A reply is taken only when it is the contract's (intent.schema.json, `Intent`), with the server's fields exactly as
+given and every suggested tag's evidence within the input; else the model is asked once more, then nothing is taken (no
+lenient reading): the job fails, `invalid_output`, its record of the discard (docs/12 sections 6 and 7), with a warning
+that holds no content. What is taken is stored on each of the save's resources as tags from AI
+(`assignment_source='ai'`, with the confidence), none the resource has from its user (same key). The evidence is only
+checked: there is no column for it.
+
+No model (none routed, AI off, the content may go nowhere), a resource gone or a save changed since: nothing is
+generated, and the user's tags and note stay as the ingest job wrote them. A connector's entry has the job wait
+(T052). A model that gives no reply to read (not reached, timed out, an answer not 2xx or missing what a generation
+gives) has the job tried again later, as its attempts allow; any other refusal (a budget, a policy) fails it.
+"""
+
+import functools
+import json
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import Engine, text
+
+from app import intent, jobs, worker
+from app.ai import egress, generate
+from app.ai.fake import Fake
+from app.config import AppConfig
+from app.db import set_context
+from app.pipeline import tag_key
+
+PURPOSE = "intent"
+PROMPT_FILE = Path(__file__).parent.parent / "prompts" / "intent.md"  # a link to prompts/intent.md in the source tree
+PROMPT = PROMPT_FILE.read_text(encoding="utf-8")
+PROMPT_VERSION = "intent-v3"  # prompts/intent.md's own heading
+TRIES = 2  # once more when a reply does not conform (docs/12 section 6)
+OUTPUT_ROOM = 4096  # tokens the model may write beyond what it writes back: its suggested tags, scope, spacing
+INVALID_OUTPUT = "invalid_output"
+# the egress's codes for a model that gave no reply to read (egress.send, outbound.Unavailable): tried again later
+UNANSWERED = frozenset(
+    {"http_status", "bad_reply", "connection_failed", "timed_out", "incomplete_reply", "unframed_reply"}
+)
+SETTLED = (
+    "raw_input", "explicit_tags", "user_note", "resource_urls", "command", "type_hint", "subtype", "output_locale",
+)  # fmt: skip
+log = logging.getLogger(__name__)
+
+READ_SAVE = text(
+    """SELECT ARRAY(SELECT DISTINCT i.resource_id FROM ingestion_items i
+                    WHERE i.workspace_id = :ws AND i.ingestion_id = :id AND i.resource_id IS NOT NULL) AS made,
+              (SELECT COALESCE(us.ai_output_locale, s.output_locale, u.locale) FROM users u
+               LEFT JOIN user_settings us ON us.workspace_id = :ws AND us.user_id = u.id
+               LEFT JOIN ai_settings s ON s.workspace_id = :ws
+               WHERE u.id = :user) AS locale"""
+)
+
+
+class Suggested(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    value: Annotated[str, Field(min_length=1, max_length=80)]
+    confidence: Annotated[float, Field(ge=0, le=1)]
+    evidence_start: Annotated[int, Field(ge=0)]
+    evidence_end: Annotated[int, Field(ge=0)]
+
+
+class Intent(BaseModel):
+    """contracts/intent.schema.json, as strict: no other field, no value of another type."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    raw_input: str
+    explicit_tags: Annotated[list[Annotated[str, Field(min_length=1, max_length=80)]], Field(max_length=20)]
+    suggested_tags: Annotated[list[Suggested], Field(max_length=10)]
+    user_note: str
+    resource_urls: Annotated[list[str], Field(max_length=200)]
+    scope: Literal["single", "batch", "ambiguous"]
+    needs_confirmation: bool
+    command: Literal[
+        "open_source", "web", "document", "memo", "remind", "later", "encrypt", "import", "search", "ask", "urls",
+        "top", "recent", "discover", "review",
+    ] | None  # fmt: skip
+    type_hint: Literal["project", "article", "website", "document", "note", "image"] | None
+    subtype: Literal["memo", "snippet", "bookmark", "video"] | None
+    output_locale: Literal["zh-CN", "en"]
+
+
+def settled(saved: generate.Saved, locale: str) -> dict[str, Any]:
+    """The fields the server settles for a save (ADR-044 point 1), which the model writes back unchanged."""
+    said = intent.split(saved.input_text)
+    return {
+        "raw_input": saved.input_text, "explicit_tags": list(said.tags), "user_note": said.note,
+        "resource_urls": list(intent.urls(saved.input_text)), "command": None, "type_hint": saved.type_hint,
+        "subtype": saved.subtype, "output_locale": locale,
+    }  # fmt: skip
+
+
+def body(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """The request: the prompt, then the save's settled fields as JSON. It may write as many tokens as they have UTF-8
+    bytes (a byte-level tokenizer makes no more tokens than bytes) and OUTPUT_ROOM more: room to write them back and
+    add the rest."""
+    given = json.dumps(fields, ensure_ascii=False)
+    return {
+        "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": given}],
+        "max_tokens": len(given.encode("utf-8")) + OUTPUT_ROOM,
+        "response_format": {"type": "json_object"},
+    }
+
+
+def taken(reply: bytes, fields: Mapping[str, Any]) -> list[Suggested] | None:
+    """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other."""
+    try:
+        answer = json.loads(reply)["choices"][0]["message"]["content"]
+        found = Intent.model_validate_json(answer) if isinstance(answer, str) else None
+    except (ValueError, KeyError, IndexError, TypeError, ValidationError):
+        return None
+    if found is None or any(getattr(found, field) != fields[field] for field in SETTLED):
+        return None
+    size = len(found.raw_input)
+    if any(not 0 <= tag.evidence_start < tag.evidence_end <= size for tag in found.suggested_tags):
+        return None
+    return found.suggested_tags
+
+
+def _store(w: jobs.Writes, ws: UUID, resources: Sequence[UUID], suggested: Sequence[Suggested]) -> None:
+    """Each suggested tag on each resource, from AI, unless the resource has it from its user; in key order."""
+    first: dict[str, Suggested] = {}
+    for tag in suggested:
+        if key := tag_key(tag.value):
+            first.setdefault(key, tag)
+    for key in sorted(first):
+        w.execute(
+            text(
+                """INSERT INTO tags(workspace_id, name, normalized_name) VALUES (:ws, :name, :key)
+                   ON CONFLICT (workspace_id, normalized_name) DO NOTHING"""
+            ),
+            {"ws": ws, "name": first[key].value, "key": key},
+        )
+        for resource in sorted(set(resources)):
+            w.execute(
+                text(
+                    """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source, confidence)
+                       SELECT :ws, :resource, t.id, 'ai', :confidence FROM tags t
+                       WHERE t.workspace_id = :ws AND t.normalized_name = :key
+                         AND NOT EXISTS (SELECT 1 FROM resource_tags u
+                                         WHERE u.workspace_id = :ws AND u.resource_id = :resource
+                                           AND u.tag_id = t.id AND u.assignment_source = 'user')
+                       ON CONFLICT DO NOTHING"""
+                ),
+                {"ws": ws, "resource": resource, "key": key, "confidence": first[key].confidence},
+            )
+
+
+def _ask(
+    engine: Engine, config: AppConfig, job: jobs.Claimed, resources: Sequence[UUID], locale: str, fake: Fake | None
+) -> worker.Outcome | list[Suggested] | None:
+    """One generation: what to end the job with when it gives no reply to read, else the reply's suggested tags (None
+    for a reply that is not the contract's)."""
+    ws, user = job.workspace_id, UUID(str(job.payload["requested_by"]))
+    sent: list[dict[str, Any]] = []  # the settled fields of each body made: the last one is the one sent
+
+    def prompts() -> Callable[[Sequence[generate.Content]], Mapping[str, Any]]:
+        def prompt(contents: Sequence[generate.Content]) -> Mapping[str, Any]:
+            saved = contents[0].saved
+            if saved is None:  # step reads the save for a request naming one
+                raise AssertionError("a request about a save is made of it")
+            sent.append(settled(saved, locale))
+            return body(sent[-1])
+
+        return prompt
+
+    ingestion = UUID(str(job.payload["ingestion_id"]))
+    request = generate.Request(PURPOSE, PROMPT_VERSION, resources, prompts, ingestion_id=ingestion)
+    try:
+        got = generate.step(engine, config, ws, user, request, lease=egress.Lease(job.id, job.lease_token), fake=fake)
+    except egress.Blocked as refused:
+        if refused.reason == "lease_lost":
+            return worker.Drop(refused.reason)
+        return worker.Retry(refused.reason) if refused.reason in UNANSWERED else worker.Fail(refused.reason)
+    if isinstance(got, generate.Waiting):
+        return worker.Block(generate.WAITING_CONNECTOR)
+    if isinstance(got, generate.Skipped):
+        return worker.Done()
+    return taken(got.body, sent[-1])  # a 2xx reply: the egress raises for any other
+
+
+def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | None = None) -> worker.Outcome:
+    ws, ingestion = job.workspace_id, UUID(str(job.payload["ingestion_id"]))
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
+        row = conn.execute(READ_SAVE, {"ws": ws, "id": ingestion, "user": job.payload["requested_by"]}).one()
+    resources = sorted(row.made)
+    if not resources:
+        return worker.Done()
+    for _ in range(TRIES):
+        got = _ask(engine, config, job, resources, row.locale, fake)
+        if isinstance(got, list):
+            return worker.Done(write=functools.partial(_store, ws=ws, resources=resources, suggested=got))
+        if got is not None:
+            return got
+    log.warning("intent reply discarded: not the contract's twice (job %s)", job.id)
+    return worker.Fail(INVALID_OUTPUT)
+
+
+def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
+    """The worker's handler of intent jobs; its own engine, as the worker's, unless given. `fake`: a test's only."""
+    calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
+    return worker.Handler(lambda job, lost: run(calls, config, job, fake=fake))
