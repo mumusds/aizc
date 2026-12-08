@@ -300,3 +300,9 @@ def test_a_save_changed_since_is_not_generated_for(
     assert ask(made[:1]) == generate.Skipped("save_changed")
     assert fake.calls == []
     assert isinstance(ask(made), outbound.Reply) and len(fake.calls) == 1  # every one: made of the save
+
+
+def test_a_save_without_text_is_asked_nothing() -> None:
+    """A save of files alone (asset_ids: refused until a later task takes them) has no text for a model."""
+    assert not pipeline._askable("")
+    assert pipeline._askable("看看")  # its control
