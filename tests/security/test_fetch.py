@@ -1,0 +1,378 @@
+"""The public web fetcher (ADR-047; docs/17 section 2; docs/09 section 5), against local sites the test controls.
+
+Each site answers with the raw bytes the test wrote, so lengths, chunks, encodings and cut-offs are exactly what a
+test names. Every refusal is shown against a site that would have answered, with a positive control that it does
+answer once allowed, so "zero requests" cannot come from a site nobody could reach.
+"""
+
+import gzip
+import io
+import ipaddress
+import shutil
+import socket
+import socketserver
+import ssl
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app import fetch
+from app.config import AppConfig, RecordingEndpoint
+from app.fetch import Failed, Refused
+
+OPENSSL = shutil.which("openssl") or ""
+OTHER_LOOPBACK = "127.0.0.2"
+MiB = 1024 * 1024
+Route = bytes | Callable[[io.BufferedIOBase], None]
+
+
+def reply(status: int = 200, body: bytes = b"", *headers: tuple[str, str], length: bool = True) -> bytes:
+    """A raw HTTP/1.1 reply; Content-Length is the body's unless `length` is False."""
+    lines = [f"HTTP/1.1 {status} X", *(f"{name}: {value}" for name, value in headers), "Connection: close"]
+    if length:
+        lines.append(f"Content-Length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+
+
+class Site:
+    """A local site: each path answers with its route (raw bytes, or a function writing to the connection); any
+    other path gets a 404. Requests are recorded as (method, path, headers)."""
+
+    def __init__(self, address: str, port: int, tls: tuple[Path, Path] | None) -> None:
+        self.address = address
+        self.routes: dict[str, Route] = {}
+        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.hung_up = 0  # replies the fetcher stopped reading before they were written whole
+        site = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                method, path, _ = self.rfile.readline(65537).decode("latin-1").split(" ", 2)
+                headers: dict[str, str] = {}
+                while (line := self.rfile.readline(65537)) not in (b"\r\n", b""):
+                    name, _, value = line.decode("latin-1").partition(":")
+                    headers[name.strip().lower()] = value.strip()
+                site.requests.append((method, path, headers))
+                route = site.routes.get(path, reply(404))
+                try:
+                    route(self.wfile) if callable(route) else self.wfile.write(route)
+                except OSError:  # the fetcher hung up: what it does when a reply is too large or too slow
+                    site.hung_up += 1
+
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        self.server = socketserver.ThreadingTCPServer((address, port), Handler)
+        self.server.daemon_threads = True
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.port: int = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, path: str = "/", host: str | None = None, scheme: str = "http") -> str:
+        return f"{scheme}://{host or self.address}:{self.port}{path}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def sites() -> Iterator[Callable[..., Site]]:
+    made: list[Site] = []
+
+    def make(address: str = "127.0.0.1", port: int = 0, tls: tuple[Path, Path] | None = None) -> Site:
+        made.append(Site(address, port, tls))
+        return made[-1]
+
+    yield make
+    for site in made:
+        site.close()
+
+
+@pytest.fixture
+def dns(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[list[str]]]:
+    """Names to answers: each lookup of a name takes the next answer, the last one repeats."""
+    table: dict[str, list[list[str]]] = {}
+    real = socket.getaddrinfo
+
+    def lookup(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host not in table:
+            return real(host, port, *args, **kwargs)
+        answers = table[host]
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port)) for ip in answer]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    return table
+
+
+@pytest.fixture(scope="session")
+def certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """A throwaway self-signed certificate for pages.test."""
+    assert OPENSSL, "openssl is needed to make a test certificate"
+    where = tmp_path_factory.mktemp("tls")
+    cert, key = where / "cert.pem", where / "key.pem"
+    subprocess.run(
+        [OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=pages.test",
+         "-addext", "subjectAltName=DNS:pages.test"],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    return cert, key
+
+
+def allow(config: AppConfig, *sites: Site, ip: str | None = None) -> AppConfig:
+    """fetch_test_allow listing exactly these sites (at `ip` in place of their own address, if given)."""
+    listed = tuple(RecordingEndpoint(ip=ip or site.address, port=site.port) for site in sites)  # type: ignore[arg-type]
+    return config.model_copy(update={"fetch_test_allow": listed})
+
+
+def test_a_page_comes_back_with_its_type_charset_and_body_from_a_plain_get(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/a?b=1"] = reply(200, "页".encode(), ("Content-Type", 'Text/HTML; charset="UTF-8"'))
+    page = fetch.fetch(allow(offline_config, site), site.url("/a?b=1#part"))
+    assert (page.status, page.media_type, page.charset, page.body) == (200, "text/html", "utf-8", "页".encode())
+    assert page.url == site.url("/a?b=1#part")
+    [(method, path, headers)] = site.requests
+    assert (method, path) == ("GET", "/a?b=1")  # the fragment is not sent
+    assert headers["user-agent"] == fetch.USER_AGENT and headers["accept-encoding"] == "gzip"
+    assert not {"cookie", "authorization", "proxy-authorization"} & set(headers)
+
+
+def test_a_path_and_query_are_sent_percent_encoded_and_existing_escapes_kept(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/%E6%96%87%20x/a%2Fb?q=%E5%AD%97&r=%41"] = reply(200, b"ok")
+    assert fetch.fetch(allow(offline_config, site), site.url("/文 x/a%2Fb?q=字&r=%41")).body == b"ok"
+
+
+def test_gzip_is_undone_member_after_member(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, gzip.compress(b"one ") + gzip.compress(b"two"), ("Content-Encoding", "gzip"))
+    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"one two"
+
+
+def test_redirects_are_followed_five_times_and_no_more(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    for hop in range(1, 7):  # /1 -> /2 -> ... -> /6 -> /7; only /6 answers on the second run
+        site.routes[f"/{hop}"] = reply(302 if hop < 6 else 200, b"", ("Location", f"/{hop + 1}"))
+    page = fetch.fetch(allow(offline_config, site), site.url("/1"))
+    assert (page.status, page.url) == (200, site.url("/6"))
+    site.routes["/6"] = reply(308, b"", ("Location", "/7"))
+    site.requests.clear()
+    with pytest.raises(Failed, match="too_many_redirects"):
+        fetch.fetch(allow(offline_config, site), site.url("/1"))
+    assert [path for _, path, _ in site.requests] == ["/1", "/2", "/3", "/4", "/5", "/6"]
+
+
+def test_each_redirect_is_checked_as_the_first_hop_was(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    first = sites()
+    second = sites(OTHER_LOOPBACK, first.port)  # same port: only the address keeps it out
+    second.routes["/"] = reply(200, b"second")
+    first.routes["/"] = reply(301, b"", ("Location", second.url()))
+    with pytest.raises(Refused, match="address_not_allowed"):  # the second site is loopback and not listed
+        fetch.fetch(allow(offline_config, first), first.url())
+    assert (len(first.requests), len(second.requests)) == (1, 0)
+    for location in ("http://user:pw@127.0.0.1/", "file:///etc/hostname", "http://0x7f.1/", "http://127.0.0.1:22/"):
+        first.routes["/"] = reply(302, b"", ("Location", location))
+        with pytest.raises(Refused):
+            fetch.fetch(allow(offline_config, first), first.url())
+    # Control: listed, the second site does receive the redirected request.
+    first.routes["/"] = reply(307, b"", ("Location", second.url()))
+    assert fetch.fetch(allow(offline_config, first, second), first.url()).body == b"second"
+    assert len(second.requests) == 1
+
+
+def test_a_location_sent_as_utf8_is_read_as_utf8(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    site.routes["/"] = reply(302, b"", ("Location", "/页".encode().decode("latin-1")))
+    site.routes["/%E9%A1%B5"] = reply(200, b"ok")
+    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"ok"
+
+
+@pytest.mark.parametrize(
+    ("written", "reason"),
+    [
+        ("ftp://{a}:{p}/", "bad_scheme"),
+        ("http://user:pw@{a}:{p}/", "credentials"),
+        ("http://{a}:{p}/\tx", "bad_url"),
+        ("http://{a}:{p}/a\\b", "bad_url"),  # a browser reads a backslash as a slash, urlsplit does not
+        ("http://0x7f.1:{p}/", "obfuscated_address"),
+        ("http://2130706433:{p}/", "obfuscated_address"),
+        ("http://127.1:{p}/", "obfuscated_address"),
+        ("http://0177.0.0.1:{p}/", "obfuscated_address"),
+        ("http://127.0.0.1.:{p}/", "obfuscated_address"),
+        ("http://\uff11\uff12\uff17.0.0.1:{p}/", "obfuscated_address"),  # full-width digits
+        ("http://example.123:{p}/", "bad_url"),
+        ("http://[fe80::1%25lo]:{p}/", "bad_url"),
+        ("http://{a}:8080/", "port_not_allowed"),
+    ],
+)
+def test_addresses_the_fetcher_does_not_reach_are_refused_before_anything_is_sent(
+    written: str, reason: str, offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    config = allow(offline_config, site)
+    with pytest.raises(Refused, match=rf"^{reason}$"):
+        fetch.fetch(config, written.format(a=site.address, p=site.port))
+    assert site.requests == []
+    assert fetch.fetch(config, site.url()).body == b"ok"  # control: the plain address reaches the site
+
+
+def test_loopback_and_private_addresses_get_nothing_unless_listed(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]]
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))  # picks the outgoing interface; UDP connect sends nothing
+        private = probe.getsockname()[0]
+    assert ipaddress.ip_address(private).is_private
+    site = sites("0.0.0.0")  # noqa: S104 - reachable at loopback and at the private address
+    site.routes["/"] = reply(200, b"ok")
+    elsewhere = allow(offline_config, site, ip="192.0.2.1")  # the port is listed, at another address
+    dns["pages.test"] = [[private]]
+    for url in (f"http://pages.test:{site.port}/", f"http://127.0.0.1:{site.port}/"):
+        with pytest.raises(Refused, match="address_not_allowed"):
+            fetch.fetch(elsewhere, url)
+    dns["pages.test"] = [["127.0.0.1", private]]  # one address that is not allowed is enough to refuse
+    with pytest.raises(Refused, match="address_not_allowed"):
+        fetch.fetch(allow(offline_config, site, ip="127.0.0.1"), f"http://pages.test:{site.port}/")
+    assert site.requests == []
+    dns["pages.test"] = [[private]]  # control: listed at the private address, the site does answer
+    assert fetch.fetch(allow(offline_config, site, ip=private), f"http://pages.test:{site.port}/").body == b"ok"
+
+
+def test_the_egress_test_list_does_not_open_the_fetcher(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    config = offline_config.model_copy(update={"egress_test_allow": allow(offline_config, site).fetch_test_allow})
+    with pytest.raises(Refused):
+        fetch.fetch(config, site.url())
+    assert site.requests == []
+
+
+def test_the_connection_goes_to_the_address_that_was_checked(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]]
+) -> None:
+    site = sites()
+    outside = sites(OTHER_LOOPBACK, site.port)
+    site.routes["/"] = outside.routes["/"] = reply(200, b"ok")
+    dns["pages.test"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
+    fetch.fetch(allow(offline_config, site), f"http://pages.test:{site.port}/")
+    assert (len(site.requests), len(outside.requests)) == (1, 0)
+
+
+def test_a_public_name_reaches_the_connection_only_on_its_default_port(
+    offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With fetch_test_allow empty, as in production, a name resolving to a public address goes on to the connection,
+    to exactly that address (nothing leaves this machine: the connection is refused)."""
+    public = ("93.184.215.14", 443)
+    assert offline_config.fetch_test_allow == ()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", public)])
+    tried: list[Any] = []
+
+    class Recording(socket.socket):
+        def connect(self, address: Any) -> None:
+            tried.append(address)
+            raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "socket", Recording)
+    with pytest.raises(Failed, match="connection_failed"):
+        fetch.fetch(offline_config, "https://pages.example.com/a")
+    assert tried == [public]
+    with pytest.raises(Refused, match="port_not_allowed"):
+        fetch.fetch(offline_config, "https://pages.example.com:8443/a")
+    assert tried == [public]
+
+
+@pytest.mark.parametrize(
+    ("route", "reason"),
+    [
+        (reply(200, b"", ("Content-Length", str(10 * MiB + 1)), length=False), "too_large"),
+        (reply(200, b"x" * (10 * MiB + 1), length=False), "too_large"),  # no length: read to the cap, no further
+        (reply(200, gzip.compress(b"\0" * (10 * MiB + 1)), ("Content-Encoding", "gzip")), "too_large"),
+        (reply(200, b"%x\r\n" % (10 * MiB + 1), ("Transfer-Encoding", "chunked"), length=False), "too_large"),
+        (reply(200, b"short", ("Content-Length", "100"), length=False), "incomplete_reply"),
+        (reply(200, gzip.compress(b"x" * 1000)[:-8], ("Content-Encoding", "gzip")), "incomplete_reply"),
+        (b"HTTP/1.1 200 X\r\nContent-Length: 2\r\n", "incomplete_reply"),  # headers cut off
+        (b"HTTP/1.1 302 X\r\nLocation: /elsewhere\r\n", "incomplete_reply"),  # a redirect's headers cut off
+        (reply(200, b"2\r\nok\r\n0\r\n", ("Transfer-Encoding", "chunked"), length=False), "incomplete_reply"),
+        (reply(200, b"not gzip", ("Content-Encoding", "gzip")), "bad_encoding"),
+        (reply(200, b"x", ("Content-Encoding", "br")), "unsupported_encoding"),
+        (reply(200, b"x", ("Content-Encoding", "gzip, gzip")), "unsupported_encoding"),
+        (reply(404, b"gone"), "http_status"),
+        (reply(302, b""), "bad_redirect"),
+    ],
+)
+def test_a_reply_that_cannot_be_taken_whole_fails(
+    route: bytes, reason: str, offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/"] = route
+    with pytest.raises(Failed, match=rf"^{reason}$"):
+        fetch.fetch(allow(offline_config, site), site.url())
+
+
+def test_a_body_of_exactly_the_cap_is_taken(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    site.routes["/plain"] = reply(200, b"x" * (10 * MiB), length=False)
+    site.routes["/gzip"] = reply(200, gzip.compress(b"\0" * (10 * MiB)), ("Content-Encoding", "gzip"))
+    site.routes["/chunked"] = reply(
+        200, b"%x\r\n%s\r\n0\r\n\r\n" % (10 * MiB, b"y" * (10 * MiB)), ("Transfer-Encoding", "chunked"), length=False
+    )
+    config = allow(offline_config, site)
+    assert [len(fetch.fetch(config, site.url(path)).body) for path in ("/plain", "/gzip", "/chunked")] == [10 * MiB] * 3
+
+
+def test_interim_replies_are_skipped_and_the_status_kept(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    site.routes["/"] = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\n" + reply(203, b"ok")
+    page = fetch.fetch(allow(offline_config, site), site.url())
+    assert (page.status, page.body, page.media_type, page.charset) == (203, b"ok", "", None)
+    site.routes["/"] = reply(503, b"busy")
+    with pytest.raises(Failed) as failed:
+        fetch.fetch(allow(offline_config, site), site.url())
+    assert (failed.value.reason, failed.value.status) == ("http_status", 503)
+
+
+def test_one_deadline_covers_a_reply_that_trickles(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    def trickle(out: io.BufferedIOBase) -> None:
+        out.write(reply(200, b"", ("Content-Length", "100"), length=False))
+        for _ in range(100):  # one byte every 0.3 s: each read is quick, the whole reply takes 30 s
+            out.flush()
+            time.sleep(0.3)
+            out.write(b" ")
+
+    site = sites()
+    site.routes["/"] = trickle
+    started = time.monotonic()
+    with pytest.raises(Failed, match=r"^timed_out$"):
+        fetch.fetch(allow(offline_config, site), site.url(), timeout=1.0)
+    assert time.monotonic() - started < 15  # ended at its deadline, long before the reply would have
+
+
+def test_tls_checks_the_certificate_against_the_name(
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    certificate: tuple[Path, Path],
+) -> None:
+    site = sites(tls=certificate)
+    site.routes["/"] = reply(200, b"secure")
+    config = allow(offline_config, site)
+    dns["pages.test"] = dns["other.test"] = [["127.0.0.1"]]
+    assert fetch.fetch(config, site.url(host="pages.test", scheme="https"), trust=certificate[0]).body == b"secure"
+    with pytest.raises(Failed, match="certificate_invalid"):  # another name for the same site
+        fetch.fetch(config, site.url(host="other.test", scheme="https"), trust=certificate[0])
+    with pytest.raises(Failed, match="certificate_invalid"):  # a certificate the system does not trust
+        fetch.fetch(config, site.url(host="pages.test", scheme="https"))
+    assert len(site.requests) == 1
