@@ -26,11 +26,11 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 2. **Codex 审核通过。** 按 `codex-review` 技能做完审核：这个 PR 的审核记录（`codex-review` 第 3 步说的路径）写着第几轮通过、收口复核通过或第几次再复核通过，低级问题已统一修改。审核之后又改了代码（第 1 步的合并除外），要再审：上限 8 轮内算下一轮，到上限或按收敛检查停审后做收口复核。收口复核没有通过，按 `codex-review` 第 6 条对修复差异再复核；按那里的办法最后仍不通过，就不合并，按上表记 BLOCKED。
    完成标志：审核记录里最后一次审核（某一轮、收口复核或再复核）受审的提交号是当前 `HEAD`，或者两者之间只有三种提交：合并主分支、统一修改低级问题、只改审核记录本身（`git diff --no-renames --name-only <受审提交> HEAD` 除合并带来的文件外只有这份审核记录与低级问题涉及的文件）（PR #7 审核 R2-10）。
    合并主分支要核对合进来的是什么、合并时改了什么。对受审提交之后的每个合并提交 `M`：
-   - `git merge-base --is-ancestor M^2 origin/main` 退出码为 0：合进来的是主分支。合进别的分支（例如 `04730bf` 合进了另一个任务分支）不算合并主分支。
+   - `git rev-list --first-parent origin/main | grep -qxF "$(git rev-parse M^2)"` 退出码为 0：合进来的是主分支某一次的状态。只是 `origin/main` 的祖先还不够：别的任务分支的提交在那个分支合进主分支以后也是祖先（`04730bf^2` 就是），合它进来带的是那个分支的代码。
    - `git merge-tree --write-tree --name-only --no-messages M^1 M^2`：第一行是自动合并的树 `T`，其后各行是有冲突的文件（没有冲突时退出码 0，没有这些行）。
    - `git diff --no-renames --name-only T M`：合并时手改的文件，解冲突与额外的改动都在内。
-   - 有冲突的文件与手改的文件合起来为空，算合并主分支。只有 `MANIFEST.json` 与整篇生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md` 时也算，条件是在 `HEAD` 上重新生成以后与提交的一致：`scripts/gen_docs.py --check` 退出码为 0，`scripts/verify.py --write-manifest` 之后 `git diff MANIFEST.json` 只有 `created_at` 一行不同（核对完 `git restore MANIFEST.json`）。
-   - 其余情况（别的文件有冲突或手改，包括只有生成块的文档，块外是手写的；删除与修改的冲突；合进的不是主分支），合并时的取舍（`git show --remerge-diff M`）或带进来的代码没有审过，要再审：8 轮内算下一轮，已经停审的按 `codex-review` 第 6 条再复核一次。
+   - 有冲突的文件与手改的文件合起来为空，算合并主分支。只有 `MANIFEST.json` 与整篇生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md` 时也算，条件是它们在 `HEAD` 上与重新生成的一致，这由第 3 步的两项只读检查核对：manifest 档（除 `created_at` 以外，清单的每一项都与按当前文件算出的一致）与 `scripts/gen_docs.py --check`。
+   - 其余情况（别的文件有冲突或手改，包括只有生成块的文档，块外是手写的；删除与修改的冲突；合进的不是主分支），合并时的取舍（`git show --remerge-diff M`）或带进来的代码没有审过，要再审这个 PR 相对主分支的全部改动：8 轮内算下一轮（`review.sh origin/main <n>`）；已经停审的再复核一次，基点用 `origin/main`（`review.sh origin/main closing "<合同>" "<重点：合并提交 M 的取舍>"`），不用受审提交：合并时保留下来、主分支已经删掉的文件，在受审提交之后的差异里看不到。
    审核是按 `codex-review` 第 6 条写下的 ADR 通过的：ADR 单独开 PR 的，要已在 `origin/main` 上；ADR 就在这个 PR 里的，这个 PR 改了 `docs/26_ADR.md`，按第 4 步由人合并。
 
 3. **在最新提交上验证。** 记下 `SHA=$(git rev-parse HEAD)`，`git status --porcelain` 为空。在仓库根目录、带 `TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres`（容器 `tv-pg17`）运行：

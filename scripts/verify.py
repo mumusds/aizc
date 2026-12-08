@@ -77,14 +77,17 @@ def build_manifest() -> dict:
 
 
 def check_manifest() -> dict:
+    """清单除 created_at 以外的每一项都要与按当前文件重新生成的一致：路径、字节数、SHA-256，以及文件数与总字节数。"""
     want = json.loads((R / 'MANIFEST.json').read_text(encoding='utf-8'))
-    listed = {f['path']: f for f in want['files']}
-    actual = {p.relative_to(R).as_posix(): p for p in manifest_files()}
-    missing = sorted(set(listed) - set(actual))
+    have = build_manifest()
+    listed = {f.get('path'): f for f in want.get('files', [])}
+    actual = {f['path']: f for f in have['files']}
+    missing = sorted(set(listed) - set(actual), key=str)
     extra = sorted(set(actual) - set(listed))
-    changed = sorted(k for k in set(listed) & set(actual) if hashlib.sha256(actual[k].read_bytes()).hexdigest() != listed[k]['sha256'])
-    ok = not (missing or extra or changed)
-    return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed}
+    changed = sorted(k for k in set(listed) & set(actual) if listed[k] != actual[k])
+    header = sorted(k for k in (set(want) | set(have)) - {'created_at', 'files'} if want.get(k) != have.get(k))
+    ok = not (missing or extra or changed or header) and len(want.get('files', [])) == len(listed)
+    return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed, 'header': header}
 
 
 def classify(returncode: int, counts: dict) -> str:

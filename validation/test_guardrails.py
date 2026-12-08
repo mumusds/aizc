@@ -215,6 +215,29 @@ def test_verify_counts_an_interrupted_pytest_as_failed(returncode, counts, want)
     assert verify_script.classify(returncode, counts) == want
 
 
+@pytest.mark.parametrize('spoil', [
+    None,
+    lambda m: m.update(total_bytes=m['total_bytes'] + 1),
+    lambda m: m.update(file_count=m['file_count'] + 1),
+    lambda m: m['files'][0].update(bytes=m['files'][0]['bytes'] + 1),
+    lambda m: m['files'][0].update(sha256='0' * 64),
+    lambda m: m['files'].append(dict(m['files'][0])),  # 同一个文件列了两次
+    lambda m: m.pop('files'),
+])
+def test_the_manifest_check_holds_every_field_but_its_time(tmp_path, monkeypatch, spoil):
+    """解冲突时手改的清单，字节数、文件数、总字节数不对也要查出来；只有 created_at 不比（审核规则 PR 第 6 轮 R6-5）。"""
+    (tmp_path / 'docs').mkdir()
+    (tmp_path / 'docs/a.md').write_text('a\n', encoding='utf-8')
+    (tmp_path / 'b.txt').write_text('bb\n', encoding='utf-8')
+    monkeypatch.setattr(verify_script, 'R', tmp_path)
+    manifest = verify_script.build_manifest()
+    manifest['created_at'] = '2000-01-01T00:00:00Z'
+    if spoil:
+        spoil(manifest)
+    (tmp_path / 'MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
+    assert verify_script.check_manifest()['status'] == ('PASS' if spoil is None else 'FAIL')
+
+
 @pytest.mark.parametrize('argv,kind', [
     (['npm', 'test'], 'node-test'),
     (['npm', 'run', 'test:e2e'], 'node-test'),
