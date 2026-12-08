@@ -11,7 +11,7 @@ T029 按 ADR-036 实现模型条目的价格、费用上限、预算、密钥与
 5. 模型设置页的界面：先写界面的 ADR（第 12 条），再做界面。
 6. G5 的入口（护栏，人合并，第 12 条）。
 
-- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`；第 5 片的合同 ADR-042 `review-adr042.md`，界面 `review-5a.md`、`review-5b1.md`、`review-5b2.md`、`review-5b3.md`、`review-5b4.md`、`review-5c.md`、`review-5d1.md`、`review-5d2a.md`、`review-5d2b.md`，端到端 `review-5e.md`、`review-5e2.md`；第 6 片 `review-g5.md`。
+- **审核记录**：第 1 片 `reports/evidence/T029/review-1.md`；第 2 片 `reports/evidence/T029/review-2.md`；第 3 片第 1 小片 `reports/evidence/T029/review-3.md`；第 2 小片 `reports/evidence/T029/review-3b.md`；第 3 小片 `review-3c.md`；第 4 片 `review-4a.md`、`review-4b.md`、`review-4b2.md`、`review-4c1.md`、`review-4c2a.md`、`review-4c2b.md`、`review-4c3a.md`、`review-4c3b.md`、`review-4c3c.md`；跟进小片 `review-role.md`；ADR-041 `review-adr041.md` 与它的执行计划用例 `review-runs-job-plan.md`；第 5 片的合同 ADR-042 `review-adr042.md`，界面 `review-5a.md`、`review-5b1.md`、`review-5b2.md`、`review-5b3.md`、`review-5b4.md`、`review-5c.md`、`review-5d1.md`、`review-5d2a.md`、`review-5d2b.md`，端到端 `review-5e.md`、`review-5e2.md`；第 6 片 `review-g5.md`。
 
 ## 第 1 片做了什么
 
@@ -195,7 +195,7 @@ worker 执行探测任务（ADR-036 第 6 条“结果”与“等待不消耗�
 - 5d-2b 结果未知过的测试请求由页面记着（使用者、工作区、条目版本、键与金额），再测时原样重发同一个请求。
 - 5e、5e-2 真实浏览器的端到端测试（三种引擎）：确认框与取消、提交的上限与显示一致、队列跑完后条目“正常”、结果未知时的同键重发与锁定的金额；保存结果未知时的各种接续（412、429、换会话、换工作区、没有主密钥）。
 
-叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。#70、#78 随 #83 进 main 以后，5a 到 5e-2 按顺序各自合并 main、重跑全套检查、开 PR 合并。
+叠放的各分支已依次合上下层的最终提交；最上层 `agent/t029-models-e2e-saves` 的 `93b0794` 上真实浏览器端到端测试 181 个用例全部通过（`reports/runtime/t029-stack-e2e/e2e-93b0794.log`）。5a 到 5e-2 按顺序开 PR 合并，各自合并前跑过的检查见“合并”一节。
 
 ## 第 6 片做了什么
 
@@ -209,8 +209,79 @@ G5 的入口（ADR-036 第 12 条）。只改测试与文档，不改产品代�
 - G6 的 `tests/security/test_live_model_entry.py`（50 个用例）对本机的 https 记录端点验证同样的步骤，不连真实模型、不产生费用。
 - docs/20 第 4 节写明 G5 怎么运行、要什么、证据在哪里。
 
+## 验收对照
+
+`tasks/BACKLOG.json` 里 T029 的验收逐条对应到用例。各类用例在这些门禁里跑：
+
+- 后端用例：G6（`tests/security`）。
+- 门禁执行器的用例：G0（`verify.py` 的 docs 档，`validation/`）。
+- 界面用例：G1（`frontend/apps/web`）。
+- 端到端用例：G4（`tests/e2e`，三种引擎）。
+
+这些门禁在 `13f52c0` 上全部通过。`13f52c0` 是界面最上层 5e-2 合进下面各片之后的提交，T029 的代码都在里面。它与 #95 的最新提交 `b0f1a5d` 内容相同（`git diff 13f52c0 b0f1a5d` 为空），`b0f1a5d` 以 #94 合并后的 main 为基础。结果：
+
+| 门禁 | 结果 |
+|---|---|
+| G0 | PASS（docs、reference、design 三档） |
+| G1 | 757 + 3 |
+| G2 | 723 |
+| G3 | 352 |
+| G4 | 181 |
+| G6 | 1350 |
+
+- 日志：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0.out`。
+- `gates.json`：`reports/runtime/merge-2026-12-07/e2e-saves-13f52c0-runtime/20261207T175845-gates/gates.json`，SHA-256 `6169553df7ac7d554de2ab9e3b429107758d6356f959d1f77aac9df09a729de4`。
+
+之后的每个 PR 合并前都再跑一次，见下面“合并”一节。T061 的跟进只改 `tests/e2e/account.spec.ts` 的一个用例；它的分支合进 5e-2 之后（`2d31fc6`）也跑过全套检查，G0 至 G4、G6 全部通过，G4 181 个用例：
+
+- 日志：`reports/runtime/merge-2026-12-07/flaky-2d31fc6.out`。
+- `gates.json`：`reports/runtime/merge-2026-12-07/flaky-2d31fc6-runtime/20261207T182401-gates/gates.json`，SHA-256 `e42e116896f3c0c680558b0f020980b076f286b2f02882c161c0c8725f8d6cfa`。
+
+`13f52c0` 的状态文件记 T029 为 in_progress，任务表记为 planned；这份收尾把两处都改为完成，合进了 T061 的跟进与最新的 main，开 PR 前在最新提交上跑全套检查，结果写在收尾 PR 的描述里。G0 的 docs 档含 `validation/test_contracts.py`，检查 completed_tasks 与任务表一致、current_task 的依赖已完成。原始结果在开发虚拟机的 `reports/runtime/` 下，不入库。
+
+| 验收 | 用例 |
+|---|---|
+| 可以配置多个模型条目并分别测试 | `tests/security/test_egress_settlement.py::test_with_all_twenty_entries_used_one_is_removed_or_changed_and_a_new_model_is_added_and_called`（4c-3c：经 setAISettings 存下二十个条目，各调用一次；第二十一个 422；删一个、加一个，新条目经出口调用成功）；`tests/security/test_ai_probe_api.py::test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`（对一个条目测试，结果写回到这个条目）；`tests/e2e/models.spec.ts` 的测试按钮用例（三种引擎） |
+| 每日预算用尽后停止远程调用并提示 | `tests/security/test_egress_budget.py::test_a_remote_call_is_reserved_only_within_the_day_s_budget`、`test_the_last_decision_checks_the_prices_and_the_budget_again`、`test_two_entries_of_a_workspace_reserve_from_one_budget_one_at_a_time`（超出当日预算的远程调用被拒绝、不发出）；界面的预算一行，“已用完”时的说明：`frontend/apps/web/src/models.test.tsx` 的 “the budget row for budget …” |
+| 费用未知时记为未知而不是零 | `tests/security/test_egress_budget.py::test_after_a_call_of_unknown_cost_a_budget_set_as_the_next_one_goes_stops_it`（价格未知的调用结算后，实际费用是 null，不是 0）；`tests/security/test_egress.py::test_a_run_known_to_cost_nothing_is_settled_at_zero_and_a_remote_reply_s_cost_stays_unknown`（只有确知不花钱的才记 0，remote 回复的费用记为 null）；`tests/security/test_ai_settings_api.py::test_today_s_spend_is_unbounded_while_a_run_sent_with_no_ceiling_costs_an_unknown_amount`（当日已花标为无上限）；`tests/security/test_egress_budget.py::test_a_remote_call_with_a_price_not_known_and_no_budget_reserves_nothing_and_is_marked` 只证明预留：价格未知又没有预算时预留为 0，并标 `ceiling_unknown`；界面预算一行里费用未知与无上限的说明 |
+| 提供替身模型；依赖本任务的任务在普通开发测试里都走它，不发出真实模型请求、不产生费用（T053 的出口复验除外） | 替身与正式适配器走同一个出口、按固定规则回答：`tests/security/test_egress_settlement.py::test_a_fake_entry_is_answered_only_when_a_test_registered_the_fake`、`test_the_fake_is_reached_only_through_every_decision_the_last_one_included`、`test_the_fake_answers_each_role_by_its_fixed_rules`；`tests/security/test_ai_settings_api.py::test_fake_entries_are_written_only_while_a_fake_is_registered`。调用真实模型的用例只在 `tests/evaluation`（G5），pytest 收集到它们就在第一个用例之前停下，除非条件齐全：`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test`、`test_a_run_that_leaves_part_of_tests_evaluation_out_stops`。T053 的出口复验用正式适配器连本机的记录端点，`tests/security/test_outbound.py` 的记录端点就是这种用法。边界见“已知边界与后续” |
+| 真实模型评测（G5）仍需人签名的计费授权 | `validation/test_approvals.py::test_live_gate_needs_the_verified_billing_approval_on_main`：门禁执行器启动 G5 之前，核验 origin 上 main 的签名授权；有效时 PASS；撤回之后误合入的未签名回退记为 NOT_RUN，命令没有执行。绕过执行器、直接用 pytest 跑 `tests/evaluation` 的入口分步验证：`tests/security/test_live_model_entry.py::test_a_run_that_collects_tests_evaluation_stops_before_any_test` 让缺开关、地址格式错误、带 `--showlocals` 的运行在第一个用例之前停下（缺地址由 `refusal` 的 `test_refusal_says_what_is_missing_and_never_quotes_a_value` 在函数层验证）；`refusal` 的用例在其他条件齐全、授权判定为否时给出 `extra_billable_test_api_calls`，并且最后才问授权（`test_the_approval_is_asked_last`）；`test_an_approval_not_signed_does_not_count` 与 `test_the_approval_is_decided_as_the_gate_runner_decides_it` 验证授权判定本身（未签名的不算，与执行器同样判定）。没有一个用例在其他条件齐全、只缺签名授权时直接跑一次 pytest，边界见“已知边界与后续” |
+| 测试连接走真实的任务队列，用替身完成探测，从返回的 status_url 查到完成状态 | `tests/security/test_ai_probe_api.py::test_a_confirmed_probe_is_queued_and_its_status_url_shows_it`、`test_a_probe_asked_for_through_the_api_ends_through_the_worker_and_shows_on_its_entry`；`tests/e2e/models.spec.ts` “confirmed, the amount shown is sent; its job is followed to its end, said, and shown on the entry” |
+| 可能计费的探测要用户看到并确认本次的 max_cost，提交的上限与界面一致，取消时没有探测任务入队 | `tests/e2e/models.spec.ts` “testing a cloud model shows what it may spend; cancelled, nothing is sent” 与上一条；`frontend/apps/web/src/models.test.tsx` “a cloud model is tested once confirmed: … 0.01 is what it may spend”、“cancelled, nothing is sent” |
+| max_cost 跨重试有效：单次授权不够时不调用；首次结果未知、剩余额度又不够时不再调用（用记录调用次数的替身验收） | `tests/security/test_probe_worker.py::test_an_attempt_that_does_not_fit_fails_the_job_uncalled`、`test_a_first_result_not_known_with_too_little_left_is_not_called_again`；`tests/security/test_ai_probe_api.py::test_max_cost_covers_one_attempt_when_it_equals_the_ceiling`。这些用例证明的是发送前的判定：每次尝试之前，按条目填的价格与请求的词元上界算出这次的费用上限，与剩余额度比较，不够就不调用。它们不保证服务商的实际收费不超过确认的金额：价格填低了，或服务商另加的词元超出预留时，第一次调用就可能超收，超出的部分照实记账，之后的尝试按余额拦下（ADR-036 第 3 条，`reports/evidence/ADR-036/review.md`） |
+
+## 合并
+
+T029 的 PR 都经 PR 合并进 main，合同与护栏 PR 由人合并，或经人授权由代理合并。各 PR 合并前的检查不完全一样，结果都写在各 PR 的描述里：
+
+- #48：描述里记的是 `02095ef`（从 main 的 `5537c79` 切出）上的检查：`verify.py` 六档、`gen_docs.py --check`、`check_contract_adr.py`、`run_gates.py --established`（G0、G1、G2、G3、G6 通过，`gates.json` SHA-256 `8d19b5c547d69183a46cc24815b049f3d32493da72db2716d48ed41452d51bf2`）、授权与检查点。之后分支又合进了 `agent/t037-copy-keys`，最新提交 `332729d` 上的本地检查没有记录。合并时分支没有包含当时的 main：合并提交 `b3dea95` 的第一父 `b3f2c66` 不是第二父 `332729d` 的祖先。审核与开发中各轮的检查见 `reports/evidence/ADR-036/review.md`。
+- #63 至 #81（经 #83 合并的除外）合并时，分支都已包含当时的 main，在各自的最新提交上跑过全套检查，CI 通过。
+- #70、#73、#78、#82 的分支头由 #83 一起带进 main。#83 以当时的 main 为基础，本地在它的最新提交 `bad6dcd` 上只跑了 manifest 与 docs 两档，CI 跑了 G0 至 G4 与 G6（CI 不跑 G5：G5 要人签名的计费授权，没有授权时记 NOT_RUN，见 `review-g5.md`）；本地的全套检查跑在 `02f4597` 上（#83 合进执行计划用例的分支，即 #84 的基础）。
+- #84 至 #95 的全套检查跑在合并 main 之前的提交 X 上；合并 main 以后的最新提交 Y 与 X 内容相同（`git diff X Y` 为空），Y 上重跑与历史有关的检查（manifest、docs、合同改动的 ADR、授权、检查点），CI 通过后合并。
+- T061 的跟进 #96 同样检查过（X 为 `2d31fc6`，Y 为 `f7157b5`）。当时 GitHub Actions 正在故障（githubstatus.com 2026-12-07 的“Disruption with GitHub Actions”），#96 的 CI 没有触发；恢复以后它合进了当时的 main（`cb4847e`，T053 第 1 片 #97），最新提交 `26b1716` 上 CI（G0 至 G4、G6）通过后合并（合并提交 `522b543`，第一父 `cb4847e`）。`26b1716` 上本地没有另跑检查。
+
+- ADR-036（合同与最小实现）：#48。
+- 第 1 片：#63。
+- 第 2 片：#64。
+- 第 3 片：#65、#66、#67。
+- 第 4 片：
+  - #69、#71、#72、#74、#75、#77、#79、#80、#81；
+  - 跟进小片 #76；
+  - ADR-041 的执行计划用例 #84。
+- 合同与护栏：
+  - ADR-041 #70、ADR-042 #78、第 6 片 G5 的入口 #82、CI 的 db 作业时限 #73；
+  - 这四个经人 2026-12-07 授权，由 #83 一起合并。
+- 第 5 片界面：
+  - 5a 至 5e 依次是 #85 至 #94；
+  - 5e-2 是 #95，2026-12-07 合并（合并提交 `8d51906`，第一父是 #94 的合并提交 `ac1faa1`，第二父是 `b0f1a5d`）。
+- 收尾：
+  - T061 的跟进 #96（`agent/t061-language-save-wait`，界面语言用例等保存有了回应再刷新，见 `reports/evidence/T061/review-language-wait.md`），2026-12-07 合并；
+  - 这份验收对照与状态（`agent/t029-done`）。
+
 ## 已知边界与后续
 
+- 直接用 pytest 跑 `tests/evaluation` 时，只缺签名授权的那一种情况没有端到端的用例：入口的各段（停下的时机、`refusal` 在授权为否时拒绝、授权判定本身）分别有用例，串起来的那一次没有，因为它要从 origin 取 main 做签名核验。按 G5 的正常方式经执行器运行时，`validation/test_approvals.py` 有端到端的用例（T029 收尾审核 R2-03）。
+- 普通开发测试走替身，靠的是：替身可用，真实模型的用例只在 `tests/evaluation`，并且没有授权时在第一个用例之前停下。测试会话里没有拦截外网的全局开关：下游任务的用例如果给 remote 条目写了真实地址又不注册替身，出口会照常连出去。这一点靠审核把住（T029 收尾审核 R1-03）。
 - 第 1、2 片的调用还不带 `job_id`，结算不锁任务行；带任务的调用（探测）在第 4 片。
 - 第 2 片起，remote 调用按费用上限预留，按每日预算拦截（审核记录 `review-2.md`）；价格未知、又没有预算的照旧记 `ceiling_unknown`，预留为 0。
 - 替身的普通回答按固定回复的字节数报输出词元、不受请求的 `max_tokens` 限制（第 2 片第 2 轮审核的跟进意见）：已在第 4 片 4b-2 解决，生成输出不超过 `max_tokens`；刻意模拟的超收仍用 `fake-cost-`。
