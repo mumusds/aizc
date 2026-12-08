@@ -113,3 +113,18 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 入队用例把 HTML 的几条改成都不排任务（签名与否都一样），加：只有标签没有引用的、只有引用没有标签的（Markdown 链接里的 `&amp;`）、数字引用、注释、CDATA、`x<y`（按标签读：宁可不问）；对照是自动链接、不起引用的 `&`、`a < b`，都排任务。
 
 修复在 `c559384`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 519 passed；ruff、mypy 通过。变异测试 `run10.sh`（在 `c559384` 上）6 个，全部被杀：不查标记，`MARKUP` 少了标签、注释与声明、数字引用、命名引用各一种，自动链接也当作标签。
+
+## 收口复核的复核 2
+
+只审复核 1 的修复（`2d01ffe..5f205f5`）。`raw/codex-review-20261208T050439Z-rclosing.1jvw0P/review.json`，SHA-256 `6b214aecf1f7086bc65a11550ae9e8c24772530d9cb5bcdf2210df23d7458c67`。高 2、中 0、低 0（复核 1 是 3，减少了）：不通过，接着复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| CLOSE-01 | 高 | 带点的合法自定义标签仍能进入模型请求 | 成立：`MARKUP` 的标签名只认字母、数字与连字符，`<x-card.v2>` 不算 | 先去掉 Markdown 自动链接（CommonMark：2 到 32 个字符的协议名、冒号，之后不含空白与尖括号，到 `>`），剩下的 `<` 加字母一律算标签，与 HTML 一样不管名称里有什么；`<!`、`<?` 照旧 |
+| CLOSE-02 | 高 | 命名字符引用的判定既漏掉真实引用，也会误拦普通文本 | 成立：`&copy` 没有分号不算，`&buffer;` 却算 | 按 HTML5 的命名引用表（`html.entities.html5`）认：带分号的要在表里，不带分号的认表里不要分号的旧名称（`&copy`、`&amp`，`&region` 里的 `&reg`），表里没有的是文字 |
+
+跟进意见说记录里提到的 `README.md` 在根目录没有：指的是第 4 片的 `reports/evidence/T002/README.md`（本分支还没有这个文件），第 4 片把这条写进“已知边界”。
+
+入队用例加：带点的自定义标签、`&copy 2026`、`?lang=zh&region=cn`（按 HTML 读有 `&reg`，宁可不问），都不排任务；对照 `&buffer;`、`AT&T` 排任务。
+
+修复在 `d0fce5c`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 524 passed；ruff、mypy 通过。变异测试 `run11.sh`（在 `d0fce5c` 上）5 个，全部被杀：不去掉自动链接、标签名只认旧的字符、不认旧名称、任何带分号的名称都算、不查标记。
