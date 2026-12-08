@@ -25,7 +25,6 @@ the job tried again later, as its attempts allow; any other refusal (a budget, a
 
 import functools
 import json
-import logging
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -66,7 +65,6 @@ NUMERIC_SCALE = 16383  # the most digits after the point PostgreSQL's numeric ho
 SETTLED = (
     "raw_input", "explicit_tags", "user_note", "resource_urls", "command", "type_hint", "subtype", "output_locale",
 )  # fmt: skip
-log = logging.getLogger(__name__)
 
 # This job's calls whose reply was read, or may yet be, and not taken: one dropped, one read and never checked (its
 # attempt's lease ran out), one in flight (recorded, under a lease then held, before it was sent). Counted before each
@@ -294,8 +292,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
         with engine.begin() as conn:
             set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
             _checked(conn, ws, got.run, False)
-    log.warning("intent reply discarded: not the contract's twice (job %s)", job.id)
-    return worker.Fail(INVALID_OUTPUT)
+    return worker.Fail(INVALID_OUTPUT)  # its warning is the job's end's (pipeline._intent_ended), the reaper's too
 
 
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:

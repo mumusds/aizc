@@ -104,6 +104,13 @@ def ingest_only(engine: Engine) -> None:
         pass
 
 
+DISCARDED = "intent reply discarded: not the contract's twice (job {})"  # the warning of a job ended invalid_output
+
+
+def warned(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == pipeline.log.name]
+
+
 def intent_jobs(saver: Saver, ingestion_id: str) -> list[tuple[Any, ...]]:
     return saver.rows(
         "SELECT id, state, error_code FROM jobs WHERE ingestion_id = %s AND type = 'intent'", ingestion_id
@@ -171,13 +178,15 @@ def test_a_reply_off_the_contract_is_asked_for_once_more_then_dropped(
 ) -> None:
     fake.reply_for("intent", answer)
     receipt = saver.save(ACCEPTANCE, **SENT)
-    with caplog.at_level(logging.WARNING, logger=suggest.log.name):
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
         work()
-    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    ((job, state, code),) = intent_jobs(saver, receipt["ingestion_id"])
+    assert (state, code) == ("failed", suggest.INVALID_OUTPUT)
+    assert warned(caplog) == [DISCARDED.format(job)]  # once, its id alone
     assert len(fake.bodies) == suggest.TRIES == 2 and fake.bodies[0] == fake.bodies[1]
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     assert tags_of(saver, item["resource_id"]) == [("ai", "user")]
-    assert "intent reply discarded" in caplog.text and "编程" not in caplog.text
+    assert "编程" not in caplog.text
     assert (
         saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
         == [(False,)] * 2
@@ -393,7 +402,7 @@ def test_an_earlier_attempt_s_call_that_ends_with_no_reply_gives_its_try_back(
 
 @pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
 def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
-    saver: Saver, engine: Engine, alone: None, dropped: int, code: str
+    saver: Saver, engine: Engine, alone: None, caplog: pytest.LogCaptureFixture, dropped: int, code: str
 ) -> None:
     """The second reply's check commits before the job's failure is written back; a worker gone in between leaves
     the job to the reaper, which ends it as its records say (JobType.ends), not lease_expired."""
@@ -409,8 +418,10 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
            WHERE id = %s RETURNING id""",
         job,
     )
-    jobs.reap(engine, uuid.UUID(str(ws)))
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        jobs.reap(engine, uuid.UUID(str(ws)))
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", code)]
+    assert warned(caplog) == ([DISCARDED.format(job)] if code == suggest.INVALID_OUTPUT else [])  # as the worker's
 
 
 ENVELOPE = {"choices": [{"message": {"role": "assistant"}}]}
@@ -475,6 +486,44 @@ def test_a_confidence_is_stored_as_the_model_wrote_it(saver: Saver, fake: Record
            WHERE rt.resource_id = %s AND rt.assignment_source = 'ai'""",
         item["resource_id"],
     ) == [("编程", "0.123456789012345678901234567890")]
+
+
+TWO = ACCEPTANCE + " https://github.com/yyy/yyy"  # a save that makes two resources
+
+
+def test_a_save_of_two_links_has_the_model_s_tags_on_each_but_a_key_one_s_user_gave_it(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """ADR-044 point 3: one call for the save; each suggested tag on every resource it made, with the model's
+    confidence, but on a resource whose user tagged it with that key meanwhile the user's alone stands."""
+    fake.reply_for("intent", reply(
+        raw_input=TWO, resource_urls=["https://github.com/xxx/xxx", "https://github.com/yyy/yyy"],
+        suggested_tags=[SUGGESTED[0], {**SUGGESTED[2], "evidence_end": len(TWO)}],
+    ))  # fmt: skip
+    receipt = saver.save(TWO, **SENT)
+    ingest_only(engine)
+    first, second = (item["resource_id"] for item in saver.status(receipt["ingestion_id"])["items"])
+    ws = saver.account.workspace_id
+    ((tag,),) = saver.rows(
+        "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, '编程', '编程') RETURNING id", ws
+    )
+    saver.rows(
+        """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+           VALUES (%s, %s, %s, 'user') RETURNING tag_id""",
+        ws, second, tag,
+    )  # fmt: skip
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert len(fake.bodies) == 1
+    assert tags_of(saver, first) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    assert tags_of(saver, second) == [("ai", "user"), ("GitHub", "ai"), ("编程", "user")]
+    assert saver.rows(
+        """SELECT rt.resource_id::text, t.name, rt.confidence::text
+           FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.workspace_id = %s AND rt.assignment_source = 'ai'
+           ORDER BY rt.resource_id = %s, t.normalized_name COLLATE "C\"""",
+        ws, second,
+    ) == [(first, "GitHub", "0.25"), (first, "编程", "0.8"), (second, "GitHub", "0.25")]  # fmt: skip
 
 
 def test_a_user_s_tag_of_a_key_the_model_gave_takes_its_place(
@@ -577,6 +626,14 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("[https://hooks.slack.com/services/T0/B0/abc](https://e.org/) 通知", False),
         ("[https://e.org/f?sig=abc](https://e.org/) 文件", False),
         ("[https://e.org/x](https://e.org/y) 看看", True),  # its control
+        # Markdown links side by side: each target ends where the save reads it to (R3-02)
+        ("[主页](https://example.org)[文档](https://example.net) 看看", True),
+        ("[主页](https://example.org)[通知](https://hooks.slack.com/services/T0/B0/abc) 看看", False),
+        # a webhook a browser opens, though the save reads no link in it (R3-01)
+        ("通知 https:\\\\hooks.slack.com\\services\\T0\\B0\\abc", False),
+        ("通知 https:/hooks.slack.com/services/T0/B0/abc", False),
+        ("通知 https://discord.com/x/../api/webhooks/1/abc", False),
+        ("只收 https: 开头的 https://e.org/x", True),  # a scheme with nothing after it is no URL
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
@@ -586,7 +643,8 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
     receipt = saver.save(text)
     while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
         pass
-    assert [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]] == ["succeeded"]
+    statuses = [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]]
+    assert statuses and set(statuses) == {"succeeded"}
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
 
 
@@ -609,6 +667,23 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         ("https://open.larksuite.com/open-apis/bot/v2/hook/abc", True),
         ("https://discord.com/api/webhooks/1/abc", True),
         ("https://discordapp.com/api/webhooks/1/abc", True),
+        # as a browser opens it (R3-01): slashes or backslashes after the scheme, none too; dot segments, escaped or
+        # not, resolved; and as written; a subdomain, a versioned API, any case
+        ("https:///hooks.slack.com/services/T0/B0/abc", True),
+        ("https:\\\\hooks.slack.com\\services\\T0\\B0\\abc", True),
+        ("https:hooks.slack.com/services/T0/B0/abc", True),
+        ("https://discord.com/x/../api/webhooks/1/abc", True),
+        ("https://discord.com/x/%2E%2e/api/webhooks/1/abc", True),
+        ("https://discord.com/api\\webhooks\\1\\abc", True),
+        ("https://discord.com/api/webhooks/1/abc/../../..", True),  # as written: resolved, it is /api/
+        ("https://discord.com/api/x/../webhooks/abc/..", True),  # a last ".." leaves its directory: /api/webhooks/
+        ("https://ptb.discord.com/api/v10/webhooks/1/abc", True),
+        ("https://discord.com/API/Webhooks/1/abc", True),
+        ("https://?a=1", True),  # no host a browser reaches: taken as one
+        ("https:///e.org/x", False),  # their controls: a host as a browser reaches it, documentation paths
+        ("https://discord.com/x/./y/../channels/1", False),
+        ("https://discord.com/developers/docs/resources/webhook", False),
+        ("https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot", False),
         ("https://open.feishu.cn/document/abc", False),
         ("https://discord.com/channels/1/2", False),
         ("https://slack.com/services/T0/B0/abc", False),  # not the webhooks' host

@@ -29,6 +29,7 @@ then succeeds; the ingestion completes once every item has.
 """
 
 import hashlib
+import logging
 import re
 import threading
 import unicodedata
@@ -45,6 +46,7 @@ from app import intent, jobs, links, worker
 from app.ai import policy
 from app.detect import LIMITS, detect_secret, names_a_key
 
+log = logging.getLogger(__name__)
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
 
@@ -99,10 +101,20 @@ def _intent_ends(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any
     return jobs.Verdict("failed", INVALID_OUTPUT) if dropped >= INTENT_TRIES else None
 
 
+def _intent_ended(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any], end: str) -> None:
+    """An intent job that failed for good with invalid_output, the worker's or the reaper's end alike, says so in a
+    warning with nothing of its content: its id alone (docs/12 section 6)."""
+    if end != "failed":
+        return
+    code = w.execute(text("SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"), {"ws": ws, "job": job})
+    if code.scalar_one() == INVALID_OUTPUT:
+        log.warning("intent reply discarded: not the contract's twice (job %s)", job)
+
+
 jobs.register(
     jobs.JobType(
         INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}),
-        ends=_intent_ends,
+        ends=_intent_ends, ended=_intent_ended,
     )
 )  # fmt: skip
 TITLE_MAX = 500  # resources.title's CHECK
@@ -661,31 +673,67 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
 
 
 # Bot webhooks whose credential is in their path, of the services docs/33's reminder channels name (ADR-044 point 3):
-# a host, and what the webhook's path starts with there ("" for any path).
-WEBHOOKS = {
-    "hooks.slack.com": "", "api.telegram.org": "", "oapi.dingtalk.com": "", "qyapi.weixin.qq.com": "",
-    "open.feishu.cn": "/open-apis/bot/", "open.larksuite.com": "/open-apis/bot/",
-    "discord.com": "/api/webhooks/", "discordapp.com": "/api/webhooks/",
+# a host, its subdomains too, and what the webhook's path starts with there, lowercased (None: any path), versioned
+# API paths too (Discord's /api/v10/webhooks/).
+WEBHOOKS: dict[str, re.Pattern[str] | None] = {
+    "hooks.slack.com": None, "api.telegram.org": None, "oapi.dingtalk.com": None, "qyapi.weixin.qq.com": None,
+    "open.feishu.cn": re.compile("/open-apis/bot/"), "open.larksuite.com": re.compile("/open-apis/bot/"),
+    "discord.com": re.compile(r"/api(?:/v[0-9]+)?/webhooks/"),
+    "discordapp.com": re.compile(r"/api(?:/v[0-9]+)?/webhooks/"),
 }  # fmt: skip
 
 
-SCHEME = re.compile(r"(?i:https?)://")
+SCHEME = re.compile(r"(?i:https?):[/\\]*")  # as a browser reads one: any slashes or backslashes after it, or none
+QUERY = re.compile("[?#]")
 
 
 def _written(input_text: str) -> list[str]:
-    """Every http(s) URL as written, one from each scheme, to the first character no link holds: a nested one too (a
-    redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F); a Markdown link's label that is
-    a URL ends where the label does ("](")."""
+    """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
+    holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
+    Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
+    R3-02); its label that is a URL ends where the label does ("](")."""
     found = []
     for source in (input_text, unquote(input_text)):
         for scheme in SCHEME.finditer(source):
             start = scheme.start()
-            stop = links.HARD_STOP.search(source, start)
-            end = stop.start() if stop else len(source)
-            if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
-                end = label
+            if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):
+                continue  # a scheme alone is no URL
+            end = links.target_end(source, start) if source[start - 2 : start] == "](" else None
+            if end is None:
+                stop = links.HARD_STOP.search(source, start)
+                end = stop.start() if stop else len(source)
+                if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
+                    end = label
             found.append(source[start:end])
     return found
+
+
+def _browsed(link: str) -> str:
+    """An http(s) link as a browser reads it (the URL standard, for its special schemes): whatever slashes and
+    backslashes follow the scheme, none too, are "//", and a backslash before the query or the fragment is a slash."""
+    scheme = SCHEME.match(link)
+    if scheme is None:
+        return link
+    rest = link[scheme.end() :]
+    query = QUERY.search(rest)
+    cut = query.start() if query else len(rest)
+    return f"{link[: scheme.end()].partition(':')[0].lower()}://{rest[:cut].replace(chr(92), '/')}{rest[cut:]}"
+
+
+def _resolved(path: str) -> str:
+    """A path as a browser opens it (the URL standard): its "." and ".." segments, escaped (%2e) or not, resolved."""
+    kept: list[str] = []
+    segments = path.split("/")[1:]
+    for at, segment in enumerate(segments):
+        dots = segment.lower().replace("%2e", ".")
+        if dots in (".", ".."):
+            if dots == ".." and kept:
+                kept.pop()
+            if at == len(segments) - 1:
+                kept.append("")  # the directory it leaves: /a/b/.. is /a/
+        else:
+            kept.append(segment)
+    return "/" + "/".join(kept)
 
 
 def _askable(input_text: str) -> bool:
@@ -708,19 +756,23 @@ def _credentialed(link: str) -> bool:
     """Whether a link carries a credential, opened as the save opens it: user information, a field of its query or
     fragment named as a signature's (`links.SIGNED`) or a key's (`names_a_key`), or a bot webhook's path (`WEBHOOKS`).
     detect_secret sees no signal in it, yet whoever has it may read or post with it. A link that cannot be read is
-    taken as one."""
+    taken as one, and so is one without a host a browser reaches (R3-01). A webhook's path is read as written and as a
+    browser resolves it."""
+    opened = links.openable(_browsed(link))
     try:
-        parts = urlsplit(links.openable(link))
-        host = (parts.hostname or "").rstrip(".")
+        parts = urlsplit(opened)
     except ValueError:
         return True
-    if "@" in parts.netloc:
+    host = (links.reached_host(opened) or "").rstrip(".")
+    if not host or "@" in parts.netloc:
         return True
     names = {unquote(pair.split("=", 1)[0]) for part in (parts.query, parts.fragment) for pair in part.split("&")}
     if any(name.lower() in links.SIGNED or names_a_key(name) for name in names):
         return True
-    prefix = WEBHOOKS.get(host)
-    return prefix is not None and parts.path.startswith(prefix)
+    for listed, path in WEBHOOKS.items():
+        if host == listed or host.endswith(f".{listed}"):
+            return path is None or any(path.match(seen.lower()) for seen in (parts.path, _resolved(parts.path)))
+    return False
 
 
 def _all_made(w: jobs.Writes, ws: UUID, ingestion: UUID) -> bool:

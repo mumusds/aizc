@@ -175,6 +175,13 @@ def _target(text: str, at: int) -> tuple[tuple[int, int] | None, int]:
     return None, len(text)
 
 
+def target_end(text: str, at: int) -> int | None:
+    """Where a Markdown link's destination that starts at `at` ends, as the save reads it; None when it does not
+    close."""
+    target, _ = _target(text, at)
+    return None if target is None else target[0]
+
+
 def _end(text: str, start: int, scan_from: int, plain_from: int) -> tuple[int, int, tuple[int, int] | None]:
     """Where the link that starts at `start` ends, from where a Markdown target may be read again, and, when the link
     is a Markdown link's label, its target (where it ends and where the link closes), which is the link instead
@@ -344,6 +351,17 @@ def _written_host(parts: SplitResult) -> str | None:
         return None
     written = parts.netloc.rpartition("@")[2]  # as urlsplit reads the host and port
     return hostname if written.startswith("[") else written.partition(":")[0]
+
+
+def reached_host(link: str) -> str | None:
+    """The host a browser reaches for an absolute link, as `openable` reads it; None when it has none it can reach."""
+    try:
+        host = _written_host(urlsplit(link))
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return host if ":" in host else _host(host)  # an IPv6 literal stays as it is
 
 
 def _host(host: str) -> str | None:
