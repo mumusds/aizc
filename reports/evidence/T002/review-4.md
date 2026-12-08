@@ -69,3 +69,14 @@
 
 - `verify.py` 的 manifest、docs、reference、design、db、prototype 六档 PASS；`gen_docs.py --check` 退出码 0；`check_contract_adr.py --base origin/main` 通过。
 - `run_gates.py --established` 退出码 0：G0、G1（761 + 3）、G2（786）、G3（352）、G4（187）、G6（1596）PASS。`gates.json` 原件复制在主仓库 `reports/runtime/merge-2026-12-07/t002done-cc39948-runtime/gates.json`，SHA-256 `a59add434649caa079f6125d6c97dac08753343da7b5ff8079004cf7081f2d28`；日志 `reports/runtime/merge-2026-12-07/t002done-verify.out`。
+
+## 通过以后：CI 超时与一处低级修复
+
+#108 的 CI 在 `a29e4b0` 上，G3 与 G6 那一项跑过了它的 40 分钟，被取消（`gh run` 48009439679，其余各项通过）。原因：全套 G6 里保存率评测用了 91 秒，单跑只要 8 秒。它的 49 次存入每次都让 worker 走一遍这次会话建过的全部工作区（`cc39948` 的 `junit-G6-1.xml`：`test_intent_retention` 91 秒，G6 共 794 秒；3b 的 `f22ca17` 上 G6 共 688 秒）。修复在 `10512f9`：与 `test_intent_job.py` 的 `alone` 一样，worker 只取这次存入的工作区；断言不变，只改测试。这是低级修复，不再送审。
+
+### 最终验证
+
+`10512f9`，开发虚拟机，PostgreSQL 17（`tv-pg17`），`reports/runtime/merge-2026-12-07/verify_all.sh`：
+
+- `verify.py` 的 manifest、docs、reference、design、db、prototype 六档 PASS；`gen_docs.py --check` 退出码 0；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established` 退出码 0：G0、G1（761 + 3）、G2（786）、G3（352）、G4（187）、G6（1596，708 秒，其中保存率评测 6.3 秒）PASS。`gates.json` 原件复制在主仓库 `reports/runtime/merge-2026-12-07/t002done-10512f9-runtime/gates.json`，SHA-256 `3ff295c81546059a36ce8743709eaa9ddb4d5dbe05f5102f583ddf4eab5d467d`；日志 `reports/runtime/merge-2026-12-07/t002done-verify-2.out`。
