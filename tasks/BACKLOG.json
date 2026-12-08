@@ -1488,7 +1488,7 @@
       "J14"
     ],
     "steps": [
-      "开工前按改合同流程把 ADR-045 第 12 条的七处约定与收口复核的三点写进 validation/reference_v2.py 与 contracts/vectors/secret_detect.json（每条至少一正一反），四份实现逐条通过：参考实现、后端、网页与原型 design/command-core.js（G0 的 validation/test_design.py 用同一份向量核对原型；原型现在会丢掉长文里的私钥，要一并改）。不比两个对照窄（main 上 68d4c89 的参考实现与产品检测，原样留在测试里）：强弱、边输边搜、回车的模式取两边较严的，标签不含任何一边认出的敏感片段与值，切分有歧义时标签为空、由 fallback_kind 命名；IP 地址段按数值认任何文字的十进制数字，点另认全角 ．；第 6–8 轮审核查出的分歧逐条进向量（非 ASCII 字符用转义写），并做插入码位的差分测试（ADR-045 第 12 条）。原型 design/web/app2.js 与 design/extension/app.js 存下的标签同样要清掉敏感值。边输边搜的防护不能关：live_search_guard 设为 false 不改变行为，设置页不提供这个开关（ADR-045 第 5 条）。",
+      "开工前按改合同流程另写 ADR，定敏感检测与参考实现的七处差异（ADR-045 第 12 条交给本任务，列了要回答的事与已查出的分歧，记录 reports/evidence/ADR-045/review.md 第 6–8 轮与收口复核），与参考实现 validation/reference_v2.py、contracts/vectors/secret_detect.json 与 mode_detect.json 的向量（含补做的收口复核三点，每条至少一正一反，非 ASCII 字符用转义写）、四份实现的改动同一个 PR 审：参考实现、后端、网页与原型 design/command-core.js（G0 的 validation/test_design.py 用同一份向量核对原型；原型现在会丢掉长文里的私钥，要一并改）。原型 design/web/app2.js 与 design/extension/app.js 存下的标签同样要清掉敏感值。边输边搜的防护不能关：live_search_guard 设为 false 不改变行为，设置页不提供这个开关（ADR-045 第 5 条）。",
       "detect_secret（含脱敏的 label 与 fallback_kind）与发送前拦截已在 T037；自动识别时用它的结果，不另写一套；显式 /加密 的标签按开工前的安全 ADR 实现（长正文、跨行内容、第一行本身是密码都要覆盖）。",
       "加密模式回车后走保险箱：未设置时先引导设置，取消则什么都不存。",
       "撤销：解密后按普通内容重新存入并删除密文。",
