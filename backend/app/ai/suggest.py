@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
@@ -146,18 +146,15 @@ def body(fields: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _no_constant(name: str) -> NoReturn:
-    raise ValueError(f"{name} is not JSON")  # NaN, Infinity: Python's json reads them, the contract has no such number
-
-
 def taken(reply: bytes, fields: Mapping[str, Any]) -> list[Suggested] | None:
     """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other. Its
-    numbers are read as written, a fraction as an exact decimal, never rounded to a float on the way."""
+    numbers are read as written, a fraction as an exact decimal, never rounded to a float on the way (NaN and Infinity,
+    which Python's json reads as floats though JSON has no such number, are no Decimal: refused)."""
     try:
         answer = json.loads(reply)["choices"][0]["message"]["content"]
         if not isinstance(answer, str):
             return None
-        found = Intent.model_validate(json.loads(answer, parse_float=Decimal, parse_constant=_no_constant))
+        found = Intent.model_validate(json.loads(answer, parse_float=Decimal))
     except (ValueError, KeyError, IndexError, TypeError, ValidationError):
         return None
     if any(getattr(found, field) != fields[field] for field in SETTLED):
