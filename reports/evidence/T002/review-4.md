@@ -46,3 +46,15 @@
 | R3-03 | 中 | 无可用模型时保留链接备注的声明缺少验收用例 | 成立：没有模型的用例存的是没有链接的文字，只读回标签；空槽位走 `generate.Skipped`，任务以 `succeeded` 结束 | 加 `test_a_save_with_no_model_to_ask_keeps_the_user_s_tag_and_note`：公开内容的槽位为空，存入 ACCEPTANCE，任务以 `succeeded` 结束、没有调用模型，读回标签 `ai` 与备注“编程笔记”；列入验收对照 |
 
 修复在 `4996ec0`。`checks.sh` 在 `4996ec0`（干净）上：ruff check、ruff format --check、mypy、7 个文件的用例（538 passed）退出码都是 0，日志 `reports/runtime/t002-done/checks-4996ec0.log`，SHA-256 `3b461cace22c12f7ed639c8582d292cc555a50a690cb65074b5be8cf055aac7c`。变异测试 `run4.sh`、`run4b.sh`（在 `4996ec0` 上，每个变异只跑它针对的用例，日志记下第一条失败的断言）3 个，全部被杀：存入多建一项重复的（保存率评测：链接对不上）、任务少一次尝试就失败（第二次提前唤醒没有更新到行）、没有模型时清空备注（备注是空串，不是“编程笔记”）。最后一个第一次写错（`user_note` 不许 NULL、没有设工作区、bash 引号），在 `run4b.sh` 里改对，日志里是备注的断言失败，不是处理器报错。
+
+## 第 4 轮
+
+`raw/codex-review-20261208T063357Z-r4.I2Y5tt/review.json`，SHA-256 `a51c4eeee9a3f04ae810dfd31ccff15e6bb08714147ac23c1b68986cd2d00b9a`，受审 `db1faa7`。高 1、中 2、低 0：高、中级合计 3，第 2 至 4 轮是 3、3、3，连续两轮没有减少，按停审规则不再加轮，修复以后对 `db1faa7..HEAD` 做收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| R4-01 | 高 | T002 完成后，current_task 仍指向 T002，阻断 G0 | 成立：`validation/test_contracts.py` 要 `current_task` 是依赖已满足、尚未完成的任务（ADR-014、docs/40 第 89 行）；改回 T002 时 `verify.py --profile docs` 1 failed。本片开审之前没有在本片上跑 docs 档 | `current_task` 指向 T003（M2 里依赖已满足的第一个 P0 任务），`status` 为 `planned`：M1 是硬检查点，人批准以后才开工；`next_action` 写明这一点。M0 出关时也是把 `current_task` 指向下一个任务 |
+| R4-02 | 中 | 保存率评测漏查回执之外多写的资源 | 成立：只查回执列出的资源 | 每条输入的工作区是新的：工作区里的全部资源恰好是回执的资源 |
+| R4-03 | 中 | 503 重试用例只统计任务领取次数，漏查模型调用次数 | 成立：`attempt` 在领取时递增，不调用模型直接重试也能耗尽尝试 | 保留交给处理器的 `Fake`，第一次与每次唤醒以后，`calls` 恰好多一次对 `down` 条目的 `intent` 调用 |
+
+修复在 `fecb43c`。`checks.sh` 在 `fecb43c`（干净）上：ruff check、ruff format --check、mypy、7 个文件的用例（538 passed）退出码都是 0，日志 `reports/runtime/t002-done/checks-fecb43c.log`，SHA-256 `41f7a51dc5090fe85e42f31bd5d36eb59aef62a95e5ecc09f650faf5d09e5f34`；`verify.py --profile docs` PASS（551 通过）。变异测试 `run5.sh`（在 `fecb43c` 上）3 个，全部被杀：`current_task` 留在 T002（docs 档 1 failed）、存入多写一个不在回执里的资源（保存率评测）、之后的尝试不再问模型（调用只有一次）。
