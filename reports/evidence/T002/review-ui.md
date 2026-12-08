@@ -55,3 +55,13 @@ Codex（GPT-6.2-Astra，只读，effort high：只动界面与它的用例）审
 | T002-CLOSE-02 | 中 | 测试替身按调用次数回包，读错存入编号也能通过 | 成立：第 4 轮放宽了路径，回包不核对是哪一次存入 | 只接受测试里的存入编号，回包的 `id` 必须是路径问的那一次，否则这次读取失败（`72065a0`） |
 
 修复后：`npm test --workspace frontend/apps/web` 761 passed；`npm run check` 退出码 0。按规则只对修复差异再复核。
+
+## 复核第 1 次
+
+对收口复核的修复（`d4400ed` 之后）。`raw/codex-review-20261208T021700Z-rclosing.b9aGRI/review.json`，SHA-256 `923abd1a437873092036e02b06813eb822666436ee851b917da2c01918ddc47c`。高 0、中 1、低 0（2 → 1），不通过。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-CLOSE-01（复核） | 中 | 状态读取的替身对错误的方法与带后缀的路径也回包 | 成立：收口复核的修复去掉了 `method === 'GET'`，编号按前缀匹配 | 恢复方法检查，路径必须是 `/ingestions/<编号>`，编号整个是测试里的某次存入；把轮询改成 POST、或在路径后加 `/cancel` 时，四个标签用例都失败（`89907d4`） |
+
+修复后：`npm test --workspace frontend/apps/web` 761 passed；`npm run check` 退出码 0。
