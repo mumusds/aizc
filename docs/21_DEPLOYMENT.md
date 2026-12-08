@@ -2,7 +2,7 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
-本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板。2026-11-29（ADR-012）在本机用真实容器启动过其中的 caddy 与 db，并用一个替身服务按 api 的配置验证了转发、内容安全策略、上传上限与“api 不能出网”；api、worker、embed、ocr、egress 的镜像还不存在，**整套拓扑没有完整启动过**。真正的部署演练是任务 T036 的内容。
+本文描述 V1 的目标部署形态（决定 D18）。`ops/` 下的文件是模板。2026-11-29（ADR-012）在本机用真实容器启动过其中的 caddy 与 db，并用一个替身服务按 api 的配置验证了转发、内容安全策略、上传上限与“api 不能出网”；api、worker、ocr、egress 的镜像还不存在（embed 用现成的 Text Embeddings Inference 镜像，2026-12-07 按模板的限制在本机单独启动过，见第 6 节），**整套拓扑没有完整启动过**。真正的部署演练是任务 T036 的内容。
 
 ## 1. 形态
 
@@ -47,9 +47,10 @@
 2. 云主机安全组只放行 80、443 与你自己用的 SSH。
 3. 安装 Docker 与 Compose 插件。
 4. 时间同步开启（提醒依赖准确的时钟）。
-5. 建好 Caddy 存证书与 ACME 账号的目录，交给容器里的 10001 用户（Caddy 不以 root 运行，写不了 root 的目录）：
+5. 以部署用户建好 `state` 与放本机模型权重的 `state/models`（在 ops 目录里，第 6 节），权限写明，不随 umask；再建 Caddy 存证书与 ACME 账号的目录，交给容器里的 10001 用户（Caddy 不以 root 运行，写不了 root 的目录）。先用 sudo 建过 Caddy 目录的主机，`state` 已属 root，就用 `sudo install -d -m 755 -o "$USER" ops/state/models` 补建：
 
    ```bash
+   install -d -m 755 ops/state ops/state/models
    sudo install -d -m 700 -o 10001 -g 10001 ops/state/caddy
    ```
 
@@ -88,6 +89,7 @@ docker compose -f compose.production.template.yaml --env-file .env up -d db
 # 以 techvault_bootstrap 执行 database/roles.example.sql 的前半部分：建两个角色、把数据库交给迁移角色、建两个扩展
 docker compose -f compose.production.template.yaml --env-file .env --profile ops run --rm migrate   # 迁移角色执行迁移
 # 再执行 roles.example.sql 的授权部分（必须在建表之后）
+# 用本机嵌入模型时，先按第 6 节第 4 步起 embed、把 models 网段与模型写进 app_config.json，再执行下一行
 docker compose -f compose.production.template.yaml --env-file .env up -d    # migrate 属于 ops profile，不会随之启动
 curl -fsS https://你的域名/health/ready
 ```
@@ -97,6 +99,52 @@ curl -fsS https://你的域名/health/ready
 ## 6. 本机模型
 
 `embed` 与 `ocr` 是两个只在内部网络的服务。首次启动需要下载模型权重：在构建镜像时打包进去，或启动前放进挂载卷，**不在运行时从外网下载**（worker 的出口代理不放行模型仓库）。建议的嵌入模型见 [模型与提示词](12_AI_PROVIDERS_PROMPTS.md)。
+
+嵌入服务（T053）用 Text Embeddings Inference 的 CPU 镜像（`EMBED_IMAGE`，固定到摘要），服务 Qwen3-Embedding-0.6B，接口与 OpenAI 的 `/v1/embeddings` 兼容，返回 1024 维、已归一化的向量。2026-12-07 用 `cpu-1.9`（摘要记在 `ops/.env.example`）按模板的限制在本机启动过：10001 用户、只读根文件系统、丢弃全部 capabilities、6 GB 内存上限、权重只读挂载、离线。步骤：
+
+1. 权重放在宿主机上 ops 目录里的 `state/models/Qwen3-Embedding-0.6B/`（部署时才建，不在版本库里；`state/models` 在第 3 节第 5 步建好）。模板把 ops 目录里的 `state/models` 只读挂到 embed 的 `/models`，embed 以 10001 用户读它，所以目录与文件对任何用户可读就行，不用交给 10001，也不用另起容器往卷里拷。权重固定到模型仓库的一个版本：2026-12-07 验证用的版本是 `97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`，embed 读的每个文件的 SHA-256 都记在 `ops/models.sha256`（其中 `model.safetensors` 是 `0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd`）。
+
+   这里只写首次放置。`SNAPSHOT` 是下载好的快照目录，写绝对路径；Hugging Face 缓存里的快照也可以，那里的文件是指向同级 `blobs` 的链接，拷的时候换成链接指向的文件。先在一个新的空目录里准备，清单里的文件全部在、全部对，才改名成 embed 读的目录；任何一步失败就停下，embed 读的目录不会被改动，失败留下的暂存目录（`state/models/.stage-*`）看过原因后删掉：
+
+   ```bash
+   cd ops
+   ( set -euo pipefail
+     test ! -e state/models/Qwen3-Embedding-0.6B   # 首次放置：已经有了就停下
+     SUMS=$PWD/models.sha256
+     STAGE=$(mktemp -d "$PWD/state/models/.stage-XXXXXX")
+     cp -RL "$SNAPSHOT"/. "$STAGE"/                # 拷快照里的内容（不多一层目录）；-L：拷链接指向的文件
+     test -z "$(find "$STAGE" -type l)"            # 没有留下链接
+     (cd "$STAGE" && sha256sum --strict --quiet -c "$SUMS")   # 清单里的每个文件都在、都对
+     chmod -R a+rX "$STAGE"                        # mktemp 建的目录只有自己能读
+     mv -nT -- "$STAGE" state/models/Qwen3-Embedding-0.6B   # 目标已在（另一次放置刚放好）就不动它
+     test ! -e "$STAGE" )                          # 没改成名（mv -n 跳过时也返回 0）就是失败
+   ```
+
+   换模型版本（新版本另放、保留上一个能用的版本、切换、新版本起不来时退回）不在这一步：它和整套拓扑的升级与回滚一起，归部署演练（T036，第 8 节）。
+2. 模板的启动参数里有 `--max-batch-tokens 2048`：用默认值时，服务在 6 GB 内存上限里预热就被杀掉（2026-12-07 实测）。
+3. 健康检查用镜像里的 curl 请求 `/health`，模型载入、预热完才通过，首次启动要一两分钟。
+4. api 与 worker 只在启动时读一次 `app_config.json`，所以首次启动时先起 embed、再写配置、最后起 api 与 worker：第 5 节启动 db、执行迁移与授权之后，先 `docker compose -f compose.production.template.yaml --env-file .env up -d embed`，这一步同时建好 models 网络；用 `docker network inspect` 查出它的网段（Compose 的网络名带项目名前缀，如 `ops_models`）。然后在 `app_config.json` 的 `host_models` 里加一条：`base_url` 为 `http://embed:8080/v1`，`provider_type` 为 `local_tei`，`role` 为 `embedding`，`model_name` 为 `qwen3-embedding-0.6b`；把这个网段加进 `host_networks`。最后再执行第 5 节的 `up -d`。已经在运行的实例改了 `app_config.json`（加模型、换网段，或者网络重建后网段变了）以后，要重建 api 与 worker，它们才会读到：`docker compose -f compose.production.template.yaml --env-file .env up -d --force-recreate api worker`。
+5. 在设置页添加这个本机模型并测试连接，等页面提示这一次测试的结果“<名称>：可用”再往下做。`getAISettings` 的 `healthy` 是这个条目最近一次写回的结果：这一次还没测完、或没测成时，它可能还是从前的 `true`。设置页只管两个生成槽位（ADR-042），嵌入槽位要经接口 `setAISettings` 设置：在设置页的访问令牌里新建一个带 `settings:admin` 的令牌，读出设置，按完整身份选出这个条目（本机、嵌入、`local_tei`、地址 `http://embed:8080/v1`、模型名都相符，启用、没撤下、刚才测试通过），恰好一条才往下做；把 `routing.embedding` 设为它的 id，连同其余设置与全部条目原样写回，`If-Match` 写读到的 `revision`；写完读回，核对 `routing.embedding` 就是选出的 id，再撤销令牌。令牌只从标准输入交给 curl（`read -rs` 读进来，`printf` 是 shell 内建的命令，`-H @-` 从标准输入读请求头），不出现在任何进程的命令行里。同名的模型可以有别的地址（比如换过地址后撤下的旧条目），只按模型名选会选错。
+
+   ```bash
+   API=https://你的域名/api/v1/settings/ai
+   read -rs TOKEN                          # 粘贴令牌后回车，不回显
+   auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
+   auth | curl -fsS -H @- "$API" > ai.json
+   ID=$(jq -er '[.providers[] | select(.location == "host" and .role == "embedding" and .provider_type == "local_tei"
+                                       and .base_url == "http://embed:8080/v1" and .model_name == "qwen3-embedding-0.6b"
+                                       and .enabled and (.retired | not) and .healthy == true)]
+                | if length == 1 then .[0].id else error("匹配的条目有 \(length) 条，要恰好一条") end' ai.json) &&
+   jq --arg id "$ID" '{enabled, remote_content_policy, daily_budget, embedding_dimension, output_locale,
+        routing: (.routing + {embedding: $id}),
+        providers: [.providers[] | {id, name, location, role, provider_type, base_url, model_name, connector_id,
+                                    enabled, input_price, output_price}]}' ai.json > ai-write.json &&
+   auth | curl -fsS -o /dev/null -X PUT -H @- -H "Content-Type: application/json" \
+        -H "If-Match: \"$(jq -r .revision ai.json)\"" --data @ai-write.json "$API" &&
+   auth | curl -fsS -H @- "$API" | jq -e --arg id "$ID" '.routing.embedding == $id'
+   ```
+
+   最后一行输出 `true` 才算设好。第一个 jq 报错说明没有或不止一条相符的条目：先在设置页看清再做。PUT 得到 412 说明这期间设置被别处改过：从头重新读出再写。`tests/manual/check_local_embedding.py` 按这几步核对过（2026-12-07，在与模板一样的 internal 网络上，用的就是这里的三个 jq 程序）。
 
 ## 7. 内网模型连接器
 
