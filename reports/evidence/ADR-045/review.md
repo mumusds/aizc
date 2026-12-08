@@ -58,7 +58,7 @@ M1 报告“审核回顾”记了两片停审以后的修复没有再审。2026-
 - 审核的提交：`origin/main...9a44f2c`，重点 `beddafc..9a44f2c`
 - 结论：changes_requested；高 1、中 7、低 1；跟进 2
 - 原始结果：`reports/runtime/codex-review-20261208T160937Z-r2.ksgxQR/review.json`（未入库），SHA-256 `0046228c030689158a9b5989fda1f246ed9fe8fe77bc9f36763a1a7fd89df7ab`
-- 三个数：高中级 8，误报 0，修复带进来的 1（R2-01：第 1 轮 R1-02 只改了合同，没有改接口模型）
+- 三个数：高中级 8，误报 0，修复带进来的 0（R2-01 的三个 `maxLength` 在第一个提交 `a13b5a1` 里就有，不是第 1 轮的修复带进来的；原记为 1，第 3 轮更正）
 - 修复提交：`bfc6b6f`（合同与文档）、`e554c34`（接口模型与用例）
 
 | 编号 | 级别 | 问题 | 核实 | 处理 |
@@ -76,3 +76,44 @@ M1 报告“审核回顾”记了两片停审以后的修复没有再审。2026-
 跟进（本轮一并改）：
 - `design/pages.json` 的 `w01-home` 与英文变体没有列 R063：补上，重新生成 `docs/39_DESIGN_SYSTEM.md`；`test_contracts.py` 加断言：需求引用的界面，界面清单里也列着这条需求（在内存里删掉 R063，断言不成立，已试）。
 - `docs/02_FUNCTIONAL_SPEC.md` 第 60 行的重复存入文案改为“已存在，已合并备注与标签”。
+
+### 第 3 轮
+
+- 审核的提交：`origin/main...05dada0`，重点 `9a44f2c..05dada0`
+- 结论：changes_requested；高 0、中 4、低 2；跟进 2
+- 原始结果：`reports/runtime/codex-review-20261208T162428Z-r3.V6g85j/review.json`（未入库），SHA-256 `e23b3cd7657329c225c200c84f14bac5819f65d167c43cbd62ff301607a77429`
+- 三个数：高中级 4，误报 0，修复带进来的 2（R3-1 出自第 2 轮 R2-03 的修复；R3-3 出自第 2 轮 `e554c34` 的用例；R3-2 的“三份实现”在 `a13b5a1` 里就有；R3-4 是 R2-08 还没做完，不算）
+- 各轮高、中级条数：8、8、4
+- 修复提交：`f184e49`（合同与文档）、`9e65f28`（用例与注释）、`1730f8c`（清单）
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R3-1 | 中 | R063 要“最近存入”显示密文的“种类”，`listResources` 的 `Resource` 只有 `type=secret`，检测到的种类在保险箱的 `detected_kinds` 里，T044 在 M4 | 成立 | 验收改为只显示标签（资源的标题）与保险箱的类型标记；种类与入口由 T044 接上，T044 的步骤与 ADR 第 4 条同改 |
+| R3-2 | 中 | `design/command-core.test.mjs` 第 34–39 行也用 `secret_detect.json` 核对原型（G0 的 `validation/test_design.py`），原型在长文里认出私钥以后直接返回“没有”（`design/command-core.js` 第 88 行），T045 只改三份实现，加上长文私钥的正例 G0 就会失败 | 成立 | T045 第一步与 ADR 第 12 条改为四份实现，写明原型要一并改 |
+| R3-3 | 中 | 防护用例都带 `auto_encrypt_weak: 'encrypt'`，邮箱先进加密模式；`false` 加 `prompt` 的组合没有覆盖 | 成立 | 用例按 `live_search_guard`（true、false）与 `auto_encrypt_weak`（encrypt、prompt）四种组合各跑一遍。变异检查：`App.tsx:170` 放过带 `@example.com` 的输入，只有两个 `prompt` 的组合失败（已改回），说明新组合补上了这处 |
+| R3-4 | 中 | R2-08 仍没有可核对的验证记录（命令、环境、退出码、日志） | 成立 | 下面“第 3 轮修复的验证”写明受测提交、命令、退出码与日志的 SHA-256；合并前在最终候选提交上再跑一次全部检查 |
+| R3-5 | 低 | 第 2 轮把 R2-01 记成第 1 轮的修复带进来的；三个 `maxLength` 在 `a13b5a1` 里就有 | 成立 | 第 2 轮的第三个数改为 0 |
+| R3-6 | 低 | 第 4 条说令牌与原型差 1 到 2px，hero 圆角是 18px 对 `--r-bar` 的 14px | 成立（`design/app.css` 第 76 行，`design/tokens.css` 第 31 行） | 改为 1 到 4px，写明最大的一处 |
+
+跟进（本轮一并改）：
+- `tests/integration/test_idempotency.py` 的注释还说导入接口允许 200 个字符：改为 128（ADR-045）。
+- `.ai/state.json` 的“待人决定”在合并时改为引用 ADR-045，M1 硬检查点的批准状态不动。
+
+#### 第 3 轮修复的验证
+
+- 受测提交：`1730f8c5c4c8509c7f642422c706ecb6bae624ef`，工作区干净；Linux 7.0.0-44-generic，数据库是容器 `tv-pg17`（PostgreSQL 17）
+- 原始结果：`reports/runtime/adr045/verify-1730f8c/`（未入库），`run.txt` SHA-256 `87e62d18bb981cd1330f0cdcaa8b1a699a47572479ecdbbc30b73884e97ea780`，里面列着每份日志的 SHA-256
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `.venv-docs/bin/python scripts/verify.py --profile manifest` | 0 | PASS，288 个文件 |
+| `.venv-docs/bin/python scripts/verify.py --profile docs` | 0 | PASS，552 通过 |
+| `.venv-docs/bin/python scripts/verify.py --profile reference` | 0 | PASS，413 通过 |
+| `.venv-docs/bin/python scripts/verify.py --profile design` | 0 | PASS，50 通过 |
+| `.venv-docs/bin/python scripts/gen_docs.py --check` | 0 | 文档与合同一致 |
+| `.venv-docs/bin/python scripts/check_contract_adr.py --base origin/main` | 0 | 合同改动都有 ADR |
+| `uv run --frozen python -m pytest -q tests/contract` | 0 | 132 通过 |
+| `uv run --frozen python -m pytest -q tests/integration/test_idempotency.py`（带 `TECHVAULT_TEST_DATABASE_URL`） | 0 | 22 通过 |
+| `cd frontend/apps/web && npm test` | 0 | 764 通过，0 失败 |
+
+db、prototype 两档与已建立的门禁（`run_gates.py --established`，含三种浏览器引擎的端到端测试）在通过审核以后、最终候选提交上跑。
