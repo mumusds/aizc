@@ -113,3 +113,18 @@ def test_a_save_with_an_item_not_made_is_not_made_of(
     assert len(ids) == 1
     assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
     assert fake.calls == []
+
+
+def test_a_save_without_text_is_not_made_of(saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig) -> None:
+    """Generated content may come without input text: there is no save's text to make a request of."""
+    content = {"title": "笔记", "markdown": "# 笔记", "producer": "configured-model", "source_resource_ids": []}
+    receipt = saver.post({"source_kind": "ai_generated", "client": "web", "generated_content": content})
+    assert receipt.status_code == 202, receipt.text
+    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        pass
+    (item,) = saver.status(receipt.json()["ingestion_id"])["items"]
+    save, ids = uuid.UUID(receipt.json()["ingestion_id"]), [uuid.UUID(item["resource_id"])]
+    with saver.db.admin() as su:  # its policy lets it go out (an article that cites nothing takes the one asked for)
+        su.execute("UPDATE resources SET ai_policy = 'remote_allowed' WHERE id = %s", (ids[0],))
+    assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
+    assert isinstance(ask(engine, live_config, saver, fake, ids, None)[0], outbound.Reply)  # its control: no save
