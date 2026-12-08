@@ -233,23 +233,73 @@ def test_a_location_is_checked_before_it_is_joined(
     assert fetch.fetch(allow(offline_config, site), site.url()).body == b"would be reached"
 
 
+CHUNKED = ("Transfer-Encoding", "chunked")
+
+
 @pytest.mark.parametrize(
-    "framing",
+    ("body", "headers", "reason"),
     [
-        (("Content-Length", "0"), ("Content-Length", "5")),
-        (("Transfer-Encoding", "chunked"), ("Content-Length", "5")),
-        (("Transfer-Encoding", "gzip, chunked"),),
+        (b"", (("Content-Length", "0"), ("Content-Length", "5")), "bad_framing"),
+        (b"", (CHUNKED, ("Content-Length", "5")), "bad_framing"),
+        (b"", (("Transfer-Encoding", "gzip, chunked"),), "bad_framing"),
+        (b"short", (("Content-Length", "10"),), "incomplete_reply"),  # cut off
+        (b"2\r\nok\r\n0\r\nBroken trailer\r\n\r\n", (CHUNKED,), "bad_framing"),
+        (b"5\r\nhe", (CHUNKED,), "incomplete_reply"),
     ],
 )
-def test_a_redirect_whose_framing_is_ambiguous_is_not_followed(
-    framing: tuple[tuple[str, str], ...], offline_config: AppConfig, sites: Callable[..., Site]
+def test_a_redirect_that_cannot_be_read_whole_is_not_followed(
+    body: bytes,
+    headers: tuple[tuple[str, str], ...],
+    reason: str,
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
 ) -> None:
     site = sites()
-    site.routes["/"] = reply(302, b"", ("Location", "/next"), *framing, length=False)
+    site.routes["/"] = reply(302, body, ("Location", "/next"), *headers, length=False)
     site.routes["/next"] = reply(200, b"next")
-    with pytest.raises(Failed, match=r"^bad_framing$"):
-        fetch.fetch(allow(offline_config, site), site.url())
+    config = allow(offline_config, site)
+    with pytest.raises(Failed, match=rf"^{reason}$"):
+        fetch.fetch(config, site.url())
     assert [path for _, path, _ in site.requests] == ["/"]
+    site.routes["/"] = reply(302, b"2\r\nok\r\n0\r\n\r\n", ("Location", "/next"), CHUNKED, length=False)
+    assert fetch.fetch(config, site.url()).body == b"next"  # control: a redirect read whole is followed
+
+
+def test_an_explicit_empty_query_is_sent_as_it_is(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    site = sites()
+    site.routes["/page"] = reply(200, b"no query")
+    site.routes["/page?"] = reply(200, b"empty query")
+    site.routes["/moved"] = reply(302, b"", ("Location", "/page?"))
+    config = allow(offline_config, site)
+    assert fetch.fetch(config, site.url("/page")).body == b"no query"
+    assert fetch.fetch(config, site.url("/page?")).body == b"empty query"
+    page = fetch.fetch(config, site.url("/moved"))
+    assert (page.body, page.url) == (b"empty query", site.url("/page?"))
+
+
+def test_a_query_only_redirect_keeps_the_path_as_it_was_asked_for(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    """RFC 3986 section 5.2.2: an empty reference path takes the base's as it is; only merged paths lose dots."""
+    site = sites()
+    site.routes["/a/../b"] = reply(302, b"", ("Location", "?q=2"))
+    site.routes["/a/../b?q=2"] = reply(200, b"same path")
+    assert fetch.fetch(allow(offline_config, site), site.url("/a/../b")).body == b"same path"
+    assert [path for _, path, _ in site.requests] == ["/a/../b", "/a/../b?q=2"]
+
+
+@pytest.mark.parametrize(
+    ("base", "reference", "target"),
+    [
+        ("http://a/x/../y?q", "?r", "http://a/x/../y?r"),
+        ("http://a/x/../y?q", "#f", "http://a/x/../y?q#f"),
+        ("http://a/x/../y?q#e", "", "http://a/x/../y?q#e"),
+        ("http://a/x/../y", "z/../w", "http://a/w"),  # merged, then the whole path loses its dots
+        ("http://a/x", "//b/c/../d", "http://b/d"),
+    ],
+)
+def test_only_merged_or_given_paths_lose_their_dot_segments(base: str, reference: str, target: str) -> None:
+    assert fetch._resolve(base, reference) == target
 
 
 def test_a_redirect_resolves_as_rfc_3986_says_and_keeps_the_fragment(
@@ -448,6 +498,8 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 200 X\r\nBroken line\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # hides the length
         (b"HTTP/1.1 200 X\r\nX: 1\r\n\r\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # a lone CR does too
         (b"HTTP/1.1 200 X\r\nX: 1\r\n folded\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # obs-fold
+        (b"HTTP/1.0 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "bad_framing"),  # 1.0 has no TE
+        (reply(200, b"5 \r\nhello\r\n0\r\n\r\n", CHUNKED, length=False), "bad_framing"),  # whitespace, no extension
         (reply(200, b"5;\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
         (reply(200, b'5;a="open\r\nhello\r\n0\r\n\r\n', ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
         (
@@ -504,6 +556,7 @@ def test_agreeing_lengths_and_an_empty_gzip_member_are_taken(
     parts = b"--b\r\nContent-Type: text/html\r\n\r\n<p>1</p>\r\n--b--\r\n"
     site.routes["/multipart"] = reply(200, parts, ("Content-Type", 'multipart/related; boundary="b"'))
     site.routes["/message"] = reply(200, b"Subject: s\r\n\r\nbody", ("Content-Type", "message/rfc822"))
+    site.routes["/http10"] = b"HTTP/1.0 200 X\r\nContent-Length: 2\r\n\r\nok"
     site.routes["/ext"] = reply(
         200, b"5;name=value\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False
     )
@@ -517,7 +570,8 @@ def test_agreeing_lengths_and_an_empty_gzip_member_are_taken(
 
     assert {path: taken(path) for path in site.routes} == {
         "/twice": b"ok", "/list": b"ok", "/empty": b"", "/none": b"", "/zeros": b"ok", "/quoted": b"hello",
-        "/zeros-chunk": b"x", "/multipart": parts, "/message": b"Subject: s\r\n\r\nbody", "/ext": b"hello",
+        "/zeros-chunk": b"x", "/multipart": parts, "/message": b"Subject: s\r\n\r\nbody", "/http10": b"ok",
+        "/ext": b"hello",
     }  # fmt: skip
 
 
@@ -576,6 +630,53 @@ def test_interim_replies_are_skipped_and_the_status_kept(offline_config: AppConf
     with pytest.raises(Failed) as failed:
         fetch.fetch(allow(offline_config, site), site.url())
     assert (failed.value.reason, failed.value.status) == ("http_status", 503)
+
+
+def test_interim_replies_are_checked_and_dropped_one_by_one(
+    offline_config: AppConfig, sites: Callable[..., Site], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interim replies may come one after another until the deadline: only the block being read is kept."""
+    block = b"HTTP/1.1 103 Early Hints\r\n" + b"Link: </s.css>; rel=preload\r\n" * 50 + b"\r\n"
+    site = sites()
+    site.routes["/"] = block * 200 + reply(200, b"ok")
+    site.routes["/bad"] = b"HTTP/1.1 103 Early Hints\r\nBroken line\r\n\r\n" + reply(200, b"ok")
+    held: list[int] = []
+    readline = fetch._Recorded.readline
+
+    def recorded(self: fetch._Recorded, *args: Any) -> bytes:
+        line = readline(self, *args)
+        held.append(len(self.lines))
+        return line
+
+    monkeypatch.setattr(fetch._Recorded, "readline", recorded)
+    config = allow(offline_config, site)
+    assert fetch.fetch(config, site.url()).body == b"ok"
+    assert len(held) > 200 * 52 and max(held) <= 52  # every line of 200 blocks read, never more than one block kept
+    with pytest.raises(Failed, match=r"^bad_framing$"):
+        fetch.fetch(config, site.url("/bad"))
+
+
+def test_a_chunk_size_line_is_matched_in_linear_time() -> None:
+    """The deadline shuts the socket down but cannot stop a match in progress, so a size line of up to 64 KiB must
+    not take seconds. Timed at a quarter and at full size on the same machine: linear is about 4x, quadratic 16x."""
+
+    def cost(n: int) -> float:
+        lines = [
+            b"0" * n + b"x\r\n",  # leading zeros, then no valid end
+            b"5;a" + b" " * n + b"x\r\n",
+            b"5" + b";a" * (n // 2) + b" \r\n",  # whitespace before CRLF is not RFC 9112's
+            b'5;a="' + b"\\\\" * (n // 2) + b"\r\n",  # an unclosed quoted string
+        ]
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            for line in lines:
+                for _ in range(5):
+                    assert fetch.CHUNK_SIZE.fullmatch(line) is None
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    assert cost(4000) < 8 * cost(1000)
 
 
 def test_one_deadline_covers_a_reply_that_trickles(offline_config: AppConfig, sites: Callable[..., Site]) -> None:

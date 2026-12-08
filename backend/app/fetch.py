@@ -12,10 +12,11 @@ its address check and its pinned connections.
   its port included; that list is empty except in development and tests.
 - GET with a fixed User-Agent and Accept-Encoding: gzip; no cookies, no credentials, no proxy from the environment.
   A redirect (301, 302, 303, 307, 308) is followed at most MAX_REDIRECTS times, each hop checked as the first was;
-  its framing is checked as a 2xx reply's, and its Location is resolved as RFC 3986 says (empty path segments kept,
-  the fragment carried over when the Location has none).
-- Every header and trailer line must be a field line (no folding, no stray CR), and the framing must be unambiguous
-  (RFC 9112 section 6); the media type does not matter.
+  its body is read and checked as a 2xx reply's, then dropped, and its Location is resolved as RFC 3986 says (empty
+  path segments kept, the fragment carried over when the Location has none).
+- Every header line (of interim replies too) and trailer line must be a field line (no folding, no stray CR), and the
+  framing must be unambiguous (RFC 9112 section 6; Transfer-Encoding only from HTTP/1.1); the media type does not
+  matter. An explicit empty query ("?") is sent as it is.
 - Only a 2xx reply is taken. Its body is read up to MAX_BODY bytes as received, and again once gzip is undone; past
   either the fetch fails, so a cut body is never taken as whole. A body short of its Content-Length, headers cut off
   at end of file, and a gzip stream that does not end fail too. A body with neither Content-Length nor chunked
@@ -52,14 +53,15 @@ USER_AGENT = "techvault-fetch/1"
 PATH_SAFE = "/%:@!$&'()*+,;=~"  # existing escapes are kept; anything else a URI does not hold is escaped as UTF-8
 # RFC 9110 section 5: a field line is a token, a colon and a value of visible characters, spaces and tabs (obs-text
 # included); a line of folding, or one without a colon, is none. RFC 9112 section 2.2 lets a bare LF end a line.
-TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
-FIELD_LINE = re.compile(TOKEN + rb":[\t\x20-\x7e\x80-\xff]*\r?\n")
+TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]++"
+FIELD_LINE = re.compile(TOKEN + rb":[\t\x20-\x7e\x80-\xff]*+\r?\n")
 MAX_TRAILER_LINES = 100  # as many as http.client allows header lines
-# RFC 9112 section 7.1: hex digits (leading zeros allowed), extensions (; name, or ; name = token or quoted-string,
-# with optional whitespace around), CRLF; nothing else
-QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
-EXTENSION = rb"[ \t]*;[ \t]*" + TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + TOKEN + rb"|" + QUOTED + rb"))?"
-CHUNK_SIZE = re.compile(rb"0*([0-9A-Fa-f]+)(?:" + EXTENSION + rb")*[ \t]*\r\n")
+# RFC 9112 section 7.1: hex digits, extensions (; name, or ; name = token or quoted-string, whitespace allowed only
+# around ; and =), CRLF; nothing else. Every quantifier is possessive and no two parts can take the same byte, so a
+# line is matched in one pass: a match cannot be cut short by the deadline, which only shuts the socket down.
+QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*+"'
+EXTENSION = rb"[ \t]*+;[ \t]*+" + TOKEN + rb"(?:[ \t]*+=[ \t]*+(?:" + TOKEN + rb"|" + QUOTED + rb"))?+"
+CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]++)(?:" + EXTENSION + rb")*+\r\n")
 # RFC 3986 appendix B: the five parts of a reference, each None when absent (not only when empty)
 REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
@@ -120,11 +122,11 @@ class _Recorded:
 
 
 class _PageResponse(outbound._BoundedResponse):
-    """The egress's bounded reply, read strictly where http.client is lenient: every line of the final header block
-    and of a chunked body's trailer must be a field line (RFC 9110 section 5); a chunk's size line must be hex
-    digits, then well-formed extensions, then CRLF (http.client takes whatever int(size, 16) takes: 0x5, +5, 5_0);
-    a chunk's data must be followed by CRLF (http.client tosses the two bytes unread); a size past MAX_BODY is too
-    large; a trailer has at most MAX_TRAILER_LINES lines."""
+    """The egress's bounded reply, read strictly where http.client is lenient: every line of each header block (the
+    interim replies' included) and of a chunked body's trailer must be a field line (RFC 9110 section 5); a chunk's
+    size line must be hex digits, then well-formed extensions, then CRLF (http.client takes whatever int(size, 16)
+    takes: 0x5, +5, 5_0); a chunk's data must be followed by CRLF (http.client tosses the two bytes unread); a size
+    past MAX_BODY is too large; a trailer has at most MAX_TRAILER_LINES lines."""
 
     def begin(self) -> None:
         self._recorded = _Recorded(self.fp)
@@ -133,9 +135,19 @@ class _PageResponse(outbound._BoundedResponse):
         self._recorded.on = False
 
     def _read_status(self) -> tuple[str, int, str]:
-        status: tuple[str, int, str] = super()._read_status()  # interim replies skipped
-        self._recorded.lines.clear()  # what follows the final status line is the header block
-        return status
+        """As the egress's (interim 1xx replies skipped, the final status handed to `seen`), but each interim header
+        block is checked as the final one is, and dropped before the next is read: only one block is ever kept."""
+        while True:  # a stream of interim replies ends at the deadline, which shuts the socket down
+            self._recorded.lines.clear()
+            version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
+            self._recorded.lines.clear()  # the status line is no field line
+            if status >= 200:
+                self._seen(status)
+                return version, status, reason
+            http.client._read_headers(self.fp)  # type: ignore[attr-defined]  # at most 100 lines of 64 KiB
+            if not self.well_formed():
+                self._close_conn()  # type: ignore[attr-defined]
+                raise _BadFraming("bad interim header block")
 
     def well_formed(self) -> bool:
         """Whether every line of the final header block is a field line. A block cut off at end of file (no blank
@@ -172,7 +184,7 @@ class _PageResponse(outbound._BoundedResponse):
         if size is None:
             self._close_conn()  # type: ignore[attr-defined]
             raise _BadFraming("bad chunk size line")
-        digits = size.group(1)  # leading zeros gone: the number of digits bounds the value before it is made
+        digits = size.group(1).lstrip(b"0") or b"0"  # the number of digits bounds the value before it is made
         if len(digits) > 8 or int(digits, 16) > MAX_BODY:  # MAX_BODY has 7 hex digits
             self._close_conn()  # type: ignore[attr-defined]
             raise _BodyTooLarge
@@ -240,7 +252,8 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
         port = parts.port
         host = reached_host(url)
         path = quote(parts.path or "/", safe=PATH_SAFE)
-        query = quote(parts.query, safe=PATH_SAFE + "?")
+        query = cast(re.Match[str], REFERENCE.match(url)).group(4)  # None when absent; "" for a bare "?", kept
+        target = path if query is None else f"{path}?{quote(query, safe=PATH_SAFE + '?')}"
     except ValueError:  # UnicodeError included
         raise Refused("bad_url") from None
     if parts.scheme not in DEFAULT_PORT:
@@ -261,7 +274,7 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
     port = default if port is None else port
     if port != default and not any(site.port == port for site in config.fetch_test_allow):
         raise Refused("port_not_allowed")
-    return parts.scheme, host, port, path + (f"?{query}" if parts.query else "")
+    return parts.scheme, host, port, target
 
 
 def _allowed(config: AppConfig, candidate: outbound.Candidate, scheme: str, port: int) -> bool:
@@ -291,8 +304,8 @@ def _framing(response: http.client.HTTPResponse) -> None:
     lengths = [
         length.strip(" \t") for value in response.headers.get_all("Content-Length") or [] for length in value.split(",")
     ]
-    if encodings:
-        if encodings != ["chunked"] or lengths:
+    if encodings:  # an HTTP/1.0 reply with Transfer-Encoding is faulty framing (RFC 9112 section 6.1)
+        if encodings != ["chunked"] or lengths or response.version != 11:
             raise Failed("bad_framing", response.status)
         return  # http.client and _BoundedResponse read it as chunked
     if lengths:
@@ -381,15 +394,20 @@ def _resolve(base: str, reference: str) -> str:
         scheme = b.group(1)
         if authority is None:
             authority = b.group(2)
-            if path == "":
+            if path == "":  # the base's path as it is, dot segments and all
                 path = b.group(3)
                 query = b.group(4) if query is None else query
-            elif not path.startswith("/"):
-                base_path = b.group(3)
-                path = (
-                    "/" if b.group(2) is not None and base_path == "" else base_path[: base_path.rfind("/") + 1]
-                ) + path
-    path = _without_dots(path)
+            else:
+                if not path.startswith("/"):
+                    base_path = b.group(3)
+                    path = (
+                        "/" if b.group(2) is not None and base_path == "" else base_path[: base_path.rfind("/") + 1]
+                    ) + path
+                path = _without_dots(path)
+        else:
+            path = _without_dots(path)
+    else:
+        path = _without_dots(path)
     if fragment is None:
         fragment = b.group(5)
     return (
@@ -459,14 +477,13 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
                 # after it, a Content-Length among them, would be lost unseen
                 if not cast(_PageResponse, response).well_formed():
                     raise Failed("bad_framing", response.status)
-                if response.status in REDIRECTS:
-                    _framing(response)  # a redirect whose framing is ambiguous is not followed either
-                    return _redirect(url, response)
-                if not 200 <= response.status < 300:
+                redirect = response.status in REDIRECTS
+                if not redirect and not 200 <= response.status < 300:
                     raise Failed("http_status", response.status)
-                body = _body(response)
+                body = _body(response)  # a redirect's too, then dropped: one cut off or framed wrongly is not followed
                 if cast(outbound._BoundedResponse, response).cut_off():  # a chunked body's trailer cut off
                     raise Failed("incomplete_reply", response.status)
+                location = _redirect(url, response) if redirect else None
     except Failed as failure:  # a body short because the timer shut the socket down is late, not incomplete
         if deadline.passed():
             raise Failed("timed_out", failure.status) from None
@@ -483,6 +500,8 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         conn.close()
     if deadline.passed():  # a body that ended because the timer shut the socket down
         raise Failed("timed_out", response.status)
+    if location is not None:
+        return location
     return Page(url, response.status, _media_type(response), response.headers.get_content_charset(), body)
 
 
