@@ -87,6 +87,7 @@ const item = (over: Partial<IngestionItem> = {}): IngestionItem => ({
   resource_type: 'project',
   resource_subtype: null,
   title: 'https://github.com/xxx/xxx',
+  tags: null,
   ...over,
 });
 const status = (state: IngestionStatus['status'], items: IngestionItem[]): IngestionStatus => ({
@@ -396,6 +397,33 @@ test('each item is a row with its type, title and state, a text a snippet, a fai
     { mark: zh['type.website.bookmark'], title: 'https://e/', sub: null, meta: zh['receipt.cancelled'] },
   ]);
   assert.ok(page.container.querySelector('.pill--danger'), 'a failure is told in the danger tone too');
+});
+
+test("a stored item shows its tags as the user's, each written #name; one not stored yet shows none (ADR-044)", async (t) => {
+  const items = [
+    item({ id: 'a', status: 'succeeded', tags: ['ai', 'Rust'] }),
+    item({ id: 'b', status: 'duplicate', tags: ['ai', '旧的'] }),
+    item({ id: 'c', status: 'queued', tags: ['ai'] }),
+    item({ id: 'd', status: 'failed', tags: ['ai'], warnings: ['ITEM_FAILED'] }),
+    item({ id: 'e', status: 'succeeded', tags: [] }),
+    item({ id: 'f', status: 'succeeded', tags: null }),
+  ];
+  const page = await home(t, { statuses: [status('partial', items)] });
+  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  const tagged = (name: string) => ({ name: zh['receipt.tag'].replace('{name}', name), by: zh['tag.by_user'] });
+  const feet = [...(page.section()?.querySelectorAll('.row') ?? [])].map((row) => {
+    const foot = row.querySelector('.row__foot');
+    return (
+      foot &&
+      [...foot.querySelectorAll('.tag')].map((tag) => ({
+        name: tag.querySelector('.tag__name')?.textContent,
+        by: tag.classList.contains('tag--ai') ? 'ai' : tag.getAttribute('title'),
+      }))
+    );
+  });
+  assert.deepEqual(feet, [[tagged('ai'), tagged('Rust')], [tagged('ai'), tagged('旧的')], null, null, null, null]);
 });
 
 test('offline, nothing is sent: the receipt says not saved and the input is back in the bar', async (t) => {

@@ -241,6 +241,31 @@ for (const [locale, name] of [
       await expect(page.locator('[role="listbox"] .row__title')).toHaveText([link]); // found by what was typed, alone
     });
 
+    test(`the #tags written in a save show on its row once it is stored, as the user's (ADR-044, ${locale})`, async ({
+      page,
+    }) => {
+      const { text, field, posts, receipts } = await home(page, name, locale);
+      const input = `#ai ${locale === 'en' ? 'coding notes' : '编程笔记'} https://github.com/xxx/xxx`; // T002's acceptance
+      await field.fill(input);
+      await field.press('Enter');
+      await expect(field).toHaveValue('');
+      const row = receipts.locator('.row').first();
+      // stored: made now, or merged into the repository an earlier save of this account made
+      await expect(row.locator('.pill')).toHaveText(
+        new RegExp(`^(${text('receipt.done')}|${text('receipt.merged')})$`),
+        {
+          timeout: WORKER_MS,
+        },
+      );
+      await expect(row.locator('.row__title')).toHaveText('https://github.com/xxx/xxx');
+      const tag = row.locator('.row__foot .tag');
+      await expect(tag).toHaveText([text('receipt.tag').replace('{name}', 'ai') + text('tag.by_user')]);
+      await expect(tag.locator('.tag__name')).toBeVisible();
+      await expect(tag).toHaveAttribute('title', text('tag.by_user'));
+      await expect(tag).not.toHaveClass(/tag--ai/);
+      expect(posts.at(-1)?.body).toEqual({ input_text: input, source_kind: 'manual', client: 'web' }); // as typed
+    });
+
     test(`已存入 only after the server answered, and offline nothing is sent and the input stays (${locale})`, async ({
       page,
       context,
