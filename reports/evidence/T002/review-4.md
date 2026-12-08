@@ -58,3 +58,14 @@
 | R4-03 | 中 | 503 重试用例只统计任务领取次数，漏查模型调用次数 | 成立：`attempt` 在领取时递增，不调用模型直接重试也能耗尽尝试 | 保留交给处理器的 `Fake`，第一次与每次唤醒以后，`calls` 恰好多一次对 `down` 条目的 `intent` 调用 |
 
 修复在 `fecb43c`。`checks.sh` 在 `fecb43c`（干净）上：ruff check、ruff format --check、mypy、7 个文件的用例（538 passed）退出码都是 0，日志 `reports/runtime/t002-done/checks-fecb43c.log`，SHA-256 `41f7a51dc5090fe85e42f31bd5d36eb59aef62a95e5ecc09f650faf5d09e5f34`；`verify.py --profile docs` PASS（551 通过）。变异测试 `run5.sh`（在 `fecb43c` 上）3 个，全部被杀：`current_task` 留在 T002（docs 档 1 failed）、存入多写一个不在回执里的资源（保存率评测）、之后的尝试不再问模型（调用只有一次）。
+
+## 收口复核：通过
+
+只审第 4 轮的修复（`db1faa7..cc39948`）。`raw/codex-review-20261208T064453Z-rclosing.NI9GVE/review.json`，SHA-256 `50a438ae2fcd9eea3587b4f49fa011cd9b9596ca06e8b240ee2dfef75eda86b7`。高 0、中 0、低 0：通过，受审的提交是 `cc39948`。
+
+### 最终验证
+
+`cc39948`，开发虚拟机，PostgreSQL 17（`tv-pg17`），`reports/runtime/merge-2026-12-07/verify_all.sh`：
+
+- `verify.py` 的 manifest、docs、reference、design、db、prototype 六档 PASS；`gen_docs.py --check` 退出码 0；`check_contract_adr.py --base origin/main` 通过。
+- `run_gates.py --established` 退出码 0：G0、G1（761 + 3）、G2（786）、G3（352）、G4（187）、G6（1596）PASS。`gates.json` 原件复制在主仓库 `reports/runtime/merge-2026-12-07/t002done-cc39948-runtime/gates.json`，SHA-256 `a59add434649caa079f6125d6c97dac08753343da7b5ff8079004cf7081f2d28`；日志 `reports/runtime/merge-2026-12-07/t002done-verify.out`。
