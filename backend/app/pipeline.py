@@ -9,11 +9,14 @@ An item with a link becomes a resource of the link's kind (classify_url; a type 
 - a site's root: website, subtype bookmark;
 - anything else: article, to be fetched by T006 and T007; until then it is the link.
 Its title is the link until a later stage reads the real one (docs/31 section 5: "the link first, then the title");
-its note is the text written around the links, with hints.note after it. Its processing state is partial: the link is
-saved, what the later stages make of it is not yet there.
+its note is the text written around the links and its #tags (app.intent, ADR-044), with hints.note after it. Its
+processing state is partial: the link is saved, what the later stages make of it is not yet there.
 
 An item without a link is the text itself: a note, subtype snippet (docs/02 section 2.2); its title is its first line
-(at most TITLE_MAX characters), and its text is the raw input the search reads (T037). It is ready.
+(at most TITLE_MAX characters), and its text, #tags and all, is the raw input the search reads (T037); its note is
+hints.note alone. It is ready.
+
+Every item the save makes gets the user tags its text's #tags and hints.tags name (ADR-044).
 
 Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
 ai_generated, its note the request's hints.note, partial until a later stage makes its body version from the Markdown
@@ -38,7 +41,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
-from app import jobs, links, worker
+from app import intent, jobs, links, worker
 from app.ai import policy
 
 INGEST = "ingest"
@@ -195,8 +198,10 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         {"ws": ws, "id": ingestion},
     ).all()
     generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
-    around = "" if generated else links.note_of(str(raw.get("input_text") or ""))  # no link of it is read
-    linked, unlinked = notes_of(raw, around)  # once for every item (R2-03)
+    # the text's #tags and the rest of it but its links (ADR-044); generated content's text gives its #tags only: its
+    # links make no item and its note is hints.note alone (ADR-039)
+    said = intent.split(str(raw.get("input_text") or ""))
+    linked, unlinked = notes_of(raw, "" if generated else said.note)  # once for every item (R2-03)
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
@@ -218,8 +223,8 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
     for resource, item, brought in sorted(merges, key=lambda merge: (merge[0], merge[1].ordinal)):
         if _item(w, item, _join, w, ws, ingestion, raw, capture, item, resource, brought) is not None:
             made.append(resource)
-    if made:  # no tag for a save none of whose items was made
-        _tag(w, ws, made, (raw.get("hints") or {}).get("tags") or [])
+    if made:  # no tag for a save none of whose items was made; the text's first, then the request's (ADR-044)
+        _tag(w, ws, made, [*said.tags, *((raw.get("hints") or {}).get("tags") or [])])
     w.execute(
         text(
             """UPDATE ingestions SET updated_at = now(),
@@ -580,9 +585,9 @@ def tag_key(name: str) -> str:
 
 
 def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> None:
-    """The request's tags on its resources, the user's: one tag per normalized name, shown as it was first written,
-    taken in the order of their normalized names, after every item is made, so that two saves never wait on each
-    other's tags or aliases in turn."""
+    """The save's tags on its resources, the user's (its text's, then its request's): one tag per normalized name,
+    shown as it was first written, taken in the order of their normalized names, after every item is made, so that two
+    saves never wait on each other's tags or aliases in turn."""
     first: dict[str, str] = {}
     for name in names:
         key = tag_key(name)

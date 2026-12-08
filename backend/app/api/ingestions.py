@@ -242,7 +242,8 @@ def create_ingestion(
 # the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
 # the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
 # read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
-# payload is read only while an item is not made: once every item is, each shows its resource's own.
+# payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
+# resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them.
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
@@ -260,7 +261,15 @@ READ_STATUS = """
                 WHEN g.raw_payload ? 'generated_content' THEN NULL  -- CASE goes in order: only then the payload
                 ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
-                                                      i.input_url, r.type, r.subtype, r.title)
+                                                      i.input_url, r.type, r.subtype, r.title, CASE WHEN :titles THEN
+                                                          (SELECT COALESCE(json_agg(t.name ORDER BY
+                                                                   t.normalized_name COLLATE "C"), '[]')
+                                                           FROM resource_tags a
+                                                           JOIN tags t ON t.workspace_id = a.workspace_id
+                                                                      AND t.id = a.tag_id
+                                                           WHERE a.workspace_id = r.workspace_id
+                                                             AND a.resource_id = r.id
+                                                             AND a.assignment_source = 'user') END)
                                      ORDER BY i.ordinal)
                      FROM ingestion_items i
                      LEFT JOIN resources r ON r.workspace_id = i.workspace_id AND r.id = i.resource_id
@@ -275,8 +284,9 @@ def get_ingestion(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
 ) -> schemas.IngestionStatus:
     """The ingestion and its items as they stand; another workspace's, or none, is not found (row security too). The
-    titles come from what was saved, so a browser session gets them and a token (the extension, the CLI, MCP, whatever
-    its scopes) does not: it has what it sent, and a model behind MCP may not read private content (ADR-037)."""
+    titles and tags come from what was saved, so a browser session gets them and a token (the extension, the CLI, MCP,
+    whatever its scopes) does not: it has what it sent, and a model behind MCP may not read private content (ADR-037,
+    ADR-044)."""
     titles = ctx.principal.session_id is not None
     row = ctx.conn.execute(
         text(READ_STATUS),
@@ -300,7 +310,8 @@ def get_ingestion(
         status, follows = "processing", "queued"
     else:
         follows = None
-    for item_id, state, resource_id, warnings, error_code, link, made_type, made_subtype, made_title in row.items:
+    for item_id, state, resource_id, warnings, error_code, link, *made in row.items:
+        made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
         notes = list(warnings) + ([error_code] if error_code else [])  # an item's error code is its warning
         if (
             follows is not None
@@ -312,7 +323,9 @@ def get_ingestion(
         kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
         shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
         title = shown if titles else None
-        fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title}  # checked by the model
+        tags = made_tags if resource_id is not None else None  # read for a browser session only
+        # checked by the model
+        fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title, "tags": tags}
         items.append(
             schemas.IngestionItem.model_validate(
                 {"id": item_id, "status": state, "resource_id": resource_id, "warnings": notes, **fields}

@@ -113,6 +113,7 @@
   "receipt.error": "Not saved: the server did not take it. Your input is still here.",
   "receipt.unknown": "Not sure yet whether it was saved. Your input is still here.",
   "receipt.restore": "Put back in the bar",
+  "receipt.tag": "#{name}",
   "error.fetch.login_required": "This page requires sign-in, so the server could not read it. Your input was kept.",
   "error.fetch.use_extension": "Save with the extension",
   "error.fetch.keep_link": "Keep the link only",

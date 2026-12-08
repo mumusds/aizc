@@ -89,7 +89,7 @@ def test_numbers_quoted_in_docs_match_reality():
         'vector_files': len(list((R / 'contracts/vectors').glob('*.json'))),
     }
     assert actual == {'operations': 112, 'tables': 46, 'requirements': 62, 'tasks': 64, 'pages': 31, 'docs': 41, 'decisions': 28,
-                      'commands': 15, 'journeys': 26, 'vector_files': 9}, actual
+                      'commands': 15, 'journeys': 26, 'vector_files': 10}, actual
     patterns = {
         'operations': r'(\d+) 个(?:接口)?操作', 'tables': r'(\d+) 张表', 'requirements': r'(\d+) 条需求', 'tasks': r'(\d+) 个任务',
         'pages': r'共 (\d+) 个(?:界面|页面)', 'docs': r'(\d+) 份说明文档', 'decisions': r'(\d+) 条(?:已)?(?:锁定的)?决定', 'commands': r'(\d+) 个(?:斜杠)?命令',

@@ -141,6 +141,7 @@ HOST_GOES_ON = re.compile(f"{_LABEL}(?:{IDEOGRAPHIC_FULL_STOP}{_LABEL})*(?=[/?#]
 # What closes a Markdown link after its destination: spaces, a title in quotation marks if any, the parenthesis
 AFTER_TARGET = re.compile(r"""[ \t]*(?:(?:"[^"]*"|'[^']*')[ \t]*)?\)""")
 GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
+BREAKS = "".join(c for c in SPACE if c not in GAP)  # the ones that do (str.splitlines's: \r, U+2028 and the rest)
 SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
 TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
@@ -284,36 +285,43 @@ def links_in(input_text: str, limit: int | None = None) -> list[str]:
 
 
 def _after_link(text: str) -> str:
-    """The spaces, then the one line break, that set apart a link before this text."""
+    """The spaces, then the one line break (any of BREAKS; CR LF is one), that set apart a link before this text."""
     text = text.lstrip(GAP)
-    return text[2:] if text.startswith("\r\n") else text[1:] if text.startswith("\n") else text
+    return text[2:] if text.startswith("\r\n") else text[1:] if text[:1] and text[0] in BREAKS else text
 
 
 def _before_link(text: str) -> str:
     """The spaces, then the one line break, that set apart a link after this text (from the end, in one pass: R3-07)."""
     text = text.rstrip(GAP)
-    return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+    return text[:-2] if text.endswith("\r\n") else text[:-1] if text[-1:] and text[-1] in BREAKS else text
 
 
 def note_of(input_text: str) -> str:
     """The text without its links, everything else kept as written (indentation, line breaks, marks): what a link
-    item keeps as its note (docs/02 section 2.2, "the rest as it is"). Only what set a link apart at either end of
-    the text goes with it: the spaces and one line break after a link that starts the text, before one that ends it."""
-    spans = link_spans(input_text)
+    item keeps as its note (docs/02 section 2.2, "the rest as it is"; ADR-044 takes its #tags out too, app.intent)."""
+    return without(input_text, link_spans(input_text))
+
+
+def without(text: str, spans: list[tuple[int, int]]) -> str:
+    """The text without `spans` (in order, none overlapping), everything else kept as written. Only what set them apart
+    at either end of the text goes with them (ADR-044 point 1): the spaces and one line break after the run of them
+    that starts the text (nothing but spaces between them, SPACE), before the run that ends it."""
     if not spans:
-        return input_text
+        return text
     kept, at = [], 0
     for start, end in spans:
-        kept.append(input_text[at:start])
+        kept.append(text[at:start])
         at = end
-    kept.append(input_text[at:])
-    if not kept[0].strip():
-        kept[0] = ""
-        kept[1] = _after_link(kept[1])
-    if not kept[-1].strip():
-        kept[-1] = ""
-        kept[-2] = _before_link(kept[-2])
-    return "".join(kept)
+    kept.append(text[at:])
+    written = [i for i, part in enumerate(kept) if part.strip(SPACE)]  # the command bar's spaces, U+FEFF too
+    if not written:
+        return ""
+    first, last = written[0], written[-1]
+    if first > 0:  # a run starts the text
+        kept[first] = _after_link(kept[first])
+    if last < len(kept) - 1:  # a run ends it
+        kept[last] = _before_link(kept[last])
+    return "".join(kept[first : last + 1])
 
 
 # What a path, query or fragment holds as it is (RFC 3986 pchar, "/" and "?", and escapes): the rest is

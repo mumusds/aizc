@@ -95,7 +95,9 @@
     "contracts": [
       "contracts/openapi.yaml"
     ],
-    "vectors": [],
+    "vectors": [
+      "contracts/vectors/intent_split.json"
+    ],
     "design": [],
     "journeys": [
       "J02"
