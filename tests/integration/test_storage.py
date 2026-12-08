@@ -1,6 +1,7 @@
 """Object storage (ADR-048): content-addressed files per workspace, rows in the caller's transaction, checked reads.
 Runs as the runtime role, so row-level security applies as in production."""
 
+import errno
 import hashlib
 import os
 import stat
@@ -228,6 +229,23 @@ def test_a_failed_put_leaves_nothing_in_a_transaction_that_goes_on(
         assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
 
 
+def test_a_failed_put_leaves_no_savepoint_that_shadows_the_caller_s_own(
+    live_config: AppConfig, config: AppConfig, session: Session, make_account: Callable[..., Account], tmp_path: Path
+) -> None:
+    account = make_account()
+    missing = live_config.model_copy(update={"object_store_path": tmp_path / "not-made"})
+    with session(account) as conn:
+        conn.execute(text("SAVEPOINT storage_put"))  # the caller's, by the same name
+        storage.put(conn, config, account.workspace_id, b"to be undone by the caller", "text/plain")
+        with pytest.raises(storage.StorageUnavailable):
+            storage.put(conn, missing, account.workspace_id, b"x", "text/plain")
+        conn.execute(text("ROLLBACK TO SAVEPOINT storage_put"))  # reaches the caller's savepoint, not one left over
+        conn.execute(text("RELEASE SAVEPOINT storage_put"))
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
+    with session(account) as conn:
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
+
+
 def test_a_file_in_place_is_kept_only_if_it_is_the_workspace_s_own_0600_regular_file(
     config: AppConfig, session: Session, make_account: Callable[..., Account]
 ) -> None:
@@ -260,6 +278,72 @@ def test_a_file_in_place_is_kept_only_if_it_is_the_workspace_s_own_0600_regular_
     finally:
         os.umask(umask)
     assert stat.S_IMODE(mine.stat().st_mode) == 0o600
+
+
+def test_modes_that_keep_even_the_owner_out_are_repaired(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    data = b"bytes behind narrow modes"
+    umask = os.umask(0o777)  # the first directories and the file are made with no permission at all
+    try:
+        with session(account) as conn:
+            stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    finally:
+        os.umask(umask)
+    assert config.object_store_path is not None
+    file = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    directories = (file.parent, file.parent.parent)
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (file, *directories)] == [0o600, 0o700, 0o700]
+    file.chmod(0o200)
+    for directory in directories:
+        directory.chmod(0o300)
+    with pytest.raises(PermissionError):  # control: the modes do keep this process, the owner, out
+        os.listdir(file.parent.parent)
+    with session(account) as conn:
+        assert storage.put(conn, config, account.workspace_id, data, "text/plain") == stored
+    assert [stat.S_IMODE(path.stat().st_mode) for path in (file, *directories)] == [0o600, 0o700, 0o700]
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
+
+
+def test_a_directory_at_a_key_is_corrupt_for_read_and_unavailable_for_put_and_leaks_no_descriptor(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    data = b"a directory took my place"
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert config.object_store_path is not None
+    path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    path.unlink()
+    path.mkdir(mode=0o700)
+    (path / "inside").write_bytes(b"left alone")
+    with session(account) as conn:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(20):
+            with pytest.raises(storage.Corrupt):
+                storage.read(conn, config, account.workspace_id, stored.id)
+            with pytest.raises(storage.StorageUnavailable):
+                storage.put(conn, config, account.workspace_id, data, "text/plain")
+        assert len(os.listdir("/proc/self/fd")) - before < 20
+    assert (path / "inside").read_bytes() == b"left alone"
+    assert [p.name for p in path.parent.iterdir()] == [stored.sha256]  # no temporary file left behind
+
+
+def test_a_row_whose_size_is_not_its_file_s_is_corrupt_without_reading_the_file(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, b"small", "text/plain")
+    for size in (2**63 - 1, 6, 4):  # the largest bigint once made the read itself fail
+        with session(account) as conn:
+            conn.execute(
+                text("UPDATE artifacts SET size_bytes = :size WHERE id = :id"), {"size": size, "id": stored.id}
+            )
+        with session(account) as conn, pytest.raises(storage.Corrupt):
+            storage.read(conn, config, account.workspace_id, stored.id)
 
 
 @pytest.mark.parametrize("data", [b"not a pipe", b""])  # empty: a FIFO's size, 0, matches it
@@ -316,6 +400,40 @@ def test_a_deleted_artifact_saved_again_is_available_and_a_quarantined_one_is_re
     assert not (config.object_store_path / storage.object_key(account.workspace_id, bad.sha256)).exists()
     with session(account) as conn, pytest.raises(storage.NotAvailable):
         storage.read(conn, config, account.workspace_id, bad.id)
+
+
+def test_content_quarantined_under_any_key_is_refused_and_a_row_that_contradicts_its_content_is_corrupt(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """Rows restored with a key written another way still carry their quarantine: the content is refused, not stored
+    again under the key it should have had."""
+    account = make_account()
+    data = b"quarantined, restored under an odd key"
+    with session(account) as conn:
+        bad = storage.put(conn, config, account.workspace_id, data, "text/plain")
+        conn.execute(
+            text("UPDATE artifacts SET state = 'quarantined', object_key = 'restored/elsewhere' WHERE id = :id"),
+            {"id": bad.id},
+        )
+    assert config.object_store_path is not None
+    file = config.object_store_path / storage.object_key(account.workspace_id, bad.sha256)
+    file.unlink()
+    with session(account) as conn, pytest.raises(storage.Quarantined):
+        storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert not file.exists()
+    with session(account) as conn:
+        assert conn.execute(text("SELECT id FROM artifacts")).scalars().all() == [bad.id]
+    with session(account) as conn:  # control: other content is stored
+        good = storage.put(conn, config, account.workspace_id, b"other content", "text/plain")
+    for change in ("sha256 = repeat('0', 64)", "size_bytes = size_bytes + 1"):
+        with session(account) as conn:
+            conn.execute(text("SAVEPOINT changed"))
+            conn.execute(text(f"UPDATE artifacts SET {change} WHERE id = :id"), {"id": good.id})  # noqa: S608
+            with pytest.raises(storage.Corrupt):
+                storage.put(conn, config, account.workspace_id, b"other content", "text/plain")
+            conn.execute(text("ROLLBACK TO SAVEPOINT changed"))
+    with session(account) as conn:  # control: unchanged, the row takes the put
+        assert storage.put(conn, config, account.workspace_id, b"other content", "text/plain") == good
 
 
 def test_without_a_store_nothing_is_written(
@@ -377,10 +495,43 @@ def test_a_first_put_flushes_the_file_and_every_directory_entry_that_leads_to_it
     file = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
     leading = [file, file.parent, file.parent.parent, config.object_store_path]
     assert {path.stat().st_ino for path in leading} <= set(flushed)
-    flushed.clear()  # a put that finds the file in place flushes the entries again, in case a crash came between
-    with session(account) as conn:
+    flushed.clear()  # a put that finds the file in place flushes it and the entries again: a crash may have come
+    with session(account) as conn:  # between, or the file came another way and is only in the page cache
         storage.put(conn, config, account.workspace_id, b"durable", "text/plain")
-    assert {path.stat().st_ino for path in leading[1:]} <= set(flushed)
+    inodes = [path.stat().st_ino for path in leading]
+    assert [inode for inode in flushed if inode in inodes] == inodes
+
+
+def test_a_file_found_in_place_that_cannot_be_flushed_stores_nothing(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file restored or copied into place with the right bytes is not trusted to be on disk until flushed."""
+    account = make_account()
+    data = b"restored into place"
+    digest = hashlib.sha256(data).hexdigest()
+    assert config.object_store_path is not None
+    file = config.object_store_path / storage.object_key(account.workspace_id, digest)
+    file.parent.mkdir(mode=0o700, parents=True)
+    file.parent.parent.chmod(0o700)
+    file.write_bytes(data)
+    file.chmod(0o600)
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if os.fstat(fd).st_ino == file.stat().st_ino:
+            raise OSError(errno.EIO, "flush failed")
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with session(account) as conn, pytest.raises(storage.StorageUnavailable):
+        storage.put(conn, config, account.workspace_id, data, "text/plain")
+    with session(account) as conn:
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
+    monkeypatch.setattr(os, "fsync", real)  # control: once the flush works, the file in place is the artifact
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
 
 
 def test_read_keeps_to_the_workspace_it_is_given_even_where_row_level_security_does_not_apply(

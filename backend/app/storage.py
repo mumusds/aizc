@@ -5,18 +5,20 @@
   one workspace's content never touches another's, and no workspace can learn what another holds.
 - Below the root, which is the deployment's, every directory and file is opened relative to its parent's descriptor
   without following links, so a link planted in place of a workspace's or a shard's directory leads nowhere: the
-  store is then unavailable for that workspace, and nothing outside it is read, changed or created.
+  store is then unavailable for that workspace, and nothing outside it is read, changed or created. A directory with
+  any other mode, wider or narrower, is made 0700 by the next `put` (as its owner, without reading it first).
 - `put` works in the caller's transaction, inside a savepoint of its own: when it fails, nothing it did stays in
   the transaction, even if the caller goes on and commits. It takes the row first (inserted, or the existing one
-  locked), then the file: a temporary file in the shard's directory, 0600, flushed to disk, renamed into place, and
-  the shard's, the workspace's and the root's directories flushed, so the file and the entries that lead to it
-  survive a crash once `put` returns. A collector that removes the file of a deleted row under the same row lock
-  cannot remove it from under a `put` that brings the row back.
+  locked), then the file: a temporary file in the shard's directory, 0600, flushed to disk, renamed into place (or
+  the file already in place, flushed again), and the shard's, the workspace's and the root's directories flushed, so
+  the file and the entries that lead to it survive a crash once `put` returns. A collector that removes the file of
+  a deleted row under the same row lock cannot remove it from under a `put` that brings the row back.
 - A file already in place is kept only if it is a regular file, 0600, with no other link, holding exactly the bytes;
-  anything else there (changed bytes, wider permissions, a hard link shared with another workspace, a link, a FIFO)
-  is replaced, never followed or waited on. Directories are made 0700 again if they are not.
+  any other file there (changed bytes, another mode, a hard link shared with another workspace, a link, a FIFO) is
+  replaced, never followed or waited on. A directory there is not: the store is unavailable for that content.
 - The same content saved again in a workspace is the same row, made available again if it was deleted or staged; its
-  media type and file name stay the first ones. Quarantined content is refused.
+  media type and file name stay the first ones. Content is refused when any row of the workspace with its hash is
+  quarantined, whatever that row's key; a row at the content's key whose hash or size is not the content's is corrupt.
 - A transaction that rolls back after `put` leaves a file without a row; removing such files is the collector's
   (ADR-048 point 5).
 - `read` checks the row (row-level security keeps it to the workspace set on the connection, and its key must be
@@ -39,9 +41,11 @@ from sqlalchemy import CursorResult, Executable, text
 from app.config import AppConfig
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+HANDLE = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC  # needs no permission on the directory itself
 # O_NONBLOCK: a FIFO in a file's place opens at once instead of waiting for a writer; a regular file ignores it
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 MISSING = frozenset({errno.ENOENT, errno.ELOOP, errno.ENOTDIR})  # nothing there, or a link where a name should be
+CHUNK = 1024 * 1024
 
 
 class Executes(Protocol):
@@ -63,7 +67,8 @@ class NotAvailable(Exception):
 
 
 class Corrupt(Exception):
-    """What the store holds for the artifact is not its bytes: changed, missing, or not a regular file."""
+    """What the store holds for the artifact is not its bytes (changed, missing, not a regular file), or its row
+    contradicts itself (a key its workspace and hash do not give, a hash or size that is not the content's)."""
 
 
 @dataclass(frozen=True)
@@ -93,35 +98,58 @@ def _directories(config: AppConfig, workspace_id: UUID, sha256: str, *, create: 
         opened.callback(os.close, root)
         chain = [root]
         for name in (str(workspace_id), sha256[:2]):
-            if create:
-                with contextlib.suppress(FileExistsError):  # made before, by this put's predecessors
-                    os.mkdir(name, 0o700, dir_fd=chain[-1])
-            directory = os.open(name, DIRECTORY, dir_fd=chain[-1])
+            directory = _subdirectory(chain[-1], name, create=create)
             opened.callback(os.close, directory)
-            if create and stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:  # mkdir's mode passes the umask
-                os.fchmod(directory, 0o700)
             chain.append(directory)
         yield tuple(chain)
 
 
+def _subdirectory(parent: int, name: str, *, create: bool) -> int:
+    """The directory `name` in `parent`, opened for reading, never through a link. With `create` it is made if
+    missing and made 0700 if it is not: mkdir's mode passes the umask, and a mode without read or search permission
+    would keep even its owner out. The mode is changed through a handle that needs no permission on the directory,
+    and the directory then opened through that same handle, so what is opened is what was checked."""
+    if create:
+        with contextlib.suppress(FileExistsError):  # made before, by this put's predecessors
+            os.mkdir(name, 0o700, dir_fd=parent)
+    handle = os.open(name, HANDLE, dir_fd=parent)
+    try:
+        if create and stat.S_IMODE(os.fstat(handle).st_mode) != 0o700:
+            os.chmod(f"/proc/self/fd/{handle}", 0o700)  # fchmod takes no O_PATH descriptor; this is the same inode
+        return os.open(".", DIRECTORY, dir_fd=handle)
+    finally:
+        os.close(handle)
+
+
+def _contents(fd: int, size: int) -> bytes:
+    """At most size + 1 bytes of the open file, read in bounded pieces."""
+    pieces: list[bytes] = []
+    left = size + 1
+    while left > 0 and (piece := os.read(fd, min(CHUNK, left))):
+        pieces.append(piece)
+        left -= len(piece)
+    return b"".join(pieces)
+
+
 def _holds(shard: int, name: str, sha256: str, size: int) -> bool:
-    """Whether the file `name` is a regular file, 0600, with no other link, holding exactly these bytes."""
+    """Whether the file `name` is a regular file, 0600, with no other link, holding exactly these bytes. When it is,
+    it is flushed: bytes that came another way (a restore, a copy) may be only in the page cache."""
     try:
         fd = os.open(name, FILE, dir_fd=shard)
     except OSError as error:
-        if error.errno in MISSING:
+        if error.errno in MISSING or error.errno == errno.EACCES:  # a file not even its owner may read is replaced
             return False
         raise
-    with os.fdopen(fd, "rb") as file:
+    try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
             return False
-        if info.st_size != size:
+        if info.st_size != size or hashlib.sha256(_contents(fd, size)).hexdigest() != sha256:
             return False
-        digest = hashlib.sha256()
-        while chunk := file.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest() == sha256
+        os.fsync(fd)
+        return True
+    finally:
+        os.close(fd)
 
 
 def _write(shard: int, name: str, data: bytes) -> None:
@@ -150,14 +178,15 @@ def put(
     original_filename: str | None = None,
 ) -> Stored:
     """Stores the bytes for the workspace and returns their artifact, available. Raises Quarantined when the same
-    content is quarantined there, StorageUnavailable when the store cannot be written; either way the transaction
-    holds nothing of this call."""
+    content is quarantined there, Corrupt when the row at its key contradicts it, StorageUnavailable when the store
+    cannot be written; in each case the transaction holds nothing of this call, not even its savepoint."""
     sha256 = hashlib.sha256(data).hexdigest()
     conn.execute(text("SAVEPOINT storage_put"))
     try:
         stored = _put(conn, config, workspace_id, data, sha256, media_type, original_filename)
     except BaseException:
-        conn.execute(text("ROLLBACK TO SAVEPOINT storage_put"))
+        conn.execute(text("ROLLBACK TO SAVEPOINT storage_put"))  # which keeps the savepoint: a caller's of the same
+        conn.execute(text("RELEASE SAVEPOINT storage_put"))  # name, made earlier, would be shadowed by it
         raise
     conn.execute(text("RELEASE SAVEPOINT storage_put"))
     return stored
@@ -172,24 +201,29 @@ def _put(
     media_type: str,
     original_filename: str | None,
 ) -> Stored:
+    key = object_key(workspace_id, sha256)
     conn.execute(
         text(
             """INSERT INTO artifacts(workspace_id, object_key, media_type, sha256, size_bytes, state, original_filename)
                VALUES (:ws, :key, :media_type, :sha256, :size, 'available', :name)
                ON CONFLICT (workspace_id, object_key) DO NOTHING"""
         ),
-        {"ws": workspace_id, "key": object_key(workspace_id, sha256), "media_type": media_type, "sha256": sha256,
-         "size": len(data), "name": original_filename},
+        {"ws": workspace_id, "key": key, "media_type": media_type, "sha256": sha256, "size": len(data),
+         "name": original_filename},
     )  # fmt: skip
-    row = conn.execute(
+    rows = conn.execute(  # the row at the key, and any other of the same content (a key written another way)
         text(
-            """SELECT id, state, media_type FROM artifacts WHERE workspace_id = :ws AND object_key = :key
-               FOR UPDATE"""
+            """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
+               WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
         ),
-        {"ws": workspace_id, "key": object_key(workspace_id, sha256)},
-    ).one()
-    if row.state == "quarantined":
-        raise Quarantined(str(row.id))
+        {"ws": workspace_id, "key": key, "sha256": sha256},
+    ).all()
+    for other in rows:
+        if other.state == "quarantined" and other.sha256 == sha256:
+            raise Quarantined(str(other.id))
+    row = next(found for found in rows if found.object_key == key)
+    if row.sha256 != sha256 or row.size_bytes != len(data):
+        raise Corrupt(str(row.id))
     try:
         with _directories(config, workspace_id, sha256, create=True) as (root, workspace, shard):
             if not _holds(shard, sha256, sha256, len(data)):
@@ -224,9 +258,12 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
     try:
         with _directories(config, workspace_id, row.sha256, create=False) as (*_, shard):
             fd = os.open(row.sha256, FILE, dir_fd=shard)
-            with os.fdopen(fd, "rb") as file:
-                regular = stat.S_ISREG(os.fstat(fd).st_mode)
-                data = file.read(row.size_bytes + 1) if regular else b""
+            try:
+                info = os.fstat(fd)  # a directory or a FIFO, or a size the row does not give, is not read at all
+                regular = stat.S_ISREG(info.st_mode) and info.st_size == row.size_bytes
+                data = _contents(fd, row.size_bytes) if regular else b""
+            finally:
+                os.close(fd)
     except OSError as error:
         if error.errno in MISSING:
             raise Corrupt(str(artifact_id)) from None
