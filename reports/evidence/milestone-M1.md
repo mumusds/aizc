@@ -10,7 +10,7 @@
 | 任务 | 内容 | PR | 证据 |
 |---|---|---|---|
 | T019 持久任务与崩溃恢复 | 任务表的五种状态迁移带租约令牌，`SKIP LOCKED` 领取；worker 循环、心跳、单步时限、看门狗、停止信号，kill -9 以后恢复 | #29、#30 | `reports/evidence/T019/` |
-| T020 幂等与错误合同 | 错误码表、`If-Match` 不符返回 412、统一的 Error 结构；幂等层按操作比对键与载荷哈希，同体重放、异体 409 | #31、#32 | `reports/evidence/T020/` |
+| T020 幂等与错误合同 | 错误码表、通用的前置条件层（`If-Match` 不符返回 412，用测试专用的路由验收）、统一的 Error 结构；幂等层按操作比对键与载荷哈希，同体重放、异体 409 | #31、#32 | `reports/evidence/T020/` |
 | T054 中英文界面与国际化目录 | 个人偏好接口；react-intl 接两份目录，切换语言不刷新页面；lint 规则拒绝硬编码文案 | #33、#34 | `reports/evidence/T054/` |
 | T061 设计令牌与基础组件 | 引入 `design/tokens.css`、令牌与 AA 对比度检查、基础组件；G4 的入口与截图比对；登录页、会话与“偏好 → 账号” | #35–#39、跟进 #96 | `reports/evidence/T061/` |
 | T038 斜杠命令注册表与别名 | `listCommands` 与共享的 `command-core`（注册表由合同生成）；命令菜单（键盘、组词、Esc、触屏、强制颜色） | #40–#42 | `reports/evidence/T038/` |
@@ -49,38 +49,41 @@
 
 在仓库根目录、受测提交上，开两个终端。
 
-终端 1，接口与 worker：
+终端 1，接口与 worker。每一步用 `&&` 串起来，前一步失败（比如等数据库超时）后面就不执行：
 
 ```bash
 docker start tv-pg17   # 数据库容器，已在运行就跳过
-timeout 60 sh -c 'until docker exec tv-pg17 pg_isready -U postgres -q; do sleep 1; done'   # 等数据库能连
-D=$(mktemp -d); echo "$D"   # 只有自己能读的目录，测试账号的密码写在这里；记下路径，终端 2 要用
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
-  -addext subjectAltName=IP:127.0.0.1 -keyout "$D/key.pem" -out "$D/cert.pem"
-# 新建一个数据库与一批测试账号；Ctrl-C 停下时删掉数据库与账号文件。
 # 连接串是本机开发容器的默认值，START_HERE.md 第 22–23 行与 CI 用的是同一个，不是生产凭据。
-TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres \
-TV_E2E_ACCOUNTS="$D/accounts.json" uv run --frozen python tests/e2e/backend.py 8080 https://127.0.0.1:4173
-# 用完、终端 2 也停下以后，Ctrl-C 停下上面这条，再在这个终端清理：只删本次生成的两个文件；
-# 目录里还有别的文件时 rmdir 会报错，留下现场
-rm -f "${D:?}/key.pem" "${D:?}/cert.pem" && rmdir "${D:?}"
+# backend.py 新建一个数据库与一批测试账号；Ctrl-C 停下时删掉数据库与账号文件。
+# D 是只有自己能读的目录，测试账号的密码写在这里；记下打印出的路径，终端 2 要用。
+timeout 60 sh -c 'until docker exec tv-pg17 pg_isready -U postgres -q; do sleep 1; done' \
+  && D=$(mktemp -d) && echo "$D" \
+  && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
+       -addext subjectAltName=IP:127.0.0.1 -keyout "$D/key.pem" -out "$D/cert.pem" \
+  && TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres \
+     TV_E2E_ACCOUNTS="$D/accounts.json" uv run --frozen python tests/e2e/backend.py 8080 https://127.0.0.1:4173
 ```
 
-终端 2：
+终端 2，网页（HTTPS，自签证书，`/api` 固定转给终端 1 的接口）。同样串起来：等接口超时、读不到账号或构建失败，就不会起网页，这时看终端 1 的输出：
 
 ```bash
 D=<终端 1 打印的路径>
-timeout 120 sh -c "until curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:8080/health/live; do sleep 1; done"   # 等接口应答
-python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chromium:ingest"]["username"])' "$D/accounts.json"
-# 网页（HTTPS，自签证书），/api 固定转给终端 1 的接口
-npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:8080 \
-  TV_TLS_CERT="$D/cert.pem" TV_TLS_KEY="$D/key.pem" \
-  npm run preview --workspace frontend/apps/web -- --host 127.0.0.1 --port 4173 --strictPort
+timeout 120 sh -c "until curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:8080/health/live; do sleep 1; done" \
+  && python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chromium:ingest"]["username"])' "$D/accounts.json" \
+  && npm run build --workspace frontend/apps/web \
+  && TV_API_ORIGIN=http://127.0.0.1:8080 TV_TLS_CERT="$D/cert.pem" TV_TLS_KEY="$D/key.pem" \
+     npm run preview --workspace frontend/apps/web -- --host 127.0.0.1 --port 4173 --strictPort
+```
+
+用完先在终端 2 按 Ctrl-C，再在终端 1 按 Ctrl-C，然后在终端 1（`D` 是 mktemp 给的）清理。只删本次生成的两个文件；目录里还有别的文件时 `rmdir` 会报错，留下现场：
+
+```bash
+rm -f "${D:?}/key.pem" "${D:?}/cert.pem" && rmdir "${D:?}"
 ```
 
 密码在 `$D/accounts.json` 里同一账号的 `password` 字段。它只对这个临时数据库有效，终端 1 停下就作废；不要把它放进截图、日志或聊天（docs/18 第 6 节）。
 
-然后用浏览器打开 `https://127.0.0.1:4173`，接受自签证书的提示，登录。用完先在终端 2 按 Ctrl-C，再按终端 1 的注释停下并清理。端口 8080、4173 与 G4 的端到端测试相同，两者不要同时跑。
+然后用浏览器打开 `https://127.0.0.1:4173`，接受自签证书的提示，登录。端口 8080、4173 与 G4 的端到端测试相同，两者不要同时跑。
 
 可以试的：
 - 在首页命令栏输入 `#ai 编程笔记 https://github.com/python/cpython`，回车：回执显示这条链接与标签 `ai`。
@@ -88,7 +91,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 - 在设置里切换中英文，页面不刷新。
 - `chromium:models` 账号已经配好替身模型，可以看模型设置页、测试替身条目；替身不发出真实请求，不产生费用。不要在这里添加真实服务商的地址与密钥。
 
-**照做过一遍的记录。** 2026-12-08 13:52Z 在 `c8caaa4`（本报告分支上的提交，代码与受测提交相同）上，用脚本把上面两个终端的步骤原样跑了一遍，浏览器那一步改用 curl 经网页的代理调用：
+**照做过一遍的记录。** 2026-12-08 13:52Z 在 `c8caaa4`（本报告分支上的提交，代码与受测提交相同）上，用脚本按上面两个终端的步骤跑了一遍（命令相同，没有用 `&&` 串接，而是每一步单独记退出码），浏览器那一步改用 curl 经网页的代理调用：
 - 等数据库、等接口的两步退出码都是 0，网页构建退出码 0、2 秒内应答；
 - `chromium:ingest` 登录返回 200，存入上面那段文字返回 202，回执是 `completed`，这一项 `succeeded`、标题是这条链接、标签 `["ai"]`；
 - 两个进程组各收一次 SIGINT（等同 Ctrl-C）：网页退出码 130，接口退出码 0；账号文件已删除，`tvtest` 开头的数据库前后都是 12 个（本次新建的已删）；终端 1 的清理命令退出码 0。
@@ -99,7 +102,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 
 完整的清单在各任务 README 的“已知边界”一节，这里只列会影响试用或后续工作的。
 
-- **回执存在页面的内存里。** 站内去别的页再回到首页、同一账号重新登录同一工作区，回执还在，还能继续处理失败项；整页刷新或关闭标签页就没了，存下的内容能在搜索里找到（T001、T035）。离开首页，命令栏里的草稿与附件不保留。
+- **回执存在页面的内存里。** 站内去别的页再回到首页、同一账号重新登录同一工作区，回执还在。失败回执上的“重试”只在发出那次存入的会话里、第一次提交后 24 小时内、任务还有次数时出现；重新登录以后、过了 24 小时或次数用完，只剩“放回命令栏”，改过再按回车是一次新的存入：部分成功的清单整份再存，T011 认得出的链接合并到已有资源（来源多一条），认不出的会多一份资源，所以要先删去已经建成的链接（ADR-040）。整页刷新或关闭标签页以后，回执就没了，存下的内容能在搜索里找到（T001、T035）。离开首页，命令栏里的草稿与附件不保留。
 - **附件存不了。** 要等 T048（M4）的上传。带附件时回车不发送，命令栏会说明原因（T001）。
 - **只有部分模式的回车有动作。** 存入与搜索之外的模式（提问、提醒、导入等），回车什么也不做，文字留着（T037）。用上下键选中搜索结果以后，回车仍按文字提交。
 - **生成的文章只有标题与原件。** M1 没有正文版本，搜索只按标题与原始输入找到它（T015，正文版本归 T007、T033）。
@@ -108,7 +111,9 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
   - 凭据写在路径里的链接，只认 docs/33 列的那几家机器人回调地址。网盘分享链接等别的写法，链接本身认得出，但其中的凭据认不出，满足入队与模型路由条件时会随原文交给模型（ADR-044 写明的代价）。
   - 已有标签的列表不交给模型。
   - 57/57 的保存率是合成向量上的开发期结果，不是发布评测。
-- **模型与预算（T029）：** 不保证服务商的实际收费不超过确认的金额；发布前要核对生产拓扑里 remote 探测的出站路径。
+- **模型与预算（T029）：**
+  - 不保证服务商的实际收费不超过确认的金额；发布前要核对生产拓扑里 remote 探测的出站路径。
+  - 测试会话里没有拦截外网的全局开关。普通测试不外发，靠的是显式注册替身、用测试地址；以后的用例给 remote 条目写了真实地址又不注册替身，出口会照常连出去，这一点靠审核把住。
 - **模型路由（T053）：**
   - 连接器条目的任务只停在 `blocked`、`waiting_connector`（连接器归 T052）。
   - 嵌入与重排的出口只锁条目，不复核槽位。
@@ -145,7 +150,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 | 任务 | 事项 |
 |---|---|
 | T003（M2，下一个） | 批量存入时问备注属于哪一条（`scope`、`needs_confirmation` 在 M1 不改变什么） |
-| T009（M3） | 分析完成以后，在同一存入项的回执上显示模型生成的标签，并保留使用者的标签（R009，ADR-023）。M1 的回执只显示使用者的标签；T002 只把模型建议的标签存起来 |
+| T009（M3） | 分析完成以后，在同一存入项的回执上显示模型生成的标签，并保留使用者的标签（R009，ADR-023）。M1 的回执只显示使用者的标签；T002 只把模型建议的标签存起来。另有真实 `updateResource` 的 `If-Match` 冲突：旧版本的写入返回 412、资源不变（ADR-024；T020 只验收了通用层） |
 | T004 | 同一仓库的各种链接按 repository_id 合并；引入历史别名以后重核跨资源的取锁顺序 |
 | T006、T007 | 分阶段提交时保留 `ITEM_FAILED`；撤销回退；“只留链接”；取到网页标题以后回执换成标题 |
 | T007、T033 | 生成文章补建正文版本 |
@@ -186,13 +191,13 @@ M1 期间发现、需要人定的矛盾（都没有悄悄选一边，处理方�
 
   | 类别 | 条数 | 分母 |
   |---|---|---|
-  | 判为误报或不成立 | 6 | 61 份逐条写了核实结论的记录，按逐轮明细共 1037 条 |
+  | 判为误报或不成立 | 6 | 61 份每条高、中级意见都写了核实结论的记录，按逐轮明细共 1037 条 |
   | 部分成立 | 7 | 同上 |
   | 没写“误报”字样、但写了不改与理由 | 2 | 同上 |
   | 成立，按已知边界不改 | 至少 6 | 同上 |
-  | 没有逐条核实结论 | 474 | 另外 12 份记录（再有 3 份记录没有高、中级意见；61 + 12 + 3 = 76，1037 + 474 = 1511） |
+  | 没有逐条拆开统计 | 474 | 另外 12 份记录：不是每条都有核实栏，有的按轮写“全部成立”（如 `reports/evidence/T029/review-adr042.md`）。再有 3 份记录没有高、中级意见；61 + 12 + 3 = 76，1037 + 474 = 1511 |
 
-  按全部 1511 条算，判为误报或不成立的是 0.40%；把部分成立与不改并写理由的也算上，是 15 条，0.99%。474 条没有逐条结论，它们里面的误报数不知道。
+  按全部 1511 条算，判为误报或不成立的是 0.40%；把部分成立与不改并写理由的也算上，是 15 条，0.99%。另外 474 条没有逐条拆开，不在这两个数里。
 - **修复带进来的新问题。** 写明“修复引入”的至少 40 条，占全部 1511 条的 2.6%，是下界。只有一份记录逐轮记了这一项：T029 的 G5 入口（`reports/evidence/T029/review-g5.md`），36 条里 15 条。
 - **两次停审没有通过：**
   - T037 第 1 片：再审 2 还有 1 条高级问题，修了，没有再送审（`reports/evidence/T037/review.md`）。
@@ -215,4 +220,10 @@ M2：内容与阅读，软检查点。
 
 ## 批准方法
 
-人看过报告、在虚拟机里试用以后，在 `.ai/checkpoints.json` 的 M1 一项填 `approved_at`、`approved_by` 与 `approved_commit`，用自己的签名密钥提交（docs/40 第 7 节，ADR-021）。`approved_commit` 填受测提交 `428a2a41ee7a74b6c338d648bc9a7f01cd14d6da`：本报告的提交与它只差证据与任务状态，`scripts/checkpoint.py` 认这两者是同一份代码。
+**现在还批准不了。** 受测提交上 `.ai/approvers` 没有签名人行。没有签名人时，`scripts/approvals.py` 要求检查点的批准字段为空，填了会判为违规（docs/40 第 7 节）。按 docs/40 第 7 节的顺序：
+
+1. **先配置签名人（第一次）。** 在你自己的机器上（不是开发虚拟机）生成签名密钥，把公钥行写进 `.ai/approvers`，用这把密钥签名提交，直接推到 main。只认 main 第一父链上你签的提交，经 PR 网页合并的不算（ADR-026）。main 设了“必须走 PR”的规则集、人与代理共用一个账号时，推送前临时停用规则集，推完再打开。
+2. **本报告的 PR 可以照常合并。** 它不改授权内容，只改 `reports/evidence/`、`.ai/state.json` 与 `MANIFEST.json`。
+3. **再签 M1 的批准。** 让本地 main 与 origin/main 一致，在 `.ai/checkpoints.json` 的 M1 一项填 `approved_at`、`approved_by` 与 `approved_commit`，签名提交，直接推到 main。
+
+`approved_commit` 填受测提交 `428a2a41ee7a74b6c338d648bc9a7f01cd14d6da`：本报告的提交与它只差证据与任务状态，`scripts/checkpoint.py` 认这两者是同一份代码。
