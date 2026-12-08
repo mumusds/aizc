@@ -327,6 +327,7 @@ RECORD = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, promp
         ([("running", "{}")], 1),  # in flight: recorded under its attempt's lease, its reply may land yet
         ([("reserved", "{}")], 1),
         ([("failed", '{"error": "timed_out"}'), ("unknown", '{"error": "interrupted"}')], 2),  # no reply read
+        ([("succeeded", '{"output_valid": true}')], 2),  # taken: its job would have ended (a control)
     ],
 )
 def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
