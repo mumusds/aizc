@@ -296,6 +296,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | No
 
 
 def handler(config: AppConfig, engine: Engine | None = None, *, fake: Fake | None = None) -> worker.Handler:
-    """The worker's handler of intent jobs; its own engine, as the worker's, unless given. `fake`: a test's only."""
+    """The worker's handler of intent jobs; its own engine, as the worker's, unless given. `fake`: a test's only. It
+    keeps its outcome: a passing reply whose tags' write-back raised is written back once more, not dropped while its
+    run counts as spent (R5-02)."""
     calls = engine if engine is not None else worker.worker_engine(config.database_url, jobs.LEASE)
-    return worker.Handler(lambda job, lost: run(calls, config, job, fake=fake))
+    return worker.Handler(lambda job, lost: run(calls, config, job, fake=fake), keeps_outcome=True)

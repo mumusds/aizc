@@ -18,6 +18,7 @@ import pytest
 import test_egress
 from conftest import ROOT, LiveDatabase
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 from test_ai_settings_api import add_connector
 from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
@@ -135,7 +136,7 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
                 {"role": "system", "content": f"{prompt}\n\n{schema}"},
                 {"role": "user", "content": given},
             ],
-            "max_tokens": len(given.encode("utf-8")) + suggest.OUTPUT_ROOM,
+            "max_tokens": len(given.encode("utf-8")) + 4096,  # its UTF-8 bytes, and the room the job gives, written out
             "response_format": {"type": "json_object"},
         }
     ]
@@ -531,6 +532,40 @@ def test_a_confidence_is_stored_as_the_model_wrote_it(saver: Saver, fake: Record
     ) == [("编程", "0.123456789012345678901234567890")]
 
 
+def test_a_passing_reply_whose_write_back_raised_once_is_written_back_again(
+    saver: Saver,
+    fake: Recording,
+    work: Callable[[], None],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The handler keeps its outcome (worker.Handler.keeps_outcome, R5-02): a reply taken after one off the contract,
+    whose tags' transaction raised once (a database error gone the next moment), is written back once more, with its
+    run's output_valid; it is not dropped, asked for again or counted as spent."""
+    fake.answers = [reply(user_note="改写过的备注"), reply()]
+    stored, tries = suggest._store, []
+
+    def once(*args: Any, **kwargs: Any) -> None:
+        tries.append(1)
+        if len(tries) == 1:
+            raise OperationalError("INSERT INTO resource_tags", {}, Exception("the connection was reset"))
+        stored(*args, **kwargs)
+
+    monkeypatch.setattr(suggest, "_store", once)
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert len(tries) == 2 and len(fake.bodies) == 2
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    assert saver.rows(
+        "SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
+        saver.account.workspace_id,
+    ) == [(False,), (True,)]
+    assert warned(caplog) == []
+
+
 TWO = ACCEPTANCE + " https://github.com/yyy/yyy"  # a save that makes two resources
 
 
@@ -680,6 +715,9 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 https://example.org:70000/doc", False),  # no host a browser reaches (R4-01)
         ("看看 https://example.123/doc", False),
         ("看看 https://example.org:8443/doc", True),  # their control
+        ("看看 https://[fe80::1%25eth0]/doc", False),  # in brackets, no IPv6 address a browser takes (R5-01)
+        ("看看 https://[v1.example]/doc", False),
+        ("看看 https://[2001:db8::1]/doc", True),  # their control
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
@@ -731,10 +769,13 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         ("https://example.123/doc", True),  # ends in a number, and is no IPv4 address
         ("https://1.2.3.4.5/doc", True),
         ("https://08.1/doc", True),  # 08 is no octal number
+        ("https://[fe80::1%25eth0]/doc", True),  # in brackets: an IPv6 address with a zone (R5-01)
+        ("https://[v1.example]/doc", True),  # an IPvFuture
         ("https://xn--zz.example/doc", True),  # an xn-- label that is no punycode
         ("https:///e.org/x", False),  # their controls: a host as a browser reaches it, documentation paths
         ("https://example.org:8443/doc", False),
         ("https://0x7f.1/doc", False),  # an IPv4 address however written
+        ("https://[2001:db8::1]:8443/doc", False),  # an IPv6 address
         ("https://bücher.example/doc", False),
         ("https://discord.com/x/./y/../channels/1", False),
         ("https://discord.com/developers/docs/resources/webhook", False),

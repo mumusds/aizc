@@ -356,19 +356,23 @@ def _written_host(parts: SplitResult) -> str | None:
 
 def reached_host(link: str) -> str | None:
     """The host a browser reaches for an absolute link, as `openable` reads it and the URL standard's host parser takes
-    it; None when it has none it can reach (R4-01): no host, a port out of range or not a number, an IPv6 literal that
-    is none, a name `ascii_host` refuses (as the model egress does: a host in doubt reaches nowhere), or a host that
-    ends in a number and is no IPv4 address (example.123); an IPv4 address however written (0x7f.1) as its four
-    numbers."""
+    it; None when it has none it can reach (R4-01): no host, a port out of range or not a number, in brackets anything
+    but an IPv6 address without a zone (an IPvFuture, fe80::1%25eth0: R5-01), a name `ascii_host` refuses (as the
+    model egress does: a host in doubt reaches nowhere), or a host that ends in a number and is no IPv4 address
+    (example.123); an IPv4 address however written (0x7f.1) as its four numbers."""
     try:
         parts = urlsplit(link)
-        host, _ = _written_host(parts), parts.port  # urlsplit checks the port's range and an IPv6 literal
+        host, _ = _written_host(parts), parts.port  # urlsplit checks the port is a number in range
     except ValueError:
         return None
     if not host:
         return None
-    if ":" in host:
-        return host  # an IPv6 literal stays as it is
+    if parts.netloc.rpartition("@")[2].startswith("["):
+        try:
+            address = ipaddress.IPv6Address(host)
+        except ValueError:
+            return None
+        return None if address.scope_id is not None else address.compressed
     reached = ascii_host(host)
     if reached is None:
         return None

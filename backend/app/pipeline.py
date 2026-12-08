@@ -762,12 +762,14 @@ def _credentialed(link: str) -> bool:
     detect_secret sees no signal in it, yet whoever has it may read or post with it. A link that cannot be read is
     taken as one, and so is one without a host a browser reaches (R3-01). A webhook's path is read as written and as a
     browser resolves it."""
-    opened = links.openable(_browsed(link))
+    browsed = _browsed(link)
+    opened = links.openable(browsed)
     try:
         parts = urlsplit(opened)
     except ValueError:
         return True
-    host = (links.reached_host(opened) or "").rstrip(".")
+    # the host as written, before openable takes an IP literal's brackets off (R5-01); a git@ address has one opened
+    host = (links.reached_host(browsed if SCHEME.match(browsed) else opened) or "").rstrip(".")
     if not host or "@" in parts.netloc:
         return True
     names = {unquote(pair.split("=", 1)[0]) for part in (parts.query, parts.fragment) for pair in part.split("&")}
