@@ -34,10 +34,11 @@ A request about one save (`Request.ingestion_id`, the intent job's: ADR-044 poin
 request's text and type hints (`Saved`; not its command, which is for audit and statistics only), read in the same
 snapshot as the content, only while the resources the call names are every resource the save made or merged into, and
 the save has no item without one: its text may hold the link of an item routing never saw. Those two are checked on the
-save's items alone (`SAVE_NAMED`) before anything else of the save is read, and before a connector's entry has the call
-wait (it would wait for a request the save's text is not for); the text is read in the query that checks them again, so
-a save they do not hold for gives no row. A request they do not hold for, or about a save without a text (none, or an
-empty one), is not generated (`Skipped`, `save_changed`).
+save's items, with whether it has a text (none, or an empty one, is none), before the call is routed and anything
+else of the save is read (`SAVE_HOLDS`): a request they do not hold for is not generated (`Skipped`, `save_changed`)
+whatever its route, not waiting for a connector's entry (it would wait for a request the save's text is not for), nor
+taken for one no model may take. The text is read in the query that checks them again (`READ_SAVE`), so a save they do
+not hold for gives no row.
 
 Each body is made by a prompt function made for it (`Request.prompts`, T053 R4-01, R5-01): content read for the host
 never reaches a body made for a remote entry after routing again, and a body made again (at a new price, say) carries
@@ -72,23 +73,24 @@ READ_CONTENT = f"""
     SELECT r.id, r.type, r.title, r.user_note, v.canonical_ast
     FROM resources r LEFT JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
     WHERE r.workspace_id = :ws AND r.id = ANY(:ids) AND {policy.LIVE}"""  # noqa: S608
-# Whether the resources a request names (:ids) are every resource its save (:id) made or merged into, and none of the
-# save's items is without one: read of the items alone, before anything of the save's text is (R1-01, R1-02).
-SAVE_NAMED = """
-    EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = :ws AND g.id = :id)
-    AND NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
-                    AND (i.resource_id IS NULL OR i.resource_id <> ALL(:ids)))
-    AND NOT EXISTS (SELECT 1 FROM unnest(CAST(:ids AS uuid[])) AS n(id) WHERE NOT EXISTS (
-        SELECT 1 FROM ingestion_items i
-        WHERE i.workspace_id = :ws AND i.ingestion_id = :id AND i.resource_id = n.id))"""
-OF_SAVE = f"SELECT {SAVE_NAMED}"
-# The save's raw request's text and type hints, only while SAVE_NAMED holds and it has a text (not empty, R1-03): no row
-# otherwise, so nothing of a save the request does not cover is read.
+# The save a request names (:id), while the resources it names (:ids) are every resource the save made or merged into,
+# none of the save's items is without one, and the save has a text (not an empty one, R1-03): no row otherwise.
+OF_SAVE = """
+    FROM ingestions g
+    WHERE g.workspace_id = :ws AND g.id = :id AND g.raw_payload->>'input_text' <> ''
+      AND NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                      AND (i.resource_id IS NULL OR i.resource_id <> ALL(:ids)))
+      AND NOT EXISTS (SELECT 1 FROM unnest(CAST(:ids AS uuid[])) AS n(id) WHERE NOT EXISTS (
+          SELECT 1 FROM ingestion_items i
+          WHERE i.workspace_id = :ws AND i.ingestion_id = :id AND i.resource_id = n.id))"""
+# Whether OF_SAVE holds, read before the request is routed and anything of the save is (R1-01, R1-02, R2-01, R2-02).
+SAVE_HOLDS = f"SELECT EXISTS (SELECT 1 {OF_SAVE})"
+# The save's raw request's text and type hints, in the query that checks OF_SAVE again: nothing of a save the request
+# does not cover is read.
 READ_SAVE = f"""
     SELECT g.raw_payload->>'input_text' AS input_text, g.raw_payload #>> '{{hints,type_hint}}' AS type_hint,
            g.raw_payload #>> '{{hints,subtype}}' AS subtype
-    FROM ingestions g
-    WHERE g.workspace_id = :ws AND g.id = :id AND g.raw_payload->>'input_text' <> '' AND {SAVE_NAMED}"""  # noqa: S608
+    {OF_SAVE}"""
 
 
 @dataclass(frozen=True)
@@ -148,8 +150,9 @@ def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tupl
 
 
 def _of_save(conn: Connection, workspace_id: UUID, ingestion: UUID, ids: Sequence[UUID]) -> bool:
-    """Whether the resources named are every one the save made or merged into, and none of its items is without one."""
-    return bool(conn.execute(text(OF_SAVE), {"ws": workspace_id, "id": ingestion, "ids": list(ids)}).scalar_one())
+    """Whether the resources named are every one the save made or merged into, none of its items is without one, and
+    it has a text (`OF_SAVE`)."""
+    return bool(conn.execute(text(SAVE_HOLDS), {"ws": workspace_id, "id": ingestion, "ids": list(ids)}).scalar_one())
 
 
 def _saved(conn: Connection, workspace_id: UUID, ingestion: UUID, ids: Sequence[UUID]) -> Saved | None:
@@ -174,14 +177,14 @@ def step(
     for tried in range(1, TRIES + 1):
         with snapshot.begin() as conn:
             set_context(conn, workspace_id=workspace_id, user_id=user_id)
+            if request.ingestion_id is not None and not _of_save(conn, workspace_id, request.ingestion_id, ids):
+                return Skipped("save_changed")  # whatever the route: no model, a connector's (R2-01, R2-02)
             try:
                 route = routing.route(conn, workspace_id, "generation", ids)
             except policy.ResourceNotFound:
                 return Skipped("resource_not_found")
             if route.entry_id is None:
                 return Skipped(route.reason or "no_model")
-            if request.ingestion_id is not None and not _of_save(conn, workspace_id, request.ingestion_id, ids):
-                return Skipped("save_changed")  # nor does it wait for a connector (R1-02)
             if route.location == "connector":
                 return Waiting(route.entry_id)
             contents = _contents(conn, workspace_id, ids)

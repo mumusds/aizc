@@ -13,3 +13,14 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发）审核分支 `age
 | T002-3a-R1-03 | 中 | 显式的空字符串绕过“没有文字”的判断 | 成立：`input_text: ""` 得到 `Saved("")` | 空字符串与没有一样算没有文字（查询里 `<> ''`），其余空白照原样；用例参数化两种写法（`a41c00b`） |
 
 修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 38 passed；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run2.sh`，在 `5df0de2` 上）9 个全部被杀：去掉子集、缺资源、超集、空文字的核对，读原文的查询不带核对，连接器之前不核对，不交给 prompt，类型提示读错字段，出口不给运行。
+
+## 第 2 轮
+
+受审 `3080312`。`raw/codex-review-20261208T013804Z-r2.QzBKqT/review.json`，SHA-256 `5ab4fbc2d7a278140b715fb14821600a18b9098207b7b0823e08d7f389619ae3`。高 0、中 2、低 0（3 → 2）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-3a-R2-01 | 中 | 没有输入文字的存入仍会等待连接器 | 成立：连接器之前的核对不看有没有文字 | 先读的核对（`SAVE_HOLDS`）也核对有文字（不为空），只给进程一个布尔值；读原文的查询照旧带全部条件；无文字的用例加连接器路由，两种写法都是 `save_changed`，不带存入时等待作对照（`591062f`） |
+| T002-3a-R2-02 | 中 | 空的模型槽让部分资源的请求得到 `no_model` | 成立：路由在核对之前 | 核对移到路由之前：不合格的请求不论路由都是 `save_changed`；加空槽的用例，点名全部资源时是槽的原因作对照（`591062f`） |
+
+修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 39 passed；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run3.sh`，在 `591062f` 上）9 个全部被杀：去掉子集、缺资源、超集、有文字的核对，核对放回路由之后，读原文的查询不带核对，不交给 prompt，类型提示读错字段，出口不给运行。

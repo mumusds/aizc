@@ -125,6 +125,20 @@ def test_a_request_naming_some_of_a_save_s_resources_waits_for_no_connector(
     assert fake.calls == []
 
 
+def test_a_request_naming_some_of_a_save_s_resources_is_not_taken_for_one_without_a_model(
+    saver: Saver, live_db: LiveDatabase, fake: Fake, engine: Engine, live_config: AppConfig
+) -> None:
+    """R2-02: the slot is empty. Some of the save's resources: save_changed, not the empty slot's reason; every one of
+    them: the slot's reason (its control)."""
+    routing(live_db, saver.account, generation_public=None)
+    save, ids = made(saver, engine, "https://e.org/e https://e.org/f 两篇")
+    for named in (ids[:1], ids[1:]):
+        assert ask(engine, live_config, saver, fake, named, save) == (generate.Skipped("save_changed"), [])
+    got, given = ask(engine, live_config, saver, fake, ids, save)
+    assert isinstance(got, generate.Skipped) and got.reason != "save_changed" and given == []
+    assert fake.calls == []
+
+
 def test_a_save_with_an_item_not_made_is_not_made_of(
     saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -145,10 +159,10 @@ def test_a_save_with_an_item_not_made_is_not_made_of(
 
 @pytest.mark.parametrize("written", [{}, {"input_text": ""}], ids=["none", "empty"])
 def test_a_save_without_text_is_not_made_of(
-    saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig, written: dict[str, str]
+    saver: Saver, live_db: LiveDatabase, fake: Fake, engine: Engine, live_config: AppConfig, written: dict[str, str]
 ) -> None:
     """Generated content may come without input text, or with an empty one (R1-03): there is no save's text to make a
-    request of."""
+    request of, and none to wait for a connector with either (R2-01)."""
     content = {"title": "笔记", "markdown": "# 笔记", "producer": "configured-model", "source_resource_ids": []}
     receipt = saver.post({"source_kind": "ai_generated", "client": "web", "generated_content": content, **written})
     assert receipt.status_code == 202, receipt.text
@@ -161,3 +175,7 @@ def test_a_save_without_text_is_not_made_of(
     assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
     assert fake.calls == []
     assert isinstance(ask(engine, live_config, saver, fake, ids, None)[0], outbound.Reply)  # its control: no save
+    lan = entry(live_db, saver.account, "connector", "", connector=add_connector(live_db, saver.account))
+    routing(live_db, saver.account, generation_public=lan)
+    assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
+    assert ask(engine, live_config, saver, fake, ids, None) == (generate.Waiting(lan), [])  # its control
