@@ -65,6 +65,9 @@ CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]++)(?:" + EXTENSION + rb")*+\r\n")
 # RFC 3986 appendix B: the five parts of a reference, each None when absent (not only when empty)
 REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
 DIGITS = re.compile(rb"[0-9]++")
+# RFC 9112 section 4: the version, a three-digit status code, then a reason phrase after a space (a bare CRLF after
+# the code is taken too, as browsers do)
+STATUS_LINE = re.compile(rb"HTTP/[0-9]\.[0-9] [0-9]{3}(?: [\t\x20-\x7e\x80-\xff]*+)?\r?\n")
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
 
 
@@ -142,6 +145,9 @@ class _PageResponse(outbound._BoundedResponse):
         while True:  # a stream of interim replies ends at the deadline, which shuts the socket down
             self._recorded.lines.clear()
             version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
+            if not STATUS_LINE.fullmatch(b"".join(self._recorded.lines)):  # int() took 0200, +200, 2_00 as 200
+                self._close_conn()  # type: ignore[attr-defined]
+                raise _BadFraming("bad status line")
             self._version = version
             self._recorded.lines.clear()  # the status line is no field line
             if status >= 200:
@@ -301,23 +307,37 @@ def _media_type(response: http.client.HTTPResponse) -> str:
     return media if MEDIA_TYPE.fullmatch(media) else ""
 
 
+def _charset(response: http.client.HTTPResponse) -> str | None:
+    """The charset parameter, lowercased; None when there is none, or when the parameters cannot be read: the email
+    parser raises ValueError for an RFC 2231 continuation number int() refuses (more than 4300 digits)."""
+    try:
+        return response.headers.get_content_charset()
+    except ValueError:
+        return None
+
+
 def _framed(fields: list[bytes], version: str) -> bool:
     """One header block's framing fields, from its raw field lines (RFC 9112 section 6): Transfer-Encoding only in an
-    HTTP/1.1 reply (in any other it is faulty framing, section 6.1), exactly chunked, never beside Content-Length;
-    Content-Length values all digits and agreeing (05 and 5 agree). Anything else (two lengths, a coding before
-    chunked) is no reply that can be taken, whatever its status."""
-    codings: list[bytes] = []
-    lengths: list[bytes] = []
+    HTTP/1.1 reply (in any other it is faulty framing, section 6.1), one field, exactly chunked, never beside
+    Content-Length; Content-Length values all digits and agreeing (05 and 5 agree). Anything else (two lengths, a
+    coding before chunked) is no reply that can be taken, whatever its status. Values are checked as they come, one
+    line at a time, and the first that fails ends the check: nothing of a block's values is kept."""
+    chunked = False
+    length: bytes | None = None  # the first, without its leading zeros
     for line in fields:
         name, _, value = line.partition(b":")
-        items = [item.strip(b" \t") for item in value.strip(b" \t\r\n").split(b",")]
-        if name.lower() == b"transfer-encoding":
-            codings += [item.lower() for item in items]
-        elif name.lower() == b"content-length":
-            lengths += items
-    if codings:
-        return version == "HTTP/1.1" and codings == [b"chunked"] and not lengths
-    return all(DIGITS.fullmatch(length) for length in lengths) and len({n.lstrip(b"0") for n in lengths}) <= 1
+        name = name.lower()
+        if name == b"transfer-encoding":
+            if chunked or version != "HTTP/1.1" or value.strip(b" \t\r\n").lower() != b"chunked":
+                return False
+            chunked = True
+        elif name == b"content-length":
+            for item in value.strip(b" \t\r\n").split(b","):
+                digits = item.strip(b" \t")
+                if not DIGITS.fullmatch(digits) or (length is not None and digits.lstrip(b"0") != length):
+                    return False
+                length = digits.lstrip(b"0")
+    return not (chunked and length is not None)
 
 
 def _length(response: http.client.HTTPResponse) -> None:
@@ -520,7 +540,7 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         raise Failed("timed_out", response.status)
     if location is not None:
         return location
-    return Page(url, response.status, _media_type(response), response.headers.get_content_charset(), body)
+    return Page(url, response.status, _media_type(response), _charset(response), body)
 
 
 def fetch(

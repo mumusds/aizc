@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import threading
 import time
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -267,6 +268,44 @@ def test_a_redirect_that_cannot_be_read_whole_is_not_followed(
     assert [path for _, path, _ in site.requests] == ["/"]
     site.routes["/"] = reply(302, b"2\r\nok\r\n0\r\n\r\n", ("Location", "/next"), CHUNKED, length=False)
     assert fetch.fetch(config, site.url()).body == b"next"  # control: a redirect read whole is followed
+
+
+def test_a_redirect_with_a_status_code_that_is_not_three_digits_is_not_followed(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/"] = b"HTTP/1.1 0302 X\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+    site.routes["/next"] = reply(200, b"next")
+    config = allow(offline_config, site)
+    with pytest.raises(Failed, match=r"^bad_framing$"):
+        fetch.fetch(config, site.url())
+    assert [path for _, path, _ in site.requests] == ["/"]
+    site.routes["/"] = b"HTTP/1.1 302\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"  # control: no reason phrase
+    assert fetch.fetch(config, site.url()).body == b"next"
+
+
+def test_parameters_that_cannot_be_read_give_no_charset_and_keep_the_page(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    """The email parser raises ValueError for an RFC 2231 continuation number int() refuses."""
+    site = sites()
+    site.routes["/"] = reply(
+        200, b"<p>ok</p>", ("Content-Type", "text/html; charset=utf-8; title*" + "9" * 5000 + "*=x")
+    )
+    page = fetch.fetch(allow(offline_config, site), site.url())
+    assert (page.media_type, page.charset, page.body) == ("text/html", None, b"<p>ok</p>")
+
+
+def test_framing_fields_are_checked_without_keeping_a_block_s_values() -> None:
+    """A header block may hold 100 lines of 64 KiB: its framing values are checked as they come, not kept."""
+    agreeing = [b"Content-Length: " + b"00," * 21000 + b"00\r\n"] * 100  # two million values, all zero
+    tracemalloc.start()
+    try:
+        assert fetch._framed(agreeing, "HTTP/1.1")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 * MiB  # the values of one line at a time; keeping them all took about 90 MiB
 
 
 def test_an_explicit_empty_query_is_sent_as_it_is(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
@@ -541,6 +580,9 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 103 X\r\nTransfer-Encoding: gzip\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # not chunked
         (b"HTTP/1.1 103 X\r\nContent-Length: x\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # no number
         (b"HTTP/1.1 103 X\r\nLink: </s.css>\r\n", "incomplete_reply"),  # an interim block cut off
+        (b"HTTP/1.1 0200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # int() would read 200
+        (b"HTTP/1.1 +200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),
+        (b"HTTP/1.1 0103 X\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # an interim status line too
         (
             b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
             "bad_framing",
