@@ -25,7 +25,12 @@
 
 有几个叠放的 PR 是经它下面的 PR 进 main 的（#33、#46、#47、#50、#53、#56、#70、#73、#78、#82、#105–#107）：它们的提交都在 main 的历史里，2026-12-08 用 `gh pr view` 核对，状态都是 MERGED。
 
-合同与护栏的修订：ADR-032 至 ADR-044（`docs/26_ADR.md`）。ADR-032 至 ADR-040 的审核记录在 `reports/evidence/ADR-0xx/review.md`；ADR-041、ADR-042 在 `reports/evidence/T029/`，ADR-043 在 `reports/evidence/T053/`，ADR-044 在 `reports/evidence/T002/review-contract.md`。改护栏或合同的 PR 由人合并，或者由人在对话里逐次授权代理合并：2026-12-04 授权 #37、#40、#43、#45、#48、#49、#51、#55、#58，2026-12-07 授权 #83（记在 `reports/evidence/T029/README.md`），2026-12-08 授权 #104（它与 main 冲突，页面上没有合并按钮）。除 #83 以外，这些授权只在对话里，没有入库的记录；合并提交本身只能证明已合并，不能证明谁授权。
+合同与护栏的修订：ADR-032 至 ADR-044（`docs/26_ADR.md`）。ADR-032 至 ADR-040 的审核记录在 `reports/evidence/ADR-0xx/review.md`；ADR-041、ADR-042 在 `reports/evidence/T029/`，ADR-043 在 `reports/evidence/T053/`，ADR-044 在 `reports/evidence/T002/review-contract.md`。改护栏或合同的 PR 属于“人合并”一级，各任务 README 的合并栏写的“人”指的是这一级。实际点合并的是谁，仓库里核对不了：人与代理在 GitHub 上用同一个账号，合并记录分不出来。代理这边的会话记录是：
+- 2026-12-04，人授权代理合并 #37、#40、#43、#45、#48、#49、#51、#55、#58；
+- 2026-12-07，人授权 #83，这一条记在 `reports/evidence/T029/README.md`；
+- 2026-12-08，人授权 #104（它当时与 main 冲突，页面上没有合并按钮）。
+
+除 #83 以外，这些授权都没有入库的记录，请人确认。
 
 ## 出关条件
 
@@ -33,14 +38,14 @@
 |---|---|
 | 本里程碑全部任务状态为 done | T001、T002、T011、T015、T019、T020、T029、T035、T037、T038、T053、T054、T061 都是 done |
 | gates 列出的门禁在受测提交上真实通过 | `scripts/run_gates.py --milestone M1 --record` 退出码 0：G0 PASS（verify 三档）；G1 PASS（检查 + 761 + 3 个用例）；G2 PASS（786）；G3 PASS（verify db + 352）；G4 PASS（187，Chromium、Firefox、WebKit 三个引擎）；G6 PASS（1596） |
-| `scripts/verify.py` 的 docs、reference、design 三档通过 | 退出码都是 0：docs 551、reference 413、design 50 个通过，0 失败，0 跳过。同一次还跑了 manifest（288 个文件）、db（31）、prototype（56），也都通过 |
+| `scripts/verify.py` 的 docs、reference、design 三档通过 | 退出码都是 0：docs 551、reference 413、design 50 个通过，0 失败，0 跳过。同一个脚本在门禁之前还跑了 manifest（288 个文件）、db（31）、prototype（56），也都 PASS。脚本 `reports/runtime/m1/m1_gates.sh`（SHA-256 `7f7c8180a269c17132199b7812118ba1eb170c707c6f09e0e8013ab4b22f411a`），输出 `reports/runtime/m1/m1-gates-428a2a4.out`（SHA-256 `5cc7ae2427f720e5c7107082b4aa37a0cab608f49d73d6105e825ca9bfd85bdf`），各档的 `result.json` 在 `reports/runtime/20261208T1251*` 至 `20261208T1252*` 的六个目录（不入库） |
 | 里程碑报告写入 `reports/evidence/milestone-M1.md` | 本文件 |
 
 门禁证据：`reports/evidence/milestone-M1.gates.json`（`scripts/run_gates.py --milestone M1 --record` 写出，随本报告入库）；原始结果 `reports/runtime/20261208T125722-gates/gates.json`，SHA-256 `72bffe7f13597df1ca56b8a17a5536083358b16d07710777444f230c500ff085`。G5（真实模型）不在 M1 的 gates 里；它需要计费授权，到 M7 才要求。
 
 ## 怎么试用
 
-在这台虚拟机上，用端到端测试的那套启动方式：真实的接口与 worker，一个新建的数据库，停下时删掉。不会请求真实模型，也不产生费用。
+在这台虚拟机上，用端到端测试的那套启动方式：真实的接口与 worker，一个新建的数据库，停下时删掉。照下面列的步骤试，不会请求真实模型，也不产生费用；在模型设置页自己添加并测试真实的服务商，走的是正常的外发路径，会发出请求，可能计费。
 
 在仓库根目录、受测提交上，开两个终端。
 
@@ -52,7 +57,7 @@ D=$(mktemp -d); echo "$D"   # 只有自己能读的目录，测试账号的密�
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -addext subjectAltName=IP:127.0.0.1 -keyout "$D/key.pem" -out "$D/cert.pem"
 # 新建一个数据库与一批测试账号；Ctrl-C 停下时删掉数据库与账号文件。
-# 连接串是本机开发容器 tv-pg17 的，与 merge-pr 技能里的相同，不是生产凭据。
+# 连接串是本机开发容器的默认值，START_HERE.md 第 22–23 行与 CI 用的是同一个，不是生产凭据。
 TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres \
 TV_E2E_ACCOUNTS="$D/accounts.json" uv run --frozen python tests/e2e/backend.py 8080 https://127.0.0.1:4173
 ```
@@ -76,7 +81,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 - 在首页命令栏输入 `#ai 编程笔记 https://github.com/python/cpython`，回车：回执显示这条链接与标签 `ai`。
 - 再输入里面的词，看边输边搜能不能找到刚存的内容；输入 `/` 打开命令菜单。
 - 在设置里切换中英文，页面不刷新。
-- `chromium:models` 账号已经配好替身模型，可以看模型设置页；替身不发出真实请求，不产生费用。
+- `chromium:models` 账号已经配好替身模型，可以看模型设置页、测试替身条目；替身不发出真实请求，不产生费用。不要在这里添加真实服务商的地址与密钥。
 
 **照做过一遍的记录。** 2026-12-08 在 `21be23e`（本报告的提交，代码与受测提交相同）上，用脚本把上面两个终端的步骤原样跑了一遍，浏览器那一步改用 curl 经网页的代理调用：
 - 接口 6 秒内应答，网页构建退出码 0、2 秒内应答；
@@ -89,7 +94,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 
 完整的清单在各任务 README 的“已知边界”一节，这里只列会影响试用或后续工作的。
 
-- **回执只在当前页面。** 刷新或离开首页，回执就没了；存下的内容能在搜索里找到（T001）。离开首页，命令栏里的文字与附件也不保留。
+- **回执存在页面的内存里。** 站内去别的页再回到首页、同一账号重新登录同一工作区，回执还在，还能继续处理失败项；整页刷新或关闭标签页就没了，存下的内容能在搜索里找到（T001、T035）。离开首页，命令栏里的草稿与附件不保留。
 - **附件存不了。** 要等 T048（M4）的上传。带附件时回车不发送，命令栏会说明原因（T001）。
 - **只有部分模式的回车有动作。** 存入与搜索之外的模式（提问、提醒、导入等），回车什么也不做，文字留着（T037）。用上下键选中搜索结果以后，回车仍按文字提交。
 - **生成的文章只有标题与原件。** M1 没有正文版本，搜索只按标题与原始输入找到它（T015，正文版本归 T007、T033）。
@@ -147,7 +152,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 | T049 | 接入 `link_extract` 时保留 `link_file.json` 的逐行备注 |
 | T052 | 连接器队列、领取与恢复；连接器条目的 `intent` 任务；唤醒阻塞在最后一次尝试上的任务要补回一次尝试 |
 | T099 | 首页、命令菜单、回执区域的截图比对；真实输入法核对；人签名的评测集（ADR-025） |
-| 未定任务号 | 请求校验的 `extra_forbidden`；分页的 `CURSOR_EXPIRED`；存入幂等记录的保留与清理；跨标签页退出与换账号（记在 `tasks/IDEAS.md`） |
+| 未定任务号 | 请求校验的 `extra_forbidden`；存入幂等记录的保留与清理；跨标签页退出与换账号（记在 `tasks/IDEAS.md`） |
 
 ## 待人决定
 
@@ -176,11 +181,11 @@ M1 期间发现、需要人定的矛盾（都没有悄悄选一边，处理方�
 
   | 类别 | 条数 | 分母 |
   |---|---|---|
-  | 判为误报或不成立 | 6 | 61 份逐条写了核实结论的记录，共 1035 条 |
+  | 判为误报或不成立 | 6 | 61 份逐条写了核实结论的记录，按逐轮明细共 1037 条 |
   | 部分成立 | 7 | 同上 |
   | 没写“误报”字样、但写了不改与理由 | 2 | 同上 |
   | 成立，按已知边界不改 | 至少 6 | 同上 |
-  | 没有逐条核实结论 | 474 | 另外 12 份记录 |
+  | 没有逐条核实结论 | 474 | 另外 12 份记录（再有 3 份记录没有高、中级意见；61 + 12 + 3 = 76，1037 + 474 = 1511） |
 
   按全部 1511 条算，判为误报或不成立的是 0.40%；把部分成立与不改并写理由的也算上，是 15 条，0.99%。474 条没有逐条结论，它们里面的误报数不知道。
 - **修复带进来的新问题。** 写明“修复引入”的至少 40 条，占全部 1511 条的 2.6%，是下界。只有一份记录逐轮记了这一项：T029 的 G5 入口（`reports/evidence/T029/review-g5.md`），36 条里 15 条。
