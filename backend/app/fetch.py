@@ -96,6 +96,7 @@ class _Gunzip:
     def __init__(self) -> None:
         self._member = zlib.decompressobj(zlib.MAX_WBITS | 16)
         self._open = False  # the current member has been given bytes and has not ended
+        self._ended = 0  # members that ended
         self.out = bytearray()
 
     def feed(self, data: bytes) -> None:
@@ -109,29 +110,42 @@ class _Gunzip:
                 data = self._member.unused_data
                 self._member = zlib.decompressobj(zlib.MAX_WBITS | 16)
                 self._open = False
+                self._ended += 1
             else:
                 data = self._member.unconsumed_tail  # empty: output stops early only at the cap, which raised
 
     def ended(self) -> bool:
-        return not self._open
+        """At least one member came, and the last one ended: no bytes at all are no gzip stream."""
+        return self._ended > 0 and not self._open
+
+
+def _unsafe(url: str) -> bool:
+    """ASCII control characters, which urlsplit and urljoin would silently drop (tabs, line breaks), and backslashes,
+    which a browser reads as slashes and urlsplit does not, so the two would read different hosts."""
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in url) or "\\" in url
 
 
 def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
-    """Scheme, host to look up, port and request path; Refused for an address the fetcher does not reach."""
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url) or "\\" in url:  # urlsplit would drop tabs and newlines
+    """Scheme, host to look up, port and request path; Refused for an address the fetcher does not reach. Every
+    error parsing or converting the address (a number too long to convert, a lone surrogate) is a bad_url."""
+    if _unsafe(url):
         raise Refused("bad_url")
     try:
         parts = urlsplit(url)
         port = parts.port
-    except ValueError:
+        host = reached_host(url)
+        path = quote(parts.path or "/", safe=PATH_SAFE)
+        query = quote(parts.query, safe=PATH_SAFE + "?")
+    except ValueError:  # UnicodeError included
         raise Refused("bad_url") from None
     if parts.scheme not in DEFAULT_PORT:
         raise Refused("bad_scheme")
     if "@" in parts.netloc:
         raise Refused("credentials")
-    host = reached_host(url)
     if host is None or not parts.hostname:
         raise Refused("bad_url")
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):  # never looked up (RFC 6761)
+        raise Refused("address_not_allowed")
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
@@ -142,8 +156,7 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
     port = default if port is None else port
     if port != default and not any(site.port == port for site in config.fetch_test_allow):
         raise Refused("port_not_allowed")
-    path = quote(parts.path or "/", safe=PATH_SAFE)
-    return parts.scheme, host, port, path + (f"?{quote(parts.query, safe=PATH_SAFE + '?')}" if parts.query else "")
+    return parts.scheme, host, port, path + (f"?{query}" if parts.query else "")
 
 
 def _allowed(config: AppConfig, candidate: outbound.Candidate, scheme: str, port: int) -> bool:
@@ -161,8 +174,33 @@ def _media_type(response: http.client.HTTPResponse) -> str:
     return media if MEDIA_TYPE.fullmatch(media) else ""
 
 
+def _framing(response: http.client.HTTPResponse) -> None:
+    """Where the body ends, from the framing headers read whole (RFC 9112 section 6): Transfer-Encoding exactly
+    chunked, with no Content-Length beside it; or Content-Length values that all agree; or neither, and the body ends
+    where the connection does. Anything else (two lengths, a coding before chunked) is no body that can be taken."""
+    encodings = [
+        coding.strip(" \t").lower()
+        for value in response.headers.get_all("Transfer-Encoding") or []
+        for coding in value.split(",")
+    ]
+    lengths = {
+        length.strip(" \t") for value in response.headers.get_all("Content-Length") or [] for length in value.split(",")
+    }
+    if encodings:
+        if encodings != ["chunked"] or lengths:
+            raise Failed("bad_framing", response.status)
+        return  # http.client and _BoundedResponse read it as chunked
+    if lengths:
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", next(iter(lengths))):
+            raise Failed("bad_framing", response.status)
+        response.length = int(next(iter(lengths)))  # http.client reads only the first header, and not "5, 5"
+
+
 def _body(response: http.client.HTTPResponse) -> bytes:
     """The body with its content coding undone; Failed or _BodyTooLarge when it cannot be taken whole."""
+    if response.status == 204:  # no body, whatever the headers say
+        return b""
+    _framing(response)
     codings = [
         coding.strip(" \t").lower()
         for value in response.headers.get_all("Content-Encoding") or []
@@ -176,7 +214,8 @@ def _body(response: http.client.HTTPResponse) -> bytes:
     gunzip = _Gunzip() if codings else None
     plain = bytearray()
     received = 0
-    while piece := response.read(READ_CHUNK):
+    # never more than one byte past the cap: a peer that sends it and holds the connection open ends the fetch now
+    while piece := response.read(min(READ_CHUNK, MAX_BODY + 1 - received)):
         received += len(piece)
         if received > MAX_BODY:
             raise _BodyTooLarge
@@ -205,7 +244,12 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
         location = locations[0].strip(" \t").encode("latin-1").decode("utf-8")
     except UnicodeError:
         raise Failed("bad_redirect", response.status) from None
-    return urljoin(url, location)
+    if _unsafe(location):  # checked before urljoin, which would drop tabs and line breaks
+        raise Refused("bad_url")
+    try:
+        return urljoin(url, location)
+    except ValueError:  # an unbalanced bracket in the host, say
+        raise Refused("bad_url") from None
 
 
 def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path | None) -> Page | str:
@@ -261,6 +305,8 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         raise
     except _BodyTooLarge:
         raise Failed("timed_out" if deadline.passed() else "too_large", conn.status) from None
+    except http.client.IncompleteRead:  # a chunk cut off: the peer closed before the bytes its size announced
+        raise Failed("timed_out" if deadline.passed() else "incomplete_reply", conn.status) from None
     except (OSError, http.client.HTTPException):
         raise Failed("timed_out" if deadline.passed() else "connection_failed", conn.status) from None
     finally:
