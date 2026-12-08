@@ -97,3 +97,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-CLOSE-02 | 中 | 重试测试无法发现复用已中止事务的回归 | 成立：用例在执行 SQL 之前抛出 Python 构造的异常，事务并没有中止 | 两个写回用例都让 PostgreSQL 自己拒绝（`RAISE ... USING ERRCODE = '40001'`），事务随之中止；在同一个事务里重试的实现会失败 |
 
 修复在 `0445ce7`、`5c877d3`（加只有按属性值读才查得到的用例，候选去重）。修复后：`test_intent_job.py` 157 passed（在 `5c877d3` 上），`test_intent_tags_api.py`、`test_ingestions_api.py`、`tests/unit/test_links.py` 连同它共 414 passed（在 `0445ce7` 上）；ruff、mypy 通过。变异测试 `run9.sh`（在 `0445ce7` 上）4 个，去掉 `_attributed` 的存活，其余被杀；加了用例以后 `run9b.sh`（在 `5c877d3` 上）3 个全部被杀：不按属性值读、不按字符引用读候选、在同一个事务里重试。
+
+## 收口复核的复核 1
+
+只审收口复核的修复（`978700c..2d01ffe`）。`raw/codex-review-20261208T045249Z-rclosing.a8maUD/review.json`，SHA-256 `4a4f66c9e86bf9fd7f7691359d095de9ec1f1f93cc13e74605e14155ca5451e5`。高 2、中 1、低 0（收口复核是 2）：不通过。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| F1 | 高 | HTML 属性扫描会漏掉浏览器实际读到的链接 | 成立：浏览器把正文里的 `<![CDATA[` 当作错误的注释读到第一个 `>`，之后的标签照常读；`html.parser` 一个属性都不给 | 见下 |
+| F2 | 高 | 属性解码会把浏览器拒绝的主机变成可达主机 | 成立：`html.parser` 把 `&#127;` 读没了，主机成了另一个 | 见下 |
+| F3 | 中 | 重复解码会凭空产生签名字段，跳过正常的标签任务 | 成立：整段解码过的候选又被逐个解码一次，`&amp;amp;sig` 成了 `sig` | 见下 |
+
+三条都出在按浏览器读 HTML 这件事上：每补一处，下一轮就找到浏览器的另一种读法（属性里的 `&amp;`、`&quot;`、空格与换行，错误的注释，被丢掉的控制字符，解码的次数）。ADR-044 第 3 条说“只有命令栏能完整检查的输入才排”：带 HTML 标记（标签、注释、声明、处理指令）或字符引用的输入，浏览器或 Markdown 渲染读出的链接与原文不同，命令栏检查不完整，所以不排 intent 任务（`MARKUP`），按 HTML 读的那几条路径（`_attributed`、按字符引用读的候选）全部去掉。Markdown 的自动链接 `<https://...>` 不算标签。代价是这类输入没有建议标签，记进 `README.md` 的已知边界；使用者写的标签与备注不受影响。
+
+入队用例把 HTML 的几条改成都不排任务（签名与否都一样），加：只有标签没有引用的、只有引用没有标签的（Markdown 链接里的 `&amp;`）、数字引用、注释、CDATA、`x<y`（按标签读：宁可不问）；对照是自动链接、不起引用的 `&`、`a < b`，都排任务。
+
+修复在 `c559384`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 519 passed；ruff、mypy 通过。变异测试 `run10.sh`（在 `c559384` 上）6 个，全部被杀：不查标记，`MARKUP` 少了标签、注释与声明、数字引用、命名引用各一种，自动链接也当作标签。
