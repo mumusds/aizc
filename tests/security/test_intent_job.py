@@ -796,9 +796,14 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 <!-- 注释 --> https://e.org/x", False),  # a comment
         ('<![CDATA[x> <a title="m"> ]]> https://e.org/x', False),
         ("x<y 时 https://e.org/x", False),  # read as a tag: the rule errs on the side of not asking
+        ("<x-card.v2>指南</x-card.v2> https://e.org/x", False),  # a tag whatever its name holds (re-check 2)
+        ("版权 &copy 2026 https://e.org/x", False),  # a name HTML5 takes without its semicolon
+        ("看看 https://e.org/?lang=zh&region=cn", False),  # &reg in it, as HTML reads it: not asked
         ("<https://e.org/x> 看看", True),  # their controls: a Markdown autolink is no tag
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
+        ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text
+        ("AT&T https://e.org/x", True),
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(

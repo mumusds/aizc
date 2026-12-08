@@ -35,6 +35,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
+from html.entities import html5
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
@@ -715,8 +716,28 @@ def _written(input_text: str) -> list[str]:
 # HTML markup (a tag, a comment, a declaration, a processing instruction) or a character reference: what a browser or
 # a Markdown renderer reads in such a text, and so the links in it, is not the text as written (an href's &amp; or
 # &quot;, a CDATA a browser reads as a bogus comment, &#127; dropped from a host): the text cannot be checked whole,
-# and is not asked about (ADR-044 point 3, re-check 1). A Markdown autolink <https://...> is no tag.
-MARKUP = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)|<[!?]|&#[0-9]|&#[xX][0-9A-Fa-f]|&[A-Za-z][A-Za-z0-9]*;")
+# and is not asked about (ADR-044 point 3, re-check 1). A Markdown autolink <https://...> is no tag (CommonMark: a
+# scheme of 2 to 32 characters, then anything but spaces and angle brackets); any other "<" and a letter starts one,
+# as in HTML, whatever the name holds (<x-card.v2>: re-check 2).
+AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>")
+TAG = re.compile(r"</?[A-Za-z]|<[!?]")
+NUMERIC_REFERENCE = re.compile(r"&#(?:[0-9]|[xX][0-9A-Fa-f])")
+NAMED_REFERENCE = re.compile(r"&([A-Za-z][A-Za-z0-9]*)(;?)")
+
+
+def _marked_up(input_text: str) -> bool:
+    """Whether the text has HTML markup or a character reference (see AUTOLINK): a named one as HTML5's table has
+    it, with its semicolon, or a name the table takes without one (&copy, &amp, &reg in &region), a name it has not
+    (&buffer;) being text (re-check 2)."""
+    if TAG.search(AUTOLINK.sub(" ", input_text)) or NUMERIC_REFERENCE.search(input_text):
+        return True
+    for found in NAMED_REFERENCE.finditer(input_text):
+        name, semicolon = found.groups()
+        if semicolon and f"{name};" in html5:
+            return True
+        if any(name[:length] in html5 for length in range(1, len(name) + 1)):  # a legacy name: no semicolon needed
+            return True
+    return False
 
 
 def _browsed(link: str) -> str:
@@ -751,9 +772,9 @@ def _askable(input_text: str) -> bool:
     """Whether a model may be asked about the text (ADR-044 point 3): a short input as docs/32 has it, the only one
     checked whole, no longer as written than a short one may be (docs/32 counts neither blank lines nor the spaces at
     its ends; the model copies them all), in which detect_secret finds no signal, strong or weak (a long text is looked
-    at for private-key blocks only), with no HTML markup or character reference (`MARKUP`), and no link carries a
+    at for private-key blocks only), with no HTML markup or character reference (`_marked_up`), and no link carries a
     credential (`_credentialed`)."""
-    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"] or MARKUP.search(input_text):
+    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"] or _marked_up(input_text):
         return False
     found = detect_secret(input_text)
     if not found["short"] or found["strength"] is not None:
