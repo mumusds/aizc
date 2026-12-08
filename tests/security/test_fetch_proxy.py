@@ -12,6 +12,7 @@ import io
 import ipaddress
 import socket
 import socketserver
+import struct
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -40,7 +41,14 @@ class Relay:
     head: bytes = OPENED
 
 
-Answer = bytes | Relay | Callable[[io.BufferedIOBase], None]
+@dataclass(frozen=True)
+class Reset:
+    """Write `head`, then reset the connection (RST, not an orderly end)."""
+
+    head: bytes
+
+
+Answer = bytes | Relay | Reset | Callable[[io.BufferedIOBase], None]
 
 
 def _pipe(read: Callable[[int], bytes], sock: socket.socket) -> None:
@@ -75,6 +83,11 @@ class Proxy:
                 answer = proxy.answers.pop(0) if len(proxy.answers) > 1 else proxy.answers[0]
                 if isinstance(answer, Relay):
                     self._relay(head, answer.head)
+                elif isinstance(answer, Reset):
+                    self.wfile.write(answer.head)
+                    self.wfile.flush()
+                    self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.request.close()  # linger 0: the close sends RST
                 elif isinstance(answer, bytes):
                     sent = b""
                     with contextlib.suppress(OSError):
@@ -181,11 +194,20 @@ def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
 
 
 def test_without_a_proxy_the_fetcher_connects_directly(
-    offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    proxy: Proxy,
+    dialled: list[tuple[object, ...]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Only app_config.json's egress_proxy sends the fetcher through a proxy: the deployment template's variable and
+    the usual proxy variables, all naming a proxy that would answer, are not read."""
+    for name in ("TECHVAULT_EGRESS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
     site = sites()
     site.routes["/"] = reply(200, b"direct")
     assert fetch.fetch(allow(offline_config, site), site.url()).body == b"direct"
+    assert dialled == [("127.0.0.1", site.port)]  # the one connection goes to the site
     assert proxy.heads == []
 
 
@@ -347,6 +369,20 @@ def test_a_candidate_the_proxy_does_not_reach_gives_way_to_the_next(
     listed = tuple(RecordingEndpoint(ip=ip, port=site.port) for ip in ("127.0.0.1", "127.0.0.2"))  # type: ignore[arg-type]
     config = through(offline_config.model_copy(update={"fetch_test_allow": listed}), proxy)
     proxy.answers = [b"HTTP/1.1 502 Bad Gateway\r\n\r\n", Relay()]
+    assert fetch.fetch(config, f"http://pages.test:{site.port}/").body == b"second"
+    assert proxy.heads == [connect("127.0.0.1", site.port), connect(test_fetch.OTHER_LOOPBACK, site.port)]
+    assert len(site.requests) == 1
+
+
+def test_a_proxy_that_resets_the_connection_mid_reply_gives_way_to_the_next_address(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+) -> None:
+    site = sites(test_fetch.OTHER_LOOPBACK)  # the first address's tunnel is reset, never connected
+    site.routes["/"] = reply(200, b"second")
+    dns["pages.test"] = [["127.0.0.1", test_fetch.OTHER_LOOPBACK]]
+    listed = tuple(RecordingEndpoint(ip=ip, port=site.port) for ip in ("127.0.0.1", "127.0.0.2"))  # type: ignore[arg-type]
+    config = through(offline_config.model_copy(update={"fetch_test_allow": listed}), proxy)
+    proxy.answers = [Reset(b"HTTP/1.1 200 Conn"), Relay()]  # reset before the reply's blank line
     assert fetch.fetch(config, f"http://pages.test:{site.port}/").body == b"second"
     assert proxy.heads == [connect("127.0.0.1", site.port), connect(test_fetch.OTHER_LOOPBACK, site.port)]
     assert len(site.requests) == 1
