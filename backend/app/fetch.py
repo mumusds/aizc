@@ -46,6 +46,8 @@ DEFAULT_PORT = {"http": 80, "https": 443}
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 USER_AGENT = "techvault-fetch/1"
 PATH_SAFE = "/%:@!$&'()*+,;=~"  # existing escapes are kept; anything else a URI does not hold is escaped as UTF-8
+# RFC 9112 section 7.1: hex digits (16 at most, so the number stays small), extensions, CRLF; nothing else
+CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]{1,16})[ \t]*(?:;[^\r\n]*)?\r\n")
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
 
 
@@ -79,15 +81,51 @@ class _BodyTooLarge(Exception):
     pass
 
 
+class _BadFraming(http.client.HTTPException):
+    """A chunk's size line or its end is not what RFC 9112 section 7.1 allows."""
+
+
 class _PageResponse(outbound._BoundedResponse):
-    """The egress's bounded reply, its chunk sizes checked against MAX_BODY in place of the egress's own cap."""
+    """The egress's bounded reply with chunked framing read strictly: http.client takes whatever int(size, 16) takes
+    (0x5, +5, 5_0) and tosses the two bytes after a chunk's data unread. A size line must be hex digits, then any
+    extensions, then CRLF; a chunk's data must be followed by CRLF; a size past MAX_BODY is too large."""
+
+    def _get_chunk_left(self) -> int | None:
+        if self.chunk_left == 0:  # the end of a chunk's data
+            if self._safe_read(2) != b"\r\n":  # type: ignore[attr-defined]  # IncompleteRead when cut off
+                self._close_conn()  # type: ignore[attr-defined]
+                raise _BadFraming("chunk data not followed by CRLF")
+            self.chunk_left = None
+        left: int | None = super()._get_chunk_left()  # type: ignore[misc]
+        return left
 
     def _read_next_chunk_size(self) -> int:
-        size: int = http.client.HTTPResponse._read_next_chunk_size(self)  # type: ignore[attr-defined]
-        if size < 0 or size > MAX_BODY:
+        line = self.fp.readline(http.client._MAXLINE + 1)  # type: ignore[attr-defined]
+        if not line:
+            raise http.client.IncompleteRead(b"")
+        size = CHUNK_SIZE.fullmatch(line)
+        if size is None:
             self._close_conn()  # type: ignore[attr-defined]
-            raise _BodyTooLarge if size > 0 else http.client.HTTPException("bad chunk size")
-        return size
+            raise _BadFraming("bad chunk size line")
+        if int(size.group(1), 16) > MAX_BODY:
+            self._close_conn()  # type: ignore[attr-defined]
+            raise _BodyTooLarge
+        return int(size.group(1), 16)
+
+
+class _PageHTTPS(outbound._PinnedHTTPS):
+    """The egress's pinned TLS connection, except that a connection closed without TLS's close_notify is an error
+    (suppress_ragged_eofs off), not an end of file: where a body ends where the connection does, a cut then cannot
+    pass for the whole body."""
+
+    def connect(self) -> None:
+        raw = outbound._connect(self._candidates, self._end)
+        try:
+            raw.settimeout(outbound._left(self._end))  # the handshake gets only what is left
+            self.sock = self.pinned = self._tls.wrap_socket(raw, server_hostname=self.host, suppress_ragged_eofs=False)
+        except BaseException:
+            raw.close()
+            raise
 
 
 class _Gunzip:
@@ -131,6 +169,7 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
     if _unsafe(url):
         raise Refused("bad_url")
     try:
+        url.encode("utf-8")  # the fragment too, which is never sent but comes back in Page.url
         parts = urlsplit(url)
         port = parts.port
         host = reached_host(url)
@@ -183,17 +222,23 @@ def _framing(response: http.client.HTTPResponse) -> None:
         for value in response.headers.get_all("Transfer-Encoding") or []
         for coding in value.split(",")
     ]
-    lengths = {
+    lengths = [
         length.strip(" \t") for value in response.headers.get_all("Content-Length") or [] for length in value.split(",")
-    }
+    ]
     if encodings:
         if encodings != ["chunked"] or lengths:
             raise Failed("bad_framing", response.status)
         return  # http.client and _BoundedResponse read it as chunked
     if lengths:
-        if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", next(iter(lengths))):
+        if not all(re.fullmatch(r"[0-9]+", length) for length in lengths):
             raise Failed("bad_framing", response.status)
-        response.length = int(next(iter(lengths)))  # http.client reads only the first header, and not "5, 5"
+        values = {length.lstrip("0") or "0" for length in lengths}  # 05 and 5 agree
+        if len(values) != 1:
+            raise Failed("bad_framing", response.status)
+        digits = values.pop()
+        # http.client reads only the first header, and not "5, 5"; past MAX_BODY's digits the number is not made at
+        # all (int() refuses strings of more than 4300 digits)
+        response.length = MAX_BODY + 1 if len(digits) > len(str(MAX_BODY)) else int(digits)
 
 
 def _body(response: http.client.HTTPResponse) -> bytes:
@@ -214,8 +259,10 @@ def _body(response: http.client.HTTPResponse) -> bytes:
     gunzip = _Gunzip() if codings else None
     plain = bytearray()
     received = 0
-    # never more than one byte past the cap: a peer that sends it and holds the connection open ends the fetch now
-    while piece := response.read(min(READ_CHUNK, MAX_BODY + 1 - received)):
+    # read1 returns what has arrived rather than waiting for a whole READ_CHUNK, and never more than one byte past
+    # the cap: a peer that sends past the cap (as received, or once gunzipped) and holds the connection open ends the
+    # fetch now, not at the deadline
+    while piece := response.read1(min(READ_CHUNK, MAX_BODY + 1 - received)):
         received += len(piece)
         if received > MAX_BODY:
             raise _BodyTooLarge
@@ -270,7 +317,7 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
             context = ssl.create_default_context(cafile=None if trust is None else str(trust))
         except (OSError, ValueError):
             raise Failed("connection_failed") from None
-        conn = outbound._PinnedHTTPS(host, port, checked, end, context)
+        conn = _PageHTTPS(host, port, checked, end, context)
     else:
         conn = outbound._PinnedHTTP(host, port, checked, end)
     conn.response_class = functools.partial(_PageResponse, seen=conn._saw)  # type: ignore[assignment]
@@ -292,6 +339,10 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
             with conn.getresponse() as response:
                 if cast(outbound._BoundedResponse, response).cut_off():
                     raise Failed("incomplete_reply", response.status)
+                # a header line the parser could not read (no colon, say) ends the headers there: those after it,
+                # a Content-Length among them, would be lost unseen
+                if response.headers.defects or response.headers.get_payload():
+                    raise Failed("bad_framing", response.status)
                 if response.status in REDIRECTS:
                     return _redirect(url, response)
                 if not 200 <= response.status < 300:
@@ -305,8 +356,10 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         raise
     except _BodyTooLarge:
         raise Failed("timed_out" if deadline.passed() else "too_large", conn.status) from None
-    except http.client.IncompleteRead:  # a chunk cut off: the peer closed before the bytes its size announced
+    except (http.client.IncompleteRead, ssl.SSLEOFError):  # a chunk cut off; TLS closed without close_notify
         raise Failed("timed_out" if deadline.passed() else "incomplete_reply", conn.status) from None
+    except _BadFraming:
+        raise Failed("timed_out" if deadline.passed() else "bad_framing", conn.status) from None
     except (OSError, http.client.HTTPException):
         raise Failed("timed_out" if deadline.passed() else "connection_failed", conn.status) from None
     finally:

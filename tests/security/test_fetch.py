@@ -49,6 +49,7 @@ class Site:
         self.routes: dict[str, Route] = {}
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.hung_up = 0  # replies the fetcher stopped reading before they were written whole
+        self.close_notify = False  # over TLS: end each reply with close_notify, not only by closing the connection
         site = self
 
         class Handler(socketserver.StreamRequestHandler):
@@ -63,6 +64,8 @@ class Site:
                 route = site.routes.get(path, reply(404))
                 try:
                     route(self.wfile) if callable(route) else self.wfile.write(route)
+                    if site.close_notify:
+                        self.request.unwrap()
                 except OSError:  # the fetcher hung up: what it does when a reply is too large or too slow
                     site.hung_up += 1
 
@@ -256,6 +259,7 @@ def test_a_location_sent_as_utf8_is_read_as_utf8(offline_config: AppConfig, site
         ("http://" + "1" * 5000 + ":{p}/", "bad_url"),  # longer than any name: idna refuses past 1024 characters
         ("http://{a}:{p}/\ud800", "bad_url"),  # a lone surrogate, which has no UTF-8
         ("http://{a}:{p}/?q=\udfff", "bad_url"),
+        ("http://{a}:{p}/#\udcff", "bad_url"),  # never sent, but it would come back in Page.url
         ("http://localhost:{p}/", "address_not_allowed"),  # refused by name, never looked up (docs/17)
         ("http://LocalHost.:{p}/", "address_not_allowed"),
         ("http://pages.localhost:{p}/", "address_not_allowed"),
@@ -381,6 +385,15 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (reply(200, b"2\r\nok\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked")), "bad_framing"),  # and a length
         (reply(200, b"", ("Content-Encoding", "gzip")), "incomplete_reply"),  # not one gzip member
         (reply(200, b"a\r\nhello", ("Transfer-Encoding", "chunked"), length=False), "incomplete_reply"),  # mid-chunk
+        (reply(200, b"5\r\nhelloXX0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
+        (reply(200, b"0x5\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
+        (reply(200, b"+5\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
+        (
+            reply(200, b"5_0\r\n" + b"x" * 80 + b"\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False),
+            "bad_framing",
+        ),
+        (b"HTTP/1.1 200 X\r\nBroken line\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # hides the length
+        (reply(200, b"", ("Content-Length", "9" * 5000), length=False), "too_large"),  # past int()'s 4300 digits
     ],
 )
 def test_a_reply_that_cannot_be_taken_whole_fails(
@@ -411,19 +424,31 @@ def test_agreeing_lengths_and_an_empty_gzip_member_are_taken(
     site.routes["/list"] = reply(200, b"ok", ("Content-Length", "2, 2"), length=False)
     site.routes["/empty"] = reply(200, gzip.compress(b""), ("Content-Encoding", "x-gzip"))
     site.routes["/none"] = reply(204, b"", ("Content-Length", "7"), length=False)
+    site.routes["/zeros"] = reply(
+        200, b"ok", ("Content-Length", "0" * 5000 + "2"), ("Content-Length", "02"), length=False
+    )
+    site.routes["/ext"] = reply(
+        200, b"5;name=value\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False
+    )
     config = allow(offline_config, site)
-    assert [fetch.fetch(config, site.url(path)).body for path in ("/twice", "/list", "/empty", "/none")] == [
-        b"ok", b"ok", b"", b""
-    ]  # fmt: skip
+    paths = ("/twice", "/list", "/empty", "/none", "/zeros", "/ext")
+    assert [fetch.fetch(config, site.url(path)).body for path in paths] == [b"ok", b"ok", b"", b"", b"ok", b"hello"]
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        reply(200, b"x" * (10 * MiB + 1), length=False),
+        reply(200, gzip.compress(b"\0" * (10 * MiB + 1)), ("Content-Encoding", "gzip"), length=False),  # ~10 KiB
+    ],
+)
 def test_a_body_past_the_cap_ends_the_fetch_at_once_while_the_peer_holds_on(
-    offline_config: AppConfig, sites: Callable[..., Site]
+    route: bytes, offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
     held = threading.Event()
 
     def past_the_cap(out: io.BufferedIOBase) -> None:
-        out.write(reply(200, b"x" * (10 * MiB + 1), length=False))
+        out.write(route)
         out.flush()
         held.wait(30)  # the connection stays open; only the fetcher can end the exchange
 
@@ -481,6 +506,24 @@ def test_one_deadline_covers_a_reply_that_trickles(offline_config: AppConfig, si
     with pytest.raises(Failed, match=r"^timed_out$"):
         fetch.fetch(allow(offline_config, site), site.url(), timeout=1.0)
     assert time.monotonic() - started < 15  # ended at its deadline, long before the reply would have
+
+
+def test_over_tls_a_body_without_length_is_whole_only_if_it_ends_with_close_notify(
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    certificate: tuple[Path, Path],
+) -> None:
+    """A body framed only by the end of the connection: a TCP close without TLS's close_notify may be a cut."""
+    site = sites(tls=certificate)
+    site.routes["/"] = reply(200, b"whole?", length=False)
+    config = allow(offline_config, site)
+    dns["pages.test"] = [["127.0.0.1"]]
+    url = site.url(host="pages.test", scheme="https")
+    with pytest.raises(Failed, match=r"^incomplete_reply$"):
+        fetch.fetch(config, url, trust=certificate[0])
+    site.close_notify = True  # control: the same body, ended properly
+    assert fetch.fetch(config, url, trust=certificate[0]).body == b"whole?"
 
 
 def test_tls_checks_the_certificate_against_the_name(
