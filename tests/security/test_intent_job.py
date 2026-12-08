@@ -410,9 +410,10 @@ def test_a_user_s_tag_written_while_the_job_stores_the_model_s_stands_alone(
 ) -> None:
     """Two transactions at once: once the model has answered and the job is about to store its tags, a save merging
     into the resource locks its row and writes its user's tag of a key the model gave, a tag the workspace has already
-    (pipeline._merge, _tag: a new one would hold the job up on the tag's own row instead); the job's write waits for
-    it, then leaves that key out."""
-    fake.reply_for("intent", reply())
+    (pipeline._merge, _tag: a new one would hold the job up on the tag's own row instead), the one key the model gives
+    (a key before it would wait on the row for its foreign key, and this one find the user's tag committed); the job's
+    write waits for it, then leaves that key out."""
+    fake.reply_for("intent", reply(suggested_tags=SUGGESTED[:1]))  # 编程
     receipt = saver.save(ACCEPTANCE, **SENT)
     ingest_only(engine)
     (item,) = saver.status(receipt["ingestion_id"])["items"]
@@ -452,7 +453,7 @@ def test_a_user_s_tag_written_while_the_job_stores_the_model_s_stands_alone(
     asking.join(timeout=30)
     assert waited and not asking.is_alive()
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
-    assert tags_of(saver, resource) == [("ai", "user"), ("GitHub", "ai"), ("编程", "user")]
+    assert tags_of(saver, resource) == [("ai", "user"), ("编程", "user")]
 
 
 LINK = "https://e.org/long "
