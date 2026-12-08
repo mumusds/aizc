@@ -153,14 +153,14 @@ class _PageResponse(outbound._BoundedResponse):
 
     def well_formed(self) -> bool:
         """Whether every line of the header block last read is a field line, and Transfer-Encoding comes only in an
-        HTTP/1.1 reply: in any other it is faulty framing, whatever the status (RFC 9112 section 6.1). A block cut off
-        at end of file (no blank line) is cut_off()'s to report."""
+        HTTP/1.1 reply (in any other it is faulty framing, RFC 9112 section 6.1) and never beside Content-Length:
+        whatever the status, interim and bodiless replies included. A block cut off at end of file (no blank line) is
+        cut_off()'s to report."""
         *fields, last = self._recorded.lines or [b""]
         if last not in (b"\r\n", b"\n", b"") or not all(FIELD_LINE.fullmatch(line) for line in fields):
             return False
-        return self._version == "HTTP/1.1" or not any(
-            line.partition(b":")[0].lower() == b"transfer-encoding" for line in fields
-        )
+        names = {line.partition(b":")[0].lower() for line in fields}
+        return b"transfer-encoding" not in names or (self._version == "HTTP/1.1" and b"content-length" not in names)
 
     def _read_and_discard_trailer(self) -> None:
         for _ in range(MAX_TRAILER_LINES + 1):

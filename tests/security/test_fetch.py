@@ -440,6 +440,36 @@ def test_the_connection_goes_to_the_address_that_was_checked(
     assert (len(site.requests), len(outside.requests)) == (1, 0)
 
 
+def test_a_redirect_to_the_same_name_looks_it_up_again(
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each hop is checked as the first was: the addresses checked for one hop are not reused for the next, so a name
+    that rebinds between hops to an address outside the list is refused, and nothing is sent to either address."""
+    site = sites()
+    outside = sites(OTHER_LOOPBACK, site.port)
+    site.routes["/"] = reply(302, b"", ("Location", "/next"))
+    site.routes["/next"] = outside.routes["/next"] = reply(200, b"next")
+    dns["pages.test"] = [["127.0.0.1"], [OTHER_LOOPBACK]]  # rebinds after the first lookup
+    looked_up: list[Any] = []
+    resolve = socket.getaddrinfo
+
+    def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
+        looked_up.append(host)
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    config = allow(offline_config, site)
+    with pytest.raises(Refused, match=r"^address_not_allowed$"):
+        fetch.fetch(config, f"http://pages.test:{site.port}/")
+    assert looked_up == ["pages.test", "pages.test"]
+    assert ([path for _, path, _ in site.requests], outside.requests) == (["/"], [])
+    dns["pages.test"] = [["127.0.0.1"]]  # control: a name that stays put is followed to the second path
+    assert fetch.fetch(config, f"http://pages.test:{site.port}/").body == b"next"
+
+
 def test_a_public_name_reaches_the_connection_only_on_its_default_port(
     offline_config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -502,6 +532,11 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.2 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "bad_framing"),  # nor 1.2
         (b"HTTP/1.0 204 X\r\nTransfer-Encoding: chunked\r\n\r\n", "bad_framing"),  # even without a body
         (b"HTTP/1.0 103 X\r\ntransfer-encoding: chunked\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # interim
+        (b"HTTP/1.1 204 X\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", "bad_framing"),  # both
+        (
+            b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
+            "bad_framing",
+        ),
         (reply(200, b"5 \r\nhello\r\n0\r\n\r\n", CHUNKED, length=False), "bad_framing"),  # whitespace, no extension
         (reply(200, b"5;\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
         (reply(200, b'5;a="open\r\nhello\r\n0\r\n\r\n', ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
