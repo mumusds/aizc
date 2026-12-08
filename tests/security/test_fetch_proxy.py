@@ -164,6 +164,16 @@ def through(config: AppConfig, proxy: Proxy) -> AppConfig:
     return config.model_copy(update={"egress_proxy": proxy.endpoint()})
 
 
+def loaded(path: Path, monkeypatch: pytest.MonkeyPatch, base: AppConfig, **keys: Any) -> AppConfig:
+    """The configuration a deployment would get from an app_config.json holding `base`'s two required keys and
+    `keys`, loaded the way it loads it (load_app_config)."""
+    path.write_text(
+        json.dumps({"database_url": base.database_url, "public_origin": base.public_origin, **keys}), encoding="utf-8"
+    )
+    monkeypatch.setenv(CONFIG_ENV, str(path))
+    return load_app_config()
+
+
 def connect(ip: str, port: int) -> bytes:
     authority = f"{ip}:{port}".encode()
     return b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n"
@@ -175,6 +185,7 @@ def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
     dns: dict[str, list[list[str]]],
     proxy: Proxy,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     site = sites()
     site.routes["/a?b=1"] = reply(200, b"through")
@@ -187,7 +198,14 @@ def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
         return answer(host, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", counted)
-    page = fetch.fetch(through(allow(offline_config, site), proxy), f"http://pages.test:{site.port}/a?b=1")
+    config = loaded(  # as a deployment writes it (ADR-049 point 1)
+        tmp_path / "app_config.json",
+        monkeypatch,
+        offline_config,
+        egress_proxy={"host": "127.0.0.1", "port": proxy.port},
+        fetch_test_allow=[{"ip": "127.0.0.1", "port": site.port}],
+    )
+    page = fetch.fetch(config, f"http://pages.test:{site.port}/a?b=1")
     assert page.body == b"through"
     assert proxy.heads == [connect("127.0.0.1", site.port)]  # the checked address, never the name
     assert looked_up.count("pages.test") == 1  # resolved once: the tunnel goes to the address that was checked
@@ -215,18 +233,8 @@ def test_without_a_proxy_the_fetcher_connects_directly(
     plain.routes["/"] = reply(200, b"direct")
     secure.routes["/"] = reply(200, b"direct and secure")
     dns["pages.test"] = [["127.0.0.1"]]
-    written = tmp_path / "app_config.json"
-    written.write_text(
-        json.dumps(
-            {
-                "database_url": offline_config.database_url,
-                "public_origin": offline_config.public_origin,
-                "fetch_test_allow": [{"ip": "127.0.0.1", "port": site.port} for site in (plain, secure)],
-            }
-        )
-    )
-    monkeypatch.setenv(CONFIG_ENV, str(written))
-    config = load_app_config()
+    allowed = [{"ip": "127.0.0.1", "port": site.port} for site in (plain, secure)]
+    config = loaded(tmp_path / "app_config.json", monkeypatch, offline_config, fetch_test_allow=allowed)
     assert config.egress_proxy is None
     assert fetch.fetch(config, plain.url()).body == b"direct"
     page = fetch.fetch(config, secure.url(host="pages.test", scheme="https"), trust=certificate[0])
@@ -415,11 +423,13 @@ def test_a_proxy_that_resets_the_connection_mid_reply_gives_way_to_the_next_addr
 def test_the_proxy_s_name_is_resolved_for_each_address_tried(
     offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]]
 ) -> None:
-    site = sites(test_fetch.OTHER_LOOPBACK)  # the first address gets the proxy's 502, never a connection
-    site.routes["/"] = reply(200, b"second")
-    first = Proxy()
-    second = Proxy(test_fetch.OTHER_LOOPBACK, first.port)
-    try:
+    with contextlib.ExitStack() as made:  # each proxy closed, even when a later listener cannot be made
+        first = Proxy()
+        made.callback(first.close)
+        second = Proxy(test_fetch.OTHER_LOOPBACK, first.port)
+        made.callback(second.close)
+        site = sites(test_fetch.OTHER_LOOPBACK)  # made after both proxies: its port cannot be theirs
+        site.routes["/"] = reply(200, b"second")  # the first address gets the proxy's 502, never a connection
         first.answers = [b"HTTP/1.1 502 Bad Gateway\r\n\r\n"]
         dns["egress.test"] = [["127.0.0.1"], [test_fetch.OTHER_LOOPBACK]]  # the proxy moved between the two tries
         dns["pages.test"] = [["127.0.0.1", test_fetch.OTHER_LOOPBACK]]
@@ -430,9 +440,6 @@ def test_the_proxy_s_name_is_resolved_for_each_address_tried(
         assert fetch.fetch(config, f"http://pages.test:{site.port}/").body == b"second"
         assert first.heads == [connect("127.0.0.1", site.port)]
         assert second.heads == [connect(test_fetch.OTHER_LOOPBACK, site.port)]
-    finally:
-        first.close()
-        second.close()
 
 
 def test_a_proxy_whose_name_does_not_resolve_is_a_failed_connection(
