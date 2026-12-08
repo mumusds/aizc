@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T16:18:21Z",
+  "created_at": "2026-12-08T16:25:31Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14706046,
+  "total_bytes": 14706142,
   "files": [
     {
       "path": ".gitignore",
@@ -24,8 +24,8 @@
     },
     {
       "path": "CLAUDE.md",
-      "bytes": 2014,
-      "sha256": "069b1deb243fdc070ff56e41640b47a2bb40d6607b6af72c2c23ba6136a3a49c"
+      "bytes": 2110,
+      "sha256": "7e78f71968df9f830fc560533b264f4979b31ba9225e7f7a5a71bdf99e06aaf3"
     },
     {
       "path": "README.md",
