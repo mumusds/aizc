@@ -799,7 +799,10 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("<x-card.v2>指南</x-card.v2> https://e.org/x", False),  # a tag whatever its name holds (re-check 2)
         ("版权 &copy 2026 https://e.org/x", False),  # a name HTML5 takes without its semicolon
         ("看看 https://e.org/?lang=zh&region=cn", False),  # &reg in it, as HTML reads it: not asked
+        ("<zz:a\u0007b> https://e.org/x", False),  # no autolink with an ASCII control in it (re-check 3)
+        ("看看 <https://e.org/a\u00a0?sig=abc>", False),  # an autolink's target checked whole, past its U+00A0
         ("<https://e.org/x> 看看", True),  # their controls: a Markdown autolink is no tag
+        ("看看 <https://e.org/a\u00a0b>", True),  # U+00A0 an autolink holds
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
         ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text

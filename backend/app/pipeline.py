@@ -696,9 +696,11 @@ def _written(input_text: str) -> list[str]:
     """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
     holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
     Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
-    R3-02); its label that is a URL ends where the label does ("](")."""
+    R3-02); its label that is a URL ends where the label does ("]("). A Markdown autolink's target is one too, whole:
+    it may hold spaces a link written in a sentence ends at (U+00A0: re-check 3)."""
     found = []
     for source in (input_text, unquote(input_text)):
+        found += [target for auto in AUTOLINK.finditer(source) if SCHEME.match(target := auto.group()[1:-1])]
         for scheme in SCHEME.finditer(source):
             start = scheme.start()
             if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):
@@ -717,9 +719,9 @@ def _written(input_text: str) -> list[str]:
 # a Markdown renderer reads in such a text, and so the links in it, is not the text as written (an href's &amp; or
 # &quot;, a CDATA a browser reads as a bogus comment, &#127; dropped from a host): the text cannot be checked whole,
 # and is not asked about (ADR-044 point 3, re-check 1). A Markdown autolink <https://...> is no tag (CommonMark: a
-# scheme of 2 to 32 characters, then anything but spaces and angle brackets); any other "<" and a letter starts one,
-# as in HTML, whatever the name holds (<x-card.v2>: re-check 2).
-AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>")
+# scheme of 2 to 32 characters, then anything but ASCII controls, the space and angle brackets: U+00A0 it may hold,
+# re-check 3); any other "<" and a letter starts one, as in HTML, whatever the name holds (<x-card.v2>: re-check 2).
+AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20\x7f<>]*>")
 TAG = re.compile(r"</?[A-Za-z]|<[!?]")
 NUMERIC_REFERENCE = re.compile(r"&#(?:[0-9]|[xX][0-9A-Fa-f])")
 NAMED_REFERENCE = re.compile(r"&([A-Za-z][A-Za-z0-9]*)(;?)")
