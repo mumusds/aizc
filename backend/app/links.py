@@ -357,9 +357,9 @@ def _written_host(parts: SplitResult) -> str | None:
 def reached_host(link: str) -> str | None:
     """The host a browser reaches for an absolute link, as `openable` reads it and the URL standard's host parser takes
     it; None when it has none it can reach (R4-01): no host, a port out of range or not a number, an IPv6 literal that
-    is none, a label UTS #46 refuses, an xn-- label that is no punycode or decodes to a label IDNA 2008 refuses (a
-    browser takes some of those, an emoji: a host in doubt reaches nowhere), or a host that ends in a number and is no
-    IPv4 address (example.123); an IPv4 address however written (0x7f.1) as its four numbers."""
+    is none, a name `ascii_host` refuses (as the model egress does: a host in doubt reaches nowhere), or a host that
+    ends in a number and is no IPv4 address (example.123); an IPv4 address however written (0x7f.1) as its four
+    numbers."""
     try:
         parts = urlsplit(link)
         host, _ = _written_host(parts), parts.port  # urlsplit checks the port's range and an IPv6 literal
@@ -369,15 +369,9 @@ def reached_host(link: str) -> str | None:
         return None
     if ":" in host:
         return host  # an IPv6 literal stays as it is
-    reached = _host(host)
+    reached = ascii_host(host)
     if reached is None:
         return None
-    for label in reached.split("."):
-        if label.startswith("xn--"):
-            try:
-                idna.ulabel(label)
-            except (idna.IDNAError, UnicodeError):
-                return None
     return _ipv4(reached) if _ends_in_a_number(reached) else reached
 
 
