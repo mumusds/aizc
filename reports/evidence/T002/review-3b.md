@@ -50,3 +50,15 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-R3-04 | 中 | 成功路径的测试只核对一条资源，无法发现批量标签漏写 | 成立 | 新用例经接口存入两条链接，模型只被问一次，两条资源都有 AI 标签与模型给的置信度；其中一条在任务运行前已有使用者的同键标签，只有它不存那个键 |
 
 修复在 `d4659db`；之后合入第 3a 片的新提交（`bc017d4`，带进合同分支 `b109892` 对计时用例的改动）。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`tests/unit/test_intent.py`、`tests/unit/test_links.py` 共 496 passed；ruff、mypy 通过。变异测试 `reports/runtime/t002-job/mutants/run5.sh`（在 `bc017d4` 上）16 个，全部被杀：不按浏览器整理、到不了主机的放过、只查原路径、只查消解后的路径、不认 `%2e`、`..` 不退一级、末尾的 `..` 不留目录、主机只认完全相同、路径区分大小写、Discord 不认版本、Markdown 目标不按解析器的结尾、单独的协议头也算网址、不注册结束记录、任何错误码都记 warning、只存第一条资源、别的资源的用户标签也算。
+
+## 第 4 轮
+
+受审 `38bd6cb`（第 3 轮的记录）。`raw/codex-review-20261208T034504Z-r4.jROZCb/review.json`，SHA-256 `9a5009958f0bcdc8b5f81198c013f175b0934f481bb5b8566b9bc4eb7a312f31`。高 1、中 2、低 0（6 → 6 → 4 → 3）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R4-01 | 高 | 浏览器拒绝的地址仍能通过模型入队检查 | 成立：`https://example.org:70000/doc` 的端口越界、`https://example.123/doc` 以数字结尾却不是 IPv4 地址，浏览器都打不开，`reached_host` 却给出主机 | `links.reached_host` 按 URL 标准的主机解析判断：端口越界或不是数字、不是地址的 IPv6 字面量、`xn--` 标签不是 punycode 或解码后 IDNA 2008 拒绝（比浏览器严，表情符号域名也算到不了：有疑问的不交给模型）、以数字结尾的主机按 URL 标准的 IPv4 解析器读不出地址，都返回 None；读得出的 IPv4（`0x7f.1`）返回四段数字。凭据用例加 6 条与 3 条对照（合法端口、十六进制写的 IPv4、德文变音的域名），入队用例加 2 条与 1 条对照，资源照常存入 |
+| T002-R4-02 | 中 | `invalid_output` 告警早于任务终态提交 | 成立：`_intent_ended` 在事务里写日志，`jobs.fail` 之后的 `before_commit` 失败会回滚，回收器再结束一次又记一条 | `JobType.ended` 可以返回 `AfterCommit`：`complete`、`fail`、`reap` 在结束任务的事务提交之后才执行它，回滚时不执行；`_intent_ended` 返回记 warning 的函数。新用例：写回的最后检查失败、事务回滚，没有 warning，任务仍在运行；租约到期后回收器以 `invalid_output` 结束，总共一条 |
+| T002-R4-03 | 中 | 删除应当重试的错误码会同时删掉对应测试用例 | 成立：参数由 `suggest.UNANSWERED` 生成 | 用例自己列出这 8 个错误码（`RETRIED`），逐个断言 `_ask` 返回 `worker.Retry`，预算拒绝仍是 `worker.Fail`，再断言 `UNANSWERED` 与这份列表相同 |
+
+修复在 `720ab78`；`185ceb8` 让 `reached_host` 直接用 `ascii_host`（T029 给模型出口写的同一条 IDNA 2008 检查），不再重复那段循环。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`test_probe_worker.py`、`test_cancel_retry_api.py`、`tests/integration/test_jobs.py`、`tests/integration/test_worker.py`、`tests/unit/test_intent.py`、`tests/unit/test_links.py` 共 902 passed（在 `720ab78` 上）；`185ceb8` 上 `test_intent_job.py` 与 `test_links.py` 297 passed；ruff、mypy 通过。变异测试 `run6.sh`（在 `720ab78` 上）与 `run6b.sh`（在 `185ceb8` 上）共 7 个，全部被杀：不查端口、不按 IPv4 解析以数字结尾的主机、不查 `xn--` 标签、八进制当十进制读、在事务里直接记 warning、回收器不执行提交后的动作、少一个重试的错误码。
