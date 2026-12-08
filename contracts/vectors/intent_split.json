@@ -399,6 +399,35 @@
         "https://xn--fa-hia.example/%E4%B8%AD%E6%96%87"
       ],
       "why": "国际化主机按浏览器的写法（UTS #46 非过渡映射，faß 不是 fass），路径按 UTF-8 百分号编码"
+    },
+    {
+      "input": "(https://example.org/a(b)#section) 说明",
+      "explicit_tags": [],
+      "user_note": "() 说明",
+      "resource_urls": [
+        "https://example.org/a(b)#section"
+      ],
+      "why": "链接前的括号由第一个不是链接自己打开的右括号闭合：a(b) 的括号与片段都属于链接"
+    },
+    {
+      "input": "#ai\r编程笔记 https://e.org",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "编程笔记",
+      "resource_urls": [
+        "https://e.org/"
+      ],
+      "why": "单独的回车也是一个换行，随开头的标签一起去掉"
+    },
+    {
+      "input": "正文\u2028#a",
+      "explicit_tags": [
+        "a"
+      ],
+      "user_note": "正文",
+      "resource_urls": [],
+      "why": "U+2028 也是一个换行，随结尾的标签一起去掉"
     }
   ]
 }

@@ -51,3 +51,19 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 | T002-R3-05 | 中 | 任务的结果表示不了每次调用的校验结果 | 成立：先坏后好时两次运行都是成功 | ADR-044 第 3 条：每次调用的校验结果记在那次的 `ai_runs.result.output_valid`（`176ebdc`；实现归 `intent` 任务分片） |
 
 修复后：`tests/unit/test_intent.py tests/security/test_intent_tags_api.py tests/security/test_generated_content_api.py tests/unit/test_links.py` 256 passed；`validation/test_reference.py` 127 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 第 4 轮
+
+受审 `6a1e3d6`。`raw/codex-review-20261208T011307Z-r4.286tZX/review.json`，SHA-256 `8e0adfc4c07125d1d8a70385e6e55df1972b5ef3a6efe8d253bd9b5ca15130a8`。高 1、中 4、低 0（7 → 5 → 5）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R4-01 | 高 | 签名下载链接会通过模型外发的检查 | 成立：`detect_secret` 不把 `sig=` 当信号，`intent.urls` 保留签名查询 | ADR-044 第 3 条：带用户信息、或查询与片段里有签名字段或密钥类字段的链接，整次存入不排 `intent` 任务（`0c3df1c`；实现归 `intent` 任务分片） |
+| T002-R4-02 | 中 | 短输入的判定不限制原文长度 | 成立：短输入不算空行与两端空白，一万个换行仍是短输入 | ADR-044 第 3 条：原文照写下的样子也不超过 300 个字符（`0c3df1c`） |
+| T002-R4-03 | 中 | 参考实现把括号里链接的片段认成标签 | 成立，复现：`a(b)` 在第一个右括号截断 | 参考实现按服务端，链接前的括号由第一个不是链接自己打开的右括号闭合；加向量（`0c3df1c`） |
+| T002-R4-04 | 中 | 通过校验的建议标签可能存不下 | 成立：同键两个置信度只能存一条；含 U+0000 的名称数据库存不下 | ADR-044 第 3 条：名称有控制字符、代理码位或键为空的，整份输出不合格；同键只取第一个（`0c3df1c`） |
+| T002-R4-05 | 中 | 单独的回车会留在备注开头 | 成立，复现：`_after_link` 只认 LF 与 CR LF | 两份实现的“一个换行”改为 `str.splitlines` 认的任何一个（`links.BREAKS`），CR LF 算一个；加两条向量（`0c3df1c`） |
+
+跟进意见（`IngestionItem.tags` 的客户端类型）：回执界面分片里已有，`a1239e5` 改写了它的说明。
+
+修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py tests/integration/test_identity.py` 408 passed；`validation/test_reference.py` 130 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
