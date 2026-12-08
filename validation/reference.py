@@ -11,8 +11,9 @@ import ipaddress
 import json
 import re
 import unicodedata
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, unquote
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, unquote, quote
 from bs4 import BeautifulSoup
+import idna
 from markdown_it import MarkdownIt
 
 TRACKING = {'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'fbclid', 'gclid'}
@@ -91,11 +92,28 @@ def _link_spans(text: str) -> list[tuple[int,int]]:
     return spans
 
 _SCP=re.compile(r'git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?')
+_URI_SAFE="!$&'()*+,;=:@/?-._~%"
 
 def _openable(link: str) -> str:
-    """git@host:path/repo(.git) 读作 https://host/path/repo（服务端 links.openable）；这里用到的其余链接原样。"""
+    """按服务端 links.openable 打开链接：git@host:path/repo(.git) 读作 https://host/path/repo；http(s) 链接的主机按
+    UTS #46 非过渡映射、不是 ASCII 的标签转 punycode（faß 是 xn--fa-hia，不是 fass），路径、查询、片段里 URI 不能直接
+    放的字符按 UTF-8 百分号编码（已有的转义保留，落单的 % 转义）。这里不处理用户信息与 IP 字面量（向量里没有）。"""
     found=_SCP.fullmatch(link)
-    return f'https://{found.group(1).lower()}/{found.group(2)}' if found else link
+    if found: return f'https://{found.group(1).lower()}/{found.group(2)}'
+    p=urlsplit(link)
+    if not p.hostname or p.username is not None: return link
+    host,port=p.netloc.partition(':')[0],p.netloc.partition(':')[2]
+    try: mapped=idna.uts46_remap(unquote(host),std3_rules=False)
+    except idna.IDNAError: return link
+    labels=[l if l.isascii() else 'xn--'+l.encode('punycode').decode('ascii') for l in mapped.split('.')]
+    esc=lambda part: quote(re.sub(r'%(?![0-9A-Fa-f]{2})','%25',part),safe=_URI_SAFE)
+    return urlunsplit((p.scheme.lower(),'.'.join(labels)+(':'+port if port else ''),esc(p.path),esc(p.query),esc(p.fragment)))
+
+# RFC 3986 的绝对 http(s) URI（服务端 links.absolute_uri 的这一部分）：主机是注册名或方括号里的 IPv6
+_UNRES=r"[A-Za-z0-9._~-]"; _PCT=r"%[0-9A-Fa-f]{2}"; _SUB=r"[!$&'()*+,;=]"
+_PCHAR=rf"(?:{_UNRES}|{_PCT}|{_SUB}|[:@])"
+_HTTP_URI=re.compile(rf"https?://(?:(?:{_UNRES}|{_PCT}|{_SUB})*|\[[0-9A-Fa-f:.]+\])(?::[0-9]*)?(?:/{_PCHAR}*)*"
+                     rf"(?:\?(?:{_PCHAR}|[/?])*)?(?:#(?:{_PCHAR}|[/?])*)?")
 
 def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[tuple[int,int]]]:
     """#标签：# 在开头，或前一个字符不是 \\w、/、&、#；到空白（SPACE）、#、TAG_STOP 或链接为止；末尾的 . 与 : 不算；
@@ -146,8 +164,9 @@ def parse_intent(text: str) -> dict:
     tags,tag_spans=_tag_spans(text,links)
     urls=[]
     for a,b in links:
-        try: urls.append(canonical_url(_openable(text[a:b])))
-        except ValueError: pass
+        try: url=canonical_url(_openable(text[a:b]))
+        except ValueError: continue
+        if _HTTP_URI.fullmatch(url): urls.append(url)
     urls=list(dict.fromkeys(urls))
     return {'raw_input':text,'explicit_tags':tags,'suggested_tags':[],
             'user_note':split_note(text,links+tag_spans),'resource_urls':urls,'scope':'single' if len(urls)<=1 else 'batch',
