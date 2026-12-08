@@ -333,6 +333,9 @@ def test_every_journey_and_decision_is_claimed_by_a_requirement():
     journeys = set(re.findall(r'^## \d+\. (J\d\d) —', read('docs/03_USER_JOURNEYS.md'), re.M))
     assert journeys == {j for r in REQS for j in r['journeys']}
     assert PAGE_IDS == {d for r in REQS for d in r['design']}, '每个界面至少被一条需求引用'
+    for page in load('design/pages.json')['pages']:  # 需求引用的界面，界面清单里也列着这条需求（ADR-045）
+        base = page.get('variant_of', page['id'])
+        assert {r['id'] for r in REQS if base in r['design']} <= set(page['requirements']), page['id']
 
 
 def test_task_graph():
@@ -360,6 +363,7 @@ def test_task_graph():
             assert (R / path).is_file(), (t['id'], path)
         assert set(t['design']) <= PAGE_IDS, (t['id'], t['design'])
     assert set(TASKS['T099']['requirements']) == {r['id'] for r in REQS}
+    assert set(TASKS['T099']['depends_on']) == set(TASKS) - {'T000', 'T099'}  # 发布评测在其余全部任务之后（ADR-045）
 
 
 def test_task_acceptance_is_the_requirement_acceptance():

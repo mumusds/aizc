@@ -1649,15 +1649,16 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
      - `design/app.css` 怎么改、三页基线怎么重新生成，在 T099 做这三页的整页比对时一起做（基线是合同，ADR-034、ADR-038 已把比对放在那里）。
    - **外壳归新任务 T063（应用外壳与首页，M2）。** docs/14 第 1 节的外壳（左侧导轨、顶栏、状态栏）、首页的五个示例与“最近存入”都由它实现，同一浏览器的跨标签页退出与换账号也归它。
      - 原来没有任务负责跨标签页：在一个标签页退出以后，别的标签页还显示着私人内容，直到它的下一次请求得到 401（M1 报告“已知问题”，`tasks/IDEAS.md`）。
-     - T061 登录页那一片停审以后的修复，2026-12-08 补做的收口复核又报了一条高级、两条中级（`reports/evidence/ADR-045/review.md`）。这块审了 13 次都没有收敛，按审核规则第 5 条换一种写法：T063 用跨标签页的通知重做，不在原写法上再补。
+     - T061 登录页那一片停审以后的修复，2026-12-08 补做的收口复核又报了一条高级、两条中级（`reports/evidence/ADR-045/review.md`；其中一条中级在受审的 `93b78b9` 里成立，后来由 `048c741` 修好）。这块原先审了 9 次都没有收敛（各轮 8、8、8，收口复核 4，再复核 4、3、2、2、2，`reports/evidence/T061/review-signin.md`），补做的是第 10 次。按审核规则第 5 条换一种写法：T063 用跨标签页的通知重做，不在原写法上再补。
      - 放在 M2，让这个隐私问题早些修掉。T063 依赖 T039（`listResources`）、T008（“最近存入”的行点开进阅读页）、T061、T037。
+     - 保险箱条目（类型 `secret`）没有正文，阅读器不处理它（docs/10）。“最近存入”里这种行只显示标签与种类（docs/14），不能点开；点开进保险箱页由 T044 接上。
      - “最近存入”的星标数由 T004 接上：没有真实采样时不显示数字，不编造。
      - 导轨只列已经实现的视图。T063 之后新增视图的任务，把自己的入口加进导轨。
      - 以下各项由各自的任务接进外壳，在它们的步骤里写明：
        - “最近存入”的星标数：T004；
        - 待看与提醒的数字：T040、T041；
        - 通知入口：T042；
-       - 状态栏的保险箱状态：T044。
+       - 状态栏的保险箱状态，“最近存入”里保险箱条目的入口：T044。
 5. **`live_search_guard` 设为关闭的含义：边输边搜的防护不能关。**
    - docs/31 第 4 节的三条总是生效：命中敏感规则的不发，看起来正要输入凭据的不发，用了 `/加密` 的不发。
    - `live_search_guard` 保留在接口里（已经存下的偏好照旧读写），设为 false 不改变行为；OpenAPI 的说明照此改，设置页不提供这个开关。
@@ -1687,7 +1688,9 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
       - 同样的两处也加进 `contracts/content.schema.json` 的 `Block`（`id` 82、`content_hash` 64），两份合同对同一个块的结论一致；
       - `AISettings.revision`：19。
     - 理由：有的 Draft 2020-12 校验器用 Python 的 `re`，`$` 会放过末尾的换行；有了长度上限，定长字段带换行的值就过不去了。
-    - 变长字段（`id`、`revision`）的短值带上换行，仍可能被这类校验器放过。运行时（pydantic-core 的正则）会拒绝，记为已知边界。
+    - 变长字段（`id`、`revision`）的短值带上换行，仍可能被这类校验器放过。
+      - `AISettings.revision`：接口的 Pydantic 模型在运行时拒绝（pydantic-core 的正则里 `$` 只认文本末尾）。接口模型同时加上与合同相同的长度上限（`backend/app/api/schemas.py` 的三个字段），`tests/contract/test_auth_contract.py` 逐项比对。
+      - `ContentBlock.id`：现在还没有运行时模型。T007 校验块时除了按 `content.schema.json` 校验，还要整串匹配（Python 用 `re.fullmatch`），写进 T007 的步骤。
 12. **敏感检测的七处有意差异收为合同。**
     - 两份实现与 `validation/reference_v2.py` 有七处有意的差异（`reports/evidence/T037/review.md` 的“与参考实现的有意差异”）：
       - ASCII 词边界；
@@ -1724,7 +1727,9 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **迁移方式。** 不涉及数据。三个 M4 接口还没有实现，`Idempotency-Key` 收紧不影响已有调用方。
 
 **测试。**
-- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖全部任务、覆盖全部需求。
+- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）。
+- 接口模型：`tests/contract/test_auth_contract.py` 比对三个字段的长度上限。
+- 边输边搜的防护：`frontend/apps/web/src/home.test.tsx` 的“what live search may not send is never sent”对已存的 `live_search_guard` 为 true 与 false 各跑一遍。
 - OpenAPI 的改动：生成的 `contracts/openapi.json` 与 docs 档的合同校验。
 - 两份文案目录的键一致：现有的目录测试。
 - 四档验证与生成文档的一致性检查（`scripts/gen_docs.py`）。

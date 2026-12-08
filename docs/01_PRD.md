@@ -2,7 +2,7 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
-机器可读的需求表是 `contracts/requirements.json`（62 条），与任务、接口、门禁的对应关系见 [需求追踪矩阵](24_REQUIREMENTS_TRACEABILITY.md)。本文解释这些需求为什么存在、彼此怎么配合。
+机器可读的需求表是 `contracts/requirements.json`（63 条），与任务、接口、门禁的对应关系见 [需求追踪矩阵](24_REQUIREMENTS_TRACEABILITY.md)。本文解释这些需求为什么存在、彼此怎么配合。
 
 ## 1. 使用者的问题与对应能力
 
