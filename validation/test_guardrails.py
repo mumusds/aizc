@@ -242,18 +242,17 @@ def test_the_manifest_check_holds_every_field_but_its_time(tmp_path, monkeypatch
 
 
 def test_the_manifest_check_names_an_unlisted_file_without_reading_it(tmp_path, monkeypatch):
-    """没列进清单的文件只报路径：它可能很大，也可能读不了（再复核 1）。"""
+    """没列进清单的文件只报路径：它可能很大，也可能读不了（再复核 1）。记下检查读了哪些文件，不靠文件权限
+    （以 root 运行时权限拦不住读取，再复核 2）。"""
     (tmp_path / 'a.txt').write_text('a\n', encoding='utf-8')
     monkeypatch.setattr(verify_script, 'R', tmp_path)
     (tmp_path / 'MANIFEST.json').write_text(json.dumps(verify_script.build_manifest()), encoding='utf-8')
-    unreadable = tmp_path / 'b.bin'
-    unreadable.write_bytes(b'b')
-    unreadable.chmod(0)
-    try:
-        report = verify_script.check_manifest()
-    finally:
-        unreadable.chmod(0o600)
+    (tmp_path / 'b.bin').write_bytes(b'b')
+    read, real = [], Path.read_bytes
+    monkeypatch.setattr(Path, 'read_bytes', lambda self: read.append(self.name) or real(self))
+    report = verify_script.check_manifest()
     assert report['status'] == 'FAIL' and report['unlisted'] == ['b.bin']
+    assert 'a.txt' in read and 'b.bin' not in read
 
 
 @pytest.mark.parametrize('argv,kind', [
