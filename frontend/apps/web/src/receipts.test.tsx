@@ -46,6 +46,7 @@ const ID = '11111111-1111-4111-8111-111111111111';
 const OTHER = '44444444-4444-4444-8444-444444444444'; // a second save's ingestion
 const resource = (n: number) => `55555555-5555-4555-8555-${String(n).padStart(12, '0')}`;
 const save = (n: number) => `66666666-6666-4666-8666-${String(n).padStart(12, '0')}`; // a further save's ingestion
+const SAVE = /^66666666-6666-4666-8666-\d{12}$/; // the whole of such an ingestion's id
 const RECEIPT = {
   ingestion_id: ID,
   job_id: '22222222-2222-4222-8222-222222222222',
@@ -194,8 +195,8 @@ async function home(
         Promise.resolve(answer).then(resolve, reject);
       });
     }
-    const asked = path.slice('/ingestions/'.length); // a status read is of one of the saves the tests make
-    if (path.startsWith('/ingestions/') && [ID, OTHER, save(0).slice(0, 24)].some((id) => asked.startsWith(id))) {
+    const asked = path.slice('/ingestions/'.length); // a status read (getIngestion) is of a save the tests make
+    if (method === 'GET' && path.startsWith('/ingestions/') && (asked === ID || asked === OTHER || SAVE.test(asked))) {
       gets.push(path);
       if (hangReads) {
         return new Promise<Response>((_, reject) =>
