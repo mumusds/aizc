@@ -128,3 +128,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 入队用例加：带点的自定义标签、`&copy 2026`、`?lang=zh&region=cn`（按 HTML 读有 `&reg`，宁可不问），都不排任务；对照 `&buffer;`、`AT&T` 排任务。
 
 修复在 `d0fce5c`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 524 passed；ruff、mypy 通过。变异测试 `run11.sh`（在 `d0fce5c` 上）5 个，全部被杀：不去掉自动链接、标签名只认旧的字符、不认旧名称、任何带分号的名称都算、不查标记。
+
+## 收口复核的复核 3
+
+只审复核 2 的修复（`5f205f5..ea8c246`）。`raw/codex-review-20261208T051325Z-rclosing.qD2twi/review.json`，SHA-256 `14b8a959edc4016d408d38ad53519dec4ef8d1792e7fa71c70f97b92da37974e`。高 0、中 1、低 0（复核 2 是 2，减少了）：不通过，接着复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| CLOSE-01 | 中 | 合法自动链接中的不换行空格会让整次存入失去建议标签 | 成立：`AUTOLINK` 用 Python 的 `\s`，它包含 U+00A0，CommonMark 的自动链接却只排除 ASCII 控制字符与空格；`<https://e.org/a b>`（中间是 U+00A0）被当成标签 | 按 CommonMark 排除 ASCII 控制字符（U+0000 到 U+001F、U+007F）、空格与尖括号；自动链接的目标整段也当一条链接查凭据（命令栏写在句子里的链接在 U+00A0 处就结束，后面的 `?sig=` 会漏掉） |
+
+跟进意见：`<zz:a<U+0007>b>` 不是 CommonMark 的自动链接，改前改后都当成自动链接放过；修正字符范围以后它算标签，不排任务，加作反向用例。
+
+入队用例加：含 U+0007 的 `<zz:…>` 与 `<https://e.org/a<U+00A0>?sig=abc>` 不排任务；对照 `<https://e.org/a<U+00A0>b>` 排任务。
+
+修复在 `4c577c5`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 527 passed；ruff、mypy 通过。变异测试 `run12.sh`（在 `4c577c5` 上）3 个，全部被杀：自动链接按 `\s` 排除、只排除空格、不查自动链接的目标。
