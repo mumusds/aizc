@@ -409,13 +409,15 @@ def test_a_user_s_tag_written_while_the_job_stores_the_model_s_stands_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Two transactions at once: once the model has answered and the job is about to store its tags, a save merging
-    into the resource locks its row and writes its user's tag of a key the model gave (pipeline._merge, _tag); the
-    job's write waits for it, then leaves that key out."""
+    into the resource locks its row and writes its user's tag of a key the model gave, a tag the workspace has already
+    (pipeline._merge, _tag: a new one would hold the job up on the tag's own row instead); the job's write waits for
+    it, then leaves that key out."""
     fake.reply_for("intent", reply())
     receipt = saver.save(ACCEPTANCE, **SENT)
     ingest_only(engine)
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     ws, resource = saver.account.workspace_id, item["resource_id"]
+    saver.rows("INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, '编程', '编程') RETURNING id", ws)
     storing, merged = threading.Event(), threading.Event()
     store = suggest._store
 
@@ -431,10 +433,6 @@ def test_a_user_s_tag_written_while_the_job_stores_the_model_s_stands_alone(
     assert storing.wait(timeout=30)
     with psycopg.connect(live_db.admin_url) as merging, live_db.admin() as looking:
         merging.execute("SELECT id FROM resources WHERE id = %s FOR UPDATE", (resource,))
-        merging.execute(
-            "INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, '编程', '编程') ON CONFLICT DO NOTHING",
-            (ws,),
-        )
         merging.execute(
             """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
                SELECT %s, %s, id, 'user' FROM tags WHERE workspace_id = %s AND normalized_name = '编程'""",
