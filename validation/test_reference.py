@@ -58,6 +58,7 @@ def test_intent_split_vectors(case):
     intent=parse_intent(case['input'])
     assert intent['explicit_tags']==case['explicit_tags']
     assert intent['user_note']==case['user_note']
+    assert intent['resource_urls']==case['resource_urls']
     schema=json.loads((R/'contracts/intent.schema.json').read_text())
     Draft202012Validator(schema,format_checker=FormatChecker()).validate(intent)
 

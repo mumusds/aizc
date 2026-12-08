@@ -17,6 +17,7 @@ CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/intent_split
 def test_the_input_splits_as_the_vector_says(case: dict[str, Any]) -> None:
     said = intent.split(case["input"])
     assert (list(said.tags), said.note) == (case["explicit_tags"], case["user_note"])
+    assert list(intent.urls(case["input"])) == case["resource_urls"]
 
 
 @pytest.mark.parametrize(
@@ -47,4 +48,20 @@ def test_tags_are_found_outside_links_and_the_rest_is_kept(text: str, tags: list
 def test_a_long_text_splits_in_linear_time(text: str) -> None:
     started = time.perf_counter()
     intent.split(text)
+    intent.urls(text)
     assert time.perf_counter() - started < 3.0
+
+
+def test_no_key_is_made_of_a_run_longer_than_a_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NFKC can make a run many times longer (U+FDFA is 18 characters): a run too long for a tag is left as it is."""
+    keyed: list[str] = []
+    made = intent.key
+
+    def key(name: str) -> str:
+        keyed.append(name)
+        return made(name)
+
+    monkeypatch.setattr(intent, "key", key)
+    long = "\ufdfa" * (intent.TAG_MAX + 1)
+    said = intent.split(f"#{long} #ok")
+    assert (said.tags, said.note, keyed) == (("ok",), f"#{long}", ["ok"])

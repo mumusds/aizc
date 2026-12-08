@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T00:42:49Z",
+  "created_at": "2026-12-08T01:00:10Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14689004,
+  "total_bytes": 14694714,
   "files": [
     {
       "path": ".gitignore",
@@ -139,8 +139,8 @@
     },
     {
       "path": "contracts/vectors/intent_split.json",
-      "bytes": 7741,
-      "sha256": "e602aaf7bf3b2c18913b92729115cbf24b24671215efd4677141ea1b32b7e608"
+      "bytes": 10398,
+      "sha256": "581b183a454518c99cbc18bf84cfc3d78070d12af5f1e347469a3f2eff3514c1"
     },
     {
       "path": "contracts/vectors/link_file.json",
@@ -669,8 +669,8 @@
     },
     {
       "path": "docs/11_ALGORITHMS.md",
-      "bytes": 8954,
-      "sha256": "20fdec5082aa8c9b6f6dc16263d8ff674db2cf7b6b20ddc39145e37bfce1ea12"
+      "bytes": 9080,
+      "sha256": "84ddb780541fea9de5d140e1416018b7402891638fe559e769f17b2052011e42"
     },
     {
       "path": "docs/12_AI_PROVIDERS_PROMPTS.md",
@@ -694,8 +694,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 6681,
-      "sha256": "282b99653b072a473973f9f3897d05643a43657e5ac073b06d16b2a4b1a2e4f2"
+      "bytes": 6789,
+      "sha256": "33aaf7c05f40a7edf524bdfdb5d5a4c7e94728a442be344d77bcfa25cc7ef41d"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 280644,
-      "sha256": "d31efc5c3036485fa4ad3986300544720a6258a914cd65a3511e9b800f95fb1e"
+      "bytes": 282627,
+      "sha256": "39613247b0f67e1fed7bb83eaeff75cc77422663f9260f8d7a7b0bc95406fc09"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 30148,
-      "sha256": "345533a34f25abd9b5c2fee24739e809144f7fbeb38c71f50afb97031aa99f53"
+      "bytes": 30302,
+      "sha256": "128269681376bf61d1f90539f498c36a93db1cb391a7cf0cfbb5e34df37661b9"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/reference.py",
-      "bytes": 13577,
-      "sha256": "02e08a1e477c89fbd1176f25de951afee4b307daf4be22be7ab28630b1bb0fe5"
+      "bytes": 14201,
+      "sha256": "ef73123111c58df452fa3a216955898ffcad138314fe9fd62e47c084990909fe"
     },
     {
       "path": "validation/reference_v2.py",
@@ -1429,8 +1429,8 @@
     },
     {
       "path": "validation/test_reference.py",
-      "bytes": 9830,
-      "sha256": "a43b167380300c22bbb3c4a2859af139cb8cd44e18299e8133482f8047c656a0"
+      "bytes": 9888,
+      "sha256": "cad6fa5d30e060b3740a6627b3458499ee75432e33f76c8e3a3b964e982448ed"
     },
     {
       "path": "validation/test_reference_v2.py",

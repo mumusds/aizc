@@ -74,9 +74,9 @@ _QUOTES={'(':')',"'":"'",'[':']'}  # 与服务端 links.QUOTES 相同
 
 def _link_spans(text: str) -> list[tuple[int,int]]:
     """普通链接（scheme 不分大小写，到空白、<、>、"、中文标点为止；末尾的 .,;:!?' 与没有配对的右括号不算）与
-    git@host:path 地址。Markdown 链接等写法以服务端的 links.link_spans 为准，这里不覆盖。"""
-    spans=[]
-    for match in _LINK.finditer(text):
+    git@host:path 地址。从上一条链接实际的结尾接着找。Markdown 链接等写法以服务端的 links.link_spans 为准，这里不覆盖。"""
+    spans,at=[],0
+    while (match:=_LINK.search(text,at)) is not None:
         s=match.group()
         before=text[match.start()-1] if match.start() else ''
         if before in _QUOTES and _QUOTES[before] in s:  # 链接前的括号、引号由它自己之后的那一个闭合
@@ -87,11 +87,19 @@ def _link_spans(text: str) -> list[tuple[int,int]]:
             if t==s: break
             s=t
         spans.append((match.start(),match.start()+len(s)))
+        at=match.start()+max(len(s),1)
     return spans
+
+_SCP=re.compile(r'git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?')
+
+def _openable(link: str) -> str:
+    """git@host:path/repo(.git) 读作 https://host/path/repo（服务端 links.openable）；这里用到的其余链接原样。"""
+    found=_SCP.fullmatch(link)
+    return f'https://{found.group(1).lower()}/{found.group(2)}' if found else link
 
 def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[tuple[int,int]]]:
     """#标签：# 在开头，或前一个字符不是 \\w、/、&、#；到空白（SPACE）、#、TAG_STOP 或链接为止；末尾的 . 与 : 不算；
-    键为空、只有数字、超过 80 个字符的不是标签。同键（NFKC、去首尾空白、casefold）只算一次，至多 20 个不同的。"""
+    写下的超过 80 个字符、键为空或只有数字的不是标签。同键（NFKC、去首尾空白、casefold）只算一次，至多 20 个不同的。"""
     starts={a for a,_ in links}
     inside=lambda i: any(a<=i<b for a,b in links)
     names,keys,spans=[],[],[]
@@ -101,8 +109,9 @@ def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[t
         while j<len(text) and j not in starts and text[j] not in SPACE and text[j]!='#' and text[j] not in TAG_STOP: j+=1
         while j>i+1 and text[j-1] in '.:': j-=1
         body=text[i+1:j]
+        if len(body)>80: continue  # 先看写下的长度，不为更长的一段做规范化
         key=unicodedata.normalize('NFKC',body).casefold().strip()
-        if not key or body.isdecimal() or len(body)>80: continue
+        if not key or key.isdecimal(): continue  # 规范化以后只有数字（#123、#①）
         if key not in keys:
             if len(keys)==20: continue
             keys.append(key); names.append(body)
@@ -137,7 +146,7 @@ def parse_intent(text: str) -> dict:
     tags,tag_spans=_tag_spans(text,links)
     urls=[]
     for a,b in links:
-        try: urls.append(canonical_url(text[a:b]))
+        try: urls.append(canonical_url(_openable(text[a:b])))
         except ValueError: pass
     urls=list(dict.fromkeys(urls))
     return {'raw_input':text,'explicit_tags':tags,'suggested_tags':[],
