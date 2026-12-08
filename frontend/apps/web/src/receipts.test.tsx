@@ -41,6 +41,8 @@ const SAVED = {
   default_ai_policy: {},
 };
 const ID = '11111111-1111-4111-8111-111111111111';
+const OTHER = '44444444-4444-4444-8444-444444444444'; // a second save's ingestion
+const resource = (n: number) => `55555555-5555-4555-8555-${String(n).padStart(12, '0')}`;
 const RECEIPT = {
   ingestion_id: ID,
   job_id: '22222222-2222-4222-8222-222222222222',
@@ -187,7 +189,7 @@ async function home(
         Promise.resolve(answer).then(resolve, reject);
       });
     }
-    if (path === `/ingestions/${ID}` && method === 'GET') {
+    if ((path === `/ingestions/${ID}` || path === `/ingestions/${OTHER}`) && method === 'GET') {
       gets.push(path);
       if (hangReads) {
         return new Promise<Response>((_, reject) =>
@@ -399,21 +401,9 @@ test('each item is a row with its type, title and state, a text a snippet, a fai
   assert.ok(page.container.querySelector('.pill--danger'), 'a failure is told in the danger tone too');
 });
 
-test("a stored item shows its tags as the user's, each written #name; one not stored yet shows none (ADR-044)", async (t) => {
-  const items = [
-    item({ id: 'a', status: 'succeeded', tags: ['ai', 'Rust'] }),
-    item({ id: 'b', status: 'duplicate', tags: ['ai', '旧的'] }),
-    item({ id: 'c', status: 'queued', tags: ['ai'] }),
-    item({ id: 'd', status: 'failed', tags: ['ai'], warnings: ['ITEM_FAILED'] }),
-    item({ id: 'e', status: 'succeeded', tags: [] }),
-    item({ id: 'f', status: 'succeeded', tags: null }),
-  ];
-  const page = await home(t, { statuses: [status('partial', items)] });
-  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
-  await page.enter();
-  await page.wait(0);
-  const tagged = (name: string) => ({ name: zh['receipt.tag'].replace('{name}', name), by: zh['tag.by_user'] });
-  const feet = [...(page.section()?.querySelectorAll('.row') ?? [])].map((row) => {
+/** Each row's tags (its foot), as the page shows them: each one's name and whose it says it is; null for no foot. */
+const feet = (page: Awaited<ReturnType<typeof home>>) =>
+  [...(page.section()?.querySelectorAll('.row') ?? [])].map((row) => {
     const foot = row.querySelector('.row__foot');
     return (
       foot &&
@@ -423,7 +413,58 @@ test("a stored item shows its tags as the user's, each written #name; one not st
       }))
     );
   });
-  assert.deepEqual(feet, [[tagged('ai'), tagged('Rust')], [tagged('ai'), tagged('旧的')], null, null, null, null]);
+const tagged = (name: string) => ({ name: zh['receipt.tag'].replace('{name}', name), by: zh['tag.by_user'] });
+
+test("a stored item shows its tags as the user's, each written #name; one not stored yet shows none (ADR-044)", async (t) => {
+  const items = [
+    item({ id: 'a', status: 'succeeded', resource_id: resource(1), tags: ['ai', 'Rust'] }),
+    item({ id: 'b', status: 'duplicate', resource_id: resource(2), tags: ['ai', '旧的'] }),
+    item({ id: 'c', status: 'needs_action', resource_id: resource(3), tags: ['ai'] }), // has one, not stored
+    item({ id: 'd', status: 'failed', warnings: ['ITEM_FAILED'] }),
+    item({ id: 'e', status: 'succeeded', resource_id: resource(4), tags: [] }),
+    item({ id: 'f', status: 'succeeded', resource_id: resource(5), tags: null }),
+  ];
+  const page = await home(t, { statuses: [status('partial', items)] });
+  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(feet(page), [
+    [tagged('ai'), tagged('Rust')],
+    [tagged('ai'), tagged('旧的')],
+    null,
+    null,
+    null,
+    null,
+  ]);
+});
+
+test("a resource's tags read with a later save show on its rows in every receipt (ADR-044)", async (t) => {
+  const page = await home(t, {
+    post: (_, n) => {
+      const ingestion = n === 1 ? ID : OTHER;
+      return json(202, { ...RECEIPT, ingestion_id: ingestion, status_url: `/api/v1/ingestions/${ingestion}` });
+    },
+    statuses: [
+      status('completed', [item({ status: 'succeeded', resource_id: resource(1), tags: ['ai'] })]),
+      {
+        ...status('completed', [
+          item({ id: 'b', status: 'duplicate', resource_id: resource(1), tags: ['ai', 'rust'] }),
+        ]),
+        id: OTHER,
+      },
+    ],
+  });
+  await page.type('#ai 编程笔记 https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(feet(page), [[tagged('ai')]]); // ended: read no more
+  await page.type('#rust https://github.com/xxx/xxx');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(feet(page), [
+    [tagged('ai'), tagged('rust')],
+    [tagged('ai'), tagged('rust')],
+  ]); // the later first
 });
 
 test('offline, nothing is sent: the receipt says not saved and the input is back in the bar', async (t) => {
