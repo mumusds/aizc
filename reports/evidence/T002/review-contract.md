@@ -85,3 +85,18 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 - T049 接入 `link_extract` 时要保留 `link_file.json` 的逐行备注，两种输入模式在文档里分开写：转给 T049，本 PR 不改。
 
 修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/contract tests/security/test_generated_content_api.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py` 491 passed；`validation/test_reference.py validation/test_contracts.py` 319 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 收口复核
+
+只审第 5 轮之后的修复（`be30292..a6d8cb0`）。`raw/codex-review-20261208T013617Z-rclosing.fyeRAc/review.json`，SHA-256 `da44536b42bafe5633f5cbaa2fc07952e6a04ab33a580190bdda248c4631dbf0`。高 1、中 1、低 0，没有通过。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-C1-01 | 高 | 带 DNS 根点的回调主机会漏过凭据检查 | 成立：`links.openable` 保留 `hooks.slack.com.` 的末尾点 | ADR-044 第 3 条：回调地址的主机去掉末尾的点再比；有点、没点成对的用例归 `intent` 任务分片（`e98ae0b`） |
+| T002-C1-02 | 中 | 参考实现丢掉带中文路径的 IPv6 链接 | 成立，复现：`https://[2001:db8::1]/文档` 的 `resource_urls` 为空，是第 5 轮的分隔符检查把 `[2001` 当成主机 | 参考实现按服务端单独处理方括号里的 IPv6 字面量（转小写、端口照留、路径照样编码）；加向量（`e98ae0b`） |
+
+修复后：`validation/test_reference.py validation/test_contracts.py` 320 passed；`tests/unit/test_intent.py tests/unit/test_links.py` 219 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过。
+
+## 收口复核的复核
+
+只审上面的修复（`a6d8cb0..e98ae0b`）。`raw/codex-review-20261208T014254Z-rclosing.bH4Pqg/review.json`，SHA-256 `7c4ee7018df68a45d16b6ba2866ef92c200e8fd8450522304ef072a2cd497952`。高 0、中 0、低 0：**收口复核通过**，受审 `e98ae0b`。之后只有这份记录与合并 main 的提交。
