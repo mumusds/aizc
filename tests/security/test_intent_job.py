@@ -21,7 +21,7 @@ from test_ingestions_api import Saver
 from test_intent_tags_api import ACCEPTANCE, saver, tags_of
 
 from app import pipeline, worker
-from app.ai import adapter, generate, outbound, suggest
+from app.ai import adapter, generate, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig
 
@@ -214,10 +214,10 @@ def test_content_no_remote_model_may_take_is_sent_nowhere(
 
 
 def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
-    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch, fake: Recording, live_config: AppConfig
+    saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its text holds a link routing never saw (ADR-044 point 3): an item whose resource the database refuses. No job
-    is queued, and a request about it is made of no save."""
+    is queued (a request about it is made of no save either: test_generate_save.py)."""
     made, bad = pipeline._resource, "https://e.org/bad"
 
     def refused(raw: dict[str, Any], link: str | None, around: str) -> dict[str, Any]:
@@ -231,14 +231,6 @@ def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
     items = saver.status(receipt["ingestion_id"])["items"]
     assert [item["status"] for item in items] == ["failed", "succeeded"]
     assert intent_jobs(saver, receipt["ingestion_id"]) == []
-    ingestion = uuid.UUID(receipt["ingestion_id"])
-    asked = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}
-    made_one = [uuid.UUID(items[1]["resource_id"])]
-    request = generate.Request("intent", "intent-v3", made_one, lambda: lambda _: asked, ingestion_id=ingestion)
-    got = generate.step(
-        engine, live_config, saver.account.workspace_id, saver.account.user_id, request, lease=None, fake=fake
-    )
-    assert got == generate.Skipped("save_changed") and fake.calls == []
 
 
 def test_a_model_that_answers_no_has_the_job_tried_again(
@@ -279,27 +271,6 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         pass
     assert [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]] == ["succeeded"]
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
-
-
-def test_a_save_changed_since_is_not_generated_for(
-    saver: Saver, fake: Recording, engine: Engine, live_config: AppConfig
-) -> None:
-    """The intent job names every resource its save made or merged into; a request naming some is made of no save."""
-    receipt = saver.save("https://e.org/x https://e.org/y 两篇")
-    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
-        pass
-    made = [uuid.UUID(item["resource_id"]) for item in saver.status(receipt["ingestion_id"])["items"]]
-    ws, user, ingestion = saver.account.workspace_id, saver.account.user_id, uuid.UUID(receipt["ingestion_id"])
-
-    asked = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}
-
-    def ask(ids: list[uuid.UUID]) -> object:
-        request = generate.Request("intent", "intent-v3", ids, lambda: lambda _: asked, ingestion_id=ingestion)
-        return generate.step(engine, live_config, ws, user, request, lease=None, fake=fake)
-
-    assert ask(made[:1]) == generate.Skipped("save_changed")
-    assert fake.calls == []
-    assert isinstance(ask(made), outbound.Reply) and len(fake.calls) == 1  # every one: made of the save
 
 
 def test_a_save_without_text_is_asked_nothing() -> None:
