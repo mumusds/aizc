@@ -35,6 +35,7 @@ import socket
 import ssl
 import time
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -136,7 +137,14 @@ class _PageResponse(outbound._BoundedResponse):
         self._version = ""  # of the status line last read, as sent: http.client reads HTTP/1.2 as 1.1
         self._recorded = _Recorded(self.fp)
         self.fp = cast(Any, self._recorded)
-        super().begin()
+        try:
+            super().begin()
+            self.headers.get_params()  # a multipart type's the email parser has read already, raising as it does here
+        except ValueError:  # an RFC 2231 continuation number int() refuses (more than 4300 digits)
+            self._close_conn()  # type: ignore[attr-defined]
+            raise (
+                http.client.IncompleteRead(b"") if self.cut_off() else _BadFraming("unreadable parameters")
+            ) from None
         self._recorded.on = False
 
     def _read_status(self) -> tuple[str, int, str]:
@@ -144,10 +152,12 @@ class _PageResponse(outbound._BoundedResponse):
         block is checked as the final one is, and dropped before the next is read: only one block is ever kept."""
         while True:  # a stream of interim replies ends at the deadline, which shuts the socket down
             self._recorded.lines.clear()
-            version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
-            if not STATUS_LINE.fullmatch(b"".join(self._recorded.lines)):  # int() took 0200, +200, 2_00 as 200
-                self._close_conn()  # type: ignore[attr-defined]
-                raise _BadFraming("bad status line")
+            try:
+                version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
+            except http.client.BadStatusLine:  # RemoteDisconnected, for no line at all, included
+                self._check_status_line()
+                raise
+            self._check_status_line()
             self._version = version
             self._recorded.lines.clear()  # the status line is no field line
             if status >= 200:
@@ -160,6 +170,19 @@ class _PageResponse(outbound._BoundedResponse):
             if not self.well_formed():
                 self._close_conn()  # type: ignore[attr-defined]
                 raise _BadFraming("bad interim header block")
+
+    def _check_status_line(self) -> None:
+        """The status line just read, as RFC 9112 section 4 has it, its code exactly three digits: http.client's int()
+        takes 0200, +200 and 2_00 as 200, and the BadStatusLine it raises itself (20, abc, no HTTP/ version) would pass
+        for a connection that failed. A line ended by the end of the file is a reply cut off; no line at all is no reply
+        (http.client's RemoteDisconnected)."""
+        line = b"".join(self._recorded.lines)
+        if line and not line.endswith(b"\n"):
+            self.close()  # http.client may have closed the connection already
+            raise http.client.IncompleteRead(b"")
+        if line and not STATUS_LINE.fullmatch(line):
+            self.close()  # http.client may have closed the connection already
+            raise _BadFraming("bad status line")
 
     def well_formed(self) -> bool:
         """Whether every line of the header block last read is a field line and its framing fields are
@@ -307,37 +330,31 @@ def _media_type(response: http.client.HTTPResponse) -> str:
     return media if MEDIA_TYPE.fullmatch(media) else ""
 
 
-def _charset(response: http.client.HTTPResponse) -> str | None:
-    """The charset parameter, lowercased; None when there is none, or when the parameters cannot be read: the email
-    parser raises ValueError for an RFC 2231 continuation number int() refuses (more than 4300 digits)."""
-    try:
-        return response.headers.get_content_charset()
-    except ValueError:
-        return None
-
-
-def _framed(fields: list[bytes], version: str) -> bool:
+def _framed(fields: Iterable[bytes], version: str) -> bool:
     """One header block's framing fields, from its raw field lines (RFC 9112 section 6): Transfer-Encoding only in an
     HTTP/1.1 reply (in any other it is faulty framing, section 6.1), one field, exactly chunked, never beside
     Content-Length; Content-Length values all digits and agreeing (05 and 5 agree). Anything else (two lengths, a
     coding before chunked) is no reply that can be taken, whatever its status. Values are checked as they come, one
-    line at a time, and the first that fails ends the check: nothing of a block's values is kept."""
+    line at a time, and the first that fails, or the second of the two fields, ends the check: nothing of a block's
+    values is kept."""
     chunked = False
     length: bytes | None = None  # the first, without its leading zeros
     for line in fields:
         name, _, value = line.partition(b":")
         name = name.lower()
         if name == b"transfer-encoding":
-            if chunked or version != "HTTP/1.1" or value.strip(b" \t\r\n").lower() != b"chunked":
+            if chunked or length is not None or version != "HTTP/1.1" or value.strip(b" \t\r\n").lower() != b"chunked":
                 return False
             chunked = True
         elif name == b"content-length":
+            if chunked:
+                return False
             for item in value.strip(b" \t\r\n").split(b","):
                 digits = item.strip(b" \t")
                 if not DIGITS.fullmatch(digits) or (length is not None and digits.lstrip(b"0") != length):
                     return False
                 length = digits.lstrip(b"0")
-    return not (chunked and length is not None)
+    return True
 
 
 def _length(response: http.client.HTTPResponse) -> None:
@@ -540,7 +557,7 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
         raise Failed("timed_out", response.status)
     if location is not None:
         return location
-    return Page(url, response.status, _media_type(response), _charset(response), body)
+    return Page(url, response.status, _media_type(response), response.headers.get_content_charset(), body)
 
 
 def fetch(

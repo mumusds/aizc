@@ -270,11 +270,12 @@ def test_a_redirect_that_cannot_be_read_whole_is_not_followed(
     assert fetch.fetch(config, site.url()).body == b"next"  # control: a redirect read whole is followed
 
 
+@pytest.mark.parametrize("code", [b"0302", b"30", b"3o2"])  # int() reads the first as 302; http.client refuses the rest
 def test_a_redirect_with_a_status_code_that_is_not_three_digits_is_not_followed(
-    offline_config: AppConfig, sites: Callable[..., Site]
+    code: bytes, offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
     site = sites()
-    site.routes["/"] = b"HTTP/1.1 0302 X\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
+    site.routes["/"] = b"HTTP/1.1 " + code + b" X\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n"
     site.routes["/next"] = reply(200, b"next")
     config = allow(offline_config, site)
     with pytest.raises(Failed, match=r"^bad_framing$"):
@@ -284,16 +285,24 @@ def test_a_redirect_with_a_status_code_that_is_not_three_digits_is_not_followed(
     assert fetch.fetch(config, site.url()).body == b"next"
 
 
-def test_parameters_that_cannot_be_read_give_no_charset_and_keep_the_page(
-    offline_config: AppConfig, sites: Callable[..., Site]
+@pytest.mark.parametrize("media_type", ["text/html", "multipart/related"])
+def test_parameters_that_cannot_be_read_fail_with_a_reason_code(
+    media_type: str, offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
-    """The email parser raises ValueError for an RFC 2231 continuation number int() refuses."""
+    """The email parser raises ValueError for an RFC 2231 continuation number int() refuses: for a multipart type while
+    http.client reads the headers (it looks for the boundary), for any other when the charset is asked for."""
     site = sites()
-    site.routes["/"] = reply(
-        200, b"<p>ok</p>", ("Content-Type", "text/html; charset=utf-8; title*" + "9" * 5000 + "*=x")
-    )
-    page = fetch.fetch(allow(offline_config, site), site.url())
-    assert (page.media_type, page.charset, page.body) == ("text/html", None, b"<p>ok</p>")
+    config = allow(offline_config, site)
+    unreadable = f"{media_type}; charset=utf-8; title*{'9' * 5000}*=x"
+    site.routes["/"] = reply(200, b"<p>ok</p>", ("Content-Type", unreadable))
+    with pytest.raises(Failed, match=r"^bad_framing$"):
+        fetch.fetch(config, site.url())
+    site.routes["/"] = b"HTTP/1.1 200 X\r\nContent-Type: " + unreadable.encode() + b"\r\n"  # and cut off
+    with pytest.raises(Failed, match=r"^incomplete_reply$"):
+        fetch.fetch(config, site.url())
+    site.routes["/"] = reply(200, b"<p>ok</p>", ("Content-Type", f"{media_type}; charset=utf-8; title*0*=x"))
+    page = fetch.fetch(config, site.url())  # control: the same parameters, readable
+    assert (page.media_type, page.charset, page.body) == (media_type, "utf-8", b"<p>ok</p>")
 
 
 def test_framing_fields_are_checked_without_keeping_a_block_s_values() -> None:
@@ -306,6 +315,28 @@ def test_framing_fields_are_checked_without_keeping_a_block_s_values() -> None:
     finally:
         tracemalloc.stop()
     assert peak < 16 * MiB  # the values of one line at a time; keeping them all took about 90 MiB
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        [b"Transfer-Encoding: chunked\r\n", b"Content-Length: 5\r\n"],
+        [b"Content-Length: 5\r\n", b"Transfer-Encoding: chunked\r\n"],
+    ],
+)
+def test_the_second_framing_field_ends_the_check(conflict: list[bytes]) -> None:
+    """Once both fields are seen the block is refused: the lines after them are not read."""
+    read_on: list[bytes] = []
+
+    def fields() -> Iterator[bytes]:
+        yield b"Content-Type: text/html\r\n"
+        yield from conflict
+        read_on.append(b"Content-Length: " + b"5," * 30000 + b"5\r\n")
+        yield read_on[-1]
+
+    assert not fetch._framed(fields(), "HTTP/1.1")
+    assert read_on == []
+    assert fetch._framed(iter(conflict[:1]), "HTTP/1.1")  # control: either field alone is taken
 
 
 def test_an_explicit_empty_query_is_sent_as_it_is(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
@@ -583,6 +614,13 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 0200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # int() would read 200
         (b"HTTP/1.1 +200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),
         (b"HTTP/1.1 0103 X\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # an interim status line too
+        (b"HTTP/1.1 20 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # http.client's BadStatusLine
+        (b"HTTP/1.1 abc X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),
+        (b"ICY 200 OK\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # no HTTP version
+        (b"HTTP/1.1 10 X\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # an interim one
+        (b"HTTP/1.1 200 X", "incomplete_reply"),  # a status line cut off
+        (b"HTTP/1.1 2", "incomplete_reply"),  # cut off inside the code
+        (b"", "connection_failed"),  # no reply at all
         (
             b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
             "bad_framing",
