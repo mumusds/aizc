@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T01:12:07Z",
+  "created_at": "2026-12-08T01:21:16Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14697860,
+  "total_bytes": 14700067,
   "files": [
     {
       "path": ".gitignore",
@@ -139,8 +139,8 @@
     },
     {
       "path": "contracts/vectors/intent_split.json",
-      "bytes": 11039,
-      "sha256": "5882facf54cf5ab273bd838dc2d41d171119d2586582837bbdcd3b4e5ca23a2d"
+      "bytes": 11885,
+      "sha256": "f0ba1f28a758b34f7d5cb7f65ca85c424788ddfe4c347037152a76a19e496de3"
     },
     {
       "path": "contracts/vectors/link_file.json",
@@ -694,8 +694,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 6845,
-      "sha256": "6fd67d39bd89ac6d9d387389166b2d145b8f83f4348edbf403542dcf48130933"
+      "bytes": 6910,
+      "sha256": "5d0f5a4f77df657f05643e6b894db68d3fee7c3a7d1eacf0c05da1cd7d046382"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 283550,
-      "sha256": "01d2b189d1d1d946a2bf42af4d6b236c8be05a1363c3a26f17d18c6e5a960989"
+      "bytes": 284454,
+      "sha256": "01924a3d51123976d2d1c859478021a971896ed336331e7da731664fdb047402"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 30406,
-      "sha256": "1359ca27569a7c4a660b259ebce5fc67c119a8cfdce1ae5fa13a476eb62834a7"
+      "bytes": 30433,
+      "sha256": "587699aa8ea2c8959a07446c00a8322804eb300e13b3b18e5327dcb23cd01321"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/reference.py",
-      "bytes": 15612,
-      "sha256": "c6cf2f7cbd554e213509bf2b8858053e0ef53fe72d04ceed07e11273e6cf9dc0"
+      "bytes": 15977,
+      "sha256": "ecc670efc1fecfe9ba538e7ae7843219082e1ee3c5dfb8ca68bfe01b020538b6"
     },
     {
       "path": "validation/reference_v2.py",

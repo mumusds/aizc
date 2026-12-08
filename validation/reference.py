@@ -80,8 +80,13 @@ def _link_spans(text: str) -> list[tuple[int,int]]:
     while (match:=_LINK.search(text,at)) is not None:
         s=match.group()
         before=text[match.start()-1] if match.start() else ''
-        if before in _QUOTES and _QUOTES[before] in s:  # 链接前的括号、引号由它自己之后的那一个闭合
-            s=s[:s.index(_QUOTES[before])]
+        if before in _QUOTES:  # 链接前的括号、引号由它之后第一个不是它自己打开的那一个闭合
+            depth,closing=0,_QUOTES[before]
+            for k,c in enumerate(s):
+                if c==before and closing!=before: depth+=1
+                elif c==closing:
+                    if depth==0: s=s[:k]; break
+                    depth-=1
         while not s.startswith('git@'):
             t=s.rstrip(".,;:!?'")
             if t and t[-1] in _OPENS and t.count(t[-1])>t.count(_OPENS[t[-1]]): t=t[:-1]
@@ -136,13 +141,15 @@ def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[t
         spans.append((i,j))
     return names,spans
 
+BREAKS=''.join(c for c in sorted(SPACE) if c not in GAP)  # 换行：str.splitlines 认的那些（\r、U+2028 等），CR LF 算一个
+
 def _after(text: str) -> str:
     text=text.lstrip(GAP)
-    return text[2:] if text.startswith('\r\n') else text[1:] if text.startswith('\n') else text
+    return text[2:] if text.startswith('\r\n') else text[1:] if text[:1] and text[0] in BREAKS else text
 
 def _before(text: str) -> str:
     text=text.rstrip(GAP)
-    return text[:-2] if text.endswith('\r\n') else text[:-1] if text.endswith('\n') else text
+    return text[:-2] if text.endswith('\r\n') else text[:-1] if text[-1:] and text[-1] in BREAKS else text
 
 def split_note(text: str, spans: list[tuple[int,int]]) -> str:
     """去掉链接与标签，其余照写下的样子；只有开头（结尾）的若干个连同其后（其前）的空白与一个换行一起去掉。"""

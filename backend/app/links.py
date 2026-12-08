@@ -141,6 +141,7 @@ HOST_GOES_ON = re.compile(f"{_LABEL}(?:{IDEOGRAPHIC_FULL_STOP}{_LABEL})*(?=[/?#]
 # What closes a Markdown link after its destination: spaces, a title in quotation marks if any, the parenthesis
 AFTER_TARGET = re.compile(r"""[ \t]*(?:(?:"[^"]*"|'[^']*')[ \t]*)?\)""")
 GAP = "".join(c for c in SPACE if len(f"a{c}a".splitlines()) == 1)  # the spaces among them that break no line
+BREAKS = "".join(c for c in SPACE if c not in GAP)  # the ones that do (str.splitlines's: \r, U+2028 and the rest)
 SCP_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")  # git@host: then path/to/repo
 SCP = re.compile(r"git@([A-Za-z0-9.-]+):((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+?)(?:\.git)?")
 TRAILING = ".,;:!?'"  # marks a sentence puts right after a link
@@ -284,15 +285,15 @@ def links_in(input_text: str, limit: int | None = None) -> list[str]:
 
 
 def _after_link(text: str) -> str:
-    """The spaces, then the one line break, that set apart a link before this text."""
+    """The spaces, then the one line break (any of BREAKS; CR LF is one), that set apart a link before this text."""
     text = text.lstrip(GAP)
-    return text[2:] if text.startswith("\r\n") else text[1:] if text.startswith("\n") else text
+    return text[2:] if text.startswith("\r\n") else text[1:] if text[:1] and text[0] in BREAKS else text
 
 
 def _before_link(text: str) -> str:
     """The spaces, then the one line break, that set apart a link after this text (from the end, in one pass: R3-07)."""
     text = text.rstrip(GAP)
-    return text[:-2] if text.endswith("\r\n") else text[:-1] if text.endswith("\n") else text
+    return text[:-2] if text.endswith("\r\n") else text[:-1] if text[-1:] and text[-1] in BREAKS else text
 
 
 def note_of(input_text: str) -> str:
