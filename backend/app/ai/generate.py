@@ -169,9 +169,11 @@ def step(
 ) -> outbound.Reply | Skipped | Waiting:  # fmt: skip
     """The generation, routed now (see the module's docstring). `lease`: the job's attempt it is made for, None only
     for a call no job makes. Raises egress.Blocked when the egress refuses the call for a reason routing again does
-    not answer, or after TRIES routes; ValueError for a request naming no resource."""
+    not answer, or after TRIES routes; ValueError for a request naming no resource (one about a save: save_changed)."""
     ids = tuple(dict.fromkeys(request.resource_ids))
     if not ids:  # a call with no content is not routed by the egress (R2-03): a generation carries some
+        if request.ingestion_id is not None:  # nor is it every resource of a save, which made some (R3-01)
+            return Skipped("save_changed")
         raise ValueError("a generation is made over at least one resource")
     snapshot = engine.execution_options(isolation_level="REPEATABLE READ")
     for tried in range(1, TRIES + 1):
