@@ -313,17 +313,20 @@ def test_a_model_that_answers_no_has_the_job_tried_again_until_it_fails_the_user
     down = add_entry(live_db, saver.account, "remote", "", model="fake-down")
     routing(live_db, saver.account, generation_public=down)
     receipt = saver.save(ACCEPTANCE, **SENT)
-    handlers = {**pipeline.HANDLERS, pipeline.INTENT: suggest.handler(live_config, engine, fake=Fake())}
+    model = Fake()
+    handlers = {**pipeline.HANDLERS, pipeline.INTENT: suggest.handler(live_config, engine, fake=model)}
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     ((job, state, code),) = intent_jobs(saver, receipt["ingestion_id"])
     assert (state, code) == ("retry_wait", "http_status")
+    assert model.calls == [(down, "intent")]
     ((attempts,),) = saver.rows("SELECT max_attempts - attempt FROM jobs WHERE id = %s", job)
-    for _ in range(attempts):  # each attempt it has left, its wait passed (slice 4 R2-03): none ends it early (R3-02)
+    for tried in range(2, attempts + 2):  # each attempt it has left, its wait passed (slice 4 R2-03): none ends it
         woken = "UPDATE jobs SET next_run_at = now() WHERE id = %s AND state = 'retry_wait' RETURNING id"
-        assert len(saver.rows(woken, job)) == 1
+        assert len(saver.rows(woken, job)) == 1  # early (R3-02)
         while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
+        assert model.calls == [(down, "intent")] * tried  # each attempt asks the model again (R4-03)
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", "http_status")]
     assert saver.rows("SELECT attempt = max_attempts FROM jobs WHERE id = %s", job) == [(True,)]
     kept_as_written(saver, receipt["ingestion_id"])

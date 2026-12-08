@@ -49,6 +49,8 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
         items = saver.status(receipt["ingestion_id"])["items"]
         assert items and all(item["status"] in ("succeeded", "duplicate") for item in items), case["input"]
         resources = [item["resource_id"] for item in items]  # every item, as the receipt has them (slice 4 R3-01)
+        made = saver.rows("SELECT id::text FROM resources WHERE workspace_id = %s", account.workspace_id)
+        assert sorted(made) == sorted({(str(resource),) for resource in resources}), case["input"]  # no more (R4-02)
         rows = [saver.rows(STORED, resource) for resource in resources]
         assert all(len(row) == 1 for row in rows), case["input"]  # one source each
         urls = [url for ((url, *_),) in rows]
