@@ -53,6 +53,7 @@
 
 ```bash
 docker start tv-pg17   # 数据库容器，已在运行就跳过
+timeout 60 sh -c 'until docker exec tv-pg17 pg_isready -U postgres -q; do sleep 1; done'   # 等数据库能连
 D=$(mktemp -d); echo "$D"   # 只有自己能读的目录，测试账号的密码写在这里；记下路径，终端 2 要用
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
   -addext subjectAltName=IP:127.0.0.1 -keyout "$D/key.pem" -out "$D/cert.pem"
@@ -60,12 +61,16 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
 # 连接串是本机开发容器的默认值，START_HERE.md 第 22–23 行与 CI 用的是同一个，不是生产凭据。
 TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres \
 TV_E2E_ACCOUNTS="$D/accounts.json" uv run --frozen python tests/e2e/backend.py 8080 https://127.0.0.1:4173
+# 用完、终端 2 也停下以后，Ctrl-C 停下上面这条，再在这个终端清理：只删本次生成的两个文件；
+# 目录里还有别的文件时 rmdir 会报错，留下现场
+rm -f "${D:?}/key.pem" "${D:?}/cert.pem" && rmdir "${D:?}"
 ```
 
-终端 2，等终端 1 的接口起来以后（`$D/accounts.json` 出现）：
+终端 2：
 
 ```bash
 D=<终端 1 打印的路径>
+timeout 120 sh -c "until curl --noproxy '*' -sf -o /dev/null http://127.0.0.1:8080/health/live; do sleep 1; done"   # 等接口应答
 python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["chromium:ingest"]["username"])' "$D/accounts.json"
 # 网页（HTTPS，自签证书），/api 固定转给终端 1 的接口
 npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:8080 \
@@ -75,7 +80,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 
 密码在 `$D/accounts.json` 里同一账号的 `password` 字段。它只对这个临时数据库有效，终端 1 停下就作废；不要把它放进截图、日志或聊天（docs/18 第 6 节）。
 
-然后用浏览器打开 `https://127.0.0.1:4173`，接受自签证书的提示，登录。用完先在终端 2、再在终端 1 按 Ctrl-C，然后 `rm -rf "${D:?}"`。端口 8080、4173 与 G4 的端到端测试相同，两者不要同时跑。
+然后用浏览器打开 `https://127.0.0.1:4173`，接受自签证书的提示，登录。用完先在终端 2 按 Ctrl-C，再按终端 1 的注释停下并清理。端口 8080、4173 与 G4 的端到端测试相同，两者不要同时跑。
 
 可以试的：
 - 在首页命令栏输入 `#ai 编程笔记 https://github.com/python/cpython`，回车：回执显示这条链接与标签 `ai`。
@@ -83,12 +88,12 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 - 在设置里切换中英文，页面不刷新。
 - `chromium:models` 账号已经配好替身模型，可以看模型设置页、测试替身条目；替身不发出真实请求，不产生费用。不要在这里添加真实服务商的地址与密钥。
 
-**照做过一遍的记录。** 2026-12-08 在 `21be23e`（本报告的提交，代码与受测提交相同）上，用脚本把上面两个终端的步骤原样跑了一遍，浏览器那一步改用 curl 经网页的代理调用：
-- 接口 6 秒内应答，网页构建退出码 0、2 秒内应答；
+**照做过一遍的记录。** 2026-12-08 13:52Z 在 `c8caaa4`（本报告分支上的提交，代码与受测提交相同）上，用脚本把上面两个终端的步骤原样跑了一遍，浏览器那一步改用 curl 经网页的代理调用：
+- 等数据库、等接口的两步退出码都是 0，网页构建退出码 0、2 秒内应答；
 - `chromium:ingest` 登录返回 200，存入上面那段文字返回 202，回执是 `completed`，这一项 `succeeded`、标题是这条链接、标签 `["ai"]`；
-- 两个进程组各收一次 SIGINT（等同 Ctrl-C）：网页退出码 130，接口退出码 0；账号文件已删除，`tvtest` 开头的数据库前后都是 12 个（本次新建的已删）。
+- 两个进程组各收一次 SIGINT（等同 Ctrl-C）：网页退出码 130，接口退出码 0；账号文件已删除，`tvtest` 开头的数据库前后都是 12 个（本次新建的已删）；终端 1 的清理命令退出码 0。
 
-脚本与日志在主仓库的运行目录（不入库）：`reports/runtime/m1/try/try_m1.sh`（SHA-256 `537594c589479b86dd2eb6f7104a76b71e91984adaecce3f0af79c5cf49b59a7`）、`reports/runtime/m1/try/try.log`（SHA-256 `1dc23130b8cdc6b21f01a7ab4967bfbc44239e959918528281b5fc3d5a5c5d65`）。日志不含密码与会话令牌。浏览器里的点按没有在这次记录里，界面行为由 G4 的 187 个用例覆盖。
+脚本与日志在主仓库的运行目录（不入库）：`reports/runtime/m1/try/try_m1.sh`（SHA-256 `4cfcb07c1fe0f419cc25f89beff0a0f1a903710e7f09a5d4281f52a5e8567c21`）、`reports/runtime/m1/try/try2.log`（SHA-256 `70faa4bfc40a39f8c2dcd021ea6f6d0fe677ca5cdb6ce54bd4b22d18e5fdbb19`）。日志不含密码与会话令牌。浏览器里的点按没有在这次记录里，界面行为由 G4 的 187 个用例覆盖。
 
 ## 已知问题与边界
 
@@ -114,7 +119,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
   - 在一个标签页退出以后，别的标签页仍显示退出前的私人内容（包括还开着的令牌明文对话框），直到它下一次请求得到 401。
   - 在一个标签页换了账号以后，旧标签页在下一次写入被 CSRF 拒绝之前，读到并显示的是新账号的数据；写入在服务端读写之前就被拒绝。
   - 试用账号与令牌页时不要开多个标签页来回切。
-- **CI 的 trace 带测试账号的密码。** G4 的 trace 里有临时测试账号的密码（T061 已知限制）。账号只存在于那次运行的临时数据库里；仓库现在公开，CI 构件也能被下载，要不要缩短构件保留期或去掉 trace 里的表单值，交给人定。
+- **CI 的 trace 带测试账号的密码。** G4 的 trace 里有临时测试账号的密码（T061 已知限制）。账号只存在于那次运行的临时数据库里。`.github/workflows/ci.yml` 上传构件、保留 30 天；2026-12-08T13:51Z 用 `gh api repos/mumusds/aizc` 查得仓库 `visibility` 是 `public`，公开仓库的构件任何人都能读。要不要缩短保留期或去掉 trace 里的表单值，交给人定。
 - **T035 没有 README。** 它的交付与边界只记在 `review-api.md`、`review-ui.md`、`review-e2e.md` 与 ADR-040 里。
 - **受测提交里过时的两处记录，本报告的提交已改正：** `reports/evidence/T053/README.md` 原来写 ADR-043 等人合并（#102 已合并）；`reports/evidence/T054/README.md` 原来写 CI BLOCKED，现在补记 #34 已于 2026-12-03 合并。
 - **一处审核记录与 README 的轮次不一致。** T029 第 4a 片：README 写高、中级 5、1、1、0；`review-4a.md` 写 5、2、1、0，而它的第 2 轮记的是 1 条中级。结论（第 4 轮通过）不受影响。
@@ -152,7 +157,7 @@ npm run build --workspace frontend/apps/web && TV_API_ORIGIN=http://127.0.0.1:80
 | T049 | 接入 `link_extract` 时保留 `link_file.json` 的逐行备注 |
 | T052 | 连接器队列、领取与恢复；连接器条目的 `intent` 任务；唤醒阻塞在最后一次尝试上的任务要补回一次尝试 |
 | T099 | 首页、命令菜单、回执区域的截图比对；真实输入法核对；人签名的评测集（ADR-025） |
-| 未定任务号 | 请求校验的 `extra_forbidden`；存入幂等记录的保留与清理；跨标签页退出与换账号（记在 `tasks/IDEAS.md`） |
+| 未定任务号 | 请求校验的 `extra_forbidden`；存入幂等记录的保留与清理（键随业务记录保存）；任务行的保留期清理：删掉被取消的首个任务以前，先把取消的结局写到存入记录上，否则 `getIngestion` 会退回显示 accepted、processing 或 failed（`reports/evidence/T001/README.md` 的“任务清理”，`backend/app/api/ingestions.py`）；跨标签页退出与换账号（记在 `tasks/IDEAS.md`） |
 
 ## 待人决定
 
@@ -176,7 +181,7 @@ M1 期间发现、需要人定的矛盾（都没有悄悄选一边，处理方�
 数据来自各审核记录本身（每轮、收口复核与之后复核的高、中级条数），没有重新判定。
 
 - **次数。** M1 有 79 个受审单位（PR、分片或 ADR）。每个单位的审核次数（各轮、收口复核与之后的复核合计）中位数是 7，合计 548 次。3 次以内通过的有 14 个；8 次及以上的有 38 个。第 1 轮的高、中级条数中位数是 4。
-- **高、中级意见：** 76 份审核记录按各自写下的摘要合计 1509 条。按逐轮明细计（首轮跑两遍的取并集）是 1511 条：T029 第 3c 片与第 4c2a 片的第 1 轮，摘要写 6 与 3，明细去重后是 7 与 4。下面的比例都以 1511 为全部。
+- **高、中级意见：** 76 份审核记录按逐轮明细计（首轮跑两遍的取并集）合计 1511 条，下面的比例都以它为全部。有三处记录的摘要与明细不一致：T029 第 3c、4c2a 片的第 1 轮，摘要写 6 与 3，明细去重后是 7 与 4；第 4a 片的第 2 轮，摘要写 2，明细是 1 中 1 低。
 - **核实结论，按类分开数：**
 
   | 类别 | 条数 | 分母 |
