@@ -209,9 +209,9 @@ test('a name that is one long word breaks inside the box that shows it: the note
       ({ selector, context, declarations }) =>
         context === '' &&
         selector === '.row__foot .tag__name' &&
-        declarations.some(({ property, value }) => property === 'white-space' && value === 'pre-wrap'),
+        declarations.some(({ property, value }) => property === 'white-space' && value === 'break-spaces'),
     ),
-    "a receipt's tag keeps its spaces: 'A B' and 'A  B' are two tags (pipeline.tag_key keeps the spaces inside)",
+    "a receipt's tag keeps its spaces, at a line's end too: 'A B' and 'A  B' are two tags (pipeline.tag_key)",
   );
   // Each is a flex item (of the toast, of the dialog's head): it may shrink below its longest word only with no
   // minimum width.

@@ -194,7 +194,8 @@ async function home(
         Promise.resolve(answer).then(resolve, reject);
       });
     }
-    if (/^\/ingestions\/[0-9a-f-]{36}$/.test(path) && method === 'GET') {
+    const asked = path.slice('/ingestions/'.length); // a status read is of one of the saves the tests make
+    if (path.startsWith('/ingestions/') && [ID, OTHER, save(0).slice(0, 24)].some((id) => asked.startsWith(id))) {
       gets.push(path);
       if (hangReads) {
         return new Promise<Response>((_, reject) =>
@@ -206,6 +207,7 @@ async function home(
       const next = statuses[Math.min(n, statuses.length) - 1];
       if (next === 'gone') return json(404, { error: { code: 'not_found' } }); // none for the browser's session
       if (next === undefined || next === 'fail') return json(503, { error: { code: 'unavailable' } });
+      if (next.id !== asked) throw new Error(`read ${asked}, the answer next is ${next.id}'s`); // as the test lines up
       return json(200, next);
     }
     if (path === `/jobs/${JOB}` && method === 'GET') {
