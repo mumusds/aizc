@@ -273,6 +273,19 @@ def test_content_no_remote_model_may_take_is_sent_nowhere(
     assert fake.calls == [] and fake.bodies == []
 
 
+def test_a_save_with_no_model_to_ask_keeps_the_user_s_tag_and_note(
+    saver: Saver, fake: Recording, work: Callable[[], None], live_db: LiveDatabase
+) -> None:
+    """No model in the slot the content would go to: the job ends with nothing asked, the user's tag and note as the
+    ingest job wrote them (the acceptance's "模型不可用", slice 4 R3-03)."""
+    routing(live_db, saver.account, generation_public=None)
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert fake.calls == [] and fake.bodies == []
+    kept_as_written(saver, receipt["ingestion_id"])
+
+
 def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
     saver: Saver, engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -306,11 +319,13 @@ def test_a_model_that_answers_no_has_the_job_tried_again_until_it_fails_the_user
     ((job, state, code),) = intent_jobs(saver, receipt["ingestion_id"])
     assert (state, code) == ("retry_wait", "http_status")
     ((attempts,),) = saver.rows("SELECT max_attempts - attempt FROM jobs WHERE id = %s", job)
-    for _ in range(attempts):  # each attempt it has left, its wait passed (slice 4 R2-03)
-        saver.rows("UPDATE jobs SET next_run_at = now() WHERE id = %s AND state = 'retry_wait' RETURNING id", job)
+    for _ in range(attempts):  # each attempt it has left, its wait passed (slice 4 R2-03): none ends it early (R3-02)
+        woken = "UPDATE jobs SET next_run_at = now() WHERE id = %s AND state = 'retry_wait' RETURNING id"
+        assert len(saver.rows(woken, job)) == 1
         while worker.cycle(engine, handlers, timedelta(seconds=30)):
             pass
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", "http_status")]
+    assert saver.rows("SELECT attempt = max_attempts FROM jobs WHERE id = %s", job) == [(True,)]
     kept_as_written(saver, receipt["ingestion_id"])
 
 

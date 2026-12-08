@@ -6,7 +6,7 @@ run. The save must make what the vector says, not what it happened to make (slic
 in the order written, its URL the vector's as the save opens it (`links.canonical_url`), or, with no link, one resource
 of the text's own content. Then each #tag the vector names must be a user tag, as written, of every one of them; each
 a link made must have the vector's note, and a text without a link must be its own content, the request's note its
-only note. The rate is the tags kept over the tags named, once per resource: 100% is the bar, over at least as many
+only note. The rate is the tags kept over the tags named, once per item: 100% is the bar, over at least as many
 tags as the vectors name (every save made something)."""
 
 import json
@@ -48,7 +48,7 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
         run_jobs()
         items = saver.status(receipt["ingestion_id"])["items"]
         assert items and all(item["status"] in ("succeeded", "duplicate") for item in items), case["input"]
-        resources = list(dict.fromkeys(item["resource_id"] for item in items))
+        resources = [item["resource_id"] for item in items]  # every item, as the receipt has them (slice 4 R3-01)
         rows = [saver.rows(STORED, resource) for resource in resources]
         assert all(len(row) == 1 for row in rows), case["input"]  # one source each
         urls = [url for ((url, *_),) in rows]
