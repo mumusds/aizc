@@ -1616,3 +1616,25 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **测试。** `validation/test_reference.py`：`parse_intent` 逐条通过 `intent_split.json`，输出通过 `intent.schema.json`；后端的单元测试逐条通过同一份向量；`getIngestion` 的 `tags` 用 OpenAPI 校验回应（浏览器会话有、令牌为 null）。存入任务按规则存标签与备注、回执显示标签、`intent` 任务的路由与丢弃，由 T002 的实现分片验收。
 
 **影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/examples.json`（`IngestionItem` 的正例与反例）、`contracts/requirements.json`（R002 加上 `getIngestion` 与向量）、`contracts/vectors/intent_split.json`（新，含 `resource_urls`）、`validation/test_drift.py`（向量文件数 9 → 10）、`README.md`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/reference.py`、`validation/requirements.txt`（参考实现直接用 `idna`，按已装的版本固定）、`validation/test_reference.py`、`prompts/intent.md`、`docs/11_ALGORITHMS.md`、`docs/16_BACKEND_JOBS.md`、`docs/31_COMMAND_BAR.md`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；最小实现（第 1、2 条）：`backend/app/intent.py`（新）、`backend/app/links.py`、`backend/app/pipeline.py`、`backend/app/api/ingestions.py`、`backend/app/api/schemas.py` 与它们的测试。回执的界面与第 3 条的 `intent` 任务由 T002 的实现分片做。新增一个接口字段（`IngestionItem.tags`）、一个文案键、一个任务类型（`intent`，`jobs.type` 是文本，不改库）；不新增表、列、命令、枚举值。
+
+## ADR-046｜受审以后的提交怎么核对：干净合并主分支免审，其余合并再审整个 PR｜接受
+
+**背景。** 2026-12-08 人授权代理按 M1 的数据修订审核规则（`reports/evidence/M1-followups/review-rules.md`）。那个 PR 第 6 轮按收敛检查停审，收口复核与之后四次再复核的高、中级条数是 3、5、2、2、2，连续两次没有减少；按 `codex-review` 第 6 条，有分歧的行为写成本 ADR，再按它复核。分歧几乎都在一处：受审提交之后哪些提交可以不再审。原来的 `merge-pr` 第 2 步只按文件名核对“合并主分支”，看不出合进的是不是主分支、合并时解了什么冲突、手改了什么；后来每次把再复核划到一部分差异（解冲突的取舍、`M^1..M`、受审提交之后），都漏一种情形：合并保留下来、主分支已经删掉的文件，侧分支不经冲突带进来的代码，侧分支带来的删除冲突。
+
+**决定。**
+1. 受审提交之后只有三种提交不用再审：干净地合并主分支、统一修改低级问题、只改审核记录。
+2. 干净地合并主分支：对每个合并提交 `M`，
+   - `M^2` 在主分支的第一父链上（`git rev-list --first-parent origin/main`）。只是主分支的祖先还不够：侧分支合进主分支以后，它的提交也是祖先。
+   - `git merge-tree --write-tree --name-only --no-messages M^1 M^2` 的第一行是自动合并的树 `T`，其后各行是冲突的文件；`git diff --no-renames --name-only T M` 是合并时手改的文件。
+   - 冲突的文件与手改的文件合起来为空；或者只有 `MANIFEST.json` 与整篇生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md`，并且它们在 `HEAD` 上与重新生成的一致（manifest 档除 `created_at` 以外逐项比对，`scripts/gen_docs.py` 的 `--check`）。只有生成块的文档不算，块外是手写的。
+3. 其余合并（有别的冲突或手改，合进的不是主分支）再审整个 PR：8 轮内算下一轮；已经停审的做一次整体再复核，`review.sh origin/main whole`，审这个 PR 相对主分支的全部改动，整个范围里的高、中级意见都阻塞。合并带进来的不是修复，没有可以单独拿出来审的修复差异。
+4. 按 `codex-review` 第 6 条写下的 ADR 复核，也用整体再复核：合同是原任务的验收加上这条 ADR。
+5. `scripts/verify.py` 的 manifest 档除 `created_at` 以外逐项比对清单（每个文件的路径、字节数、SHA-256，文件数、总字节数与清单头，按 JSON 比），只读列出的文件，没列出的只报路径；第 2 条的生成文件例外靠它。
+
+**代价。** 非干净的合并多一次审整个 PR 的再复核，比只审取舍慢，也可能报出与合并无关的旧问题（它们一样阻塞）。`git merge-tree --write-tree` 会往对象库写树对象（不改工作区与分支）。
+
+**已知边界。** 统一修改低级问题的提交仍只按文件名核对：同一个文件里别的改动会跟着免审。审核记录逐条写低级意见的编号与处理，合并前按这份记录对照补丁（审核规则修订第 5 轮的后续待办）。
+
+**测试。** `validation/test_guardrails.py`：manifest 检查对原样的清单通过，对九种改坏的清单（总字节数、文件数、单个文件的字节数、单个文件的 SHA-256、同一路径列两次、没有文件列表、清单头的值类型不对、多出的键、缺少的键）不通过；没列出的文件只报路径，不打开（用审计事件核对）；`merge-pr` 里的 `git diff --name-only` 都带 `--no-renames`。第 2 条的判据在临时仓库里试过：干净合并（列表为空）、合并后再手改（列出那个文件）、删除与修改的冲突保留修改版（冲突列表里有它，手改列表为空）。
+
+**影响的文件。** `.claude/skills/merge-pr/SKILL.md`（第 2 步）、`.claude/skills/codex-review/SKILL.md`（第 2 步、第 6 条）、`.claude/skills/codex-review/review.sh`（`whole`）、`CLAUDE.md`（审核一条）、`scripts/verify.py`（manifest 档）、`validation/test_guardrails.py`、`docs/29_REVIEW_CHANGELOG.md`。

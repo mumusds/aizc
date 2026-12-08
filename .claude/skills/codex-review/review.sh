@@ -3,7 +3,8 @@
 #
 #   review.sh <base> <round> [contract] [focus]
 #     base      比较基点，如 origin/main；收口复核时是第 4 轮受审的提交
-#     round     第几轮（1–8），或 closing（最后一轮之后的收口复核，只审 base..HEAD 的修复差异，不算一轮）
+#     round     第几轮（1–8），或 closing（最后一轮之后的收口复核，只审 base..HEAD 的修复差异，不算一轮），
+#               或 whole（不算一轮的整体再复核：受审以后有非干净的合并，或按新 ADR 复核；base 用 origin/main，整个范围的高、中级问题都阻塞）
 #     contract  这次改动要满足的合同，如“T032 的验收：……”；默认读 .ai/state.json 的 current_task 在任务表里的 acceptance
 #     focus     本轮重点，如“上一轮之后的修复提交：abc123..def456”
 #
@@ -35,11 +36,14 @@ fi
 if [[ "$round" == closing ]]; then
   round_text="This is the closing check after the last review round, not a new round. Review only the repair diff (the target range): are these repairs correct, and do they introduce any new high or medium defect in the code they touch?"
   focus=${4:-'Report only defects in this diff or regressions it causes. Anything else you notice goes to follow_ups.'}
+elif [[ "$round" == whole ]]; then
+  round_text="This is a re-check of the whole change set (the target range), not a new round: a merge after the last review brought changes in, or a stopped review is checked against a new ADR. Review the whole target range, not only recent repairs. Every high or medium defect anywhere in it blocks the merge."
+  focus=${4:-'Review the whole change set.'}
 elif [[ "$round" =~ ^[1-8]$ ]]; then
   round_text="Review round $round of at most 8."
   focus=${4:-'Review the whole change set.'}
 else
-  echo "round 只能是 1–8 或 closing" >&2
+  echo "round 只能是 1–8、closing 或 whole" >&2
   exit 2
 fi
 effort=${ZC_REVIEW_EFFORT:-xhigh}
