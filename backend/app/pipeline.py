@@ -101,14 +101,18 @@ def _intent_ends(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any
     return jobs.Verdict("failed", INVALID_OUTPUT) if dropped >= INTENT_TRIES else None
 
 
-def _intent_ended(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any], end: str) -> None:
+def _intent_ended(
+    w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any], end: str
+) -> jobs.AfterCommit | None:
     """An intent job that failed for good with invalid_output, the worker's or the reaper's end alike, says so in a
-    warning with nothing of its content: its id alone (docs/12 section 6)."""
+    warning with nothing of its content, its id alone (docs/12 section 6), once that end is committed: an end rolled
+    back (a write-back's last check failing) logs nothing, and the end that follows logs the one (R4-02)."""
     if end != "failed":
-        return
+        return None
     code = w.execute(text("SELECT error_code FROM jobs WHERE workspace_id = :ws AND id = :job"), {"ws": ws, "job": job})
-    if code.scalar_one() == INVALID_OUTPUT:
-        log.warning("intent reply discarded: not the contract's twice (job %s)", job)
+    if code.scalar_one() != INVALID_OUTPUT:
+        return None
+    return lambda: log.warning("intent reply discarded: not the contract's twice (job %s)", job)
 
 
 jobs.register(

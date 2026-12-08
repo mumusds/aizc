@@ -33,7 +33,8 @@ The transitions, each one short transaction timed by the database clock:
   reaps. The worker loop (T019's second slice) reaps each workspace before it claims there.
 - A job type with `ends` may also keep its own record of how each of its jobs ended for good (`JobType.ended`: an AI
   probe's result on its entry), written by complete, fail and reap in the transaction that ends the job, under the
-  job's row lock, once the job's row has its end.
+  job's row lock, once the job's row has its end; and what it returns (an intent job's warning) runs once that
+  transaction is committed, never when it rolls back.
 
 Payloads hold references only (T019): every job type declares the fields its payload may carry, each a uuid, an
 integer, a fingerprint (64 lowercase hex digits, a SHA-256: an AI probe's model entry version, ADR-036 point 6), or one
@@ -139,8 +140,10 @@ Ends = Callable[["Writes", UUID, UUID, Mapping[str, Any]], Verdict | None]
 # Such a type's own record of how one of its jobs ended for good (ADR-036 point 6: a probe's result written to its
 # entry): asked with the workspace, the job's id and payload and its end (`succeeded` or `failed`), in the transaction
 # that ends the job, holding the job's row lock, once the job's row says so. Whatever it raises rolls the end back with
-# it. Only a type with `ends` has it.
-Ended = Callable[["Writes", UUID, UUID, Mapping[str, Any], str], None]
+# it. Only a type with `ends` has it. It may return what is to follow once the end is committed, and only then (a
+# warning to log): run after the commit, never when the transaction rolls back.
+AfterCommit = Callable[[], None]
+Ended = Callable[["Writes", UUID, UUID, Mapping[str, Any], str], AfterCommit | None]
 
 
 @dataclass(frozen=True)
@@ -487,6 +490,7 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
         taken: list[UUID] = list(conn.execute(REAP, {"ws": workspace_id, "code": LEASE_EXPIRED}).scalars())
         last = conn.execute(EXPIRED_FOR_GOOD, {"ws": workspace_id}).all()
     for row in last:
+        after: AfterCommit | None = None
         with engine.connect() as conn:
             transaction = conn.begin()
             try:
@@ -515,7 +519,7 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
                     _when_failed(conn, row.type, workspace_id, row.payload, params["code"])
                     reaped = conn.execute(FAIL_EXPIRED, params).scalar_one_or_none() is not None
                 if reaped:
-                    _ended(conn, row.type, workspace_id, row.id, row.payload, end)
+                    after = _ended(conn, row.type, workspace_id, row.id, row.payload, end)
             except OperationalError as error:
                 transaction.rollback()
                 if getattr(error.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
@@ -525,6 +529,8 @@ def reap(engine: Engine, workspace_id: UUID) -> list[UUID]:
                 transaction.rollback()
                 continue
             transaction.commit()
+        if after is not None:
+            after()
         taken.append(row.id)
     return taken
 
@@ -538,12 +544,13 @@ def _when_failed(conn: Connection, job_type: str, workspace_id: UUID, payload: M
 
 def _ended(
     conn: Connection, job_type: str, workspace_id: UUID, job_id: UUID, payload: Mapping[str, Any], end: str
-) -> None:
+) -> AfterCommit | None:
     """The job type's own record of how a job ended for good (`JobType.ended`), in the transaction that ends it, once
-    the job's row says so."""
+    the job's row says so; with what it returns to run once that transaction is committed."""
     declared = _TYPES.get(job_type)
     if declared is not None and declared.ended is not None:
-        declared.ended(Writes(conn), workspace_id, job_id, payload, end)
+        return declared.ended(Writes(conn), workspace_id, job_id, payload, end)
+    return None
 
 
 def _held(job: Claimed) -> dict[str, Any]:
@@ -612,9 +619,11 @@ def complete(
     with _scoped(engine, job) as conn:
         _write_then(conn, job, write)
         _transition(conn, SUCCEED, _held(job))
-        _ended(conn, job.type, job.workspace_id, job.id, job.payload, "succeeded")
+        after = _ended(conn, job.type, job.workspace_id, job.id, job.payload, "succeeded")
         if before_commit is not None:
             before_commit()
+    if after is not None:
+        after()
 
 
 def fail(
@@ -636,6 +645,7 @@ def fail(
     declared = _TYPES.get(job.type)
     if declared is not None and declared.ends is not None:
         ends = declared.ends
+        after = None
         with _holding(engine, job) as conn:
             verdict = ends(Writes(conn), job.workspace_id, job.id, job.payload)
             ended = "succeeded"
@@ -647,9 +657,11 @@ def fail(
                     params |= {"state": "failed", "again": False, "code": code}
                 ended = str(_transition(conn, FAIL, params))
             if ended != "retry_wait":
-                _ended(conn, job.type, job.workspace_id, job.id, job.payload, ended)
+                after = _ended(conn, job.type, job.workspace_id, job.id, job.payload, ended)
             if before_commit is not None:
                 before_commit()
+        if after is not None:
+            after()
         return ended
     if not again and declared is not None and declared.when_failed is not None:
         # The type's record of the end first, then the job row's lock and the lease checked on the database's time,

@@ -300,7 +300,15 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
 
 
-@pytest.mark.parametrize("code", sorted(suggest.UNANSWERED))
+# The egress's codes for a call that gave no reply to read (ADR-036's outcomes: no answer, an HTTP status, a reply cut
+# short, unframed or too large; ADR-044 point 3: its host not found too), written out here, not read from suggest
+RETRIED = [
+    "bad_reply", "connection_failed", "http_status", "incomplete_reply", "reply_too_large", "timed_out",
+    "unframed_reply", "unresolvable",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("code", RETRIED)
 def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
     monkeypatch: pytest.MonkeyPatch, live_config: AppConfig, code: str
 ) -> None:
@@ -320,7 +328,7 @@ def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
     assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Retry(code)
     monkeypatch.setattr(generate, "step", refusing("budget_exhausted"))
     assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Fail("budget_exhausted")
-    assert {"reply_too_large", "unresolvable"} <= suggest.UNANSWERED
+    assert set(RETRIED) == suggest.UNANSWERED  # and nothing else tried again
 
 
 RECORD = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result)
@@ -422,6 +430,41 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
         jobs.reap(engine, uuid.UUID(str(ws)))
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", code)]
     assert warned(caplog) == ([DISCARDED.format(job)] if code == suggest.INVALID_OUTPUT else [])  # as the worker's
+
+
+class Late(Exception):
+    """A write-back's last check failing (its step's deadline passed): the end it was writing rolls back."""
+
+
+def test_a_job_s_end_rolled_back_warns_nothing_and_the_end_that_follows_warns_once(
+    saver: Saver, engine: Engine, alone: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The invalid_output warning follows the end's commit (JobType.ended's AfterCommit, R4-02)."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = uuid.UUID(str(saver.account.workspace_id))
+    for _ in range(suggest.TRIES):
+        saver.rows(RECORD, ws, job, "intent", "succeeded", '{"output_valid": false}')
+    claimed = jobs.claim(engine, ws, [pipeline.INTENT])
+    assert claimed is not None and claimed.id == job
+
+    def late() -> None:
+        raise Late
+
+    with caplog.at_level(logging.WARNING, logger=pipeline.log.name):
+        with pytest.raises(Late):
+            jobs.fail(engine, claimed, suggest.INVALID_OUTPUT, retryable=False, before_commit=late)
+        assert warned(caplog) == []
+        assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("running", None)]
+        saver.rows(
+            """UPDATE jobs SET attempt = max_attempts, lease_expires_at = now() - interval '1 minute'
+               WHERE id = %s RETURNING id""",
+            job,
+        )
+        jobs.reap(engine, ws)
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert warned(caplog) == [DISCARDED.format(job)]
 
 
 ENVELOPE = {"choices": [{"message": {"role": "assistant"}}]}
@@ -634,6 +677,9 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("通知 https:/hooks.slack.com/services/T0/B0/abc", False),
         ("通知 https://discord.com/x/../api/webhooks/1/abc", False),
         ("只收 https: 开头的 https://e.org/x", True),  # a scheme with nothing after it is no URL
+        ("看看 https://example.org:70000/doc", False),  # no host a browser reaches (R4-01)
+        ("看看 https://example.123/doc", False),
+        ("看看 https://example.org:8443/doc", True),  # their control
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
@@ -679,8 +725,17 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         ("https://discord.com/api/x/../webhooks/abc/..", True),  # a last ".." leaves its directory: /api/webhooks/
         ("https://ptb.discord.com/api/v10/webhooks/1/abc", True),
         ("https://discord.com/API/Webhooks/1/abc", True),
-        ("https://?a=1", True),  # no host a browser reaches: taken as one
+        ("https://?a=1", True),  # no host a browser reaches: taken as one (R4-01 for the rest)
+        ("https://example.org:70000/doc", True),  # a port out of range
+        ("https://e.org:8a/doc", True),  # a port that is no number
+        ("https://example.123/doc", True),  # ends in a number, and is no IPv4 address
+        ("https://1.2.3.4.5/doc", True),
+        ("https://08.1/doc", True),  # 08 is no octal number
+        ("https://xn--zz.example/doc", True),  # an xn-- label that is no punycode
         ("https:///e.org/x", False),  # their controls: a host as a browser reaches it, documentation paths
+        ("https://example.org:8443/doc", False),
+        ("https://0x7f.1/doc", False),  # an IPv4 address however written
+        ("https://bücher.example/doc", False),
         ("https://discord.com/x/./y/../channels/1", False),
         ("https://discord.com/developers/docs/resources/webhook", False),
         ("https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot", False),

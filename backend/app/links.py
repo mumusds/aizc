@@ -14,6 +14,7 @@ its de-duplication on the same function.
 
 import ipaddress
 import re
+import string
 from typing import Literal
 from urllib.parse import SplitResult, quote, unquote, urlsplit, urlunsplit
 
@@ -354,14 +355,71 @@ def _written_host(parts: SplitResult) -> str | None:
 
 
 def reached_host(link: str) -> str | None:
-    """The host a browser reaches for an absolute link, as `openable` reads it; None when it has none it can reach."""
+    """The host a browser reaches for an absolute link, as `openable` reads it and the URL standard's host parser takes
+    it; None when it has none it can reach (R4-01): no host, a port out of range or not a number, an IPv6 literal that
+    is none, a label UTS #46 refuses, an xn-- label that is no punycode or decodes to a label IDNA 2008 refuses (a
+    browser takes some of those, an emoji: a host in doubt reaches nowhere), or a host that ends in a number and is no
+    IPv4 address (example.123); an IPv4 address however written (0x7f.1) as its four numbers."""
     try:
-        host = _written_host(urlsplit(link))
+        parts = urlsplit(link)
+        host, _ = _written_host(parts), parts.port  # urlsplit checks the port's range and an IPv6 literal
     except ValueError:
         return None
     if not host:
         return None
-    return host if ":" in host else _host(host)  # an IPv6 literal stays as it is
+    if ":" in host:
+        return host  # an IPv6 literal stays as it is
+    reached = _host(host)
+    if reached is None:
+        return None
+    for label in reached.split("."):
+        if label.startswith("xn--"):
+            try:
+                idna.ulabel(label)
+            except (idna.IDNAError, UnicodeError):
+                return None
+    return _ipv4(reached) if _ends_in_a_number(reached) else reached
+
+
+def _ends_in_a_number(host: str) -> bool:
+    """The URL standard's check: the last label (past a trailing dot) is digits, or 0x and hex digits."""
+    labels = host.split(".")
+    if labels[-1] == "" and len(labels) > 1:
+        labels.pop()
+    last = labels[-1]
+    if last and all(c in string.digits for c in last):
+        return True
+    return last[:2] == "0x" and all(c in string.hexdigits for c in last[2:])
+
+
+def _ipv4(host: str) -> str | None:
+    """The URL standard's IPv4 parser: up to four numbers, decimal, octal (a leading 0) or hex (0x), each but the last
+    below 256 and the last filling the bytes left; as its four numbers, or None when it is no address."""
+    parts = host.split(".")
+    if parts[-1] == "" and len(parts) > 1:
+        parts.pop()
+    if len(parts) > 4:
+        return None
+    numbers = [_ipv4_number(part) for part in parts]
+    if any(number is None for number in numbers):
+        return None
+    *first, last = [number for number in numbers if number is not None]
+    if any(number > 255 for number in first) or last >= 256 ** (5 - len(parts)):
+        return None
+    address = last + sum(number * 256 ** (3 - at) for at, number in enumerate(first))
+    return ".".join(str(address >> shift & 255) for shift in (24, 16, 8, 0))
+
+
+def _ipv4_number(part: str) -> int | None:
+    digits, radix = part, 10
+    if part[:2] == "0x":
+        digits, radix = part[2:], 16
+    elif len(part) > 1 and part[0] == "0":
+        digits, radix = part[1:], 8
+    if digits == "":
+        return 0 if part else None  # "0x" is zero; an empty part is none
+    allowed = {10: string.digits, 8: string.octdigits, 16: string.hexdigits}[radix]
+    return int(digits, radix) if all(c in allowed for c in digits) else None
 
 
 def _host(host: str) -> str | None:
