@@ -10,6 +10,7 @@ nobody could reach.
 import contextlib
 import io
 import ipaddress
+import json
 import socket
 import socketserver
 import struct
@@ -27,7 +28,7 @@ from test_fetch import Site, allow, reply
 
 from app import fetch
 from app.ai import outbound
-from app.config import AppConfig, ProxyEndpoint, RecordingEndpoint
+from app.config import CONFIG_ENV, AppConfig, ProxyEndpoint, RecordingEndpoint, load_app_config
 from app.fetch import Failed, Refused
 
 sites, dns, certificate = test_fetch.sites, test_fetch.dns, test_fetch.certificate  # fixtures
@@ -196,18 +197,41 @@ def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
 def test_without_a_proxy_the_fetcher_connects_directly(
     offline_config: AppConfig,
     sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    certificate: tuple[Path, Path],
     proxy: Proxy,
     dialled: list[tuple[object, ...]],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
-    """Only app_config.json's egress_proxy sends the fetcher through a proxy: the deployment template's variable and
-    the usual proxy variables, all naming a proxy that would answer, are not read."""
+    """Only app_config.json's egress_proxy sends the fetcher through a proxy: loaded as a deployment loads it, from a
+    file without the key, the deployment template's variable and the usual proxy variables, all naming a proxy that
+    would answer, are not read, for http or https."""
     for name in ("TECHVAULT_EGRESS_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
-    site = sites()
-    site.routes["/"] = reply(200, b"direct")
-    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"direct"
-    assert dialled == [("127.0.0.1", site.port)]  # the one connection goes to the site
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    plain, secure = sites(), sites(tls=certificate)
+    plain.routes["/"] = reply(200, b"direct")
+    secure.routes["/"] = reply(200, b"direct and secure")
+    dns["pages.test"] = [["127.0.0.1"]]
+    written = tmp_path / "app_config.json"
+    written.write_text(
+        json.dumps(
+            {
+                "database_url": offline_config.database_url,
+                "public_origin": offline_config.public_origin,
+                "fetch_test_allow": [{"ip": "127.0.0.1", "port": site.port} for site in (plain, secure)],
+            }
+        )
+    )
+    monkeypatch.setenv(CONFIG_ENV, str(written))
+    config = load_app_config()
+    assert config.egress_proxy is None
+    assert fetch.fetch(config, plain.url()).body == b"direct"
+    page = fetch.fetch(config, secure.url(host="pages.test", scheme="https"), trust=certificate[0])
+    assert page.body == b"direct and secure"
+    assert dialled == [("127.0.0.1", plain.port), ("127.0.0.1", secure.port)]  # each connection goes to its site
     assert proxy.heads == []
 
 
@@ -444,11 +468,11 @@ def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
         answered.set()
         raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
 
-    deadlines: list[tuple[str, float]] = []
+    deadlines: list[tuple[str, float, str]] = []
     resolve = outbound.resolve
 
     def recorded(host: str, port: int, end: float, pool: str = "remote") -> list[outbound.Candidate]:
-        deadlines.append((host, end))
+        deadlines.append((host, end, pool))
         return resolve(host, port, end, pool)
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
@@ -462,7 +486,7 @@ def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
         assert not answered.is_set()  # the fetch ended at its deadline, not when the lookup gave up
     finally:
         released.set()
-    assert [host for host, _ in deadlines] == ["pages.test", "egress.test"]
+    assert [(host, pool) for host, _, pool in deadlines] == [("pages.test", "fetch"), ("egress.test", "fetch")]
     assert deadlines[0][1] == deadlines[1][1]  # the proxy's lookup has the fetch's own deadline, not one of its own
     assert site.requests == []
 
