@@ -21,3 +21,16 @@
 | R1-05 | 低 | 验收对照把后端单元测试列入了错误的门禁 | 成立：`quality/gates.json` 的 `tests/unit` 在 G2 | 改成 G2 |
 
 修复在 `6834d46`（代码与用例）与本记录同一提交（`README.md`）。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`test_intent_retention.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 535 passed；ruff、mypy 通过。变异测试 `run2.sh`（在 `6834d46` 上）4 个，全部被杀：再解码整段解码过的目标、不解码原文的目标、存入只建第一条链接的项（只跑保存率评测）、链接都存成文字（只跑保存率评测）。
+
+## 第 2 轮
+
+`raw/codex-review-20261208T061626Z-r2.BpiAT5/review.json`，SHA-256 `37c21b3aefa78ae52affc16b8351f5f2f82c85c7bf93df93fe70a4a90d87272c`，受审 `db9b2a0`。高 0、中 3、低 1（第 1 轮是 4）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| R2-01 | 中 | 29 条纯文字向量都没有核对落库资源的类型 | 成立：没有链接、没有 `type_hint` 的文字是 `note`、`snippet`（D07，`pipeline._kind`），评测只看 `original_url` 为空 | 没有链接的输入只有一项，资源是 `note`、`snippet` |
+| R2-02 | 中 | 没有用例单独覆盖整段解码后才出现的自动链接 | 成立：每条用例的完整目标都能从原文的自动链接取得 | 加一对用例：`%3C…%3E` 包着、嵌套网址后面是原样写下的 U+00A0，完整目标只有整段解码一次的原文里有；带 `sig` 不排任务，带 `page` 排任务 |
+| R2-03 | 中 | 模型持续不可用的用例在重试等待时就核对了标签和备注 | 成立：第一次失败以后任务还在 `retry_wait`，耗尽重试走 `jobs.fail` 的另一条路 | 用例把剩下的每次尝试的等待提前、跑完，任务以 `failed`、`http_status` 结束以后再读回标签与备注；用例改名为 `…_until_it_fails_the_user_s_tag_and_note_kept` |
+| R2-04 | 低 | 535 个回归用例和静态检查的通过声明缺少日志依据 | 成立：第 1 轮的 535 passed、ruff、mypy 只有终端输出，没有留日志 | 从本轮起用 `reports/runtime/t002-done/checks.sh`（主仓库运行目录，不入库）在提交上跑，日志记提交、工作区是否干净、环境、每条命令与退出码；第 1 轮的数字以本轮的日志为准 |
+
+修复在 `318053c`。`checks.sh` 在 `318053c`（干净）上：ruff check、ruff format --check、mypy、7 个文件的用例（537 passed）退出码都是 0，日志 `reports/runtime/t002-done/checks-318053c.log`，SHA-256 `d12e25a74a1dbe0f2d329715d38f9e23f435747083364156c9cc129144bd521e`。变异测试 `run3.sh`（在 `318053c` 上；第一条重复了 `run2.sh` 的一条）4 个，全部被杀：不读整段解码后的自动链接、文字存成 `article`（只跑保存率评测）、任务耗尽重试也不失败。
