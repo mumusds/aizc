@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from app import fetch
+from app.ai import outbound
 from app.config import AppConfig, RecordingEndpoint
 from app.fetch import Failed, Refused
 
@@ -58,6 +59,7 @@ class Site:
                     name, _, value = line.decode("latin-1").partition(":")
                     headers[name.strip().lower()] = value.strip()
                 site.requests.append((method, path, headers))
+                self.rfile.read(int(headers.get("content-length", "0")))  # a model call's body, read before replying
                 route = site.routes.get(path, reply(404))
                 try:
                     route(self.wfile) if callable(route) else self.wfile.write(route)
@@ -110,6 +112,18 @@ def dns(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[list[str]]]:
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     return table
+
+
+def lookups(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every name lookup from now on, recorded; each answers nothing."""
+    seen: list[Any] = []
+
+    def lookup(*args: Any, **kwargs: Any) -> list[Any]:
+        seen.append(args)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    return seen
 
 
 @pytest.fixture(scope="session")
@@ -192,6 +206,30 @@ def test_each_redirect_is_checked_as_the_first_hop_was(offline_config: AppConfig
     assert len(second.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        ("/a\tb", "bad_url"),  # urljoin would drop the tab and ask for /ab
+        ("/a\\b", "bad_url"),
+        ("http://[::1/ab", "bad_url"),  # an unbalanced bracket: urljoin itself fails
+        ("http://localhost:{p}/ab", "address_not_allowed"),
+        ("//LocalHost.:{p}/ab", "address_not_allowed"),
+    ],
+)
+def test_a_location_is_checked_before_it_is_joined(
+    location: str, reason: str, offline_config: AppConfig, sites: Callable[..., Site], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(302, b"", ("Location", location.format(p=site.port)))
+    site.routes["/ab"] = reply(200, b"would be reached")
+    looked_up = lookups(monkeypatch)
+    with pytest.raises(Refused, match=rf"^{reason}$"):
+        fetch.fetch(allow(offline_config, site), site.url())
+    assert [path for _, path, _ in site.requests] == ["/"] and looked_up == []
+    site.routes["/"] = reply(302, b"", ("Location", "/ab"))  # control: the same site reached by a plain redirect
+    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"would be reached"
+
+
 def test_a_location_sent_as_utf8_is_read_as_utf8(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
     site = sites()
     site.routes["/"] = reply(302, b"", ("Location", "/页".encode().decode("latin-1")))
@@ -215,17 +253,24 @@ def test_a_location_sent_as_utf8_is_read_as_utf8(offline_config: AppConfig, site
         ("http://example.123:{p}/", "bad_url"),
         ("http://[fe80::1%25lo]:{p}/", "bad_url"),
         ("http://{a}:8080/", "port_not_allowed"),
+        ("http://" + "1" * 5000 + ":{p}/", "bad_url"),  # longer than any name: idna refuses past 1024 characters
+        ("http://{a}:{p}/\ud800", "bad_url"),  # a lone surrogate, which has no UTF-8
+        ("http://{a}:{p}/?q=\udfff", "bad_url"),
+        ("http://localhost:{p}/", "address_not_allowed"),  # refused by name, never looked up (docs/17)
+        ("http://LocalHost.:{p}/", "address_not_allowed"),
+        ("http://pages.localhost:{p}/", "address_not_allowed"),
     ],
 )
 def test_addresses_the_fetcher_does_not_reach_are_refused_before_anything_is_sent(
-    written: str, reason: str, offline_config: AppConfig, sites: Callable[..., Site]
+    written: str, reason: str, offline_config: AppConfig, sites: Callable[..., Site], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     site = sites()
     site.routes["/"] = reply(200, b"ok")
     config = allow(offline_config, site)
+    looked_up = lookups(monkeypatch)
     with pytest.raises(Refused, match=rf"^{reason}$"):
         fetch.fetch(config, written.format(a=site.address, p=site.port))
-    assert site.requests == []
+    assert site.requests == [] and looked_up == []
     assert fetch.fetch(config, site.url()).body == b"ok"  # control: the plain address reaches the site
 
 
@@ -251,12 +296,30 @@ def test_loopback_and_private_addresses_get_nothing_unless_listed(
     assert fetch.fetch(allow(offline_config, site, ip=private), f"http://pages.test:{site.port}/").body == b"ok"
 
 
-def test_the_egress_test_list_does_not_open_the_fetcher(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
-    site = sites()
-    config = offline_config.model_copy(update={"egress_test_allow": allow(offline_config, site).fetch_test_allow})
-    with pytest.raises(Refused):
-        fetch.fetch(config, site.url())
-    assert site.requests == []
+def test_the_fetcher_and_the_model_egress_each_reach_only_their_own_test_sites(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    pages = sites()
+    models = sites(OTHER_LOOPBACK, pages.port)  # the same port: only the address tells the two lists apart
+    pages.routes["/"] = reply(200, b"page")
+    models.routes["/"] = reply(200, b"page")
+    pages.routes["/v1/chat/completions"] = models.routes["/v1/chat/completions"] = reply(200, b"{}")
+    config = allow(offline_config, pages).model_copy(
+        update={"egress_test_allow": allow(offline_config, models).fetch_test_allow}
+    )
+
+    def call(site: Site) -> outbound.Reply:
+        model = outbound.Target("remote", site.url("/v1"), "ollama", "generation", "m")
+        return outbound.post_json(config, model, "/chat/completions", {"model": "m"}, timeout=5)
+
+    with pytest.raises(Refused, match=r"^address_not_allowed$"):
+        fetch.fetch(config, models.url())
+    with pytest.raises(outbound.Refused, match=r"^address_not_allowed$"):
+        call(pages)
+    assert (pages.requests, models.requests) == ([], [])
+    assert fetch.fetch(config, pages.url()).body == b"page"  # controls: each reaches its own
+    assert call(models).status == 200
+    assert [(m, p) for m, p, _ in pages.requests + models.requests] == [("GET", "/"), ("POST", "/v1/chat/completions")]
 
 
 def test_the_connection_goes_to_the_address_that_was_checked(
@@ -311,6 +374,13 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (reply(200, b"x", ("Content-Encoding", "gzip, gzip")), "unsupported_encoding"),
         (reply(404, b"gone"), "http_status"),
         (reply(302, b""), "bad_redirect"),
+        (reply(200, b"ok", ("Content-Length", "2"), ("Content-Length", "100"), length=False), "bad_framing"),
+        (reply(200, b"ok", ("Content-Length", "2, 3"), length=False), "bad_framing"),
+        (reply(200, b"ok", ("Content-Length", "+2"), length=False), "bad_framing"),
+        (reply(200, b"2\r\nok\r\n0\r\n\r\n", ("Transfer-Encoding", "gzip, chunked"), length=False), "bad_framing"),
+        (reply(200, b"2\r\nok\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked")), "bad_framing"),  # and a length
+        (reply(200, b"", ("Content-Encoding", "gzip")), "incomplete_reply"),  # not one gzip member
+        (reply(200, b"a\r\nhello", ("Transfer-Encoding", "chunked"), length=False), "incomplete_reply"),  # mid-chunk
     ],
 )
 def test_a_reply_that_cannot_be_taken_whole_fails(
@@ -331,6 +401,59 @@ def test_a_body_of_exactly_the_cap_is_taken(offline_config: AppConfig, sites: Ca
     )
     config = allow(offline_config, site)
     assert [len(fetch.fetch(config, site.url(path)).body) for path in ("/plain", "/gzip", "/chunked")] == [10 * MiB] * 3
+
+
+def test_agreeing_lengths_and_an_empty_gzip_member_are_taken(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/twice"] = reply(200, b"ok", ("Content-Length", "2"), ("Content-Length", "2"), length=False)
+    site.routes["/list"] = reply(200, b"ok", ("Content-Length", "2, 2"), length=False)
+    site.routes["/empty"] = reply(200, gzip.compress(b""), ("Content-Encoding", "x-gzip"))
+    site.routes["/none"] = reply(204, b"", ("Content-Length", "7"), length=False)
+    config = allow(offline_config, site)
+    assert [fetch.fetch(config, site.url(path)).body for path in ("/twice", "/list", "/empty", "/none")] == [
+        b"ok", b"ok", b"", b""
+    ]  # fmt: skip
+
+
+def test_a_body_past_the_cap_ends_the_fetch_at_once_while_the_peer_holds_on(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    held = threading.Event()
+
+    def past_the_cap(out: io.BufferedIOBase) -> None:
+        out.write(reply(200, b"x" * (10 * MiB + 1), length=False))
+        out.flush()
+        held.wait(30)  # the connection stays open; only the fetcher can end the exchange
+
+    site = sites()
+    site.routes["/"] = past_the_cap
+    try:
+        with pytest.raises(Failed, match=r"^too_large$"):
+            fetch.fetch(allow(offline_config, site), site.url(), timeout=20)
+    finally:
+        held.set()
+
+
+def test_one_deadline_covers_every_hop(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    """Each hop takes well under the budget; together they take more, and the fetch ends at the one deadline."""
+
+    def slow(route: bytes) -> Route:
+        def answer(out: io.BufferedIOBase) -> None:
+            time.sleep(0.8)
+            out.write(route)
+
+        return answer
+
+    site = sites()
+    for hop in (1, 2, 3):
+        site.routes[f"/{hop}"] = slow(reply(302, b"", ("Location", f"/{hop + 1}")))
+    site.routes["/4"] = slow(reply(200, b"late"))
+    with pytest.raises(Failed, match=r"^timed_out$"):
+        fetch.fetch(allow(offline_config, site), site.url("/1"), timeout=2.0)
+    assert "/4" not in [path for _, path, _ in site.requests]
+    assert fetch.fetch(allow(offline_config, site), site.url("/1"), timeout=10).body == b"late"  # control
 
 
 def test_interim_replies_are_skipped_and_the_status_kept(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
