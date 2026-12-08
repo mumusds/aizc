@@ -499,6 +499,9 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 200 X\r\nX: 1\r\n\r\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # a lone CR does too
         (b"HTTP/1.1 200 X\r\nX: 1\r\n folded\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # obs-fold
         (b"HTTP/1.0 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "bad_framing"),  # 1.0 has no TE
+        (b"HTTP/1.2 200 X\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "bad_framing"),  # nor 1.2
+        (b"HTTP/1.0 204 X\r\nTransfer-Encoding: chunked\r\n\r\n", "bad_framing"),  # even without a body
+        (b"HTTP/1.0 103 X\r\ntransfer-encoding: chunked\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # interim
         (reply(200, b"5 \r\nhello\r\n0\r\n\r\n", CHUNKED, length=False), "bad_framing"),  # whitespace, no extension
         (reply(200, b"5;\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
         (reply(200, b'5;a="open\r\nhello\r\n0\r\n\r\n', ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
@@ -654,6 +657,47 @@ def test_interim_replies_are_checked_and_dropped_one_by_one(
     assert len(held) > 200 * 52 and max(held) <= 52  # every line of 200 blocks read, never more than one block kept
     with pytest.raises(Failed, match=r"^bad_framing$"):
         fetch.fetch(config, site.url("/bad"))
+
+
+def test_an_empty_location_is_the_current_address(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
+    """RFC 3986 section 5.2.2: an empty reference resolves to the base, its query kept and its fragment carried."""
+    site = sites()
+    served: list[int] = []
+
+    def once_moved(out: io.BufferedIOBase) -> None:
+        served.append(1)
+        out.write(reply(302, b"", ("Location", "")) if len(served) == 1 else reply(200, b"here"))
+
+    site.routes["/p?q=1"] = once_moved
+    site.routes["/loop"] = reply(302, b"", ("Location", ""))
+    config = allow(offline_config, site)
+    page = fetch.fetch(config, site.url("/p?q=1#part"))
+    assert (page.body, page.url) == (b"here", site.url("/p?q=1#part"))
+    assert [path for _, path, _ in site.requests] == ["/p?q=1", "/p?q=1"]
+    with pytest.raises(Failed, match=r"^too_many_redirects$"):
+        fetch.fetch(config, site.url("/loop"))
+    site.routes["/two"] = reply(302, b"", ("Location", ""), ("Location", "/p?q=1"))
+    with pytest.raises(Failed, match=r"^bad_redirect$"):  # missing or more than one is still no redirect
+        fetch.fetch(config, site.url("/two"))
+
+
+def test_dot_segments_are_removed_in_linear_time() -> None:
+    """A relative Location merges into the current path (each up to 64 KiB): removing dot segments must not copy the
+    rest of the path at each step. Timed at a quarter and at full size on the same machine, as below."""
+
+    def cost(n: int) -> float:
+        paths = ["/" + "./" * n, "/" + "a/" * n, "/a" + "/../a" * (n // 3)]
+        best = float("inf")
+        for _ in range(3):
+            started = time.perf_counter()
+            for path in paths:
+                for _ in range(3):
+                    fetch._without_dots(path)
+            best = min(best, time.perf_counter() - started)
+        return best
+
+    assert fetch._without_dots("/" + "a/./b/../" * 3 + "c") == "/a/a/a/c"  # the cursor keeps the result
+    assert cost(32000) < 8 * cost(8000)
 
 
 def test_a_chunk_size_line_is_matched_in_linear_time() -> None:

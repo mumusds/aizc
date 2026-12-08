@@ -129,6 +129,7 @@ class _PageResponse(outbound._BoundedResponse):
     past MAX_BODY is too large; a trailer has at most MAX_TRAILER_LINES lines."""
 
     def begin(self) -> None:
+        self._version = ""  # of the status line last read, as sent: http.client reads HTTP/1.2 as 1.1
         self._recorded = _Recorded(self.fp)
         self.fp = cast(Any, self._recorded)
         super().begin()
@@ -140,6 +141,7 @@ class _PageResponse(outbound._BoundedResponse):
         while True:  # a stream of interim replies ends at the deadline, which shuts the socket down
             self._recorded.lines.clear()
             version, status, reason = http.client.HTTPResponse._read_status(self)  # type: ignore[attr-defined]
+            self._version = version
             self._recorded.lines.clear()  # the status line is no field line
             if status >= 200:
                 self._seen(status)
@@ -150,10 +152,15 @@ class _PageResponse(outbound._BoundedResponse):
                 raise _BadFraming("bad interim header block")
 
     def well_formed(self) -> bool:
-        """Whether every line of the final header block is a field line. A block cut off at end of file (no blank
-        line) is cut_off()'s to report."""
+        """Whether every line of the header block last read is a field line, and Transfer-Encoding comes only in an
+        HTTP/1.1 reply: in any other it is faulty framing, whatever the status (RFC 9112 section 6.1). A block cut off
+        at end of file (no blank line) is cut_off()'s to report."""
         *fields, last = self._recorded.lines or [b""]
-        return last in (b"\r\n", b"\n", b"") and all(FIELD_LINE.fullmatch(line) for line in fields)
+        if last not in (b"\r\n", b"\n", b"") or not all(FIELD_LINE.fullmatch(line) for line in fields):
+            return False
+        return self._version == "HTTP/1.1" or not any(
+            line.partition(b":")[0].lower() == b"transfer-encoding" for line in fields
+        )
 
     def _read_and_discard_trailer(self) -> None:
         for _ in range(MAX_TRAILER_LINES + 1):
@@ -304,8 +311,8 @@ def _framing(response: http.client.HTTPResponse) -> None:
     lengths = [
         length.strip(" \t") for value in response.headers.get_all("Content-Length") or [] for length in value.split(",")
     ]
-    if encodings:  # an HTTP/1.0 reply with Transfer-Encoding is faulty framing (RFC 9112 section 6.1)
-        if encodings != ["chunked"] or lengths or response.version != 11:
+    if encodings:  # only in an HTTP/1.1 reply: _PageResponse.well_formed
+        if encodings != ["chunked"] or lengths:
             raise Failed("bad_framing", response.status)
         return  # http.client and _BoundedResponse read it as chunked
     if lengths:
@@ -362,25 +369,32 @@ def _body(response: http.client.HTTPResponse) -> bytes:
 
 
 def _without_dots(path: str) -> str:
-    """RFC 3986 section 5.2.4: remove_dot_segments, which keeps empty segments (urljoin drops them)."""
+    """RFC 3986 section 5.2.4: remove_dot_segments, which keeps empty segments (urljoin drops them). The input buffer
+    is path[i:n], read with a cursor rather than copied at each step, so a long path takes linear time."""
     out: list[str] = []
-    while path:
-        if path.startswith("../"):
-            path = path[3:]
-        elif path.startswith("./"):
-            path = path[2:]
-        elif path.startswith("/./") or path == "/.":
-            path = "/" + path[3:]
-        elif path.startswith("/../") or path == "/..":
-            path = "/" + path[4:]
+    i, n = 0, len(path)
+    while i < n:
+        if path.startswith("../", i, n):  # A
+            i += 3
+        elif path.startswith(("./", "/./"), i, n):  # A drops "./"; B makes the buffer "/" and the rest
+            i += 2
+        elif n - i == 2 and path.startswith("/.", i, n):  # B: the buffer becomes "/"
+            n = i + 1
+        elif path.startswith("/../", i, n):  # C
+            i += 3
             if out:
                 out.pop()
-        elif path in (".", ".."):
-            path = ""
-        else:
-            cut = path.find("/", 1)
-            segment, path = (path, "") if cut < 0 else (path[:cut], path[cut:])
-            out.append(segment)
+        elif n - i == 3 and path.startswith("/..", i, n):
+            n = i + 1
+            if out:
+                out.pop()
+        elif n - i <= 2 and path[i:n] in (".", ".."):  # D; the length first, so no long slice is ever made
+            i = n
+        else:  # E: the first segment, its leading "/" included, moves to the output
+            cut = path.find("/", i + 1, n)
+            cut = n if cut < 0 else cut
+            out.append(path[i:cut])
+            i = cut
     return "".join(out)
 
 
@@ -422,7 +436,7 @@ def _resolve(base: str, reference: str) -> str:
 def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     """Where a redirect points, made absolute. A Location sent as UTF-8 is read as UTF-8, as a browser does."""
     locations = response.headers.get_all("Location") or []
-    if len(locations) != 1 or not locations[0].strip(" \t"):
+    if len(locations) != 1:  # one, even if empty: an empty reference is the current address (RFC 3986 section 5.2.2)
         raise Failed("bad_redirect", response.status)
     try:
         location = locations[0].strip(" \t").encode("latin-1").decode("utf-8")
