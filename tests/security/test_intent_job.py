@@ -5,11 +5,15 @@ their confidence, apart from the user's; any other reply is asked once more, the
 
 import json
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from datetime import timedelta
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, cast
 
+import psycopg
 import pytest
 import test_egress
 from conftest import ROOT, LiveDatabase
@@ -20,8 +24,8 @@ from test_egress_settlement import add_entry
 from test_ingestions_api import Saver
 from test_intent_tags_api import ACCEPTANCE, saver, tags_of
 
-from app import pipeline, worker
-from app.ai import adapter, generate, suggest
+from app import jobs, pipeline, worker
+from app.ai import adapter, egress, generate, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig
 from app.detect import detect_secret
@@ -54,11 +58,14 @@ class Recording(Fake):
         super().__init__()
         self.bodies: list[Mapping[str, Any]] = []
         self.answers: list[str] = []  # the replies of the next calls, one each, before the one registered
+        self.during: Callable[[], None] | None = None  # what else happens while a call is under way
 
     def receive(
         self, entry: uuid.UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
     ) -> Request:
         self.bodies.append(body)
+        if self.during is not None:
+            self.during()
         if self.answers:
             self.reply_for(purpose, self.answers.pop(0))
         return super().receive(entry, purpose, role, model, body, prices)
@@ -73,7 +80,14 @@ def fake(saver: Saver, live_db: LiveDatabase, remote_allowed: None) -> Recording
 
 
 @pytest.fixture
-def work(engine: Engine, live_config: AppConfig, fake: Recording) -> Iterator[Callable[[], None]]:
+def alone(saver: Saver, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker takes only the saver's workspace's jobs: an intent job another test file's saves left queued (the
+    ingest tests run no intent handler) is not asked about with this test's fake."""
+    monkeypatch.setattr(worker, "_workspaces", lambda _engine: [uuid.UUID(str(saver.account.workspace_id))])
+
+
+@pytest.fixture
+def work(engine: Engine, live_config: AppConfig, fake: Recording, alone: None) -> Iterator[Callable[[], None]]:
     """Runs the worker's pipeline and intent handlers until no job is left to take."""
     handlers = {**pipeline.HANDLERS, pipeline.INTENT: suggest.handler(live_config, engine, fake=fake)}
 
@@ -82,6 +96,12 @@ def work(engine: Engine, live_config: AppConfig, fake: Recording) -> Iterator[Ca
             pass
 
     yield run
+
+
+def ingest_only(engine: Engine) -> None:
+    """Runs the ingest jobs alone: the intent job a save queues waits."""
+    while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
+        pass
 
 
 def intent_jobs(saver: Saver, ingestion_id: str) -> list[tuple[Any, ...]]:
@@ -99,11 +119,13 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
     (job_id, state, _), = intent_jobs(saver, receipt["ingestion_id"])  # fmt: skip
     assert state == "succeeded"
     given = json.dumps(FIELDS, ensure_ascii=False)
-    assert fake.bodies == [  # the prompt and the settled fields: nothing else of the save or its resource
+    prompt = (ROOT / "prompts/intent.md").read_text(encoding="utf-8").rstrip("\n")
+    schema = (ROOT / "contracts/intent.schema.json").read_text(encoding="utf-8")
+    assert fake.bodies == [  # the prompt with the output's schema, and the settled fields: nothing else of the save
         {
             "model": "fake-m",
             "messages": [
-                {"role": "system", "content": (ROOT / "prompts/intent.md").read_text(encoding="utf-8")},
+                {"role": "system", "content": f"{prompt}\n\n{schema}"},
                 {"role": "user", "content": given},
             ],
             "max_tokens": len(given.encode("utf-8")) + suggest.OUTPUT_ROOM,
@@ -122,7 +144,7 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
         "SELECT purpose, prompt_version, job_id, resource_id, result->'output_valid' FROM ai_runs"
         " WHERE workspace_id = %s",
         saver.account.workspace_id,
-    ) == [("intent", "intent-v3", job_id, uuid.UUID(item["resource_id"]), True)]
+    ) == [("intent", "intent-v4", job_id, uuid.UUID(item["resource_id"]), True)]
 
 
 @pytest.mark.parametrize(
@@ -257,7 +279,7 @@ def test_a_save_with_an_item_not_made_gets_no_suggested_tags(
 
 
 def test_a_model_that_answers_no_has_the_job_tried_again(
-    saver: Saver, live_db: LiveDatabase, live_config: AppConfig, engine: Engine, remote_allowed: None
+    saver: Saver, live_db: LiveDatabase, live_config: AppConfig, engine: Engine, remote_allowed: None, alone: None
 ) -> None:
     settings(live_db, saver.account)
     down = add_entry(live_db, saver.account, "remote", "", model="fake-down")
@@ -267,6 +289,263 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
+
+
+@pytest.mark.parametrize("code", sorted(suggest.UNANSWERED))
+def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
+    monkeypatch: pytest.MonkeyPatch, live_config: AppConfig, code: str
+) -> None:
+    """Its host not found, its reply too large, as well as no answer: tried again, as the job's attempts allow; a
+    refusal of another kind (a budget spent) fails it."""
+
+    def refusing(reason: str) -> Callable[..., None]:
+        def refused(*_args: Any, **_kwargs: Any) -> None:
+            raise egress.Blocked(reason)
+
+        return refused
+
+    payload = {"ingestion_id": str(uuid.uuid4()), "requested_by": str(uuid.uuid4())}
+    job = jobs.Claimed(uuid.uuid4(), uuid.uuid4(), pipeline.INTENT, payload, 1, 3, uuid.uuid4(), datetime.now(UTC))
+    nowhere = cast(Engine, None)  # step, refusing, is the one that would use it
+    monkeypatch.setattr(generate, "step", refusing(code))
+    assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Retry(code)
+    monkeypatch.setattr(generate, "step", refusing("budget_exhausted"))
+    assert suggest._ask(nowhere, live_config, job, [uuid.uuid4()], "zh-CN", None) == worker.Fail("budget_exhausted")
+    assert {"reply_too_large", "unresolvable"} <= suggest.UNANSWERED
+
+
+RECORD = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result)
+            VALUES (%s, %s, %s, repeat('0', 64), 'intent-v4', 'fake-m', %s, %s::jsonb) RETURNING id"""
+
+
+@pytest.mark.parametrize(
+    ("earlier", "asked"),
+    [
+        ([("succeeded", '{"output_valid": false}')], 1),  # dropped
+        ([("succeeded", '{"output_valid": false}')] * 2, 0),
+        ([("succeeded", "{}")], 1),  # read by an attempt whose lease ran out before it checked the reply
+        ([("running", "{}")], 1),  # in flight: recorded under its attempt's lease, its reply may land yet
+        ([("reserved", "{}")], 1),
+        ([("failed", '{"error": "timed_out"}'), ("unknown", '{"error": "interrupted"}')], 2),  # no reply read
+        ([("succeeded", '{"output_valid": true}')], 2),  # taken: its job would have ended (a control)
+    ],
+)
+def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None], earlier: list[tuple[str, str]], asked: int
+) -> None:
+    """A lease taken over starts no count anew: an earlier attempt's call whose reply was read, or may yet be, and not
+    taken counts, whether or not its check landed (a worker paused past its lease, say), counted before each call; a
+    passing one, or another purpose's, does not."""
+    fake.reply_for("intent", reply(user_note="改写过的备注"))  # off the contract
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = saver.account.workspace_id
+    for state, result in earlier:
+        saver.rows(RECORD, ws, job, "intent", state, result)
+    saver.rows(RECORD, ws, job, "summary", "succeeded", '{"output_valid": false}')  # another purpose's
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == asked
+
+
+def test_an_earlier_attempt_s_reply_checked_late_ends_the_asking(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """Two workers interleaved: the earlier one read its reply, then paused past its lease; the later one, having
+    counted it, asks once; the earlier one's check lands meanwhile. No third call, whatever the order."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = saver.account.workspace_id
+    ((late,),) = saver.rows(RECORD, ws, job, "intent", "succeeded", "{}")
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+
+    def lands() -> None:  # during the later worker's call: the earlier one's check is written back
+        saver.rows("UPDATE ai_runs SET result = '{\"output_valid\": false}' WHERE id = %s RETURNING id", late)
+
+    fake.during = lands
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 1
+
+
+def test_an_earlier_attempt_s_call_that_ends_with_no_reply_gives_its_try_back(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """Counted again before each call: an earlier attempt's call in flight when the job was taken over counts, until
+    it ends with no reply read (timed out, say): then it is no reply off the contract, and the job asks once more."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ((flying,),) = saver.rows(RECORD, saver.account.workspace_id, job, "intent", "running", "{}")
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+
+    def ends() -> None:  # during the later worker's first call
+        saver.rows("UPDATE ai_runs SET state = 'failed' WHERE id = %s RETURNING id", flying)
+        fake.during = None
+
+    fake.during = ends
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 2
+
+
+@pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
+def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
+    saver: Saver, engine: Engine, alone: None, dropped: int, code: str
+) -> None:
+    """The second reply's check commits before the job's failure is written back; a worker gone in between leaves
+    the job to the reaper, which ends it as its records say (JobType.ends), not lease_expired."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = saver.account.workspace_id
+    for _ in range(dropped):
+        saver.rows(RECORD, ws, job, "intent", "succeeded", '{"output_valid": false}')
+    saver.rows(
+        """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
+                           lease_expires_at = now() - interval '1 minute'
+           WHERE id = %s RETURNING id""",
+        job,
+    )
+    jobs.reap(engine, uuid.UUID(str(ws)))
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", code)]
+
+
+ENVELOPE = {"choices": [{"message": {"role": "assistant"}}]}
+
+
+def sent_back(**tag: str) -> bytes:
+    """A model's reply whose one suggested tag has the given fields written as JSON text, as they are (`taken` must
+    read numbers as written: json.dumps would make them floats first)."""
+    fields = {**{key: json.dumps(value) for key, value in SUGGESTED[0].items()}, **tag}
+    written = "{" + ", ".join(f'"{key}": {value}' for key, value in fields.items()) + "}"
+    answer = reply(suggested_tags=["@"]).replace('"@"', written)
+    return json.dumps({"choices": [{"message": {"role": "assistant", "content": answer}}]}).encode()
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ({"confidence": "1.0000000000000001"}, None),  # over 1, though a float would make it 1.0
+        ({"confidence": "1"}, (Decimal(1), 4, 6)),  # an integer is a number
+        ({"confidence": "0.123456789012345678901234567890"}, (Decimal("0.123456789012345678901234567890"), 4, 6)),
+        ({"confidence": "1E-16383"}, (Decimal("1E-16383"), 4, 6)),
+        ({"confidence": "1E-16384"}, None),  # no numeric column holds it
+        ({"confidence": "true"}, None),
+        ({"confidence": "NaN"}, None),  # Python's json reads it; JSON has no such number
+        ({"confidence": '"0.8"'}, None),
+        ({"evidence_start": "4.0", "evidence_end": "6e0"}, (Decimal("0.8"), 4, 6)),  # integers (JSON Schema 2020-12)
+        ({"evidence_start": "0e19", "evidence_end": "2"}, (Decimal("0.8"), 0, 2)),  # zero, however written
+        ({"confidence": "1e9999999999999999999"}, None),  # an exponent past what a Decimal holds
+        ({"confidence": "[" * 100_000 + "]" * 100_000}, None),  # nested past what can be read
+        ({"evidence_start": "4.5"}, None),
+        ({"evidence_start": '"4"'}, None),
+        ({"evidence_start": "true"}, None),
+        ({"evidence_end": "1e999999999"}, None),  # beyond the input, and no int is made of it
+    ],
+)
+def test_a_reply_s_numbers_are_read_as_written(written: dict[str, str], read: tuple[Decimal, int, int] | None) -> None:
+    """ADR-044 point 3, contracts/intent.schema.json: a confidence is a number from 0 to 1, a place an integer."""
+    found = suggest.taken(sent_back(**written), FIELDS)
+    if read is None:
+        assert found is None
+    else:
+        assert found is not None and [(tag.confidence, tag.evidence_start, tag.evidence_end) for tag in found] == [read]
+        assert type(found[0].evidence_start) is int and type(found[0].confidence) is Decimal
+
+
+def test_a_reply_s_own_numbers_beside_the_content_do_not_matter() -> None:
+    """The reply is read as the egress reads it (adapter.parse): an integer longer than Python's json reads, in its
+    usage, leaves its content as it is."""
+    body = json.dumps(json.loads(sent_back()) | {"usage": {"total_tokens": 0}})
+    found = suggest.taken(body.replace('"total_tokens": 0', '"total_tokens": 1' + "0" * 5000).encode(), FIELDS)
+    assert found is not None and found == suggest.taken(sent_back(), FIELDS)
+
+
+def test_a_confidence_is_stored_as_the_model_wrote_it(saver: Saver, fake: Recording, work: Callable[[], None]) -> None:
+    fake.reply_for("intent", json.loads(sent_back(confidence="0.123456789012345678901234567890"))["choices"][0][
+        "message"]["content"])  # fmt: skip
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    work()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows(
+        """SELECT t.name, rt.confidence::text FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.resource_id = %s AND rt.assignment_source = 'ai'""",
+        item["resource_id"],
+    ) == [("编程", "0.123456789012345678901234567890")]
+
+
+def test_a_user_s_tag_of_a_key_the_model_gave_takes_its_place(
+    saver: Saver, fake: Recording, work: Callable[[], None]
+) -> None:
+    """ADR-044 point 3: a resource has no tag from AI of a key its user's tags have, whichever came first."""
+    fake.reply_for("intent", reply())
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    work()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    saver.save("#编程 https://github.com/xxx/xxx")  # merged into it
+    work()
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user"), ("GitHub", "ai"), ("编程", "user")]
+
+
+def test_a_user_s_tag_written_while_the_job_stores_the_model_s_stands_alone(
+    saver: Saver,
+    fake: Recording,
+    engine: Engine,
+    live_config: AppConfig,
+    live_db: LiveDatabase,
+    alone: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two transactions at once: once the model has answered and the job is about to store its tags, a save merging
+    into the resource locks its row and writes its user's tag of a key the model gave, a tag the workspace has already
+    (pipeline._merge, _tag: a new one would hold the job up on the tag's own row instead), the one key the model gives
+    (a key before it would wait on the row for its foreign key, and this one find the user's tag committed); the job's
+    write waits for it, then leaves that key out."""
+    fake.reply_for("intent", reply(suggested_tags=SUGGESTED[:1]))  # 编程
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    ws, resource = saver.account.workspace_id, item["resource_id"]
+    saver.rows("INSERT INTO tags(workspace_id, name, normalized_name) VALUES (%s, '编程', '编程') RETURNING id", ws)
+    storing, merged = threading.Event(), threading.Event()
+    store = suggest._store
+
+    def held_back(*args: Any, **kwargs: Any) -> None:  # the job's write-back, begun: the merge comes in now
+        storing.set()
+        merged.wait(timeout=30)
+        store(*args, **kwargs)
+
+    monkeypatch.setattr(suggest, "_store", held_back)
+    handlers = {pipeline.INTENT: suggest.handler(live_config, engine, fake=fake)}
+    asking = threading.Thread(target=worker.cycle, args=(engine, handlers, timedelta(seconds=30)))
+    asking.start()
+    assert storing.wait(timeout=30)
+    with psycopg.connect(live_db.admin_url) as merging, live_db.admin() as looking:
+        merging.execute("SELECT id FROM resources WHERE id = %s FOR UPDATE", (resource,))
+        merging.execute(
+            """INSERT INTO resource_tags(workspace_id, resource_id, tag_id, assignment_source)
+               SELECT %s, %s, id, 'user' FROM tags WHERE workspace_id = %s AND normalized_name = '编程'""",
+            (ws, resource, ws),
+        )
+        merged.set()
+        waited = False
+        for _ in range(200):  # at most 10 s: the job's write waits on the row, or ends without waiting
+            waited = looking.execute(
+                """SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                  WHERE datname = current_database() AND wait_event_type = 'Lock')"""
+            ).fetchone() == (True,)
+            if waited or not asking.is_alive():
+                break
+            time.sleep(0.05)
+        merging.commit()
+    asking.join(timeout=30)
+    assert waited and not asking.is_alive()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    assert tags_of(saver, resource) == [("ai", "user"), ("编程", "user")]
 
 
 LINK = "https://e.org/long "
@@ -290,6 +569,14 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("https://hooks.slack.com./services/T0/B0/abc 通知", False),  # the same host with the DNS root's dot
         ("https://open.feishu.cn/document/abc 文档", True),  # a webhook's host, not its path: documentation
         ("https://e.org/f?q=token 搜索", True),  # "token" as a value names no field
+        # a URL in another's query: a redirect's target, as written or escaped once
+        ("https://r.example/go?u=https://hooks.slack.com/services/T0/B0/abc 看看", False),
+        ("https://r.example/go?u=https%3A%2F%2Fhooks.slack.com%2Fservices%2FT0%2FB0%2Fabc 看看", False),
+        ("[https://example.com](https://example.net) 看看", True),  # a label that is a URL ends at "]("
+        # a Markdown link's label that is a URL: not the link the save reads (its target is), yet sent with the text
+        ("[https://hooks.slack.com/services/T0/B0/abc](https://e.org/) 通知", False),
+        ("[https://e.org/f?sig=abc](https://e.org/) 文件", False),
+        ("[https://e.org/x](https://e.org/y) 看看", True),  # its control
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(

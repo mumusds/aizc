@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T01:59:36Z",
+  "created_at": "2026-12-08T03:13:39Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14705695,
+  "total_bytes": 14705901,
   "files": [
     {
       "path": ".gitignore",
@@ -959,8 +959,8 @@
     },
     {
       "path": "prompts/intent.md",
-      "bytes": 1399,
-      "sha256": "ed56b7380ff2e74fa8f0d8b567f0652a697690209202d59b9d4ca53376e8c8f6"
+      "bytes": 1605,
+      "sha256": "65e2548ad92bbb5a0baef87b8d1995c2764878fac31cedfec794b970ced557c3"
     },
     {
       "path": "prompts/reminder.md",
