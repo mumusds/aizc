@@ -9,10 +9,11 @@
   any other mode, wider or narrower, is made 0700 by the next `put` (as its owner, without reading it first).
 - `put` works in the caller's transaction, inside a savepoint of its own: when it fails, nothing it did stays in
   the transaction, even if the caller goes on and commits. It takes the row first (inserted, or the existing one
-  locked), then the file: a temporary file in the shard's directory, 0600, flushed to disk, renamed into place (or
-  the file already in place, flushed again), and the shard's, the workspace's and the root's directories flushed, so
-  the file and the entries that lead to it survive a crash once `put` returns. A collector that removes the file of
-  a deleted row under the same row lock cannot remove it from under a `put` that brings the row back.
+  locked), then the file: a temporary file in the shard's directory, 0600, flushed to disk, read back and checked
+  against the hash, renamed into place (docs/06 section 4; or the file already in place, flushed again), and the
+  shard's, the workspace's and the root's directories flushed, so the file and the entries that lead to it survive a
+  crash once `put` returns. A collector that removes the file of a deleted row under the same row lock cannot remove
+  it from under a `put` that brings the row back.
 - What is at a key is looked at through a handle that opens nothing (O_PATH), and only a regular file is then opened,
   through that handle: a link, a FIFO, a socket or a device there is never followed, waited on or opened. A file
   already in place is kept only if it is a regular file, 0600, with no other link, holding exactly the bytes; anything
@@ -169,21 +170,28 @@ def _holds(shard: int, name: str, sha256: str, size: int) -> bool:
         os.close(fd)
 
 
-def _write(shard: int, name: str, data: bytes) -> None:
-    """The bytes into place under `name`, whole or not at all; what was there (any kind of file) is replaced."""
+def _write(shard: int, name: str, data: bytes, sha256: str) -> None:
+    """The bytes into place under `name`, whole or not at all; what was there (any kind of file) is replaced. The
+    temporary file is flushed, then read back and checked against the hash before it is renamed (docs/06 section 4):
+    bytes that are not the content never take the key's place."""
     temporary = f".put-{secrets.token_hex(8)}"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=shard)
+    fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=shard)
     try:
-        with os.fdopen(fd, "wb") as file:
-            os.fchmod(fd, 0o600)  # whatever the umask
-            file.write(data)
-            file.flush()
-            os.fsync(fd)
+        os.fchmod(fd, 0o600)  # whatever the umask
+        left = memoryview(data)
+        while left:
+            left = left[os.write(fd, left) :]
+        os.fsync(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if hashlib.sha256(_contents(fd, len(data))).hexdigest() != sha256:
+            raise OSError(errno.EIO, "the bytes written are not the content")
         os.replace(temporary, name, src_dir_fd=shard, dst_dir_fd=shard)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):  # renamed already, or never made
             os.unlink(temporary, dir_fd=shard)
         raise
+    finally:
+        os.close(fd)
 
 
 def put(
@@ -219,22 +227,28 @@ def _put(
     original_filename: str | None,
 ) -> Stored:
     key = object_key(workspace_id, sha256)
-    conn.execute(
-        text(
-            """INSERT INTO artifacts(workspace_id, object_key, media_type, sha256, size_bytes, state, original_filename)
-               VALUES (:ws, :key, :media_type, :sha256, :size, 'available', :name)
-               ON CONFLICT (workspace_id, object_key) DO NOTHING"""
-        ),
-        {"ws": workspace_id, "key": key, "media_type": media_type, "sha256": sha256, "size": len(data),
-         "name": original_filename},
-    )  # fmt: skip
-    rows = conn.execute(  # the row at the key, and any other of the same content (a key written another way)
-        text(
-            """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
-               WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
-        ),
-        {"ws": workspace_id, "key": key, "sha256": sha256},
-    ).all()
+    for _ in range(3):  # a conflicting row may move off the key (a repair, committed) before it is locked
+        conn.execute(
+            text(
+                """INSERT INTO artifacts(workspace_id, object_key, media_type, sha256, size_bytes, state,
+                                         original_filename)
+                   VALUES (:ws, :key, :media_type, :sha256, :size, 'available', :name)
+                   ON CONFLICT (workspace_id, object_key) DO NOTHING"""
+            ),
+            {"ws": workspace_id, "key": key, "media_type": media_type, "sha256": sha256, "size": len(data),
+             "name": original_filename},
+        )  # fmt: skip
+        rows = conn.execute(  # the row at the key, and any other of the same content (a key written another way)
+            text(
+                """SELECT id, object_key, sha256, size_bytes, state, media_type FROM artifacts
+                   WHERE workspace_id = :ws AND (object_key = :key OR sha256 = :sha256) ORDER BY id FOR UPDATE"""
+            ),
+            {"ws": workspace_id, "key": key, "sha256": sha256},
+        ).all()
+        if rows:
+            break
+    else:
+        raise StorageUnavailable("the row at the key kept moving")
     for other in rows:
         if other.state == "quarantined" and other.sha256 == sha256:
             raise Quarantined(str(other.id))
@@ -245,7 +259,7 @@ def _put(
     try:
         with _directories(config, workspace_id, sha256, create=True) as (root, workspace, shard):
             if not _holds(shard, sha256, sha256, len(data)):
-                _write(shard, sha256, data)
+                _write(shard, sha256, data, sha256)
             for directory in (shard, workspace, root):  # the file's entry, and the entries that lead to it
                 os.fsync(directory)
     except OSError as error:

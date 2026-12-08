@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 from conftest import Account, LiveDatabase
@@ -549,6 +550,74 @@ def test_a_first_put_flushes_the_file_and_every_directory_entry_that_leads_to_it
         storage.put(conn, config, account.workspace_id, b"durable", "text/plain")
     inodes = [path.stat().st_ino for path in leading]
     assert [inode for inode in flushed if inode in inodes] == inodes
+
+
+def test_a_temporary_file_that_does_not_read_back_as_the_content_never_takes_the_key(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """docs/06 section 4: flushed, then checked against the hash, then renamed. Bytes changed after the write (here
+    at the flush; on a real disk, a fault) are caught before the rename, and the caller's commit keeps no row."""
+    account = make_account()
+    data = b"the bytes that must arrive"
+    digest = hashlib.sha256(data).hexdigest()
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if os.path.basename(os.readlink(f"/proc/self/fd/{fd}")).startswith(".put-"):
+            os.pwrite(fd, b"T", 0)  # the same length, other bytes
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with session(account) as conn:
+        with pytest.raises(storage.StorageUnavailable):
+            storage.put(conn, config, account.workspace_id, data, "text/plain")
+        conn.execute(text("SELECT 1"))  # the caller goes on, and commits
+    with session(account) as conn:
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
+    assert config.object_store_path is not None
+    shard = (config.object_store_path / storage.object_key(account.workspace_id, digest)).parent
+    assert list(shard.iterdir()) == []  # neither the key nor a temporary file
+    monkeypatch.setattr(os, "fsync", real)  # control: written as it is, the same put stores it
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
+
+
+def test_a_put_takes_the_key_when_a_misplaced_row_moves_off_it_meanwhile(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """A row of other content sits at the key, so the insert does nothing and locks nothing; a repair moves the row
+    to its own key and commits before put locks. Put then inserts again instead of finding no row."""
+    account = make_account()
+    with session(account) as conn:
+        other = storage.put(conn, config, account.workspace_id, b"other content", "text/plain")
+    data = b"content whose key was taken"
+    key = storage.object_key(account.workspace_id, hashlib.sha256(data).hexdigest())
+    with session(account) as conn:
+        conn.execute(text("UPDATE artifacts SET object_key = :key WHERE id = :id"), {"key": key, "id": other.id})
+
+    class RepairedMeanwhile:
+        def __init__(self, conn: Connection) -> None:
+            self.conn, self.repaired = conn, False
+
+        def execute(self, statement: Any, parameters: Any = None) -> Any:
+            result = self.conn.execute(statement, parameters)
+            if not self.repaired and str(statement).lstrip().startswith("INSERT INTO artifacts"):
+                self.repaired = True
+                with session(account) as repair:
+                    repair.execute(
+                        text("UPDATE artifacts SET object_key = :key WHERE id = :id"),
+                        {"key": storage.object_key(account.workspace_id, other.sha256), "id": other.id},
+                    )
+            return result
+
+    with session(account) as conn:
+        mine = storage.put(RepairedMeanwhile(conn), config, account.workspace_id, data, "text/plain")
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, mine.id)[1] == data
+        assert storage.read(conn, config, account.workspace_id, other.id)[1] == b"other content"
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 2
 
 
 def test_a_file_found_in_place_that_cannot_be_flushed_stores_nothing(
