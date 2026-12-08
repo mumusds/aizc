@@ -82,9 +82,29 @@ jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingesti
 # when every item was made or merged and its text is a short input in which detect_secret finds no signal and no link
 # carries a credential (`_askable`).
 INTENT = "intent"
-jobs.register(
-    jobs.JobType(INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}))
+INTENT_TRIES = 2  # asked once more when a reply does not conform (docs/12 section 6)
+INVALID_OUTPUT = "invalid_output"
+# this job's replies recorded as not passing (ai_runs.result.output_valid, app.ai.suggest), its earlier attempts' too
+INTENT_DROPPED = text(
+    """SELECT count(*) FROM ai_runs
+       WHERE workspace_id = :ws AND job_id = :job AND purpose = :purpose AND result->>'output_valid' = 'false'"""
 )
+
+
+def _intent_ends(w: jobs.Writes, ws: UUID, job: UUID, _payload: Mapping[str, Any]) -> jobs.Verdict | None:
+    """An intent job whose replies were dropped as often as it may ask failed for them, however its last lease ended:
+    the reaper ends it invalid_output, not lease_expired (the job's failure is written in a transaction after the
+    record of its last reply)."""
+    dropped = w.execute(INTENT_DROPPED, {"ws": ws, "job": job, "purpose": INTENT}).scalar_one()
+    return jobs.Verdict("failed", INVALID_OUTPUT) if dropped >= INTENT_TRIES else None
+
+
+jobs.register(
+    jobs.JobType(
+        INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}),
+        ends=_intent_ends,
+    )
+)  # fmt: skip
 TITLE_MAX = 500  # resources.title's CHECK
 CAPTURE = {"web": "command_bar", "extension": "extension", "cli": "cli", "api": "api", "mcp": "mcp"}
 DEFAULT_SUBTYPE = {"website": "bookmark", "note": "snippet"}  # a type with subtypes, when none is named or found (D07)
@@ -649,7 +669,23 @@ WEBHOOKS = {
 }  # fmt: skip
 
 
-WRITTEN = re.compile(f"(?i:https?)://[^{re.escape(links.HARD_STOPS)}]+")  # a URL as written, wherever it stands
+SCHEME = re.compile(r"(?i:https?)://")
+
+
+def _written(input_text: str) -> list[str]:
+    """Every http(s) URL as written, one from each scheme, to the first character no link holds: a nested one too (a
+    redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F); a Markdown link's label that is
+    a URL ends where the label does ("](")."""
+    found = []
+    for source in (input_text, unquote(input_text)):
+        for scheme in SCHEME.finditer(source):
+            start = scheme.start()
+            stop = links.HARD_STOP.search(source, start)
+            end = stop.start() if stop else len(source)
+            if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
+                end = label
+            found.append(source[start:end])
+    return found
 
 
 def _askable(input_text: str) -> bool:
@@ -663,9 +699,9 @@ def _askable(input_text: str) -> bool:
     if not found["short"] or found["strength"] is not None:
         return False
     spans = [input_text[start:end] for start, end in links.link_spans(input_text)]
-    # every http(s) URL as written, to the first character no link holds, too: a Markdown link's label that is a URL
-    # is no link the save reads (its target is), yet goes to the model with the text
-    return not any(_credentialed(link) for link in [*spans, *WRITTEN.findall(input_text)])
+    # every URL as written too: a Markdown link's label, a redirect's target, is no link the save reads, yet goes to
+    # the model with the text
+    return not any(_credentialed(link) for link in [*spans, *_written(input_text)])
 
 
 def _credentialed(link: str) -> bool:

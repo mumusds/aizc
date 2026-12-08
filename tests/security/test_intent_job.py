@@ -58,11 +58,14 @@ class Recording(Fake):
         super().__init__()
         self.bodies: list[Mapping[str, Any]] = []
         self.answers: list[str] = []  # the replies of the next calls, one each, before the one registered
+        self.during: Callable[[], None] | None = None  # what else happens while a call is under way
 
     def receive(
         self, entry: uuid.UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
     ) -> Request:
         self.bodies.append(body)
+        if self.during is not None:
+            self.during()
         if self.answers:
             self.reply_for(purpose, self.answers.pop(0))
         return super().receive(entry, purpose, role, model, body, prices)
@@ -116,11 +119,13 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
     (job_id, state, _), = intent_jobs(saver, receipt["ingestion_id"])  # fmt: skip
     assert state == "succeeded"
     given = json.dumps(FIELDS, ensure_ascii=False)
-    assert fake.bodies == [  # the prompt and the settled fields: nothing else of the save or its resource
+    prompt = (ROOT / "prompts/intent.md").read_text(encoding="utf-8").rstrip("\n")
+    schema = (ROOT / "contracts/intent.schema.json").read_text(encoding="utf-8")
+    assert fake.bodies == [  # the prompt with the output's schema, and the settled fields: nothing else of the save
         {
             "model": "fake-m",
             "messages": [
-                {"role": "system", "content": (ROOT / "prompts/intent.md").read_text(encoding="utf-8")},
+                {"role": "system", "content": f"{prompt}\n\n{schema}"},
                 {"role": "user", "content": given},
             ],
             "max_tokens": len(given.encode("utf-8")) + suggest.OUTPUT_ROOM,
@@ -139,7 +144,7 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
         "SELECT purpose, prompt_version, job_id, resource_id, result->'output_valid' FROM ai_runs"
         " WHERE workspace_id = %s",
         saver.account.workspace_id,
-    ) == [("intent", "intent-v3", job_id, uuid.UUID(item["resource_id"]), True)]
+    ) == [("intent", "intent-v4", job_id, uuid.UUID(item["resource_id"]), True)]
 
 
 @pytest.mark.parametrize(
@@ -309,27 +314,81 @@ def test_a_model_that_gives_no_reply_to_read_has_the_job_tried_again(
     assert {"reply_too_large", "unresolvable"} <= suggest.UNANSWERED
 
 
-@pytest.mark.parametrize("dropped", [1, 2])
-def test_a_job_taken_up_again_asks_only_as_often_as_its_replies_off_the_contract_leave(
-    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None], dropped: int
+RECORD = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state, result)
+            VALUES (%s, %s, %s, repeat('0', 64), 'intent-v4', 'fake-m', %s, %s::jsonb) RETURNING id"""
+
+
+@pytest.mark.parametrize(
+    ("earlier", "asked"),
+    [
+        ([("succeeded", '{"output_valid": false}')], 1),  # dropped
+        ([("succeeded", '{"output_valid": false}')] * 2, 0),
+        ([("succeeded", "{}")], 1),  # read by an attempt whose lease ran out before it checked the reply
+        ([("running", "{}")], 1),  # in flight: recorded under its attempt's lease, its reply may land yet
+        ([("reserved", "{}")], 1),
+        ([("failed", '{"error": "timed_out"}'), ("unknown", '{"error": "interrupted"}')], 2),  # no reply read
+    ],
+)
+def test_a_job_taken_up_again_asks_only_as_often_as_its_spent_replies_leave(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None], earlier: list[tuple[str, str]], asked: int
 ) -> None:
-    """A lease lost after a reply was dropped (the worker stopped, say) starts no count anew: the job's runs recorded
-    as not passing are counted; a passing one, or another purpose's, is not."""
+    """A lease taken over starts no count anew: an earlier attempt's call whose reply was read, or may yet be, and not
+    taken counts, whether or not its check landed (a worker paused past its lease, say), counted before each call; a
+    passing one, or another purpose's, does not."""
     fake.reply_for("intent", reply(user_note="改写过的备注"))  # off the contract
     receipt = saver.save(ACCEPTANCE, **SENT)
     ingest_only(engine)
     ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
-    record = """INSERT INTO ai_runs(workspace_id, job_id, purpose, input_hash, prompt_version, model_version, state,
-                                    result)
-                VALUES (%s, %s, %s, repeat('0', 64), 'intent-v3', 'fake-m', 'succeeded', %s::jsonb)"""
     ws = saver.account.workspace_id
-    for _ in range(dropped):
-        saver.rows(record + " RETURNING id", ws, job, "intent", '{"output_valid": false}')
-    saver.rows(record + " RETURNING id", ws, job, "intent", '{"output_valid": true}')  # not a reply dropped
-    saver.rows(record + " RETURNING id", ws, job, "summary", '{"output_valid": false}')  # nor this
+    for state, result in earlier:
+        saver.rows(RECORD, ws, job, "intent", state, result)
+    saver.rows(RECORD, ws, job, "summary", "succeeded", '{"output_valid": false}')  # another purpose's
     work()
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
-    assert len(fake.bodies) == suggest.TRIES - dropped
+    assert len(fake.bodies) == asked
+
+
+def test_an_earlier_attempt_s_reply_checked_late_ends_the_asking(
+    saver: Saver, fake: Recording, engine: Engine, work: Callable[[], None]
+) -> None:
+    """Two workers interleaved: the earlier one read its reply, then paused past its lease; the later one, having
+    counted it, asks once; the earlier one's check lands meanwhile. No third call, whatever the order."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = saver.account.workspace_id
+    ((late,),) = saver.rows(RECORD, ws, job, "intent", "succeeded", "{}")
+    fake.reply_for("intent", reply(user_note="改写过的备注"))
+
+    def lands() -> None:  # during the later worker's call: the earlier one's check is written back
+        saver.rows("UPDATE ai_runs SET result = '{\"output_valid\": false}' WHERE id = %s RETURNING id", late)
+
+    fake.during = lands
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", suggest.INVALID_OUTPUT)]
+    assert len(fake.bodies) == 1
+
+
+@pytest.mark.parametrize(("dropped", "code"), [(2, "invalid_output"), (1, "lease_expired")])
+def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_for_them(
+    saver: Saver, engine: Engine, alone: None, dropped: int, code: str
+) -> None:
+    """The second reply's check commits before the job's failure is written back; a worker gone in between leaves
+    the job to the reaper, which ends it as its records say (JobType.ends), not lease_expired."""
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    ingest_only(engine)
+    ((job, _, _),) = intent_jobs(saver, receipt["ingestion_id"])
+    ws = saver.account.workspace_id
+    for _ in range(dropped):
+        saver.rows(RECORD, ws, job, "intent", "succeeded", '{"output_valid": false}')
+    saver.rows(
+        """UPDATE jobs SET state = 'running', attempt = max_attempts, lease_token = gen_random_uuid(),
+                           lease_expires_at = now() - interval '1 minute'
+           WHERE id = %s RETURNING id""",
+        job,
+    )
+    jobs.reap(engine, uuid.UUID(str(ws)))
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("failed", code)]
 
 
 ENVELOPE = {"choices": [{"message": {"role": "assistant"}}]}
@@ -356,6 +415,9 @@ def sent_back(**tag: str) -> bytes:
         ({"confidence": "NaN"}, None),  # Python's json reads it; JSON has no such number
         ({"confidence": '"0.8"'}, None),
         ({"evidence_start": "4.0", "evidence_end": "6e0"}, (Decimal("0.8"), 4, 6)),  # integers (JSON Schema 2020-12)
+        ({"evidence_start": "0e19", "evidence_end": "2"}, (Decimal("0.8"), 0, 2)),  # zero, however written
+        ({"confidence": "1e9999999999999999999"}, None),  # an exponent past what a Decimal holds
+        ({"confidence": "[" * 100_000 + "]" * 100_000}, None),  # nested past what can be read
         ({"evidence_start": "4.5"}, None),
         ({"evidence_start": '"4"'}, None),
         ({"evidence_start": "true"}, None),
@@ -370,6 +432,14 @@ def test_a_reply_s_numbers_are_read_as_written(written: dict[str, str], read: tu
     else:
         assert found is not None and [(tag.confidence, tag.evidence_start, tag.evidence_end) for tag in found] == [read]
         assert type(found[0].evidence_start) is int and type(found[0].confidence) is Decimal
+
+
+def test_a_reply_s_own_numbers_beside_the_content_do_not_matter() -> None:
+    """The reply is read as the egress reads it (adapter.parse): an integer longer than Python's json reads, in its
+    usage, leaves its content as it is."""
+    body = json.dumps(json.loads(sent_back()) | {"usage": {"total_tokens": 0}})
+    found = suggest.taken(body.replace('"total_tokens": 0', '"total_tokens": 1' + "0" * 5000).encode(), FIELDS)
+    assert found is not None and found == suggest.taken(sent_back(), FIELDS)
 
 
 def test_a_confidence_is_stored_as_the_model_wrote_it(saver: Saver, fake: Recording, work: Callable[[], None]) -> None:
@@ -477,6 +547,10 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("https://hooks.slack.com./services/T0/B0/abc 通知", False),  # the same host with the DNS root's dot
         ("https://open.feishu.cn/document/abc 文档", True),  # a webhook's host, not its path: documentation
         ("https://e.org/f?q=token 搜索", True),  # "token" as a value names no field
+        # a URL in another's query: a redirect's target, as written or escaped once
+        ("https://r.example/go?u=https://hooks.slack.com/services/T0/B0/abc 看看", False),
+        ("https://r.example/go?u=https%3A%2F%2Fhooks.slack.com%2Fservices%2FT0%2FB0%2Fabc 看看", False),
+        ("[https://example.com](https://example.net) 看看", True),  # a label that is a URL ends at "]("
         # a Markdown link's label that is a URL: not the link the save reads (its target is), yet sent with the text
         ("[https://hooks.slack.com/services/T0/B0/abc](https://e.org/) 通知", False),
         ("[https://e.org/f?sig=abc](https://e.org/) 文件", False),

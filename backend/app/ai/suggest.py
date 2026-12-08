@@ -37,8 +37,8 @@ from uuid import UUID
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from sqlalchemy import Boolean, Connection, Engine, bindparam, text
 
-from app import intent, jobs, worker
-from app.ai import egress, generate
+from app import intent, jobs, pipeline, worker
+from app.ai import adapter, egress, generate
 from app.ai.fake import Fake
 from app.config import AppConfig
 from app.db import set_context
@@ -46,11 +46,14 @@ from app.pipeline import tag_key
 
 PURPOSE = "intent"
 PROMPT_FILE = Path(__file__).parent.parent / "prompts" / "intent.md"  # a link to prompts/intent.md in the source tree
-PROMPT = PROMPT_FILE.read_text(encoding="utf-8")
-PROMPT_VERSION = "intent-v3"  # prompts/intent.md's own heading
-TRIES = 2  # once more when a reply does not conform (docs/12 section 6)
+# the prompt, then the output's schema it names (the contract's, as the model is to write it: a file path tells it
+# nothing)
+SCHEMA_FILE = Path(__file__).parent.parent / "contracts" / "intent.schema.json"  # a link to contracts/ in the tree
+PROMPT = PROMPT_FILE.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + SCHEMA_FILE.read_text(encoding="utf-8")
+PROMPT_VERSION = "intent-v4"  # prompts/intent.md's own heading
+TRIES = pipeline.INTENT_TRIES  # once more when a reply does not conform (docs/12 section 6)
+INVALID_OUTPUT = pipeline.INVALID_OUTPUT  # its code, which the reaper gives too (pipeline._intent_ends)
 OUTPUT_ROOM = 4096  # tokens the model may write beyond what it writes back: its suggested tags, scope, spacing
-INVALID_OUTPUT = "invalid_output"
 # the egress's codes for a model that gave no reply to read (egress.send, outbound.Unavailable; its host not found,
 # outbound.Refused): tried again later, as the job's attempts allow
 UNANSWERED = frozenset(
@@ -65,9 +68,13 @@ SETTLED = (
 )  # fmt: skip
 log = logging.getLogger(__name__)
 
-DROPPED = text(  # this job's replies not taken so far, its earlier attempts' too: a lease lost does not ask anew
+# This job's calls whose reply was read, or may yet be, and not taken: one dropped, one read and never checked (its
+# attempt's lease ran out), one in flight (recorded, under a lease then held, before it was sent). Counted before each
+# call: a lease taken over asks no more often than one attempt would, whenever the earlier attempt's records land.
+SPENT = text(
     """SELECT count(*) FROM ai_runs
-       WHERE workspace_id = :ws AND job_id = :job AND purpose = :purpose AND result->>'output_valid' = 'false'"""
+       WHERE workspace_id = :ws AND job_id = :job AND purpose = :purpose
+         AND state IN ('reserved', 'running', 'succeeded') AND (result->>'output_valid') IS DISTINCT FROM 'true'"""
 )
 CHECKED = text(
     """UPDATE ai_runs SET result = COALESCE(result, '{}'::jsonb) || jsonb_build_object('output_valid', :valid)
@@ -83,15 +90,15 @@ READ_SAVE = text(
 )
 
 
-def _number(value: object) -> object:
-    """A JSON number as the exact decimal it is (`taken` reads a fraction as one): one written as an integer too."""
-    return Decimal(value) if type(value) is int else value  # not a boolean
-
-
 def _whole(value: object) -> object:
-    """A JSON integer as an int: draft 2020-12 counts a number with no fractional part as one, 4.0 as well as 4. One
-    too large to be a place in any input is left as it is, and refused (an int of 1e999999999 would not fit)."""
-    if not isinstance(value, Decimal) or not value.is_finite() or value.adjusted() >= 19:
+    """A JSON integer as an int (`taken` reads every number as an exact Decimal): draft 2020-12 counts a number with no
+    fractional part as one, 4.0 and 0e19 as well as 4. One too large to be a place in any input is left as it is, and
+    refused (an int of 1e999999999 would not fit)."""
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return value
+    if value.is_zero():
+        return 0
+    if value.adjusted() >= 19:
         return value
     return int(value) if value == value.to_integral_value() else value
 
@@ -99,7 +106,7 @@ def _whole(value: object) -> object:
 class Suggested(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     value: Annotated[str, Field(min_length=1, max_length=80)]
-    confidence: Annotated[Decimal, BeforeValidator(_number), Field(ge=0, le=1)]  # exact: 1.0000000000000001 is over 1
+    confidence: Annotated[Decimal, Field(ge=0, le=1)]  # exact: 1.0000000000000001 is over 1
     evidence_start: Annotated[int, BeforeValidator(_whole), Field(ge=0)]
     evidence_end: Annotated[int, BeforeValidator(_whole), Field(ge=0)]
 
@@ -147,15 +154,16 @@ def body(fields: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def taken(reply: bytes, fields: Mapping[str, Any]) -> list[Suggested] | None:
-    """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other. Its
-    numbers are read as written, a fraction as an exact decimal, never rounded to a float on the way (NaN and Infinity,
-    which Python's json reads as floats though JSON has no such number, are no Decimal: refused)."""
+    """The suggested tags of a reply that is the contract's and keeps the settled fields; None for any other. The reply
+    and its content are read as the egress reads a reply (adapter.parse): every number as written, an exact Decimal,
+    never rounded to a float on the way; one no Decimal holds, JSON that is not, or nested past what can be read, is
+    no answer the contract's."""
     try:
-        answer = json.loads(reply)["choices"][0]["message"]["content"]
+        answer = adapter.parse(reply)["choices"][0]["message"]["content"]
         if not isinstance(answer, str):
             return None
-        found = Intent.model_validate(json.loads(answer, parse_float=Decimal))
-    except (ValueError, KeyError, IndexError, TypeError, ValidationError):
+        found = Intent.model_validate(adapter.parse(answer.encode("utf-8")))
+    except (ValueError, KeyError, IndexError, TypeError, ValidationError):  # UnicodeEncodeError: a lone surrogate
         return None
     if any(getattr(found, field) != fields[field] for field in SETTLED):
         return None
@@ -262,16 +270,21 @@ def _ask(
     return Answer(got.run, taken(got.body, sent[-1]))  # a 2xx reply: the egress raises for any other
 
 
+def _spent(engine: Engine, job: jobs.Claimed) -> int:
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=job.workspace_id, user_id=UUID(str(job.payload["requested_by"])))
+        return int(conn.execute(SPENT, {"ws": job.workspace_id, "job": job.id, "purpose": PURPOSE}).scalar_one())
+
+
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, *, fake: Fake | None = None) -> worker.Outcome:
     ws, ingestion = job.workspace_id, UUID(str(job.payload["ingestion_id"]))
     with engine.begin() as conn:
         set_context(conn, workspace_id=ws, user_id=UUID(str(job.payload["requested_by"])))
         row = conn.execute(READ_SAVE, {"ws": ws, "id": ingestion, "user": job.payload["requested_by"]}).one()
-        dropped = conn.execute(DROPPED, {"ws": ws, "job": job.id, "purpose": PURPOSE}).scalar_one()
     resources = sorted(row.made)
     if not resources:
         return worker.Done()
-    for _ in range(TRIES - dropped):  # none left: the job's replies were not the contract's, as often as it may ask
+    while _spent(engine, job) < TRIES:  # none left: the job's replies were not taken as often as it may ask
         got = _ask(engine, config, job, resources, row.locale, fake)
         if not isinstance(got, Answer):
             return got
