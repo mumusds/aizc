@@ -12,3 +12,13 @@ Codex（GPT-6.2-Astra，只读，effort high：只动界面与它的用例）审
 | T002-UI-R1-02 | 中 | 有标签的正例没有资源编号，端到端用例可能遇到合并 | 成立：正例的 `resource_id` 为 null（合同要求这时 `tags` 为 null），端到端用例与前面的用例共用账号、也接受“已合并” | 单元用例的已存入行都带资源编号，未存入的行改用合同允许的数据（`needs_action` 带资源）；端到端用例用自己的账号，第一次存入断言“已存入”与 #ai，第二次断言“已合并”与两个标签（`7854885`） |
 
 修复后：`frontend/apps/web/src/receipts.test.tsx` 123 passed（去掉同步的调用时 1 个失败）；`npm run lint`、`npm run typecheck` 通过；`tests/e2e/ingest.spec.ts` 在 `7854885` 上三种引擎 33 passed，退出码 0，日志 `reports/runtime/t002-ui/e2e-1.log`（开发虚拟机上，不入库，SHA-256 `6d16cc00cfa7511d4405cea98b5ec56cda890d0baab0eaea904bda49dfd05b3a`）。
+
+## 第 2 轮
+
+受审 `6f9db39`（第 1 轮的记录）。`raw/codex-review-20261208T015416Z-r2.hqd4NQ/review.json`，SHA-256 `6e995ae6c8201813032afd8b123ebe495a9bd622765a8904b60a7fcea051edb9`。高 0、中 1、低 0（2 → 1）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-UI-R2-01 | 中 | 较早的读取晚到时会覆盖两行已更新的标签 | 成立：同步按回应到达的顺序，先开始、后回应的旧读取把合并前的标签写回两行 | 读取按开始的先后编号，每个资源的标签取最后开始的那次读取给的，这个资源的每一行（包括读取者自己的）都显示它；回执里不再有的资源不记；单元用例让第一次存入的读取在第二次的之后回应（`b4e2210`） |
+
+修复后：`frontend/apps/web/src/receipts.test.tsx` 124 passed（不按开始的先后、或只同步别的回执时各有用例失败）；`npm run lint`、`npm run typecheck`、prettier 通过。
