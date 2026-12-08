@@ -19,7 +19,7 @@ T035 的验收：“后续处理失败时（M1 用测试替身让处理任务失
 |---|---|
 | 失败以后原始输入仍在，可以重试 | 接口：`tests/security/test_cancel_retry_api.py::test_a_failed_save_job_is_retried_and_makes_its_items_once`、`test_only_a_failed_job_is_retried`、`test_a_job_runs_at_most_twelve_times_however_many_retries_are_asked`；界面：`frontend/apps/web/src/receipts.test.tsx`；三个浏览器引擎：`tests/e2e/retry.spec.ts` 的“a save whose job failed for good is retried from its receipt and followed until it is made” |
 | 撤销不删除别的来源也指向的资源 | `tests/security/test_cancel_retry_api.py::test_cancelling_a_save_deletes_nothing_another_save_points_to`、`test_a_cancel_keeps_each_item_s_result_already_committed`、`test_a_cancel_ends_each_job_of_the_save_not_yet_ended_and_leaves_the_others` |
-| 只有同一工作区、带对应权限的调用者能撤销或重试（ADR-040 定的是工作区边界；同一工作区里不再按存入者区分，用例没有验证这一点） | `test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read`、`test_a_failed_job_of_another_type_is_not_the_user_s_to_retry` |
+| 只有同一工作区、带对应权限的调用者能撤销或重试（ADR-040 定的是工作区边界；同一工作区里不再按存入者区分，用例没有验证这一点） | 工作区：`test_another_workspace_s_save_and_job_are_not_found`（别的工作区的撤销、重试都回 404）；权限：`test_tokens_need_ingest_write_to_cancel_or_retry_and_jobs_read_to_read`；别的类型的任务不归使用者重试：`test_a_failed_job_of_another_type_is_not_the_user_s_to_retry` |
 
 ## 审核
 
