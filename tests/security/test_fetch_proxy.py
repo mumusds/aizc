@@ -1,0 +1,312 @@
+"""The fetcher through the egress proxy (ADR-049), against a local CONNECT proxy the test controls.
+
+The proxy records each CONNECT as it came and answers with the bytes the test wrote: a reply and nothing more, or a
+reply followed by a relay to the address CONNECT named. Refusals are shown against a proxy and a site that would have
+answered, with a positive control, so "no tunnel" cannot come from a proxy nobody could reach.
+"""
+
+import contextlib
+import io
+import socket
+import socketserver
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import test_fetch
+from pydantic import ValidationError
+from test_fetch import Site, allow, reply
+
+from app import fetch
+from app.config import AppConfig, ProxyEndpoint, RecordingEndpoint
+from app.fetch import Failed, Refused
+
+sites, dns, certificate = test_fetch.sites, test_fetch.dns, test_fetch.certificate  # fixtures
+OPENED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+
+
+@dataclass(frozen=True)
+class Relay:
+    """Write `head`, then carry bytes both ways between the fetcher and the address CONNECT named."""
+
+    head: bytes = OPENED
+
+
+Answer = bytes | Relay | Callable[[io.BufferedIOBase], None]
+
+
+def _pipe(read: Callable[[int], bytes], sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        while data := read(65536):
+            sock.sendall(data)
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_WR)
+
+
+class Proxy:
+    """A local CONNECT proxy. Each connection takes the next of `answers` (the last one repeats) and is recorded in
+    `heads`: the request line and fields as they came, up to the blank line."""
+
+    def __init__(self) -> None:
+        self.heads: list[bytes] = []
+        self.answers: list[Answer] = [Relay()]
+        proxy = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                head = b""
+                while (line := self.rfile.readline(65537)) not in (b"\r\n", b"\n", b""):
+                    head += line
+                proxy.heads.append(head)
+                answer = proxy.answers.pop(0) if len(proxy.answers) > 1 else proxy.answers[0]
+                if isinstance(answer, Relay):
+                    self._relay(head, answer.head)
+                elif isinstance(answer, bytes):
+                    with contextlib.suppress(OSError):
+                        self.wfile.write(answer)
+                else:
+                    with contextlib.suppress(OSError):
+                        answer(self.wfile)
+
+            def _relay(self, head: bytes, opened: bytes) -> None:
+                authority = head.split(b" ")[1].decode("ascii")
+                host, _, port = authority.rpartition(":")
+                with socket.create_connection((host.strip("[]"), int(port))) as upstream:
+                    self.wfile.write(opened)
+                    self.wfile.flush()
+                    out = threading.Thread(target=_pipe, args=(self.rfile.read1, upstream))
+                    out.start()
+                    _pipe(upstream.recv, self.request)
+                    out.join(timeout=10)
+
+        socketserver.ThreadingTCPServer.allow_reuse_address = True
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port: int = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def endpoint(self, host: str = "127.0.0.1") -> ProxyEndpoint:
+        return ProxyEndpoint(host=host, port=self.port)
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def proxy() -> Iterator[Proxy]:
+    made = Proxy()
+    yield made
+    made.close()
+
+
+def through(config: AppConfig, proxy: Proxy) -> AppConfig:
+    return config.model_copy(update={"egress_proxy": proxy.endpoint()})
+
+
+def connect(ip: str, port: int) -> bytes:
+    authority = f"{ip}:{port}".encode()
+    return b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n"
+
+
+def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+) -> None:
+    site = sites()
+    site.routes["/a?b=1"] = reply(200, b"through")
+    dns["pages.test"] = [["127.0.0.1"]]
+    page = fetch.fetch(through(allow(offline_config, site), proxy), f"http://pages.test:{site.port}/a?b=1")
+    assert page.body == b"through"
+    assert proxy.heads == [connect("127.0.0.1", site.port)]  # the checked address, never the name
+    assert [(path, headers["host"]) for _, path, headers in site.requests] == [("/a?b=1", f"pages.test:{site.port}")]
+
+
+def test_without_a_proxy_the_fetcher_connects_directly(
+    offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"direct")
+    assert fetch.fetch(allow(offline_config, site), site.url()).body == b"direct"
+    assert proxy.heads == []
+
+
+def test_tls_runs_inside_the_tunnel_and_checks_the_name(
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    certificate: tuple[Path, Path],
+    proxy: Proxy,
+) -> None:
+    site = sites(tls=certificate)
+    site.routes["/"] = reply(200, b"secure")
+    config = through(allow(offline_config, site), proxy)
+    dns["pages.test"] = dns["other.test"] = [["127.0.0.1"]]
+    assert fetch.fetch(config, site.url(host="pages.test", scheme="https"), trust=certificate[0]).body == b"secure"
+    with pytest.raises(Failed, match=r"^certificate_invalid$"):  # another name for the same site
+        fetch.fetch(config, site.url(host="other.test", scheme="https"), trust=certificate[0])
+    assert proxy.heads == [connect("127.0.0.1", site.port)] * 2
+    assert len(site.requests) == 1
+
+
+def test_each_hop_of_a_redirect_is_checked_and_tunnelled_on_its_own(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+) -> None:
+    first = sites()
+    second = sites(test_fetch.OTHER_LOOPBACK)
+    first.routes["/"] = reply(302, b"", ("Location", f"http://next.test:{second.port}/b"))
+    second.routes["/b"] = reply(200, b"second")
+    dns["pages.test"] = [["127.0.0.1"]]
+    dns["next.test"] = [[test_fetch.OTHER_LOOPBACK]]
+    listed = (RecordingEndpoint(ip="127.0.0.1", port=first.port), RecordingEndpoint(ip="127.0.0.2", port=second.port))  # type: ignore[arg-type]
+    config = through(offline_config.model_copy(update={"fetch_test_allow": listed}), proxy)
+    assert fetch.fetch(config, f"http://pages.test:{first.port}/").body == b"second"
+    assert proxy.heads == [connect("127.0.0.1", first.port), connect(test_fetch.OTHER_LOOPBACK, second.port)]
+    first.routes["/"] = reply(302, b"", ("Location", f"http://10.255.255.1:{second.port}/b"))  # not listed
+    with pytest.raises(Refused, match=r"^address_not_allowed$"):
+        fetch.fetch(config, f"http://pages.test:{first.port}/")
+    assert proxy.heads[2:] == [connect("127.0.0.1", first.port)]  # the refused hop never reaches the proxy
+
+
+def test_an_address_the_fetcher_refuses_never_reaches_the_proxy(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    dns["pages.test"] = [["127.0.0.1"]]
+    elsewhere = through(allow(offline_config, site, ip="192.0.2.1"), proxy)  # the port listed, at another address
+    with pytest.raises(Refused, match=r"^address_not_allowed$"):
+        fetch.fetch(elsewhere, f"http://pages.test:{site.port}/")
+    with pytest.raises(Refused, match=r"^bad_scheme$"):
+        fetch.fetch(through(allow(offline_config, site), proxy), f"ftp://pages.test:{site.port}/")
+    assert proxy.heads == []
+    assert fetch.fetch(through(allow(offline_config, site), proxy), f"http://pages.test:{site.port}/").body == b"ok"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"HTTP/1.1 403 Forbidden\r\n\r\n",  # the proxy's own address rules said no
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 100 Continue\r\n\r\n" + OPENED,  # an interim reply is no tunnel
+        b"HTTP/1.1 0200 OK\r\n\r\n",
+        b"HTTP/2.0 200 OK\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nBroken line\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX: 1\r\n folded\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n",  # cut off before its blank line
+        b"",  # closed without a word
+        b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\n" + b"X: 1234567890\r\n" * 4400 + b"\r\n",  # field lines past 64 KiB
+    ],
+)
+def test_a_reply_that_opens_no_tunnel_is_a_failed_connection(
+    answer: bytes, offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    config = through(allow(offline_config, site), proxy)
+    proxy.answers = [answer]
+    with pytest.raises(Failed, match=r"^connection_failed$"):
+        fetch.fetch(config, site.url())
+    assert site.requests == []
+    assert proxy.heads == [connect("127.0.0.1", site.port)]
+    proxy.answers = [Relay()]  # control: the same proxy, opening the tunnel
+    assert fetch.fetch(config, site.url()).body == b"ok"
+
+
+@pytest.mark.parametrize(
+    "opened",
+    [
+        b"HTTP/1.1 204 No Content\r\n\r\n",  # any 2xx opens the tunnel
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",  # ignored (RFC 9110 9.3.6)
+        b"HTTP/1.0 200\n\n",  # bare line feeds, no reason phrase
+        b"HTTP/1.1 200 OK\r\n" + b"X: 1234567890\r\n" * 4000 + b"\r\n",  # just under 64 KiB
+    ],
+)
+def test_any_2xx_reply_opens_the_tunnel(
+    opened: bytes, offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    proxy.answers = [Relay(opened)]
+    assert fetch.fetch(through(allow(offline_config, site), proxy), site.url()).body == b"ok"
+
+
+def test_the_tunnel_s_first_bytes_are_not_read_as_the_proxy_s(
+    offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+) -> None:
+    """A site that answers before it is asked: its reply follows the proxy's in the same write, and must stay unread
+    until the fetcher reads its reply."""
+    site = sites()
+
+    def eager(out: io.BufferedIOBase) -> None:
+        out.write(OPENED + reply(200, b"early"))
+        out.flush()
+        time.sleep(1)  # the fetcher's request comes in meanwhile, unread
+
+    proxy.answers = [eager]
+    assert fetch.fetch(through(allow(offline_config, site), proxy), site.url()).body == b"early"
+
+
+def test_a_candidate_the_proxy_does_not_reach_gives_way_to_the_next(
+    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+) -> None:
+    site = sites("0.0.0.0")  # noqa: S104 - reachable at both loopback addresses
+    site.routes["/"] = reply(200, b"second")
+    dns["pages.test"] = [["127.0.0.1", test_fetch.OTHER_LOOPBACK]]
+    listed = tuple(RecordingEndpoint(ip=ip, port=site.port) for ip in ("127.0.0.1", "127.0.0.2"))  # type: ignore[arg-type]
+    config = through(offline_config.model_copy(update={"fetch_test_allow": listed}), proxy)
+    proxy.answers = [b"HTTP/1.1 502 Bad Gateway\r\n\r\n", Relay()]
+    assert fetch.fetch(config, f"http://pages.test:{site.port}/").body == b"second"
+    assert proxy.heads == [connect("127.0.0.1", site.port), connect(test_fetch.OTHER_LOOPBACK, site.port)]
+    assert len(site.requests) == 1
+
+
+def test_a_proxy_that_cannot_be_reached_is_a_failed_connection(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        closed = unused.getsockname()[1]  # bound, not listening: connections are refused
+        config = allow(offline_config, site).model_copy(
+            update={"egress_proxy": ProxyEndpoint(host="127.0.0.1", port=closed)}
+        )
+        with pytest.raises(Failed, match=r"^connection_failed$"):
+            fetch.fetch(config, site.url())
+    assert site.requests == []
+
+
+def test_one_deadline_covers_the_proxy_s_reply(
+    offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy
+) -> None:
+    def trickle(out: io.BufferedIOBase) -> None:
+        for byte in OPENED:  # one byte every 0.3 s: each read is quick, the whole reply takes 12 s
+            out.write(bytes([byte]))
+            out.flush()
+            time.sleep(0.3)
+
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    proxy.answers = [trickle]
+    started = time.monotonic()
+    with pytest.raises(Failed, match=r"^timed_out$"):
+        fetch.fetch(through(allow(offline_config, site), proxy), site.url(), timeout=1.0)
+    assert time.monotonic() - started < 8  # ended at its deadline, long before the reply would have
+    assert site.requests == []
+
+
+@pytest.mark.parametrize("host", ["egress", "egress.internal", "10.0.0.5", "fd00::5"])
+def test_the_proxy_is_named_by_a_host_name_or_an_address(host: str) -> None:
+    assert ProxyEndpoint(host=host, port=3128).host == host
+
+
+@pytest.mark.parametrize(
+    "host", ["", "http://egress", "egress:3128", "[fd00::5]", "eg ress", "-egress", "egress-", "a" * 64, "égress"]
+)
+def test_a_proxy_host_that_is_no_name_or_address_is_refused(host: str) -> None:
+    with pytest.raises(ValidationError):
+        ProxyEndpoint(host=host, port=3128)
