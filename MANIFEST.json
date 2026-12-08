@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T16:58:22Z",
+  "created_at": "2026-12-08T17:04:40Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14709663,
+  "total_bytes": 14710403,
   "files": [
     {
       "path": ".gitignore",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 153608,
-      "sha256": "10d2e82077356010763039180992eead55450df7fba58659d1ced6d339610c82"
+      "bytes": 154348,
+      "sha256": "d78beaffb2c8a4a5f1dcc1910e04bc3e44263a9b92bc58c595829b2f1eea468c"
     },
     {
       "path": "validation/test_http_probe.py",
