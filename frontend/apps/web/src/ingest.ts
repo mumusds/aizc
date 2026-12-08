@@ -36,6 +36,7 @@ export interface IngestionItem {
   resource_type: 'project' | 'article' | 'website' | 'document' | 'note' | 'image' | 'secret' | null;
   resource_subtype: 'memo' | 'snippet' | 'bookmark' | 'video' | null;
   title: string | null;
+  tags: string[] | null; // its resource's user tags; null before it has one, and for a token (ADR-044)
 }
 
 /** The contract's IngestionStatus. */
@@ -243,6 +244,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
             const recheck = stage === 'save' && r.recheck === 'save' ? null : r.recheck;
             return ENDED.has(status.status) ? { status, recheck } : { status, recheck, jobState: null };
           });
+          share(id, status);
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -270,6 +272,35 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
       .finally(() => clearTimeout(limit));
   }, wait);
   store.timers.set(id, { timer, session });
+}
+
+/**
+ * A resource's user tags as one save's read gives them, on the rows of the same resource in the page's other receipts
+ * too (ADR-044 point 2: a row shows its resource's tags as they are now). A save that ended is read no more, so a later
+ * save merged into its resource, or one that read it since, tells it; a row the server gave no tags (null) is left so.
+ */
+function share(id: number, status: IngestionStatus) {
+  const now = new Map<string, string[]>();
+  for (const item of status.items)
+    if (item.resource_id !== null && item.tags !== null) now.set(item.resource_id, item.tags);
+  if (now.size === 0) return;
+  let changed = false;
+  const next = store.receipts.map((r) => {
+    if (r.id === id || r.status === null) return r;
+    let mine = false;
+    const items = r.status.items.map((item) => {
+      const tags = item.resource_id === null || item.tags === null ? undefined : now.get(item.resource_id);
+      if (tags === undefined || (tags.length === item.tags?.length && tags.every((t, i) => t === item.tags?.[i]))) {
+        return item;
+      }
+      mine = true;
+      return { ...item, tags };
+    });
+    if (!mine) return r;
+    changed = true;
+    return { ...r, status: { ...r.status, items } };
+  });
+  if (changed) change(next);
 }
 
 /** Of a failed save, an item its job's failure marked (not one that failed for its own data). */

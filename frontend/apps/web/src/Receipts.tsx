@@ -1,12 +1,14 @@
 // The receipts under the command bar (docs/31 §5, w03-receipts, ADR-037): one row for each item of a save, its type
-// mark, its title and its state; one row for a save that has no items yet (sending, or not saved), titled by the first
-// line of what was typed. The latest save first. A save that ended with items it did not make shows its one remedy
-// (ADR-040) on the first of them: its job's retry, or its draft put back into the bar.
+// mark, its title and its state, and once stored (saved, or merged into one already there) the user's tags it has
+// (ADR-044: the #tags written in the input among them); one row for a save that has no items yet (sending, or not
+// saved), titled by the first line of what was typed. The latest save first. A save that ended with items it did not
+// make shows its one remedy (ADR-040) on the first of them: its job's retry, or its draft put back into the bar.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
 import { type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi, unsettled } from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
+import { Tag } from './ui/Tag.tsx';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
 
 type Text = ReturnType<typeof useText>;
@@ -88,12 +90,23 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
         return receipt.status.items.map((item) => {
           const mark = markFor(item.resource_type, item.resource_subtype);
           const { sub, pill, tone } = stateOf(item, text);
+          const stored = item.status === 'succeeded' || item.status === 'duplicate';
+          const tags =
+            stored &&
+            item.tags !== null &&
+            item.tags.length > 0 &&
+            item.tags.map((name) => (
+              <Tag key={name} by="user">
+                <span className="tag__name">{text('receipt.tag', { name })}</span>
+              </Tag>
+            ));
           return (
             <Row
               key={`${receipt.id}-${item.id}`}
               mark={mark && <TypeMark type={mark} />}
               title={item.title ?? title}
               sub={sub ?? false}
+              foot={tags}
               meta={
                 <>
                   <Pill tone={tone}>{pill}</Pill>

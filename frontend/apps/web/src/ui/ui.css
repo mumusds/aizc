@@ -164,7 +164,8 @@ textarea {
   flex-wrap: wrap;
   gap: var(--s-2);
 }
-.cmd__files .tag {
+.cmd__files .tag,
+.row__foot .tag {
   max-width: 100%;
 }
 .tag__name {
