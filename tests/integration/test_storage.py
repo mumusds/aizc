@@ -154,12 +154,132 @@ def test_a_link_planted_at_a_key_is_not_followed(
     path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
     path.unlink()
     path.symlink_to(elsewhere)
-    with session(account) as conn, pytest.raises(storage.StorageUnavailable):
+    with session(account) as conn, pytest.raises(storage.Corrupt):
         storage.read(conn, config, account.workspace_id, stored.id)
     with session(account) as conn:  # put replaces the link with the file itself, and leaves the target alone
         storage.put(conn, config, account.workspace_id, data, "text/plain")
     assert not path.is_symlink() and path.read_bytes() == data
     assert elsewhere.read_bytes() == data
+
+
+@pytest.mark.parametrize("level", ["workspace", "shard"])
+def test_a_link_in_place_of_a_directory_leads_nowhere(
+    level: str, config: AppConfig, session: Session, make_account: Callable[..., Account], tmp_path: Path
+) -> None:
+    """Nothing outside the store is read, written, created or changed through a directory link."""
+    account = make_account()
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, b"inside", "text/plain")
+    assert config.object_store_path is not None
+    file = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    directory = file.parent if level == "shard" else file.parent.parent
+    elsewhere = tmp_path / f"elsewhere-{level}"
+    directory.rename(elsewhere)  # what was inside, moved outside the store, with a link to it in its place
+    os.chmod(elsewhere, 0o755)  # noqa: S103 - a mode the store must leave alone
+    directory.symlink_to(elsewhere)
+    before = sorted((p.relative_to(elsewhere), p.stat().st_mode) for p in elsewhere.rglob("*"))
+    with session(account) as conn, pytest.raises(storage.Corrupt):  # the bytes are there, behind the link
+        storage.read(conn, config, account.workspace_id, stored.id)
+    # through the workspace's link goes any content; through a shard's, the content whose hash names that shard
+    for data in (b"inside", b"new content") if level == "workspace" else (b"inside",):
+        with session(account) as conn, pytest.raises(storage.StorageUnavailable):
+            storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert sorted((p.relative_to(elsewhere), p.stat().st_mode) for p in elsewhere.rglob("*")) == before
+    assert stat.S_IMODE(elsewhere.stat().st_mode) == 0o755
+    directory.unlink()  # control: with a real directory back in place, the put stores it again
+    with session(account) as conn:
+        assert storage.put(conn, config, account.workspace_id, b"inside", "text/plain") == stored
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == b"inside"
+
+
+def test_a_key_that_is_not_its_workspace_s_is_never_read(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """A row whose key names another place (another workspace's copy, a path of its own) is corrupt, even when the
+    bytes there are exactly the row's."""
+    one, other = make_account(), make_account()
+    data = b"the same bytes"
+    with session(one) as conn:
+        theirs = storage.put(conn, config, one.workspace_id, data, "text/plain")
+    with session(other) as conn:
+        mine = storage.put(conn, config, other.workspace_id, data, "text/plain")
+    with session(other) as conn:
+        assert storage.read(conn, config, other.workspace_id, mine.id)[1] == data  # control
+    assert config.object_store_path is not None
+    for key in (storage.object_key(one.workspace_id, theirs.sha256), str(config.object_store_path / "x"), "../x"):
+        with session(other) as conn:
+            conn.execute(text("UPDATE artifacts SET object_key = :key WHERE id = :id"), {"key": key, "id": mine.id})
+        with session(other) as conn, pytest.raises(storage.Corrupt):
+            storage.read(conn, config, other.workspace_id, mine.id)
+
+
+def test_a_failed_put_leaves_nothing_in_a_transaction_that_goes_on(
+    live_config: AppConfig, session: Session, make_account: Callable[..., Account], tmp_path: Path
+) -> None:
+    account = make_account()
+    missing = live_config.model_copy(update={"object_store_path": tmp_path / "not-made"})
+    with session(account) as conn:
+        with pytest.raises(storage.StorageUnavailable):
+            storage.put(conn, missing, account.workspace_id, b"x", "text/plain")
+        conn.execute(text("SELECT 1"))  # the caller goes on, and commits
+    with session(account) as conn:
+        assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 0
+
+
+def test_a_file_in_place_is_kept_only_if_it_is_the_workspace_s_own_0600_regular_file(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    one, other = make_account(), make_account()
+    data = b"bytes kept only when the file is right"
+    with session(one) as conn:
+        first = storage.put(conn, config, one.workspace_id, data, "text/plain")
+    assert config.object_store_path is not None
+    theirs = config.object_store_path / storage.object_key(one.workspace_id, first.sha256)
+    mine = config.object_store_path / storage.object_key(other.workspace_id, first.sha256)
+    mine.parent.mkdir(parents=True)
+    os.link(theirs, mine)  # the same inode in two workspaces
+    for directory in (mine.parent, mine.parent.parent):
+        os.chmod(directory, 0o755)  # noqa: S103 - a mode the store must narrow
+    with session(other) as conn:
+        storage.put(conn, config, other.workspace_id, data, "text/plain")
+    assert mine.stat().st_ino != theirs.stat().st_ino and theirs.stat().st_nlink == mine.stat().st_nlink == 1
+    assert {stat.S_IMODE(d.stat().st_mode) for d in (mine.parent, mine.parent.parent)} == {0o700}
+    os.chmod(mine, 0o644)
+    inode = mine.stat().st_ino
+    with session(other) as conn:
+        storage.put(conn, config, other.workspace_id, data, "text/plain")
+    assert stat.S_IMODE(mine.stat().st_mode) == 0o600 and mine.stat().st_ino != inode
+    assert theirs.read_bytes() == mine.read_bytes() == data
+
+
+def test_a_fifo_at_a_key_is_neither_waited_on_nor_kept(
+    config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, b"not a pipe", "text/plain")
+    assert config.object_store_path is not None
+    path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    path.unlink()
+    os.mkfifo(path, 0o600)
+    outcome: list[object] = []
+
+    def attempt() -> None:
+        try:
+            with session(account) as conn:
+                storage.read(conn, config, account.workspace_id, stored.id)
+        except storage.Corrupt as error:
+            outcome.append(error)
+        with session(account) as conn:
+            outcome.append(storage.put(conn, config, account.workspace_id, b"not a pipe", "text/plain"))
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(30)  # a blocking open of a FIFO without a writer would never return
+    assert not worker.is_alive()
+    assert len(outcome) == 2 and isinstance(outcome[0], storage.Corrupt) and outcome[1] == stored
+    assert stat.S_ISREG(path.lstat().st_mode) and path.read_bytes() == b"not a pipe"
 
 
 def test_a_deleted_artifact_saved_again_is_available_and_a_quarantined_one_is_refused(
@@ -225,3 +345,29 @@ def test_puts_of_the_same_content_at_the_same_time_make_one_row(
     with session(account) as conn:
         assert conn.execute(text("SELECT count(*) FROM artifacts")).scalar_one() == 1
         assert storage.read(conn, config, account.workspace_id, ids[0])[1] == data
+
+
+def test_a_first_put_flushes_the_file_and_every_directory_entry_that_leads_to_it(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a crash the file must be found: its bytes, its own entry, and the entries of the two directories this
+    put made are all flushed before put returns. A power cut cannot be staged here, so the flushes are recorded."""
+    account = make_account()
+    flushed: list[int] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        real(fd)
+        flushed.append(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, b"durable", "text/plain")
+    assert config.object_store_path is not None
+    file = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    leading = [file, file.parent, file.parent.parent, config.object_store_path]
+    assert {path.stat().st_ino for path in leading} <= set(flushed)
+    flushed.clear()  # a put that finds the file in place flushes the entries again, in case a crash came between
+    with session(account) as conn:
+        storage.put(conn, config, account.workspace_id, b"durable", "text/plain")
+    assert {path.stat().st_ino for path in leading[1:]} <= set(flushed)
