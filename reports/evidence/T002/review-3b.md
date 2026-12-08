@@ -37,3 +37,16 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-R2-06 | 中 | 写成 `0e19` 的零被拒 | 成立：`adjusted()` 为 19，`_whole` 提前返回 | 有限的零先读成 0；数字用例加 `0e19` |
 
 修复在 `2826700`、`3fed973`、`133740b`。修复后：`test_intent_job.py` 等六个文件 315 passed；ruff、mypy 通过。变异测试 `reports/runtime/t002-job/mutants/run4.sh`（在 `3fed973` 上）14 个，13 个被杀。存活的是“只在开始时数一次”：旧 worker 的在途调用后来以“没有回应”结束时，重新计数会把这次机会还回来，只数一次则不会。加了这个用例（`133740b`）后被杀（`run4b.sh`）。
+
+## 第 3 轮
+
+受审 `9afb9c4`（第 2 轮的记录）。`raw/codex-review-20261208T031300Z-r3.heU9Wl/review.json`，SHA-256 `89f9ca50eace59a7c980565ac1d1d572cb2fbdcaf27ba2434884439e9df36708`。高 1、中 3、低 0（6 → 6 → 4）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R3-01 | 高 | 机器人回调检查会漏掉浏览器实际打开的主机或路径 | 成立：`https:///hooks.slack.com/...` 的主机读成空、不报错；`https://discord.com/x/../api/webhooks/1/abc` 与 `%2e%2e` 写法的路径不以前缀开头，都判为不带凭据 | 候选先按浏览器读 http(s) 的规则整理（`_browsed`：协议后任意个斜杠、反斜杠，没有也算，一律当作 `//`；查询与片段之前的反斜杠当作 `/`），再 `links.openable`；浏览器到不了主机的（`links.reached_host` 为空）当作带凭据。机器人主机含子域名；有路径限制的按小写比对原路径与消解 `.`、`..`（含 `%2e`）后的路径（`_resolved`），Discord 含带版本的 `/api/v10/webhooks/`。`_written` 的协议头也按这个规则找（`https:\\`、`https:/` 也是候选），协议头后面什么都没有的不算网址。凭据用例加 14 条（各种写法与文档路径的对照），入队用例加 3 条（反斜杠、单斜杠、`..` 的回调地址都不排任务） |
+| T002-R3-02 | 中 | 相邻的普通 Markdown 链接会让整次存入失去建议标签 | 成立：`[主页](https://example.org)[文档](https://example.net)` 的第一个候选一直取到空白，把 `)[文档](https:` 拼进主机，读不了当作带凭据 | 紧跟 `](` 的候选到链接解析器读出的 Markdown 目标结尾为止（`links.target_end`，与 `link_spans` 用同一个 `_target`），读不出结尾的照旧到终止符；嵌套与显示文字的检查不变。入队用例加两条：相邻的两条普通链接恰好排一个任务，第二条是回调地址的不排 |
+| T002-R3-03 | 中 | 回收器结束两次输出不合格的任务时会漏记 warning | 成立：warning 只在 `suggest.run` 的循环之后记 | warning 移到任务的结束记录（`JobType.ended`：`pipeline._intent_ended`）：任务以 `invalid_output` 失败时，不论 worker 写回还是回收器，都记一条只带任务编号的 warning；`run` 里的那条去掉。用例核对两条路径各恰好一条、内容只有编号，回收器以 `lease_expired` 结束的没有 |
+| T002-R3-04 | 中 | 成功路径的测试只核对一条资源，无法发现批量标签漏写 | 成立 | 新用例经接口存入两条链接，模型只被问一次，两条资源都有 AI 标签与模型给的置信度；其中一条在任务运行前已有使用者的同键标签，只有它不存那个键 |
+
+修复在 `d4659db`；之后合入第 3a 片的新提交（`bc017d4`，带进合同分支 `b109892` 对计时用例的改动）。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`tests/unit/test_intent.py`、`tests/unit/test_links.py` 共 496 passed；ruff、mypy 通过。变异测试 `reports/runtime/t002-job/mutants/run5.sh`（在 `bc017d4` 上）16 个，全部被杀：不按浏览器整理、到不了主机的放过、只查原路径、只查消解后的路径、不认 `%2e`、`..` 不退一级、末尾的 `..` 不留目录、主机只认完全相同、路径区分大小写、Discord 不认版本、Markdown 目标不按解析器的结尾、单独的协议头也算网址、不注册结束记录、任何错误码都记 warning、只存第一条资源、别的资源的用户标签也算。
