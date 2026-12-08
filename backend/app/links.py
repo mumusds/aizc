@@ -304,7 +304,7 @@ def note_of(input_text: str) -> str:
 def without(text: str, spans: list[tuple[int, int]]) -> str:
     """The text without `spans` (in order, none overlapping), everything else kept as written. Only what set them apart
     at either end of the text goes with them (ADR-044 point 1): the spaces and one line break after the run of them
-    that starts the text (nothing but spaces between them), before the run that ends it."""
+    that starts the text (nothing but spaces between them, SPACE), before the run that ends it."""
     if not spans:
         return text
     kept, at = [], 0
@@ -312,7 +312,7 @@ def without(text: str, spans: list[tuple[int, int]]) -> str:
         kept.append(text[at:start])
         at = end
     kept.append(text[at:])
-    written = [i for i, part in enumerate(kept) if part.strip()]
+    written = [i for i, part in enumerate(kept) if part.strip(SPACE)]  # the command bar's spaces, U+FEFF too
     if not written:
         return ""
     first, last = written[0], written[-1]

@@ -35,12 +35,6 @@ def test_tags_are_found_outside_links_and_the_rest_is_kept(text: str, tags: list
     assert (list(said.tags), said.note) == (tags, note)
 
 
-def test_the_tags_of_a_save_are_its_text_s_then_its_request_s_each_once() -> None:
-    assert intent.tags_of("#Rust 看 #ai https://e.org/a #AI", ["ai", "向量", "  ", "RUST"]) == ["Rust", "ai", "向量"]
-    assert intent.tags_of(None, ["向量"]) == ["向量"]  # no text: the request's only
-    assert intent.tags_of("没有标签", []) == []
-
-
 @pytest.mark.parametrize(
     "text",
     [

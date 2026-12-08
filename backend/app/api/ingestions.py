@@ -33,12 +33,12 @@ from sqlalchemy import Connection, text
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import detect, idempotency, intent, jobs
+from app import detect, idempotency, jobs
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
 from app.links import links_in
-from app.pipeline import INGEST, ITEM_FAILED, first_job_id, first_job_key, kind_of, tag_key, title_of
+from app.pipeline import INGEST, ITEM_FAILED, first_job_id, first_job_key, kind_of, title_of
 
 router = APIRouter()
 
@@ -238,12 +238,12 @@ def create_ingestion(
 # retention cleanup, which no task has written yet, has to write a cancelled job's end onto the ingestion before it
 # removes the job.
 #
-# Each item's type, subtype, title and tags are its resource's once made; before, the worker's own (ADR-037, ADR-044),
-# worked out from the request's hints and options and the item's link, and, for a title of text not yet made or for
-# tags (browser sessions only), the input text, read only then (it may be 2 MiB), and for tags only when it holds a
-# "#". Generated content is an article titled by its own title (ADR-039), read without its Markdown or its input text
-# (? and #> look into the payload in place, copying no part of it). The payload is read only while an item is not
-# made: once every item is, each shows its resource's own.
+# Each item's type, subtype and title are its resource's once made; before, the worker's own (ADR-037), worked out from
+# the request's hints and options and the item's link, and, for a title of text not yet made (browser sessions only),
+# the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
+# read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
+# payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
+# resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them.
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
@@ -256,14 +256,10 @@ READ_STATUS = """
                    END) END AS asked,
            CASE WHEN NOT (:titles AND EXISTS (SELECT 1 FROM ingestion_items t
                                               WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
-                                                AND t.resource_id IS NULL))
+                                                AND t.resource_id IS NULL AND t.input_url IS NULL))
                      THEN NULL
                 WHEN g.raw_payload ? 'generated_content' THEN NULL  -- CASE goes in order: only then the payload
-                WHEN EXISTS (SELECT 1 FROM ingestion_items t
-                             WHERE t.workspace_id = g.workspace_id AND t.ingestion_id = g.id
-                               AND t.resource_id IS NULL AND t.input_url IS NULL)
-                     OR strpos(g.raw_payload->>'input_text', '#') > 0
-                     THEN g.raw_payload->>'input_text' END AS input_text,
+                ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
                                                       i.input_url, r.type, r.subtype, r.title, CASE WHEN :titles THEN
                                                           (SELECT COALESCE(json_agg(t.name ORDER BY
@@ -304,10 +300,6 @@ def get_ingestion(
     if row is None:
         raise ApiError("not_found")
     status, items = row.state, []
-    saying = None  # the tags the save gives an item not made yet (ADR-044), in the order stored (pipeline._tag)
-    if titles and row.asked is not None:
-        said = None if row.asked["generated_content"] is not None else row.input_text  # ADR-039: its request's only
-        saying = sorted(intent.tags_of(said, (row.asked["hints"] or {}).get("tags") or []), key=tag_key)
     # What the first job does now, when the ingestion has not yet caught up with it (R3-01, R4-01): an administrator
     # cancelled it (before it ran, or after a retry was asked), or retried it after it failed for good and it has not
     # run again yet. Items it would make (not made yet) follow it; their old error code no longer says anything. An
@@ -331,7 +323,7 @@ def get_ingestion(
         kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
         shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
         title = shown if titles else None
-        tags = made_tags if resource_id is not None else saying  # None for a token: neither is read
+        tags = made_tags if resource_id is not None else None  # read for a browser session only
         # checked by the model
         fields = {"resource_type": kind[0], "resource_subtype": kind[1], "title": title, "tags": tags}
         items.append(

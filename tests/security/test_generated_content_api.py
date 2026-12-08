@@ -233,7 +233,7 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     assert (shown["status"], shown["resource_type"], shown["resource_subtype"], shown["title"]) == (
         "queued", "article", None, TITLE
     )  # fmt: skip
-    assert shown["tags"] == ["记忆"]  # its request's only: no #tag of its text (ADR-044)
+    assert shown["tags"] is None  # no resource yet (ADR-044)
     (theirs,) = agent.status(receipt["ingestion_id"])["items"]
     assert (theirs["resource_type"], theirs["resource_subtype"], theirs["title"], theirs["tags"]) == (
         "article", None, None, None
@@ -256,7 +256,7 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     (after,) = saver.status(receipt["ingestion_id"])["items"]
     assert (after["status"], after["resource_id"], after["resource_type"], after["title"], after["tags"]) == (
         "succeeded", out["resource"], "article", TITLE, ["记忆"]
-    )  # fmt: skip
+    )  # fmt: skip  # its request's tags only: no #tag of its text (ADR-044)
     found = saver.page.post(SEARCH, json={"query": "整理自两篇收藏", "mode": "keyword"}, headers=writes(saver.csrf))
     assert [hit["resource_id"] for hit in found.json()["results"]] == [out["resource"]]  # by its raw input (T037)
 
