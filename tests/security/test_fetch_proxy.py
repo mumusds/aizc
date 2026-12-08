@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from test_fetch import Site, allow, reply
 
 from app import fetch
+from app.ai import outbound
 from app.config import AppConfig, ProxyEndpoint, RecordingEndpoint
 from app.fetch import Failed, Refused
 
@@ -126,6 +127,21 @@ def proxy() -> Iterator[Proxy]:
     made.close()
 
 
+@pytest.fixture
+def dialled(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, ...]]:
+    """Every connection the fetcher opens, recorded as it is opened (to the proxy, with a proxy set)."""
+    made: list[tuple[object, ...]] = []
+    real = outbound._connect
+
+    def record(candidates: list[outbound.Candidate], end: float) -> socket.socket:
+        sock = real(candidates, end)
+        made.append(sock.getpeername())
+        return sock
+
+    monkeypatch.setattr(outbound, "_connect", record)
+    return made
+
+
 def through(config: AppConfig, proxy: Proxy) -> AppConfig:
     return config.model_copy(update={"egress_proxy": proxy.endpoint()})
 
@@ -175,10 +191,15 @@ def test_tls_runs_inside_the_tunnel_and_checks_the_name(
 
 
 def test_each_hop_of_a_redirect_is_checked_and_tunnelled_on_its_own(
-    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    proxy: Proxy,
+    dialled: list[tuple[object, ...]],
 ) -> None:
     first = sites()
-    second = sites(test_fetch.OTHER_LOOPBACK)
+    third = sites(test_fetch.OTHER_LOOPBACK, first.port)  # a listed port, at an address not listed for it
+    second = sites(test_fetch.OTHER_LOOPBACK)  # made after third: its port cannot be first's
     first.routes["/"] = reply(302, b"", ("Location", f"http://next.test:{second.port}/b"))
     second.routes["/b"] = reply(200, b"second")
     dns["pages.test"] = [["127.0.0.1"]]
@@ -187,17 +208,22 @@ def test_each_hop_of_a_redirect_is_checked_and_tunnelled_on_its_own(
     config = through(offline_config.model_copy(update={"fetch_test_allow": listed}), proxy)
     assert fetch.fetch(config, f"http://pages.test:{first.port}/").body == b"second"
     assert proxy.heads == [connect("127.0.0.1", first.port), connect(test_fetch.OTHER_LOOPBACK, second.port)]
-    third = sites(test_fetch.OTHER_LOOPBACK, first.port)  # a listed port, at an address not listed for it
+    assert dialled == [("127.0.0.1", proxy.port)] * 2
     third.routes["/b"] = reply(200, b"third")
     first.routes["/"] = reply(302, b"", ("Location", f"http://{test_fetch.OTHER_LOOPBACK}:{first.port}/b"))
     with pytest.raises(Refused, match=r"^address_not_allowed$"):
         fetch.fetch(config, f"http://pages.test:{first.port}/")
-    assert proxy.heads[2:] == [connect("127.0.0.1", first.port)]  # the refused hop never reaches the proxy
+    assert dialled == [("127.0.0.1", proxy.port)] * 3  # the refused hop never reaches the proxy
+    assert proxy.heads[2:] == [connect("127.0.0.1", first.port)]
     assert third.requests == []
 
 
 def test_an_address_the_fetcher_refuses_never_reaches_the_proxy(
-    offline_config: AppConfig, sites: Callable[..., Site], dns: dict[str, list[list[str]]], proxy: Proxy
+    offline_config: AppConfig,
+    sites: Callable[..., Site],
+    dns: dict[str, list[list[str]]],
+    proxy: Proxy,
+    dialled: list[tuple[object, ...]],
 ) -> None:
     site = sites()
     site.routes["/"] = reply(200, b"ok")
@@ -207,8 +233,10 @@ def test_an_address_the_fetcher_refuses_never_reaches_the_proxy(
         fetch.fetch(elsewhere, f"http://pages.test:{site.port}/")
     with pytest.raises(Refused, match=r"^bad_scheme$"):
         fetch.fetch(through(allow(offline_config, site), proxy), f"ftp://pages.test:{site.port}/")
+    assert dialled == []
     assert proxy.heads == []
     assert fetch.fetch(through(allow(offline_config, site), proxy), f"http://pages.test:{site.port}/").body == b"ok"
+    assert dialled == [("127.0.0.1", proxy.port)]
 
 
 @pytest.mark.parametrize(
@@ -330,6 +358,48 @@ def test_the_proxy_s_name_is_resolved_for_each_address_tried(
         second.close()
 
 
+def test_a_proxy_whose_name_does_not_resolve_is_a_failed_connection(
+    offline_config: AppConfig, sites: Callable[..., Site], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+
+    def lookup(host: object, *args: object, **kwargs: object) -> list[object]:
+        assert host == "egress.test"  # the site is named by its address: only the proxy's name is looked up
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    config = allow(offline_config, site).model_copy(
+        update={"egress_proxy": ProxyEndpoint(host="egress.test", port=3128)}
+    )
+    with pytest.raises(Failed, match=r"^connection_failed$"):
+        fetch.fetch(config, site.url())
+    assert site.requests == []
+
+
+def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
+    offline_config: AppConfig, sites: Callable[..., Site], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(200, b"ok")
+    released = threading.Event()
+
+    def lookup(*args: object, **kwargs: object) -> list[object]:
+        released.wait(10)  # held until the test is done with it
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    config = allow(offline_config, site).model_copy(
+        update={"egress_proxy": ProxyEndpoint(host="egress.test", port=3128)}
+    )
+    try:
+        with pytest.raises(Failed, match=r"^timed_out$"):
+            fetch.fetch(config, site.url(), timeout=0.5)
+    finally:
+        released.set()
+    assert site.requests == []
+
+
 def test_a_proxy_that_cannot_be_reached_is_a_failed_connection(
     offline_config: AppConfig, sites: Callable[..., Site]
 ) -> None:
@@ -365,7 +435,9 @@ def test_one_deadline_covers_the_proxy_s_reply(
     assert site.requests == []
 
 
-@pytest.mark.parametrize("host", ["egress", "egress.internal", "egress_proxy", "10.0.0.5", "fd00::5"])
+@pytest.mark.parametrize(
+    "host", ["egress", "egress.internal", "egress.internal.", "egress_proxy", "10.0.0.5", "fd00::5"]
+)
 def test_the_proxy_is_named_by_a_host_name_or_an_address(host: str) -> None:
     assert ProxyEndpoint(host=host, port=3128).host == host
 
@@ -374,6 +446,7 @@ def test_the_proxy_is_named_by_a_host_name_or_an_address(host: str) -> None:
     "host",
     [
         "", "http://egress", "egress:3128", "[fd00::5]", "eg ress", "-egress", "egress-", "a" * 64, "égress",
+        ".", "egress..internal", "egress.internal..",
         "fd00::5%bad scope", "fd00::5%内网", "fe80::1%eth0",  # ipaddress takes any text after % as a zone
     ],
 )  # fmt: skip

@@ -148,9 +148,10 @@ class RecordingEndpoint(BaseModel):
     port: int = Field(ge=1, le=65535)
 
 
-# A DNS name: labels as RFC 1123 has them, with _ too (Compose names services with it, and its DNS answers for them).
+# A DNS name: labels as RFC 1123 has them, with _ too (Compose names services with it, and its DNS answers for them),
+# and a final root dot, which keeps the resolver's search domains off an absolute name.
 LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
-HOST_NAME = re.compile(rf"(?=.{{1,253}}\Z){LABEL}(?:\.{LABEL})*")
+HOST_NAME = re.compile(rf"(?=.{{1,253}}\.?\Z){LABEL}(?:\.{LABEL})*\.?")
 
 
 class ProxyEndpoint(BaseModel):
