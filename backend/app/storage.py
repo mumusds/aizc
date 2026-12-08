@@ -162,9 +162,15 @@ def _holds(shard: int, name: str, sha256: str, size: int) -> bool:
         info = os.fstat(fd)
         if stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
             return False
-        if info.st_size != size or hashlib.sha256(_contents(fd, size)).hexdigest() != sha256:
+        try:
+            held = info.st_size == size and hashlib.sha256(_contents(fd, size)).hexdigest() == sha256
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            held = False  # bytes that cannot be read back are no copy to keep: replaced, not retried forever
+        if not held:
             return False
-        os.fsync(fd)
+        os.fsync(fd)  # failing, the put fails: what is kept must be on disk
         return True
     finally:
         os.close(fd)

@@ -451,6 +451,56 @@ def test_a_fifo_at_a_key_is_neither_waited_on_nor_kept(
     assert stat.S_ISREG(path.lstat().st_mode) and path.read_bytes() == data
 
 
+@pytest.mark.parametrize("state", ["deleted", "staged"])
+def test_a_row_at_its_key_that_is_not_available_is_brought_back_by_a_put(
+    state: str, config: AppConfig, session: Session, make_account: Callable[..., Account]
+) -> None:
+    account = make_account()
+    data = b"brought back"
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+        conn.execute(
+            text("UPDATE artifacts SET state = :state, deleted_at = CASE WHEN :state = 'deleted' THEN now() END "
+                 "WHERE id = :id"),
+            {"state": state, "id": stored.id},
+        )  # fmt: skip
+    with session(account) as conn, pytest.raises(storage.NotAvailable):
+        storage.read(conn, config, account.workspace_id, stored.id)
+    with session(account) as conn:
+        assert storage.put(conn, config, account.workspace_id, data, "text/plain") == stored
+    assert row(session, account, stored.id)[3:] == ("available", None)
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
+
+
+def test_a_file_in_place_that_cannot_be_read_back_is_replaced(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Right size and mode, but its blocks fail to read (EIO): the put that has the bytes replaces it."""
+    account = make_account()
+    data = b"on a bad block"
+    with session(account) as conn:
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
+    assert config.object_store_path is not None
+    path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
+    bad = path.stat().st_ino
+    real = os.read
+
+    def read(fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == bad:
+            raise OSError(errno.EIO, "Input/output error")
+        return real(fd, n)
+
+    monkeypatch.setattr(os, "read", read)
+    with session(account) as conn, pytest.raises(storage.StorageUnavailable):  # control: the read does fail
+        storage.read(conn, config, account.workspace_id, stored.id)
+    with session(account) as conn:
+        assert storage.put(conn, config, account.workspace_id, data, "text/plain") == stored
+    assert path.stat().st_ino != bad
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
+
+
 def test_a_deleted_artifact_saved_again_is_available_and_a_quarantined_one_is_refused(
     config: AppConfig, session: Session, make_account: Callable[..., Account]
 ) -> None:
