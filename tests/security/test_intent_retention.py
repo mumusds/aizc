@@ -44,7 +44,7 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
             named += len(case["explicit_tags"])
             kept += len(set(case["explicit_tags"]) & stored)
             ((url, note, raw),) = saver.rows(
-                """SELECT r.url, r.user_note, s.raw_input FROM resources r
+                """SELECT r.original_url, r.user_note, s.raw_input FROM resources r
                    JOIN resource_sources s ON s.workspace_id = r.workspace_id AND s.resource_id = r.id
                    WHERE r.id = %s""",
                 resource,
