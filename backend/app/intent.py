@@ -4,10 +4,15 @@ deterministically, no model asked: its links (`links.link_spans`), its #tags, an
 - A tag is a "#" at the start of the text or after a character that is no letter, digit or underscore (Unicode \\w),
   "/", "&" or "#", outside every link (a link's fragment is no tag), then what follows up to a space (the command
   bar's, `commands.SPACE`), a "#", a mark of TAG_STOP or the start of a link; a "." or ":" it ends with is not part of
-  it. One that is empty, digits only (an issue number) or longer than TAG_MAX characters is no tag and stays in the
-  text. One tag written again (its key: NFKC, case folded, the spaces around it dropped, as `pipeline.tag_key` reads
-  two names as one) counts once, as first written; at most TAGS_MAX different ones, a new one after them stays text.
+  it. One longer than TAG_MAX characters as written (its length read first: no key is made of a longer run), or whose
+  key is empty or digits only (an issue number: #123, #①), is no tag and stays in the text. One tag written again
+  (its key: NFKC, case folded, the spaces around it dropped, as `pipeline.tag_key` reads two names as one) counts
+  once, as first written; at most TAGS_MAX different ones, a new one after them stays text.
 - The note is the text without its links and tags, the rest as written (`links.without`).
+- Its URLs (`urls`, the intent's resource_urls, ADR-044 point 3): each link as the save opens it (`links.openable`:
+  git@host:path/repo as https://host/path/repo), normalised (`links.canonical_url`), each once; one that is no http(s)
+  URL then (one with credentials, say), or no absolute URI (`links.absolute_uri`: a host with a "|", say), is left
+  out.
 
 validation/reference.py's parse_intent states the same rule; both pass every case of intent_split.json.
 """
@@ -56,8 +61,10 @@ def split(text: str) -> Split:
             while stop > at + 1 and text[stop - 1] in ".:":
                 stop -= 1
             name = text[at + 1 : stop]
+            if len(name) > TAG_MAX:
+                continue
             tag = key(name)
-            if not tag or name.isdecimal() or len(name) > TAG_MAX:
+            if not tag or tag.isdecimal():
                 continue
             if tag not in seen:
                 if len(seen) == TAGS_MAX:
@@ -66,3 +73,16 @@ def split(text: str) -> Split:
                 names.append(name)
             written.append((at, stop))
     return Split(tuple(names), links.without(text, sorted([*spans, *written])))
+
+
+def urls(text: str) -> tuple[str, ...]:
+    """The URLs of the links in an input text (see the module's docstring), in the order written."""
+    found: dict[str, None] = {}
+    for start, end in links.link_spans(text):
+        try:
+            url = links.canonical_url(links.openable(text[start:end]))
+        except ValueError:  # no http(s) URL
+            continue
+        if links.absolute_uri(url):
+            found.setdefault(url)
+    return tuple(found)

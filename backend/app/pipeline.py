@@ -198,9 +198,10 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
         {"ws": ws, "id": ingestion},
     ).all()
     generated = raw.get("generated_content") is not None  # one article, its note hints.note alone (ADR-039)
-    # the text's #tags and the rest of it but its links (ADR-044); no link of generated content is read
-    said = intent.Split((), "") if generated else intent.split(str(raw.get("input_text") or ""))
-    linked, unlinked = notes_of(raw, said.note)  # once for every item (R2-03)
+    # the text's #tags and the rest of it but its links (ADR-044); generated content's text gives its #tags only: its
+    # links make no item and its note is hints.note alone (ADR-039)
+    said = intent.split(str(raw.get("input_text") or ""))
+    linked, unlinked = notes_of(raw, "" if generated else said.note)  # once for every item (R2-03)
     known = {item.id: None if item.input_url is None else identity(item.input_url) for item in items}
     digests = {key: None if url is None else hashlib.sha256(url.encode()).hexdigest() for key, url in known.items()}
     made: list[UUID] = []
