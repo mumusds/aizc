@@ -190,6 +190,7 @@ def test_an_address_the_fetcher_refuses_never_reaches_the_proxy(
     [
         b"HTTP/1.1 403 Forbidden\r\n\r\n",  # the proxy's own address rules said no
         b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://elsewhere/\r\n\r\n",
         b"HTTP/1.1 100 Continue\r\n\r\n" + OPENED,  # an interim reply is no tunnel
         b"HTTP/1.1 0200 OK\r\n\r\n",
         b"HTTP/2.0 200 OK\r\n\r\n",
@@ -199,6 +200,7 @@ def test_an_address_the_fetcher_refuses_never_reaches_the_proxy(
         b"",  # closed without a word
         b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\n\r\n",
         b"HTTP/1.1 200 OK\r\n" + b"X: 1234567890\r\n" * 4400 + b"\r\n",  # field lines past 64 KiB
+        b"HTTP/1.1 200 OK\r\nX: " + b"a" * (65537 - 24) + b"\r\n\r\n",  # 65537 bytes, blank line included
     ],
 )
 def test_a_reply_that_opens_no_tunnel_is_a_failed_connection(
@@ -222,7 +224,8 @@ def test_a_reply_that_opens_no_tunnel_is_a_failed_connection(
         b"HTTP/1.1 204 No Content\r\n\r\n",  # any 2xx opens the tunnel
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",  # ignored (RFC 9110 9.3.6)
         b"HTTP/1.0 200\n\n",  # bare line feeds, no reason phrase
-        b"HTTP/1.1 200 OK\r\n" + b"X: 1234567890\r\n" * 4000 + b"\r\n",  # just under 64 KiB
+        b"HTTP/1.1 200 OK\r\n" + b"X: 1234567890\r\n" * 4000 + b"\r\n",  # many field lines
+        b"HTTP/1.1 200 OK\r\nX: " + b"a" * (65536 - 24) + b"\r\n\r\n",  # exactly 64 KiB, blank line included
     ],
 )
 def test_any_2xx_reply_opens_the_tunnel(
@@ -248,6 +251,19 @@ def test_the_tunnel_s_first_bytes_are_not_read_as_the_proxy_s(
 
     proxy.answers = [eager]
     assert fetch.fetch(through(allow(offline_config, site), proxy), site.url()).body == b"early"
+
+
+def test_an_ipv6_address_is_named_in_brackets(
+    offline_config: AppConfig, sites: Callable[..., Site], proxy: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = sites()
+    answer = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2001:db8::7", site.port, 0, 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: answer)
+    config = through(allow(offline_config, site, ip="2001:db8::7"), proxy)
+    proxy.answers = [b"HTTP/1.1 502 Bad Gateway\r\n\r\n"]  # the test proxy does not reach 2001:db8::/32
+    with pytest.raises(Failed, match=r"^connection_failed$"):
+        fetch.fetch(config, f"http://pages.test:{site.port}/")
+    assert proxy.heads == [connect("[2001:db8::7]", site.port)]
 
 
 def test_a_candidate_the_proxy_does_not_reach_gives_way_to_the_next(
@@ -299,7 +315,7 @@ def test_one_deadline_covers_the_proxy_s_reply(
     assert site.requests == []
 
 
-@pytest.mark.parametrize("host", ["egress", "egress.internal", "10.0.0.5", "fd00::5"])
+@pytest.mark.parametrize("host", ["egress", "egress.internal", "egress_proxy", "10.0.0.5", "fd00::5"])
 def test_the_proxy_is_named_by_a_host_name_or_an_address(host: str) -> None:
     assert ProxyEndpoint(host=host, port=3128).host == host
 
