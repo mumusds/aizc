@@ -12928,6 +12928,18 @@
             "minLength": 1,
             "maxLength": 500,
             "description": "回执这一行的标题（ADR-037）。资源建好以后是资源的标题；之前，链接项是它的链接，文字项是输入文字的第一个非空行，没有非空行时是“…”，超过 500 个字符的截断并以省略号结尾。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP）时为 null。"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "description": "这一项的用户标签（ADR-044），按规范化的名称排序。资源建好以后是资源的用户标签（assignment_source 为 user，名称是工作区里这个标签的名称）；之前是这次存入会给它的：输入文字里的"
           }
         },
         "required": [
@@ -12937,7 +12949,8 @@
           "warnings",
           "resource_type",
           "resource_subtype",
-          "title"
+          "title",
+          "tags"
         ],
         "additionalProperties": false,
         "allOf": [

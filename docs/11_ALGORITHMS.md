@@ -4,7 +4,7 @@
 
 ## A01 — 自然语言收藏意图
 
-先用确定性的规则处理，与决定 D06 的模式识别一样不调用模型：提取 Markdown/HTML/纯文本里实际出现的 href 作为 `resource_urls`，解析显式 #标签作为 `explicit_tags`，`raw_input`、`command`、`type_hint`、`subtype` 也由规则给出；链接之外的文字原样作为 `user_note`。模型（`prompts/intent.md`）不得改动这些字段，只补两样：`suggested_tags`（带置信度与原输入里的依据位置 evidence_start、evidence_end），以及 `scope`（备注针对全部、单条还是分不清；分不清时 `needs_confirmation=true`）。输出必须符合 `contracts/intent.schema.json`。模型不能增加链接，不能凭名字编 GitHub 地址。
+先用确定性的规则处理，与决定 D06 的模式识别一样不调用模型：提取 Markdown/HTML/纯文本里实际出现的 href 作为 `resource_urls`，解析显式 #标签作为 `explicit_tags`，`raw_input`、`command`、`type_hint`、`subtype` 也由规则给出；链接与 #标签之外的文字按写下的样子作为 `user_note`。#标签怎么认、备注两端的空白怎么去，按 ADR-044 第 1 条（向量 `contracts/vectors/intent_split.json`，服务端 `backend/app/intent.py` 与参考实现逐条通过）。模型（`prompts/intent.md`）不得改动这些字段，只补两样：`suggested_tags`（带置信度与原输入里的依据位置 evidence_start、evidence_end），以及 `scope`（备注针对全部、单条还是分不清；分不清时 `needs_confirmation=true`）。输出必须符合 `contracts/intent.schema.json`。模型不能增加链接，不能凭名字编 GitHub 地址。
 
 优先级：结构化 hints → 显式字段/标签 → 原备注 → AI 建议。歧义时不弹必填表：保留备注、添加可撤销建议；影响批量收藏/付费/删除时转 needs_action。算法评测同时计精确标签保存率、误识别率、遗漏原备注率。
 

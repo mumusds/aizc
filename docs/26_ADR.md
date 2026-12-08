@@ -1560,3 +1560,38 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 其他：`validation/test_prototype.py`、`docs/07_API.md`、`docs/12_AI_PROVIDERS_PROMPTS.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
 
 `AISettings` 增加三个只读字段（`host_models`、`daily_spent_unbounded`、`revision`），`AIProvider` 增加一个只读字段（`retired`），`setAISettings` 增加可选的请求头 `If-Match` 与 412 响应，`testAIProvider` 写明已有的 404 响应（条目不存在或不属于本工作区，界面据此判定这个键没有任务），条目的名称、适配器、地址、模型名在模式里写明不含 U+0000（实现本来就拒绝）；不新增接口、表、列、命令、类型、枚举值。
+
+## ADR-044｜T002：混合输入怎么拆，回执上的标签，模型补充的标签｜接受
+
+**背景。** T002 的验收：“输入里的 #标签 全部按原样保存；链接之外的文字作为备注完整保留；模型补充的标签单独存放并标注来源；模型不可用时前两项仍然成立；输入“#ai 编程笔记 https://github.com/xxx/xxx”存入后，回执显示 #ai 标签，“编程笔记”存为备注。”现有的合同与实现在这里有四处对不上：
+
+1. 备注是什么，三处说法不同。docs/11 A01 与 `prompts/intent.md`：“链接之外的文字原样作为 `user_note`”（#标签留在备注里）；`validation/reference.py` 的 `parse_intent` 与 `validation/test_reference.py`：备注就是整段原输入（`raw_input == user_note`，链接也在）；T002 的验收与 docs/31 第 3.1 节（链接、`#词`、其余文字三样分开）：例子里的备注是“编程笔记”，#标签不在备注里。实现（`backend/app/links.py` 的 `note_of`）去掉链接、留着 #标签，而且没有任何地方从输入里认出 #标签：标签只来自请求的 `hints.tags`。
+2. #标签怎么认没有写清。参考实现的 `(?<![\w/])#([^\s#]+)` 把紧跟的标点算进标签（“#ai，编程”认成“ai，编程”，“(#ai)”认成“ai)”），纯数字（“修复 #123”）也算；标签至多几个、多长没有说。
+3. docs/31 第 5 节要回执显示“识别出的标签”，ADR-023 把显式 # 标签的回执显示归 T002，而 `getIngestion` 的 `IngestionItem` 没有标签。原型的回执（`design/web/app.js`）不显示标签；T002 的验收在机器合同一层，排在设计之前。
+4. 模型补充的标签：什么时候、凭什么内容、交给哪个模型、结果存在哪里，都没有写。`resource_tags.assignment_source` 已有 `ai`，`confidence` 已有；没有存依据位置的列。
+
+**决定。**
+
+1. **拆分规则**（确定性，不调用模型；服务端在存入任务里按这条规则处理 `input_text`，参考实现 `validation/reference.py` 的 `parse_intent` 与之相同；向量 `contracts/vectors/intent_split.json`，人工编写，两份实现逐条通过）：
+   - 链接：与现在相同（`links.link_spans`），每条一项。标签只在链接之外找，链接里的 `#`（片段）不是标签。
+   - #标签：`#` 在文字开头，或前一个字符不是字母、数字、下划线（Unicode 的 `\w`）、`/`、`&`、`#`；标签是 `#` 之后连续的、不是空白（命令栏的空白集合 `commands.SPACE`，即 Python 的空白加 U+FEFF）也不是 `#` 也不是下面这些标点的字符，遇到链接的开头也停下：`` , ; ! ? ( ) [ ] { } < > " ' ` ``，以及 `，。、；：！？（）【】《》〈〉「」『』“”‘’…`；末尾的 `.` 与 `:` 不算进标签。得到的名称规范化以后为空、只有数字（“#123”多是编号）、或超过 80 个字符的，不是标签，原样留在文字里；末尾不算进标签的 `.`、`:` 也留在文字里（“读完了 #ai.” 的备注是“读完了 .”）。
+   - 同一个标签（按 `pipeline.tag_key`：NFKC、去掉首尾空白、casefold）写了几次只算一次，用第一次的写法；最多 20 个不同的标签（`intent.schema.json` 的 `explicit_tags` 上限），之后新出现的标签留在文字里，已算过的标签再出现照样算标签。
+   - 备注：去掉链接与标签以后的文字，其余按写下的样子保留（缩进、换行、标点）。只有整段开头与结尾的才连同隔开它们的空白一起去掉：开头的若干个链接或标签（它们之间只有空白）连同其后的空格（不换行的空白，`links.GAP`）与一个换行，结尾的若干个连同其前的空格与一个换行；中间的链接与标签只去掉它本身（`links.without`，`links.note_of` 也改用它）。“#ai 编程笔记 https://github.com/xxx/xxx” 的备注是“编程笔记”。`hints.note` 照旧接在后面（`pipeline.notes_of`）。这条把现在只对一个开头链接、一个结尾链接成立的规则推广到若干个，“https://a https://b 笔记”的备注从“ 笔记”变成“笔记”。
+   - 标签按写下的顺序存为这一项资源的用户标签（`assignment_source='user'`），`hints.tags` 接在后面，按同样的键去重；合并进已有资源时照旧合并（`pipeline._merge`、`_tag`）。
+2. **回执上的标签。** `IngestionItem` 加一个必有的字段 `tags`（字符串数组，或 null），与 `title`、`resource_type` 同一个来源（ADR-037）：资源建好以后是资源的用户标签（`assignment_source='user'`，名称是工作区里这个标签的名称；合并进已有资源时也有它原来的用户标签），之前是这次存入会给它的标签，按第 1 条从输入文字与 `hints.tags` 算出（与 worker 用同一个函数，`intent.tags_of`；生成的内容只有 `hints.tags`），所以从第一次读状态起就有。两种都按规范化的名称（`pipeline.tag_key`，即 `tags.normalized_name` 按码位）排序，与 worker 存标签的顺序相同，建好前后不换顺序。资源建好以后读状态不再读存入的原始请求（ADR-039 的约束：原始请求可能有 2 MiB）；之前只在输入文字里有 `#` 时才为标签读它。与 `title` 一样只给浏览器会话，调用方是令牌时为 null（ADR-037：令牌背后可能是第三方模型）。界面在已存入（succeeded、duplicate）的行上用标签组件显示，每个写作 `#名称`：两份目录各加一个键 `receipt.tag`（“#{name}”）。不加表与列。
+3. **模型补充的标签。**
+   - 存入任务建好或合并好资源后，在同一个事务里给这次存入排一个 `intent` 任务（docs/16 的任务类型表加上这一行）；生成的内容（ADR-039）与没有输入文字的存入不排。
+   - `intent` 任务经 T053 的 `generate.step` 发出，一次调用点名这次存入建成或合并进的全部资源：同一段输入里有几条链接时，私有的那条让整次调用按私有路由（`policy.slot`），不会因为另一条是公开的就把整段输入发往云端。请求体只由 `step` 读出的内容做成：`generate.Content` 增加这次存入在这条资源上的原输入（`resource_sources.raw_input`，按 `Request.ingestion_id` 读；不点名存入时为 None），prompt 函数按第 1 条重新算出确定性的字段，与原输入、语言一起交给模型（`prompts/intent.md`）。语言是工作区的 `ai_output_locale`，没有设时是存入者的界面语言。
+   - 模型的输出必须通过 `contracts/intent.schema.json`，`raw_input`、`explicit_tags`、`user_note`、`resource_urls`、`command`、`type_hint`、`subtype`、`output_locale` 必须与服务端给的完全相同，每个建议标签的依据位置在原输入之内（`0 <= evidence_start < evidence_end <= len(raw_input)`）；不符合就再请一次，仍不符合就整体丢弃、记一条 warning（docs/12 第 6 节），不做宽松解析。
+   - 通过的建议标签存为这次存入的每条资源的 AI 标签（`assignment_source='ai'`，`confidence` 原样），与这条资源的用户标签同键的不存；依据位置只用来核对，不存（没有这一列）。`scope` 与 `needs_confirmation` 在 M1 不改变什么：备注照旧附在每一项上（docs/31 第 3.1 节），批量存入时问使用者备注属于哪一条归批量存入（T003）。
+   - 模型不可用（没有条目、AI 关闭、内容不许、条目连不上、输出被丢弃）只是没有建议标签：第 1 条的标签与备注由存入任务在这之前写好，不等 `intent` 任务。连接器条目让任务等待（`waiting_connector`），归 T052。
+   - 已有标签的列表（`prompts/intent.md` 的“已有标签”）M1 不给模型：工作区的标签名可能来自私有资源，按这次存入的路由给出哪些标签要另定，记为已知边界。
+4. **评测。** 显式标签保存率（必须 100%）在开发期用合成用例在真实的存入管线上计算并记录（T002 的证据）；误识别率、遗漏原备注率等要真实模型的指标归 G5（要人签名的计费授权，没有就记 NOT_RUN），发布评测集按 ADR-025 由人提供（T099）。
+
+**代价。** 中间的链接与标签去掉后可能留下两个相邻的空格（“看看 #rust 的文章”的备注是“看看  的文章”），这是“其余按写下的样子保留”的代价，与现在中间的链接相同。纯数字的 `#123` 不再能当标签用。多一种任务，每次带输入文字的存入在有可用模型时多一次模型调用。
+
+**迁移方式。** 不涉及数据：已经存下的备注与标签不重算。
+
+**测试。** `validation/test_reference.py`：`parse_intent` 逐条通过 `intent_split.json`，输出通过 `intent.schema.json`；后端的单元测试逐条通过同一份向量；`getIngestion` 的 `tags` 用 OpenAPI 校验回应（浏览器会话有、令牌为 null）。存入任务按规则存标签与备注、回执显示标签、`intent` 任务的路由与丢弃，由 T002 的实现分片验收。
+
+**影响的文件。** `contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/vectors/intent_split.json`（新）、`validation/test_drift.py`（向量文件数 9 → 10）、`README.md`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/reference.py`、`validation/test_reference.py`、`prompts/intent.md`、`docs/11_ALGORITHMS.md`、`docs/16_BACKEND_JOBS.md`、`docs/31_COMMAND_BAR.md`、`docs/07_API.md`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；最小实现（第 1、2 条）：`backend/app/intent.py`（新）、`backend/app/links.py`、`backend/app/pipeline.py`、`backend/app/api/ingestions.py`、`backend/app/api/schemas.py` 与它们的测试。回执的界面与第 3 条的 `intent` 任务由 T002 的实现分片做。新增一个接口字段（`IngestionItem.tags`）、一个文案键、一个任务类型（`intent`，`jobs.type` 是文本，不改库）；不新增表、列、命令、枚举值。

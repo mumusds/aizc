@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text as sql
 from test_ingestions_api import PATH, SEARCH, Saver
 
-from app import idempotency, links, pipeline, worker
+from app import idempotency, intent, pipeline, worker
 from app.api import ingestions
 from app.api.ingestions import READ_STATUS
 from app.db import create_db_engine, set_context
@@ -217,7 +217,7 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     body = article(
         first,
         second,
-        input_text="整理自两篇收藏 https://a.example/x 与 https://github.com/acme/tool",
+        input_text="整理自两篇收藏 https://a.example/x 与 https://github.com/acme/tool #不算",
         source_url="https://example.org/notes",
         hints={"type_hint": "article", "note": "给自己的备注", "tags": ["记忆"]},
         options={"read_later": True},
@@ -233,8 +233,11 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     assert (shown["status"], shown["resource_type"], shown["resource_subtype"], shown["title"]) == (
         "queued", "article", None, TITLE
     )  # fmt: skip
+    assert shown["tags"] == ["记忆"]  # its request's only: no #tag of its text (ADR-044)
     (theirs,) = agent.status(receipt["ingestion_id"])["items"]
-    assert (theirs["resource_type"], theirs["resource_subtype"], theirs["title"]) == ("article", None, None)
+    assert (theirs["resource_type"], theirs["resource_subtype"], theirs["title"], theirs["tags"]) == (
+        "article", None, None, None
+    )  # fmt: skip
 
     run_jobs()
     out = made(saver, receipt["ingestion_id"])
@@ -251,8 +254,8 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     )
     assert tags == [("记忆",)]
     (after,) = saver.status(receipt["ingestion_id"])["items"]
-    assert (after["status"], after["resource_id"], after["resource_type"], after["title"]) == (
-        "succeeded", out["resource"], "article", TITLE
+    assert (after["status"], after["resource_id"], after["resource_type"], after["title"], after["tags"]) == (
+        "succeeded", out["resource"], "article", TITLE, ["记忆"]
     )  # fmt: skip
     found = saver.page.post(SEARCH, json={"query": "整理自两篇收藏", "mode": "keyword"}, headers=writes(saver.csrf))
     assert [hit["resource_id"] for hit in found.json()["results"]] == [out["resource"]]  # by its raw input (T037)
@@ -292,9 +295,9 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
             ).one()
 
     read: list[str] = []
-    real = links.note_of
+    real = intent.split
 
-    def note_of(value: str) -> str:  # the worker drains every workspace's jobs: only this text is looked for
+    def split(value: str) -> intent.Split:  # the worker drains every workspace's jobs: only this text is looked for
         if value == text:
             read.append(value)
         return real(value)
@@ -302,7 +305,7 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
     try:
         before = status_row()
         assert before.input_text is None and before.asked["generated_content"] == {"title": TITLE}
-        monkeypatch.setattr(links, "note_of", note_of)
+        monkeypatch.setattr(intent, "split", split)
         run_jobs()
         after = status_row()
         assert (after.input_text, after.asked) == (None, None)

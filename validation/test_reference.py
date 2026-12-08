@@ -43,8 +43,21 @@ def test_public_address(address):assert public_ip(address)
 def test_intent_explicit_and_raw_preserved():
     text='#记忆 #Rust 以后研究它的上下文；别覆盖这句话 https://github.com/example/agent'
     intent=parse_intent(text)
-    assert intent['raw_input']==intent['user_note']==text
+    assert intent['raw_input']==text
     assert intent['explicit_tags']==['记忆','Rust']
+    assert intent['user_note']=='以后研究它的上下文；别覆盖这句话'  # 链接与 #标签之外的文字（ADR-044）
+    assert intent['resource_urls']==['https://github.com/example/agent']
+    schema=json.loads((R/'contracts/intent.schema.json').read_text())
+    Draft202012Validator(schema,format_checker=FormatChecker()).validate(intent)
+
+INTENT_SPLIT=json.loads((R/'contracts/vectors/intent_split.json').read_text(encoding='utf-8'))['cases']
+
+@pytest.mark.parametrize('case',INTENT_SPLIT,ids=[c['input'][:30] for c in INTENT_SPLIT])
+def test_intent_split_vectors(case):
+    # ADR-044：链接、#标签、其余文字作备注；输出仍符合 intent.schema.json
+    intent=parse_intent(case['input'])
+    assert intent['explicit_tags']==case['explicit_tags']
+    assert intent['user_note']==case['user_note']
     schema=json.loads((R/'contracts/intent.schema.json').read_text())
     Draft202012Validator(schema,format_checker=FormatChecker()).validate(intent)
 

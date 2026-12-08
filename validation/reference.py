@@ -10,6 +10,7 @@ from hashlib import sha256
 import ipaddress
 import json
 import re
+import unicodedata
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, unquote
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
@@ -61,17 +62,73 @@ def public_ip(value: str) -> bool:
         ip=ip.ipv4_mapped
     return ip.is_global and not ip.is_multicast and not ip.is_unspecified
 
-def parse_intent(text: str) -> dict:
-    # 只识别显式#标签；自然语言推断需生产LLM和独立评测，不能编造推断准确率。
-    tags=list(dict.fromkeys(re.findall(r'(?<![\w/])#([^\s#]+)',text)))[:20]
-    urls=[]
+# 混合输入的拆分（ADR-044，向量 contracts/vectors/intent_split.json）：链接、#标签、其余文字作备注。
+TAG_STOP=set(',;!?()[]{}<>"\'`，。、；：！？（）【】《》〈〉「」『』“”‘’…')  # 结束一个标签的标点
+SPACE={chr(c) for c in range(0x3001) if chr(c).isspace()}|{'\ufeff'}  # 命令栏读作空白的字符（含 JavaScript 的 U+FEFF）
+GAP=''.join(c for c in sorted(SPACE) if len(f'a{c}a'.splitlines())==1)  # 其中不换行的
+
+def _link_spans(text: str) -> list[tuple[int,int]]:
+    spans=[]
     for match in re.finditer(r'https?://[^\s<>]+',text):
         s=match.group().rstrip('。，；,;')
-        try: urls.append(canonical_url(s))
+        spans.append((match.start(),match.start()+len(s)))
+    return spans
+
+def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[tuple[int,int]]]:
+    """#标签：# 在开头，或前一个字符不是 \\w、/、&、#；到空白（SPACE）、#、TAG_STOP 或链接为止；末尾的 . 与 : 不算；
+    键为空、只有数字、超过 80 个字符的不是标签。同键（NFKC、去首尾空白、casefold）只算一次，至多 20 个不同的。"""
+    starts={a for a,_ in links}
+    inside=lambda i: any(a<=i<b for a,b in links)
+    names,keys,spans=[],[],[]
+    for i,c in enumerate(text):
+        if c!='#' or inside(i) or (i>0 and re.match(r'[\w/&#]',text[i-1])): continue
+        j=i+1
+        while j<len(text) and j not in starts and text[j] not in SPACE and text[j]!='#' and text[j] not in TAG_STOP: j+=1
+        while j>i+1 and text[j-1] in '.:': j-=1
+        body=text[i+1:j]
+        key=unicodedata.normalize('NFKC',body).casefold().strip()
+        if not key or body.isdecimal() or len(body)>80: continue
+        if key not in keys:
+            if len(keys)==20: continue
+            keys.append(key); names.append(body)
+        spans.append((i,j))
+    return names,spans
+
+def _after(text: str) -> str:
+    text=text.lstrip(GAP)
+    return text[2:] if text.startswith('\r\n') else text[1:] if text.startswith('\n') else text
+
+def _before(text: str) -> str:
+    text=text.rstrip(GAP)
+    return text[:-2] if text.endswith('\r\n') else text[:-1] if text.endswith('\n') else text
+
+def split_note(text: str, spans: list[tuple[int,int]]) -> str:
+    """去掉链接与标签，其余照写下的样子；只有开头（结尾）的若干个连同其后（其前）的空白与一个换行一起去掉。"""
+    if not spans: return text
+    kept,at=[],0
+    for a,b in sorted(spans):
+        kept.append(text[at:a]); at=b
+    kept.append(text[at:])
+    if not kept[0].strip():
+        i=next((k for k in range(1,len(kept)) if kept[k].strip()),None)
+        if i is None: return ''
+        kept[:i]=['']*i; kept[i]=_after(kept[i])
+    if not kept[-1].strip():
+        j=max(k for k in range(len(kept)) if kept[k].strip())
+        kept[j+1:]=['']*(len(kept)-j-1); kept[j]=_before(kept[j])
+    return ''.join(kept)
+
+def parse_intent(text: str) -> dict:
+    # 只识别显式#标签；自然语言推断需生产LLM和独立评测，不能编造推断准确率。
+    links=_link_spans(text)
+    tags,tag_spans=_tag_spans(text,links)
+    urls=[]
+    for a,b in links:
+        try: urls.append(canonical_url(text[a:b]))
         except ValueError: pass
     urls=list(dict.fromkeys(urls))
     return {'raw_input':text,'explicit_tags':tags,'suggested_tags':[],
-            'user_note':text,'resource_urls':urls,'scope':'single' if len(urls)<=1 else 'batch',
+            'user_note':split_note(text,links+tag_spans),'resource_urls':urls,'scope':'single' if len(urls)<=1 else 'batch',
             'needs_confirmation':len(urls)>20,
             # 2.0：命令与类型提示由命令栏的确定性解析填写（validation/reference_v2.py），这里没有命令时为空。
             'command':None,'type_hint':None,'subtype':None,'output_locale':'zh-CN'}

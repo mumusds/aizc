@@ -1,0 +1,236 @@
+{
+  "note": "人工编写：期望值按 ADR-044 的规则逐条写出，不是由实现生成。服务端的拆分（backend/app/intent.py）与 validation/reference.py 的 parse_intent 都必须逐条通过。只比较 explicit_tags 与 user_note；这里的链接都是以空白隔开的普通链接。",
+  "cases": [
+    {
+      "input": "#ai 编程笔记 https://github.com/xxx/xxx",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "编程笔记",
+      "why": "T002 的验收"
+    },
+    {
+      "input": "#记忆 #Rust 以后研究它的上下文；别覆盖这句话 https://github.com/example/agent",
+      "explicit_tags": [
+        "记忆",
+        "Rust"
+      ],
+      "user_note": "以后研究它的上下文；别覆盖这句话"
+    },
+    {
+      "input": "编程笔记 #ai",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "编程笔记",
+      "why": "结尾的标签连同前面的空格一起去掉"
+    },
+    {
+      "input": "#ai",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": ""
+    },
+    {
+      "input": "看看 #rust 的文章",
+      "explicit_tags": [
+        "rust"
+      ],
+      "user_note": "看看  的文章",
+      "why": "中间的标签只去掉它本身"
+    },
+    {
+      "input": "#AI #ai #Ai https://github.com/a/b",
+      "explicit_tags": [
+        "AI"
+      ],
+      "user_note": "",
+      "why": "同一个标签只算一次，用第一次的写法"
+    },
+    {
+      "input": "学 C# 与 F#，再看 a#b",
+      "explicit_tags": [],
+      "user_note": "学 C# 与 F#，再看 a#b",
+      "why": "# 前面是字母、数字时不是标签"
+    },
+    {
+      "input": "修复 #123 的问题",
+      "explicit_tags": [],
+      "user_note": "修复 #123 的问题",
+      "why": "只有数字的不是标签"
+    },
+    {
+      "input": "#ai，编程",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "，编程",
+      "why": "全角逗号结束标签，留在备注里"
+    },
+    {
+      "input": "（#机器学习）入门",
+      "explicit_tags": [
+        "机器学习"
+      ],
+      "user_note": "（）入门",
+      "why": "括号结束标签"
+    },
+    {
+      "input": "#node.js 入门",
+      "explicit_tags": [
+        "node.js"
+      ],
+      "user_note": "入门",
+      "why": "标签中间的点算进标签"
+    },
+    {
+      "input": "读完了 #ai.",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "读完了 .",
+      "why": "末尾的点不算进标签"
+    },
+    {
+      "input": "https://example.com/doc#install 安装说明",
+      "explicit_tags": [],
+      "user_note": "安装说明",
+      "why": "链接里的 # 是链接的一部分"
+    },
+    {
+      "input": "https://a.example/x https://b.example/y 两篇一起看",
+      "explicit_tags": [],
+      "user_note": "两篇一起看",
+      "why": "开头的若干个链接连同其后的空白一起去掉"
+    },
+    {
+      "input": "#rust\n    fn main() {}\n",
+      "explicit_tags": [
+        "rust"
+      ],
+      "user_note": "    fn main() {}\n",
+      "why": "开头的标签连同一个换行去掉，缩进保留"
+    },
+    {
+      "input": "笔记正文\n#rust #wasm",
+      "explicit_tags": [
+        "rust",
+        "wasm"
+      ],
+      "user_note": "笔记正文",
+      "why": "结尾的若干个标签连同前面的换行去掉"
+    },
+    {
+      "input": "##ai 与 ＃ai",
+      "explicit_tags": [],
+      "user_note": "##ai 与 ＃ai",
+      "why": "两个 # 连写、全角 ＃ 都不是标签"
+    },
+    {
+      "input": "引用 &#39;原文&#39;",
+      "explicit_tags": [],
+      "user_note": "引用 &#39;原文&#39;",
+      "why": "& 后面的 # 不是标签"
+    },
+    {
+      "input": "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 太长",
+      "explicit_tags": [],
+      "user_note": "#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 太长",
+      "why": "超过 80 个字符的不是标签"
+    },
+    {
+      "input": "#t1 #t2 #t3 #t4 #t5 #t6 #t7 #t8 #t9 #t10 #t11 #t12 #t13 #t14 #t15 #t16 #t17 #t18 #t19 #t20 #t21 二十一个",
+      "explicit_tags": [
+        "t1",
+        "t2",
+        "t3",
+        "t4",
+        "t5",
+        "t6",
+        "t7",
+        "t8",
+        "t9",
+        "t10",
+        "t11",
+        "t12",
+        "t13",
+        "t14",
+        "t15",
+        "t16",
+        "t17",
+        "t18",
+        "t19",
+        "t20"
+      ],
+      "user_note": "#t21 二十一个",
+      "why": "最多 20 个不同的标签，之后新出现的留在文字里"
+    },
+    {
+      "input": "#a 中间 #b 再提 #a",
+      "explicit_tags": [
+        "a",
+        "b"
+      ],
+      "user_note": "中间  再提",
+      "why": "已算过的标签再出现照样算标签"
+    },
+    {
+      "input": "#ai\t编程",
+      "explicit_tags": [
+        "ai"
+      ],
+      "user_note": "编程",
+      "why": "制表符也是空白"
+    },
+    {
+      "input": "没有链接也没有标签",
+      "explicit_tags": [],
+      "user_note": "没有链接也没有标签"
+    },
+    {
+      "input": "#x\ufeff笔记",
+      "explicit_tags": [
+        "x"
+      ],
+      "user_note": "笔记",
+      "why": "U+FEFF 与命令栏一样算空白：结束标签，也随开头的标签一起去掉"
+    },
+    {
+      "input": "#ß #SS 德语",
+      "explicit_tags": [
+        "ß"
+      ],
+      "user_note": "德语",
+      "why": "casefold 后同键"
+    },
+    {
+      "input": "#ａｉ 与 #ai",
+      "explicit_tags": [
+        "ａｉ"
+      ],
+      "user_note": "与",
+      "why": "NFKC 后同键，用第一次的写法"
+    },
+    {
+      "input": "#a:b: 冒号",
+      "explicit_tags": [
+        "a:b"
+      ],
+      "user_note": ": 冒号",
+      "why": "只有末尾的冒号不算进标签，它留在文字里"
+    },
+    {
+      "input": "路径 /#p 与 x/#q",
+      "explicit_tags": [],
+      "user_note": "路径 /#p 与 x/#q",
+      "why": "/ 之后的 # 不是标签"
+    },
+    {
+      "input": "#\u3000全角空格",
+      "explicit_tags": [],
+      "user_note": "#\u3000全角空格",
+      "why": "# 之后是空白：空标签不是标签"
+    }
+  ]
+}

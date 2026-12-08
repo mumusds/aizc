@@ -297,23 +297,30 @@ def _before_link(text: str) -> str:
 
 def note_of(input_text: str) -> str:
     """The text without its links, everything else kept as written (indentation, line breaks, marks): what a link
-    item keeps as its note (docs/02 section 2.2, "the rest as it is"). Only what set a link apart at either end of
-    the text goes with it: the spaces and one line break after a link that starts the text, before one that ends it."""
-    spans = link_spans(input_text)
+    item keeps as its note (docs/02 section 2.2, "the rest as it is"; ADR-044 takes its #tags out too, app.intent)."""
+    return without(input_text, link_spans(input_text))
+
+
+def without(text: str, spans: list[tuple[int, int]]) -> str:
+    """The text without `spans` (in order, none overlapping), everything else kept as written. Only what set them apart
+    at either end of the text goes with them (ADR-044 point 1): the spaces and one line break after the run of them
+    that starts the text (nothing but spaces between them), before the run that ends it."""
     if not spans:
-        return input_text
+        return text
     kept, at = [], 0
     for start, end in spans:
-        kept.append(input_text[at:start])
+        kept.append(text[at:start])
         at = end
-    kept.append(input_text[at:])
-    if not kept[0].strip():
-        kept[0] = ""
-        kept[1] = _after_link(kept[1])
-    if not kept[-1].strip():
-        kept[-1] = ""
-        kept[-2] = _before_link(kept[-2])
-    return "".join(kept)
+    kept.append(text[at:])
+    written = [i for i, part in enumerate(kept) if part.strip()]
+    if not written:
+        return ""
+    first, last = written[0], written[-1]
+    if first > 0:  # a run starts the text
+        kept[first] = _after_link(kept[first])
+    if last < len(kept) - 1:  # a run ends it
+        kept[last] = _before_link(kept[last])
+    return "".join(kept[first : last + 1])
 
 
 # What a path, query or fragment holds as it is (RFC 3986 pchar, "/" and "?", and escapes): the rest is

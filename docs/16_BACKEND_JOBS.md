@@ -67,6 +67,7 @@ PDF/DOCX/HTML 解析在有资源限制的子进程，禁止网络，超时终止
 | reminder_dispatch | 调度器每分钟扫描到期的提醒 | （提醒、revision、通道）唯一索引保证同一轮不重发 |
 | notification_send | 每条通知一个 | 邮件与 webhook 发送，退避重试 |
 | ai_generate（等待连接器） | local_only 内容需要生成时 | 写 connector_requests 后任务进入等待；连接器回传后继续 |
+| intent | 带输入文字的存入建好或合并好资源时（生成的内容不排） | 经 `generate.step` 一次点名这次存入的全部资源，模型补充建议标签，存为 AI 标签；输出不合 `intent.schema.json` 再请一次，仍不合就丢弃（ADR-044 第 3 条） |
 | import_commit | 导入会话提交 | 逐个文件生成存入项 |
 | ocr | 图片入库 | 本机识别 |
 | feed_poll | 定时 | 条件请求与退避 |
