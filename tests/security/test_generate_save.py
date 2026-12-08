@@ -164,7 +164,7 @@ def test_two_saves_of_one_resource_are_each_read_for_their_own_request(
     first, ids = made(saver, engine, "https://e.org/twice 第一次", hints={"type_hint": "article"})
     second, again = made(saver, engine, "https://e.org/twice 第二次", hints={"type_hint": "website"})
     assert again == ids  # merged
-    with saver.db.admin() as su:  # its policy lets it go out (an article is local_only unless said otherwise)
+    with saver.db.admin() as su:  # merged across types (article, then website), its policy was made local_only
         su.execute("UPDATE resources SET ai_policy = 'remote_allowed' WHERE id = %s", (ids[0],))
     for save, words, hint in ((first, "第一次", "article"), (second, "第二次", "website")):
         got, given = ask(engine, live_config, saver, fake, ids, save)

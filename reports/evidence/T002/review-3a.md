@@ -46,3 +46,9 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发）审核分支 `age
 | T002-3a-R4-02 | 中 | 只有一次存入的用例查不出查询丢了 `g.id = :id` | 成立：工作区里只有一行原请求时，丢了它照样通过 | 用例：同一工作区先存一条别的，再把同一链接存两次（第二次合并进同一资源），两次存入的请求各自拿到自己的原文与类型提示（`443d009`、`e2fbcc8`） |
 
 修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 42 passed（之后加了一次别的存入，`test_generate_save.py` 11 passed）；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run5.sh`，在 `e2fbcc8` 上）3 个全部被杀：去掉至少一个资源的条件，查询不按存入编号，存入项的核对不按存入编号（第一次在 `443d009` 上存活，加了别的存入以后被杀）。
+
+## 收口复核
+
+只审第 4 轮之后的修复（`31278b2..03bc544`）。`raw/codex-review-20261208T015335Z-rclosing.WSGgtw/review.json`，SHA-256 `5f1d9f9685d61831c397a06936fbac97925463bc4d7ab0e0704333066c469b8d`。高 0、中 0、低 1：**收口复核通过**，受审 `03bc544`。
+
+低级意见：用例的注释把 article 的默认策略写成了 local_only（D14 是 remote_allowed；那条资源先按 article、再按 website 合并，策略收紧成 local_only），注释改为说明这一点（`b7617e4`）。之后只有这份记录与合并的提交。
