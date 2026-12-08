@@ -160,7 +160,11 @@ def test_a_page_comes_back_with_its_type_charset_and_body_from_a_plain_get(
     assert page.url == site.url("/a?b=1#part")
     [(method, path, headers)] = site.requests
     assert (method, path) == ("GET", "/a?b=1")  # the fragment is not sent
-    assert headers["user-agent"] == fetch.USER_AGENT and headers["accept-encoding"] == "gzip"
+    assert (headers["user-agent"], headers["accept-encoding"], headers["connection"]) == (
+        "techvault-fetch/1",  # ADR-047 point 3, written out: not the module's own constant
+        "gzip",
+        "close",
+    )
     assert not {"cookie", "authorization", "proxy-authorization"} & set(headers)
 
 
@@ -533,6 +537,10 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.0 204 X\r\nTransfer-Encoding: chunked\r\n\r\n", "bad_framing"),  # even without a body
         (b"HTTP/1.0 103 X\r\ntransfer-encoding: chunked\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # interim
         (b"HTTP/1.1 204 X\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", "bad_framing"),  # both
+        (b"HTTP/1.1 204 X\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "bad_framing"),  # two lengths
+        (b"HTTP/1.1 103 X\r\nTransfer-Encoding: gzip\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # not chunked
+        (b"HTTP/1.1 103 X\r\nContent-Length: x\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # no number
+        (b"HTTP/1.1 103 X\r\nLink: </s.css>\r\n", "incomplete_reply"),  # an interim block cut off
         (
             b"HTTP/1.1 103 X\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n" + reply(200, b"ok"),
             "bad_framing",

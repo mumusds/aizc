@@ -64,6 +64,7 @@ EXTENSION = rb"[ \t]*+;[ \t]*+" + TOKEN + rb"(?:[ \t]*+=[ \t]*+(?:" + TOKEN + rb
 CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]++)(?:" + EXTENSION + rb")*+\r\n")
 # RFC 3986 appendix B: the five parts of a reference, each None when absent (not only when empty)
 REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
+DIGITS = re.compile(rb"[0-9]++")
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
 
 
@@ -147,20 +148,21 @@ class _PageResponse(outbound._BoundedResponse):
                 self._seen(status)
                 return version, status, reason
             http.client._read_headers(self.fp)  # type: ignore[attr-defined]  # at most 100 lines of 64 KiB
+            if self.cut_off():  # a reply cut off in its headers, as for the final block
+                self._close_conn()  # type: ignore[attr-defined]
+                raise http.client.IncompleteRead(b"")
             if not self.well_formed():
                 self._close_conn()  # type: ignore[attr-defined]
                 raise _BadFraming("bad interim header block")
 
     def well_formed(self) -> bool:
-        """Whether every line of the header block last read is a field line, and Transfer-Encoding comes only in an
-        HTTP/1.1 reply (in any other it is faulty framing, RFC 9112 section 6.1) and never beside Content-Length:
-        whatever the status, interim and bodiless replies included. A block cut off at end of file (no blank line) is
-        cut_off()'s to report."""
+        """Whether every line of the header block last read is a field line and its framing fields are
+        unambiguous (_framed): whatever the status, interim and bodiless replies included. A block cut off at end of
+        file (no blank line) is cut_off()'s to report."""
         *fields, last = self._recorded.lines or [b""]
         if last not in (b"\r\n", b"\n", b"") or not all(FIELD_LINE.fullmatch(line) for line in fields):
             return False
-        names = {line.partition(b":")[0].lower() for line in fields}
-        return b"transfer-encoding" not in names or (self._version == "HTTP/1.1" and b"content-length" not in names)
+        return _framed(fields, self._version)
 
     def _read_and_discard_trailer(self) -> None:
         for _ in range(MAX_TRAILER_LINES + 1):
@@ -299,39 +301,41 @@ def _media_type(response: http.client.HTTPResponse) -> str:
     return media if MEDIA_TYPE.fullmatch(media) else ""
 
 
-def _framing(response: http.client.HTTPResponse) -> None:
-    """Where the body ends, from the framing headers read whole (RFC 9112 section 6): Transfer-Encoding exactly
-    chunked, with no Content-Length beside it; or Content-Length values that all agree; or neither, and the body ends
-    where the connection does. Anything else (two lengths, a coding before chunked) is no body that can be taken."""
-    encodings = [
-        coding.strip(" \t").lower()
-        for value in response.headers.get_all("Transfer-Encoding") or []
-        for coding in value.split(",")
-    ]
-    lengths = [
-        length.strip(" \t") for value in response.headers.get_all("Content-Length") or [] for length in value.split(",")
-    ]
-    if encodings:  # only in an HTTP/1.1 reply: _PageResponse.well_formed
-        if encodings != ["chunked"] or lengths:
-            raise Failed("bad_framing", response.status)
-        return  # http.client and _BoundedResponse read it as chunked
-    if lengths:
-        if not all(re.fullmatch(r"[0-9]+", length) for length in lengths):
-            raise Failed("bad_framing", response.status)
-        values = {length.lstrip("0") or "0" for length in lengths}  # 05 and 5 agree
-        if len(values) != 1:
-            raise Failed("bad_framing", response.status)
-        digits = values.pop()
-        # http.client reads only the first header, and not "5, 5"; past MAX_BODY's digits the number is not made at
-        # all (int() refuses strings of more than 4300 digits)
-        response.length = MAX_BODY + 1 if len(digits) > len(str(MAX_BODY)) else int(digits)
+def _framed(fields: list[bytes], version: str) -> bool:
+    """One header block's framing fields, from its raw field lines (RFC 9112 section 6): Transfer-Encoding only in an
+    HTTP/1.1 reply (in any other it is faulty framing, section 6.1), exactly chunked, never beside Content-Length;
+    Content-Length values all digits and agreeing (05 and 5 agree). Anything else (two lengths, a coding before
+    chunked) is no reply that can be taken, whatever its status."""
+    codings: list[bytes] = []
+    lengths: list[bytes] = []
+    for line in fields:
+        name, _, value = line.partition(b":")
+        items = [item.strip(b" \t") for item in value.strip(b" \t\r\n").split(b",")]
+        if name.lower() == b"transfer-encoding":
+            codings += [item.lower() for item in items]
+        elif name.lower() == b"content-length":
+            lengths += items
+    if codings:
+        return version == "HTTP/1.1" and codings == [b"chunked"] and not lengths
+    return all(DIGITS.fullmatch(length) for length in lengths) and len({n.lstrip(b"0") for n in lengths}) <= 1
+
+
+def _length(response: http.client.HTTPResponse) -> None:
+    """The body's length from Content-Length, its framing checked already (_framed): http.client reads only the first
+    header, and not "5, 5". Past MAX_BODY's digits the number is not made at all (int() refuses strings of more than
+    4300 digits). A chunked body, or one with neither field, ends as http.client reads it."""
+    value = response.headers.get("Content-Length")
+    if value is None or response.headers.get("Transfer-Encoding") is not None:
+        return
+    digits = value.partition(",")[0].strip(" \t").lstrip("0") or "0"
+    response.length = MAX_BODY + 1 if len(digits) > len(str(MAX_BODY)) else int(digits)
 
 
 def _body(response: http.client.HTTPResponse) -> bytes:
     """The body with its content coding undone; Failed or _BodyTooLarge when it cannot be taken whole."""
     if response.status == 204:  # no body, whatever the headers say
         return b""
-    _framing(response)
+    _length(response)
     codings = [
         coding.strip(" \t").lower()
         for value in response.headers.get_all("Content-Encoding") or []
