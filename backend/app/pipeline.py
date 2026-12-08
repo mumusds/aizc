@@ -43,6 +43,7 @@ from sqlalchemy.exc import DataError, IntegrityError
 
 from app import intent, jobs, links, worker
 from app.ai import policy
+from app.detect import detect_secret
 
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
@@ -78,9 +79,8 @@ def _failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> 
 
 jobs.register(jobs.JobType(INGEST, {"ingestion_id": "uuid"}, frozenset({"ingestion_id"}), when_failed=_failed))
 # The next stage of a save with text (ADR-044 point 3): a model's suggested tags (app.ai.suggest runs it). Queued only
-# when every item was made or merged, its text no longer than INTENT_MAX characters (the model writes the text back).
+# when every item was made or merged and its text is a short input in which detect_secret finds no signal (`_askable`).
 INTENT = "intent"
-INTENT_MAX = 4000
 jobs.register(
     jobs.JobType(INTENT, {"ingestion_id": "uuid", "requested_by": "uuid"}, frozenset({"ingestion_id", "requested_by"}))
 )
@@ -232,7 +232,7 @@ def _make(w: jobs.Writes, ws: UUID, ingestion: UUID) -> None:
             made.append(resource)
     if made:  # no tag for a save none of whose items was made; the text's first, then the request's (ADR-044)
         _tag(w, ws, made, [*said.tags, *((raw.get("hints") or {}).get("tags") or [])])
-    if not generated and 0 < len(str(raw.get("input_text") or "")) <= INTENT_MAX and _all_made(w, ws, ingestion):
+    if not generated and _askable(str(raw.get("input_text") or "")) and _all_made(w, ws, ingestion):
         jobs.enqueue(
             w, ws, INTENT, {"ingestion_id": str(ingestion), "requested_by": str(head.created_by)},
             dedupe_key=f"{INTENT}:{ingestion}", ingestion_id=ingestion,
@@ -622,6 +622,16 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
                 ),
                 {"ws": ws, "resource": resource, "key": key},
             )
+
+
+def _askable(input_text: str) -> bool:
+    """Whether a model may be asked about the text (ADR-044 point 3): a short input as docs/32 has it, the only one
+    checked whole, in which detect_secret finds no signal, strong or weak (a long text is looked at for private-key
+    blocks only)."""
+    if not input_text:
+        return False
+    found = detect_secret(input_text)
+    return found["short"] and found["strength"] is None
 
 
 def _all_made(w: jobs.Writes, ws: UUID, ingestion: UUID) -> bool:

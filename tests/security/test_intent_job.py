@@ -52,11 +52,14 @@ class Recording(Fake):
     def __init__(self) -> None:
         super().__init__()
         self.bodies: list[Mapping[str, Any]] = []
+        self.answers: list[str] = []  # the replies of the next calls, one each, before the one registered
 
     def receive(
         self, entry: uuid.UUID, purpose: str, role: str, model: str, body: Mapping[str, Any], prices: adapter.Prices
     ) -> Request:
         self.bodies.append(body)
+        if self.answers:
+            self.reply_for(purpose, self.answers.pop(0))
         return super().receive(entry, purpose, role, model, body, prices)
 
 
@@ -115,9 +118,10 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
         item["resource_id"],
     ) == [("GitHub", "0.25"), ("编程", "0.8")]
     assert saver.rows(
-        "SELECT purpose, prompt_version, job_id, resource_id FROM ai_runs WHERE workspace_id = %s",
+        "SELECT purpose, prompt_version, job_id, resource_id, result->'output_valid' FROM ai_runs"
+        " WHERE workspace_id = %s",
         saver.account.workspace_id,
-    ) == [("intent", "intent-v3", job_id, uuid.UUID(item["resource_id"]))]
+    ) == [("intent", "intent-v3", job_id, uuid.UUID(item["resource_id"]), True)]
 
 
 @pytest.mark.parametrize(
@@ -149,6 +153,25 @@ def test_a_reply_off_the_contract_is_asked_for_once_more_then_dropped(
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     assert tags_of(saver, item["resource_id"]) == [("ai", "user")]
     assert "intent reply discarded" in caplog.text and "编程" not in caplog.text
+    assert (
+        saver.rows("SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s", saver.account.workspace_id)
+        == [(False,)] * 2
+    )  # each call's own record (docs/12 section 7)
+
+
+def test_a_reply_off_the_contract_then_one_on_it_has_its_tags_taken(
+    saver: Saver, fake: Recording, work: Callable[[], None]
+) -> None:
+    fake.answers = [reply(user_note="改写过的备注"), reply()]
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert tags_of(saver, item["resource_id"]) == [("ai", "user"), ("GitHub", "ai"), ("编程", "ai")]
+    assert saver.rows(
+        "SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
+        saver.account.workspace_id,
+    ) == [(False,), (True,)]  # each call's own (docs/12 section 7)
 
 
 def test_the_language_is_the_user_s_then_the_workspace_s_then_the_account_s(
@@ -231,13 +254,31 @@ def test_a_model_that_answers_no_has_the_job_tried_again(
     assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("retry_wait", "http_status")]
 
 
-@pytest.mark.parametrize("size", [pipeline.INTENT_MAX, pipeline.INTENT_MAX + 1])
-def test_only_a_text_the_model_can_write_back_is_asked_about(saver: Saver, engine: Engine, size: int) -> None:
-    link = "https://e.org/long "
-    receipt = saver.save(link + "长" * (size - len(link)))
+LINK = "https://e.org/long "
+PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize(
+    ("text", "asked"),
+    [
+        (LINK + "长" * (300 - len(LINK)), True),  # a short input: 300 characters (contracts/enums.json)
+        (LINK + "长" * (301 - len(LINK)), False),  # a long one: looked at for private keys only
+        (LINK + "\n".join("行" * 5), True),  # 5 lines
+        (LINK + "\n".join("行" * 6), False),
+        (LINK + "联系 name@example.com", False),  # a weak signal (an email address): the save goes on, no model
+        (LINK + "看看", True),
+        (LINK + "长" * 300 + "\n" + PEM, False),  # a long text with a private key: saved, never sent
+    ],
+)
+def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
+    saver: Saver, engine: Engine, text: str, asked: bool
+) -> None:
+    """The one input docs/32 checks whole (ADR-044 point 3): the save is made either way."""
+    receipt = saver.save(text)
     while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
         pass
-    assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if size == pipeline.INTENT_MAX else 0)
+    assert [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]] == ["succeeded"]
+    assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
 
 
 def test_a_save_changed_since_is_not_generated_for(
