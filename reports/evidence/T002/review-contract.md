@@ -67,3 +67,21 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 跟进意见（`IngestionItem.tags` 的客户端类型）：回执界面分片里已有，`a1239e5` 改写了它的说明。
 
 修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py tests/integration/test_identity.py` 408 passed；`validation/test_reference.py` 130 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 第 5 轮
+
+受审 `be30292`。`raw/codex-review-20261208T012341Z-r5.O5raMx/review.json`，SHA-256 `f465587b03100e68ea4480348037dcb7bae9a7a1d1b66c6d8415006b84428902`。高 1、中 4、低 0（5 → 5 → 5）。高、中级意见连续三轮没有减少，按停审规则这是最后一轮：修复以后只对修复的差异做一次收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R5-01 | 高 | 凭据写在路径里的机器人回调地址仍会交给云端模型 | 成立：`hooks.slack.com/services/…` 没有用户信息、查询与片段，`detect_secret` 没有信号 | ADR-044 第 3 条：docs/33 的提醒通道列的那几家机器人回调地址（按主机与路径前缀）也算带凭据的链接，整次存入不排 `intent` 任务；别的路径带凭据的链接认不出，记为已知边界（`053c281`；实现归 `intent` 任务分片） |
+| T002-R5-02 | 中 | `#❶` 会从备注移成用户标签 | 成立，复现：❶ 经 NFKC 不变，`isdecimal()` 为假 | 两份实现改为 `str.isdigit()`；加向量（`053c281`） |
+| T002-R5-03 | 中 | 参考实现把主机里的“。”当成链接的结尾 | 成立，复现：`https://例子。测试/x` 只认出 `https://例子` | 参考实现按服务端的 `links.HOST_GOES_ON`：主机里的“。”后面还有标签、再接路径、查询、片段或端口时算进链接；加向量（`053c281`） |
+| T002-R5-04 | 中 | 参考实现把主机里转义的斜杠解成路径 | 成立，复现：`https://docs.example%2Farchive/item` 打开成 `https://docs.example/archive/item` | 参考实现按服务端 `links._host`：解码、映射后有分隔符的主机原样不动；加向量（`053c281`） |
+| T002-R5-05 | 中 | OpenAPI 认可没有资源却带标签的回执项 | 成立，复现：`status=queued`、`resource_id=null`、`tags=["已存"]` 通过校验 | `IngestionItem` 加 `if`/`then`（`resource_id` 为 null 时 `tags` 为 null），`contracts/examples.json` 加正例与反例，服务端的回应模型同样校验（`053c281`） |
+
+跟进意见：
+- R002 的需求追踪只关联 `createIngestion`、没有向量：已补上 `getIngestion` 与 `intent_split.json`（`053c281`），`docs/24` 重新生成。
+- T049 接入 `link_extract` 时要保留 `link_file.json` 的逐行备注，两种输入模式在文档里分开写：转给 T049，本 PR 不改。
+
+修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/contract tests/security/test_generated_content_api.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py` 491 passed；`validation/test_reference.py validation/test_contracts.py` 319 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。

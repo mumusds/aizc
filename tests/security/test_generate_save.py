@@ -11,8 +11,9 @@ from typing import Any
 import pytest
 import test_egress
 from conftest import LiveDatabase
-from sqlalchemy import Engine
-from test_egress import routing, settings
+from sqlalchemy import Engine, text
+from test_ai_settings_api import add_connector
+from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
 from test_ingestions_api import Saver
 from test_intent_tags_api import saver
@@ -21,6 +22,7 @@ from app import pipeline, worker
 from app.ai import generate, outbound
 from app.ai.fake import Fake
 from app.config import AppConfig
+from app.db import set_context
 
 engine, remote_allowed = test_egress.engine, test_egress.remote_allowed  # fixtures
 __all__ = ["saver"]  # a fixture too
@@ -62,6 +64,14 @@ def ask(
     return generate.step(engine, config, ws, user, request, lease=None, fake=fake), given
 
 
+def read(engine: Engine, saver: Saver, save: uuid.UUID, ids: Sequence[uuid.UUID]) -> list[Any]:
+    """What the query that reads a save's text gives for a request naming `ids` (R1-01: no row unless it is for it)."""
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+        args = {"ws": saver.account.workspace_id, "id": save, "ids": list(ids)}
+        return [tuple(row) for row in conn.execute(text(generate.READ_SAVE), args)]
+
+
 def test_a_request_naming_every_resource_of_a_save_is_made_of_it_too(
     saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
 ) -> None:
@@ -94,8 +104,25 @@ def test_a_request_naming_some_of_a_save_s_resources_is_not_made(
     save, ids = made(saver, engine, "https://e.org/a https://e.org/b 两篇")
     for named in (ids[:1], ids[1:]):
         assert ask(engine, live_config, saver, fake, named, save) == (generate.Skipped("save_changed"), [])
+    for named in (ids[:1], ids[1:], [*ids, uuid.uuid4()]):
+        assert read(engine, saver, save, named) == []  # nothing of its text is read
     assert fake.calls == []
+    assert read(engine, saver, save, ids) == [("https://e.org/a https://e.org/b 两篇", None, None)]
     assert isinstance(ask(engine, live_config, saver, fake, ids, save)[0], outbound.Reply)  # every one: made
+
+
+def test_a_request_naming_some_of_a_save_s_resources_waits_for_no_connector(
+    saver: Saver, live_db: LiveDatabase, fake: Fake, engine: Engine, live_config: AppConfig
+) -> None:
+    """R1-02: the slot holds a connector's entry. Every resource of the save: the call waits for it; some of them: the
+    save's text is not for it, nothing waits (save_changed), so the job is not blocked for good."""
+    lan = entry(live_db, saver.account, "connector", "", connector=add_connector(live_db, saver.account))
+    routing(live_db, saver.account, generation_public=lan)
+    save, ids = made(saver, engine, "https://e.org/c https://e.org/d 两篇")
+    assert ask(engine, live_config, saver, fake, ids, save) == (generate.Waiting(lan), [])
+    for named in (ids[:1], ids[1:]):
+        assert ask(engine, live_config, saver, fake, named, save) == (generate.Skipped("save_changed"), [])
+    assert fake.calls == []
 
 
 def test_a_save_with_an_item_not_made_is_not_made_of(
@@ -112,13 +139,18 @@ def test_a_save_with_an_item_not_made_is_not_made_of(
     save, ids = made(saver, engine, f"{bad} https://e.org/good 两条")
     assert len(ids) == 1
     assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
+    assert read(engine, saver, save, ids) == []
     assert fake.calls == []
 
 
-def test_a_save_without_text_is_not_made_of(saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig) -> None:
-    """Generated content may come without input text: there is no save's text to make a request of."""
+@pytest.mark.parametrize("written", [{}, {"input_text": ""}], ids=["none", "empty"])
+def test_a_save_without_text_is_not_made_of(
+    saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig, written: dict[str, str]
+) -> None:
+    """Generated content may come without input text, or with an empty one (R1-03): there is no save's text to make a
+    request of."""
     content = {"title": "笔记", "markdown": "# 笔记", "producer": "configured-model", "source_resource_ids": []}
-    receipt = saver.post({"source_kind": "ai_generated", "client": "web", "generated_content": content})
+    receipt = saver.post({"source_kind": "ai_generated", "client": "web", "generated_content": content, **written})
     assert receipt.status_code == 202, receipt.text
     while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
         pass
@@ -127,4 +159,5 @@ def test_a_save_without_text_is_not_made_of(saver: Saver, fake: Fake, engine: En
     with saver.db.admin() as su:  # its policy lets it go out (an article that cites nothing takes the one asked for)
         su.execute("UPDATE resources SET ai_policy = 'remote_allowed' WHERE id = %s", (ids[0],))
     assert ask(engine, live_config, saver, fake, ids, save) == (generate.Skipped("save_changed"), [])
+    assert fake.calls == []
     assert isinstance(ask(engine, live_config, saver, fake, ids, None)[0], outbound.Reply)  # its control: no save

@@ -33,8 +33,11 @@ handed to the egress. A resource gone, or in the trash (`policy.READ_CALLABLE`),
 A request about one save (`Request.ingestion_id`, the intent job's: ADR-044 point 3) is made of that save too: its raw
 request's text and type hints (`Saved`; not its command, which is for audit and statistics only), read in the same
 snapshot as the content, only while the resources the call names are every resource the save made or merged into, and
-the save has no item without one (else nothing is generated, `Skipped`, `save_changed`): its text may hold the link of
-an item routing never saw.
+the save has no item without one: its text may hold the link of an item routing never saw. Those two are checked on the
+save's items alone (`SAVE_NAMED`) before anything else of the save is read, and before a connector's entry has the call
+wait (it would wait for a request the save's text is not for); the text is read in the query that checks them again, so
+a save they do not hold for gives no row. A request they do not hold for, or about a save without a text (none, or an
+empty one), is not generated (`Skipped`, `save_changed`).
 
 Each body is made by a prompt function made for it (`Request.prompts`, T053 R4-01, R5-01): content read for the host
 never reaches a body made for a remote entry after routing again, and a body made again (at a new price, say) carries
@@ -69,16 +72,23 @@ READ_CONTENT = f"""
     SELECT r.id, r.type, r.title, r.user_note, v.canonical_ast
     FROM resources r LEFT JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.id = r.current_version_id
     WHERE r.workspace_id = :ws AND r.id = ANY(:ids) AND {policy.LIVE}"""  # noqa: S608
-# The save a request is about: its raw request's text and type hints, the resources its items made or merged into, and
-# whether an item has none.
-READ_SAVE = """
-    SELECT g.raw_payload->>'input_text' AS input_text, g.raw_payload #>> '{hints,type_hint}' AS type_hint,
-           g.raw_payload #>> '{hints,subtype}' AS subtype,
-           ARRAY(SELECT DISTINCT i.resource_id FROM ingestion_items i
-                 WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id AND i.resource_id IS NOT NULL) AS made,
-           EXISTS (SELECT 1 FROM ingestion_items i
-                   WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id AND i.resource_id IS NULL) AS unmade
-    FROM ingestions g WHERE g.workspace_id = :ws AND g.id = :id"""
+# Whether the resources a request names (:ids) are every resource its save (:id) made or merged into, and none of the
+# save's items is without one: read of the items alone, before anything of the save's text is (R1-01, R1-02).
+SAVE_NAMED = """
+    EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = :ws AND g.id = :id)
+    AND NOT EXISTS (SELECT 1 FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                    AND (i.resource_id IS NULL OR i.resource_id <> ALL(:ids)))
+    AND NOT EXISTS (SELECT 1 FROM unnest(CAST(:ids AS uuid[])) AS n(id) WHERE NOT EXISTS (
+        SELECT 1 FROM ingestion_items i
+        WHERE i.workspace_id = :ws AND i.ingestion_id = :id AND i.resource_id = n.id))"""
+OF_SAVE = f"SELECT {SAVE_NAMED}"
+# The save's raw request's text and type hints, only while SAVE_NAMED holds and it has a text (not empty, R1-03): no row
+# otherwise, so nothing of a save the request does not cover is read.
+READ_SAVE = f"""
+    SELECT g.raw_payload->>'input_text' AS input_text, g.raw_payload #>> '{{hints,type_hint}}' AS type_hint,
+           g.raw_payload #>> '{{hints,subtype}}' AS subtype
+    FROM ingestions g
+    WHERE g.workspace_id = :ws AND g.id = :id AND g.raw_payload->>'input_text' <> '' AND {SAVE_NAMED}"""  # noqa: S608
 
 
 @dataclass(frozen=True)
@@ -137,12 +147,17 @@ def _contents(conn: Connection, workspace_id: UUID, ids: Sequence[UUID]) -> tupl
     return tuple(Content(i, rows[i].type, rows[i].title, rows[i].user_note, rows[i].canonical_ast) for i in ids)
 
 
+def _of_save(conn: Connection, workspace_id: UUID, ingestion: UUID, ids: Sequence[UUID]) -> bool:
+    """Whether the resources named are every one the save made or merged into, and none of its items is without one."""
+    return bool(conn.execute(text(OF_SAVE), {"ws": workspace_id, "id": ingestion, "ids": list(ids)}).scalar_one())
+
+
 def _saved(conn: Connection, workspace_id: UUID, ingestion: UUID, ids: Sequence[UUID]) -> Saved | None:
-    """The save, when the resources named are every one it made or merged into and none of its items is without one."""
-    row = conn.execute(text(READ_SAVE), {"ws": workspace_id, "id": ingestion}).one_or_none()
-    if row is None or row.unmade or set(row.made) != set(ids) or row.input_text is None:
-        return None
-    return Saved(row.input_text, row.type_hint, row.subtype)
+    """The save, when the resources named are every one it made or merged into, none of its items is without one, and
+    it has a text."""
+    args = {"ws": workspace_id, "id": ingestion, "ids": list(ids)}
+    row = conn.execute(text(READ_SAVE), args).one_or_none()
+    return None if row is None else Saved(row.input_text, row.type_hint, row.subtype)
 
 
 def step(
@@ -165,6 +180,8 @@ def step(
                 return Skipped("resource_not_found")
             if route.entry_id is None:
                 return Skipped(route.reason or "no_model")
+            if request.ingestion_id is not None and not _of_save(conn, workspace_id, request.ingestion_id, ids):
+                return Skipped("save_changed")  # nor does it wait for a connector (R1-02)
             if route.location == "connector":
                 return Waiting(route.entry_id)
             contents = _contents(conn, workspace_id, ids)
