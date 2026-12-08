@@ -261,33 +261,36 @@ test('live search asks once, with the final text, after it has rested 250 ms', a
   assert.equal(page.searches.length, 1);
 });
 
-// live_search_guard saved as false changes nothing: the guard cannot be turned off (ADR-045 point 5).
+// live_search_guard saved as false changes nothing: the guard cannot be turned off (ADR-045 point 5). With weak signals
+// only prompted, an email stays in search mode, so there it is the guard alone that keeps it from being sent.
 for (const guard of [true, false]) {
-  test(`what live search may not send is never sent, however long the text rests (live_search_guard ${guard})`, async (t) => {
-    const page = await home(t, { live_search_guard: guard });
-    for (const text of [
-      'root Abc@123', // sensitive
-      'name@example.com', // a weak signal
-      'password: x', // a credential being typed
-      '笔记（password: x',
-      '令牌 x',
-      '/搜 向量', // a command: Enter runs it
-      '/加密 向量',
-      '向量数据库是什么？', // ask
-    ]) {
-      await page.type(text);
+  for (const weak of ['encrypt', 'prompt']) {
+    test(`what live search may not send is never sent, however long the text rests (live_search_guard ${guard}, weak signals ${weak})`, async (t) => {
+      const page = await home(t, { live_search_guard: guard, auto_encrypt_weak: weak });
+      for (const text of [
+        'root Abc@123', // sensitive
+        'name@example.com', // a weak signal
+        'password: x', // a credential being typed
+        '笔记（password: x',
+        '令牌 x',
+        '/搜 向量', // a command: Enter runs it
+        '/加密 向量',
+        '向量数据库是什么？', // ask
+      ]) {
+        await page.type(text);
+        await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+        assert.equal(page.searches.length, 0, text);
+      }
+      await page.type('向量');
+      await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
+      await page.type('向量 password: x'); // a pending search is dropped when the text turns sensitive
       await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
-      assert.equal(page.searches.length, 0, text);
-    }
-    await page.type('向量');
-    await page.wait(LIVE_SEARCH_DEBOUNCE_MS - 1);
-    await page.type('向量 password: x'); // a pending search is dropped when the text turns sensitive
-    await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
-    assert.equal(page.searches.length, 0);
-    await page.type('向量数据库'); // the page searches all the same: nothing above was held back for another reason
-    await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
-    assert.equal(page.searches.length, 1);
-  });
+      assert.equal(page.searches.length, 0);
+      await page.type('向量数据库'); // the page searches all the same: nothing above was held back for another reason
+      await page.wait(LIVE_SEARCH_DEBOUNCE_MS * 2);
+      assert.equal(page.searches.length, 1);
+    });
+  }
 }
 
 test('Enter searches at once in search mode, exactly once, and sends nothing in secret mode', async (t) => {
