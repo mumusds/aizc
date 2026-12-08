@@ -17,8 +17,7 @@ import psycopg
 import pytest
 import test_egress
 from conftest import ROOT, LiveDatabase
-from sqlalchemy import Engine
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import Engine, text
 from test_ai_settings_api import add_connector
 from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
@@ -540,16 +539,17 @@ def test_a_passing_reply_whose_write_back_raised_once_is_written_back_again(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The handler keeps its outcome (worker.Handler.keeps_outcome, R5-02): a reply taken after one off the contract,
-    whose tags' transaction raised once (a database error gone the next moment), is written back once more, with its
-    run's output_valid; it is not dropped, asked for again or counted as spent."""
+    whose tags' transaction PostgreSQL refused once (a serialization failure, gone the next moment), is written back
+    once more in a transaction of its own, with its run's output_valid; it is not dropped, asked for again or counted
+    as spent."""
     fake.answers = [reply(user_note="改写过的备注"), reply()]
     stored, tries = suggest._store, []
 
-    def once(*args: Any, **kwargs: Any) -> None:
+    def once(w: jobs.Writes, *args: Any, **kwargs: Any) -> None:
         tries.append(1)
         if len(tries) == 1:
-            raise OperationalError("INSERT INTO resource_tags", {}, Exception("the connection was reset"))
-        stored(*args, **kwargs)
+            w.execute(text("DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '40001'; END $$"))
+        stored(w, *args, **kwargs)
 
     monkeypatch.setattr(suggest, "_store", once)
     receipt = saver.save(ACCEPTANCE, **SENT)
@@ -575,15 +575,16 @@ def test_a_dropped_reply_s_record_refused_once_is_made_again_and_the_job_fails_f
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The second reply off the contract, on the job's last attempt, has its output_valid=false refused once by the
-    database: the same record is made again (R6-02), so the job fails invalid_output, not handler_error, and warns
-    once, each call with its own record."""
+    database, a serialization failure that aborts its transaction: the same record is made again in a transaction of
+    its own (R6-02, closing check 2), so the job fails invalid_output, not handler_error, and warns once, each call
+    with its own record."""
     fake.reply_for("intent", reply(user_note="改写过的备注"))
     checked, made = suggest._checked, []
 
     def refused_once(w: Any, ws: uuid.UUID, run: uuid.UUID | None, valid: bool) -> None:
         made.append(valid)
-        if made == [False, False]:
-            raise OperationalError("UPDATE ai_runs", {}, Exception("the connection was reset"))
+        if made == [False, False]:  # PostgreSQL's own refusal: its transaction can take no more statements
+            w.execute(text("DO $$ BEGIN RAISE EXCEPTION 'refused' USING ERRCODE = '40001'; END $$"))
         checked(w, ws, run, valid)
 
     monkeypatch.setattr(suggest, "_checked", refused_once)
@@ -787,6 +788,12 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         # an HTML link: a field after &amp; is the field a browser reads (R6-01)
         ('<a href="https://e.org/f?a=1&amp;signature=abc">文件</a>', False),
         ('<a href="https://e.org/f?a=1&amp;page=2">文件</a>', True),  # its control
+        # the attribute's value whole: an &quot; in it ends nothing (closing check 1)
+        ('<a href="https://e.org/f?title=a&quot;b&amp;signature=abc">文件</a>', False),
+        ('<a href="https://e.org/f?title=a&quot;b&amp;page=2">文件</a>', True),  # its control
+        ("<a href='https&#58;//hooks.slack.com/services/T0/B0/abc'>通知</a>", False),  # a scheme written as references
+        ('看 <a href="https://e.org/f?t=a&quot;b&amp;signature=abc', False),  # in a tag left open, read as written
+        ('看 <a href="https://e.org/f?t=a&quot;b&amp;page=2', True),  # its control
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(

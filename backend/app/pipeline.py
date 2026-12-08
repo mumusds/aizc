@@ -36,6 +36,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
@@ -711,6 +712,35 @@ def _written(input_text: str) -> list[str]:
                 if source[start - 1 : start] == "[" and (label := source.find("](", start, end)) != -1:
                     end = label
             found.append(source[start:end])
+    return found + [html.unescape(link) for link in found]  # an href in a tag left open: &amp; as a browser reads it
+
+
+class _Values(HTMLParser):
+    """The values of the HTML attributes in a text, their character references resolved, as a browser reads them."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.values: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.values += [value for _, value in attrs if value]
+
+
+URL_TRIM = "".join(map(chr, range(0x21)))  # what a browser trims from a URL's ends: C0 controls and the space
+URL_DROPS = re.compile("[\t\n\r]")  # and drops from anywhere in it
+
+
+def _attributed(input_text: str) -> list[str]:
+    """Every http(s) URL in an HTML attribute's value (an href, a src), read as a browser reads one: the value whole,
+    its character references resolved (an &quot; in it ends nothing: closing check 1), from each scheme with
+    something after it to the value's end, tabs and line breaks dropped, its ends trimmed."""
+    values = _Values()
+    values.feed(input_text)
+    values.close()
+    found = []
+    for value in values.values:
+        url = URL_DROPS.sub("", value).strip(URL_TRIM)
+        found += [url[scheme.start() :] for scheme in SCHEME.finditer(url) if scheme.end() < len(url)]
     return found
 
 
@@ -754,8 +784,8 @@ def _askable(input_text: str) -> bool:
         return False
     spans = [input_text[start:end] for start, end in links.link_spans(input_text)]
     # every URL as written too: a Markdown link's label, a redirect's target, is no link the save reads, yet goes to
-    # the model with the text
-    return not any(_credentialed(link) for link in [*spans, *_written(input_text)])
+    # the model with the text; and every one in an HTML attribute, as a browser reads its value
+    return not any(_credentialed(link) for link in [*spans, *_written(input_text), *_attributed(input_text)])
 
 
 def _credentialed(link: str) -> bool:
