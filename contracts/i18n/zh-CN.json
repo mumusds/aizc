@@ -92,7 +92,7 @@
   "receipt.title": "刚才的操作",
   "receipt.continue": "可以继续输入，不用等",
   "receipt.saved": "已存入",
-  "receipt.exists": "已存在，已合并备注",
+  "receipt.exists": "已存在，已合并备注与标签",
   "receipt.encrypted": "已加密",
   "receipt.encrypted.detail": "内容已在本机加密，服务器只保存密文。",
   "receipt.undo_encrypt": "撤销加密",

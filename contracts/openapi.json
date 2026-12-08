@@ -5556,7 +5556,7 @@
             "schema": {
               "type": "string",
               "minLength": 8,
-              "maxLength": 200
+              "maxLength": 128
             }
           }
         ],
@@ -6281,7 +6281,7 @@
             "schema": {
               "type": "string",
               "minLength": 8,
-              "maxLength": 200
+              "maxLength": 128
             }
           }
         ],
@@ -9043,7 +9043,7 @@
             "schema": {
               "type": "string",
               "minLength": 8,
-              "maxLength": 200
+              "maxLength": 128
             }
           }
         ],
@@ -13897,7 +13897,8 @@
         "properties": {
           "id": {
             "type": "string",
-            "pattern": "^b_[A-Za-z0-9_-]{1,80}$"
+            "pattern": "^b_[A-Za-z0-9_-]{1,80}$",
+            "maxLength": 82
           },
           "type": {
             "type": "string",
@@ -13951,7 +13952,8 @@
           },
           "content_hash": {
             "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
+            "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64
           }
         },
         "required": [
@@ -14562,6 +14564,7 @@
           "revision": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,18}$",
+            "maxLength": 19,
             "description": "设置的版本，十进制数字写成的字符串，每次保存都变；从没保存过的工作区为 \"1\"。修改时原样放进 setAISettings 的 If-Match（ADR-042）。它可能大于 2^53，写成 JSON 数字时浏览器读不准，所以是字符串。只读。"
           },
           "host_models": {
@@ -15165,6 +15168,7 @@
           "provider_version": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
             "description": "确认框展示时条目的 version；与条目当前的不同就返回 409，要求重新确认（ADR-036）。"
           }
         },
@@ -15306,6 +15310,7 @@
           "version": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
+            "maxLength": 64,
             "description": "条目的版本：模型身份、价格与密钥的指纹，不含密钥本身。探测请求回传它，条目变了就要重新确认（ADR-036）。只读。"
           },
           "retired": {

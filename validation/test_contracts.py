@@ -351,7 +351,7 @@ def test_task_graph():
         done.add(i)
     for i in TASKS:
         visit(i)
-    assert len(done) == 64 and 'T000' in TASKS and 'T099' in TASKS
+    assert len(done) == 65 and 'T000' in TASKS and 'T099' in TASKS
     for t in TASKS.values():
         assert t['status'] in TASK_STATUSES and t['steps'] and t['acceptance'], t['id']
         if t['status'] in {'in_progress', 'done'}:  # 只做依赖已全部完成的任务（ADR-014）
