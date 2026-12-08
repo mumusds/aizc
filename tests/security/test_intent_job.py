@@ -809,6 +809,7 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         # in the target unescaped once, within its own bounds: unescaped whole, %20 ends the autolink (re-check 5)
         ("看看 <https://e.org/a%20b?next=https%3A%2F%2Fe.org%2Fread%C2%A0%3Fsig%3Dabc>", False),
         ("看看 <https://e.org/a%20b?next=https%3A%2F%2Fe.org%2Fread%C2%A0%3Fpage%3D2>", True),
+        ("看看 <https://e.org/x%23\u00a0?sig=abc>", False),  # and as written: unescaped, the field is the fragment's
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
         ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text
