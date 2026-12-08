@@ -142,3 +142,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 入队用例加：含 U+0007 的 `<zz:…>` 与 `<https://e.org/a<U+00A0>?sig=abc>` 不排任务；对照 `<https://e.org/a<U+00A0>b>` 排任务。
 
 修复在 `4c577c5`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 527 passed；ruff、mypy 通过。变异测试 `run12.sh`（在 `4c577c5` 上）3 个，全部被杀：自动链接按 `\s` 排除、只排除空格、不查自动链接的目标。
+
+## 收口复核的复核 4
+
+只审复核 3 的修复（`ea8c246..ae580b7`）。`raw/codex-review-20261208T052119Z-rclosing.1QWvSX/review.json`，SHA-256 `eb01e00e245eac38a733cfc54fe4e0543b67ac24a13af99ff1e45e11404d89ec`。高 1、中 0、低 0（复核 3 是 1，没有减少；连续一次）：不通过，接着复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| CLOSE-01 | 高 | 自动链接内的嵌套网址仍会在 U+00A0 处截断，漏检签名 | 成立：只有自动链接的整段目标是一个候选，查询里嵌套的链接仍由 `links.HARD_STOP` 截在 U+00A0，`<https://e.org/r?next=https://e.org/read<U+00A0>?sig=abc>` 排了任务（先写了这条失败用例） | 自动链接的目标里，每个 http(s) 协议头都取一个候选到目标末尾；协议头在目标末尾的不算（与句子里的链接一样） |
+
+跟进意见：`_marked_up` 把 `&region;` 当成字符引用，与复核合同的文字“带分号的要在表里”不一致。代码按 HTML 的读法：命名引用取表里最长的前缀，`&region;` 读成 `&reg` 加 `ion;`（`®ion;`），所以算引用。改的是合同文字，代码不变。
+
+入队用例加：嵌套链接 U+00A0 之后带 `sig` 不排任务；对照带 `page` 排任务，`<https://e.org/r?u=https://>` 排任务。
+
+修复在 `1b3f62c`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_ingestions_api.py`、`test_generated_content_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 530 passed（`test_intent_job.py` 170 passed）；ruff、mypy 通过。变异测试 `run13.sh`（在 `1b3f62c` 上）3 个，全部被杀：只取最外层、协议头在末尾也取、不读自动链接。
