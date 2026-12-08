@@ -696,11 +696,13 @@ def _written(input_text: str) -> list[str]:
     """Every http(s) URL as written, one from each scheme with something after it, to the first character no link
     holds: a nested one too (a redirect's target in its query), in the text and in it unescaped once (%3A%2F%2F). A
     Markdown link's target ends where the save reads it to end (`links.target_end`: two links side by side are two,
-    R3-02); its label that is a URL ends where the label does ("]("). A Markdown autolink's target is one too, whole:
-    it may hold spaces a link written in a sentence ends at (U+00A0: re-check 3)."""
+    R3-02); its label that is a URL ends where the label does ("]("). In a Markdown autolink's target, one from each
+    scheme runs to the target's end: it may hold spaces that end a link in a sentence (U+00A0, re-checks 3, 4)."""
     found = []
     for source in (input_text, unquote(input_text)):
-        found += [target for auto in AUTOLINK.finditer(source) if SCHEME.match(target := auto.group()[1:-1])]
+        for auto in AUTOLINK.finditer(source):
+            target = auto.group()[1:-1]
+            found += [target[scheme.start() :] for scheme in SCHEME.finditer(target) if scheme.end() < len(target)]
         for scheme in SCHEME.finditer(source):
             start = scheme.start()
             if scheme.end() == len(source) or links.HARD_STOP.match(source, scheme.end()):

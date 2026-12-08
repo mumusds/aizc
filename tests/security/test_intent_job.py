@@ -803,6 +803,9 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         ("看看 <https://e.org/a\u00a0?sig=abc>", False),  # an autolink's target checked whole, past its U+00A0
         ("<https://e.org/x> 看看", True),  # their controls: a Markdown autolink is no tag
         ("看看 <https://e.org/a\u00a0b>", True),  # U+00A0 an autolink holds
+        ("看看 <https://e.org/r?next=https://e.org/read\u00a0?sig=abc>", False),  # a link nested in it too (re-check 4)
+        ("看看 <https://e.org/r?next=https://e.org/read\u00a0?page=2>", True),
+        ("看看 <https://e.org/r?u=https://>", True),  # a scheme alone is no URL
         ("[x](https://e.org/f?a=1&b=2) 看看", True),  # an ampersand that starts no reference
         ("a < b 时 https://e.org/x", True),
         ("C 代码 p=&buffer; https://e.org/x", True),  # a name HTML5 has not: text
