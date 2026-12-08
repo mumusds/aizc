@@ -1709,9 +1709,9 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
     - 决定：这七处与参考实现的关系，由 T045 开工前按改合同流程另写 ADR 定，与参考实现、`secret_detect.json` 与 `mode_detect.json` 的向量、四份实现（参考实现、后端、网页，以及原型 `design/command-core.js`：G0 的 `validation/test_design.py` 用同一份向量核对它）的改动放在同一个 PR 里审。本 ADR 不定做法。原型现在会丢掉长文里的私钥（`detectSecret` 认出私钥以后，余下的文字超过短输入上限就直接返回“没有”），T045 一并改。
     - 理由：本 ADR 的第 6–8 轮审核与收口复核，在这一条上报了 9 条高级、3 条中级意见（`reports/evidence/ADR-045/review.md`）。每写定一种做法（换码位、扩大字符类、改空白集合、“不比对照窄”），审核就找出一类新的漏拦输入。检测的语义要靠代码、向量与差分测试一起定，不适合在合同 ADR 里用文字一次写定。不写进向量，几份实现可以在这些输入上各判各的，以后改任何一份都没有合同兜底，所以这一条不能不定，只是换到 T045 去定。
     - 那份 ADR 至少要回答下面几件事，向量逐条覆盖。例子都已在 Python 3.14 与 Node 26 上用参考实现、后端与原型跑过（同一份记录），非 ASCII 的字符在向量里一律用转义写：
-      - 下限：参考实现、`68d4c89` 的产品检测（`backend/app/detect.py` 与网页的 command-core）、原型 `design/command-core.js`，任何一个已经拦下的输入（强弱、边输边搜、回车走加密），新实现不放行。例如口令里有 U+001F 的 `redis://` 连接串，只有原型拦。
+      - 下限：参考实现、`68d4c89` 的产品检测（`backend/app/detect.py` 与网页的 command-core）、原型 `design/command-core.js`，任何一个不让明文出去的输入，新实现也不让：边输边搜不发；回车以后不以明文发去搜索或存入（断言回车以后实际发出的请求，弱、强信号各一例）；存入接口（`createIngestion` 的 `input_text`、生成内容的标题与正文）对 `68d4c89` 回 `422 secret_in_plaintext` 的，照样回 422、不落库、不入队（这一项由检测结果的 `short` 与 `strength` 两项决定，`backend/app/api/ingestions.py`）。例如口令里有 U+001F 的 `redis://` 连接串，只有原型拦。
       - 前缀：新认出的密钥字段（例如 U+212A 写的 `service_token=`），从值的第一个字符起就不发边输边搜，与 ASCII 的拼写一样（`tests/unit/test_detect.py` 的 `test_a_key_field_with_a_prefix_stops_live_search_from_its_first_character`）。
-      - 显式命令：命令已经认出时，保留命令的回车动作与现有的发送防护，只对没有命令的输入自动识别（D06）。例如 `/s`、U+FEFF、`8.8.8.8`，产品认出 `/s`，参考实现把 U+FEFF 留在命令词里、回车走加密。
+      - 显式命令：各实现认定命令的边界不同（`/s`、U+FEFF、`8.8.8.8`：产品认出 `/s`、回车发出搜索，参考实现把 U+FEFF 留在命令词里、回车走加密）。怎么认由那份 ADR 定；不论认成什么，上面的下限照样成立。命令的认定与能不能发出明文分开验收。
       - 标签：不含任何一方认出的敏感片段；重复出现的值按什么边界清除（现有用例清除独立的 `xy`、留下 `xylophone`）；切分有歧义时是否让标签为空、由 `fallback_kind` 命名。
       - 已经查出的分歧：
         - 大小写：参考实现的 `re.I` 对 ASCII 写成的模式多认四个码位，U+0130、U+0131 当 i，U+017F 当 s，U+212A 当 k（在 Python 3.14 上逐个码位穷举过）；JavaScript 的 `iu` 只认后两个。`adm`、U+0131、`n: x` 连写，参考实现拦、产品不拦。
@@ -1719,6 +1719,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
         - 值里的字符：`root Abc123` 紧接 U+017F，产品认出强信号，参考实现不认；`token=Example12`、U+017F、`password: Demo1234` 连写，参考实现的标签留下口令。
         - 空白：只有 Python 当空白的是 U+001C–U+001F、U+0085，只有 JavaScript 当空白的是 U+FEFF。连接串的密码里有 U+FEFF，参考实现认出、产品不认；连接串与 `password: hunter22` 之间隔着 U+FEFF，参考实现的标签留下口令。
         - IP：参考实现只在写成 `\d` 的位置认非 ASCII 数字，全角的 `１０.０.０.１` 认出、`１９２.１６８.０.１` 认不出；产品只认 ASCII。中文输入法全角状态下打出的点是 `．`。
+        - 长度：短输入的字符上限，产品按码位数，原型按 UTF-16 码元数（`design/command-core.js` 的 `residual.trim().length`）。151 个补充平面字符加一个私钥块，后端判为短输入、强信号（存入回 422），原型判为不是短输入。
       - 冻结的对照里有解析异常（旧参考实现在 `https://[notes]/p 1.2.3.4` 上 `urlsplit` 抛出 `ValueError`），差分比较要保留另一方的有效判定。
     - 2026-12-08 补做了 T037 第 1 片停审以后那处修复的收口复核（`reports/evidence/ADR-045/review.md`），又报出三点，都要写进向量的正例：
       - 截断用的标点表漏了全角右方括号 `］`、中文右引号 `”` 与省略号 `……`，重复出现的密钥会留在标签里；
@@ -1747,7 +1748,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **迁移方式。** 不涉及数据。三个 M4 接口还没有实现，`Idempotency-Key` 收紧不影响已有调用方。
 
 **测试。**
-- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）。
+- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖除 T000 以外的全部任务、覆盖全部需求（依赖这一项是新加的断言）；每条需求引用的界面，在 `design/pages.json` 里也列着这条需求（新加的断言）；四个创建接口的 `Idempotency-Key` 上下限，上限等于库里存它的列宽 128（新加的断言）。
 - 接口模型：`tests/contract/test_auth_contract.py` 比对三个字段的长度上限。
 - 边输边搜的防护：`frontend/apps/web/src/home.test.tsx` 的“what live search may not send is never sent”对已存的 `live_search_guard` 为 true 与 false 各跑一遍。
 - OpenAPI 的改动：生成的 `contracts/openapi.json` 与 docs 档的合同校验。

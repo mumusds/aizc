@@ -120,8 +120,13 @@ def test_scopes_are_known_and_security_is_consistent():
 
 
 def test_auth_and_idempotency_contract():
-    for oid in ('createIngestion', 'createVaultItem', 'createReminder', 'createImport'):
-        assert any(p['in'] == 'header' and p['name'] == 'Idempotency-Key' and p['required'] for p in OPS[oid]['parameters']), oid
+    columns = {int(width) for width in re.findall(r'idempotency_key varchar\((\d+)\)', SQL)}
+    assert columns == {128}  # every table that keeps an Idempotency-Key
+    for oid, least in (('createIngestion', 1), ('createVaultItem', 8), ('createReminder', 8), ('createImport', 8)):
+        keys = [p for p in OPS[oid]['parameters'] if p['in'] == 'header' and p['name'] == 'Idempotency-Key']
+        assert len(keys) == 1 and keys[0]['required'], oid
+        # no longer than the column that keeps it (ADR-045): a client is never told it may send a key the server refuses
+        assert (keys[0]['schema']['minLength'], keys[0]['schema']['maxLength']) == (least, 128), oid
     assert {'409', '422', '202'} <= set(OPS['createIngestion']['responses'])
     assert OPS['searchKnowledge']['x-required-scopes'] == ['search:read']
     assert 'stars' not in S['ResourcePatch']['properties']
