@@ -54,7 +54,7 @@ from app.security.passwords import hash_password
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en", "retry", "tokens", "devices", "models", "model_saves",
+    "ingest", "ingest_en", "retry", "tokens", "devices", "models", "model_saves", "routing",
     "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
@@ -72,9 +72,9 @@ SEARCH_PREFERENCES = {
     "search_prompt": ("prompt", "search"),
     "search_memo": ("prompt", "memo"),
 }
-# Accounts with AI on and a remote fake entry: to test (tests/e2e/models.spec.ts), and to switch on and off while
-# saves get no answer (tests/e2e/model-saves.spec.ts).
-MODELED = ("models", "model_saves")
+# Accounts with AI on and a remote fake entry: to test (tests/e2e/models.spec.ts), to switch on and off while saves
+# get no answer (tests/e2e/model-saves.spec.ts), and to route (tests/e2e/routing.spec.ts).
+MODELED = ("models", "model_saves", "routing")
 # The remote fake entry: its name, its model, and its prices in US dollars per million tokens (a probe costs a few
 # millionths of a dollar).
 FAKE_REMOTE = ("替身云", "fake-m", '{"input": 1, "output": 1}')
