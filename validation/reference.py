@@ -70,18 +70,31 @@ GAP=''.join(c for c in sorted(SPACE) if len(f'a{c}a'.splitlines())==1)  # 其中
 
 SENTENCE_MARKS='，。；、！？（）【】「」《》“”‘’'  # 句中链接不含的标点（与服务端 links.SENTENCE_MARKS 相同）
 _LINK=re.compile(r'(?i:https?)://[^\s<>"\ufeff'+SENTENCE_MARKS+r']+|\bgit@[A-Za-z0-9.-]+:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+')
+_LINK_BODY=re.compile(r'[^\s<>"\ufeff'+SENTENCE_MARKS+r']*')
+# 主机里的句号“。”之后若干个标签、再接路径、查询、片段或端口时，它是标签之间的点（服务端 links.HOST_GOES_ON），否则结束链接
+_HOST_ON=re.compile(r'[^/?#:@\s<>"\ufeff'+SENTENCE_MARKS+r']+(?:。[^/?#:@\s<>"\ufeff'+SENTENCE_MARKS+r']+)*(?=[/?#]|:[0-9])')
 _OPENS={')':'(',']':'[','}':'{'}
 _QUOTES={'(':')',"'":"'",'[':']'}  # 与服务端 links.QUOTES 相同
 
 def _link_spans(text: str) -> list[tuple[int,int]]:
     """普通链接（scheme 不分大小写，到空白、<、>、"、中文标点为止；末尾的 .,;:!?' 与没有配对的右括号不算）与
-    git@host:path 地址。从上一条链接实际的结尾接着找。Markdown 链接等写法以服务端的 links.link_spans 为准，这里不覆盖。"""
+    git@host:path 地址；主机里的“。”后面还有标签、再接路径等时算进链接。从上一条链接实际的结尾接着找。
+    Markdown 链接等写法以服务端的 links.link_spans 为准，这里不覆盖。"""
     spans,at=[],0
     while (match:=_LINK.search(text,at)) is not None:
         s=match.group()
+        host=s.partition('://')[2]
+        if '://' in s and text[match.end():match.end()+1]=='。' and not any(c in host for c in '/?#') \
+                and ':' not in host.rpartition('@')[2] and (on:=_HOST_ON.match(text,match.end()+1)):
+            s=text[match.start():_LINK_BODY.match(text,on.end()).end()]
         before=text[match.start()-1] if match.start() else ''
-        if before in _QUOTES and _QUOTES[before] in s:  # 链接前的括号、引号由它自己之后的那一个闭合
-            s=s[:s.index(_QUOTES[before])]
+        if before in _QUOTES:  # 链接前的括号、引号由它之后第一个不是它自己打开的那一个闭合
+            depth,closing=0,_QUOTES[before]
+            for k,c in enumerate(s):
+                if c==before and closing!=before: depth+=1
+                elif c==closing:
+                    if depth==0: s=s[:k]; break
+                    depth-=1
         while not s.startswith('git@'):
             t=s.rstrip(".,;:!?'")
             if t and t[-1] in _OPENS and t.count(t[-1])>t.count(_OPENS[t[-1]]): t=t[:-1]
@@ -96,18 +109,26 @@ _URI_SAFE="!$&'()*+,;=:@/?-._~%"
 
 def _openable(link: str) -> str:
     """按服务端 links.openable 打开链接：git@host:path/repo(.git) 读作 https://host/path/repo；http(s) 链接的主机按
-    UTS #46 非过渡映射、不是 ASCII 的标签转 punycode（faß 是 xn--fa-hia，不是 fass），路径、查询、片段里 URI 不能直接
-    放的字符按 UTF-8 百分号编码（已有的转义保留，落单的 % 转义）。这里不处理用户信息与 IP 字面量（向量里没有）。"""
+    UTS #46 非过渡映射、不是 ASCII 的标签转 punycode（faß 是 xn--fa-hia，不是 fass；解码、映射后有分隔符的，如 %2F
+    解出的 /，整条原样不动），方括号里的 IPv6 字面量只转小写；路径、查询、片段里 URI 不能直接放的字符按 UTF-8 百分号
+    编码（已有的转义保留，落单的 % 转义）。这里不处理用户信息（向量里没有）。"""
     found=_SCP.fullmatch(link)
     if found: return f'https://{found.group(1).lower()}/{found.group(2)}'
     p=urlsplit(link)
     if not p.hostname or p.username is not None: return link
-    host,port=p.netloc.partition(':')[0],p.netloc.partition(':')[2]
-    try: mapped=idna.uts46_remap(unquote(host),std3_rules=False)
-    except idna.IDNAError: return link
-    labels=[l if l.isascii() else 'xn--'+l.encode('punycode').decode('ascii') for l in mapped.split('.')]
+    if p.netloc.startswith('['):  # IPv6 字面量：hostname 已转小写、去掉方括号
+        try: port=p.port
+        except ValueError: return link
+        netloc=f'[{p.hostname}]'+(f':{port}' if port is not None else '')
+    else:
+        host,port_text=p.netloc.partition(':')[0],p.netloc.partition(':')[2]
+        try: mapped=idna.uts46_remap(unquote(host),std3_rules=False)
+        except idna.IDNAError: return link
+        if any(c in ' #%/:<>?@[\\]^|\x7f' or c<' ' for c in mapped): return link  # 解出了分隔符：没有主机（links._host）
+        labels=[l if l.isascii() else 'xn--'+l.encode('punycode').decode('ascii') for l in mapped.split('.')]
+        netloc='.'.join(labels)+(':'+port_text if port_text else '')
     esc=lambda part: quote(re.sub(r'%(?![0-9A-Fa-f]{2})','%25',part),safe=_URI_SAFE)
-    return urlunsplit((p.scheme.lower(),'.'.join(labels)+(':'+port if port else ''),esc(p.path),esc(p.query),esc(p.fragment)))
+    return urlunsplit((p.scheme.lower(),netloc,esc(p.path),esc(p.query),esc(p.fragment)))
 
 # RFC 3986 的绝对 http(s) URI（服务端 links.absolute_uri 的这一部分）：主机是注册名或方括号里的 IPv6
 _UNRES=r"[A-Za-z0-9._~-]"; _PCT=r"%[0-9A-Fa-f]{2}"; _SUB=r"[!$&'()*+,;=]"
@@ -129,20 +150,22 @@ def _tag_spans(text: str, links: list[tuple[int,int]]) -> tuple[list[str],list[t
         body=text[i+1:j]
         if len(body)>80: continue  # 先看写下的长度，不为更长的一段做规范化
         key=unicodedata.normalize('NFKC',body).casefold().strip()
-        if not key or key.isdecimal(): continue  # 规范化以后只有数字（#123、#①）
+        if not key or key.isdigit(): continue  # 规范化以后只有数字（str.isdigit：#123、#①、#❶）
         if key not in keys:
             if len(keys)==20: continue
             keys.append(key); names.append(body)
         spans.append((i,j))
     return names,spans
 
+BREAKS=''.join(c for c in sorted(SPACE) if c not in GAP)  # 换行：str.splitlines 认的那些（\r、U+2028 等），CR LF 算一个
+
 def _after(text: str) -> str:
     text=text.lstrip(GAP)
-    return text[2:] if text.startswith('\r\n') else text[1:] if text.startswith('\n') else text
+    return text[2:] if text.startswith('\r\n') else text[1:] if text[:1] and text[0] in BREAKS else text
 
 def _before(text: str) -> str:
     text=text.rstrip(GAP)
-    return text[:-2] if text.endswith('\r\n') else text[:-1] if text.endswith('\n') else text
+    return text[:-2] if text.endswith('\r\n') else text[:-1] if text[-1:] and text[-1] in BREAKS else text
 
 def split_note(text: str, spans: list[tuple[int,int]]) -> str:
     """去掉链接与标签，其余照写下的样子；只有开头（结尾）的若干个连同其后（其前）的空白与一个换行一起去掉。"""

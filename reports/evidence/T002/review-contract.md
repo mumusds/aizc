@@ -51,3 +51,52 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 | T002-R3-05 | 中 | 任务的结果表示不了每次调用的校验结果 | 成立：先坏后好时两次运行都是成功 | ADR-044 第 3 条：每次调用的校验结果记在那次的 `ai_runs.result.output_valid`（`176ebdc`；实现归 `intent` 任务分片） |
 
 修复后：`tests/unit/test_intent.py tests/security/test_intent_tags_api.py tests/security/test_generated_content_api.py tests/unit/test_links.py` 256 passed；`validation/test_reference.py` 127 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 第 4 轮
+
+受审 `6a1e3d6`。`raw/codex-review-20261208T011307Z-r4.286tZX/review.json`，SHA-256 `8e0adfc4c07125d1d8a70385e6e55df1972b5ef3a6efe8d253bd9b5ca15130a8`。高 1、中 4、低 0（7 → 5 → 5）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R4-01 | 高 | 签名下载链接会通过模型外发的检查 | 成立：`detect_secret` 不把 `sig=` 当信号，`intent.urls` 保留签名查询 | ADR-044 第 3 条：带用户信息、或查询与片段里有签名字段或密钥类字段的链接，整次存入不排 `intent` 任务（`0c3df1c`；实现归 `intent` 任务分片） |
+| T002-R4-02 | 中 | 短输入的判定不限制原文长度 | 成立：短输入不算空行与两端空白，一万个换行仍是短输入 | ADR-044 第 3 条：原文照写下的样子也不超过 300 个字符（`0c3df1c`） |
+| T002-R4-03 | 中 | 参考实现把括号里链接的片段认成标签 | 成立，复现：`a(b)` 在第一个右括号截断 | 参考实现按服务端，链接前的括号由第一个不是链接自己打开的右括号闭合；加向量（`0c3df1c`） |
+| T002-R4-04 | 中 | 通过校验的建议标签可能存不下 | 成立：同键两个置信度只能存一条；含 U+0000 的名称数据库存不下 | ADR-044 第 3 条：名称有控制字符、代理码位或键为空的，整份输出不合格；同键只取第一个（`0c3df1c`） |
+| T002-R4-05 | 中 | 单独的回车会留在备注开头 | 成立，复现：`_after_link` 只认 LF 与 CR LF | 两份实现的“一个换行”改为 `str.splitlines` 认的任何一个（`links.BREAKS`），CR LF 算一个；加两条向量（`0c3df1c`） |
+
+跟进意见（`IngestionItem.tags` 的客户端类型）：回执界面分片里已有，`a1239e5` 改写了它的说明。
+
+修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py tests/integration/test_identity.py` 408 passed；`validation/test_reference.py` 130 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 第 5 轮
+
+受审 `be30292`。`raw/codex-review-20261208T012341Z-r5.O5raMx/review.json`，SHA-256 `f465587b03100e68ea4480348037dcb7bae9a7a1d1b66c6d8415006b84428902`。高 1、中 4、低 0（5 → 5 → 5）。高、中级意见连续三轮没有减少，按停审规则这是最后一轮：修复以后只对修复的差异做一次收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R5-01 | 高 | 凭据写在路径里的机器人回调地址仍会交给云端模型 | 成立：`hooks.slack.com/services/…` 没有用户信息、查询与片段，`detect_secret` 没有信号 | ADR-044 第 3 条：docs/33 的提醒通道列的那几家机器人回调地址（按主机与路径前缀）也算带凭据的链接，整次存入不排 `intent` 任务；别的路径带凭据的链接认不出，记为已知边界（`053c281`；实现归 `intent` 任务分片） |
+| T002-R5-02 | 中 | `#❶` 会从备注移成用户标签 | 成立，复现：❶ 经 NFKC 不变，`isdecimal()` 为假 | 两份实现改为 `str.isdigit()`；加向量（`053c281`） |
+| T002-R5-03 | 中 | 参考实现把主机里的“。”当成链接的结尾 | 成立，复现：`https://例子。测试/x` 只认出 `https://例子` | 参考实现按服务端的 `links.HOST_GOES_ON`：主机里的“。”后面还有标签、再接路径、查询、片段或端口时算进链接；加向量（`053c281`） |
+| T002-R5-04 | 中 | 参考实现把主机里转义的斜杠解成路径 | 成立，复现：`https://docs.example%2Farchive/item` 打开成 `https://docs.example/archive/item` | 参考实现按服务端 `links._host`：解码、映射后有分隔符的主机原样不动；加向量（`053c281`） |
+| T002-R5-05 | 中 | OpenAPI 认可没有资源却带标签的回执项 | 成立，复现：`status=queued`、`resource_id=null`、`tags=["已存"]` 通过校验 | `IngestionItem` 加 `if`/`then`（`resource_id` 为 null 时 `tags` 为 null），`contracts/examples.json` 加正例与反例，服务端的回应模型同样校验（`053c281`） |
+
+跟进意见：
+- R002 的需求追踪只关联 `createIngestion`、没有向量：已补上 `getIngestion` 与 `intent_split.json`（`053c281`），`docs/24` 重新生成。
+- T049 接入 `link_extract` 时要保留 `link_file.json` 的逐行备注，两种输入模式在文档里分开写：转给 T049，本 PR 不改。
+
+修复后：`tests/unit/test_intent.py tests/unit/test_links.py tests/contract tests/security/test_generated_content_api.py tests/security/test_intent_tags_api.py tests/security/test_ingestions_api.py` 491 passed；`validation/test_reference.py validation/test_contracts.py` 319 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
+
+## 收口复核
+
+只审第 5 轮之后的修复（`be30292..a6d8cb0`）。`raw/codex-review-20261208T013617Z-rclosing.fyeRAc/review.json`，SHA-256 `da44536b42bafe5633f5cbaa2fc07952e6a04ab33a580190bdda248c4631dbf0`。高 1、中 1、低 0，没有通过。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-C1-01 | 高 | 带 DNS 根点的回调主机会漏过凭据检查 | 成立：`links.openable` 保留 `hooks.slack.com.` 的末尾点 | ADR-044 第 3 条：回调地址的主机去掉末尾的点再比；有点、没点成对的用例归 `intent` 任务分片（`e98ae0b`） |
+| T002-C1-02 | 中 | 参考实现丢掉带中文路径的 IPv6 链接 | 成立，复现：`https://[2001:db8::1]/文档` 的 `resource_urls` 为空，是第 5 轮的分隔符检查把 `[2001` 当成主机 | 参考实现按服务端单独处理方括号里的 IPv6 字面量（转小写、端口照留、路径照样编码）；加向量（`e98ae0b`） |
+
+修复后：`validation/test_reference.py validation/test_contracts.py` 320 passed；`tests/unit/test_intent.py tests/unit/test_links.py` 219 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过。
+
+## 收口复核的复核
+
+只审上面的修复（`a6d8cb0..e98ae0b`）。`raw/codex-review-20261208T014254Z-rclosing.bH4Pqg/review.json`，SHA-256 `7c4ee7018df68a45d16b6ba2866ef92c200e8fd8450522304ef072a2cd497952`。高 0、中 0、低 0：**收口复核通过**，受审 `e98ae0b`。之后只有这份记录与合并 main 的提交。

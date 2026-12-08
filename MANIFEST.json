@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T01:12:07Z",
+  "created_at": "2026-12-08T01:45:18Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14697860,
+  "total_bytes": 14705702,
   "files": [
     {
       "path": ".gitignore",
@@ -74,8 +74,8 @@
     },
     {
       "path": "contracts/examples.json",
-      "bytes": 27440,
-      "sha256": "7115259fa4fca213608aa46fbd3f3f3f9ab4888e31b0005e07ad891efc2e381d"
+      "bytes": 28636,
+      "sha256": "41faa44f51f8dc3a15fbe84ecf2e646a04e704f414cd65f23ce92e2e7598eb73"
     },
     {
       "path": "contracts/i18n/en.json",
@@ -104,18 +104,18 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 496324,
-      "sha256": "401c6a58fffbedb8a6d172fbb7b54e187372f0623f7a473e99110b9c9ffca7c2"
+      "bytes": 496593,
+      "sha256": "f2a0ff52664f5155b524e9a6d95deff40fc3d2a2c34395d096e771398a581ecc"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 311722,
-      "sha256": "87299327a23bfab3af18a2a7790f4d31ced485628ad5478a77fdd6d6bed15ae0"
+      "bytes": 311873,
+      "sha256": "761b61f4fb4363d2c6fe34d8e73c64d568d9a3afdf57f2e8119bc5ccd0febabe"
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 53576,
-      "sha256": "eb7d8740ac77f2e4a6527b822220a7c5fab6250affce541c39fb0631f511d69c"
+      "bytes": 53647,
+      "sha256": "9c4e96524517a33153b19c0834517758f0aafb60710b387085d1a54a0a9b32eb"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -139,8 +139,8 @@
     },
     {
       "path": "contracts/vectors/intent_split.json",
-      "bytes": 11039,
-      "sha256": "5882facf54cf5ab273bd838dc2d41d171119d2586582837bbdcd3b4e5ca23a2d"
+      "bytes": 13332,
+      "sha256": "10425767db19f3f078a95cf8503256c4199ae786acd95ec6204d517a22696e07"
     },
     {
       "path": "contracts/vectors/link_file.json",
@@ -694,8 +694,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 6845,
-      "sha256": "6fd67d39bd89ac6d9d387389166b2d145b8f83f4348edbf403542dcf48130933"
+      "bytes": 6910,
+      "sha256": "5d0f5a4f77df657f05643e6b894db68d3fee7c3a7d1eacf0c05da1cd7d046382"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -735,7 +735,7 @@
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6548,
-      "sha256": "275bc53eb34f0293028a20e107b37147b163227644a2a3c671271d3bfbb0009b"
+      "sha256": "aee20d500ef3a3e14743cad75b0be4e039f3c625baaddb30ca6968405f73a4fe"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 283550,
-      "sha256": "01d2b189d1d1d946a2bf42af4d6b236c8be05a1363c3a26f17d18c6e5a960989"
+      "bytes": 285639,
+      "sha256": "42834ecc9a79ee5cd7de649a80540c62ba9dee6c20a23b681f129ffa43e225dd"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 30406,
-      "sha256": "1359ca27569a7c4a660b259ebce5fc67c119a8cfdce1ae5fa13a476eb62834a7"
+      "bytes": 30433,
+      "sha256": "587699aa8ea2c8959a07446c00a8322804eb300e13b3b18e5327dcb23cd01321"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 79765,
-      "sha256": "a1861c8d618566409d56e480105d6555677affa4982a01ceea74abc18075c559"
+      "bytes": 79762,
+      "sha256": "b2271b97ef6b4b5f53e72556af39cbb26d33fa2aa564fa4574d37883daedec28"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/reference.py",
-      "bytes": 15612,
-      "sha256": "c6cf2f7cbd554e213509bf2b8858053e0ef53fe72d04ceed07e11273e6cf9dc0"
+      "bytes": 17296,
+      "sha256": "ded239f3739a3335297f2bebab3b3924ea809c96c2527b0856f03c7227a0a16c"
     },
     {
       "path": "validation/reference_v2.py",

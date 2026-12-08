@@ -7762,6 +7762,14 @@ components:
       - title
       - tags
       additionalProperties: false
+      if:
+        properties:
+          resource_id:
+            type: 'null'
+      then:
+        properties:
+          tags:
+            type: 'null'
       allOf:
       - if:
           properties:
