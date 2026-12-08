@@ -36,7 +36,7 @@ export interface IngestionItem {
   resource_type: 'project' | 'article' | 'website' | 'document' | 'note' | 'image' | 'secret' | null;
   resource_subtype: 'memo' | 'snippet' | 'bookmark' | 'video' | null;
   title: string | null;
-  tags: string[] | null; // the user's tags: the save's before its resource is made, the resource's after (ADR-044)
+  tags: string[] | null; // its resource's user tags; null before it has one, and for a token (ADR-044)
 }
 
 /** The contract's IngestionStatus. */
