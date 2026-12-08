@@ -112,6 +112,7 @@ def test_changed_bytes_on_disk_are_never_read_as_the_artifact_and_a_put_repairs_
         path.write_bytes(changed)
         with session(account) as conn, pytest.raises(storage.Corrupt):
             storage.read(conn, config, account.workspace_id, stored.id)
+    path.write_bytes(b"immutable originaL")  # the same size: only the hash tells
     with session(account) as conn:  # changed bytes are replaced by the put of the same content
         assert storage.put(conn, config, account.workspace_id, data, "text/plain") == stored
     assert path.read_bytes() == data
@@ -251,14 +252,23 @@ def test_a_file_in_place_is_kept_only_if_it_is_the_workspace_s_own_0600_regular_
         storage.put(conn, config, other.workspace_id, data, "text/plain")
     assert stat.S_IMODE(mine.stat().st_mode) == 0o600 and mine.stat().st_ino != inode
     assert theirs.read_bytes() == mine.read_bytes() == data
+    mine.unlink()
+    umask = os.umask(0o377)  # a umask that would leave the new file 0400
+    try:
+        with session(other) as conn:
+            storage.put(conn, config, other.workspace_id, data, "text/plain")
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE(mine.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("data", [b"not a pipe", b""])  # empty: a FIFO's size, 0, matches it
 def test_a_fifo_at_a_key_is_neither_waited_on_nor_kept(
-    config: AppConfig, session: Session, make_account: Callable[..., Account]
+    data: bytes, config: AppConfig, session: Session, make_account: Callable[..., Account]
 ) -> None:
     account = make_account()
     with session(account) as conn:
-        stored = storage.put(conn, config, account.workspace_id, b"not a pipe", "text/plain")
+        stored = storage.put(conn, config, account.workspace_id, data, "text/plain")
     assert config.object_store_path is not None
     path = config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)
     path.unlink()
@@ -272,14 +282,14 @@ def test_a_fifo_at_a_key_is_neither_waited_on_nor_kept(
         except storage.Corrupt as error:
             outcome.append(error)
         with session(account) as conn:
-            outcome.append(storage.put(conn, config, account.workspace_id, b"not a pipe", "text/plain"))
+            outcome.append(storage.put(conn, config, account.workspace_id, data, "text/plain"))
 
     worker = threading.Thread(target=attempt, daemon=True)
     worker.start()
     worker.join(30)  # a blocking open of a FIFO without a writer would never return
     assert not worker.is_alive()
     assert len(outcome) == 2 and isinstance(outcome[0], storage.Corrupt) and outcome[1] == stored
-    assert stat.S_ISREG(path.lstat().st_mode) and path.read_bytes() == b"not a pipe"
+    assert stat.S_ISREG(path.lstat().st_mode) and path.read_bytes() == data
 
 
 def test_a_deleted_artifact_saved_again_is_available_and_a_quarantined_one_is_refused(
@@ -371,3 +381,21 @@ def test_a_first_put_flushes_the_file_and_every_directory_entry_that_leads_to_it
     with session(account) as conn:
         storage.put(conn, config, account.workspace_id, b"durable", "text/plain")
     assert {path.stat().st_ino for path in leading[1:]} <= set(flushed)
+
+
+def test_read_keeps_to_the_workspace_it_is_given_even_where_row_level_security_does_not_apply(
+    config: AppConfig, live_db: LiveDatabase, session: Session, make_account: Callable[..., Account]
+) -> None:
+    """A second layer: on a connection that bypasses row-level security (a superuser's), read still finds only the
+    named workspace's artifacts."""
+    one, other = make_account(), make_account()
+    with session(one) as conn:
+        theirs = storage.put(conn, config, one.workspace_id, b"one's", "text/plain")
+    unchecked = create_db_engine(live_db.admin_url, check_runtime_role=False, pool_size=1)
+    try:
+        with unchecked.begin() as conn:
+            with pytest.raises(storage.NotAvailable):
+                storage.read(conn, config, other.workspace_id, theirs.id)
+            assert storage.read(conn, config, one.workspace_id, theirs.id)[1] == b"one's"  # control
+    finally:
+        unchecked.dispose()
