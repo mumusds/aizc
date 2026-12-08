@@ -37,3 +37,17 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：改合同与存入管线）审�
 同轮另行补进 ADR-044 第 3 条：输入超过 4000 个字符不排 `intent` 任务；两次输出都不合格时任务以 `invalid_output` 失败；模型没有回应时重试。
 
 修复后：`tests/unit/test_intent.py tests/security/test_intent_tags_api.py tests/unit/test_links.py` 216 passed；`validation/test_reference.py -k intent` 41 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。去掉“先看长度”或改回按名称判断数字，各有用例失败（手工变异，3 个用例失败）。
+
+## 第 3 轮
+
+受审 `2b68327`。`raw/codex-review-20261208T010147Z-r3.MYLaGm/review.json`，SHA-256 `e477f46bdef110a1b932baacdfe0caba94516162b17a2c1ee2d1fb5b27fca973`。高 2、中 3、低 0（7 → 5）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R3-01 | 高 | 入队条件放过长文里的 PEM 私钥 | 成立：长文只拦“短且强”，带 PEM 块的长文照常存入；长文里别的密钥根本不查 | ADR-044 第 3 条：只有 docs/32 的短输入、`detect_secret` 找不到任何信号（强、弱）才排，取代 4000 个字符的上限（`176ebdc`） |
+| T002-R3-02 | 高 | 生成的内容随附的 `input_text` 里的标签没有存 | 成立：验收说输入里的 #标签全部保存，生成的内容的 `hints.tags` 已经存为用户标签 | 存入任务对它也拆标签（链接不拆项，备注仍是 `hints.note`），ADR 第 1 条写明；用例改为期望 `#随附`、`#清单` 存为用户标签（`176ebdc`） |
+| T002-R3-03 | 中 | 服务端会给出模型无法合法照抄的 `resource_urls` | 成立，复现：`\|https://example.org\|` 得到 `https://example.org\|/` | `intent.urls` 只列 `links.absolute_uri` 认可的；参考实现同样检查；加向量（`176ebdc`） |
+| T002-R3-04 | 中 | 参考实现把国际化网址规范化成另一个域名 | 成立，复现：`faß` 得到 `fass` | 参考实现按服务端打开链接（UTS #46 非过渡、UTF-8 百分号编码），`idna` 固定在 `validation/requirements.txt`；加向量（`176ebdc`） |
+| T002-R3-05 | 中 | 任务的结果表示不了每次调用的校验结果 | 成立：先坏后好时两次运行都是成功 | ADR-044 第 3 条：每次调用的校验结果记在那次的 `ai_runs.result.output_valid`（`176ebdc`；实现归 `intent` 任务分片） |
+
+修复后：`tests/unit/test_intent.py tests/security/test_intent_tags_api.py tests/security/test_generated_content_api.py tests/unit/test_links.py` 256 passed；`validation/test_reference.py` 127 passed；manifest、docs、reference 三档 PASS；`gen_docs.py --check` 通过；ruff、mypy 通过。
