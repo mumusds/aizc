@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T15:56:37Z",
+  "created_at": "2026-12-08T16:08:53Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14728142,
+  "total_bytes": 14730182,
   "files": [
     {
       "path": ".gitignore",
@@ -54,8 +54,8 @@
     },
     {
       "path": "contracts/content.schema.json",
-      "bytes": 6235,
-      "sha256": "a924658015b947a56c429ae84268a33d40855610caed41ace7b7c4d674ea86bd"
+      "bytes": 6289,
+      "sha256": "cd13b2dbdcaf119365b9b5ba1e133653dd654211490b524a2fa9e6e8458aac97"
     },
     {
       "path": "contracts/decisions.json",
@@ -104,18 +104,18 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 496738,
-      "sha256": "9eac767235ea518b0a9ee7941940cced5f2772ce43ed4afb4a83f3310bb3c941"
+      "bytes": 496892,
+      "sha256": "a6d556f4e8eedc33e7432e154b7fb2cf83e0246d06bdfd303c4fec1e3fbb3164"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 311993,
-      "sha256": "ba78f307fa86c7106bbb2ed15c723aaf3eec3a29ae3d78596f6dcdbe007f7efa"
+      "bytes": 312147,
+      "sha256": "d8f78c93831c9a8fd0092632f78b7f1f7fc91d2e4ea9178c747b91e9942f8ccd"
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 55512,
-      "sha256": "87fb8d5cb78226befb80cda4341588a7ae06f4588fc8e8f3b7a9abc3a978c636"
+      "bytes": 55592,
+      "sha256": "c84149a1d2df0a6d46ec7e96f3012a1afbc303ad5fbfc92d85ff3a1ff1a52d0d"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 27704,
-      "sha256": "c2313b35dc635bfe4c9094f55266e38e6bf84b3624ba9ca0f2f78094e4951a70"
+      "bytes": 27738,
+      "sha256": "4db345746a3ba0fa0533883c31a46844ad43af107e23f0db9cc5e73842f7388f"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -744,13 +744,13 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 298319,
-      "sha256": "cdd75a4abf3ea61ffa413ea881099fad2f0b65e265526b83b19c5e9edc21a662"
+      "bytes": 299679,
+      "sha256": "3ed80f3da0e0c434a2ddfcc0b1f3af0b2bb33b10cea5147fbec31bd92b7aa7d4"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
       "bytes": 2557,
-      "sha256": "471e90ed08d2b21f45c08e0917fe2b53c465339b1286b58f3aeb6e8d0aa6c23b"
+      "sha256": "ef61fc95b22ac3884c87a2c250837d7c6d6d420bf7bda73abcdef2875490a6bc"
     },
     {
       "path": "docs/28_VERIFICATION_REPORT.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 31761,
-      "sha256": "71c5001f27ff5cf4ffcf83da14dc2f823b501913086c773602fd65c2034f08d1"
+      "bytes": 31812,
+      "sha256": "8cfd4ec0b286ed818f253c669471891e183cb17d667145bbdeabef12a370ab4d"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -915,7 +915,7 @@
     {
       "path": "goal.md",
       "bytes": 11682,
-      "sha256": "5217eb788e4068e0a2fb15f7ebcd19cf152abad56ff09eadde4e21183b54bdfd"
+      "sha256": "704dfbd1b202c88b18119623b033bf8681e75b24b38a017ace172e1cf4e152c2"
     },
     {
       "path": "ops/.env.example",
@@ -1339,8 +1339,8 @@
     },
     {
       "path": "tasks/BACKLOG.json",
-      "bytes": 83759,
-      "sha256": "5373125d0cad5b6ac4653ffcb8f0e99c5c12f4ac110787aab2839d4060687089"
+      "bytes": 83825,
+      "sha256": "0368b4ba1b28c53294315e61e07d9ab395bbf21f5aa2518ea696df4cea1c86f6"
     },
     {
       "path": "tasks/IDEAS.md",
@@ -1349,8 +1349,8 @@
     },
     {
       "path": "tasks/TASKS.md",
-      "bytes": 32401,
-      "sha256": "be6b8e12677d36c535cd36fea6519c18aede4146354eb4be5d555d368c2f457a"
+      "bytes": 32488,
+      "sha256": "9bd7363142ca2ad3a68d05a5828fa28faac734e1710ec0c0f858a7b892037a23"
     },
     {
       "path": "validation/README.md",
@@ -1410,7 +1410,7 @@
     {
       "path": "validation/test_drift.py",
       "bytes": 8465,
-      "sha256": "26b0a94f19ece81ecdfe0cb1e18fec9c3e28528e9052d8963f58a153f43fe04e"
+      "sha256": "7c7e09300f5682144eb473113a7f9a556018b876beaaf142466d3cad4b510e02"
     },
     {
       "path": "validation/test_guardrails.py",

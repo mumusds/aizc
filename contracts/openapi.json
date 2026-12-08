@@ -17793,7 +17793,7 @@
           },
           "live_search_guard": {
             "type": "boolean",
-            "description": "输入疑似敏感内容时暂停边输边搜。不建议关闭。"
+            "description": "保留字段，不起作用。边输边搜的防护总是开着（docs/31 第 4 节），设为 false 不改变行为（ADR-045 第 5 条）。"
           },
           "ai_output_locale": {
             "type": [
@@ -17903,7 +17903,7 @@
           },
           "live_search_guard": {
             "type": "boolean",
-            "description": "输入疑似敏感内容时暂停边输边搜。不建议关闭。"
+            "description": "保留字段，不起作用。边输边搜的防护总是开着（docs/31 第 4 节），设为 false 不改变行为（ADR-045 第 5 条）。"
           },
           "ai_output_locale": {
             "type": [

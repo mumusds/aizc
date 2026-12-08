@@ -133,7 +133,7 @@ def test_journeys_are_defined_once_each():
 
 def test_goal_and_agent_rules_keep_their_anchors():
     goal, agents = read('goal.md'), read('AGENTS.md')
-    for anchor in ('R001–R062', 'J01–J26', 'G0–G9', 'contracts/decisions.json', 'tasks/IDEAS.md', '.ai/checkpoints.json', 'contracts/vectors/',
+    for anchor in ('R001–R063', 'J01–J26', 'G0–G9', 'contracts/decisions.json', 'tasks/IDEAS.md', '.ai/checkpoints.json', 'contracts/vectors/',
                    'design/tokens.css', '偏航自检', 'docs/26_ADR.md', 'scripts/gen_docs.py', 'BLOCKED'):
         assert anchor in goal, anchor
     for anchor in ('contracts/decisions.json', 'tasks/IDEAS.md', 'contracts/vectors/', 'design/', 'BLOCKED', '不换技术栈'):
