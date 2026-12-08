@@ -151,7 +151,7 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 
 | 编号 | 级别 | 问题 | 核实 | 处理 |
 |---|---|---|---|---|
-| R5-1 | 高 | 第 4 轮只补回全角数字，仍让四份实现放行其他文字的数字与 Unicode 大小写变体；参考实现现在拦 `١٠.٠.٠.١` 与 `toKen: x` | 成立（Python：`re.search(r'\d', '١')` 为真，`re.search('token', 'toKen', re.I)` 为真） | 第 12 条改为原则“参考实现已经拦的不放行”：产品向参考实现看齐，IP 的数字认 Unicode 十进制数字（JavaScript 用带 `u` 的 `\p{Nd}`），大小写按 Unicode 简单折叠（`re.I`、`iu`；`toKen`、`paſſword` 两边结果相同，已试）；全角点是放宽，参考实现加上。运行时 Unicode 版本不同的个别字符记为已知边界与代价。T045 第一步同改 |
+| R5-1 | 高 | 第 4 轮只补回全角数字，仍让四份实现放行其他文字的数字与 Unicode 大小写变体；参考实现现在拦 `١٠.٠.٠.١` 与 `toKen: x` | 成立（Python：`re.search(r'\d', '١')` 为真，`re.search('token', 'toKen', re.I)` 为真） | 第 12 条改为原则“参考实现已经拦的不放行”：产品向参考实现看齐，IP 的数字认 Unicode 十进制数字（JavaScript 用带 `u` 的 `\p{Nd}`），大小写按 Unicode 简单折叠（`re.I`、`iu`；`paſſword` 两边结果相同，已试。这里原写的 `toKen` 用的是普通的 K，不是开尔文符号，第 6 轮更正，大小写的做法也在第 6 轮重定）；全角点是放宽，参考实现加上。运行时 Unicode 版本不同的个别字符记为已知边界与代价。T045 第一步同改 |
 | R5-2 | 中 | 第 4 轮说普通使用者读不到 `getAISettings`，可浏览器会话本来就有 `settings:admin` | 成立（`backend/app/auth.py` 的 `session_scopes` 与 `TOKEN_SCOPES`；设置页 `Models.tsx` 就这样读） | 本机嵌入与云端模型由 T063 读 `getAISettings`；只有同步状态与整理中的数量要改合同定来源。R063 与 T063 的验收、T063 的步骤同改 |
 | R5-3 | 中 | T099 漏了扩展原型：`e02-overlay` 用 hero 命令栏，`e03-capture` 用回执行，都加载 `design/app.css` | 成立 | 第 4 条与 T099 的步骤加上这两页；写明回执行的数值只改回执的行，资料库等列表不变 |
 | R5-4 | 低 | 原型 760px 以下已经有 hero 命令栏的写法（`design/app.css` 第 441–442 行：10px、16px） | 成立 | 第 4 条改为原型改用 `--s-2`、`--fs-lg`，差别只有内边距 2px；第 4 轮的核实记录同改 |
@@ -160,4 +160,26 @@ db、prototype 两档与已建立的门禁（`run_gates.py --established`，含�
 
 - 受测提交：`209b134b35e608d24976e794b6b6ddb2eda32a71`，工作区干净；环境同上
 - 原始结果：`reports/runtime/adr045/verify-209b134/`（未入库），`run.txt` SHA-256 `3d861300aba03771563dcd3d9ac1aca90502a93a61d8fbf9efd2159f03447b82`
+- 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
+
+### 第 6 轮
+
+- 审核的提交：`origin/main...e3565c2`，重点 `f977675..e3565c2`
+- 结论：changes_requested；高 2、中 2、低 0
+- 原始结果：`reports/runtime/codex-review-20261208T170256Z-r6.2zmqDi/review.json`（未入库），SHA-256 `f66696d9950930179d0223639ad5dc37158160ebc5aa55e89457ad04d39ef73d`
+- 三个数：高中级 4，误报 0，修复带进来的 2（R6-1 出自第 5 轮写的大小写做法；R6-4 出自第 5 轮把 `getAISettings` 写进验收却没写进接口清单）
+- 各轮高、中级条数：8、8、4、4、3、4。第 6 轮多于第 5 轮，第 5 轮少于第 4 轮，还没有触发收敛检查。
+- 修复提交：`3ea992f`（合同与文档）、`777734b`（清单）
+
+| 编号 | 级别 | 问题 | 核实 | 处理 |
+|---|---|---|---|---|
+| R6-1 | 高 | 第 5 轮定的 Unicode 简单折叠在 JavaScript 里认不出 `admın: x`（U+0131），参考实现的预判会拦；第 5 轮记录里的 `toKen` 用的是普通 K | 成立。在 Python 3.14 上逐个码位穷举：对 ASCII 字母，`re.I` 多认的恰好是 U+0130、U+0131、U+017F、U+212A 四个，字符类 `[a-z]` 也一样；Node 的 `iu` 只认后两个（都已试） | 第 12 条改为四份实现匹配前把这四个字符换成 i、i、s、k（一换一、只用于判断），其余只按 ASCII。表是固定的，不依赖运行时 |
+| R6-2 | 高 | “空白取并集”用在连接串的值里反而更窄：密码里有 U+FEFF 时，参考实现的 `_CONN_RE`（Python 的 `\S`）认出整串，`backend/app/detect.py` 的 `_CONN_RE` 在它那里断开，放行 | 成立（两个 `_CONN_RE` 的写法对照） | 第 12 条：切分与修剪仍取并集；敏感值里的“非空白”只排除两种运行时都认的空白。原则写明七处约定都要逐条配正例确认不比参考实现窄，不再说“其余五处都拦得多” |
+| R6-3 | 中 | docs/07 把搜索游标的不签名推广到所有列表，ADR 也说以后的列表照办；保险箱与管理列表就失去了服务端签发的期限 | 成立 | 第 3 条只管搜索游标；docs/07 第 7 节恢复“分页游标需签名”，搜索游标写成例外；别的列表要照办，在实现它的任务里另写 ADR |
+| R6-4 | 中 | R063 的验收点名 `getAISettings`，接口清单没有它 | 成立 | R063 的 `operation_ids` 加上 `getAISettings`，重新生成追踪矩阵 |
+
+#### 第 6 轮修复的验证
+
+- 受测提交：`777734b7692c97993973e33122dd1f8a801514eb`，工作区干净；环境同上
+- 原始结果：`reports/runtime/adr045/verify-777734b/`（未入库），`run.txt` SHA-256 `c6c4c2dfc2546a98f1b3eca3a1b5eefb16ff2afad7554ad5716d92304b94b245`
 - 九项命令同第 3 轮，退出码都是 0：manifest 288 个文件，docs 552、reference 413、design 50 通过，`gen_docs.py --check` 与 `check_contract_adr.py` 通过，`tests/contract` 132、`test_idempotency.py` 22 通过，网页单元测试 764 通过
