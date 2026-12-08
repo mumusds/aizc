@@ -65,3 +65,9 @@ Codex（GPT-6.2-Astra，只读，effort high：只动界面与它的用例）审
 | T002-CLOSE-01（复核） | 中 | 状态读取的替身对错误的方法与带后缀的路径也回包 | 成立：收口复核的修复去掉了 `method === 'GET'`，编号按前缀匹配 | 恢复方法检查，路径必须是 `/ingestions/<编号>`，编号整个是测试里的某次存入；把轮询改成 POST、或在路径后加 `/cancel` 时，四个标签用例都失败（`89907d4`） |
 
 修复后：`npm test --workspace frontend/apps/web` 761 passed；`npm run check` 退出码 0。
+
+## 复核第 2 次
+
+对复核第 1 次的修复（`f0a742c` 之后）。`raw/codex-review-20261208T021918Z-rclosing.xX4jo4/review.json`，SHA-256 `03a8fa1513e6533677d3d5f1e258cd99c12f4eb4eec23d9b021a0a0671d348d5`。高 0、中 0、低 0，通过（2 → 1 → 0）。审核到此结束。
+
+跟进（不在本片改）：既有的测试替身用 `url.replace('/api/v1', '')` 去掉接口前缀，调用方漏写前缀时回执单元用例仍可能通过；可在公共请求路径的用例里覆盖。
