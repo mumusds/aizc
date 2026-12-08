@@ -1591,7 +1591,7 @@
   {
     "id": "R063",
     "title": "应用外壳与首页：导轨、示例、最近存入与跨标签页退出",
-    "priority": "P1",
+    "priority": "P0",
     "release": "V1",
     "milestone": "M2",
     "document": "docs/14_UI_UX.md",

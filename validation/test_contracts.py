@@ -324,7 +324,7 @@ def test_requirement_traceability(req):
 
 
 def test_requirements_cover_every_operation_and_ids_are_dense():
-    assert [r['id'] for r in REQS] == [f'R{i:03d}' for i in range(1, 63)]
+    assert [r['id'] for r in REQS] == [f'R{i:03d}' for i in range(1, 64)]
     used = {o for r in REQS for o in r['operation_ids']}
     assert used == set(OPS), sorted(set(OPS) - used)
 

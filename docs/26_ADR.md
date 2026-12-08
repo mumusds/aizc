@@ -1722,10 +1722,10 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **迁移方式。** 不涉及数据。三个 M4 接口还没有实现，`Idempotency-Key` 收紧不影响已有调用方。
 
 **测试。**
-- `validation/test_contracts.py` 的任务图：任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖全部任务、覆盖全部需求。
+- `validation/test_contracts.py`：需求号连续到 R063；任务图的任务数 64 → 65；T063 的验收与 R063 逐字相同；T099 依赖全部任务、覆盖全部需求。
 - OpenAPI 的改动：生成的 `contracts/openapi.json` 与 docs 档的合同校验。
 - 两份文案目录的键一致：现有的目录测试。
-- 四档验证与 `scripts/gen_docs.py --check`。
+- 四档验证与生成文档的一致性检查（`scripts/gen_docs.py`）。
 - 第 5、12 条的向量与实现由 T045 验收。
 - 第 4 条的外壳与跨标签页由 T063 验收。
 - 第 4 条的原型数值与基线由 T099 验收。
@@ -1733,6 +1733,6 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`contracts/openapi.yaml`、`contracts/openapi.json`（生成）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`contracts/requirements.json`（R063）。
 - 任务：`tasks/BACKLOG.json`（新增 T063；T099 的依赖与需求；T004、T040、T041、T042、T044、T045 的步骤）、`tasks/TASKS.md`（生成）。
-- 文档：`docs/07_API.md`、`docs/14_UI_UX.md`、`docs/23_ROADMAP_TASKS.md`（生成）、`docs/24_REQUIREMENTS_TRACEABILITY.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`README.md`、`START_HERE.md`。
-- 其他：`validation/test_contracts.py`、`MANIFEST.json`、`reports/evidence/ADR-045/review.md`。
+- 文档：`docs/01_PRD.md`（里程碑表与 P0 的条数）、`docs/07_API.md`、`docs/14_UI_UX.md`、`docs/23_ROADMAP_TASKS.md`（生成）、`docs/24_REQUIREMENTS_TRACEABILITY.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`README.md`、`START_HERE.md`。
+- 其他：`validation/test_contracts.py`（需求号 R001–R063、任务数 65）、`validation/test_drift.py`（文档里写到的需求与任务条数）、`MANIFEST.json`、`reports/evidence/ADR-045/review.md`。
 - 新增一个任务与一条需求，不新增接口、表、列、命令、类型、枚举值。

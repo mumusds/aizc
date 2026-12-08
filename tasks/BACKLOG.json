@@ -2069,7 +2069,7 @@
     "id": "T063",
     "title": "应用外壳与首页：导轨、示例、最近存入与跨标签页退出",
     "milestone": "M2",
-    "priority": "P1",
+    "priority": "P0",
     "depends_on": [
       "T039",
       "T061",
