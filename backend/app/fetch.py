@@ -11,7 +11,11 @@ its address check and its pinned connections.
   name cannot swap them. TLS checks the certificate against the name. A test site of fetch_test_allow is let through,
   its port included; that list is empty except in development and tests.
 - GET with a fixed User-Agent and Accept-Encoding: gzip; no cookies, no credentials, no proxy from the environment.
-  A redirect (301, 302, 303, 307, 308) is followed at most MAX_REDIRECTS times, each hop checked as the first was.
+  A redirect (301, 302, 303, 307, 308) is followed at most MAX_REDIRECTS times, each hop checked as the first was;
+  its framing is checked as a 2xx reply's, and its Location is resolved as RFC 3986 says (empty path segments kept,
+  the fragment carried over when the Location has none).
+- Every header and trailer line must be a field line (no folding, no stray CR), and the framing must be unambiguous
+  (RFC 9112 section 6); the media type does not matter.
 - Only a 2xx reply is taken. Its body is read up to MAX_BODY bytes as received, and again once gzip is undone; past
   either the fetch fails, so a cut body is never taken as whole. A body short of its Content-Length, headers cut off
   at end of file, and a gzip stream that does not end fail too. A body with neither Content-Length nor chunked
@@ -32,8 +36,8 @@ import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
-from urllib.parse import quote, urljoin, urlsplit
+from typing import Any, cast
+from urllib.parse import quote, urlsplit
 
 from app.ai import outbound
 from app.config import AppConfig
@@ -46,8 +50,18 @@ DEFAULT_PORT = {"http": 80, "https": 443}
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 USER_AGENT = "techvault-fetch/1"
 PATH_SAFE = "/%:@!$&'()*+,;=~"  # existing escapes are kept; anything else a URI does not hold is escaped as UTF-8
-# RFC 9112 section 7.1: hex digits (16 at most, so the number stays small), extensions, CRLF; nothing else
-CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]{1,16})[ \t]*(?:;[^\r\n]*)?\r\n")
+# RFC 9110 section 5: a field line is a token, a colon and a value of visible characters, spaces and tabs (obs-text
+# included); a line of folding, or one without a colon, is none. RFC 9112 section 2.2 lets a bare LF end a line.
+TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+FIELD_LINE = re.compile(TOKEN + rb":[\t\x20-\x7e\x80-\xff]*\r?\n")
+MAX_TRAILER_LINES = 100  # as many as http.client allows header lines
+# RFC 9112 section 7.1: hex digits (leading zeros allowed), extensions (; name, or ; name = token or quoted-string,
+# with optional whitespace around), CRLF; nothing else
+QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+EXTENSION = rb"[ \t]*;[ \t]*" + TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + TOKEN + rb"|" + QUOTED + rb"))?"
+CHUNK_SIZE = re.compile(rb"0*([0-9A-Fa-f]+)(?:" + EXTENSION + rb")*[ \t]*\r\n")
+# RFC 3986 appendix B: the five parts of a reference, each None when absent (not only when empty)
+REFERENCE = re.compile(r"^(?:([^:/?#]+):)?(?://([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$", re.S)
 MEDIA_TYPE = re.compile(r"[!#$%&'*+\-.^_`|~0-9a-z]+/[!#$%&'*+\-.^_`|~0-9a-z]+")  # token/token, lowercased
 
 
@@ -82,13 +96,64 @@ class _BodyTooLarge(Exception):
 
 
 class _BadFraming(http.client.HTTPException):
-    """A chunk's size line or its end is not what RFC 9112 section 7.1 allows."""
+    """A header or trailer line, a chunk's size line or its end is not what RFC 9110 and RFC 9112 allow."""
+
+
+class _Recorded:
+    """The reply's file, keeping the lines read while `on`: the final header block as it came, before the MIME
+    parser http.client hands it to reads it its own way (a line without a colon there ends the headers unseen, and a
+    multipart type makes it look for parts in a body it is not given)."""
+
+    def __init__(self, fp: Any) -> None:
+        self.fp = fp
+        self.lines: list[bytes] = []
+        self.on = True
+
+    def readline(self, *args: Any) -> bytes:
+        line: bytes = self.fp.readline(*args)
+        if self.on:
+            self.lines.append(line)
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.fp, name)
 
 
 class _PageResponse(outbound._BoundedResponse):
-    """The egress's bounded reply with chunked framing read strictly: http.client takes whatever int(size, 16) takes
-    (0x5, +5, 5_0) and tosses the two bytes after a chunk's data unread. A size line must be hex digits, then any
-    extensions, then CRLF; a chunk's data must be followed by CRLF; a size past MAX_BODY is too large."""
+    """The egress's bounded reply, read strictly where http.client is lenient: every line of the final header block
+    and of a chunked body's trailer must be a field line (RFC 9110 section 5); a chunk's size line must be hex
+    digits, then well-formed extensions, then CRLF (http.client takes whatever int(size, 16) takes: 0x5, +5, 5_0);
+    a chunk's data must be followed by CRLF (http.client tosses the two bytes unread); a size past MAX_BODY is too
+    large; a trailer has at most MAX_TRAILER_LINES lines."""
+
+    def begin(self) -> None:
+        self._recorded = _Recorded(self.fp)
+        self.fp = cast(Any, self._recorded)
+        super().begin()
+        self._recorded.on = False
+
+    def _read_status(self) -> tuple[str, int, str]:
+        status: tuple[str, int, str] = super()._read_status()  # interim replies skipped
+        self._recorded.lines.clear()  # what follows the final status line is the header block
+        return status
+
+    def well_formed(self) -> bool:
+        """Whether every line of the final header block is a field line. A block cut off at end of file (no blank
+        line) is cut_off()'s to report."""
+        *fields, last = self._recorded.lines or [b""]
+        return last in (b"\r\n", b"\n", b"") and all(FIELD_LINE.fullmatch(line) for line in fields)
+
+    def _read_and_discard_trailer(self) -> None:
+        for _ in range(MAX_TRAILER_LINES + 1):
+            line: bytes = self.fp.readline(http.client._MAXLINE + 1)  # type: ignore[attr-defined]
+            if not line:
+                raise http.client.IncompleteRead(b"")
+            if line in (b"\r\n", b"\n"):
+                return
+            if not FIELD_LINE.fullmatch(line):
+                break
+        self._close_conn()  # type: ignore[attr-defined]
+        raise _BadFraming("bad trailer")
 
     def _get_chunk_left(self) -> int | None:
         if self.chunk_left == 0:  # the end of a chunk's data
@@ -107,10 +172,11 @@ class _PageResponse(outbound._BoundedResponse):
         if size is None:
             self._close_conn()  # type: ignore[attr-defined]
             raise _BadFraming("bad chunk size line")
-        if int(size.group(1), 16) > MAX_BODY:
+        digits = size.group(1)  # leading zeros gone: the number of digits bounds the value before it is made
+        if len(digits) > 8 or int(digits, 16) > MAX_BODY:  # MAX_BODY has 7 hex digits
             self._close_conn()  # type: ignore[attr-defined]
             raise _BodyTooLarge
-        return int(size.group(1), 16)
+        return int(digits, 16)
 
 
 class _PageHTTPS(outbound._PinnedHTTPS):
@@ -158,7 +224,7 @@ class _Gunzip:
 
 
 def _unsafe(url: str) -> bool:
-    """ASCII control characters, which urlsplit and urljoin would silently drop (tabs, line breaks), and backslashes,
+    """ASCII control characters, which urlsplit would silently drop (tabs, line breaks), and backslashes,
     which a browser reads as slashes and urlsplit does not, so the two would read different hosts."""
     return any(ord(c) < 0x20 or ord(c) == 0x7F for c in url) or "\\" in url
 
@@ -282,6 +348,59 @@ def _body(response: http.client.HTTPResponse) -> bytes:
     return bytes(gunzip.out)
 
 
+def _without_dots(path: str) -> str:
+    """RFC 3986 section 5.2.4: remove_dot_segments, which keeps empty segments (urljoin drops them)."""
+    out: list[str] = []
+    while path:
+        if path.startswith("../"):
+            path = path[3:]
+        elif path.startswith("./"):
+            path = path[2:]
+        elif path.startswith("/./") or path == "/.":
+            path = "/" + path[3:]
+        elif path.startswith("/../") or path == "/..":
+            path = "/" + path[4:]
+            if out:
+                out.pop()
+        elif path in (".", ".."):
+            path = ""
+        else:
+            cut = path.find("/", 1)
+            segment, path = (path, "") if cut < 0 else (path[:cut], path[cut:])
+            out.append(segment)
+    return "".join(out)
+
+
+def _resolve(base: str, reference: str) -> str:
+    """RFC 3986 section 5.2.2, strictly, and a reference without a fragment inherits the base's (RFC 9110 section
+    10.2.2). urljoin would drop empty path segments (images//cover.png) and the fragment."""
+    b = cast(re.Match[str], REFERENCE.match(base))  # every string matches: each part may be absent
+    r = cast(re.Match[str], REFERENCE.match(reference))
+    scheme, authority, path, query, fragment = r.groups()
+    if scheme is None:
+        scheme = b.group(1)
+        if authority is None:
+            authority = b.group(2)
+            if path == "":
+                path = b.group(3)
+                query = b.group(4) if query is None else query
+            elif not path.startswith("/"):
+                base_path = b.group(3)
+                path = (
+                    "/" if b.group(2) is not None and base_path == "" else base_path[: base_path.rfind("/") + 1]
+                ) + path
+    path = _without_dots(path)
+    if fragment is None:
+        fragment = b.group(5)
+    return (
+        f"{scheme}:"
+        + ("" if authority is None else f"//{authority}")
+        + path
+        + ("" if query is None else f"?{query}")
+        + ("" if fragment is None else f"#{fragment}")
+    )
+
+
 def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     """Where a redirect points, made absolute. A Location sent as UTF-8 is read as UTF-8, as a browser does."""
     locations = response.headers.get_all("Location") or []
@@ -291,12 +410,9 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
         location = locations[0].strip(" \t").encode("latin-1").decode("utf-8")
     except UnicodeError:
         raise Failed("bad_redirect", response.status) from None
-    if _unsafe(location):  # checked before urljoin, which would drop tabs and line breaks
+    if _unsafe(location):  # checked before resolving, which urlsplit-based code would do without tabs and newlines
         raise Refused("bad_url")
-    try:
-        return urljoin(url, location)
-    except ValueError:  # an unbalanced bracket in the host, say
-        raise Refused("bad_url") from None
+    return _resolve(url, location)  # the next hop's _target refuses what is no address it reaches
 
 
 def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path | None) -> Page | str:
@@ -339,11 +455,12 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
             with conn.getresponse() as response:
                 if cast(outbound._BoundedResponse, response).cut_off():
                     raise Failed("incomplete_reply", response.status)
-                # a header line the parser could not read (no colon, say) ends the headers there: those after it,
-                # a Content-Length among them, would be lost unseen
-                if response.headers.defects or response.headers.get_payload():
+                # a line that is no field line (no colon, say) would end the headers for http.client's parser: those
+                # after it, a Content-Length among them, would be lost unseen
+                if not cast(_PageResponse, response).well_formed():
                     raise Failed("bad_framing", response.status)
                 if response.status in REDIRECTS:
+                    _framing(response)  # a redirect whose framing is ambiguous is not followed either
                     return _redirect(url, response)
                 if not 200 <= response.status < 300:
                     raise Failed("http_status", response.status)

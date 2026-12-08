@@ -233,6 +233,59 @@ def test_a_location_is_checked_before_it_is_joined(
     assert fetch.fetch(allow(offline_config, site), site.url()).body == b"would be reached"
 
 
+@pytest.mark.parametrize(
+    "framing",
+    [
+        (("Content-Length", "0"), ("Content-Length", "5")),
+        (("Transfer-Encoding", "chunked"), ("Content-Length", "5")),
+        (("Transfer-Encoding", "gzip, chunked"),),
+    ],
+)
+def test_a_redirect_whose_framing_is_ambiguous_is_not_followed(
+    framing: tuple[tuple[str, str], ...], offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    site = sites()
+    site.routes["/"] = reply(302, b"", ("Location", "/next"), *framing, length=False)
+    site.routes["/next"] = reply(200, b"next")
+    with pytest.raises(Failed, match=r"^bad_framing$"):
+        fetch.fetch(allow(offline_config, site), site.url())
+    assert [path for _, path, _ in site.requests] == ["/"]
+
+
+def test_a_redirect_resolves_as_rfc_3986_says_and_keeps_the_fragment(
+    offline_config: AppConfig, sites: Callable[..., Site]
+) -> None:
+    """urljoin would ask for /a/images/cover.png and drop #install."""
+    site = sites()
+    site.routes["/a/b"] = reply(302, b"", ("Location", "images//cover.png"))
+    site.routes["/a/images//cover.png"] = reply(200, b"cover")
+    page = fetch.fetch(allow(offline_config, site), site.url("/a/b#install"))
+    assert (page.body, page.url) == (b"cover", site.url("/a/images//cover.png#install"))
+    site.routes["/a/b"] = reply(302, b"", ("Location", "/a/images//cover.png#other"))  # its own fragment wins
+    assert fetch.fetch(allow(offline_config, site), site.url("/a/b#install")).url.endswith("#other")
+
+
+BASE = "http://a/b/c/d;p?q"
+RFC_3986_EXAMPLES = [  # section 5.4.1 and 5.4.2, each resolved against BASE
+    ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"),
+    ("//g", "http://g"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"), ("#s", "http://a/b/c/d;p?q#s"),
+    ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"), (";x", "http://a/b/c/;x"), ("g;x", "http://a/b/c/g;x"),
+    ("g;x?y#s", "http://a/b/c/g;x?y#s"), ("", "http://a/b/c/d;p?q"), (".", "http://a/b/c/"), ("./", "http://a/b/c/"),
+    ("..", "http://a/b/"), ("../", "http://a/b/"), ("../g", "http://a/b/g"), ("../..", "http://a/"),
+    ("../../", "http://a/"), ("../../g", "http://a/g"), ("../../../g", "http://a/g"), ("../../../../g", "http://a/g"),
+    ("/./g", "http://a/g"), ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"),
+    ("g..", "http://a/b/c/g.."), ("..g", "http://a/b/c/..g"), ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"),
+    ("g/./h", "http://a/b/c/g/h"), ("g/../h", "http://a/b/c/h"), ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+    ("g;x=1/../y", "http://a/b/c/y"), ("g?y/./x", "http://a/b/c/g?y/./x"), ("g?y/../x", "http://a/b/c/g?y/../x"),
+    ("g#s/./x", "http://a/b/c/g#s/./x"), ("g#s/../x", "http://a/b/c/g#s/../x"), ("http:g", "http:g"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("reference", "target"), RFC_3986_EXAMPLES)
+def test_references_resolve_as_in_rfc_3986(reference: str, target: str) -> None:
+    assert fetch._resolve(BASE, reference) == target
+
+
 def test_a_location_sent_as_utf8_is_read_as_utf8(offline_config: AppConfig, sites: Callable[..., Site]) -> None:
     site = sites()
     site.routes["/"] = reply(302, b"", ("Location", "/页".encode().decode("latin-1")))
@@ -393,6 +446,21 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
             "bad_framing",
         ),
         (b"HTTP/1.1 200 X\r\nBroken line\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # hides the length
+        (b"HTTP/1.1 200 X\r\nX: 1\r\n\r\r\nContent-Length: 100\r\n\r\nshort", "bad_framing"),  # a lone CR does too
+        (b"HTTP/1.1 200 X\r\nX: 1\r\n folded\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # obs-fold
+        (reply(200, b"5;\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
+        (reply(200, b'5;a="open\r\nhello\r\n0\r\n\r\n', ("Transfer-Encoding", "chunked"), length=False), "bad_framing"),
+        (
+            reply(200, b"2\r\nok\r\n0\r\nBroken trailer\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False),
+            "bad_framing",
+        ),
+        (
+            reply(
+                200, b"2\r\nok\r\n0\r\n" + b"X: 1\r\n" * 101 + b"\r\n", ("Transfer-Encoding", "chunked"), length=False
+            ),
+            "bad_framing",
+        ),
+        (reply(200, b"2\r\nok\r\n0\r\nX: 1\r\n", ("Transfer-Encoding", "chunked"), length=False), "incomplete_reply"),
         (reply(200, b"", ("Content-Length", "9" * 5000), length=False), "too_large"),  # past int()'s 4300 digits
     ],
 )
@@ -427,12 +495,30 @@ def test_agreeing_lengths_and_an_empty_gzip_member_are_taken(
     site.routes["/zeros"] = reply(
         200, b"ok", ("Content-Length", "0" * 5000 + "2"), ("Content-Length", "02"), length=False
     )
+    site.routes["/quoted"] = reply(
+        200, b'5 ; a = "x \\" y" ; b\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n', ("Transfer-Encoding", "chunked"), length=False
+    )
+    site.routes["/zeros-chunk"] = reply(
+        200, b"0" * 16 + b"1\r\nx\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False
+    )
+    parts = b"--b\r\nContent-Type: text/html\r\n\r\n<p>1</p>\r\n--b--\r\n"
+    site.routes["/multipart"] = reply(200, parts, ("Content-Type", 'multipart/related; boundary="b"'))
+    site.routes["/message"] = reply(200, b"Subject: s\r\n\r\nbody", ("Content-Type", "message/rfc822"))
     site.routes["/ext"] = reply(
         200, b"5;name=value\r\nhello\r\n0\r\n\r\n", ("Transfer-Encoding", "chunked"), length=False
     )
     config = allow(offline_config, site)
-    paths = ("/twice", "/list", "/empty", "/none", "/zeros", "/ext")
-    assert [fetch.fetch(config, site.url(path)).body for path in paths] == [b"ok", b"ok", b"", b"", b"ok", b"hello"]
+
+    def taken(path: str) -> bytes | str:
+        try:
+            return fetch.fetch(config, site.url(path)).body
+        except Failed as failure:
+            return failure.reason
+
+    assert {path: taken(path) for path in site.routes} == {
+        "/twice": b"ok", "/list": b"ok", "/empty": b"", "/none": b"", "/zeros": b"ok", "/quoted": b"hello",
+        "/zeros-chunk": b"x", "/multipart": parts, "/message": b"Subject: s\r\n\r\nbody", "/ext": b"hello",
+    }  # fmt: skip
 
 
 @pytest.mark.parametrize(
