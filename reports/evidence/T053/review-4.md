@@ -48,3 +48,4 @@ Codex（GPT-6.2-Astra，只读，effort high：只改测试与证据，不改产
 |---|---|---|---|
 | 收口复核 | `552a7c0..2fb3d1e` | `raw/codex-review-20261207T231937Z-rclosing.PRaTjQ.json`（SHA-256 `278ae28b435a99a459bcabe2618ff452a47cbded30d265007064c6a315dcda63`）：2 中 | C-01：把门禁结果回填进 README 会改变验证过的提交；C-02：引用的端到端日志没有 SHA-256。`cfada86`：门禁结果写在 PR 描述里、合并绑定那个提交，README 不回填；补上那次运行的命令、退出码与日志的 SHA-256 |
 | 复核 1 | `2fb3d1e..cfada86` | `raw/codex-review-20261207T232130Z-rclosing.izXQYt.json`（SHA-256 `8970ea5cb0c1c7145ef12878dc9f2e18d81db7d4f4eebd330dfadfb5d872813b`）：通过 | 跟进意见：在包含四片与收尾记录的最终候选提交上跑全套门禁，结果写进 PR 描述，用 `--match-head-commit` 绑定，按此执行 |
+| 复核 2 | `cfada86..d213570`，只看非合并提交 `bd482bd`（本记录）与 `d213570`（任务表 T053 改为 done、T002 改为 in_progress，state.json 同步） | `raw/codex-review-20261208T000255Z-rclosing.guebuX.json`（SHA-256 `1db9e6779c3f36dce53c6220e51f0d057c74fce74f6c146474ce5fe6c62c7cc1`）：通过 | 跟进意见同上，按此执行 |
