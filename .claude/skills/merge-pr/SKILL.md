@@ -25,7 +25,7 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 
 2. **Codex 审核通过。** 按 `codex-review` 技能做完审核：这个 PR 的审核记录（`codex-review` 第 3 步说的路径）写着第几轮通过、收口复核通过或第几次再复核通过，低级问题已统一修改。审核之后又改了代码（第 1 步的合并除外），要再审：上限 8 轮内算下一轮，到上限或按收敛检查停审后做收口复核。收口复核没有通过，按 `codex-review` 第 6 条对修复差异再复核；按那里的办法最后仍不通过，就不合并，按上表记 BLOCKED。
    完成标志：审核记录里最后一次审核（某一轮、收口复核或再复核）受审的提交号是当前 `HEAD`，或者两者之间只有三种提交：合并主分支、统一修改低级问题、只改审核记录本身（`git diff --no-renames --name-only <受审提交> HEAD` 除合并带来的文件外只有这份审核记录与低级问题涉及的文件）（PR #7 审核 R2-10）。
-   合并主分支要核对冲突：对受审提交之后的每个合并提交 `M` 跑 `git merge-tree --write-tree --name-only --no-messages M^1 M^2`。退出码 0 是没有冲突；退出码 1 时，第一行之后列的是冲突的文件，只有 `MANIFEST.json` 与 `scripts/gen_docs.py` 生成的文件、并已重新生成的，也算合并主分支。别的文件有冲突，解冲突的改动（`git show --remerge-diff M`）没有审过，要再审：8 轮内算下一轮，已经停审的按 `codex-review` 第 6 条再复核一次。
+   合并主分支要核对合并时手改了什么：对受审提交之后的每个合并提交 `M`，先算自动合并的结果 `T=$(git merge-tree --write-tree --no-messages M^1 M^2 | head -1)`（有冲突时，冲突的文件里带着冲突标记），再看 `git diff --no-renames --name-only "$T" M`，列出的就是合并时手改的文件（解冲突与额外的改动都在内）。列表为空，算合并主分支；只有 `MANIFEST.json` 与整篇生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md`，并且第 3 步的 manifest 档与 `scripts/gen_docs.py --check` 通过，也算。列出别的文件（包括只有生成块的文档：块外是手写的），手改的部分（`git show --remerge-diff M`）没有审过，要再审：8 轮内算下一轮，已经停审的按 `codex-review` 第 6 条再复核一次。
    审核是按 `codex-review` 第 6 条写下的 ADR 通过的，这条 ADR 要已在 `origin/main` 上。
 
 3. **在最新提交上验证。** 记下 `SHA=$(git rev-parse HEAD)`，`git status --porcelain` 为空。在仓库根目录、带 `TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres`（容器 `tv-pg17`）运行：
