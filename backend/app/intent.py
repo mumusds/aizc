@@ -11,7 +11,8 @@ deterministically, no model asked: its links (`links.link_spans`), its #tags, an
 - The note is the text without its links and tags, the rest as written (`links.without`).
 - Its URLs (`urls`, the intent's resource_urls, ADR-044 point 3): each link as the save opens it (`links.openable`:
   git@host:path/repo as https://host/path/repo), normalised (`links.canonical_url`), each once; one that is no http(s)
-  URL then (one with credentials, say) is left out.
+  URL then (one with credentials, say), or no absolute URI (`links.absolute_uri`: a host with a "|", say), is left
+  out.
 
 validation/reference.py's parse_intent states the same rule; both pass every case of intent_split.json.
 """
@@ -79,7 +80,9 @@ def urls(text: str) -> tuple[str, ...]:
     found: dict[str, None] = {}
     for start, end in links.link_spans(text):
         try:
-            found.setdefault(links.canonical_url(links.openable(text[start:end])))
+            url = links.canonical_url(links.openable(text[start:end]))
         except ValueError:  # no http(s) URL
             continue
+        if links.absolute_uri(url):
+            found.setdefault(url)
     return tuple(found)

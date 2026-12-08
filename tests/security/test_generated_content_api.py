@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text as sql
 from test_ingestions_api import PATH, SEARCH, Saver
 
-from app import idempotency, intent, pipeline, worker
+from app import idempotency, pipeline, worker
 from app.api import ingestions
 from app.api.ingestions import READ_STATUS
 from app.db import create_db_engine, set_context
@@ -217,7 +217,7 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     body = article(
         first,
         second,
-        input_text="整理自两篇收藏 https://a.example/x 与 https://github.com/acme/tool #不算",
+        input_text="整理自两篇收藏 https://a.example/x 与 https://github.com/acme/tool #随附",
         source_url="https://example.org/notes",
         hints={"type_hint": "article", "note": "给自己的备注", "tags": ["记忆"]},
         options={"read_later": True},
@@ -250,13 +250,15 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     assert out["versions"] == 0  # its body version is T007's and T033's, from the original kept below
     assert payload(saver, receipt["ingestion_id"]) == body["generated_content"]  # the Markdown as it came
     tags = saver.rows(
-        "SELECT t.name FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id WHERE rt.resource_id = %s", out["resource"]
+        """SELECT t.name, rt.assignment_source FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.resource_id = %s ORDER BY t.normalized_name COLLATE "C" """,
+        out["resource"],
     )
-    assert tags == [("记忆",)]
+    assert tags == [("记忆", "user"), ("随附", "user")]  # its text's #tags too, the user's as its request's (ADR-044)
     (after,) = saver.status(receipt["ingestion_id"])["items"]
     assert (after["status"], after["resource_id"], after["resource_type"], after["title"], after["tags"]) == (
-        "succeeded", out["resource"], "article", TITLE, ["记忆"]
-    )  # fmt: skip  # its request's tags only: no #tag of its text (ADR-044)
+        "succeeded", out["resource"], "article", TITLE, ["记忆", "随附"]
+    )  # fmt: skip
     found = saver.page.post(SEARCH, json={"query": "整理自两篇收藏", "mode": "keyword"}, headers=writes(saver.csrf))
     assert [hit["resource_id"] for hit in found.json()["results"]] == [out["resource"]]  # by its raw input (T037)
 
@@ -276,13 +278,13 @@ def test_omitted_options_and_their_defaults_written_out_are_one_body_for_a_key(s
     assert saver.counts() == (1, 1, 1)
 
 
-def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
-    saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None], monkeypatch: pytest.MonkeyPatch
+def test_the_status_reads_no_text_of_generated_content_and_the_worker_only_its_tags(
+    saver: Saver, live_db: LiveDatabase, run_jobs: Callable[[], None]
 ) -> None:
     """Its title is its own and its note hints.note: the status read takes no input text (it may be 2 MiB, read on
-    every poll), and no part of the payload once the article is made; the worker reads no link of it (a source list
-    may have more than any batch)."""
-    text = "\n".join(f"来源 https://e.org/{i}" for i in range(250))
+    every poll), and no part of the payload once the article is made; the worker makes no item of its links (a source
+    list may have more than any batch) and none of its text the note, its #tags only (ADR-044)."""
+    text = "\n".join(f"来源 https://e.org/{i}" for i in range(250)) + "\n#清单"
     receipt = accepted(saver, saver.post(article(input_text=text, hints={"note": "备注"})))
     engine = create_db_engine(live_db.app_url, pool_size=1)
 
@@ -294,27 +296,18 @@ def test_neither_the_status_nor_the_worker_reads_the_text_of_generated_content(
                 {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": True},
             ).one()
 
-    read: list[str] = []
-    real = intent.split
-
-    def split(value: str) -> intent.Split:  # the worker drains every workspace's jobs: only this text is looked for
-        if value == text:
-            read.append(value)
-        return real(value)
-
     try:
         before = status_row()
         assert before.input_text is None and before.asked["generated_content"] == {"title": TITLE}
-        monkeypatch.setattr(intent, "split", split)
         run_jobs()
         after = status_row()
         assert (after.input_text, after.asked) == (None, None)
     finally:
         engine.dispose()
     out = made(saver, receipt["ingestion_id"])
-    assert read == [] and out["note"] == "备注" and out["sources"][0][0] == text
-    (item,) = saver.status(receipt["ingestion_id"])["items"]
-    assert (item["resource_type"], item["title"]) == ("article", TITLE)  # the resource's own, read without it
+    assert out["note"] == "备注" and out["sources"][0][0] == text
+    (item,) = saver.status(receipt["ingestion_id"])["items"]  # one item: an article
+    assert (item["resource_type"], item["title"], item["tags"]) == ("article", TITLE, ["清单"])
 
 
 def test_a_status_read_once_the_article_is_made_reads_no_part_of_its_payload(

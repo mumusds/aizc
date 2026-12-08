@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T01:00:10Z",
+  "created_at": "2026-12-08T01:12:07Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14694714,
+  "total_bytes": 14697860,
   "files": [
     {
       "path": ".gitignore",
@@ -139,8 +139,8 @@
     },
     {
       "path": "contracts/vectors/intent_split.json",
-      "bytes": 10398,
-      "sha256": "581b183a454518c99cbc18bf84cfc3d78070d12af5f1e347469a3f2eff3514c1"
+      "bytes": 11039,
+      "sha256": "5882facf54cf5ab273bd838dc2d41d171119d2586582837bbdcd3b4e5ca23a2d"
     },
     {
       "path": "contracts/vectors/link_file.json",
@@ -694,8 +694,8 @@
     },
     {
       "path": "docs/16_BACKEND_JOBS.md",
-      "bytes": 6789,
-      "sha256": "33aaf7c05f40a7edf524bdfdb5d5a4c7e94728a442be344d77bcfa25cc7ef41d"
+      "bytes": 6845,
+      "sha256": "6fd67d39bd89ac6d9d387389166b2d145b8f83f4348edbf403542dcf48130933"
     },
     {
       "path": "docs/17_SECURITY_PRIVACY.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 282627,
-      "sha256": "39613247b0f67e1fed7bb83eaeff75cc77422663f9260f8d7a7b0bc95406fc09"
+      "bytes": 283550,
+      "sha256": "01d2b189d1d1d946a2bf42af4d6b236c8be05a1363c3a26f17d18c6e5a960989"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 30302,
-      "sha256": "128269681376bf61d1f90539f498c36a93db1cb391a7cf0cfbb5e34df37661b9"
+      "bytes": 30406,
+      "sha256": "1359ca27569a7c4a660b259ebce5fc67c119a8cfdce1ae5fa13a476eb62834a7"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1369,8 +1369,8 @@
     },
     {
       "path": "validation/reference.py",
-      "bytes": 14201,
-      "sha256": "ef73123111c58df452fa3a216955898ffcad138314fe9fd62e47c084990909fe"
+      "bytes": 15612,
+      "sha256": "c6cf2f7cbd554e213509bf2b8858053e0ef53fe72d04ceed07e11273e6cf9dc0"
     },
     {
       "path": "validation/reference_v2.py",
@@ -1379,8 +1379,8 @@
     },
     {
       "path": "validation/requirements.txt",
-      "bytes": 262,
-      "sha256": "bab686ef1c21ac046337b1c1771c377c82584ae398675e4aee54fee787621475"
+      "bytes": 273,
+      "sha256": "9f8b9537897a335947095ce8d9e3b183cd4871d28c0f138aef5ae5cf31c824cb"
     },
     {
       "path": "validation/test_approvals.py",
