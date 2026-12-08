@@ -158,7 +158,9 @@ def test_two_saves_of_one_resource_are_each_read_for_their_own_request(
     saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
 ) -> None:
     """R4-02: the same link saved twice, the second merged into the resource the first made: a request about each save
-    is made of that save's text and hints, not the other's."""
+    is made of that save's text and hints, not the other's; another save of the workspace, of another resource, is
+    neither's."""
+    made(saver, engine, "https://e.org/another 别的")
     first, ids = made(saver, engine, "https://e.org/twice 第一次", hints={"type_hint": "article"})
     second, again = made(saver, engine, "https://e.org/twice 第二次", hints={"type_hint": "website"})
     assert again == ids  # merged
