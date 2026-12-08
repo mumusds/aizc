@@ -35,7 +35,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from uuid import UUID
 
 from sqlalchemy import text
@@ -43,7 +43,7 @@ from sqlalchemy.exc import DataError, IntegrityError
 
 from app import intent, jobs, links, worker
 from app.ai import policy
-from app.detect import detect_secret
+from app.detect import LIMITS, detect_secret, names_a_key
 
 INGEST = "ingest"
 ITEM_FAILED = "ITEM_FAILED"  # an item the first job could not make (its error code)
@@ -624,14 +624,45 @@ def _tag(w: jobs.Writes, ws: UUID, resources: list[UUID], names: list[str]) -> N
             )
 
 
+# Bot webhooks whose credential is in their path, of the services docs/33's reminder channels name (ADR-044 point 3):
+# a host, and what the webhook's path starts with there ("" for any path).
+WEBHOOKS = {
+    "hooks.slack.com": "", "api.telegram.org": "", "oapi.dingtalk.com": "", "qyapi.weixin.qq.com": "",
+    "open.feishu.cn": "/open-apis/bot/", "open.larksuite.com": "/open-apis/bot/",
+    "discord.com": "/api/webhooks/", "discordapp.com": "/api/webhooks/",
+}  # fmt: skip
+
+
 def _askable(input_text: str) -> bool:
     """Whether a model may be asked about the text (ADR-044 point 3): a short input as docs/32 has it, the only one
-    checked whole, in which detect_secret finds no signal, strong or weak (a long text is looked at for private-key
-    blocks only)."""
-    if not input_text:
+    checked whole, no longer as written than a short one may be (docs/32 counts neither blank lines nor the spaces at
+    its ends; the model copies them all), in which detect_secret finds no signal, strong or weak (a long text is looked
+    at for private-key blocks only), and no link carries a credential (`_credentialed`)."""
+    if not input_text or len(input_text) > LIMITS["secret_short_max_chars"]:
         return False
     found = detect_secret(input_text)
-    return found["short"] and found["strength"] is None
+    if not found["short"] or found["strength"] is not None:
+        return False
+    return not any(_credentialed(input_text[start:end]) for start, end in links.link_spans(input_text))
+
+
+def _credentialed(link: str) -> bool:
+    """Whether a link carries a credential, opened as the save opens it: user information, a field of its query or
+    fragment named as a signature's (`links.SIGNED`) or a key's (`names_a_key`), or a bot webhook's path (`WEBHOOKS`).
+    detect_secret sees no signal in it, yet whoever has it may read or post with it. A link that cannot be read is
+    taken as one."""
+    try:
+        parts = urlsplit(links.openable(link))
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:
+        return True
+    if "@" in parts.netloc:
+        return True
+    names = {unquote(pair.split("=", 1)[0]) for part in (parts.query, parts.fragment) for pair in part.split("&")}
+    if any(name.lower() in links.SIGNED or names_a_key(name) for name in names):
+        return True
+    prefix = WEBHOOKS.get(host)
+    return prefix is not None and parts.path.startswith(prefix)
 
 
 def _all_made(w: jobs.Writes, ws: UUID, ingestion: UUID) -> bool:

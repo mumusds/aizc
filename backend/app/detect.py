@@ -231,6 +231,11 @@ def _password_like(token: str) -> bool:
     return kinds >= 2 or bool(re.fullmatch("[0-9]+", token))
 
 
+def names_a_key(name: str) -> bool:
+    """Whether a field's name is a key's, as the key rule reads one (api_key, access_token, token, 密钥, ...)."""
+    return _KEY_NAMED.search(name) is not None
+
+
 def detect_secret(text: str) -> Secret:
     """Whether the text holds something sensitive, how strongly, of which kinds, and the label made from the rest."""
     spans: list[tuple[int, int]] = []

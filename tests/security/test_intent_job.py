@@ -24,6 +24,7 @@ from app import pipeline, worker
 from app.ai import adapter, generate, suggest
 from app.ai.fake import Fake, Request
 from app.config import AppConfig
+from app.detect import detect_secret
 
 engine, remote_allowed = test_egress.engine, test_egress.remote_allowed  # fixtures
 __all__ = ["saver"]  # a fixture too
@@ -137,6 +138,8 @@ def test_the_acceptance_input_gets_the_model_s_tags_apart_from_the_user_s(
         reply(suggested_tags=[{**SUGGESTED[0], "confidence": 1.5}]),
         reply(suggested_tags=[{**SUGGESTED[0], "evidence_start": "4"}]),  # a number as text
         reply(suggested_tags=SUGGESTED * 4),  # more than 10
+        reply(suggested_tags=[{**SUGGESTED[0], "value": "编\u0000程"}]),  # a control character: no text column holds it
+        reply(suggested_tags=[{**SUGGESTED[0], "value": " "}]),  # a name whose key is empty
         "建议标签：编程",
         f"```json\n{reply()}\n```",  # fenced
     ],
@@ -172,6 +175,26 @@ def test_a_reply_off_the_contract_then_one_on_it_has_its_tags_taken(
         "SELECT result->'output_valid' FROM ai_runs WHERE workspace_id = %s ORDER BY created_at",
         saver.account.workspace_id,
     ) == [(False,), (True,)]  # each call's own (docs/12 section 7)
+
+
+def test_of_suggested_tags_with_one_key_the_first_is_taken(
+    saver: Saver, fake: Recording, work: Callable[[], None]
+) -> None:
+    """ADR-044 point 3: its name and its confidence; the others are not stored."""
+    fake.reply_for("intent", reply(suggested_tags=[
+        {"value": "Prog", "confidence": 0.8, "evidence_start": 4, "evidence_end": 6},
+        {"value": "prog", "confidence": 0.3, "evidence_start": 4, "evidence_end": 6},
+        {"value": "\uff30\uff32\uff2f\uff27", "confidence": 0.5, "evidence_start": 4, "evidence_end": 6},  # NFKC: PROG
+    ]))  # fmt: skip
+    receipt = saver.save(ACCEPTANCE, **SENT)
+    work()
+    assert [row[1:] for row in intent_jobs(saver, receipt["ingestion_id"])] == [("succeeded", None)]
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert saver.rows(
+        """SELECT t.name, rt.confidence::text FROM resource_tags rt JOIN tags t ON t.id = rt.tag_id
+           WHERE rt.resource_id = %s AND rt.assignment_source = 'ai'""",
+        item["resource_id"],
+    ) == [("Prog", "0.8")]
 
 
 def test_the_language_is_the_user_s_then_the_workspace_s_then_the_account_s(
@@ -260,6 +283,13 @@ PEM = "-----BEGIN PRIVATE KEY-----\n" + "QUJD" * 16 + "\n-----END PRIVATE KEY---
         (LINK + "联系 name@example.com", False),  # a weak signal (an email address): the save goes on, no model
         (LINK + "看看", True),
         (LINK + "长" * 300 + "\n" + PEM, False),  # a long text with a private key: saved, never sent
+        (LINK + "看看" + "\n" * 300, False),  # short as docs/32 counts it (no blank line), over 300 as written
+        ("https://e.org/f?sig=abc 文件", False),  # a signed link (links.SIGNED)
+        ("https://e.org/cb#access_token=abc 回调", False),  # a key's field, in the fragment too
+        ("https://hooks.slack.com/services/T0/B0/abc 通知", False),  # a bot webhook: its path is its credential
+        ("https://hooks.slack.com./services/T0/B0/abc 通知", False),  # the same host with the DNS root's dot
+        ("https://open.feishu.cn/document/abc 文档", True),  # a webhook's host, not its path: documentation
+        ("https://e.org/f?q=token 搜索", True),  # "token" as a value names no field
     ],
 )
 def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
@@ -271,6 +301,42 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
         pass
     assert [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]] == ["succeeded"]
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
+
+
+@pytest.mark.parametrize(
+    ("link", "credentialed"),
+    [
+        ("https://e.org/f?sig=abc", True),
+        ("https://e.org/f?x=1&X-Amz-Signature=abc", True),
+        ("https://e.org/f?api_key=abc", True),
+        ("https://e.org/f?%74oken=abc", True),  # the field's name unescaped
+        ("https://e.org/cb#access_token=abc", True),
+        ("https://u@e.org/x", True),  # user information
+        ("https://[e.org/x", True),  # no URL to read: taken as one
+        ("https://hooks.slack.com/services/T0/B0/abc", True),
+        ("https://HOOKS.Slack.com./services/T0/B0/abc", True),
+        ("https://api.telegram.org/bot123:abc/sendMessage", True),
+        ("https://oapi.dingtalk.com/robot/send?x=1", True),
+        ("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc", True),
+        ("https://open.feishu.cn/open-apis/bot/v2/hook/abc", True),
+        ("https://open.larksuite.com/open-apis/bot/v2/hook/abc", True),
+        ("https://discord.com/api/webhooks/1/abc", True),
+        ("https://discordapp.com/api/webhooks/1/abc", True),
+        ("https://open.feishu.cn/document/abc", False),
+        ("https://discord.com/channels/1/2", False),
+        ("https://slack.com/services/T0/B0/abc", False),  # not the webhooks' host
+        ("https://e.org/f?q=token&page=2", False),
+        ("https://e.org/f#section", False),
+        ("git@github.com:o/r.git", False),
+    ],
+)
+def test_a_link_carries_a_credential_by_its_user_information_fields_or_webhook_path(
+    link: str, credentialed: bool
+) -> None:
+    """ADR-044 point 3: none of these is a signal of detect_secret's own, so the link's rule alone decides."""
+    assert pipeline._credentialed(link) is credentialed
+    assert detect_secret(f"{link} 看看")["strength"] is None
+    assert pipeline._askable(f"{link} 看看") is not credentialed
 
 
 def test_a_save_without_text_is_asked_nothing() -> None:

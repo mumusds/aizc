@@ -26,6 +26,7 @@ gives) has the job tried again later, as its attempts allow; any other refusal (
 import functools
 import json
 import logging
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,7 +135,15 @@ def taken(reply: bytes, fields: Mapping[str, Any]) -> list[Suggested] | None:
     size = len(found.raw_input)
     if any(not 0 <= tag.evidence_start < tag.evidence_end <= size for tag in found.suggested_tags):
         return None
+    if any(not storable(tag.value) for tag in found.suggested_tags):
+        return None
     return found.suggested_tags
+
+
+def storable(name: str) -> bool:
+    """Whether a tag's name can be stored (ADR-044 point 3): no control character or surrogate (text the database does
+    not hold), and a key that is not empty."""
+    return bool(tag_key(name)) and not any(unicodedata.category(c) in ("Cc", "Cs") for c in name)
 
 
 @dataclass(frozen=True)
