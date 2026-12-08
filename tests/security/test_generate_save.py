@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import test_egress
 from conftest import LiveDatabase
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, event, text
 from test_ai_settings_api import add_connector
 from test_egress import entry, routing, settings
 from test_egress_settlement import add_entry
@@ -27,6 +27,7 @@ from app.db import set_context
 engine, remote_allowed = test_egress.engine, test_egress.remote_allowed  # fixtures
 __all__ = ["saver"]  # a fixture too
 ASKED = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}
+BOOL = 16  # PostgreSQL's boolean type (pg_type.oid)
 
 
 @pytest.fixture
@@ -72,6 +73,20 @@ def read(engine: Engine, saver: Saver, save: uuid.UUID, ids: Sequence[uuid.UUID]
         return [tuple(row) for row in conn.execute(text(generate.READ_SAVE), args)]
 
 
+def save_queries(engine: Engine) -> tuple[list[tuple[str, list[tuple[str, int]]]], Callable[[], None]]:
+    """Each query of a save run on the engine (one reading `ingestions g`): which one, and its columns' names and type
+    codes; with what stops the recording."""
+    seen: list[tuple[str, list[tuple[str, int]]]] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if "FROM ingestions g" in statement:  # as the driver got it: its parameters in its own style
+            which = "SAVE_HOLDS" if statement.startswith("SELECT EXISTS (SELECT 1") else statement
+            seen.append((which, [(column.name, column.type_code) for column in cursor.description or ()]))
+
+    event.listen(engine, "after_cursor_execute", record)
+    return seen, lambda: event.remove(engine, "after_cursor_execute", record)
+
+
 def test_a_request_naming_every_resource_of_a_save_is_made_of_it_too(
     saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
 ) -> None:
@@ -111,6 +126,52 @@ def test_a_request_naming_some_of_a_save_s_resources_is_not_made(
     assert isinstance(ask(engine, live_config, saver, fake, ids, save)[0], outbound.Reply)  # every one: made
 
 
+def test_a_request_about_a_save_naming_no_resource_is_not_made(
+    saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
+) -> None:
+    """R3-01: none is not every resource the save made; without a save, a request naming none is the caller's error."""
+    save, _ = made(saver, engine, "https://e.org/n 一篇")
+    assert ask(engine, live_config, saver, fake, [], save) == (generate.Skipped("save_changed"), [])
+    assert fake.calls == []
+    with pytest.raises(ValueError, match="at least one resource"):
+        ask(engine, live_config, saver, fake, [], None)
+
+
+def holds(engine: Engine, saver: Saver, save: uuid.UUID, ids: Sequence[uuid.UUID]) -> bool:
+    """What the check read before routing gives for a request naming `ids` about `save`."""
+    with engine.begin() as conn:
+        set_context(conn, workspace_id=saver.account.workspace_id, user_id=saver.account.user_id)
+        args = {"ws": saver.account.workspace_id, "id": save, "ids": list(ids)}
+        return bool(conn.execute(text(generate.SAVE_HOLDS), args).scalar_one())
+
+
+def test_a_save_with_no_item_is_read_for_no_request(saver: Saver, engine: Engine) -> None:
+    """R4-01: the queries hold the checks themselves, a request naming none included. A save with no item (its items
+    taken away before its job ran) is every resource it made of none: still, neither query takes it."""
+    save = uuid.UUID(saver.save("https://e.org/q 一篇")["ingestion_id"])
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM ingestion_items WHERE ingestion_id = %s", (save,))
+    assert (holds(engine, saver, save, []), read(engine, saver, save, [])) == (False, [])
+
+
+def test_two_saves_of_one_resource_are_each_read_for_their_own_request(
+    saver: Saver, fake: Fake, engine: Engine, live_config: AppConfig
+) -> None:
+    """R4-02: the same link saved twice, the second merged into the resource the first made: a request about each save
+    is made of that save's text and hints, not the other's; another save of the workspace, of another resource, is
+    neither's."""
+    made(saver, engine, "https://e.org/another 别的")
+    first, ids = made(saver, engine, "https://e.org/twice 第一次", hints={"type_hint": "article"})
+    second, again = made(saver, engine, "https://e.org/twice 第二次", hints={"type_hint": "website"})
+    assert again == ids  # merged
+    with saver.db.admin() as su:  # its policy lets it go out (an article is local_only unless said otherwise)
+        su.execute("UPDATE resources SET ai_policy = 'remote_allowed' WHERE id = %s", (ids[0],))
+    for save, words, hint in ((first, "第一次", "article"), (second, "第二次", "website")):
+        got, given = ask(engine, live_config, saver, fake, ids, save)
+        assert isinstance(got, outbound.Reply)
+        assert [c.saved for c in given[0]] == [generate.Saved(f"https://e.org/twice {words}", hint, None)]
+
+
 def test_a_request_naming_some_of_a_save_s_resources_waits_for_no_connector(
     saver: Saver, live_db: LiveDatabase, fake: Fake, engine: Engine, live_config: AppConfig
 ) -> None:
@@ -119,7 +180,12 @@ def test_a_request_naming_some_of_a_save_s_resources_waits_for_no_connector(
     lan = entry(live_db, saver.account, "connector", "", connector=add_connector(live_db, saver.account))
     routing(live_db, saver.account, generation_public=lan)
     save, ids = made(saver, engine, "https://e.org/c https://e.org/d 两篇")
-    assert ask(engine, live_config, saver, fake, ids, save) == (generate.Waiting(lan), [])
+    seen, stop = save_queries(engine)
+    try:
+        assert ask(engine, live_config, saver, fake, ids, save) == (generate.Waiting(lan), [])
+    finally:
+        stop()
+    assert seen == [("SAVE_HOLDS", [("exists", BOOL)])]  # nothing of the save's text before it waits (R3-02)
     for named in (ids[:1], ids[1:]):
         assert ask(engine, live_config, saver, fake, named, save) == (generate.Skipped("save_changed"), [])
     assert fake.calls == []
