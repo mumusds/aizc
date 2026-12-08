@@ -74,3 +74,15 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发与存入）审核�
 | T002-R5-03 | 中 | 请求体验收没有独立核对固定的 4096 token 余量 | 成立：期望值用了 `suggest.OUTPUT_ROOM` | 期望值写成 `len(given.encode("utf-8")) + 4096`。4096 是本片的实现取值（`OUTPUT_ROOM`），ADR-044 没有写这个数 |
 
 修复在 `63d38a8`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_probe_worker.py`、`tests/integration/test_worker.py`、`tests/integration/test_jobs.py`、`tests/unit/test_links.py` 共 639 passed；ruff、mypy 通过。变异测试 `run7.sh`（在 `63d38a8` 上）5 个，全部被杀：收带区域标识的地址、收 IPvFuture、从打开后的地址读主机、不保留结果、余量改成 8192。
+
+## 第 6 轮
+
+受审 `7c968f4`（第 5 轮的记录）。`raw/codex-review-20261208T043231Z-r6.BVugL1/review.json`，SHA-256 `e498d15988fbfeeb2f0ef35ab1e7d68ea952100fbe1d61926e74d34466d9e42e`。高 1、中 2、低 0（6 → 6 → 4 → 3 → 3 → 3）。第 6 轮不少于第 5 轮、第 5 轮不少于第 4 轮：**按停审规则停审**，修复之后对修复差异做一次收口复核。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-R6-01 | 高 | HTML 链接中的签名字段会漏过入队检查 | 成立：`href="...?a=1&amp;signature=abc"` 的候选按 `&` 拆出 `amp;signature`，不认作签名字段；浏览器读 HTML 属性时先把 `&amp;` 读成 `&` | `_written` 另取原文按 HTML 字符引用读过的一份（`html.unescape`），与原文、解码一次的原文一起查。入队用例加一对：第二个字段是签名的不排任务，是普通字段的排一个 |
+| T002-R6-02 | 中 | 无效回应的校验记录写入失败后无法恢复 | 成立：`output_valid=false` 在 `run` 里单独提交，写库出错时 handler 抛出，`keeps_outcome` 管不到；最后一次尝试时任务以 `handler_error` 结束，回收器与 `fail` 只数到一条 `false` | 记不合格的那条更新（`_dropped`）在数据库暂时拒绝（`OperationalError`、`InterfaceError`）时用同一条语句再写一次（幂等），再出错才抛出。新用例：任务只剩最后一次尝试，第二份不合格回应的记录第一次写入被拒，再写成功；两条 `false`、任务 `invalid_output`、提交之后一条 warning、模型被问两次 |
+| T002-R6-03 | 中 | 重复存入同一资源时会静默丢弃新的 AI 置信度 | 成立：`ON CONFLICT DO NOTHING` 留下前一次的置信度 | 同键的 AI 关联已存在且没有锁定时，换成这次回应的置信度（`ON CONFLICT ... DO UPDATE ... WHERE NOT locked`），使用者同键优先的规则不变。新用例：同一链接存两次，第二次的回应给 GitHub 0.6、编程 0.3，编程那条事先锁定；结果 GitHub 0.6，编程仍是 0.8 |
+
+修复在 `d09f858`。修复后：`test_intent_job.py`、`test_intent_tags_api.py`、`test_generate_save.py`、`test_generated_content_api.py`、`test_ingestions_api.py`、`tests/unit/test_links.py`、`tests/unit/test_intent.py` 共 520 passed；ruff、mypy 通过。变异测试 `run8.sh`（在 `d09f858` 上）4 个，全部被杀：不读 HTML 字符引用、不重写记录、冲突时不更新、锁定的也更新。
