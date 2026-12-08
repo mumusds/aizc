@@ -94,6 +94,12 @@ def test_workspaces_never_share_a_copy_or_read_each_other_s(
     assert mine.id != theirs.id
     assert config.object_store_path is not None
     assert {p.name for p in config.object_store_path.iterdir()} == {str(one.workspace_id), str(other.workspace_id)}
+    files = [
+        (config.object_store_path / storage.object_key(ws, mine.sha256)).stat()
+        for ws in (one.workspace_id, other.workspace_id)
+    ]
+    assert (files[0].st_dev, files[0].st_ino) != (files[1].st_dev, files[1].st_ino)  # two files, not two links
+    assert [info.st_nlink for info in files] == [1, 1]
     with session(other) as conn, pytest.raises(storage.NotAvailable):  # row-level security hides the other row
         storage.read(conn, config, other.workspace_id, mine.id)
     with session(other) as conn, pytest.raises(storage.NotAvailable):  # naming the other workspace does not help
@@ -128,21 +134,47 @@ def test_changed_bytes_on_disk_are_never_read_as_the_artifact_and_a_put_repairs_
         assert storage.read(conn, config, account.workspace_id, stored.id)[1] == data
 
 
-def test_a_put_holds_its_row_until_its_transaction_ends(
-    config: AppConfig, session: Session, make_account: Callable[..., Account]
+def test_a_put_holds_its_row_before_it_touches_the_store_and_until_its_transaction_ends(
+    config: AppConfig, session: Session, make_account: Callable[..., Account], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A collector that removes the file of a deleted row under the row's lock waits for a put that is bringing the
-    row back, so it never removes the file from under it."""
+    """A collector removes the file of a deleted row under the row's lock. A put bringing the row back holds that lock
+    from before its first step on disk to its commit, so the collector can never remove the file from under it."""
     account = make_account()
     with session(account) as conn:
         stored = storage.put(conn, config, account.workspace_id, b"locked", "text/plain")
+        conn.execute(
+            text("UPDATE artifacts SET state = 'deleted', deleted_at = now() WHERE id = :id"), {"id": stored.id}
+        )
+    assert config.object_store_path is not None
+    (config.object_store_path / storage.object_key(account.workspace_id, stored.sha256)).unlink()  # collected
     lock = text("SELECT id FROM artifacts WHERE id = :id FOR UPDATE NOWAIT")
+
+    def collector_can_lock() -> bool:
+        try:
+            with session(account) as collector:
+                collector.execute(lock, {"id": stored.id})
+        except OperationalError as error:
+            assert "lock" in str(error)
+            return False
+        return True
+
+    seen: list[bool] = []
+    real = storage._directories
+
+    @contextmanager
+    def directories(*args: Any, **kwargs: Any) -> Iterator[tuple[int, ...]]:
+        seen.append(collector_can_lock())  # the put's first step on disk
+        with real(*args, **kwargs) as chain:
+            yield chain
+
+    monkeypatch.setattr(storage, "_directories", directories)
     with session(account) as conn:
-        storage.put(conn, config, account.workspace_id, b"locked", "text/plain")
-        with session(account) as collector, pytest.raises(OperationalError, match="lock"):
-            collector.execute(lock, {"id": stored.id})
-    with session(account) as collector:  # control: once the put's transaction ends, the row is free
-        assert collector.execute(lock, {"id": stored.id}).scalar_one() == stored.id
+        assert storage.put(conn, config, account.workspace_id, b"locked", "text/plain") == stored
+        assert seen == [False]
+        assert not collector_can_lock()  # after put returns, until the commit
+    assert collector_can_lock()  # control: once the put's transaction ends, the row is free
+    with session(account) as conn:
+        assert storage.read(conn, config, account.workspace_id, stored.id)[1] == b"locked"
 
 
 def test_a_link_planted_at_a_key_is_not_followed(
