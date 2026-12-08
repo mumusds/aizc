@@ -219,6 +219,8 @@ def test_each_redirect_is_checked_as_the_first_hop_was(offline_config: AppConfig
     [
         ("/a\tb", "bad_url"),  # urljoin would drop the tab and ask for /ab
         ("/a\\b", "bad_url"),
+        ("/\t/../ab", "bad_url"),  # the tab's segment would go with the dot segment, leaving /ab
+        ("/\\/../ab", "bad_url"),
         ("http://[::1/ab", "bad_url"),  # an unbalanced bracket: urljoin itself fails
         ("http://localhost:{p}/ab", "address_not_allowed"),
         ("//LocalHost.:{p}/ab", "address_not_allowed"),
@@ -475,8 +477,9 @@ def test_loopback_and_private_addresses_get_nothing_unless_listed(
         probe.connect(("192.0.2.1", 9))  # picks the outgoing interface; UDP connect sends nothing
         private = probe.getsockname()[0]
     assert ipaddress.ip_address(private).is_private
-    site = sites("0.0.0.0")  # noqa: S104 - reachable at loopback and at the private address
-    site.routes["/"] = reply(200, b"ok")
+    site = sites()
+    reachable = sites(private, site.port)  # the same port at the private address: listening there, not on all
+    site.routes["/"] = reachable.routes["/"] = reply(200, b"ok")
     elsewhere = allow(offline_config, site, ip="192.0.2.1")  # the port is listed, at another address
     dns["pages.test"] = [[private]]
     for url in (f"http://pages.test:{site.port}/", f"http://127.0.0.1:{site.port}/"):
@@ -485,7 +488,7 @@ def test_loopback_and_private_addresses_get_nothing_unless_listed(
     dns["pages.test"] = [["127.0.0.1", private]]  # one address that is not allowed is enough to refuse
     with pytest.raises(Refused, match="address_not_allowed"):
         fetch.fetch(allow(offline_config, site, ip="127.0.0.1"), f"http://pages.test:{site.port}/")
-    assert site.requests == []
+    assert site.requests == [] and reachable.requests == []
     dns["pages.test"] = [[private]]  # control: listed at the private address, the site does answer
     assert fetch.fetch(allow(offline_config, site, ip=private), f"http://pages.test:{site.port}/").body == b"ok"
 
@@ -655,6 +658,10 @@ def test_a_public_name_reaches_the_connection_only_on_its_default_port(
         (b"HTTP/1.1 0200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # int() would read 200
         (b"HTTP/1.1 +200 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),
         (b"HTTP/1.1 0103 X\r\n\r\n" + reply(200, b"ok"), "bad_framing"),  # an interim status line too
+        (
+            b"HTTP/1.1 200 X\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            "bad_framing",
+        ),  # chunked twice, in two fields
         (b"HTTP/1.1 20 X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # http.client's BadStatusLine
         (b"HTTP/1.1 abc X\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),
         (b"ICY 200 OK\r\nContent-Length: 2\r\n\r\nok", "bad_framing"),  # no HTTP version
