@@ -1,4 +1,5 @@
 """T062 的护栏：改合同必须写 ADR（scripts/check_contract_adr.py），里程碑检查点让代理在该停的地方停下（scripts/checkpoint.py）。"""
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -213,6 +214,65 @@ verify_script = load('verify')
 ])
 def test_verify_counts_an_interrupted_pytest_as_failed(returncode, counts, want):
     assert verify_script.classify(returncode, counts) == want
+
+
+_OPENED: list[str] | None = None
+_AUDITING = False
+
+
+@contextlib.contextmanager
+def opened_files():
+    """记下这段代码打开的每个文件（审计事件 open：builtins.open、io.open、os.open、Path 的各种读法都会触发）。审计钩子
+    装上就卸不掉，所以只装一次，不在这段代码里时什么也不记。"""
+    global _OPENED, _AUDITING
+    if not _AUDITING:
+        sys.addaudithook(lambda event, args: _OPENED.append(os.fsdecode(args[0])) if _OPENED is not None and event == 'open' and isinstance(args[0], (str, bytes, os.PathLike)) else None)
+        _AUDITING = True
+    _OPENED = []
+    try:
+        yield _OPENED
+    finally:
+        _OPENED = None
+
+
+@pytest.mark.parametrize('spoil', [
+    None,
+    lambda m: m.update(total_bytes=m['total_bytes'] + 1),
+    lambda m: m.update(file_count=m['file_count'] + 1),
+    lambda m: m['files'][0].update(bytes=m['files'][0]['bytes'] + 1),
+    lambda m: m['files'][0].update(sha256='0' * 64),
+    lambda m: m['files'].append(dict(m['files'][0])),  # 同一个文件列了两次
+    lambda m: m.pop('files'),
+    lambda m: m.update(self_hash_excluded=1),  # true 与 1 在 Python 里相等，在 JSON 里不同（再复核 1）
+    lambda m: m.update(unexpected=None),  # 多出的键，值为 null 也不行
+    lambda m: m.pop('root'),
+])
+def test_the_manifest_check_holds_every_field_but_its_time(tmp_path, monkeypatch, spoil):
+    """解冲突时手改的清单，字节数、文件数、总字节数不对也要查出来；只有 created_at 不比（审核规则 PR 第 6 轮 R6-5）。"""
+    (tmp_path / 'docs').mkdir()
+    (tmp_path / 'docs/a.md').write_text('a\n', encoding='utf-8')
+    (tmp_path / 'b.txt').write_text('bb\n', encoding='utf-8')
+    monkeypatch.setattr(verify_script, 'R', tmp_path)
+    manifest = verify_script.build_manifest()
+    manifest['created_at'] = '2000-01-01T00:00:00Z'
+    if spoil:
+        spoil(manifest)
+    (tmp_path / 'MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
+    assert verify_script.check_manifest()['status'] == ('PASS' if spoil is None else 'FAIL')
+
+
+def test_the_manifest_check_names_an_unlisted_file_without_reading_it(tmp_path, monkeypatch):
+    """没列进清单的文件只报路径：它可能很大，也可能读不了（再复核 1）。用审计事件记下检查打开了哪些文件，不靠文件权限
+    （以 root 运行时权限拦不住读取，再复核 2），也不只看某一种读法（再复核 3）。"""
+    (tmp_path / 'a.txt').write_text('a\n', encoding='utf-8')
+    monkeypatch.setattr(verify_script, 'R', tmp_path)
+    (tmp_path / 'MANIFEST.json').write_text(json.dumps(verify_script.build_manifest()), encoding='utf-8')
+    (tmp_path / 'b.bin').write_bytes(b'b')
+    with opened_files() as opened:
+        report = verify_script.check_manifest()
+    assert report['status'] == 'FAIL' and report['unlisted'] == ['b.bin']
+    names = {Path(p).name for p in opened}
+    assert 'a.txt' in names and 'b.bin' not in names, names
 
 
 @pytest.mark.parametrize('argv,kind', [

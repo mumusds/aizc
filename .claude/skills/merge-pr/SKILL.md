@@ -12,8 +12,8 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 
 | PR 类型 | 谁合并 | 卡不卡住流程 |
 |---|---|---|
-| 产品代码 PR | 代理按下面的步骤自己合并：审核通过（8 轮内某一轮通过，或收口复核通过）、CI 通过、签名核验通过、不停在硬检查点 | 不卡 |
-| 收口复核仍有高、中级问题的 PR | 不合并；任务记为 BLOCKED，原因写进 `.ai/state.json` 的 blockers | 不卡：代理转做不依赖它的任务，人在查看状态或下一个硬检查点时处理 |
+| 产品代码 PR | 代理按下面的步骤自己合并：审核通过（8 轮内某一轮通过，或收口复核、之后的再复核通过）、CI 通过、签名核验通过、不停在硬检查点 | 不卡 |
+| 收口复核与之后按 `codex-review` 第 6 条的再复核都没有通过的 PR | 不合并；任务记为 BLOCKED，原因写进 `.ai/state.json` 的 blockers | 不卡：代理转做不依赖它的任务，人在查看状态或下一个硬检查点时处理 |
 | 改护栏或合同的 PR（第 4 步列的文件） | 人合并（审核报告 A2：代理不改约束自己的规则） | 偶尔卡：开好 PR 就转做不依赖它的任务；准备阶段之后这类 PR 很少，尽量攒到硬检查点前一起交给人 |
 
 人只在三种时候出面：硬检查点（M1、M4、M7）、改护栏或合同的 PR、需要授权的事（计费、真实模型、部署）。
@@ -23,8 +23,15 @@ description: 按 ADR-015 把工作分支经 PR 合并进 main。Use when a task 
 1. **跟上主分支。** `git fetch origin && git merge origin/main`（用 merge，保留任务提交的提交号），解决冲突并提交。
    完成标志：`git merge-base --is-ancestor origin/main HEAD` 退出码为 0。
 
-2. **Codex 审核通过。** 按 `codex-review` 技能做完审核：`reports/evidence/<任务号>/review.md` 写着第几轮通过或收口复核通过，低级问题已统一修改。审核之后又改了代码（第 1 步的合并除外），要再审：上限 8 轮内算下一轮，到上限或按收敛检查停审后做收口复核。收口复核也不通过，就不合并，按上表记 BLOCKED。
-   完成标志：审核记录里最后一轮的提交号是当前 `HEAD`，或者两者之间只有三种提交：合并主分支、统一修改低级问题、只改审核记录本身（`git diff --no-renames --name-only <受审提交> HEAD` 除合并带来的文件外只有 `reports/evidence/<任务号>/review.md` 与低级问题涉及的文件）（PR #7 审核 R2-10）。
+2. **Codex 审核通过。** 按 `codex-review` 技能做完审核：这个 PR 的审核记录（`codex-review` 第 3 步说的路径）写着第几轮通过、收口复核通过或第几次再复核通过，低级问题已统一修改。审核之后又改了代码（第 1 步的合并除外），要再审：上限 8 轮内算下一轮，到上限或按收敛检查停审后做收口复核。收口复核没有通过，按 `codex-review` 第 6 条对修复差异再复核；按那里的办法最后仍不通过，就不合并，按上表记 BLOCKED。
+   完成标志：审核记录里最后一次审核（某一轮、收口复核或再复核）受审的提交号是当前 `HEAD`，或者两者之间只有三种提交：合并主分支、统一修改低级问题、只改审核记录本身（`git diff --no-renames --name-only <受审提交> HEAD` 除合并带来的文件外只有这份审核记录与低级问题涉及的文件）（PR #7 审核 R2-10）。
+   合并主分支要核对合进来的是什么、合并时改了什么。对受审提交之后的每个合并提交 `M`：
+   - `git rev-list --first-parent origin/main | grep -qxF "$(git rev-parse M^2)"` 退出码为 0：合进来的是主分支某一次的状态。只是 `origin/main` 的祖先还不够：别的任务分支的提交在那个分支合进主分支以后也是祖先（`04730bf^2` 就是），合它进来带的是那个分支的代码。
+   - `git merge-tree --write-tree --name-only --no-messages M^1 M^2`：第一行是自动合并的树 `T`，其后各行是有冲突的文件（没有冲突时退出码 0，没有这些行）。
+   - `git diff --no-renames --name-only T M`：合并时手改的文件，解冲突与额外的改动都在内。
+   - 有冲突的文件与手改的文件合起来为空，算合并主分支。只有 `MANIFEST.json` 与整篇生成的 `tasks/TASKS.md`、`docs/23_ROADMAP_TASKS.md`、`docs/24_REQUIREMENTS_TRACEABILITY.md` 时也算，条件是它们在 `HEAD` 上与重新生成的一致，这由第 3 步的两项只读检查核对：manifest 档（除 `created_at` 以外，清单的每一项都与按当前文件算出的一致）与 `scripts/gen_docs.py --check`。
+   - 其余情况（别的文件有冲突或手改，包括只有生成块的文档，块外是手写的；删除与修改的冲突；合进的不是主分支），合并时的取舍（`git show --remerge-diff M`）或带进来的代码没有审过，要再审整个 PR：8 轮内算下一轮（`review.sh origin/main <n> "<合同>" "<重点>"`）；已经停审的做一次整体再复核，同样以 `origin/main` 为基点、审这个 PR 相对主分支的全部改动（`review.sh origin/main whole "<合同>" "<重点>"`；`closing` 的提示只让审核者看修复，不能用），重点写明合并提交 `M`、有冲突或手改的文件与 `git show --remerge-diff M`。合并带进来的不是修复，没有可以单独拿出来审的修复差异：只审 `M^1..M` 或受审提交之后的差异，会漏掉合并保留下来、主分支已经删掉的文件；只审取舍，会漏掉别的分支不经冲突带进来的代码。所以这一次不按 `codex-review` 第 6 条“只审修复差异”，审整个 PR（ADR-046）。合同照这个 PR 一直用的写，不能省：省了 `review.sh` 会取 `.ai/state.json` 当前任务的验收，那可能是另一个任务的。
+   审核是按 `codex-review` 第 6 条写下的 ADR 通过的：ADR 单独开 PR 的，要已在 `origin/main` 上；ADR 就在这个 PR 里的，这个 PR 改了 `docs/26_ADR.md`，按第 4 步由人合并。
 
 3. **在最新提交上验证。** 记下 `SHA=$(git rev-parse HEAD)`，`git status --porcelain` 为空。在仓库根目录、带 `TECHVAULT_TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/postgres`（容器 `tv-pg17`）运行：
    - `.venv-docs/bin/python scripts/verify.py --profile <档>`：manifest、docs、reference、design、db、prototype

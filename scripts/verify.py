@@ -77,14 +77,23 @@ def build_manifest() -> dict:
 
 
 def check_manifest() -> dict:
+    """清单除 created_at 以外的每一项都要与按当前文件算出的一致：每个文件的路径、字节数、SHA-256，文件数、总字节数与
+    清单头的其余各项（按 JSON 比，true 不等于 1，多出的键也不行）。只读清单列出的文件；没列出的只报路径，不读内容。"""
     want = json.loads((R / 'MANIFEST.json').read_text(encoding='utf-8'))
-    listed = {f['path']: f for f in want['files']}
+    same = lambda x, y: json.dumps(x, sort_keys=True) == json.dumps(y, sort_keys=True)
+    entries = want.get('files') if isinstance(want, dict) and isinstance(want.get('files'), list) else []
+    listed = {f['path']: f for f in entries if isinstance(f, dict) and isinstance(f.get('path'), str)}
     actual = {p.relative_to(R).as_posix(): p for p in manifest_files()}
     missing = sorted(set(listed) - set(actual))
     extra = sorted(set(actual) - set(listed))
-    changed = sorted(k for k in set(listed) & set(actual) if hashlib.sha256(actual[k].read_bytes()).hexdigest() != listed[k]['sha256'])
-    ok = not (missing or extra or changed)
-    return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed}
+    changed = sorted(k for k in set(listed) & set(actual) if not same(listed[k], {
+        'path': k, 'bytes': actual[k].stat().st_size, 'sha256': hashlib.sha256(actual[k].read_bytes()).hexdigest()}))
+    head = {'format_version': '2.0', 'spec_version': '2.1', 'root': 'techvault-devkit', 'self_hash_excluded': True,
+            'file_count': len(actual), 'total_bytes': sum(p.stat().st_size for p in actual.values())}
+    given = {k: v for k, v in want.items() if k not in ('created_at', 'files')} if isinstance(want, dict) else {}
+    header = sorted(k for k in set(head) | set(given) if k not in head or k not in given or not same(head[k], given[k]))
+    ok = not (missing or extra or changed or header) and len(entries) == len(listed)
+    return {'status': 'PASS' if ok else 'FAIL', 'files_listed': len(listed), 'files_found': len(actual), 'missing': missing, 'unlisted': extra, 'changed': changed, 'header': header}
 
 
 def classify(returncode: int, counts: dict) -> str:

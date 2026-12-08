@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-08T14:32:04Z",
+  "created_at": "2026-12-08T17:19:03Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14705901,
+  "total_bytes": 14715244,
   "files": [
     {
       "path": ".gitignore",
@@ -24,8 +24,8 @@
     },
     {
       "path": "CLAUDE.md",
-      "bytes": 1869,
-      "sha256": "28013e98c143e2269e67bc3195c793e8e536555272d3a2846b7d2832775ba430"
+      "bytes": 2181,
+      "sha256": "391f70d99f7069a674e9b94cbb3d1a80cf266841560ab92ed874c0091f8895c6"
     },
     {
       "path": "README.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 285639,
-      "sha256": "42834ecc9a79ee5cd7de649a80540c62ba9dee6c20a23b681f129ffa43e225dd"
+      "bytes": 289901,
+      "sha256": "b6269fb36d8ae4950ca24699471d42eba6a81fe0a92d2794b096c1da2ea0605b"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 30433,
-      "sha256": "587699aa8ea2c8959a07446c00a8322804eb300e13b3b18e5327dcb23cd01321"
+      "bytes": 31012,
+      "sha256": "fd419f42468f180c407db33e7f89240c5f18b004d6e7dd2bde4321befb6b7d73"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "scripts/verify.py",
-      "bytes": 10782,
-      "sha256": "e3423012f270640fc660adf56a93cdac3b9312973fc370176d5c48aac330921d"
+      "bytes": 11935,
+      "sha256": "7aaeb802787e491b94ed508d12f2b8c8171ba76ec0b7c84e57c30f75eb412271"
     },
     {
       "path": "tasks/BACKLOG.json",
@@ -1414,8 +1414,8 @@
     },
     {
       "path": "validation/test_guardrails.py",
-      "bytes": 151311,
-      "sha256": "86fc32bacb9e918e3258354531e8416af3bf479bc0d16868736b6dd4464db31f"
+      "bytes": 154348,
+      "sha256": "d78beaffb2c8a4a5f1dcc1910e04bc3e44263a9b92bc58c595829b2f1eea468c"
     },
     {
       "path": "validation/test_http_probe.py",
