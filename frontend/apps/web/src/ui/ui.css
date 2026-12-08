@@ -173,6 +173,16 @@ textarea {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A receipt's tags are read, not removed: a long name wraps whole, however narrow the screen, and every space it was
+   written with takes its room, at a line's end too, so two names that differ never look the same. */
+.row__foot .tag {
+  height: auto;
+  white-space: normal;
+}
+.row__foot .tag__name {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
 .tag__x {
   display: inline-flex;
   flex: none;

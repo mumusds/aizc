@@ -113,6 +113,7 @@ const OWN_FAILURE = 'ITEM_FAILED'; // an item that failed for its own data, not 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let numbered = 0; // receipts are numbered across the page's sessions, so kept ones never meet another's number
+let begun = 0; // status reads are numbered as they begin: a later one's answer is as new as an earlier one's, or newer
 
 /** The receipts of this page, for the user and workspace they belong to; a change of either empties it. */
 const store = {
@@ -129,6 +130,9 @@ const store = {
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
+  // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
+  // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
+  tags: new Map<string, { begun: number; tags: string[] }>(),
 };
 
 function change(next: Receipt[]) {
@@ -147,6 +151,7 @@ function stop(id: number) {
 }
 function forget() {
   for (const id of [...store.timers.keys(), ...store.reads.keys()]) stop(id);
+  store.tags.clear();
   change([]);
 }
 /**
@@ -223,6 +228,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
     const mine = () => store.reads.get(id)?.read === read; // not cleared, nor stopped for an earlier session
     store.reads.set(id, { read, session });
     const limit = setTimeout(() => read.abort(), Math.min(READ_WAIT_MS, receipt.deadline - Date.now()));
+    const number = (begun += 1);
     const again = () => {
       const now = find(id);
       if (!now || Date.now() >= now.deadline) return; // cleared, pushed out, or past its ten minutes
@@ -244,7 +250,7 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
             const recheck = stage === 'save' && r.recheck === 'save' ? null : r.recheck;
             return ENDED.has(status.status) ? { status, recheck } : { status, recheck, jobState: null };
           });
-          share(id, status);
+          share(status, number);
           if (!ENDED.has(status.status)) again();
           // whether its job can be retried, unless it was just read as failed for good, or as no longer there
           else if (status.status === 'failed' && !jobRead(find(id))) readJob(id, session);
@@ -275,21 +281,23 @@ function follow(id: number, ingestion: string, wait: number, session = store.cur
 }
 
 /**
- * A resource's user tags as one save's read gives them, on the rows of the same resource in the page's other receipts
- * too (ADR-044 point 2: a row shows its resource's tags as they are now). A save that ended is read no more, so a later
- * save merged into its resource, or one that read it since, tells it; a row the server gave no tags (null) is left so.
+ * A resource's user tags as the latest-begun status read gave them, on its rows in every receipt of the page (ADR-044
+ * point 2: a row shows its resource's tags as they are now). A save that ended is read no more, so a later save merged
+ * into its resource, or one read since, tells it; a read begun before the one that gave a resource's tags, answered
+ * after it, takes them back on no row, its own included. A row the server gave no tags (null) is left so.
  */
-function share(id: number, status: IngestionStatus) {
-  const now = new Map<string, string[]>();
-  for (const item of status.items)
-    if (item.resource_id !== null && item.tags !== null) now.set(item.resource_id, item.tags);
-  if (now.size === 0) return;
+function share(status: IngestionStatus, number: number) {
+  for (const item of status.items) {
+    if (item.resource_id === null || item.tags === null) continue;
+    const known = store.tags.get(item.resource_id);
+    if (!known || known.begun < number) store.tags.set(item.resource_id, { begun: number, tags: item.tags });
+  }
   let changed = false;
   const next = store.receipts.map((r) => {
-    if (r.id === id || r.status === null) return r;
+    if (r.status === null) return r;
     let mine = false;
     const items = r.status.items.map((item) => {
-      const tags = item.resource_id === null || item.tags === null ? undefined : now.get(item.resource_id);
+      const tags = item.resource_id === null || item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
       if (tags === undefined || (tags.length === item.tags?.length && tags.every((t, i) => t === item.tags?.[i]))) {
         return item;
       }
