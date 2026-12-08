@@ -24,3 +24,14 @@ Codex（GPT-6.2-Astra，只读，effort xhigh：模型外发）审核分支 `age
 | T002-3a-R2-02 | 中 | 空的模型槽让部分资源的请求得到 `no_model` | 成立：路由在核对之前 | 核对移到路由之前：不合格的请求不论路由都是 `save_changed`；加空槽的用例，点名全部资源时是槽的原因作对照（`591062f`） |
 
 修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 39 passed；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run3.sh`，在 `591062f` 上）9 个全部被杀：去掉子集、缺资源、超集、有文字的核对，核对放回路由之后，读原文的查询不带核对，不交给 prompt，类型提示读错字段，出口不给运行。
+
+## 第 3 轮
+
+受审 `4b48374`（第 2 轮的记录 `060856c` 合并合同之后）。`raw/codex-review-20261208T014349Z-r3.TS2eVw/review.json`，SHA-256 `1345d91f388c332960fc0c82531a4e66d5cc0c0ef141b46fe989850048a9d29f`。高 0、中 2、低 0（3 → 2 → 2）。
+
+| 编号 | 级别 | 意见 | 核实 | 处理 |
+|---|---|---|---|---|
+| T002-3a-R3-01 | 中 | 带存入的请求点名零个资源时抛出 `ValueError` | 成立：空的检查在核对存入之前 | 带存入的空请求是 `save_changed`（零个不是这次存入的全部资源），不带存入的照旧是调用方的错误；加用例（`55d107d`） |
+| T002-3a-R3-02 | 中 | 连接器的用例看不出路由前有没有读原文 | 成立：把核对改成 `_saved(...) is not None`，原有断言都还成立 | 连接器用例记录对 `ingestions g` 的查询：等待之前只执行了核对，它只给一列布尔值（`55d107d`） |
+
+修复后：`tests/security/test_generate_save.py tests/security/test_generate.py` 40 passed；ruff、mypy 通过。变异测试（`reports/runtime/t002-gen/mutants/run4.sh`，在 `55d107d` 上）3 个全部被杀：核对改为先读原文，带存入的空请求抛出，核对放回路由之后。
