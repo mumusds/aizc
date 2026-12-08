@@ -52,7 +52,7 @@ def _pipe(read: Callable[[int], bytes], sock: socket.socket) -> None:
 
 class Proxy:
     """A local CONNECT proxy. Each connection takes the next of `answers` (the last one repeats) and is recorded in
-    `heads`: the request line and fields as they came, up to the blank line. After an answer written as bytes the
+    `heads`: the request line, fields and blank line as they came. After an answer written as bytes the
     proxy ends its side and records in `after` what the fetcher sent until it closed."""
 
     def __init__(self, address: str = "127.0.0.1", port: int = 0) -> None:
@@ -65,8 +65,11 @@ class Proxy:
         class Handler(socketserver.StreamRequestHandler):
             def handle(self) -> None:
                 head = b""
-                while (line := self.rfile.readline(65537)) not in (b"\r\n", b"\n", b""):
+                while True:  # kept as it came, its blank line included (none when the fetcher closed first)
+                    line = self.rfile.readline(65537)
                     head += line
+                    if line in (b"\r\n", b"\n", b""):
+                        break
                 proxy.heads.append(head)
                 answer = proxy.answers.pop(0) if len(proxy.answers) > 1 else proxy.answers[0]
                 if isinstance(answer, Relay):
@@ -148,7 +151,7 @@ def through(config: AppConfig, proxy: Proxy) -> AppConfig:
 
 def connect(ip: str, port: int) -> bytes:
     authority = f"{ip}:{port}".encode()
-    return b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n"
+    return b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n"
 
 
 def test_a_fetch_goes_through_the_proxy_to_the_checked_address(
@@ -382,10 +385,11 @@ def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
 ) -> None:
     site = sites()
     site.routes["/"] = reply(200, b"ok")
-    released = threading.Event()
+    released, answered = threading.Event(), threading.Event()
 
     def lookup(*args: object, **kwargs: object) -> list[object]:
         released.wait(10)  # held until the test is done with it
+        answered.set()
         raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
@@ -395,6 +399,7 @@ def test_a_proxy_whose_name_takes_too_long_to_resolve_ends_at_the_deadline(
     try:
         with pytest.raises(Failed, match=r"^timed_out$"):
             fetch.fetch(config, site.url(), timeout=0.5)
+        assert not answered.is_set()  # the fetch ended at its deadline, not when the lookup gave up
     finally:
         released.set()
     assert site.requests == []
