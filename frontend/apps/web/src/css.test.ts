@@ -194,6 +194,16 @@ test('a name that is one long word breaks inside the box that shows it: the note
   assert.ok(breaks('.note'), 'the notes above the models table');
   assert.ok(breaks('.toast > span'), "a notice's text");
   assert.ok(breaks('.dialog__title'), "a dialog's title (the test dialog names the entry)");
+  assert.ok(breaks('.row__foot .tag__name'), "a receipt's tag, whole (ADR-044): not cut short with an ellipsis");
+  assert.ok(
+    rules.some(
+      ({ selector, context, declarations }) =>
+        context === '' &&
+        selector === '.row__foot .tag' &&
+        declarations.some(({ property, value }) => property === 'white-space' && value === 'normal'),
+    ),
+    "a receipt's tag may take more than one line",
+  );
   // Each is a flex item (of the toast, of the dialog's head): it may shrink below its longest word only with no
   // minimum width.
   for (const item of ['.toast > span', '.dialog__title'])

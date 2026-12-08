@@ -130,7 +130,8 @@ const store = {
   current: null as (() => number) | null, // the page's session, to tie each status read to the one it was made in
   timers: new Map<number, { timer: ReturnType<typeof setTimeout>; session: number }>(),
   reads: new Map<number, { read: AbortController; session: number }>(),
-  // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share)
+  // each resource's user tags on the receipts, as the latest-begun status read that gave them has them (share); kept
+  // until the receipts go (forget), even for a resource no receipt shows now: a read begun before may still answer
   tags: new Map<string, { begun: number; tags: string[] }>(),
 };
 
@@ -291,13 +292,11 @@ function share(status: IngestionStatus, number: number) {
     const known = store.tags.get(item.resource_id);
     if (!known || known.begun < number) store.tags.set(item.resource_id, { begun: number, tags: item.tags });
   }
-  const shown = new Set<string>();
   let changed = false;
   const next = store.receipts.map((r) => {
     if (r.status === null) return r;
     let mine = false;
     const items = r.status.items.map((item) => {
-      if (item.resource_id !== null) shown.add(item.resource_id);
       const tags = item.resource_id === null || item.tags === null ? undefined : store.tags.get(item.resource_id)?.tags;
       if (tags === undefined || (tags.length === item.tags?.length && tags.every((t, i) => t === item.tags?.[i]))) {
         return item;
@@ -309,7 +308,6 @@ function share(status: IngestionStatus, number: number) {
     changed = true;
     return { ...r, status: { ...r.status, items } };
   });
-  for (const resource of store.tags.keys()) if (!shown.has(resource)) store.tags.delete(resource); // no row of it left
   if (changed) change(next);
 }
 
