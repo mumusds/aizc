@@ -899,10 +899,11 @@ def test_another_workspace_s_fetch_is_not_taken_by_this_test_s_worker(
     page = browser(live_app)
     other = Saver(page, sign_in(page, account), account, live_db, contract)
     other.save("https://example.org/elsewhere")
+    guarded = worker._workspaces  # as `alone` left it
     monkeypatch.setattr(worker, "_workspaces", lambda _engine: [uuid.UUID(str(account.workspace_id))])
     while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):  # its save's job alone
         pass
-    monkeypatch.setattr(worker, "_workspaces", lambda _engine: [uuid.UUID(str(saver.account.workspace_id))])
+    monkeypatch.setattr(worker, "_workspaces", guarded)
     site.routes["/a"] = reply(200, PAGE, HTML)
     saver.save(link(site, "/a"))
     run()
