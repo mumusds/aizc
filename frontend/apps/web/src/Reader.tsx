@@ -7,6 +7,7 @@ import { type Block, Blocks, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
 import { useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
+import { classes } from './ui/classes.ts';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
 
 export const ITEM = /^\/item\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
@@ -35,6 +36,8 @@ const VIEWS: readonly [View, MessageKey][] = [
   ['summary', 'reader.view.summary'],
 ];
 const VIEWED = new Set(['article', 'document']); // the types with three views (the prototype's)
+const STEP = 0.4; // j and k scroll by this share of the window: a few paragraphs, the last lines still in sight
+const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
 
 type Loaded =
   | { state: 'loading' }
@@ -89,6 +92,61 @@ export function Reader({ id }: { id: string }) {
     })();
     return () => stop.abort();
   }, [call, id, attempt]);
+
+  // ADR-076: the contents follow the reading. The current section is the last heading listed whose top has passed the
+  // upper third of the window; at the end of a page scrolled down, the last one.
+  const [current, setCurrent] = useState<string | null>(null);
+  const listed =
+    loaded.state === 'ready' && view === 'clean' && loaded.content
+      ? headings(loaded.content.blocks)
+          .map((heading) => heading.id)
+          .join(' ')
+      : '';
+  useEffect(() => {
+    const order = listed === '' ? [] : listed.split(' ');
+    const follow = () => {
+      const line = window.innerHeight / 3;
+      const bottom =
+        window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 1;
+      const passed = order.filter((each) => {
+        const top = document.getElementById(`h-${each}`)?.getBoundingClientRect().top;
+        return top !== undefined && top <= line;
+      });
+      setCurrent((bottom ? order.at(-1) : passed.at(-1)) ?? null);
+    };
+    follow();
+    window.addEventListener('scroll', follow, { passive: true });
+    window.addEventListener('resize', follow);
+    return () => {
+      window.removeEventListener('scroll', follow);
+      window.removeEventListener('resize', follow);
+    };
+  }, [listed]);
+
+  // docs/14 §4: j and k scroll, o opens the original. Not while an input method composes, with a modifier, in a field,
+  // or while a dialog is open (its keys are its own).
+  const source = loaded.state === 'ready' ? loaded.resource.original_url : null;
+  const ready = loaded.state === 'ready';
+  useEffect(() => {
+    if (!ready) return;
+    const press = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target?.closest('input, textarea, select, [contenteditable]') || target?.isContentEditable) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      if (event.key === 'j' || event.key === 'k') {
+        event.preventDefault();
+        const step = Math.round(window.innerHeight * STEP) * (event.key === 'j' ? 1 : -1);
+        window.scrollBy({ top: step, behavior: reducedMotion() ? 'auto' : 'smooth' });
+      } else if (event.key === 'o' && source !== null) {
+        event.preventDefault();
+        window.open(source, '_blank', 'noopener,noreferrer');
+      }
+    };
+    document.addEventListener('keydown', press);
+    return () => document.removeEventListener('keydown', press);
+  }, [ready, source]);
 
   const back = (
     <a
@@ -158,12 +216,12 @@ export function Reader({ id }: { id: string }) {
           <a
             key={heading.id}
             href={`#h-${heading.id}`}
-            className={Number(heading.attrs.level) === 3 ? 'l3' : undefined}
+            className={classes(Number(heading.attrs.level) === 3 && 'l3', heading.id === current && 'is-on')}
+            aria-current={heading.id === current ? 'location' : undefined}
             onClick={(event) => {
               event.preventDefault();
-              const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
               document.getElementById(`h-${heading.id}`)?.scrollIntoView({
-                behavior: reduced ? 'auto' : 'smooth',
+                behavior: reducedMotion() ? 'auto' : 'smooth',
                 block: 'start',
               });
             }}

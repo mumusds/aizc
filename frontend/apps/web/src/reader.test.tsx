@@ -274,10 +274,10 @@ test('the contents list the headings of levels 1 to 3 and take the reader to eac
   assert.equal(toc.getAttribute('aria-label'), zh['reader.contents']);
   const entries = [...toc.querySelectorAll('a[href^="#h-"]')];
   assert.deepEqual(
-    entries.map((a) => [a.textContent, a.className]),
+    entries.map((a) => [a.textContent, a.classList.contains('l3')]),
     [
-      ['第一节', ''],
-      ['细节', 'l3'],
+      ['第一节', false],
+      ['细节', true],
     ],
   );
   const target = container.querySelector(`#h-${BLOCKS[2]?.id}`) as HTMLElement;
@@ -609,4 +609,129 @@ test('an image opened large stays within its dialog; the image that opens it, wi
     ['100%', '100%'],
   );
   assert.equal(value('.figure__large', 'height'), 'auto');
+});
+
+// ADR-076: the contents follow the reading; j and k scroll, o opens the original (docs/14 §4, §5).
+/** Sets `name` on `target` for a test; the returned function puts back what was there. */
+function stub(target: object, name: string, value: unknown): () => void {
+  const before = Object.getOwnPropertyDescriptor(target, name);
+  Object.defineProperty(target, name, { value, configurable: true, writable: true });
+  return () => (before ? Object.defineProperty(target, name, before) : Reflect.deleteProperty(target, name));
+}
+const restores: (() => void)[] = [];
+afterEach(() => {
+  for (const restore of restores.splice(0).reverse()) restore();
+});
+
+test('the contents follow the reading: the last heading past the upper third of the window, the last at the end', async () => {
+  const { container } = await reader();
+  const [first, second] = [BLOCKS[0], BLOCKS[2]].map(
+    (each) => container.querySelector(`#h-${each?.id}`) as HTMLElement,
+  );
+  assert.ok(first && second);
+  const tops = { first: 0, second: 0 };
+  first.getBoundingClientRect = () => ({ top: tops.first }) as DOMRect;
+  second.getBoundingClientRect = () => ({ top: tops.second }) as DOMRect;
+  const third = dom.window.innerHeight / 3;
+  const on = () =>
+    [...container.querySelectorAll('nav.toc a[href^="#h-"]')].map((a) => [
+      a.textContent,
+      a.getAttribute('aria-current'),
+      a.classList.contains('is-on'),
+    ]);
+  const scroll = async (first: number, second: number, event = 'scroll') => {
+    Object.assign(tops, { first, second });
+    await act(async () => {
+      dom.window.dispatchEvent(new dom.window.Event(event));
+    });
+  };
+  await scroll(third + 1, third + 500);
+  assert.deepEqual(on(), [
+    ['第一节', null, false],
+    ['细节', null, false],
+  ]); // none read yet
+  await scroll(third, third + 500);
+  assert.deepEqual(on(), [
+    ['第一节', 'location', true],
+    ['细节', null, false],
+  ]);
+  await scroll(-400, third - 1, 'resize');
+  assert.deepEqual(on(), [
+    ['第一节', null, false],
+    ['细节', 'location', true],
+  ]);
+  // At the end of a page scrolled down, the last heading, though it never reaches the third.
+  restores.push(stub(dom.window, 'scrollY', 1000));
+  restores.push(stub(document.documentElement, 'scrollHeight', dom.window.innerHeight + 1000));
+  await scroll(-400, third + 100);
+  assert.deepEqual(on()[1], ['细节', 'location', true]);
+  restores.push(stub(document.documentElement, 'scrollHeight', dom.window.innerHeight + 3000));
+  await scroll(-400, third + 100);
+  assert.deepEqual(on()[0], ['第一节', 'location', true]);
+});
+
+test('j and k scroll by four tenths of the window, o opens the original; not in a field, with a modifier, while composing or in a dialog', async () => {
+  const scrolled: unknown[] = [];
+  const opened: unknown[][] = [];
+  restores.push(stub(dom.window, 'scrollBy', (options: unknown) => void scrolled.push(options)));
+  restores.push(stub(dom.window, 'open', (...args: unknown[]) => void opened.push(args)));
+  const { container, click } = await reader(`/item/${ID}`, { content: () => page(archived()) });
+  const press = (key: string, init: KeyboardEventInit = {}, target: EventTarget = document.body) =>
+    act(async () => {
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+    });
+  const step = Math.round(dom.window.innerHeight * 0.4);
+  await press('j');
+  await press('k');
+  await press('o');
+  assert.deepEqual(scrolled, [
+    { top: step, behavior: 'smooth' },
+    { top: -step, behavior: 'smooth' },
+  ]);
+  assert.deepEqual(opened, [[RESOURCE.original_url, '_blank', 'noopener,noreferrer']]);
+  restores.push(stub(dom.window, 'matchMedia', () => ({ matches: true })));
+  await press('j');
+  assert.deepEqual(scrolled.at(-1), { top: step, behavior: 'auto' }); // motion reduced (docs/14 §9)
+  scrolled.length = 0;
+  opened.length = 0;
+  const field = container.appendChild(document.createElement('input'));
+  for (const [key, init, target] of [
+    ['j', { ctrlKey: true }, document.body],
+    ['k', { metaKey: true }, document.body],
+    ['o', { altKey: true }, document.body],
+    ['j', { isComposing: true }, document.body],
+    ['j', { keyCode: 229 }, document.body],
+    ['J', {}, document.body],
+    ['j', {}, field],
+    ['o', {}, field],
+  ] as const)
+    await press(key, init, target);
+  // Taken by another handler first (one nearer the target, which stopped its default).
+  const taken = (event: Event) => event.preventDefault();
+  document.body.addEventListener('keydown', taken);
+  await press('j');
+  document.body.removeEventListener('keydown', taken);
+  await click(container.querySelector('.figure__open'));
+  await press('j', {}, document.querySelector('[role="dialog"]') as HTMLElement);
+  await press('o');
+  assert.deepEqual([scrolled, opened], [[], []]);
+});
+
+test('o does nothing for an item with no source; the keys stop with the page', async () => {
+  const scrolled: unknown[] = [];
+  const opened: unknown[][] = [];
+  restores.push(stub(dom.window, 'scrollBy', (options: unknown) => void scrolled.push(options)));
+  restores.push(stub(dom.window, 'open', (...args: unknown[]) => void opened.push(args)));
+  await reader(`/item/${ID}`, { resource: () => json(200, { ...RESOURCE, original_url: null }) });
+  const press = (key: string) =>
+    act(async () => {
+      document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+  await press('o');
+  assert.deepEqual(opened, []);
+  await mounted?.();
+  mounted = null;
+  await press('j');
+  await press('o');
+  assert.deepEqual([scrolled, opened], [[], []]);
 });

@@ -23,6 +23,11 @@
   color: var(--text-2);
   text-decoration: none;
 }
+.toc a.is-on {
+  border-left-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
 .toc a.l3 {
   padding-left: var(--s-5);
   font-size: var(--fs-xs);
