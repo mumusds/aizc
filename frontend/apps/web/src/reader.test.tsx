@@ -137,7 +137,7 @@ async function reader(path = `/item/${ID}`, answers: Answers = {}) {
     if (at === '/settings/preferences') return json(200, {});
     if (at === `/resources/${ID}`) return answers.resource?.() ?? json(200, RESOURCE);
     if (at === `/resources/${ID}/content`) return answers.content?.() ?? json(200, CONTENT);
-    if (at === `/resources/${ID}/annotations`) return json(200, { items: [] }); // the notes' own tests: highlights.test.tsx
+    if (at === `/resources/${ID}/annotations`) return json(200, { items: [] }); // the notes' own tests: highlights.test.tsx, notes.test.tsx
     if (at === `/resources/${ID}/refresh` && answers.refresh) return answers.refresh();
     if (at === `/jobs/${JOB}` && answers.job) return answers.job();
     throw new Error(`unexpected ${url}`);

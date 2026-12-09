@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type Annotation, type Painted, painted } from './annotations.ts';
+import { type Annotation, type Color, type Painted, painted } from './annotations.ts';
 import { ApiFailure } from './api.ts';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
+import { NoteDialog, Notes } from './Notes.tsx';
+import { useNotify } from './notices.tsx';
 import { followed, jobOf } from './probes.ts';
 import { type Block, Blocks, Highlights, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
-import { useApi } from './session.tsx';
+import { SessionEnded, useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
 import { classes } from './ui/classes.ts';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -47,6 +49,11 @@ type Loaded =
   | Ready;
 type Ready = { state: 'ready'; resource: Resource; content: Content | null; notes: Annotation[] };
 
+/** A write refused because the note changed or went meanwhile (412, 404): what the page holds is old. */
+const stale = (failure: unknown) => failure instanceof ApiFailure && (failure.status === 412 || failure.status === 404);
+/** A note's change or removal is sent with the revision read (If-Match): one changed meanwhile is refused (412). */
+const ifMatch = (note: Annotation) => ({ 'If-Match': `"${note.revision}"` });
+
 /** The headings of the contents (levels 1–3), in document order, folded ones too, excluded ones not. */
 function headings(blocks: Block[], into: Block[] = []): Block[] {
   for (const block of blocks) {
@@ -70,6 +77,9 @@ export function Reader({ id }: { id: string }) {
   const [view, setView] = useState<View>('clean');
   const [attempt, setAttempt] = useState(0);
   const [images, setImages] = useState<'idle' | 'busy' | 'tried'>('idle');
+  const notify = useNotify();
+  const [editing, setEditing] = useState<string | null>(null); // the note whose dialog is open
+  const [saving, setSaving] = useState<'idle' | 'busy' | 'failed'>('idle');
   const left = useRef<AbortController | null>(null); // aborted when the page goes: a retry under way stops there
   useEffect(() => {
     const over = new AbortController();
@@ -221,13 +231,73 @@ export function Reader({ id }: { id: string }) {
       if (!over.signal.aborted) setImages('tried');
     }
   };
+  // ADR-079 point 3: a note's changes and its removal, with the revision read. A 412 or a 404 means it changed or went
+  // meanwhile: the notes are read again and nothing is overwritten.
+  const setNotes = (change: (list: Annotation[]) => Annotation[]) =>
+    setLoaded((now) => (now.state === 'ready' ? { ...now, notes: change(now.notes) } : now));
+  const readNotes = async () => {
+    const over = left.current;
+    if (!over) return;
+    try {
+      const path = `/resources/${id}/annotations`;
+      const list = await call<{ items: Annotation[] }>('GET', path, undefined, { signal: over.signal });
+      setNotes(() => list.items);
+    } catch {
+      // the page shows what it had: the next change is checked again by its revision
+    }
+  };
+  const changedMeanwhile = () => {
+    notify('reader.annotation.changed', 'warn');
+    void readNotes();
+  };
+  const save = async (note: Annotation, written: string, color: Color) => {
+    const over = left.current;
+    if (!over) return;
+    setSaving('busy');
+    try {
+      const changed = { ...note.anchor, note: written, color };
+      const options = { headers: ifMatch(note), signal: over.signal };
+      const saved = await call<Annotation>('PATCH', `/annotations/${note.id}`, changed, options);
+      setNotes((list) => list.map((each) => (each.id === saved.id ? saved : each)));
+      setEditing(null);
+      setSaving('idle');
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return;
+      if (stale(failure)) {
+        setEditing(null);
+        setSaving('idle');
+        changedMeanwhile();
+      } else setSaving('failed');
+    }
+  };
+  const remove = async (note: Annotation) => {
+    const over = left.current;
+    if (!over) return;
+    try {
+      const gone = { headers: ifMatch(note), signal: over.signal };
+      await call('DELETE', `/annotations/${note.id}`, undefined, gone);
+      setNotes((list) => list.filter((each) => each.id !== note.id));
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return;
+      if (stale(failure)) changedMeanwhile();
+      else notify('reader.annotation.failed', 'danger');
+    }
+  };
   const version = resource.current_version_id ?? '';
-  // ADR-079 point 2: the notes on the version shown, painted where their quotes are.
-  const paint = content ? painted(content.blocks, notes, version) : new Map<string, Painted[]>();
+  // ADR-079 point 2: the notes on the version shown, painted where their quotes are (the clean text only: the side
+  // column's quotes go to them).
+  const paint = view === 'clean' && content ? painted(content.blocks, notes, version) : new Map<string, Painted[]>();
+  const shownNotes = new Set([...paint.values()].flat().map((each) => each.id));
+  const go = (note: string) =>
+    document.querySelector(`mark[data-annotation="${note}"]`)?.scrollIntoView({
+      behavior: reducedMotion() ? 'auto' : 'smooth',
+      block: 'center',
+    });
+  const open = notes.find((each) => each.id === editing);
   const toc = view === 'clean' && content ? headings(content.blocks) : [];
   const mark = markFor(resource.type, resource.subtype);
   return (
-    <main className="reader">
+    <main className={classes('reader', content && 'reader--aside')}>
       <nav className="toc" aria-label={text('reader.contents')}>
         {back}
         {toc.map((heading) => (
@@ -290,7 +360,7 @@ export function Reader({ id }: { id: string }) {
             <Retry.Provider
               value={{ busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }}
             >
-              <Highlights.Provider value={{ byBlock: paint }}>
+              <Highlights.Provider value={{ byBlock: paint, open: setEditing }}>
                 <Blocks blocks={content.blocks} />
               </Highlights.Provider>
             </Retry.Provider>
@@ -303,6 +373,35 @@ export function Reader({ id }: { id: string }) {
           )}
         </div>
       </article>
+      {content && (
+        <aside className="aside">
+          <Notes
+            notes={notes}
+            version={version}
+            painted={shownNotes}
+            onGo={go}
+            onEdit={setEditing}
+            onDelete={(note) => void remove(note)}
+          />
+        </aside>
+      )}
+      {open && (
+        <NoteDialog
+          key={open.id}
+          title={text('reader.annotation.edit_title')}
+          quote={open.anchor.quote}
+          note={open.anchor.note}
+          color={open.anchor.color}
+          required={false}
+          busy={saving === 'busy'}
+          failed={saving === 'failed'}
+          onSave={(written, color) => void save(open, written, color)}
+          onClose={() => {
+            setEditing(null);
+            setSaving('idle');
+          }}
+        />
+      )}
     </main>
   );
 }

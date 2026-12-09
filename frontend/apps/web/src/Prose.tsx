@@ -39,14 +39,15 @@ export interface ImagesRetry {
 export const Retry = createContext<ImagesRetry | null>(null);
 
 /**
- * The highlights the reader paints (T027, ADR-079 point 2): by block id, the stretches of its text. Elsewhere (search
- * snippets, the answer's citations) there are none.
+ * The highlights the reader paints (T027, ADR-079 point 2): by block id, the stretches of its text, and what a click on
+ * one opens. Elsewhere (search snippets, the answer's citations) there are none.
  */
 export interface Highlighting {
   byBlock: ReadonlyMap<string, readonly Painted[]>;
+  open: (id: string) => void;
 }
 export const Highlights = createContext<Highlighting | null>(null);
-type Paint = { list: readonly Painted[] } | null;
+type Paint = { list: readonly Painted[]; open: (id: string) => void } | null;
 
 /** Whether an image can be fetched again (ADR-071): missing, with its address (the images job's own test). */
 export const retryable = (block: Block) =>
@@ -85,6 +86,7 @@ function leaves(text: string, from: number, to: number, paint: Paint): ReactNode
         key={`h${start}`}
         className={`hl hl--${over.color}${over.noted ? ' hl--noted' : ''}`}
         data-annotation={over.id}
+        onClick={() => paint.open(over.id)}
       >
         {shown}
       </mark>
@@ -139,7 +141,7 @@ export function Inline({ text, marks, paint = null }: { text: string; marks?: un
 /** The highlights of a block, from the reader's (none elsewhere). */
 const paintOf = (highlights: Highlighting | null, id: string): Paint => {
   const list = highlights?.byBlock.get(id);
-  return list ? { list } : null;
+  return highlights && list ? { list, open: highlights.open } : null;
 };
 
 /** Each block, in order: a list's items, a heading's anchor (`h-` and its id) for the contents. */

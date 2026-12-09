@@ -3,6 +3,7 @@
 import type { Block } from './Prose.tsx';
 
 export type Color = 'yellow' | 'green' | 'blue' | 'pink' | 'none';
+export const COLORS: readonly Color[] = ['yellow', 'green', 'blue', 'pink', 'none'];
 
 /** What a highlight is anchored on, with its note and colour (the contract's AnnotationWrite). */
 export interface Anchor {

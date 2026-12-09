@@ -271,7 +271,7 @@ export interface CallOptions {
   stale?: () => boolean;
 }
 export type Call = <T>(
-  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
   body?: unknown,
   options?: CallOptions,
@@ -280,7 +280,12 @@ export type Call = <T>(
 export function useApi(): Call {
   const { ended, current, recheck } = useSession();
   return useCallback(
-    async <T,>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, options: CallOptions = {}) => {
+    async <T,>(
+      method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+      path: string,
+      body?: unknown,
+      options: CallOptions = {},
+    ) => {
       const from = current(); // the session the request goes in: a 401 ends that one only
       try {
         return await api<T>(method, path, body, options.signal, options.headers, options.status);

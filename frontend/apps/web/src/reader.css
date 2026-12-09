@@ -1,12 +1,15 @@
 /* The reader (w08-reader, T008, ADR-074; docs/14 §5): the contents beside the article, the text at most 720px wide,
-   17px with a line height of 1.85, the headings serif. Code and tables scroll across in their own boxes. The side
-   column (notes, related items, versions) comes with its own tasks. */
+   17px with a line height of 1.85, the headings serif. Code and tables scroll across in their own boxes. An item with
+   text has the side column (T027, ADR-079: notes and versions), 280px as in the prototype. */
 .reader {
   display: grid;
   grid-template-columns: 200px minmax(0, var(--reader-max));
   gap: var(--s-6);
   justify-content: center;
   padding: var(--s-6) var(--s-5) var(--s-8);
+}
+.reader--aside {
+  grid-template-columns: 200px minmax(0, var(--reader-max)) 280px;
 }
 .toc {
   position: sticky;
@@ -289,11 +292,70 @@
     min-height: var(--s-7);
   }
 }
+/* The side column (the prototype's .aside and .mini): each section a small heading over its rows. */
+.aside {
+  position: sticky;
+  top: var(--s-5);
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  min-width: 0;
+}
+.aside h3 {
+  margin: 0 0 var(--s-1);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  color: var(--text-2);
+}
+.aside__hint {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+.mini {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-2) 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-sm);
+}
+.mini:last-child {
+  border-bottom: 0;
+}
+.mini__body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mini small {
+  display: block;
+  margin-top: var(--s-1);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.mini__quote {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.mini__quote:hover {
+  text-decoration: underline;
+}
 /* Highlights (ADR-079 point 2): the prototype's mark, 34% of the colour's hue under the text, the text's own colour. */
 .hl {
   background: color-mix(in srgb, var(--hue-amber) 34%, transparent);
   color: inherit;
   padding: 0;
+}
+mark.hl {
+  cursor: pointer;
 }
 .hl--green {
   background: color-mix(in srgb, var(--hue-green) 34%, transparent);
@@ -311,11 +373,44 @@
   text-decoration: underline dotted var(--text-3);
   text-underline-offset: 0.2em;
 }
+.swatch-dot {
+  flex: none;
+  width: var(--s-3);
+  height: var(--s-3);
+  margin-top: var(--s-1);
+  border-radius: 50%;
+  border: 1px solid var(--line);
+}
+/* A note's colour (ADR-079 point 3): five choices in a row, each its dot and its name. */
+.colors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2) var(--s-4);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.colors legend {
+  margin-bottom: var(--s-1);
+  padding: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.colors__one {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-1);
+  font-size: var(--fs-sm);
+}
+.colors__one .swatch-dot {
+  margin-top: 0;
+}
 @media (max-width: 1100px) {
   .reader {
     grid-template-columns: minmax(0, var(--reader-max));
   }
-  .toc {
+  .toc,
+  .aside {
     position: static;
   }
 }
