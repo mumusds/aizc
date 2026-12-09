@@ -26,6 +26,7 @@ M1_AUTHORS = """ALTER TABLE content_versions DROP CONSTRAINT content_versions_au
                 ADD CONSTRAINT content_versions_author_kind_check CHECK (author_kind IN ('parser','user')) NOT VALID"""
 AUTHORS = """SELECT pg_get_constraintdef(oid) FROM pg_constraint
              WHERE conrelid = 'content_versions'::regclass AND conname = 'content_versions_author_kind_check'"""
+ADR_065 = "CHECK ((author_kind = ANY (ARRAY['parser'::text, 'user'::text, 'ai'::text])))"  # as PostgreSQL 17 shows it
 
 
 @pytest.fixture
@@ -169,7 +170,6 @@ def test_techvault_migrate_takes_a_database_m1_made_to_0002(
     database put back to 0001 with M1's authors, then put right again whatever happens."""
     ingestion, resource = m1_save(agent, run)
     with psycopg.connect(live_db.admin_url) as su:
-        made = su.execute(AUTHORS).fetchall()  # as 0001 makes it since ADR-065
         su.execute(M1_AUTHORS)
         su.execute("UPDATE alembic.alembic_version SET version_num = '0001' WHERE version_num = '0002'")
     try:
@@ -181,8 +181,7 @@ def test_techvault_migrate_takes_a_database_m1_made_to_0002(
         with psycopg.connect(live_db.admin_url) as su:
             v0002.mend_authors(su)
             su.execute("UPDATE alembic.alembic_version SET version_num = '0002' WHERE version_num = '0001'")
-    assert (revision, mended) == ("0002", made)
-    assert "'ai'::text" in made[0][0]
+    assert (revision, mended) == ("0002", [(ADR_065,)])
     assert [job[1] for job in markdown_jobs(saver)] == [markdowning.markdown_key(resource, MARKDOWN)]
     run()
     assert article_of(saver, ingestion)[1] == "ready"
