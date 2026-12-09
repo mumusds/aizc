@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Path
 from sqlalchemy import text
 
 from app.api import schemas
-from app.api.jobs import ATTEMPTS_MAX, LOCK_JOB, REQUEUE, ROUND
+from app.api.jobs import ATTEMPTS_MAX, REQUEUE, ROUND
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError
 from app.fetching import fetchable
@@ -28,9 +28,11 @@ RESOURCE = text(
     """SELECT type, source_artifact_id, deleted_at, library_state FROM resources
        WHERE workspace_id = :ws AND id = :id"""
 )
+# The resource's latest fetch job, its row locked: none when it was never fetched, or when the row was cleared after
+# its retention (docs/16). A wait for the lock ends with the row as it is then (its state and attempt read afresh).
 LATEST_FETCH = text(
-    """SELECT id FROM jobs WHERE workspace_id = :ws AND type = :fetch AND payload->>'resource_id' = :id
-       ORDER BY created_at DESC, id DESC LIMIT 1"""
+    """SELECT id, state, attempt FROM jobs WHERE workspace_id = :ws AND type = :fetch AND payload->>'resource_id' = :id
+       ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
 
 
@@ -49,15 +51,9 @@ def refresh_resource(
         raise ApiError("not_found")
     if body.target != "content" or not fetchable(resource):
         raise ApiError("invalid_state")
-    latest = conn.execute(
-        LATEST_FETCH, {"ws": p.workspace_id, "fetch": FETCH, "id": str(resource_id)}
-    ).scalar_one_or_none()
-    if latest is None:  # never fetched, or its job's row cleared after its retention (docs/16)
-        raise ApiError("invalid_state")
-    params = {"ws": p.workspace_id, "id": latest}
-    job = conn.execute(LOCK_JOB, params).one_or_none()
+    job = conn.execute(LATEST_FETCH, {"ws": p.workspace_id, "fetch": FETCH, "id": str(resource_id)}).one_or_none()
     still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if job is None or job.state not in ENDED_WITHOUT_PAGE or job.attempt >= ATTEMPTS_MAX:
         raise ApiError("invalid_state")
-    conn.execute(REQUEUE, params | {"round": ROUND, "most": ATTEMPTS_MAX})
-    return schemas.JobReceipt(job_id=latest, status_url=f"/api/v1/jobs/{latest}")
+    conn.execute(REQUEUE, {"ws": p.workspace_id, "id": job.id, "round": ROUND, "most": ATTEMPTS_MAX})
+    return schemas.JobReceipt(job_id=job.id, status_url=f"/api/v1/jobs/{job.id}")

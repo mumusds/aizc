@@ -252,6 +252,30 @@ def a_later_job(saver: Saver, resource: Any) -> None:
         )
 
 
+def a_later_job_of_another_type(saver: Saver, resource: Any) -> None:
+    """A later job of another stage whose payload names the resource too, failed: only a fetch job is fetched again."""
+    later = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            """INSERT INTO jobs(id, workspace_id, type, payload, dedupe_key, state, attempt, created_at)
+               SELECT %s, workspace_id, 'usage_rollup', jsonb_build_object('resource_id', %s::text), %s, 'failed', 1,
+                      created_at + interval '1 second'
+               FROM jobs WHERE id = %s""",
+            (later, str(resource), f"usage_rollup:{later}", fetch_job_id(saver)),
+        )
+
+
+def test_only_the_resource_s_fetch_job_is_queued_again(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    _, _, resource = blocked(saver, site, run)
+    a_later_job_of_another_type(saver, resource)
+    assert refresh(saver, resource).status_code == 202
+    assert job_row(saver)[:3] == ("queued", 1, 4)
+    assert saver.rows(
+        "SELECT state, max_attempts FROM jobs WHERE workspace_id = %s AND type = 'usage_rollup'",
+        saver.account.workspace_id,
+    ) == [("failed", 3)]
+
+
 @pytest.mark.parametrize(
     "change",
     [
