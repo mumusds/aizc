@@ -1,0 +1,324 @@
+"""getAsset (ADR-051) against the live database and an object store in the test's own directory: an original comes
+back byte for byte with headers that keep a browser from running or sniffing it; only the caller's workspace's
+available originals are found, all else is the same 404; a corrupt original sends none of its bytes."""
+
+import hashlib
+import os
+import secrets
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import Account, Contract, LiveDatabase, bearer, browser, sign_in, writes
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
+
+from app import storage
+from app.api import assets
+from app.config import AppConfig
+from app.db import WORKSPACE_SETTING, create_db_engine
+from app.main import create_app
+
+WARC = b"WARC/1.1\r\nWARC-Type: resource\r\nContent-Length: 2\r\n\r\nok\r\n\r\n"
+HEADERS = {
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox",
+    "cross-origin-resource-policy": "same-origin",
+    "cache-control": "private, no-store",
+}
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Path:
+    root = tmp_path / "objects"
+    root.mkdir(mode=0o700)
+    return root
+
+
+@pytest.fixture
+def app(live_config: AppConfig, store: Path) -> Iterator[FastAPI]:
+    made = create_app(live_config.model_copy(update={"object_store_path": store}))
+    yield made
+    made.state.engine.dispose()
+
+
+@pytest.fixture
+def engine(live_db: LiveDatabase) -> Iterator[Engine]:
+    made = create_db_engine(live_db.app_url, pool_size=1)
+    yield made
+    made.dispose()
+
+
+class User:
+    def __init__(self, app: FastAPI, account: Account) -> None:
+        self.account = account
+        self.page = browser(app)
+        self.csrf = sign_in(self.page, account)
+
+    def token(self, scopes: list[str]) -> dict[str, str]:
+        issued = self.page.post(
+            "/api/v1/tokens",
+            json={"name": "reader", "scopes": scopes, "expires_at": "2099-01-01T00:00:00Z"},
+            headers=writes(self.csrf),
+        )
+        assert issued.status_code == 201, issued.text
+        return bearer(issued.json()["token"])
+
+
+@pytest.fixture
+def user(app: FastAPI, make_account: Callable[..., Account]) -> User:
+    return User(app, make_account())
+
+
+@pytest.fixture
+def stash(engine: Engine, app: FastAPI) -> Callable[..., storage.Stored]:
+    """Stores bytes as an original of the account's workspace, through app.storage, as the fetch job does."""
+    config: AppConfig = app.state.config
+
+    def put(account: Account, data: bytes, media_type: str, filename: str | None = None) -> storage.Stored:
+        with engine.begin() as conn:
+            conn.execute(
+                text("SELECT set_config(:name, :ws, true)"),
+                {"name": WORKSPACE_SETTING, "ws": str(account.workspace_id)},
+            )
+            return storage.put(conn, config, account.workspace_id, data, media_type, filename)
+
+    return put
+
+
+def path_of(store: Path, account: Account, stored: storage.Stored) -> Path:
+    return store / str(account.workspace_id) / stored.sha256[:2] / stored.sha256
+
+
+def get(client: TestClient, artifact: Any, headers: dict[str, str] | None = None) -> Any:
+    return client.get(f"/api/v1/assets/{artifact}", headers=headers or {})
+
+
+def test_a_session_downloads_an_original_byte_for_byte_with_headers_that_keep_it_inert(
+    user: User, stash: Callable[..., storage.Stored]
+) -> None:
+    stored = stash(user.account, WARC, "application/warc")
+    response = get(user.page, stored.id)
+    assert response.status_code == 200
+    assert response.content == WARC
+    assert {name: response.headers[name] for name in HEADERS} == HEADERS
+    assert response.headers["content-type"] == "application/warc"
+    assert response.headers["content-disposition"] == "attachment"
+    assert response.headers["content-length"] == str(len(WARC))
+
+
+def test_a_token_needs_resource_read(user: User, stash: Callable[..., storage.Stored], contract: Contract) -> None:
+    stored = stash(user.account, WARC, "application/warc")
+    allowed = get(user.page, stored.id, user.token(["resource:read"]))
+    assert (allowed.status_code, allowed.content) == (200, WARC)
+    refused = get(user.page, stored.id, user.token(["ingest:write", "jobs:read"]))
+    assert refused.status_code == 403
+    assert contract.check("getAsset", refused)["error"]["code"] == "insufficient_scope"
+
+
+def test_no_credentials_is_unauthenticated(
+    app: FastAPI, user: User, stash: Callable[..., storage.Stored], contract: Contract
+) -> None:
+    stored = stash(user.account, WARC, "application/warc")
+    response = get(browser(app), stored.id)
+    assert response.status_code == 401
+    assert contract.check("getAsset", response)["error"]["code"] == "unauthenticated"
+
+
+def not_found(response: Any, contract: Contract) -> dict[str, Any]:
+    assert response.status_code == 404
+    error = dict(contract.check("getAsset", response)["error"])
+    error.pop("trace_id")
+    return error
+
+
+def test_another_workspace_s_original_is_as_unknown_as_none_at_all(
+    app: FastAPI,
+    user: User,
+    make_account: Callable[..., Account],
+    stash: Callable[..., storage.Stored],
+    contract: Contract,
+) -> None:
+    other = make_account()
+    theirs = stash(other, WARC, "application/warc")  # the same content: the same hash, another workspace's copy
+    stash(user.account, WARC, "application/warc")
+    elsewhere = not_found(get(user.page, theirs.id), contract)
+    nowhere = not_found(get(user.page, uuid.uuid4()), contract)
+    assert elsewhere == nowhere
+    assert elsewhere["code"] == "not_found"
+    own = User(app, other)
+    assert get(own.page, theirs.id).content == WARC  # theirs is there, for them
+
+
+@pytest.mark.parametrize("state", ["staged", "quarantined", "deleted"])
+def test_an_original_that_is_not_available_is_not_found(
+    user: User, stash: Callable[..., storage.Stored], live_db: LiveDatabase, contract: Contract, state: str
+) -> None:
+    stored = stash(user.account, WARC, "application/warc")
+    with live_db.admin() as su:
+        su.execute(
+            "UPDATE artifacts SET state = %s, deleted_at = CASE WHEN %s = 'deleted' THEN now() END WHERE id = %s",
+            (state, state, stored.id),
+        )
+    assert not_found(get(user.page, stored.id), contract) == not_found(get(user.page, uuid.uuid4()), contract)
+
+
+def test_an_id_that_is_no_uuid_is_refused(user: User, contract: Contract) -> None:
+    response = get(user.page, "x-1")
+    assert response.status_code == 422
+    assert contract.check("getAsset", response)["error"]["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "sent_as", "kind"),
+    [
+        ("image/png", "image/png", "inline"),
+        ("image/jpeg", "image/jpeg", "inline"),
+        ("image/gif", "image/gif", "inline"),
+        ("IMAGE/WEBP", "image/webp", "inline"),
+        ("image/avif", "image/avif", "inline"),
+        ("image/svg+xml", "image/svg+xml", "attachment"),  # SVG may carry script
+        ("text/html", "text/html", "attachment"),  # no charset added: none is known
+        ("application/xhtml+xml", "application/xhtml+xml", "attachment"),
+        ("text/plain", "text/plain", "attachment"),
+        ("application/pdf", "application/pdf", "attachment"),
+        ("image/x-icon", "image/x-icon", "attachment"),
+        ("text/html; charset=utf-8", "application/octet-stream", "attachment"),  # no valid type/subtype
+        ("image/png ", "application/octet-stream", "attachment"),
+        ("html", "application/octet-stream", "attachment"),
+        ("", "application/octet-stream", "attachment"),
+    ],
+)
+def test_the_server_decides_the_type_and_only_raster_images_are_inline(
+    user: User, stash: Callable[..., storage.Stored], recorded: str, sent_as: str, kind: str
+) -> None:
+    data = secrets.token_bytes(64)
+    stored = stash(user.account, data, recorded)
+    response = get(user.page, stored.id)
+    assert (response.status_code, response.content) == (200, data)
+    assert response.headers["content-type"] == sent_as
+    assert response.headers["content-disposition"] == kind
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "filename", "disposition"),
+    [
+        ("application/pdf", 'Q1 "报告".pdf', "attachment; filename*=UTF-8''Q1%20%22%E6%8A%A5%E5%91%8A%22.pdf"),
+        ("image/png", "a.png", "inline; filename*=UTF-8''a.png"),
+        ("text/plain", "x\r\nSet-Cookie: a=b;.txt", "attachment; filename*=UTF-8''x%0D%0ASet-Cookie%3A%20a%3Db%3B.txt"),
+        ("text/plain", "../../etc/passwd", "attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd"),
+        ("text/plain", "!#$&+-.^_`|~'()*%", "attachment; filename*=UTF-8''!#$&+-.^_`|~%27%28%29%2A%25"),
+    ],
+)
+def test_the_original_file_name_is_given_as_rfc_8187_has_it(
+    user: User, stash: Callable[..., storage.Stored], recorded: str, filename: str, disposition: str
+) -> None:
+    stored = stash(user.account, secrets.token_bytes(16), recorded, filename)
+    response = get(user.page, stored.id)
+    assert response.headers["content-disposition"] == disposition
+    assert "set-cookie" not in response.headers
+
+
+def test_an_original_of_several_pieces_comes_whole(user: User, stash: Callable[..., storage.Stored]) -> None:
+    data = secrets.token_bytes(2 * storage.CHUNK + 12345)
+    stored = stash(user.account, data, "application/octet-stream")
+    response = get(user.page, stored.id)
+    assert response.status_code == 200
+    assert hashlib.sha256(response.content).hexdigest() == stored.sha256
+    assert response.headers["content-length"] == str(len(data))
+
+
+def test_an_empty_original_comes_empty(user: User, stash: Callable[..., storage.Stored]) -> None:
+    stored = stash(user.account, b"", "text/plain")
+    response = get(user.page, stored.id)
+    assert (response.status_code, response.content, response.headers["content-length"]) == (200, b"", "0")
+
+
+def flip_last_byte(path: Path) -> None:
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 0xFF
+    path.write_bytes(bytes(data))
+
+
+def to_a_link(path: Path) -> None:
+    beside = path.with_name("elsewhere")
+    beside.write_bytes(path.read_bytes())  # the same bytes, behind a link: not followed
+    path.unlink()
+    path.symlink_to(beside)
+
+
+@pytest.mark.parametrize("harm", [flip_last_byte, Path.unlink, to_a_link, lambda path: path.write_bytes(b"")])
+def test_a_corrupt_original_sends_none_of_its_bytes(
+    user: User, stash: Callable[..., storage.Stored], store: Path, contract: Contract, harm: Callable[[Path], Any]
+) -> None:
+    """Changed in its last piece: a reply that began before the whole file was checked would have sent the first
+    pieces with a 200."""
+    data = secrets.token_bytes(2 * storage.CHUNK + 7)
+    stored = stash(user.account, data, "application/octet-stream")
+    harm(path_of(store, user.account, stored))
+    response = get(user.page, stored.id)
+    assert response.status_code == 500
+    assert contract.check("getAsset", response)["error"]["code"] == "internal_error"
+    assert data[:64] not in response.content
+
+
+def test_no_object_store_is_unavailable(
+    live_config: AppConfig,
+    make_account: Callable[..., Account],
+    stash: Callable[..., storage.Stored],
+    contract: Contract,
+) -> None:
+    account = make_account()
+    stored = stash(account, WARC, "application/warc")
+    unstored = create_app(live_config.model_copy(update={"object_store_path": None}))
+    try:
+        page = browser(unstored)
+        sign_in(page, account)
+        response = get(page, stored.id)
+    finally:
+        unstored.state.engine.dispose()
+    assert response.status_code == 503
+    assert contract.check("getAsset", response)["error"]["code"] == "unavailable"
+
+
+def open_files() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_every_file_opened_is_closed(
+    user: User, stash: Callable[..., storage.Stored], store: Path, engine: Engine, app: FastAPI
+) -> None:
+    """Whether the reply is sent, fails before it begins, or is never sent at all (dropped once made)."""
+    good = stash(user.account, secrets.token_bytes(storage.CHUNK + 1), "application/octet-stream")
+    bad = stash(user.account, secrets.token_bytes(storage.CHUNK + 1), "application/octet-stream")
+    flip_last_byte(path_of(store, user.account, bad))
+    get(user.page, good.id)  # the connections a request needs made before counting
+    get(user.page, bad.id)
+    before = open_files()
+    for _ in range(3):
+        assert get(user.page, good.id).status_code == 200
+        assert get(user.page, bad.id).status_code == 500
+    assert open_files() == before
+    with engine.begin() as conn:
+        conn.execute(
+            text("SELECT set_config(:name, :ws, true)"),
+            {"name": WORKSPACE_SETTING, "ws": str(user.account.workspace_id)},
+        )
+        found = storage.opened(conn, app.state.config, user.account.workspace_id, good.id)
+    reply = assets.Original(found)
+    kept = str(path_of(store, user.account, good))
+    assert held(found.fd) == kept  # open while the reply is held
+    del reply
+    assert held(found.fd) != kept  # closed once the reply that was never sent is gone (its number free, or reused)
+
+
+def held(fd: int) -> str | None:
+    """What the descriptor is open on, None when it is not open."""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except FileNotFoundError:
+        return None

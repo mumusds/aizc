@@ -27,7 +27,9 @@
 - A transaction that rolls back after `put` leaves a file without a row; removing such files is the collector's
   (ADR-048 point 5).
 - `read` checks the row (row-level security keeps it to the workspace set on the connection, and its key must be
-  the one its workspace and hash give), its state, and the bytes against the row's size and hash.
+  the one its workspace and hash give), its state, and the bytes against the row's size and hash. `opened` checks the
+  same, reading the file a piece at a time, and gives the file open at its start, for a caller that sends it on in
+  pieces (getAsset, ADR-051): what it sends is what was checked, as the store never rewrites a file in place.
 """
 
 import contextlib
@@ -80,6 +82,16 @@ class Stored:
     sha256: str
     size_bytes: int
     media_type: str
+
+
+@dataclass(frozen=True)
+class Opened:
+    """An artifact whose file was found to hold its bytes, and that file, open for reading at its start. Whoever has
+    it closes `fd`."""
+
+    artifact: Stored
+    original_filename: str | None
+    fd: int
 
 
 def object_key(workspace_id: UUID, sha256: str) -> str:
@@ -310,3 +322,48 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
     if not sized or len(data) != row.size_bytes or hashlib.sha256(data).hexdigest() != row.sha256:
         raise Corrupt(str(artifact_id))
     return Stored(row.id, row.sha256, row.size_bytes, row.media_type), data
+
+
+def _digest(fd: int, size: int) -> str | None:
+    """The SHA-256 of the open file's bytes, read a piece at a time, when there are exactly `size` of them; None
+    otherwise (at most one byte past `size` is read)."""
+    digest, read = hashlib.sha256(), 0
+    while read <= size and (piece := os.read(fd, min(CHUNK, size + 1 - read))):
+        digest.update(piece)
+        read += len(piece)
+    return digest.hexdigest() if read == size else None
+
+
+def opened(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUID) -> Opened:
+    """The artifact, and its file open at its start once the whole of it has been read and found to be the
+    artifact's bytes (its size and hash). Raises as `read` does; nothing is left open then."""
+    row = conn.execute(
+        text(
+            """SELECT id, object_key, sha256, size_bytes, media_type, original_filename FROM artifacts
+               WHERE workspace_id = :ws AND id = :id AND state = 'available'"""
+        ),
+        {"ws": workspace_id, "id": artifact_id},
+    ).one_or_none()
+    if row is None:
+        raise NotAvailable(str(artifact_id))
+    if row.object_key != object_key(workspace_id, row.sha256):
+        raise Corrupt(str(artifact_id))
+    fd: int | None = None
+    try:
+        with _directories(config, workspace_id, row.sha256, create=False) as (*_, shard):
+            fd = _regular(shard, row.sha256)
+        if fd is None:
+            raise Corrupt(str(artifact_id))
+        if os.fstat(fd).st_size != row.size_bytes or _digest(fd, row.size_bytes) != row.sha256:
+            raise Corrupt(str(artifact_id))
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException as error:
+        if fd is not None:
+            os.close(fd)
+        if not isinstance(error, OSError):
+            raise
+        if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):  # nothing there, or a link for a directory
+            raise Corrupt(str(artifact_id)) from None
+        raise StorageUnavailable(type(error).__name__) from None
+    stored = Stored(row.id, row.sha256, row.size_bytes, row.media_type)
+    return Opened(stored, row.original_filename, fd)

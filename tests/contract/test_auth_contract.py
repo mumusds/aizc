@@ -28,8 +28,9 @@ SERVED = (
     "R029",
 )  # requirements whose operations are implemented so far
 # Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
-# readiness comes with its own task. (R037's searchKnowledge came with T037, its createIngestion with T001.)
-SERVED_AHEAD: dict[str, str] = {"liveness": "R036"}
+# readiness comes with its own task; R006's getAsset came with T006's fifth slice (ADR-051), its getContent comes with
+# T007. (R037's searchKnowledge came with T037, its createIngestion with T001.)
+SERVED_AHEAD: dict[str, str] = {"liveness": "R036", "getAsset": "R006"}
 MODELS: dict[str, type[BaseModel]] = {
     name: getattr(schemas, name)
     for name in (
