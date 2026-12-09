@@ -15,7 +15,9 @@ highlights and notes, each anchored on a quote in one block of one of its versio
 A create or an update takes the resource's row (FOR SHARE) before it reads the current version or the annotation: a
 version being made current, and the annotations being moved to it (annotating.relocate, in that same transaction,
 which takes the resource's row first too), are waited for, so no annotation is anchored on a version that has just
-stopped being the current one, and no two writes wait for each other. A NUL is no character the database keeps: in a
+stopped being the current one, and no two writes wait for each other. A write that may have waited for a lock checks
+its caller is still signed in right after it (still_signed_in): one signed out meanwhile is 401, and learns nothing of
+what it waited for. A NUL is no character the database keeps: in a
 note it is 422 (in the anchor it cannot be in the block, 422 as well). Bodies are not cached on the way.
 """
 
@@ -27,7 +29,7 @@ from sqlalchemy import Connection, Row, text
 
 from app import annotating, precondition
 from app.api import schemas
-from app.auth import AuthContext, authenticated_transaction, policy
+from app.auth import AuthContext, Principal, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError
 
 router = APIRouter()
@@ -53,14 +55,16 @@ def _shown(row: Row[Any]) -> schemas.Annotation:
     )
 
 
-def _checked(conn: Connection, ws: UUID, resource: UUID, body: schemas.AnnotationWrite) -> None:
+def _checked(conn: Connection, p: Principal, resource: UUID, body: schemas.AnnotationWrite) -> None:
     """A new anchor: on the resource's current version, its quote in an anchored block with its words around it."""
+    ws = p.workspace_id
     if "\x00" in body.note:
         raise ApiError("invalid_request", details={"fields": ["body.note"]})
     held = conn.execute(
         text("SELECT current_version_id FROM resources WHERE workspace_id = :ws AND id = :r FOR SHARE"),
         {"ws": ws, "r": resource},
     ).one_or_none()
+    still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if held is None:
         raise ApiError("not_found")
     document = conn.execute(
@@ -78,11 +82,12 @@ def _checked(conn: Connection, ws: UUID, resource: UUID, body: schemas.Annotatio
         raise ApiError("invalid_request", details={"fields": ["body.quote", "body.prefix", "body.suffix"]})
 
 
-def _locked(conn: Connection, ws: UUID, annotation: UUID, if_match: str) -> Row[Any]:
+def _locked(conn: Connection, p: Principal, annotation: UUID, if_match: str) -> Row[Any]:
     row = conn.execute(
         text(f"SELECT {COLUMNS} FROM annotations WHERE workspace_id = :ws AND id = :id FOR UPDATE"),  # noqa: S608
-        {"ws": ws, "id": annotation},
+        {"ws": p.workspace_id, "id": annotation},
     ).one_or_none()
+    still_signed_in(conn, p)  # after the lock it may have waited for, before anything found under it is answered
     if row is None:
         raise ApiError("not_found")
     precondition.require(if_match, row.revision)
@@ -122,7 +127,7 @@ def create_annotation(
     response: Response,
 ) -> schemas.Annotation:
     ws = ctx.principal.workspace_id
-    _checked(ctx.conn, ws, resource, body)
+    _checked(ctx.conn, ctx.principal, resource, body)
     row = ctx.conn.execute(
         text(
             f"""INSERT INTO annotations(workspace_id, resource_id, version_id, block_id, quote, prefix, suffix, note,
@@ -155,10 +160,10 @@ def update_annotation(
     ctx.conn.execute(
         text("SELECT 1 FROM resources WHERE workspace_id = :ws AND id = :r FOR SHARE"), {"ws": ws, "r": owner}
     )
-    row = _locked(ctx.conn, ws, annotation, if_match)
+    row = _locked(ctx.conn, ctx.principal, annotation, if_match)
     moved = any(getattr(row, field) != getattr(body, field) for field in ANCHOR)
     if moved:
-        _checked(ctx.conn, ws, row.resource_id, body)
+        _checked(ctx.conn, ctx.principal, row.resource_id, body)
     elif "\x00" in body.note:
         raise ApiError("invalid_request", details={"fields": ["body.note"]})
     updated = ctx.conn.execute(
@@ -182,7 +187,7 @@ def delete_annotation(
     if_match: Annotated[str, Depends(precondition.if_match)],
 ) -> schemas.OK:
     ws = ctx.principal.workspace_id
-    _locked(ctx.conn, ws, annotation, if_match)
+    _locked(ctx.conn, ctx.principal, annotation, if_match)
     ctx.conn.execute(
         text("DELETE FROM annotations WHERE workspace_id = :ws AND id = :id"), {"ws": ws, "id": annotation}
     )

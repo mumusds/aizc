@@ -62,12 +62,18 @@ def test_the_words_around_a_quote_are_at_most_32_characters_each_side() -> None:
         ("向量", "先看", "搜索", False),  # nor after it
         ("向量", "看", "检", True),  # fewer words around it, still right around it
         ("向量", "先", "检", False),  # a word near it, not next to it
+        ("向量", "再看", "数据库", True),  # the second time it is there
         ("没有", "", "", False),
         ("", "", "", False),  # an empty quote highlights nothing
     ],
 )
 def test_a_new_anchor_is_its_quote_with_its_words_around_it(quote: str, prefix: str, suffix: str, held: bool) -> None:
     assert annotating.anchored("先看向量检索，再看向量数据库", quote, prefix, suffix) is held
+
+
+def test_a_quote_may_overlap_itself() -> None:
+    assert annotating.anchored("哈哈哈", "哈哈", "哈", "") is True  # the second 哈哈 starts inside the first
+    assert annotating.place({"b_1": "哈哈哈"}, "哈哈", "哈", "") == ("b_1", 1)
 
 
 def test_a_quote_found_once_goes_there_whatever_its_words_around_it() -> None:

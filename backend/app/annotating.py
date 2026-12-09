@@ -13,6 +13,10 @@ only with its prefix before it and its suffix after it, goes there (relocated, i
 found nowhere, or in places its words around it do not tell apart, stays where it was (needs_action): never moved to a
 place that may be the wrong one. One anchored on `version` that was waiting for its user (needs_action) is exact
 again: its own version is the current one (the user restored it).
+
+The caller has just written the resource's row (its current version) in this transaction and holds it: an annotation
+of the resource is created or changed only by one who takes that row first (FOR SHARE, app.api.annotations), so none
+is written while they are moved.
 """
 
 from collections.abc import Iterable, Mapping
@@ -89,7 +93,7 @@ def relocate(conn: Connection, ws: UUID, resource: UUID, version: UUID) -> None:
     elsewhere = conn.execute(
         text(
             """SELECT id, quote, prefix, suffix, anchor_state FROM annotations
-               WHERE workspace_id = :ws AND resource_id = :r AND version_id <> :v ORDER BY id FOR UPDATE"""
+               WHERE workspace_id = :ws AND resource_id = :r AND version_id <> :v"""
         ),
         {"ws": ws, "r": resource, "v": version},
     ).all()
