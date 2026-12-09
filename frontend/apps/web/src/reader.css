@@ -227,6 +227,30 @@
   height: auto;
   border-radius: var(--r-control);
 }
+/* An archived image opens large (ADR-075): the image is the button, drawn as itself. */
+.figure__open {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+.figure__large {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+.figure__caption {
+  margin: var(--s-2) 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.figure__missing > .btn {
+  align-self: flex-start;
+  margin-top: var(--s-2);
+}
 .figure__missing {
   display: flex;
   flex-direction: column;

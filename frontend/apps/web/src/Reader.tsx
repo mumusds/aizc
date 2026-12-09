@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiFailure } from './api.ts';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
-import { type Block, Blocks, Inline } from './Prose.tsx';
+import { followed, jobOf } from './probes.ts';
+import { anyRetryable, type Block, Blocks, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
 import { useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
@@ -63,6 +64,13 @@ export function Reader({ id }: { id: string }) {
   const [loaded, setLoaded] = useState<Loaded>({ state: 'loading' });
   const [view, setView] = useState<View>('clean');
   const [attempt, setAttempt] = useState(0);
+  const [images, setImages] = useState<'idle' | 'busy' | 'again'>('idle');
+  const left = useRef<AbortController | null>(null); // aborted when the page goes: a retry under way stops there
+  useEffect(() => {
+    const over = new AbortController();
+    left.current = over;
+    return () => over.abort();
+  }, []);
   useEffect(() => {
     const stop = new AbortController();
     setLoaded({ state: 'loading' });
@@ -108,6 +116,38 @@ export function Reader({ id }: { id: string }) {
       </main>
     );
   const { resource, content } = loaded;
+  // ADR-075: the images not fetched are fetched again (refreshResource, ADR-071), the job followed to its end (or a
+  // 409: one under way already, or none left), then the text read again. Those still missing can be retried again.
+  const retryImages = async () => {
+    const over = left.current;
+    if (!over || images === 'busy') return;
+    setImages('busy');
+    try {
+      let receipt: unknown = null;
+      try {
+        receipt = await call(
+          'POST',
+          `/resources/${id}/refresh`,
+          { target: 'content' },
+          { signal: over.signal, status: 202 },
+        );
+      } catch (failure) {
+        if (!(failure instanceof ApiFailure && failure.status === 409)) throw failure;
+      }
+      const job = jobOf(receipt);
+      if (
+        job &&
+        (await followed((signal) => call('GET', job.path, undefined, { signal }), job.id, over.signal)) === null
+      )
+        return; // the page left
+      const fresh = await call<Content>('GET', `/resources/${id}/content`, undefined, { signal: over.signal });
+      if (over.signal.aborted) return;
+      setLoaded({ state: 'ready', resource, content: fresh });
+      setImages(anyRetryable(fresh.blocks) ? 'again' : 'idle');
+    } catch {
+      if (!over.signal.aborted) setImages('again');
+    }
+  };
   const toc = view === 'clean' && content ? headings(content.blocks) : [];
   const mark = markFor(resource.type, resource.subtype);
   return (
@@ -171,7 +211,11 @@ export function Reader({ id }: { id: string }) {
               </p>
             )
           ) : content ? (
-            <Blocks blocks={content.blocks} />
+            <Retry.Provider
+              value={{ busy: images === 'busy', again: images === 'again', retry: () => void retryImages() }}
+            >
+              <Blocks blocks={content.blocks} />
+            </Retry.Provider>
           ) : (
             <p className="muted">
               {text(

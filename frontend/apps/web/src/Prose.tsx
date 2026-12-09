@@ -1,9 +1,10 @@
 // A content version's blocks as the reader shows them (T008, ADR-074; docs/10 §7): the AST only, through a fixed set of
 // components, never HTML of its own. Marks nest as their ranges do; one that crosses another's boundary is left out (its
 // text kept), as the Markdown export does (ADR-072).
-import { type ReactNode, useState } from 'react';
+import { createContext, type ReactNode, useContext, useState } from 'react';
 import { useText } from './I18nProvider.tsx';
 import { Button } from './ui/Button.tsx';
+import { Dialog } from './ui/Dialog.tsx';
 
 export interface Mark {
   type: string;
@@ -23,6 +24,23 @@ export interface Block {
 
 const SCHEMES = /^(https?:|mailto:)/i; // the links followed (the export's too); any other is its text alone
 export const ASSET = (artifact: string) => `/api/v1/assets/${encodeURIComponent(artifact)}`;
+
+/** The user's retry of the images not fetched (ADR-071, ADR-075): under way, or ended with some still missing. */
+export interface ImagesRetry {
+  busy: boolean;
+  again: boolean;
+  retry: () => void;
+}
+/** Where the text is an item's, the reader gives the retry; elsewhere there is none, and no button. */
+export const Retry = createContext<ImagesRetry | null>(null);
+
+/** Whether an image can be fetched again (ADR-071): missing, with its address (the images job's own test). */
+export const retryable = (block: Block) =>
+  block.type === 'image' && block.attrs.image_state === 'missing' && typeof block.attrs.src === 'string';
+
+/** Whether the blocks shown hold an image that can be fetched again. */
+export const anyRetryable = (blocks: Block[]): boolean =>
+  blocks.some((block) => block.attrs.excluded !== true && (retryable(block) || anyRetryable(block.children)));
 
 const marksOf = (value: unknown, length: number): Mark[] =>
   (Array.isArray(value) ? value : [])
@@ -158,7 +176,7 @@ function Shown({ block }: { block: Block }) {
     case 'table':
       return <Table attrs={attrs} text={block.text} />;
     case 'image':
-      return <Figure attrs={attrs} />;
+      return <Figure attrs={attrs} fetchable={retryable(block)} />;
     case 'divider':
       return <hr />;
     case 'footnote':
@@ -248,24 +266,52 @@ function Table({ attrs, text }: { attrs: Record<string, unknown>; text: string }
   );
 }
 
-/** An archived image from its original (getAsset); one not archived is a placeholder, never loaded from elsewhere. */
-function Figure({ attrs }: { attrs: Record<string, unknown> }) {
+/**
+ * An archived image from its original (getAsset), opened large in a dialog; one not archived is a placeholder, never
+ * loaded from elsewhere, with the retry where it has its address (docs/14 §5, ADR-075).
+ */
+function Figure({ attrs, fetchable }: { attrs: Record<string, unknown>; fetchable: boolean }) {
   const text = useText();
+  const retry = useContext(Retry);
+  const [large, setLarge] = useState(false);
   if (attrs.image_state === 'excluded') return null;
   const alt = typeof attrs.alt === 'string' ? attrs.alt : '';
   const caption = typeof attrs.caption === 'string' && attrs.caption !== '' ? attrs.caption : null;
+  const name = alt || caption || text('reader.image');
   const archived = attrs.image_state === 'archived' && typeof attrs.artifact_id === 'string';
+  const src = archived ? ASSET(attrs.artifact_id as string) : '';
   return (
     <figure className="figure">
       {archived ? (
-        <img src={ASSET(attrs.artifact_id as string)} alt={alt} loading="lazy" />
+        <button
+          type="button"
+          className="figure__open"
+          aria-label={text('reader.image_open', { name })}
+          onClick={() => setLarge(true)}
+        >
+          <img src={src} alt={alt} loading="lazy" />
+        </button>
       ) : (
-        <div className="figure__missing" role="img" aria-label={alt || text('reader.image_missing')}>
+        <div className="figure__missing">
           <span>{text('reader.image_missing')}</span>
           {alt !== '' && <small>{alt}</small>}
+          {fetchable && retry && (
+            <>
+              {retry.again && !retry.busy && <small role="status">{text('reader.image_still_missing')}</small>}
+              <Button small disabled={retry.busy} onClick={retry.retry}>
+                {text(retry.busy ? 'reader.image_retrying' : 'error.retry')}
+              </Button>
+            </>
+          )}
         </div>
       )}
       {caption && <figcaption>{caption}</figcaption>}
+      {large && (
+        <Dialog wide title={name} onClose={() => setLarge(false)}>
+          <img className="figure__large" src={src} alt={alt} />
+          {caption && <p className="figure__caption">{caption}</p>}
+        </Dialog>
+      )}
     </figure>
   );
 }

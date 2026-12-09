@@ -10,6 +10,7 @@ import { createRoot } from 'react-dom/client';
 import { cascade, failures, last, pairsOf, type Theme } from './contrast.testing.ts';
 import { rules, rulesOf, tokenBlocks, tokensCss } from './css.testing.ts';
 import { catalogs } from './i18n.ts';
+import { FOLLOW_FIRST_MS } from './probes.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';
 
@@ -19,6 +20,7 @@ const zh = catalogs['zh-CN'];
 const ID = '0b9a3d3e-6a51-4c8e-9d43-3f1c2a7e5b10';
 const VERSION = '1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f';
 const ARTIFACT = '2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f60';
+const JOB = '3e4f5a6b-7c8d-4e9f-8a1b-2c3d4e5f6a70';
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -117,6 +119,8 @@ afterEach(async () => {
 interface Answers {
   resource?: () => Response;
   content?: () => Response;
+  refresh?: () => Response;
+  job?: () => Response;
 }
 
 async function settle() {
@@ -128,11 +132,13 @@ async function reader(path = `/item/${ID}`, answers: Answers = {}) {
   const asked: string[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const at = url.replace('/api/v1', '');
-    asked.push(`${init?.method ?? 'GET'} ${at}`);
+    asked.push(`${init?.method ?? 'GET'} ${at}${init?.body ? ` ${String(init.body)}` : ''}`);
     if (at === '/auth/me') return json(200, { username: 'lin', csrf_token: 't', locale: 'zh-CN' });
     if (at === '/settings/preferences') return json(200, {});
     if (at === `/resources/${ID}`) return answers.resource?.() ?? json(200, RESOURCE);
     if (at === `/resources/${ID}/content`) return answers.content?.() ?? json(200, CONTENT);
+    if (at === `/resources/${ID}/refresh` && answers.refresh) return answers.refresh();
+    if (at === `/jobs/${JOB}` && answers.job) return answers.job();
     throw new Error(`unexpected ${url}`);
   }) as typeof fetch;
   dom.window.history.replaceState(null, '', path);
@@ -446,4 +452,135 @@ test('code and selected text read clearly in both themes (AA)', () => {
   const pairs = pairsOf(rules).filter((pair) => pair.entry.context === '' && wanted.includes(pair.entry.selector));
   assert.deepEqual([...new Set(pairs.map((pair) => pair.entry.selector))].sort(), [...wanted].sort());
   assert.deepEqual(failures(pairs, THEMES, rules), []);
+});
+
+// ADR-075: the images not fetched, fetched again on request (refreshResource, ADR-071), and an archived image opened large.
+const flush = async () => {
+  for (let turn = 0; turn < 5; turn += 1) await act(async () => {});
+};
+const missing = () =>
+  block('image', '', { image_state: 'missing', artifact_id: null, alt: '流程图', src: 'https://example.com/a.png' });
+const unaddressed = () => block('image', '', { image_state: 'missing', artifact_id: null, alt: '流程图' });
+const archived = () => block('image', '', { image_state: 'archived', artifact_id: ARTIFACT, alt: '流程图' });
+const page = (...blocks: unknown[]) => json(200, { ...CONTENT, blocks });
+const receipt = () => json(202, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` });
+const job = (state: string) => json(200, { id: JOB, type: 'images', state, attempt: 1, error_code: null });
+const REFRESH = `POST /resources/${ID}/refresh {"target":"content"}`;
+const CONTENT_READ = `GET /resources/${ID}/content`;
+const JOB_READ = `GET /jobs/${JOB}`;
+
+test('an image not fetched is fetched again on request: its job followed to the end, then the text read again', async (t) => {
+  let reads = 0;
+  const states = ['running', 'succeeded'];
+  const { container, asked, click } = await reader(`/item/${ID}`, {
+    content: () => ((reads += 1) === 1 ? page(missing(), missing()) : page(archived(), unaddressed())),
+    refresh: receipt,
+    job: () => job(states.shift() ?? 'succeeded'),
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('.figure__missing button')];
+  assert.deepEqual(
+    buttons().map((b) => [b.textContent, b.disabled]),
+    [
+      [zh['error.retry'], false],
+      [zh['error.retry'], false],
+    ],
+  );
+  const before = asked.length;
+  await click(buttons()[1]);
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH]); // one retry for the item: every image not fetched
+  assert.deepEqual(
+    buttons().map((b) => [b.textContent, b.disabled]),
+    [
+      [zh['reader.image_retrying'], true],
+      [zh['reader.image_retrying'], true],
+    ],
+  );
+  await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ]); // still running
+  assert.equal(buttons().length, 2);
+  await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, JOB_READ, CONTENT_READ]);
+  const text = prose(container);
+  assert.equal(text.querySelector('figure img')?.getAttribute('src'), `/api/v1/assets/${ARTIFACT}`);
+  // The one left has no address now: it cannot be fetched again, and is said to be missing, with no button.
+  assert.deepEqual([text.querySelectorAll('.figure__missing').length, buttons().length], [1, 0]);
+  none(text.querySelector('[role="status"]'), 'nothing said of a retry');
+});
+
+test('a retry that leaves images missing says so, and can be asked again; a 409 reads the text again at once', async (t) => {
+  const answers = [() => receipt(), () => json(409, { error: { code: 'invalid_state' } }), () => json(503, {})];
+  const { container, asked, click } = await reader(`/item/${ID}`, {
+    content: () => page(missing()),
+    refresh: () => (answers.shift() as () => Response)(),
+    job: () => job('failed'),
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const button = () => container.querySelector<HTMLButtonElement>('.figure__missing button');
+  const said = () => container.querySelector('.figure__missing [role="status"]')?.textContent ?? null;
+  let before = asked.length;
+  await click(button());
+  await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, CONTENT_READ]); // the job failed: the text as it is now
+  assert.deepEqual(
+    [said(), button()?.disabled, button()?.textContent],
+    [zh['reader.image_still_missing'], false, zh['error.retry']],
+  );
+  // One under way already (another tab's), or none left: nothing to follow, the text read again.
+  before = asked.length;
+  await click(button());
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH, CONTENT_READ]);
+  assert.equal(said(), zh['reader.image_still_missing']);
+  // Not sent: said the same, the text not read.
+  before = asked.length;
+  await click(button());
+  await flush();
+  assert.deepEqual(asked.slice(before), [REFRESH]);
+  assert.deepEqual([said(), button()?.disabled], [zh['reader.image_still_missing'], false]);
+});
+
+test('leaving the page stops following the retry; an image with no address has no retry', async (t) => {
+  const { container, asked, click } = await reader(`/item/${ID}`, {
+    content: () => page(missing(), unaddressed()),
+    refresh: receipt,
+    job: () => job('running'),
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal(container.querySelectorAll('.figure__missing button').length, 1);
+  await click(container.querySelector('.figure__missing button'));
+  await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
+  await flush();
+  const before = asked.length;
+  await mounted?.();
+  mounted = null;
+  await act(async () => t.mock.timers.tick(10 * FOLLOW_FIRST_MS));
+  await flush();
+  assert.deepEqual(asked.slice(before), []);
+});
+
+test('an archived image opens large in a dialog named by its text, and closes back to it', async () => {
+  const { container, click } = await reader(`/item/${ID}`, {
+    content: () => page({ ...archived(), attrs: { ...archived().attrs, caption: '图一' } }, archived()),
+  });
+  const [named, plain] = [...container.querySelectorAll<HTMLButtonElement>('.figure__open')];
+  assert.ok(named && plain);
+  assert.equal(named.getAttribute('aria-label'), zh['reader.image_open'].replace('{name}', '流程图'));
+  named.focus(); // as a keyboard user reaches it (jsdom's click() moves no focus)
+  await click(named);
+  const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+  assert.ok(dialog, 'a dialog opens');
+  assert.equal(dialog.querySelector('.dialog__title')?.textContent, '流程图');
+  const large = dialog.querySelector('img.figure__large') as HTMLImageElement;
+  assert.deepEqual([large.getAttribute('src'), large.alt], [`/api/v1/assets/${ARTIFACT}`, '流程图']);
+  assert.equal(dialog.querySelector('.figure__caption')?.textContent, '图一');
+  await act(async () => {
+    dialog.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  none(document.querySelector('[role="dialog"]'), 'the dialog closed');
+  assert.ok(document.activeElement === named, 'focus goes back to the image'); // (not equal(): it prints the DOM)
 });
