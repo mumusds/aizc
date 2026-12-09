@@ -126,14 +126,12 @@ export function Reader({ id }: { id: string }) {
   // docs/14 §4: j and k scroll, o opens the original. Not while an input method composes, with a modifier, in a field,
   // or while a dialog is open (its keys are its own).
   const source = loaded.state === 'ready' ? loaded.resource.original_url : null;
-  const ready = loaded.state === 'ready';
   useEffect(() => {
-    if (!ready) return;
     const press = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target instanceof HTMLElement ? event.target : null;
-      if (target?.closest('input, textarea, select, [contenteditable]') || target?.isContentEditable) return;
+      if (target?.closest('input, textarea, select, [contenteditable]')) return;
       if (document.querySelector('[aria-modal="true"]')) return;
       if (event.key === 'j' || event.key === 'k') {
         event.preventDefault();
@@ -146,7 +144,7 @@ export function Reader({ id }: { id: string }) {
     };
     document.addEventListener('keydown', press);
     return () => document.removeEventListener('keydown', press);
-  }, [ready, source]);
+  }, [source]);
 
   const back = (
     <a

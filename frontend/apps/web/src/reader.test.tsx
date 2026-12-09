@@ -668,6 +668,15 @@ test('the contents follow the reading: the last heading past the upper third of 
   restores.push(stub(document.documentElement, 'scrollHeight', dom.window.innerHeight + 3000));
   await scroll(-400, third + 100);
   assert.deepEqual(on()[0], ['第一节', 'location', true]);
+  // Marked as the prototype marks it, from the tokens.
+  const marked = cascade(rulesOf(readFileSync(new URL('./reader.css', import.meta.url), 'utf8'), 'reader.css')).find(
+    (entry) => entry.selector === '.toc a.is-on' && entry.context === '',
+  );
+  assert.ok(marked);
+  assert.deepEqual(
+    ['border-left-color', 'color', 'font-weight'].map((property) => last(marked, property)),
+    ['var(--accent)', 'var(--text)', '600'],
+  );
 });
 
 test('j and k scroll by four tenths of the window, o opens the original; not in a field, with a modifier, while composing or in a dialog', async () => {
@@ -695,6 +704,10 @@ test('j and k scroll by four tenths of the window, o opens the original; not in 
   scrolled.length = 0;
   opened.length = 0;
   const field = container.appendChild(document.createElement('input'));
+  const area = container.appendChild(document.createElement('textarea'));
+  const editable = container.appendChild(document.createElement('div'));
+  editable.setAttribute('contenteditable', 'true');
+  const inside = editable.appendChild(document.createElement('span'));
   for (const [key, init, target] of [
     ['j', { ctrlKey: true }, document.body],
     ['k', { metaKey: true }, document.body],
@@ -704,6 +717,8 @@ test('j and k scroll by four tenths of the window, o opens the original; not in 
     ['J', {}, document.body],
     ['j', {}, field],
     ['o', {}, field],
+    ['j', {}, area],
+    ['k', {}, inside],
   ] as const)
     await press(key, init, target);
   // Taken by another handler first (one nearer the target, which stopped its default).
