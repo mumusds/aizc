@@ -4,24 +4,26 @@ A session, or an access token with resource:read, reads a version of a resource 
 for (`version_id`, whatever its status: a version kept is the resource's history), else the resource's current one.
 A resource of another workspace or none, one with no version yet, an id of no version of it: the same 404 not_found,
 never saying which. A resource in the trash reads as any other (it may be restored; getAsset reads its original too).
-The document is sent as the version holds it (written checked, canonical.checked), not cached. `format=markdown` is
-a later slice's (ADR-069 point 4): 422 till then.
+The document is sent as the version holds it (written checked, canonical.checked), not cached; `format=markdown`
+sends it as Markdown instead (content.export, ADR-072), `text/markdown` in UTF-8, not cached either.
 """
 
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
+from app.content import export
 from app.errors import ApiError
 
 router = APIRouter()
 
 READ = policy("getContent", scopes=("resource:read",))
 HEADERS = {"Cache-Control": "private, no-store"}  # a private body: kept by no cache on the way (as getAsset)
+MARKDOWN = "text/markdown; charset=utf-8"
 VERSION = text(
     """SELECT v.canonical_ast FROM resources r
        JOIN content_versions v ON v.workspace_id = r.workspace_id AND v.resource_id = r.id
@@ -36,11 +38,11 @@ def get_content(
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
     version_id: Annotated[schemas.Uuid | None, Query()] = None,
     form: Annotated[Literal["ast", "markdown"], Query(alias="format")] = "ast",
-) -> JSONResponse:
-    if form == "markdown":
-        raise ApiError("invalid_request", "正文还不能导出成 Markdown。", details={"fields": ["query.format"]})
+) -> Response:
     params = {"ws": ctx.principal.workspace_id, "id": resource_id, "version": version_id}
     found = ctx.conn.execute(VERSION, params).one_or_none()
     if found is None:
         raise ApiError("not_found")
+    if form == "markdown":
+        return Response(export.markdown(found.canonical_ast), media_type=MARKDOWN, headers=HEADERS)
     return JSONResponse(found.canonical_ast, headers=HEADERS)

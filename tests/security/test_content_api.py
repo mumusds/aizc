@@ -1,6 +1,6 @@
-"""getContent (T006 slice 8, ADR-069) against the live database: a resource's current version, or the one asked for,
-comes back as the document the version holds, the contract's ContentDocument; only with resource:read, only in the
-caller's workspace; anything else is the same 404."""
+"""getContent (T006 slices 8 and 11, ADR-069, ADR-072) against the live database: a resource's current version, or the
+one asked for, comes back as the document the version holds, the contract's ContentDocument, or as Markdown; only with
+resource:read, only in the caller's workspace; anything else is the same 404."""
 
 import json
 import uuid
@@ -15,6 +15,8 @@ from test_fetch_job import alone, config, dns, engine, saver, site, sites
 from test_generated_content_api import Agent
 from test_ingestions_api import Saver
 from test_markdown_job import admin, agent, article_of, run, save
+
+from app.content import export
 
 __all__ = ["agent", "alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
 
@@ -75,6 +77,35 @@ def test_a_version_asked_for_comes_back_whatever_its_status(
     assert content(saver, resource, version_id=str(current_of(saver, resource))).json() == document
 
 
+MARKDOWN = """# 向量检索
+
+先看 `k|v` 与 [文档](https://example.com/a(b))：
+
+| 名 | 值 |
+| --- | --- |
+| a\\|b | `x\\|y` |
+
+````python
+print("```")
+````
+"""
+
+
+def test_format_markdown_sends_the_version_as_markdown_not_cached(
+    saver: Saver, agent: Agent, run: Callable[..., None], contract: Contract
+) -> None:
+    resource, document = made(agent, run, markdown=MARKDOWN)
+    response = content(saver, resource, format="markdown")
+    assert response.status_code == 200, response.text
+    assert "text/markdown" in contract.operations["getContent"][2]["responses"]["200"]["content"]
+    assert response.headers["content-type"] == "text/markdown; charset=utf-8"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.text == export.markdown(document)
+    assert '````python\nprint("```")\n````' in response.text and "| a\\|b | `x\\|y` |" in response.text
+    other = another_version(saver, resource, document)
+    assert content(saver, resource, version_id=str(other), format="markdown").text.startswith("# 另一版\n\n# 向量检索")
+
+
 def test_a_resource_in_the_trash_reads_as_any_other(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
     resource, document = made(agent, run)
     admin(saver, "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", resource)
@@ -124,6 +155,9 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
         content(saver, resource, version_id=str(uuid.uuid4())),
         content(saver, resource, version_id=str(current_of(saver, second))),  # another resource's version
         content(saver, waiting),  # no version yet
+        content(other, resource, format="markdown"),
+        content(saver, resource, version_id=str(uuid.uuid4()), format="markdown"),
+        content(saver, waiting, format="markdown"),
     ):
         assert (response.status_code, contract.check("getContent", response)["error"]["code"]) == (404, "not_found")
     assert content(saver, resource).json() == document
@@ -135,7 +169,7 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
         ("not-a-uuid", {}, "path.id"),
         (None, {"version_id": "v1"}, "query.version_id"),
         (None, {"format": "html"}, "query.format"),
-        (None, {"format": "markdown"}, "query.format"),  # a later slice's (ADR-069 point 4)
+        (None, {"format": "Markdown"}, "query.format"),
     ],
 )
 def test_a_request_the_contract_does_not_take_is_422(
