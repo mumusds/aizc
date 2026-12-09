@@ -17,7 +17,7 @@ from conftest import ROOT, LiveDatabase
 from sqlalchemy import Engine
 from test_egress import remote_allowed, routing, settings
 from test_egress_settlement import add_entry
-from test_extract_job import ARTICLE, admin, resource, versions
+from test_extract_job import ARTICLE, FILLER, admin, resource, versions
 from test_fetch import Site, reply
 from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, sites
 from test_ingestions_api import Saver
@@ -170,6 +170,21 @@ def test_the_model_is_shown_the_first_blocks_only_in_document_order_with_their_p
         {"id": "b_4", "type": "code", "parent": "b_2", "protected": True, "text": "x = 1"},
     ]
     assert resource(saver, url)[2] == current  # b_5 was not shown: refused, nothing applied
+
+
+def test_a_block_cleaning_folded_is_shown_as_folded(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    url = saved(saver, site, run, f"<html><body>{FILLER}<p>扫码关注我们</p></body></html>".encode())
+    _, _, current, *_ = resource(saver, url)
+    fake.reply_for("structure", answer(version=current))
+    run()
+    ((sent,),) = [fake.bodies]
+    assert json.loads(sent["messages"][1]["content"])["blocks"] == [
+        {"id": "b_1", "type": "paragraph", "parent": None, "protected": False,
+         "text": "字" * structuring.CLIP},
+        {"id": "b_2", "type": "paragraph", "parent": None, "protected": False, "text": "扫码关注我们", "folded": True},
+    ]  # fmt: skip
 
 
 def test_a_reply_that_is_the_contract_s_is_applied_and_kept_as_the_current_version(
