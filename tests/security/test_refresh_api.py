@@ -512,15 +512,18 @@ def test_an_extraction_runs_at_most_twelve_times_however_often_it_is_read_again(
 
 
 def a_version(saver: Saver, resource: Any) -> None:
-    """A version made current meanwhile (a user's, say): the resource has its body."""
+    """A version made current meanwhile (a user's, say): the resource has its body (a document as any version's, with
+    no image left to archive: ADR-071)."""
+    source = {"kind": "manual", "url": None, "captured_at": "2026-12-09T00:00:00Z"}
+    document = {"schema_version": "1.0", "title": "正文", "language": "zh", "source": source, "blocks": []}
     with saver.db.admin() as su:
         made = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
                                            parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, id, '{}'::jsonb, repeat('c', 64), repeat('c', 64), 'edit/1', 'user/1',
+               SELECT workspace_id, id, %s::jsonb, repeat('c', 64), repeat('c', 64), 'edit/1', 'user/1',
                       'validated', 'user'
                FROM resources WHERE id = %s RETURNING id""",
-            (resource,),
+            (json.dumps(document), resource),
         ).fetchone()
         assert made is not None
         su.execute("UPDATE resources SET current_version_id = %s WHERE id = %s", (made[0], resource))

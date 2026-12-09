@@ -7,15 +7,18 @@ the attempts it made are kept, a round more is added, at most ATTEMPTS_MAX in al
 processing at once, and the worker takes the item, its resource and its save back when it runs the job
 (pipeline.reopen_fetch). An article whose page was kept but could not be read into a version (its extract job failed
 for good: ADR-058, the resource failed) has its latest extract job queued again, within the same bound (ADR-063); the
-resource stays failed until the job ends, ready with its version, or failed again. Every other target, and a resource
-with nothing to fetch or read again, is 409 invalid_state until the task that serves it (T017 and others).
+resource stays failed until the job ends, ready with its version, or failed again. A resource whose current version
+has images still missing, with their addresses (ADR-071), has an images job queued (app.imaging), when none of its own
+is under way: one after the latest it had, so that two retries at once queue one. Every other target, and a resource
+with nothing to fetch, read or archive again, is 409 invalid_state until the task that serves it (T017 and others).
 """
 
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
+from app import imaging, jobs
 from app.api import schemas
 from app.api.jobs import ATTEMPTS_MAX, REQUEUE, ROUND
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
@@ -29,6 +32,7 @@ router = APIRouter()
 REFRESH = policy("refreshResource", scopes=("resource:write",))
 ENDED_WITHOUT_PAGE = frozenset({"blocked", "failed"})  # a fetch job's ends that leave its item FETCH_BLOCKED
 ENDED_UNREAD = frozenset({"failed"})  # an extract job's end that leaves its resource failed (ADR-058)
+UNDER_WAY = frozenset({"queued", "running", "retry_wait"})  # an images job not ended yet
 RESOURCE = text(
     """SELECT type, source_artifact_id, current_version_id, deleted_at, library_state FROM resources
        WHERE workspace_id = :ws AND id = :id"""
@@ -39,6 +43,7 @@ LATEST = text(
     """SELECT id, state, attempt FROM jobs WHERE workspace_id = :ws AND type = :type AND payload->>'resource_id' = :id
        ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE"""
 )
+DOCUMENT = text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND id = :id")
 
 
 def readable(row: Any) -> bool:
@@ -52,14 +57,35 @@ def readable(row: Any) -> bool:
     )
 
 
+def images_left(conn: Connection, ws: Any, row: Any) -> bool:
+    """Whether the resource, not deleted, has a current version with an image still missing that has its address."""
+    if row.current_version_id is None or row.deleted_at is not None or row.library_state == "deleted":
+        return False
+    document = conn.execute(DOCUMENT, {"ws": ws, "id": row.current_version_id}).scalar_one()
+    return next(imaging.missing(document["blocks"]), None) is not None
+
+
+def _images(conn: Connection, p: Any, resource_id: Any, version: Any) -> schemas.JobReceipt:
+    """An images job queued after the resource's latest, none of its own under way (ADR-071 point 2)."""
+    job = conn.execute(LATEST, {"ws": p.workspace_id, "type": imaging.IMAGES, "id": str(resource_id)}).one_or_none()
+    still_signed_in(conn, p)
+    if job is not None and job.state in UNDER_WAY:
+        raise ApiError("invalid_state")
+    after = "none" if job is None else job.id
+    payload = {"resource_id": str(resource_id), "version_id": str(version)}
+    key = f"{imaging.IMAGES}:{version}:{imaging.STEP}:after:{after}"
+    queued = jobs.enqueue(conn, p.workspace_id, imaging.IMAGES, payload, dedupe_key=key)
+    return schemas.JobReceipt(job_id=queued, status_url=f"/api/v1/jobs/{queued}")
+
+
 @router.post("/api/v1/resources/{id}/refresh", operation_id="refreshResource", status_code=202)
 def refresh_resource(
     resource_id: Annotated[schemas.Uuid, Path(alias="id")],
     body: schemas.RefreshRequest,
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(REFRESH), scope="function")],
 ) -> schemas.JobReceipt:
-    """The resource's latest fetch job queued again (ADR-052), or its latest extract job (ADR-063); another
-    workspace's resource, or none, is not found.
+    """The resource's latest fetch job queued again (ADR-052), or its latest extract job (ADR-063), or an images job
+    queued (ADR-071); another workspace's resource, or none, is not found.
     The resource is read before the job's row is locked, and only that row is locked (as retryJob does): a change to
     the resource after the read is the worker's to find (ADR-050 point 5)."""
     conn, p = ctx.conn, ctx.principal
@@ -72,6 +98,8 @@ def refresh_resource(
         stage, ended = FETCH, ENDED_WITHOUT_PAGE
     elif readable(resource):
         stage, ended = EXTRACT, ENDED_UNREAD
+    elif images_left(conn, p.workspace_id, resource):
+        return _images(conn, p, resource_id, resource.current_version_id)
     else:
         raise ApiError("invalid_state")
     job = conn.execute(LATEST, {"ws": p.workspace_id, "type": stage, "id": str(resource_id)}).one_or_none()
