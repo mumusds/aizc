@@ -178,6 +178,13 @@ def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searche
     assert all(hit["match_reasons"] == ["original_url"] for hit in hits)
 
 
+def test_scope_urls_looks_for_the_escaped_words_in_the_link_alone(searcher: Searcher) -> None:
+    """A note is text as written: escapes in it are not the words they escape."""
+    noted = searcher.seed("备注", type="website", original_url="https://e.org/a", user_note="%E4%B8%AD%E6%96%87")
+    assert searcher.ids("中文", scope="urls") == []
+    assert searcher.ids("%e4%b8%ad", scope="urls") == [noted]  # as written, it is there
+
+
 def test_each_filter_narrows_the_results(searcher: Searcher) -> None:
     now = datetime.now(UTC)
     memo = searcher.seed("过滤 一", subtype="memo", content_language="zh-CN", created_at=now - timedelta(days=10))
