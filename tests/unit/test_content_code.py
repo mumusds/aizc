@@ -12,7 +12,6 @@ from conftest import ROOT
 from test_content_structure import document, run
 
 from app.content import canonical, fidelity, structure
-from app.content import code as code_blocks
 from app.content import extract as extracting
 
 VECTORS = json.loads((ROOT / "contracts" / "vectors" / "code_block.json").read_text(encoding="utf-8"))["cases"]
@@ -98,7 +97,19 @@ def test_code_lines_and_its_edges(page: str, code: str) -> None:
     assert codes(page) == [{"language": None, "code": code}]
 
 
-@pytest.mark.parametrize("word", [*code_blocks.DECOR, "copy"])
+DECORATION = [
+    "gutter",
+    "lineno",
+    "linenos",
+    "line-number",
+    "line-numbers-rows",
+    "hljs-ln-numbers",
+    "code-snippet__line-index",
+    "copy",
+]  # docs/36 section 3.2
+
+
+@pytest.mark.parametrize("word", DECORATION)
 def test_decoration_in_code_is_no_code(word: str) -> None:
     assert codes(f'<pre>x = 1<span class="a {word}-b">9</span></pre>') == [{"language": None, "code": "x = 1"}]
 
