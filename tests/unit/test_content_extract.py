@@ -403,6 +403,7 @@ def test_ids_are_in_document_order_and_locators_name_the_page_as_it_was() -> Non
     [
         ("<title> A \n B </title><h1>H</h1>", "A B"),
         ("<svg><title>icon</title></svg><h2>Heading</h2><h1>Later</h1>", "Heading"),
+        ("<blockquote><p>q</p><h3>Quoted</h3></blockquote><h2>Own</h2>", "Quoted"),  # first in document order
         ("<p>no heading</p>", URL),
         ("<title>" + "t" * 600 + "</title>", "t" * 500),
     ],
@@ -461,6 +462,17 @@ def test_blocks_nested_past_the_ast_s_depth_are_refused_not_cut_short() -> None:
 )
 def test_a_page_past_the_ast_s_bounds_is_refused(html: str) -> None:
     limited(html)
+
+
+def test_a_page_past_the_block_bound_is_refused_as_it_is_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The blocks past the bound are never made: a page of many small paragraphs is not built whole in the child's
+    memory before it is counted (the numbering, which counts them too, is never reached)."""
+
+    def numbered(blocks: Any) -> Any:
+        raise AssertionError("every block was made")
+
+    monkeypatch.setattr(extracting, "walk", numbered)
+    limited("<p>x</p>" * (canonical.MAX_BLOCKS + 1))
 
 
 def test_a_page_at_the_ast_s_bounds_is_cleaned_whole() -> None:
