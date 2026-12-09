@@ -2231,3 +2231,68 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/migrations/versions/v0002_generated_versions.py`（新）、`tests/security/test_migration_0002.py`（新）、`tests/integration/test_runtime_role.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-068｜T046：抽取之前先还原代码块｜接受
+
+**背景。**
+- 决定 D11：正文提取之前先做代码块归一化，冻结的代码块不得被后续清洗或模型改动。docs/36：规则的可执行版本是 `validation/reference_v2.py` 的 `normalize_code_blocks`；验收是 `contracts/vectors/code_block.json` 的 10 条（“任何实现都必须逐条通过”）与 `fixtures/code_blocks/tutorial_page.html` 逐字符一致。
+- T007 的清洗（ADR-056）把 `<pre>` 的文字原样当代码，语言只看 `<pre>` 与它的 `<code>` 的类名。照 10 条向量，产品有 7 条过不了：
+  - 末尾的换行留着；
+  - 行号栏的表格读成表格；
+  - 逐行的 `span` 连成一行，`data-lang` 不读；
+  - `&nbsp;` 留成 U+00A0；
+  - 公众号的代码片段（每行一个 `<code>`、旁边一列行号）；
+  - `<li>` 逐行的、`brush: x` 的语言；
+  - 没有 `<pre>` 的 SyntaxHighlighter 表格。
+- 参考实现只交出代码块的清单，不管正文里别的部分。
+
+**决定。**
+
+1. **第 0 步：代码先行**（`backend/app/content/code.py`，在 `extract.py` 的第 1 步以前）。代码容器是每个 `<pre>`，以及类名有 `code`、里面没有 `<pre>` 的单元格；已经在别的容器里、或者在去掉的行号列里的不算。每个容器依次：
+   1. 读语言（第 4 条）；
+   2. 去掉里面的装饰：按钮、类名含 `gutter`、`lineno`、`linenos`、`line-number`、`line-numbers-rows`、`hljs-ln-numbers`、`code-snippet__line-index` 或 `copy` 的元素；
+   3. 去掉旁边的行号列（第 2 条）；
+   4. 按 docs/36 第 3.3 节还原各行：
+      - 有几个直接的 `<code>`（公众号）时，每个一行；
+      - 否则每个最外层的“行”元素（类名 `line`、`code-line`、`hljs-ln-line`、`cl`）一行；
+      - 否则每个 `<li>` 一行；
+      - 否则取全部文字。
+      `<br>` 是换行；不显示的内容不算代码（`SILENT`：script、style、template、title、link、meta，以及注释、CDATA）。
+   5. 清理：不间断空格换成空格，`\r\n` 与 `\r` 换成 `\n`，去掉开头的空行与末尾的空白；行首缩进与中间的空行保留。
+
+   之后容器让位给一个只有这段代码的 `<pre>`：容器是单元格的，单元格留在原处，`<pre>` 在它里面。没有代码的容器去掉。往后的清洗（丢弃规则、广告、隐藏）与正文读取都不再读进代码：读到的只有这段代码。
+2. **行号列。** 一个元素是行号列：类名含上面的装饰词，并且文字只有数字与空白（公众号的空 `<li>` 也是）。
+   - 在容器最近三层祖先里的行号列，连同它里面的 `<pre>`（高亮程序 gutter 里那一列数字）一起去掉。
+   - 紧挨着容器、或紧挨着它最近三层祖先之一的前后元素是行号列的，也去掉（gutter 单元格、公众号的 `ul`）。
+
+   与参考实现的差异：
+   - 参考实现跳过任何一层祖先类名含装饰词的 `<pre>`。布局用的 `no-gutters`、`line-numbers` 会让里面的代码整块丢掉，产品不这样跳。
+   - 参考实现不管容器旁边的东西。产品要的是整篇正文，不去掉的话会多出一个空列表或一列数字。
+3. **单元格里的代码。** 类名为 `code` 的单元格让出内容、留在表格里。
+   - 行号列去掉以后只剩一格的表格照布局表读（ADR-057），代码成为代码块（SyntaxHighlighter）。
+   - 多格的数据表仍是表格，单元格的文字就是那段代码（比如状态码表里的 `404`）。参考实现会把它当成代码块。
+4. **语言。** 依次看容器、它里面的前 4 个元素、它最近的 6 层祖先；每个先看 `data-lang`、`data-language`，再看类名 `language-x`、`lang-x`、`brush: x`。取第一个找到的，转成小写。它不合 `set_code_language` 的格式（`contracts/structure_ops.schema.json`：`[a-z0-9+#.-]{1,30}`）就是未知（参考实现原样给，比如 `a_b`）。不猜。
+5. **代码块。**
+   - `text` 与 `raw_code` 都是第 1 条的代码；`language` 有才写；`origin` 是容器在页面里的位置。
+   - 冻结照 ADR-054、ADR-061：code、math、table 按类型冻结，冻结哈希不含 `language`；结构操作里只有 `set_code_language` 能指向代码块，结果整份核对。不另加属性。
+   - Markdown 的围栏代码（ADR-064）也经过第 0 步：`raw_code` 不再带末尾的换行，开头的空行也去掉。
+6. **版本号不变。** 抽取的解析器与管线版本（`extract/1`、`rules/1`）不变：T007 与本任务都还没有合并，没有部署过的库里有旧规则写出的版本。
+7. 不改接口、表、列、命令、枚举值与合同文件。阅读器里的显示（可复制、横向滚动、保留缩进，docs/36 第 5 节）归阅读器（T008）。
+
+**代价。**
+- 产品与参考实现在第 2、3、4 条有差异。10 条向量与整页样本两边都过；差异只在向量没有覆盖的写法上。
+- 类名含装饰词、只写着数字的元素，紧挨着代码或它最近三层祖先的，会被当成行号去掉。
+
+**验收。** `tests/unit/test_content_code.py`：
+- 10 条向量逐条通过，用的是产品的抽取；
+- 整页样本与期望文件逐字符一致，正文里没有行号的列表或表格，也没有复制按钮的字；
+- 结果照普通写法写回再抽取一次，不变；
+- 清洗不读进代码：广告类名、`aria-hidden`、会被丢掉的标签、推广语都留在代码里，不进移除记录；
+- 行的还原与首尾、没有代码的容器、语言的来源与界限、行号列的认定（布局类名不算）、数据表里的 `code` 单元格、代码块的位置；
+- 模型的结构操作改不了代码块，只能改语言，冻结哈希不变。
+
+已有的测试随第 5 条改：`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/content/code.py`（新）、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`（新）、`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
