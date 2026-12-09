@@ -72,3 +72,9 @@ ADR-050 第 2、3、4、5、6、7 条、代价、验收与影响的文件按上�
 2026-12-08 17:06（PST）开始审核 `agent/T006-egress-proxy`（`5320d66`）到 `8cb3db8`，重点 `77594b3..8cb3db8`。Codex 报用量已到上限（`reports/runtime/codex-review-20261209T010634Z-r3.68LuQ1/codex.log`：“You've hit your usage limit … try again at Dec 9th, 2026 11:41 PM”），没有给出结果，不算一轮。第 3 轮记为 BLOCKED，等用量恢复以后重新开始。
 
 之后在本分支合并了第三片的最终版本（`5277a7e`：端口用例与审核记录，`MANIFEST.json` 按合并后的文件重新生成）；下一轮的审核范围相对 `agent/T006-egress-proxy` 的新位置（`d52e151`）计算，合并带进来的不在本片的审核范围里。
+
+## 门禁（第 2 轮修复与第三片合并之后）
+
+- `0edd58b`：`run_gates.py --established`，G0–G4 PASS，G6 FAIL（1 个失败、1915 个通过）：`tests/security/test_intent_retention.py` 的保留率评测里，一篇文章的项停在 `processing`。原因在测试：它借用的 `test_intent_tags_api.run_jobs` 只跑 `pipeline.HANDLERS`，不跑抓取阶段，文章的抓取任务没有人做。结果 `reports/runtime/t006-slice4-gates-0edd58b/20261209T012411-gates/gates.json`（SHA-256 `d01bbfc8b3523f94baec0f38fd23cc80cb2073222674f8579fe13ff717f57ad6`）。
+- 修复 `9e237bb`：`run_jobs` 改跑 `conftest.stages`（与第 1 轮改过的 `test_ingestions_api`、`test_cancel_retry_api` 相同）。抓取阶段跑起来以后，向量里有两篇文章的链接被抓取器按写下的样子拒绝（主机里有 `%2F`；端口不抓），评测改为要求这两项 `needs_action`、警告 `FETCH_BLOCKED`（ADR-050 第 4 条），标签与备注照样保留；其余各项仍要求 `succeeded` 或 `duplicate`。两条输入都必须是向量自己的。`|https://example.org| 表格` 的链接建成网址书签（`website`/`bookmark`），不排抓取，仍是 `succeeded`。
+- `9e237bb`：`run_gates.py --established` 全部 PASS（G1 761 + 3，G2 834，G3 385，G4 187，G6 1916），工作区干净。结果 `reports/runtime/t006-slice4-gates-9e237bb/20261209T015643-gates/gates.json`（SHA-256 `626d8569682c14eae274f7321d2c715620542756c03660cbc9304a90c52e68aa`）。
