@@ -2752,3 +2752,69 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`design/tokens.css`、`contracts/design-tokens.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
 - 实现：`frontend/apps/web/src/Reader.tsx`（新）、`Prose.tsx`（新）、`reader.css`（新）、`reader.test.tsx`（新）、`Root.tsx`、`main.tsx`。
+
+## ADR-075｜T008 第三片：阅读器里重试没取到的图片、点开看大图｜接受
+
+**背景。**
+- docs/14 第 5 节：“图片点开看大图；没取到的图片显示占位与‘重试’。”
+- ADR-071：
+  - 使用者重试取不到的图片，经 `refreshResource`（目标 `content`），回 202 与图片任务的回执。
+  - 一份资源一次只有一个图片任务，排着或在运行时回 409 `invalid_state`；没有能重试的图片时也是 409。
+  - 任务抓的是当前版本里仍是 `missing`、有原址（`src`）的图片。
+  - 第 5 条把阅读器上的按钮留给 T008。
+- ADR-074（第二片）：没取到的图片画成占位，写“这张图片没取到”与 alt，不从原图地址加载；已归档的图片从 `getAsset` 读。
+- 设置页的模型测试（ADR-042）已经有跟随任务的办法 `followed`：先每秒读一次 `getJob`，十秒以后每五秒一次，读到结束为止；读不到（403、404、422）算作丢失；离开页面就停。
+
+**决定。**
+
+1. **重试。**
+   - 没取到、有原址的图片，占位下面有“重试”按钮。没有原址的图片取不到，不给按钮（同图片任务的条件）。被排除的块不画，里面的图片也不给按钮。
+   - 按下任何一个，就是为这一项重试全部没取到的图片：
+     - 发 `refreshResource`，`{"target": "content"}`，要 202；
+     - 照回执里的 `status_url` 跟随图片任务到结束，跟随的办法同 `followed`；
+     - 然后重读 `getContent`，正文换成新读到的。
+   - 重试进行中，每个按钮都不能按，写“正在重新取图片”。
+   - 回 409（另一个标签页的任务正在进行，或已经没有能重试的图片）时，没有任务可跟，直接重读正文。
+   - 结束以后仍有能重试的图片时，占位里写“还是没取到，可以稍后再试。”（`role="status"`），按钮可以再按。发送失败（如 503）时也这样写，不重读正文。
+   - 离开页面就停止跟随，不再发请求。
+2. **看大图。**
+   - 已归档的图片本身是一个按钮，名字是“看大图：”加 alt；没有 alt 时用图注，再没有用“图片”。
+   - 按下打开对话框（`Dialog`，宽版）：
+     - 标题同上；
+     - 图片同一个地址，不超过对话框的宽度；
+     - 有图注时写在下面。
+   - Esc、关闭按钮、点对话框外面都可以关上，焦点回到那张图片。
+3. **文案键**（`contracts/i18n/zh-CN.json` 与 `en.json`，4 个）。“重试”用已有的 `error.retry`。
+
+   | 键 | 中文 | 英文 |
+   |---|---|---|
+   | `reader.image` | 图片 | Image |
+   | `reader.image_open` | 看大图：{name} | View large: {name} |
+   | `reader.image_retrying` | 正在重新取图片 | Fetching the images again |
+   | `reader.image_still_missing` | 还是没取到，可以稍后再试。 | Still not fetched. Try again later. |
+
+4. **不在本片。** 下一片：
+   - 目录跟随滚动、高亮当前小节；
+   - 键盘上的 j、k、o。
+
+**代价。**
+- 按一张图片的“重试”，会重试这一项所有没取到的图片：接口一次只为一份资源排一个图片任务（ADR-071）。
+- 重试结束以前不知道结果，要等任务跑完。任务在排队时，页面会一直跟随它；离开页面就停。
+
+**验收。** `frontend/apps/web/src/reader.test.tsx`（jsdom 组件测试，假的计时器）：
+- 有原址、没取到的图片有“重试”。按下以后：
+  - 发一次 `refreshResource`；
+  - 每个按钮都不能按，写“正在重新取图片”；
+  - 跟随任务：一秒以后读一次，还在运行；再一秒，结束；
+  - 然后重读正文，取到的图片显示出来；
+  - 剩下没有原址的图片仍是占位，没有按钮，不写“还是没取到”。
+- 任务失败以后，重读正文，仍没取到：写“还是没取到”，按钮可以再按。
+- 回 409：不跟随，直接重读正文。发送失败：照样写“还是没取到”，不重读。
+- 重试进行中离开页面：不再读任务。
+- 已归档的图片按钮名字是“看大图：”加 alt。按下打开对话框，标题、图片地址、alt、图注都对；Esc 关上，焦点回到图片。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+- 实现：`frontend/apps/web/src/Prose.tsx`、`Reader.tsx`、`reader.css`、`reader.test.tsx`。
