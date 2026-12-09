@@ -102,6 +102,10 @@ REFUSED: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
     ("a block without its origin", _drop(("blocks", 0, "origin"))),
     ("an origin without its locator", _set(("blocks", 0, "origin"), {"page": 1})),
     ("an origin's page 0", _set(("blocks", 0, "origin", "page"), 0)),
+    ("an origin's page as text", _set(("blocks", 0, "origin", "page"), "3")),
+    ("an origin's page a number not whole", _set(("blocks", 0, "origin", "page"), 3.5)),
+    ("an origin's page true", _set(("blocks", 0, "origin", "page"), True)),
+    ("an author not text", _set(("source", "author"), 7)),
     ("an origin's locator too long", _set(("blocks", 0, "origin", "locator"), "x" * 2049)),
     ("another block field", _set(("blocks", 0, "html"), "<p>")),
     ("a code block without its raw code", _set(("blocks", 1, "attrs"), {"language": "python"})),
@@ -114,6 +118,8 @@ REFUSED: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
     ("an image's artifact not a UUID", _set(("blocks", 2, "attrs", "artifact_id"), "x")),
     ("an archived image without its artifact", _set(("blocks", 2, "attrs", "image_state"), "archived")),
     ("an image's caption not text", _set(("blocks", 2, "attrs", "caption"), 1)),
+    ("an image's caption null", _set(("blocks", 2, "attrs", "caption"), None)),
+    ("an image's alt null", _set(("blocks", 2, "attrs", "alt"), None)),
 ]
 
 
@@ -321,6 +327,10 @@ def test_frozen_blocks_keep_their_order_and_number() -> None:
     reordered = body()
     reordered[1], reordered[2] = reordered[2], reordered[1]
     assert not fidelity.preserved(body(), reordered)
+    # the same text, other attributes: their order alone tells them apart
+    tables = [block("table", "a|b", {"cells": [["a", "b"]]}, id="b_1"),
+              block("table", "a|b", {"cells": [["a", "b"]], "spans": [[1, 2]]}, id="b_2")]  # fmt: skip
+    assert not fidelity.preserved(tables, list(reversed(tables)))
     assert not fidelity.preserved(body(), [b for b in body() if b["type"] != "math"])
 
 
