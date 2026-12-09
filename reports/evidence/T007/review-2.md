@@ -18,3 +18,7 @@
 - `b530a35`：日志 `t007s2-mutants-b530a35.log`（SHA-256 `103200cbda2589df5f84cdeabb98ce162d302d0171167a5bab997b3ef506cff7`）。未变异 78 个通过；44 个里 43 个被杀，1 个存活：“不看打开方式的字符串”。查审计事件：内置 `open`、`os.open`、`open_code` 给钩子的参数都是（路径，模式字符串或 None，整数 flags），写方式一定在 flags 里，模式字符串那条判断是多余的。
 - 修复 `8108d98`：审计钩子只看 flags，flags 不是整数或缺少时也拒绝；`d25dff5`：直接测试钩子：读不出 flags 的打开与要写的打开被拒绝，只读的打开放行。脚本去掉“不看模式字符串”，换成“flags 缺少或不是整数时放行”。
 - `d25dff5`：日志 `t007s2-mutants-d25dff5.log`（SHA-256 `f032fc5c12548ae15dd635e4df2b0b281082fa46c84824695a42b14b50cfdbde`），脚本 SHA-256 `9613f9f90b3ad1f68ac5001e04939d4fbd2b40b9f136203e5d01f798b61b1dda`。未变异 83 个通过；44 个全部被杀。跑完以后 `/tmp/written-by-a-parser` 不存在。
+
+## 门禁
+
+`90df617` 上在分离的检出里跑 `scripts/run_gates.py --established`（`TECHVAULT_TEST_DATABASE_URL` 指向本机的 PostgreSQL 17）：G0、G1、G2、G3、G4、G6 全部 PASS（G2 956 个，G3 385 个，G4 190 个，G6 2032 个用例通过），工作区干净。结果 `reports/runtime/t007s2-gates-90df617/gates.json`（SHA-256 `076636d6dccece3c67f0b31864e31f710d1f9d0b36f5b6b2c9b466780284c15c`），各档日志在同一目录。
