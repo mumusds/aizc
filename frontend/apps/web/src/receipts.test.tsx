@@ -430,6 +430,44 @@ test('each item is a row with its type, title and state, a text a snippet, a fai
   assert.ok(page.container.querySelector('.pill--danger'), 'a failure is told in the danger tone too');
 });
 
+test('a stored item opens its reader from its row; one not stored, or a secret, has no link (ADR-077)', async (t) => {
+  const items = [
+    item({ id: 'a', status: 'succeeded', resource_id: resource(1), resource_type: 'article', title: '文章' }),
+    item({ id: 'b', status: 'duplicate', resource_id: resource(2), resource_type: 'website', title: '已有的' }),
+    item({ id: 'c', status: 'processing', resource_id: resource(3), resource_type: 'article', title: '还在整理' }),
+    item({ id: 'd', status: 'succeeded', resource_id: resource(4), resource_type: 'secret', title: '密码' }),
+    item({ id: 'e', status: 'failed', resource_id: null, resource_type: 'article', title: '没存上' }),
+  ];
+  const page = await home(t, { statuses: [status('partial', items)] });
+  await page.type('https://e.org/1 https://e.org/2 https://e.org/3 https://e.org/4 https://e.org/5');
+  await page.enter();
+  await page.wait(0);
+  const links = () =>
+    [...page.container.querySelectorAll<HTMLAnchorElement>('.receipts .row')].map((row) => {
+      const link = row.querySelector<HTMLAnchorElement>('a.row__link');
+      return [
+        row.querySelector('.row__title')?.textContent,
+        link?.getAttribute('href') ?? null,
+        link?.tabIndex ?? null,
+      ];
+    });
+  assert.deepEqual(links(), [
+    ['文章', `/item/${resource(1)}`, 0],
+    ['已有的', `/item/${resource(2)}`, 0],
+    ['还在整理', null, null],
+    ['密码', null, null],
+    ['没存上', null, null],
+  ]);
+  const first = page.container.querySelector<HTMLAnchorElement>('.receipts a.row__link');
+  // With a modifier the browser opens it elsewhere: the page stays.
+  first?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+  assert.equal(dom.window.location.pathname, '/');
+  await act(async () => {
+    first?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+  });
+  assert.equal(dom.window.location.pathname, `/item/${resource(1)}`);
+});
+
 /** Each row's tags (its foot), as the page shows them: each one's name and whose it says it is; null for no foot. */
 const feet = (page: Awaited<ReturnType<typeof home>>) =>
   [...(page.section()?.querySelectorAll('.row') ?? [])].map((row) => {

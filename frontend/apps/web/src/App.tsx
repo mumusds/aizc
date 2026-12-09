@@ -11,7 +11,7 @@ import { useText } from './I18nProvider.tsx';
 import { type Draft, reopen, type Sent, setDropBar, useReceipts } from './ingest.ts';
 import { LanguageSwitcher } from './LanguageSwitcher.tsx';
 import { ReceiptList } from './Receipts.tsx';
-import { navigate } from './router.ts';
+import { itemPath, navigate } from './router.ts';
 import { type Scope, useKeywordSearch } from './search.ts';
 import { useApi, useSession } from './session.tsx';
 import { CommandBar } from './ui/CommandBar.tsx';
@@ -242,6 +242,14 @@ export function App() {
     receipts.save(draft, sent);
   };
   const submit = (value: string) => {
+    // ADR-077: a result chosen with the arrow keys is opened by Enter (docs/14 §4), as a command chosen in the menu is;
+    // a secret is the vault's to open (T044), and Enter does what it did. Results are shown in search mode only (Tab
+    // to another closes them), so Enter opens a result only while the label says search.
+    const chosen = activeIndex < 0 ? undefined : shown?.results[activeIndex];
+    if (chosen && !chosen.is_encrypted) {
+      navigate(itemPath(chosen.resource_id));
+      return;
+    }
     if (!preferences) {
       // A save whatever the preferences say (a link, a save command, long text) is saved now: the bar is free at once
       // and nothing is lost to what is typed next. Anything else is done once the preferences come, if it is still
@@ -386,6 +394,7 @@ export function App() {
                   mark={mark && <TypeMark type={mark} />}
                   title={hit.title}
                   sub={hit.is_encrypted ? text('search.secret_note') : hit.snippet}
+                  href={hit.is_encrypted ? undefined : itemPath(hit.resource_id)}
                 />
               );
             })}

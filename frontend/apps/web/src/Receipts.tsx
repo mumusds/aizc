@@ -15,6 +15,7 @@ import {
   type Receipts as ReceiptsApi,
   unsettled,
 } from './ingest.ts';
+import { itemPath } from './router.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { Tag } from './ui/Tag.tsx';
@@ -139,6 +140,11 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
               title={item.title ?? title}
               sub={sub ?? false}
               foot={tags}
+              href={
+                stored && item.resource_id !== null && item.resource_type !== 'secret'
+                  ? itemPath(item.resource_id)
+                  : undefined
+              }
               meta={
                 <>
                   <Pill tone={tone}>{pill}</Pill>

@@ -88,6 +88,7 @@ async function home(t: TestContext, preferences: Record<string, unknown> = {}, h
       return json(200, { ...SAVED, ...preferences }); // the whole of Preferences, as the API answers
     }
     if (path === '/settings/preferences') return json(200, { ...preferences, ...(body as object) });
+    if (path === '/ingestions') return json(503, { error: { code: 'unavailable' } }); // a save is asked, not kept
     if (path === '/search') {
       searches.push(request);
       const query = (body as { query: string }).query;
@@ -750,12 +751,62 @@ test('Up from none stands on the last of two results, and Down on the first', as
   assert.equal(on(), '1', 'Down from none: the first');
 });
 
+test('a result chosen with the arrows is opened by Enter; each row links to its reader; a secret is not opened here', async (t) => {
+  const page = await home(t);
+  await page.type('两条');
+  await page.press('Enter');
+  const asked = () => page.asked.filter((each) => each.path === '/search').length;
+  const links = [...page.container.querySelectorAll<HTMLAnchorElement>('[role="option"] a.row__link')];
+  // Reached from the field by the arrows, not by Tab (ADR-077).
+  assert.deepEqual(
+    links.map((link) => [link.getAttribute('href'), link.tabIndex]),
+    [1, 2].map((n) => [`/item/${HIT.resource_id.slice(0, -1)}${n}`, -1]),
+  );
+  const searches = asked();
+  await page.press('ArrowDown');
+  await page.press('ArrowDown');
+  await page.press('Enter');
+  assert.equal(dom.window.location.pathname, `/item/${HIT.resource_id.slice(0, -1)}2`);
+  assert.equal(asked(), searches, 'opened, not searched');
+  await unmount();
+  // A secret is the vault's (T044): no link, and Enter with it chosen searches as before.
+  const again = await home(t);
+  await again.type('VPN');
+  await again.press('Enter');
+  assert.equal(again.container.querySelector('[role="option"] a.row__link')?.outerHTML ?? null, null);
+  const before = again.asked.filter((each) => each.path === '/search').length;
+  await again.press('ArrowDown');
+  await again.press('Enter');
+  assert.equal(dom.window.location.pathname, '/');
+  assert.equal(again.asked.filter((each) => each.path === '/search').length, before + 1);
+});
+
+test('with a result chosen, Tab to save closes the results and Enter saves, as the label says (ADR-077)', async (t) => {
+  const page = await home(t);
+  await page.type('两条');
+  await page.press('Enter');
+  await page.press('ArrowDown');
+  assert.equal(page.container.querySelector('[aria-selected="true"] .row__title')?.textContent, '1');
+  await page.press('Tab');
+  assert.equal(page.label(), zh['command.mode.save']);
+  assert.equal(page.container.querySelectorAll('[role="option"]').length, 0, 'no results in save mode');
+  await page.press('Enter');
+  assert.equal(dom.window.location.pathname, '/');
+  assert.deepEqual(
+    page.asked
+      .filter((each) => each.path === '/ingestions')
+      .map((each) => (each.body as { input_text: string }).input_text),
+    ['两条'],
+  );
+});
+
 test('a new answer to the same text starts from none: the field never points at a row that is gone', async (t) => {
   const page = await home(t);
   await page.type('变少');
   await page.press('Enter');
   await page.press('ArrowUp');
   assert.equal(page.container.querySelector('[aria-selected="true"] .row__title')?.textContent, '3');
+  await page.press('Escape'); // closed: Enter searches again (with a row chosen it opens it, ADR-077)
   await page.press('Enter');
   assert.deepEqual(page.titles(), ['1']);
   assert.equal(page.field.getAttribute('aria-activedescendant'), null);
