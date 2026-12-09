@@ -1,0 +1,212 @@
+"""The Canonical AST (contracts/content.schema.json; docs/10 sections 2 and 8; ADR-054).
+
+`checked` takes a document as JSON gives it and returns it as the contract has it, or raises Invalid with a fixed code:
+the schema, as strict (no other field, no value of another type), with the patterns matched whole (`re.fullmatch`: a
+`$` lets a trailing newline through); the tree walked within its bounds first (depth at most 32 below the top, 20,000
+blocks in all; AST_LIMIT_EXCEEDED, never cut short); every block's id once in the version; and every block's
+`content_hash` its payload's hash (`block_hash`). A version's own hash (`content_versions.content_hash`) is the hash of
+the whole document as checked (`document_hash`).
+"""
+
+import hashlib
+import json
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+SCHEMA_VERSION = "1.0"
+MAX_DEPTH = 32  # below the top level (docs/10 section 8): a top-level block is at 0
+MAX_BLOCKS = 20_000  # in the whole tree
+BLOCK_ID = re.compile(r"b_[A-Za-z0-9_-]{1,80}")
+HASH = re.compile(r"[0-9a-f]{64}")
+DATE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", re.IGNORECASE)  # RFC 3339
+
+# Fixed codes, safe to record (no content).
+LIMIT, CYCLE, INVALID, DUPLICATE_ID, HASH_MISMATCH = (
+    "AST_LIMIT_EXCEEDED", "AST_CYCLE", "AST_INVALID", "AST_DUPLICATE_ID", "AST_HASH_MISMATCH",
+)  # fmt: skip
+
+
+class Invalid(ValueError):
+    """A document that is not a Canonical AST; `code` says why, and holds nothing of the document."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _whole(pattern: re.Pattern[str]) -> AfterValidator:
+    def check(value: str) -> str:
+        if not pattern.fullmatch(value):
+            raise ValueError(f"does not match {pattern.pattern} as a whole")
+        return value
+
+    return AfterValidator(check)
+
+
+def _uri(value: str) -> str:
+    parts = urlsplit(value)  # raises ValueError for what it cannot read
+    if not parts.scheme or not re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", parts.scheme):
+        raise ValueError("not an absolute URI")
+    return value
+
+
+def _date_time(value: str) -> str:
+    if not DATE_TIME.fullmatch(value):
+        raise ValueError("not an RFC 3339 date-time")
+    datetime.fromisoformat(value.upper().replace("Z", "+00:00"))  # a real date and time
+    return value
+
+
+def _uuid(value: str) -> str:
+    if len(value) != 36 or str(UUID(value)) != value.lower():
+        raise ValueError("not a UUID")
+    return value
+
+
+BlockId = Annotated[str, _whole(BLOCK_ID)]
+Hash = Annotated[str, _whole(HASH)]
+Uri = Annotated[str, AfterValidator(_uri)]
+DateTime = Annotated[str, AfterValidator(_date_time)]
+Uuid = Annotated[str, AfterValidator(_uuid)]
+Kind = Literal["heading", "paragraph", "list", "list_item", "code", "table", "image", "math", "quote", "divider",
+               "footnote"]  # fmt: skip
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _Attrs(BaseModel):
+    """A block type's own attributes; any other is allowed (`attrs` is an open object)."""
+
+    model_config = ConfigDict(extra="allow", strict=True)
+
+
+class CodeAttrs(_Attrs):
+    raw_code: str
+    language: str | None = Field(default=None)
+
+    @model_validator(mode="after")
+    def _language_is_text(self) -> "CodeAttrs":
+        if "language" in self.model_fields_set and self.language is None:
+            raise ValueError("language, when given, is text")
+        return self
+
+
+class HeadingAttrs(_Attrs):
+    level: Annotated[int, Field(ge=1, le=6)]
+
+
+class ImageAttrs(_Attrs):
+    image_state: Literal["archived", "missing", "excluded"]
+    artifact_id: Uuid | None
+    alt: str
+    caption: str | None = None
+
+    @model_validator(mode="after")
+    def _archived_has_its_artifact(self) -> "ImageAttrs":
+        if "caption" in self.model_fields_set and self.caption is None:
+            raise ValueError("caption, when given, is text")
+        if self.image_state == "archived" and self.artifact_id is None:
+            raise ValueError("an archived image names its artifact")
+        return self
+
+
+ATTRS: Mapping[str, type[_Attrs]] = {"code": CodeAttrs, "heading": HeadingAttrs, "image": ImageAttrs}
+
+
+class Origin(_Strict):
+    locator: Annotated[str, Field(max_length=2048)]
+    page: Annotated[int, Field(ge=1)] | None = None
+
+
+class Block(_Strict):
+    id: BlockId
+    type: Kind
+    text: Annotated[str, Field(max_length=200_000)]
+    attrs: dict[str, Any]
+    children: Annotated[list["Block"], Field(max_length=10_000)]
+    origin: Origin
+    content_hash: Hash
+
+    @model_validator(mode="after")
+    def _attrs_of_its_type(self) -> "Block":
+        shape = ATTRS.get(self.type)
+        if shape is not None:
+            shape.model_validate(self.attrs)
+        return self
+
+
+class Source(_Strict):
+    kind: Literal["manual", "extension", "api", "import", "ai_generated", "discovered", "feed"]
+    url: Uri | None
+    author: str | None = None
+    published_at: DateTime | None = None
+    captured_at: DateTime
+
+
+class Document(_Strict):
+    schema_version: Literal["1.0"]
+    title: Annotated[str, Field(min_length=1, max_length=500)]
+    language: Annotated[str, Field(max_length=32)]
+    source: Source
+    blocks: Annotated[list[Block], Field(max_length=MAX_BLOCKS)]
+
+
+def canonical_json(value: Any) -> bytes:
+    """The one serialization every hash is of: sorted keys, no spaces, UTF-8 as written."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def block_hash(block: Mapping[str, Any]) -> str:
+    """A block's payload hash: its type, text and attributes (not its id, origin or children, which a version may
+    change; validation/reference.py `block_hash`)."""
+    return hashlib.sha256(canonical_json({key: block[key] for key in ("type", "text", "attrs")})).hexdigest()
+
+
+def walk(blocks: Sequence[Any]) -> Iterator[Mapping[str, Any]]:
+    """Every block, in document order, within the bounds (LIMIT); a block that is its own ancestor is CYCLE, anything
+    not a block with a list of children INVALID. Lazily: a caller may stop early, the bounds hold for what it saw."""
+    stack: list[tuple[Any, int, frozenset[int]]] = [(block, 0, frozenset()) for block in reversed(blocks)]
+    seen = 0
+    while stack:
+        block, depth, ancestors = stack.pop()
+        if depth > MAX_DEPTH or seen >= MAX_BLOCKS:
+            raise Invalid(LIMIT)
+        if id(block) in ancestors:
+            raise Invalid(CYCLE)
+        if not isinstance(block, Mapping) or not isinstance(block.get("children"), list):
+            raise Invalid(INVALID)
+        seen += 1
+        yield block
+        below = ancestors | {id(block)}
+        stack.extend((child, depth + 1, below) for child in reversed(block["children"]))
+
+
+def checked(document: Mapping[str, Any]) -> Document:
+    """The document as the contract has it (see the module's docstring), or Invalid."""
+    blocks = document.get("blocks") if isinstance(document, Mapping) else None
+    if not isinstance(blocks, list):
+        raise Invalid(INVALID)
+    every = list(walk(blocks))  # bounded before anything recurses into it
+    try:
+        parsed = Document.model_validate(document)
+    except ValidationError:
+        raise Invalid(INVALID) from None
+    ids = [block["id"] for block in every]
+    if len(set(ids)) != len(ids):
+        raise Invalid(DUPLICATE_ID)
+    if any(block["content_hash"] != block_hash(block) for block in every):
+        raise Invalid(HASH_MISMATCH)
+    return parsed
+
+
+def document_hash(document: Mapping[str, Any]) -> str:
+    """A version's hash (content_versions.content_hash): of the whole document, as `checked` took it."""
+    return hashlib.sha256(canonical_json(document)).hexdigest()
