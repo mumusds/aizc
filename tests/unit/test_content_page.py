@@ -49,7 +49,7 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a field twice", head + b"\r\nWARC-Type: resource\r\n\r\n" + rest),
         ("a line that is no field", head + b"\r\nnothing\r\n\r\n" + rest),
         ("a head not ASCII", good.replace(b"https://e.org/a?b=1", "https://例.org/".encode(), 1)),
-        # WARC-Date (ADR-058 point 4): there, as warc_record writes it, a time that was
+        # WARC-Date (ADR-058 point 5): there, as warc_record writes it, a time that was
         ("no date", good.replace(f"WARC-Date: {WHEN}\r\n".encode(), b"", 1)),
         ("a date with an offset", good.replace(WHEN.encode(), b"2026-12-08T09:00:00+00:00", 1)),
         ("a date with a space", good.replace(WHEN.encode(), b"2026-12-08 09:00:00Z", 1)),

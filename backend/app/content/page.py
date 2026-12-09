@@ -2,7 +2,7 @@
 3, fetching.warc_record), read back, and its body decoded as a browser would choose its encoding.
 
 `read_record` takes the record's bytes and gives the URI the page came from, when it was fetched (WARC-Date, which WARC
-1.1 requires of every record, as the fetch job writes it: ADR-058 point 4), its media type and charset as the reply
+1.1 requires of every record, as the fetch job writes it: ADR-058 point 5), its media type and charset as the reply
 named them, and the body; anything else is NotAPage, with a fixed code. `decoded` picks the encoding in the order the
 WHATWG encoding sniffing algorithm does, simplified: a byte order mark, then the reply's charset, then a <meta> in the
 first 1024 bytes, then UTF-8. A label is read as the WHATWG Encoding standard maps it where Python's codec differs

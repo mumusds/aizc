@@ -695,7 +695,7 @@ def extract(html: str, url: str) -> dict[str, Any]:
     """The page at `url` as blocks, with its title, language, author, publication time and what cleaning removed and
     folded (see the module's docstring)."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * DOM_DEPTH + 1000))  # a block per element, nested
-    # U+0000 left out: a browser ignores it in a page's body, and a version's jsonb cannot hold it (ADR-058 point 3)
+    # U+0000 left out: a browser ignores it in a page's body, and a version's jsonb cannot hold it (ADR-058 point 4)
     soup = BeautifulSoup(html.replace("\x00", ""), "html.parser")
     _bounded(soup)
     title_tag = next((t for t in soup.find_all("title") if t.find_parent("svg") is None), None)
