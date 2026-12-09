@@ -27,7 +27,8 @@
 // An item whose page was not to be had (FETCH_BLOCKED: its link saved, ADR-050) has remedies of its own (ADR-053): its
 // page fetched again (refreshResource), in the session that saved it, until the server says there is nothing more to
 // fetch; or its link kept as it is, on this receipt only (nothing is sent). A save whose only items not made are such
-// does not wait for the user, and its draft is not offered back: its links are saved.
+// does not wait for the user, and its draft is not offered back (Receipts.tsx: only failed items wait, and the remedy
+// is on the first of them): its links are saved.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiFailure } from './api.ts';
 import { type Call, useApi, useSession } from './session.tsx';
@@ -207,8 +208,7 @@ function resume() {
 }
 /**
  * Not settled: its outcome or its draft still waits for the user; so does a saved one still in progress (it may yet
- * fail), or one that did not make all its items, its draft not back in the bar (ADR-040). Items whose page was not to
- * be had were made, their links saved: they do not hold a receipt (ADR-053).
+ * fail), or one that did not make all its items, its draft not back in the bar (ADR-040).
  */
 export const unsettled = (r: Receipt) =>
   r.phase === 'sending' ||
@@ -218,7 +218,7 @@ export const unsettled = (r: Receipt) =>
     (r.status === null ||
       !ENDED.has(r.status.status) ||
       r.status.status === 'failed' ||
-      (r.status.status === 'partial' && r.status.items.some((item) => item.status === 'failed'))));
+      r.status.status === 'partial'));
 /**
  * A failed save read before its job ran again and ended: the job says it is done (not failed, not queued again), yet an
  * item its failure marked (no ITEM_FAILED of its own) is still shown failed. It is read again.
@@ -680,8 +680,7 @@ export function useReceipts(owner: string, putBack: (receipt: Receipt) => boolea
   const undone = useCallback(
     (receipt: Receipt) => {
       if (receipt.phase !== 'saved' || receipt.retrying || receipt.recheck) return false;
-      // partial for a failed item: not for items whose page was not to be had (their links are saved, ADR-053)
-      if (receipt.status?.status === 'partial') return receipt.status.items.some((item) => item.status === 'failed');
+      if (receipt.status?.status === 'partial') return true;
       if (receipt.status?.status !== 'failed') return false;
       // failed for their own data alone (ITEM_FAILED): no run of its job makes them, whatever the job says (ADR-040)
       if (!markedByJob(receipt)) return true;

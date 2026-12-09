@@ -3202,6 +3202,26 @@ test('fetched again and answered 403: nothing is read, and the browser is anothe
   assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in another session now: not fetched again (ADR-037)');
 });
 
+test('fetched again and refused (403) with a body that never came whole: whose session it is is asked all the same', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => new Response('<html>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 1, 'not done: the save is not read');
+  // before it is sent (inThisSession); after its 403 (recheck: useApi asks nothing for this body); then the home
+  // page's own check of its session
+  assert.equal(page.checks() - checks, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'the session checked again: not fetched again in it (ADR-037)');
+});
+
 test('a read begun before the answer, landing after it, does not give the retry back', async (t) => {
   let land = () => {};
   const going = [article('a', { status: 'processing' }), stuck('b')];
