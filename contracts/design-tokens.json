@@ -22,6 +22,7 @@
     "fs-xl": "20px",
     "fs-2xl": "28px",
     "fs-3xl": "40px",
+    "fs-read": "17px",
     "lh-tight": "1.3",
     "lh-ui": "1.5",
     "lh-read": "1.85",

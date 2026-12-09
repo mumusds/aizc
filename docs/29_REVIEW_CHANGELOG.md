@@ -2,6 +2,21 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第五十六批：阅读页、阅读正文字号令牌与阅读器的文案键（2026-12-09）
+
+按 [ADR-074](26_ADR.md)（T008 第二片），阅读页的地址是 `/item/<id>`。
+
+- 页面：读 `getResource` 与 `getContent`，版式照原型 `w08-reader`：
+  - 目录；
+  - 标题、类型与来源；
+  - 文章与文档有三个视图；
+  - AI 简介；
+  - 正文只画 AST，用固定的组件，不插入 HTML；链接只接受 http、https、mailto；没取到的图片不从原图地址加载。
+- 令牌：`design/tokens.css` 与 `contracts/design-tokens.json` 加 `--fs-read: 17px`（docs/14 第 5 节、docs/39 第 3 节的阅读正文字号）。
+- 文案：`contracts/i18n` 加 13 个 `reader.*` 键。
+
+侧栏、目录跟随滚动、图片重试与看大图、公式渲染、语法高亮、原件的显示不在本片。
+
 ## 2.1 第五十五批：先提供 getResource（2026-12-09）
 
 按 [ADR-073](26_ADR.md)（T008 第一片）：`GET /api/v1/resources/{id}` 先于 T004 提供，给阅读器读资源的类型、原址、处理状态与简介。
