@@ -97,16 +97,17 @@ def test_nothing_outside_the_child_s_group_is_killed() -> None:
         "import os; os.execv('/bin/true', ['true'])",
         "import os; os.posix_spawn('/bin/true', ['true'], {})",
         "import os; os.kill(os.getppid(), 0)",
-        "open('/tmp/written-by-a-parser', 'w')",
-        "import os; os.open('/tmp/written-by-a-parser', os.O_WRONLY | os.O_CREAT)",
-        "open('/tmp/written-by-a-parser', 'a+')",
+        "open(WRITTEN, 'w')",
+        "import os; os.open(WRITTEN, os.O_WRONLY | os.O_CREAT)",
+        "open(WRITTEN, 'a+')",
         "import ctypes; ctypes.CDLL(None)",
         "bytearray(2 * 1024 * 1024 * 1024)",  # past its memory
     ],
 )
-def test_a_guarded_child_may_not(action: str) -> None:
-    assert failure([*PYTHON, GUARDED + action]) == "PARSER_CRASHED"
-    assert not Path("/tmp/written-by-a-parser").exists()  # noqa: S108 -- the path a refused child would write
+def test_a_guarded_child_may_not(action: str, tmp_path: Path) -> None:
+    written = tmp_path / "written-by-a-parser"  # this test's own: a refused write leaves nothing anywhere
+    assert failure([*PYTHON, f"WRITTEN = {str(written)!r}\n" + GUARDED + action]) == "PARSER_CRASHED"
+    assert not written.exists()
 
 
 def test_a_guarded_child_has_the_bounds_it_says() -> None:
