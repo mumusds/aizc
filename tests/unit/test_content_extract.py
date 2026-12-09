@@ -158,6 +158,14 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
         ("<div><a href=/a>link link link link</a></div><div><ul><li>" + "w" * 30 + "</li></ul></div>",
          [("list", "", [("list_item", "w" * 30)])]),
         ("<ul><li>a<li>b</ul>", [("list", "", [("list_item", "a"), ("list_item", "b")])]),
+        # link text is not the body's
+        ("<article><p>" + "<a href=/l>a link</a> " * 9 + "</p></article><div><p>" + "v" * 30 + "</p></div>",
+         [("paragraph", "v" * 30)]),
+        # a parent's paragraphs count for its parent by half: sections of one body
+        ("<div><section><p>" + "s" * 30 + "</p></section><section><p>" + "t" * 30 + "</p></section><section><p>"
+         + "u" * 30 + "</p></section></div><div><p>" + "n" * 40 + "</p></div>",
+         [("paragraph", "s" * 30), ("paragraph", "t" * 30), ("paragraph", "u" * 30)]),
+        ("<h1>T</h1><div><p><a href=/a>only a link</a></p></div>", [("heading", "T"), ("paragraph", "only a link")]),
     ],
 )  # fmt: skip
 def test_the_body_is_the_part_of_the_page_that_holds_its_text(html: str, expected: list[Any]) -> None:
@@ -220,6 +228,10 @@ def test_past_its_bound_the_record_counts_drops() -> None:
           {"type": "del", "start": 9, "end": 10}]),
         ("<p>a<!-- note -->b&amp;c&nbsp;</p>", "ab&c\xa0", []),
         ("<p><a href='/x'></a>a<kbd> </kbd></p>", "a", []),
+        ("<p><br> <a href='/a'>x</a></p>", "x", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"}]),
+        ("<p><kbd>K</kbd>+<samp>S</samp><tt>T</tt><strike>D</strike></p>", "K+STD",
+         [{"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 2, "end": 3},
+          {"type": "code", "start": 3, "end": 4}, {"type": "del", "start": 4, "end": 5}]),
     ],
 )  # fmt: skip
 def test_text_is_collapsed_as_shown_and_marked(html: str, text: str, marks: list[Any]) -> None:
@@ -265,6 +277,10 @@ def test_blocks_follow_the_page_s_structure(html: str, expected: list[Any]) -> N
         ("<ol start=x>lead<li>a</ol>", [("list", "", [("list_item", "", [("paragraph", "lead")]), ("list_item", "a")])],
          {"ordered": True}),
         ("<ul> </ul><p>x</p>", [("paragraph", "x")], None),
+        ("<ul><li>a<li>b</li>c</ul>", [("list", "", [("list_item", "a"), ("list_item", "b", [("paragraph", "c")])])],
+         {"ordered": False}),
+        ("<ol start=-2><li>a</ol>", [("list", "", [("list_item", "a")])], {"ordered": True, "start": -2}),
+        ("<ul start=2><li>a</ul>", [("list", "", [("list_item", "a")])], {"ordered": False}),
     ],
 )  # fmt: skip
 def test_lists_keep_their_items_and_what_pages_put_between_them(
@@ -311,6 +327,10 @@ def test_an_image_is_where_the_page_loads_it_from(html: str, src: str | None) ->
     assert block["attrs"]["image_state"] == "missing" and block["attrs"]["artifact_id"] is None
 
 
+def test_an_image_s_alt_is_collapsed() -> None:
+    assert first("<img src=/a.png alt=' an \n alt '>")["attrs"]["alt"] == "an alt"
+
+
 def test_a_figure_s_caption_is_its_first_image_s() -> None:
     found = cleaned("<figure><div><img src=/a.png><img src=/b.png></div><figcaption>图 <b>1</b></figcaption></figure>")
     assert [b["attrs"].get("caption") for b in found["blocks"]] == ["图 1", None]
@@ -331,6 +351,15 @@ def test_a_short_call_to_follow_is_folded_not_dropped(text: str, folded: bool) -
     found = cleaned(f"<p>{text}</p>")
     assert (found["blocks"][0]["text"], bool(found["blocks"][0]["attrs"].get("folded"))) == (text, folded)
     assert found["report"]["folded"] == (["b_1"] if folded else [])
+
+
+@pytest.mark.parametrize(
+    ("html", "locators"),
+    [("<p>a<p>b", ["p:nth-of-type(1)", "p:nth-of-type(2)"]), ("<dl><dt>t<dd>m<dt>u</dl>",
+      ["dl > dt:nth-of-type(1)", "dl > dd", "dl > dt:nth-of-type(2)"])],
+)  # fmt: skip
+def test_implicitly_ended_elements_are_where_a_browser_puts_them(html: str, locators: list[str]) -> None:
+    assert [b["origin"]["locator"] for b in cleaned(html)["blocks"]] == locators
 
 
 def test_ids_are_in_document_order_and_locators_name_the_page_as_it_was() -> None:
@@ -364,6 +393,7 @@ def test_the_title_is_the_page_s_then_its_first_heading_then_its_address(html: s
     [
         ("<html lang='zh-Hans-CN'><meta name=author content=' 作者 '>", "zh-Hans-CN", "作者", None),
         ("<html lang='not a tag'><meta name=author content=''>", "", None, None),
+        ("<meta name=author content='" + "a" * 300 + "'>", "", "a" * extracting.AUTHOR_MAX, None),
         ("<meta property='article:published_time' content='2026-02-30T00:00:00Z'>", "", None, None),
         ("<meta property='article:published_time' content='2026-12-01'>", "", None, None),
         ("<meta property='article:published_time' content='2026-12-01T08:00:00+08:00'>", "", None,

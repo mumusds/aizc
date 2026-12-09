@@ -215,8 +215,6 @@ class _Inline:
         start = self.length
         for child in node.children:
             self.gather(child)
-        if self.length == start:
-            return
         if node.name == "a":
             href = _url(self.base, node.get("href"), ("http", "https", "mailto"))
             if href:
