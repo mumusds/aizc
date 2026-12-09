@@ -307,9 +307,11 @@ def test_what_fetch_time_leaves_no_room_for_is_not_fetched(
     site.routes["/after.png"] = reply(200, JPEG, TEXT)
     monkeypatch.setattr(imaging, "FETCH_TIME", 1.0)
     url = saved(saver, site, run, "/slow.png", "/after.png")
+    counted = fetch_count(saver)
     run()
     assert [image["image_state"] for image in images(current(saver, url)["ast"])] == ["missing", "missing"]
     assert requested(site) == ["/slow.png"]
+    assert fetch_count(saver) == counted + 1  # the one not sent is not counted either
 
 
 def without(blocks: list[dict[str, Any]], src: str) -> list[dict[str, Any]]:
