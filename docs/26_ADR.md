@@ -1756,3 +1756,21 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** 界面测试（`frontend/apps/web/src/receipts.test.tsx`）：受阻的一项显示 `receipt.fetch_blocked`、“需要处理”、“重试”与“只留链接”；“重试”发 `refreshResource`（路径、方法、请求体），先确认会话；202 以后重新跟随，项变成处理中、再变成完成；409、404 以后不再有“重试”；服务器错误与没有回答以后仍有；401、403 照 `retryJob`；另一个会话里不出现；“只留链接”不发请求，这一行变成“已存入”“完成”，再读存入也不变；只有受阻项的 `partial` 存入不等着使用者、没有“放回命令栏”，另有失败项的照旧；跟随的间隔与一小时的期限。端到端测试（`tests/e2e/`）：存入一个先受阻、放行以后能抓到的链接（替身在 `tests/e2e/backend.py`），回执显示受阻的说明、“重试”“只留链接”，放行以后按“重试”，这一项变成完成；另一个受阻的链接按“只留链接”变成已存入。
 
 **影响的文件。** `contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`（`receipt.fetch_blocked`）、`frontend/apps/web/src/ingest.ts`、`frontend/apps/web/src/Receipts.tsx`、`frontend/apps/web/src/receipts.test.tsx`、`tests/e2e/`（受阻与重试）、`tests/e2e/backend.py`（替身）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。合同只加一个文案键；不改接口、表、列、命令、枚举值。
+
+## ADR-054｜T007 第一片：Canonical AST 的校验、哈希与保真核对｜接受
+
+**背景。** T007（R007）把文章的清洁正文存成 Canonical AST（`contracts/content.schema.json`），之后的各片（解析、抽取任务与正文版本、`getContent`、图片、生成文章补建、模型的结构操作、`createContentVersion`）都要先有同一套校验与哈希。docs/10 第 2、8 节：块有 id、type、text、attrs、children、origin、content_hash；树深度≤32，总块数≤20,000，block_id 在单版本唯一，容器的 text 只存自身文字；超限降级并提示，不截断后冒充完整归档。docs/36 第 2 节第 ⑤ 步：每个冻结块的冻结哈希与生成 AST 时一致，否则整个版本作废。参考实现 `validation/reference.py` 有 `block_hash`（type、text、attrs 的规范 JSON 的 SHA-256；`fixtures/canonical_article.json` 的三个块的 `content_hash` 都是它）、`frozen_hash`、`flatten_blocks`（有界前序遍历，顶层深度为 0）、`validate_preservation`。`content_versions.content_hash`（`database/001_initial.sql`，64 位十六进制）是版本的哈希，文档没有定它算的是什么（docs/06 第 91 行只定了 `source_hash`）。合同里块 id 与哈希的模式以 `^…$` 写成，Python 的 `re.search` 让 `$` 放过末尾的一个换行。本环境的 `jsonschema` 没有 `uri` 与 `date-time` 两种格式的检查器，用它校验时这两种格式不起作用。
+
+**决定。**
+
+1. **位置。** `backend/app/content/canonical.py`（校验与哈希）与 `backend/app/content/fidelity.py`（保真核对），都是纯函数，之后的各片调用它们。
+2. **按合同校验，从严。** `checked` 按 schema 校验整份文档：不许有别的字段，值不换类型（标题层级只收 JSON 的整数，`1.0` 不收）；`schema_version`、块类型、来源种类、图片状态只收合同列出的值；`code` 要有 `raw_code`，给了 `language` 就是文字；`heading` 的 `level` 是 1–6；`image` 要有 `image_state`、`artifact_id`（UUID 或 null）与 `alt`，`archived` 的图片要有 `artifact_id`；`attrs` 别的键随意。合同写出的格式都断言：`uri` 要有协议名，`date-time` 是带时区的 RFC 3339 时间而且日期真实存在，`uuid` 是带连字符的 36 位写法。块 id 与 `content_hash` 整串匹配（`re.fullmatch`），末尾带换行的不收。
+3. **先有界遍历。** 校验先按 `validation/reference.py` 的 `flatten_blocks` 遍历整棵树，再做别的：顶层的块深度为 0，最深 32；所有层的块加起来最多 20,000 个；超过就是 `AST_LIMIT_EXCEEDED`，不截断。一个块是自己的祖先是 `AST_CYCLE`，不是块或没有 `children` 列表的是 `AST_INVALID`。同一版本里 id 重复（嵌套的也算）是 `AST_DUPLICATE_ID`。每个块的 `content_hash` 必须等于 `block_hash`（只算 type、text、attrs，不算 id、origin、children），否则 `AST_HASH_MISMATCH`。不合 schema 的都是 `AST_INVALID`。这些错误码固定，不含正文。
+4. **哈希。** 所有哈希都对同一种规范 JSON 计算：键排序、没有空格、UTF-8 原样写出（不转义成 `\u`）。版本的哈希（`content_versions.content_hash`）是整份文档（标题、语言、来源、所有块及其 id 与 origin）规范 JSON 的 SHA-256。
+5. **保真核对。** `code`、`math`、`table` 三种块不论在哪一层（列表、引用、表格里的也算）都冻结：冻结的内容是类型、文字与属性，代码块的 `language` 除外（只有 `set_code_language` 能改它，ADR-011）。新版本必须保留旧版本的冻结块：冻结哈希的序列相同（同样的块、同样的顺序、同样的个数）；所有块的文字按文档顺序连起来，去掉空白以后相同。与 `validate_preservation` 相同，遍历也受第 3 条的界。
+
+**代价。** 第 2 条在两处比合同的 schema 严：`1.0` 这样的层级与不合格式的值，按 JSON Schema 算合格，这里不收；`createContentVersion`（以后的一片）收到这样的请求体会拒绝。版本的哈希包括块 id，同一份原件解析两次得到不同的 id 就是不同的版本哈希，所以以后的抽取要让 id 确定。第 5 条只是参考实现的核对：数字、否定词、代码标识符与链接序列的检查（docs/10 第 5 节）随模型的结构操作那一片加上。
+
+**验收。** `tests/unit/test_content_canonical.py`：`fixtures/canonical_article.json` 合乎 schema，也通过 `checked`；schema 拒绝的每一种改动（缺字段、多字段、类型不对、模式不合、超长、枚举外的值、各类型块缺必需的属性），`checked` 都以 `AST_INVALID` 拒绝；`uri`、`date-time`、`uuid` 三种格式不合的拒绝；标题层级 1 与 6 收，0、7、`true`、`"1"`、`null`、`1.0` 与缺层级不收；id 与哈希末尾带换行的拒绝；深 32 层收、33 层不收；20,000 个块收、多一个不收；自己是自己的祖先、没有 `children` 列表的拒绝；嵌套的 id 重复拒绝；顶层与嵌套的块文字改了而哈希没改都拒绝；块的哈希只随 type、text、attrs 变；版本的哈希与键的顺序无关，标题、块 id、来源一变就变。保真：`validation/test_reference.py` 的各个用例（空白不算改动，任何块多一句话都算，代码缩进受保护，代码块只能改语言标注，别的块的 `language` 也受保护），加上嵌在列表、引用、表格里的代码块冻结，冻结块的顺序与个数不能变，容器的文字只算它自己的，遍历超界拒绝。变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/content/__init__.py`、`backend/app/content/canonical.py`、`backend/app/content/fidelity.py`（都是新文件）、`tests/unit/test_content_canonical.py`（新）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
