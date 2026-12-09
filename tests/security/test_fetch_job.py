@@ -32,7 +32,8 @@ from app.config import AppConfig, RecordingEndpoint
 from app.db import create_db_engine
 
 sites = test_fetch.sites  # fixture
-PAGE = "<html><head><title>页</title></head><body><p>正文</p></body></html>".encode()
+# Body enough for an article once read (ADR-060: one with less is kept as a link).
+PAGE = f"<html><head><title>页</title></head><body><p>{'正文' * 250}</p></body></html>".encode()
 HTML = ("Content-Type", "text/html; charset=utf-8")
 ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"  # ADR-050 point 2, as written there
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")

@@ -1,8 +1,8 @@
 """The extract job (ADR-058) against the live database, the parsing child and a local site the test controls: a fetched
 article's original becomes its resource's first content version (checked whole, validated, by the parser), the resource
-ready and titled by its page when its title is still its link (ADR-059); the item waits for it and then ends succeeded,
-as the receipt shows; what the child or the store cannot do retries or fails the job, and a failure for good leaves the
-resource failed, its link and original kept."""
+ready and titled by its page when its title is still its link (ADR-059), or kept as a link when its body is too short
+(ADR-060); the item waits for it and then ends succeeded, as the receipt shows; what the child or the store cannot do
+retries or fails the job, and a failure for good leaves the resource failed, its link and original kept."""
 
 import threading
 from collections.abc import Callable
@@ -25,9 +25,11 @@ __all__ = ["alone", "config", "dns", "engine", "saver", "site", "sites"]  # fixt
 ARTICLE = (
     '<html lang="zh-CN"><head><title>页的标题</title><meta name="author" content="作者">'
     '<meta property="article:published_time" content="2026-12-01T08:00:00Z"></head>'
-    "<body><nav>菜单</nav><article><h1>标题</h1><p>正文第一段。</p><pre>code  kept</pre></article></body></html>"
-).encode()
-SHAPE = [("heading", "标题"), ("paragraph", "正文第一段。"), ("code", "code  kept")]
+    "<body><nav>菜单</nav><article><h1>标题</h1><p>正文第一段。</p><pre>code  kept</pre>"
+    f"<p>{'第二段' * 165}</p></article></body></html>"
+).encode()  # 2 + 6 + 10 + 495 characters of body: just over SHORT_CHARS (ADR-060)
+FILLER = f"<p>{'字' * extracting.SHORT_CHARS}</p>"  # body enough for an article (ADR-060)
+SHAPE = [("heading", "标题"), ("paragraph", "正文第一段。"), ("code", "code  kept"), ("paragraph", "第二段" * 165)]
 
 
 @pytest.fixture
@@ -159,8 +161,8 @@ def test_the_original_becomes_the_resource_s_first_version(
 @pytest.mark.parametrize(
     ("body", "title"),
     [
-        ("<html><body><p>x</p><h2> \n小标题 </h2><h1>later</h1></body></html>".encode(), "小标题"),
-        (b"<html><body><p>x</p></body></html>", None),
+        (f"<html><body>{FILLER}<h2> \n小标题 </h2><h1>later</h1></body></html>".encode(), "小标题"),
+        (f"<html><body>{FILLER}</body></html>".encode(), None),
     ],
     ids=["first heading", "neither"],
 )
@@ -205,6 +207,84 @@ def test_the_link_as_written_is_the_title_the_page_s_replaces(
     )
     assert original_url != url
     assert (title, state) == ("页的标题", "ready")
+
+
+def page_of(body: str) -> bytes:
+    return f"<html><head><title>短页</title></head><body>{body}</body></html>".encode()
+
+
+def kept(saver: Saver, url: str) -> tuple[Any, ...]:
+    """type, subtype, processing state, revision, title, original, current version."""
+    ((*row,),) = saver.rows(
+        """SELECT type, subtype, processing_state, revision, title, source_artifact_id, current_version_id
+           FROM resources WHERE workspace_id = %s AND original_url = %s""",
+        saver.account.workspace_id,
+        url,
+    )
+    return tuple(row)
+
+
+@pytest.mark.parametrize(
+    ("length", "kind"),
+    [(extracting.SHORT_CHARS - 1, ("website", "bookmark")), (extracting.SHORT_CHARS, ("article", None))],
+    ids=["one short", "just enough"],
+)
+def test_a_page_with_too_little_body_is_kept_as_a_link(
+    saver: Saver, site: Site, run: Callable[..., None], length: int, kind: tuple[str, str | None]
+) -> None:
+    """ADR-060: less body than 500 characters, and the page is a link (website, bookmark), ready, titled by its page,
+    its original kept, no version; the receipt shows it so."""
+    site.routes["/a"] = reply(200, page_of(f"<p>{'字' * length}</p>"), HTML)
+    url = link(site, "/a")
+    receipt = saver.save(url)
+    run(extracts_run=0)
+    *_, revision, _, artifact, _ = kept(saver, url)
+    run()
+    assert [(row[1], row[3]) for row in jobs_of(saver)] == [("succeeded", None)]
+    made = versions(saver)
+    assert len(made) == (0 if kind[0] == "website" else 1)
+    current = made[0][0] if made else None
+    assert kept(saver, url) == (*kind, "ready", revision + 1, "短页", artifact, current)
+    status = saver.status(receipt["ingestion_id"])
+    assert [(i["status"], i["resource_type"], i["resource_subtype"], i["title"]) for i in status["items"]] == [
+        ("succeeded", *kind, "短页")
+    ]
+    assert status["status"] == "completed"
+
+
+def test_the_body_counted_is_every_block_s_nested_ones_too(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    half = extracting.SHORT_CHARS // 2
+    site.routes["/a"] = reply(200, page_of(f"<ul><li>{'甲' * half}<ul><li>{'乙' * half}</li></ul></li></ul>"), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+def test_a_page_saved_as_an_article_stays_one_however_short(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    """ADR-060 point 3: /网页 (hints.type_hint article) is kept as an article."""
+    site.routes["/a"] = reply(200, page_of("<p>短</p>"), HTML)
+    url = link(site, "/a")
+    saver.save(url, hints={"type_hint": "article"})
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert kept(saver, url)[:3] + kept(saver, url)[6:] == ("article", None, "ready", made_id)
+
+
+def test_a_page_kept_as_a_link_is_left_as_it_is_by_a_run_again(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    site.routes["/a"] = reply(200, page_of("<p>短</p>"), HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    before = kept(saver, url)
+    assert before[:2] == ("website", "bookmark")
+    ((job, *_),) = jobs_of(saver)
+    admin(saver, "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s", job)
+    run()
+    assert (kept(saver, url), versions(saver)) == (before, [])
 
 
 def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -453,7 +533,7 @@ def test_a_lease_lost_while_the_page_was_cleaned_writes_nothing(
 def test_a_page_with_no_language_leaves_the_resource_s_as_it_was(
     saver: Saver, site: Site, run: Callable[..., None]
 ) -> None:
-    url = fetched(saver, site, run, b"<p>x</p>")
+    url = fetched(saver, site, run, FILLER.encode())
     revision = resource(saver, url)[3]
     run()
     ((made_id, *_),) = versions(saver)

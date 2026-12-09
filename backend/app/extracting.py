@@ -14,8 +14,9 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    answer is not trusted;
 4. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
    current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
-   it), and the item ends, in the transaction that ends the job: the save's row first (the order a fetch and a cancel
-   take), then the resource's, which is checked again under its lock. A child out of time
+   it); a page with less body than SHORT_CHARS, saved with no type named, is kept as a link instead, no version
+   written (ADR-060). The item ends, in the transaction that ends the job: the save's row first (the order a fetch and
+   a cancel take), then the resource's, which is checked again under its lock. A child out of time
    (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
    and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
    the item.
@@ -24,6 +25,7 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
 import json
 import threading
 from collections.abc import Mapping
+from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Any
 from uuid import UUID
@@ -49,12 +51,19 @@ OUTPUT = "PARSER_OUTPUT"  # an answer that is not what the entry gives (sandbox.
 ANSWER = frozenset(
     {"url", "captured_at", "encoding", "title", "language", "author", "published_at", "blocks", "report"}
 )  # what child._extract answers
+# docs/09 2.0: a page with less body than this, in characters, is kept as a link (Readability's charThreshold; ADR-060)
+SHORT_CHARS = 500
 
 RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind FROM resources
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
-LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
+# The item's link as written, and the type its save named (hints.type_hint), if any.
+ITEM = text(
+    """SELECT i.input_url, g.raw_payload #>> '{hints,type_hint}' AS named
+       FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
+       WHERE i.workspace_id = :ws AND i.id = :id"""
+)
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -73,15 +82,21 @@ ADD_SOURCE = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
-# docs/06: a version made current in one transaction, the resource's revision one more. Its title becomes the page's
-# when it is still the one the save gave it, the link as written (ADR-059).
+# What reading the page gives the resource either way: ready, its revision one more (docs/06), the page's language, and
+# the page's title when its title is still the one the save gave it, the link as written (ADR-059).
+READ_PAGE = """processing_state = 'ready', revision = revision + 1,
+               content_language = COALESCE(NULLIF(:language, ''), content_language),
+               title = CASE WHEN title = CAST(:saved AS text) THEN COALESCE(CAST(:title AS text), title) ELSE title END,
+               updated_at = now()"""
+# docs/06: a version made current in one transaction.
 MAKE_CURRENT = text(
-    """UPDATE resources SET current_version_id = :version, processing_state = 'ready', revision = revision + 1,
-                            content_language = COALESCE(NULLIF(:language, ''), content_language),
-                            title = CASE WHEN title = CAST(:saved AS text) THEN COALESCE(CAST(:title AS text), title)
-                                         ELSE title END,
-                            updated_at = now()
-       WHERE workspace_id = :ws AND id = :id"""
+    f"""UPDATE resources SET current_version_id = :version, {READ_PAGE}
+        WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
+)
+# A page with too little body: a link, no version (docs/09 2.0, ADR-060).
+AS_LINK = text(
+    f"""UPDATE resources SET type = 'website', subtype = 'bookmark', {READ_PAGE}
+        WHERE workspace_id = :ws AND id = :id"""  # noqa: S608  # only the constant above is put in
 )
 FAIL_RESOURCE = text(
     """UPDATE resources SET processing_state = 'failed', updated_at = now()
@@ -162,6 +177,23 @@ def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return made, {"encoding": found["encoding"], **found["report"]}
 
 
+def body_length(made: Mapping[str, Any]) -> int:
+    """The characters of a checked document's body: every block's text, nested ones too (a container's own is empty);
+    ADR-060 point 1."""
+    return sum(len(block["text"]) for block in canonical.walk(made["blocks"]))
+
+
+@dataclass(frozen=True)
+class Cleaned:
+    """What an attempt made of the original: the checked document and the cleaning report; the title the save gave the
+    resource (its link's, ADR-059); and whether the page is kept as a link (ADR-060)."""
+
+    made: dict[str, Any]
+    report: dict[str, Any]
+    saved: str | None
+    as_link: bool
+
+
 def page_title(made: Mapping[str, Any]) -> str | None:
     """The document's title when the page gave one: not its address, which cleaning puts there for a page with no title
     and no heading (ADR-056; ADR-059 point 1)."""
@@ -169,38 +201,30 @@ def page_title(made: Mapping[str, Any]) -> str | None:
     return None if title == made["source"]["url"] else title
 
 
-def _kept(
-    ws: UUID,
-    item: UUID,
-    resource: UUID,
-    original: storage.Stored,
-    made: dict[str, Any],
-    report: dict[str, Any],
-    saved: str | None,
-) -> jobs.WriteBack:
-    """The version written and made the resource's current one, when the resource still wants it (wanted); the item
-    ends either way. `saved`: the title the save gave the resource (its link's)."""
+def _kept(ws: UUID, item: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned) -> jobs.WriteBack:
+    """The version written and made the resource's current one, or the resource kept as a link, when it still wants
+    its body (wanted); the item ends either way."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
         if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id):
-            _version(w, ws, resource, original, made, report, saved)
+            page = {"ws": ws, "id": resource, "language": cleaned.made["language"], "saved": cleaned.saved,
+                    "title": page_title(cleaned.made)}  # fmt: skip
+            if cleaned.as_link:
+                w.execute(AS_LINK, page)
+            else:
+                _version(w, ws, resource, original, cleaned, page)
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
     return write
 
 
 def _version(
-    w: jobs.Writes,
-    ws: UUID,
-    resource: UUID,
-    original: storage.Stored,
-    made: dict[str, Any],
-    report: dict[str, Any],
-    saved: str | None,
+    w: jobs.Writes, ws: UUID, resource: UUID, original: storage.Stored, cleaned: Cleaned, page: dict[str, Any]
 ) -> None:
-    """A version of the checked document, the original its source, made the resource's current one (docs/06), the
-    resource titled by the page when its title is still `saved` (ADR-059)."""
+    """A version of the checked document, the original its source, made the resource's current one (docs/06), with
+    what the page gives the resource (`page`: READ_PAGE's)."""
+    made, report = cleaned.made, cleaned.report
     params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
               "parser": PARSER_VERSION, "pipeline": PIPELINE_VERSION}  # fmt: skip
     made_id = w.execute(
@@ -209,11 +233,7 @@ def _version(
     ).scalar_one_or_none()
     current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
     w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
-    w.execute(
-        MAKE_CURRENT,
-        {"ws": ws, "id": resource, "version": current, "language": made["language"], "saved": saved,
-         "title": page_title(made)},
-    )  # fmt: skip
+    w.execute(MAKE_CURRENT, page | {"version": current})
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -225,7 +245,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row, artifact):
             return worker.Done(write=_ended(ws, item, resource))
-        written = conn.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
+        asked = conn.execute(ITEM, {"ws": ws, "id": item}).one_or_none()
         try:
             original, data = storage.read(conn, config, ws, artifact)
         except storage.StorageUnavailable:
@@ -244,8 +264,10 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         made, report = document(found, row.source_kind)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
+    written, named = (asked.input_url, asked.named) if asked is not None else (None, None)
     saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
-    return worker.Done(write=_kept(ws, item, resource, original, made, report, saved))
+    as_link = body_length(made) < SHORT_CHARS and named != "article"  # /网页 is kept as an article (ADR-060 point 3)
+    return worker.Done(write=_kept(ws, item, resource, original, Cleaned(made, report, saved, as_link)))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
