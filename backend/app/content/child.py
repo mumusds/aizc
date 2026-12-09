@@ -33,10 +33,9 @@ class Refused(RuntimeError):
 def _audit(event: str, args: tuple[Any, ...]) -> None:
     if event.startswith(REFUSED):
         raise Refused(event)
-    if event == "open" and len(args) >= 3:
-        mode, flags = args[1], args[2]
-        if (isinstance(mode, str) and any(c in mode for c in "wax+")) or (isinstance(flags, int) and flags & WRITING):
-            raise Refused(event)
+    # (path, mode, flags): the flags say what any open asks for, a mode string or none ('w' is O_WRONLY|O_CREAT|…)
+    if event == "open" and (len(args) < 3 or not isinstance(args[2], int) or args[2] & WRITING):
+        raise Refused(event)
 
 
 def guard() -> None:
