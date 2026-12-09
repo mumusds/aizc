@@ -479,6 +479,7 @@ test('an image not fetched is fetched again on request: its job followed to the 
   });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const buttons = () => [...container.querySelectorAll<HTMLButtonElement>('.figure__missing button')];
+  none(container.querySelector('.figure__missing [role="status"]'), 'nothing said before a retry');
   assert.deepEqual(
     buttons().map((b) => [b.textContent, b.disabled]),
     [
