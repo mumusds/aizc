@@ -12,6 +12,7 @@ from conftest import ROOT
 from test_content_structure import document, run
 
 from app.content import canonical, fidelity, structure
+from app.content import code as code_blocks
 from app.content import extract as extracting
 
 VECTORS = json.loads((ROOT / "contracts" / "vectors" / "code_block.json").read_text(encoding="utf-8"))["cases"]
@@ -83,6 +84,7 @@ def test_cleaning_never_reaches_into_code(page: str, code: str) -> None:
         ("<pre>a<!-- note --><script>x()</script><style>p{}</style>b</pre>", "ab"),  # no page shows them
         ("<pre><code>a</code><code>b<br>c</code></pre>", "a\nb\nc"),  # a line each, a <br> a line break in one too
         ("<pre><code>a\nb</code></pre>", "a\nb"),  # one <code>: its text
+        ("<pre>$ <code>ls</code></pre>", "$ ls"),  # with what is around it
         (
             '<pre><span class="line"><span class="cl">a</span><span class="cl">b</span></span>'
             '<span class="code-line">c</span></pre>',
@@ -94,6 +96,11 @@ def test_cleaning_never_reaches_into_code(page: str, code: str) -> None:
 )
 def test_code_lines_and_its_edges(page: str, code: str) -> None:
     assert codes(page) == [{"language": None, "code": code}]
+
+
+@pytest.mark.parametrize("word", [*code_blocks.DECOR, "copy"])
+def test_decoration_in_code_is_no_code(word: str) -> None:
+    assert codes(f'<pre>x = 1<span class="a {word}-b">9</span></pre>') == [{"language": None, "code": "x = 1"}]
 
 
 @pytest.mark.parametrize("page", ["<pre></pre>", "<pre> \n\xa0</pre>", "<pre><button>复制</button></pre>"])
@@ -140,15 +147,41 @@ def test_line_numbers_are_numbers_in_a_column_near_the_code(page: str, found: li
     assert [block["text"] for block in blocks(page) if block["text"]] == found
 
 
+def test_a_column_two_cells_up_is_the_code_s_pygments() -> None:
+    page = (
+        '<table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre>1\n2</pre></div></td>'
+        '<td class="code"><div class="highlight"><pre><span></span>a\nb</pre></div></td></tr></table>'
+    )
+    assert [(block["type"], block["text"]) for block in blocks(page)] == [("code", "a\nb")]
+
+
+@pytest.mark.parametrize(
+    ("page", "found"),
+    [
+        ('<div class="lineno">1</div><div><div><div><div><pre>x</pre></div></div></div></div>', ["1", "x"]),
+        ('<div class="lineno"><div><div><div><pre>1</pre></div></div></div></div>', ["1"]),  # its 4th ancestor
+    ],
+)
+def test_numbers_further_off_are_not_the_code_s_column(page: str, found: list[str]) -> None:
+    assert [block["text"] for block in blocks(f"<article>{page}</article>")] == found
+
+
 def test_a_cell_classed_code_in_a_table_of_data_stays_a_cell() -> None:
     found = blocks('<table><tr><th>状态</th><th>含义</th></tr><tr><td class="code">404</td><td>没有</td></tr></table>')
     assert [(block["type"], block["text"]) for block in found] == [("table", "状态\t含义\n404\t没有")]
 
 
 def test_a_code_block_is_where_the_page_had_its_code() -> None:
-    page = '<div><p>a</p><pre class="x">b</pre><table class="t"><tr><td class="gutter">1</td><td class="code">c</td>'
-    found = {block["text"]: block["origin"]["locator"] for block in blocks(page + "</tr></table></div>")}
-    assert (found["b"], found["c"]) == ("div > pre", "div > table > tr > td:nth-of-type(2)")
+    page = (
+        '<div><p>a</p><pre class="x">b</pre><table><tr><td class="gutter">1</td><td class="code">c</td></tr></table>'
+        '<table><tr><td class="gutter">1</td><td class="code"><pre>d</pre></td></tr></table></div>'
+    )
+    found = {block["text"]: block["origin"]["locator"] for block in blocks(page)}
+    assert (found["b"], found["c"], found["d"]) == (
+        "div > pre",
+        "div > table:nth-of-type(1) > tr > td:nth-of-type(2)",  # the cell: the code was all of it
+        "div > table:nth-of-type(2) > tr > td:nth-of-type(2) > pre",
+    )
 
 
 def test_a_model_changes_no_code_but_its_language() -> None:

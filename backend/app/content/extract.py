@@ -450,9 +450,7 @@ class _Cleaner:
 
     def code_first(self) -> None:
         """Step 0 (see the module's docstring)."""
-        for container in code_blocks.containers(self.soup):
-            if not any(above is self.soup for above in container.parents):
-                continue  # in a container, or a column, taken out before it
+        for container in code_blocks.containers(self.soup):  # one taken out with another before it changes nothing
             numbers = code_blocks.column(container)
             if numbers is not None:
                 self.cut(numbers)
@@ -473,7 +471,6 @@ class _Cleaner:
                 self.replace(container, made)
             else:
                 container.append(made)
-                self.steps[id(made)] = "pre"
             self.codes[id(made)] = (text, language, made if container.name == "pre" else container)
 
     def cut(self, node: PageElement) -> None:
