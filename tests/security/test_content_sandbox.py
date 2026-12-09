@@ -110,6 +110,17 @@ def test_a_guarded_child_may_not(action: str, tmp_path: Path) -> None:
     assert not written.exists()
 
 
+@pytest.mark.parametrize("args", [("f",), ("f", "r", None), ("f", "r", "0"), ("f", None, os.O_RDONLY | os.O_CREAT)])
+def test_an_open_whose_flags_the_hook_cannot_read_or_that_writes_is_refused(args: tuple[object, ...]) -> None:
+    with pytest.raises(child.Refused):
+        child._audit("open", args)
+
+
+def test_an_open_to_read_is_let_through() -> None:
+    child._audit("open", ("f", "r", os.O_RDONLY | os.O_CLOEXEC))
+    child._audit("open", ("f", None, os.O_RDONLY))
+
+
 def test_a_guarded_child_has_the_bounds_it_says() -> None:
     show = (
         "import json, resource, signal, sys\n"
