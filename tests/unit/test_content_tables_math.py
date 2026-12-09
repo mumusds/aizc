@@ -90,7 +90,7 @@ def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, sp
         ("a<br>b", "a\nb", []),
         ("<ul><li>a<li>b</ul>", "a\nb", []),
         ("<pre>x\n  y</pre>", "x\n  y", [{"type": "code", "start": 0, "end": 5}]),
-        ("<img src=/yes.png alt=' ✓ '>", "✓", []),
+        ("<img src=/yes.png alt=' ✓ \n  yes '>", "✓ yes", []),
         ("<p> 10<sup>3</sup> </p>", "103", [{"type": "sup", "start": 2, "end": 3}]),
     ],
 )
@@ -167,7 +167,8 @@ def test_inline_math_is_marked_in_its_paragraph() -> None:
 def test_math_a_page_writes_as_a_tex_script_keeps_its_tex_only() -> None:
     blocks = cleaned(
         '<div><p>m <script type="math/tex">x_1</script> and</p>'
-        '<script type="math/tex; mode=display">E=mc^2</script><script>no()</script></div>'
+        '<script type="math/tex; mode=display">E=mc^2</script><script>no()</script>'
+        '<script type="text/javascript">no()</script><script type="application/ld+json">{}</script></div>'
     )
     assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "m x_1 and"), ("math", "E=mc^2")]
     assert blocks[0]["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 5, "notation": "tex"}]
