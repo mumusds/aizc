@@ -50,6 +50,11 @@ async function press(key: string) {
   });
 }
 const toolbar = () => document.querySelector('[role="toolbar"]');
+/** Asserts the toolbar is shown, and is the one this selector finds. */
+const under = (container: HTMLElement, selector: string, what: string) => {
+  const shown = toolbar();
+  assert.ok(shown !== null && shown === container.querySelector(selector), what);
+};
 const named = (label: string) => toolbar()?.querySelector(`[aria-label="${label}"]`);
 const withColour = (colour: 'yellow' | 'green' | 'blue' | 'pink') =>
   zh['reader.highlight.with'].replace('{color}', zh[`reader.color.${colour}`]);
@@ -77,7 +82,7 @@ test('a selection within one anchored block brings the toolbar under that block;
     ],
   );
   await select(paragraph(container), 3, paragraph(container), 7);
-  assert.ok(toolbar() === container.querySelector('p[data-block="b_p"] + .under > [role="toolbar"]'), 'under it');
+  under(container, 'p[data-block="b_p"] + .under > [role="toolbar"]', 'under it');
   assert.equal(toolbar()?.getAttribute('aria-label'), zh['reader.highlight.toolbar']);
   assert.deepEqual(
     [...(toolbar()?.querySelectorAll('button') ?? [])].map(
@@ -106,14 +111,14 @@ test('a selection within one anchored block brings the toolbar under that block;
     container.querySelector('code[data-block="b_c"]'),
     10,
   );
-  assert.ok(toolbar() === container.querySelector('.code + .under > [role="toolbar"]'), 'under the code box');
+  under(container, '.code + .under > [role="toolbar"]', 'under the code box');
   await select(
     container.querySelector('span[data-block="b_i"]'),
     0,
     container.querySelector('span[data-block="b_i"]'),
     2,
   );
-  assert.ok(toolbar() === container.querySelector('span[data-block="b_i"] + .under > [role="toolbar"]'), 'in the item');
+  under(container, 'span[data-block="b_i"] + .under > [role="toolbar"]', 'in the item');
   await unselect();
   none(toolbar(), 'gone with the selection');
 });
@@ -136,7 +141,7 @@ test('a colour highlights the selection on the current version with the words ar
   const sent: Sent[] = [];
   const { container, click } = await reader([], (method, body, headers, at) => {
     sent.push([method, at, JSON.parse(body ?? '{}'), headers.get('If-Match')]);
-    return json(201, note('n9', 'HNSW', JSON.parse(body ?? '{}')));
+    return json(201, note(`n${8 + sent.length}`, 'HNSW', JSON.parse(body ?? '{}')));
   });
   await select(paragraph(container), 3, paragraph(container), 7);
   await click(named(withColour('green')));
@@ -160,6 +165,12 @@ test('a colour highlights the selection on the current version with the words ar
   assert.equal(container.querySelector('.aside .mini__quote')?.textContent, 'HNSW');
   none(toolbar(), 'put away');
   assert.equal(document.getSelection()?.rangeCount, 0, 'the selection with it');
+  // A keyboard user, the focus on the button pressed: put away all the same.
+  await select(paragraph(container), 0, paragraph(container), 2);
+  await act(async () => (named(withColour('yellow')) as HTMLElement).focus());
+  await click(document.activeElement);
+  assert.equal(sent.length, 2);
+  none(toolbar(), 'put away with the focus in it');
 });
 
 test('a highlight refused says so and keeps the toolbar; one that no longer fits (409, 422) reads the item again', async () => {
@@ -189,6 +200,8 @@ test('“Add note” asks for the note, not empty, in a colour; a failure keeps 
   await select(paragraph(page.container), 3, paragraph(page.container), 7);
   await page.click(button(toolbar(), zh['reader.annotation.add']));
   none(toolbar(), 'not under the dialog');
+  await select(paragraph(page.container), 0, paragraph(page.container), 2); // a selection kept behind it (Firefox)
+  none(toolbar(), 'not under the dialog, whatever is selected');
   assert.equal(dialog()?.querySelector('h2')?.textContent, zh['reader.annotation.add_title']);
   assert.equal(dialog()?.querySelector('q')?.textContent, 'HNSW');
   assert.ok((dialog()?.querySelector('input[value="yellow"]') as HTMLInputElement).checked);
