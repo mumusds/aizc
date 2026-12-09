@@ -2,6 +2,10 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第三十七批：在有界的子进程里读取原件（2026-12-08）
+
+按 [ADR-055](26_ADR.md)：后端加 `beautifulsoup4`（4.14.3，与参考实现相同，只用 `html.parser`）；`backend/app/content/page.py` 读回抓取任务存下的 WARC 记录，按 WHATWG 的顺序简化选择编码；解析在 `python -I -B` 的子进程里做，子进程先给自己设限（内存、CPU、写入、不许网络与进程），在自己的进程组里，结束或超时都杀掉整个进程组。
+
 ## 2.1 第三十六批：Canonical AST 的校验与哈希（2026-12-08）
 
 按 [ADR-054](26_ADR.md)：T007 的第一片，`backend/app/content/` 按 `contracts/content.schema.json` 从严校验 Canonical AST（模式整串匹配，格式断言），先有界遍历（深 32 层、2 万个块），同一版本的块 id 唯一，块的 `content_hash` 是它的 type、text、attrs 的哈希，版本的哈希是整份文档的哈希；冻结 `code`、`math`、`table` 块（嵌套的也算）并核对新版本保留了它们与正文文字。
