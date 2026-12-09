@@ -2138,3 +2138,54 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `validation/test_database_live.py`（规格校验的 db 档，PostgreSQL 17 实机）：`parser`、`user`、`ai` 都能写；`model`、`AI`、空串仍被拒绝。
 
 **影响的文件。** `database/001_initial.sql`、`validation/test_database_live.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-066｜T007 第十三片：生成文章的首个正文版本（`markdown` 任务）｜接受
+
+**背景。**
+- ADR-039：生成的文章存成 `article`（`source_kind` 为 `ai_generated`、`processing_state` 为 `partial`），Markdown 原样留在存入记录的原始载荷里（`ingestions.raw_payload` 的 `generated_content`），作为原件；它的正文版本由建立正文版本的阶段从这份原件做出，作者记为 AI。这一项在建好资源时就 `succeeded`。
+- ADR-064：解析子进程的 `markdown` 入口把标题与 Markdown 转成块。ADR-065：`content_versions.author_kind` 有了 `ai`。
+- ADR-058：网页的抽取任务怎样读原件、核对子进程的回答、在资源的锁下写版本并设为当前版本；ADR-062：网页的规则版本以后排结构任务。
+
+**决定。**
+
+1. **排队。** 存入任务建好生成的文章时，在同一个事务里排一个 `markdown` 任务：
+   - 载荷是 `{resource_id, ingestion_id}`；
+   - 去重键是 `markdown:<资源>:<Markdown 的 SHA-256>:1`（阶段、对象、输入的哈希、管线版本，docs/09 第 3 节）；
+   - 不挂在存入或项上（`ingestion_id`、`item_id` 为空）：项照 ADR-039 已经结束，回执不变。
+2. **一次尝试。**
+   - **读。** 读文章：不在了、不再是文章、不再是 `ai_generated`、已经有正文版本的，什么也不做，任务成功。回收站里的照样做，它可能被恢复。再从载荷里的存入读 `generated_content` 的 `markdown`、`title`、`producer`：读不到 Markdown 的，任务失败，`original_unavailable`。
+   - **转换。** 在事务之外交给解析子进程的 `markdown` 入口（ADR-064）。
+   - **核对。** 子进程的回答拼成文档以后整份核对（`canonical.checked`），不信子进程。文档的各项：
+     - 来源：`ai_generated`，没有地址；作者是 `producer`（没有时为空）；抓取时刻是存入的时刻（UTC，到秒）。
+     - 标题：回答的标题（存入的标题折叠空白，空的取第一个标题块）；还是空的，取第一个有字的块的第一行，最多 500 字。
+   - **写回。** 在文章的锁下，它仍然没有正文版本时，写版本并设为当前版本：
+     - 版本 `validated`，`author_kind` 为 `ai`；
+     - 没有原件行（`raw_artifact_id` 为空，不写 `version_artifacts`），`source_hash` 是 Markdown 的 SHA-256；
+     - 解析器版本 `markdown/1 markdown-it-py/<版本>`，管线版本 `rules/1`；
+     - 清洗记录是回答的记录；
+     - 文章 `ready`、`revision` 加一，语言照回答（空的不改）。
+     同一份 Markdown、解析器与管线再跑，用已有的那个版本，不多建。
+3. **不排结构任务。** Markdown 的标题、列表、代码围栏是作者给的结构，不是清洗丢掉以后要找回的结构；ADR-062 的结构任务只跟在网页的规则版本后面。
+4. **失败。**
+   - 子进程超时（`PARSER_TIMEOUT`）照退避重试；别的错误代码对同一份 Markdown 再试也一样，任务直接失败，错误码就是它。
+   - 失败到底（自己失败、次数用完、租约屡次丢失）时，文章还没有版本，就记为 `failed`（docs/09 第 2 节），Markdown 照旧留在存入记录里。
+   - 管理员可以重试这个任务（`admin_job_action`）。`refreshResource` 不重新转换生成的文章：同一份 Markdown 再转一次结果相同。
+5. M1 里已经存下、没有排过这个任务的生成文章，由下一片补排（worker 启动时）。不改接口、表、列、命令、枚举值。
+
+**代价。** 转换失败到底的生成文章只能由管理员重试；使用者在界面上只看到它“失败”，等资源页（T008）按任务的状态显示。
+
+**验收。** `tests/security/test_markdown_job.py`：
+- 存入排任务（载荷、去重键、不挂在存入上），任务写出 `ai` 的版本（各列与文档逐项核对，没有原件行），文章 `ready`，没有结构任务；
+- 没有 `producer` 时作者为空；标题的三种来源；
+- 版本已有时再跑不多建，当前版本丢了再跑用回同一个版本；
+- 有了版本、不再是生成的、不再是文章、不在了，都不转换；回收站里的照样转换；
+- 转换期间有了别的版本，不写；
+- 嵌套过深的 Markdown 立即失败（`AST_LIMIT_EXCEEDED`），文章 `failed`，Markdown 还在；
+- 超时重试三次后失败；
+- 存入里没有 Markdown 时失败（`original_unavailable`）；
+- 子进程的回答不合格（哈希不对、没有清洗记录、记录不是对象、多了键、没有标题）都不被采信；
+- 租约丢失时什么也不写。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/markdowning.py`（新）、`backend/app/pipeline.py`、`backend/app/cli.py`、`tests/e2e/backend.py`、`tests/security/test_markdown_job.py`（新）、`tests/security/test_generated_content_api.py`、`tests/unit/test_cli.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
