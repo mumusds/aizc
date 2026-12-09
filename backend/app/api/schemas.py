@@ -690,3 +690,27 @@ class JobReceipt(Body):
 
 class RefreshRequest(Body):
     target: Literal["metadata", "content", "ai", "index"]
+
+
+class AnnotationWrite(Body):
+    """An annotation's anchor, note and colour as written (T027, ADR-078), and as read back under `anchor`."""
+
+    version_id: Uuid
+    block_id: str
+    quote: str = Field(max_length=20000)
+    prefix: str = Field("", max_length=1000)
+    suffix: str = Field("", max_length=1000)
+    note: str = Field(max_length=20000)
+    color: Literal["yellow", "green", "blue", "pink", "none"] = "yellow"
+
+
+class Annotation(Body):
+    id: UUID
+    resource_id: UUID
+    anchor: AnnotationWrite
+    anchor_state: Literal["exact", "relocated", "needs_action"]
+    revision: int = Field(ge=1)
+
+
+class Annotations(Body):
+    items: list[Annotation]

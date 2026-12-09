@@ -16,6 +16,7 @@ from app.ai.fake import Fake
 from app.api import (
     ai_probe,
     ai_settings,
+    annotations,
     assets,
     auth,
     content,
@@ -76,6 +77,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
             *resources.router.routes,
             *resource.router.routes,
             *content.router.routes,
+            *annotations.router.routes,
         ],
     )
     app.state.config = config
