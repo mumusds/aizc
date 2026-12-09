@@ -146,6 +146,9 @@ async function readAt(page: Page, id: string, title: string, viewport: { width: 
     expect(part.scroll, `${at}: what the ${name} holds stays in it`).toBeLessThanOrEqual(part.client);
   }
   expect(seen.prose?.width ?? Infinity, `${at}: the text column`).toBeLessThanOrEqual(COLUMN);
+  // And it takes the width it has: one column on a phone, the contents above the text, not beside it.
+  const room = Math.min(COLUMN, viewport.width * 0.8);
+  expect(seen.prose?.width ?? 0, `${at}: the text column fills the window`).toBeGreaterThanOrEqual(room);
   expect(seen.size, `${at}: the text size`).toBe(READ.size);
   expect(seen.lineHeight ?? 0, `${at}: the line height`).toBeCloseTo(READ.size * READ.lineHeight, 1);
 }
