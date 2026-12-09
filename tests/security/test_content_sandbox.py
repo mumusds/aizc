@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from app import fetch, fetching
-from app.content import sandbox
+from app.content import child, sandbox
 from app.content.sandbox import Failed
 
 PYTHON = [sys.executable, "-I", "-B", "-c"]
@@ -107,6 +107,16 @@ def test_nothing_outside_the_child_s_group_is_killed() -> None:
 def test_a_guarded_child_may_not(action: str) -> None:
     assert failure([*PYTHON, GUARDED + action]) == "PARSER_CRASHED"
     assert not Path("/tmp/written-by-a-parser").exists()  # noqa: S108 -- the path a refused child would write
+
+
+def test_a_guarded_child_has_the_bounds_it_says() -> None:
+    show = (
+        "import json, resource, signal, sys\n"
+        "print(json.dumps([resource.getrlimit(r) for r in (resource.RLIMIT_AS, resource.RLIMIT_CPU,"
+        " resource.RLIMIT_FSIZE)] + [sys.dont_write_bytecode, signal.getsignal(signal.SIGXFSZ) == signal.SIG_DFL]))"
+    )
+    shown = json.loads(sandbox.spawn([sys.executable, "-I", "-c", GUARDED + show], b""))  # no -B: guard says so
+    assert shown == [[child.MEMORY] * 2, [child.CPU_S] * 2, [child.OUTPUT_MAX] * 2, True, True]
 
 
 def test_a_guarded_child_may_read_its_input_and_answer() -> None:
