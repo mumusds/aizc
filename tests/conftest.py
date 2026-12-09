@@ -269,9 +269,11 @@ def live_config(live_db: LiveDatabase) -> AppConfig:
 PAGE = b"<!doctype html><html><head><title>page</title></head><body><p>page</p></body></html>"
 
 
-def page_double(_config: AppConfig, url: str, **_how: Any) -> fetch.Page:
-    """The tests' stand-in for the web (ADR-050 point 7): every link's page is this one, and nothing is sent. The fetch
-    itself is tested against local servers (tests/security/test_fetch*.py)."""
+def page_double(config: AppConfig, url: str, **_how: Any) -> fetch.Page:
+    """The tests' stand-in for the web (ADR-050 point 7): an address the fetcher refuses before it sends anything is
+    refused as it refuses it (fetch.Refused); any other link's page is this one, and nothing is sent. The fetch itself
+    is tested against local servers (tests/security/test_fetch*.py)."""
+    fetch.request_uri(config, url)
     return fetch.Page(url=url, status=200, media_type="text/html", charset="utf-8", body=PAGE)
 
 

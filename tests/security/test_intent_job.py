@@ -864,8 +864,10 @@ def test_only_a_short_input_with_no_sensitive_signal_is_asked_about(
     handlers = stages(engine)  # the intent job, if any, waits
     while worker.cycle(engine, handlers, timedelta(seconds=30)):
         pass
-    statuses = [item["status"] for item in saver.status(receipt["ingestion_id"])["items"]]
-    assert statuses and set(statuses) == {"succeeded"}
+    items = saver.status(receipt["ingestion_id"])["items"]
+    # each made: a link the fetcher refuses keeps its resource, the page not had (ADR-050)
+    assert items and all(item["resource_id"] for item in items)
+    assert {item["status"] for item in items} <= {"succeeded", "needs_action"}
     assert len(intent_jobs(saver, receipt["ingestion_id"])) == (1 if asked else 0)
 
 

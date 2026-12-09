@@ -14,7 +14,7 @@ from sqlalchemy import text as sql
 from test_ingestions_api import PATH, Saver
 
 from app import pipeline, worker
-from app.api.ingestions import READ_STATUS
+from app.api.ingestions import FETCH_KEY_ENDS, READ_STATUS
 from app.db import create_db_engine, set_context
 
 ACCEPTANCE = "#ai 编程笔记 https://github.com/xxx/xxx"  # T002's acceptance input
@@ -148,7 +148,13 @@ def test_the_receipt_reads_no_input_text_for_tags(saver: Saver, live_db: LiveDat
             read: dict[str, Any] = {
                 receipt["ingestion_id"]: conn.execute(
                     sql(READ_STATUS),
-                    {"ws": saver.account.workspace_id, "id": receipt["ingestion_id"], "job_key": "", "titles": True},
+                    {
+                        "ws": saver.account.workspace_id,
+                        "id": receipt["ingestion_id"],
+                        "job_key": "",
+                        **FETCH_KEY_ENDS,
+                        "titles": True,
+                    },
                 ).one()
                 for receipt in (plain, tagged)
             }

@@ -34,7 +34,7 @@ import re
 import threading
 import unicodedata
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from html.entities import html5
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -144,6 +144,17 @@ SETTLE = text(
                            ELSE 'partial' END
        WHERE g.workspace_id = :ws AND g.id = :id AND g.state IN ('accepted', 'processing')"""
 )
+
+
+# The state of a save shown from its items' (getIngestion, cancelIngestion), the rule SETTLE writes.
+def state_of(items: Sequence[str]) -> str:
+    if any(state in ("queued", "processing") for state in items):
+        return "processing"
+    if all(state in ("succeeded", "duplicate") for state in items):
+        return "completed"
+    return "failed" if all(state == "failed" for state in items) else "partial"
+
+
 # A fetch's item ended: by the fetch job (succeeded, or needs_action with FETCH_BLOCKED) or its failure for good; only
 # an item still processing (a cancel ended it first otherwise). Gives its ingestion when it was.
 END_FETCH = text(
@@ -153,6 +164,23 @@ END_FETCH = text(
 BLOCK_RESOURCE = text(
     """UPDATE resources SET processing_state = 'needs_action', updated_at = now()
        WHERE workspace_id = :ws AND id = :id AND processing_state IN ('queued', 'processing', 'partial')"""
+)
+# A fetch job an administrator queued again after it failed for good (admin_job_action) takes its item back, while
+# its save is not cancelled: the item processing, its resource back from needs_action, the save processing again.
+REOPEN_ITEM = text(
+    """UPDATE ingestion_items i SET state = 'processing', error_code = NULL
+       WHERE i.workspace_id = :ws AND i.id = :item AND i.state = 'needs_action' AND i.error_code = :blocked
+         AND EXISTS (SELECT 1 FROM ingestions g WHERE g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
+                     AND g.state <> 'cancelled')
+       RETURNING i.ingestion_id"""
+)
+UNBLOCK_RESOURCE = text(
+    """UPDATE resources SET processing_state = 'partial', updated_at = now()
+       WHERE workspace_id = :ws AND id = :id AND processing_state = 'needs_action'"""
+)
+REOPEN_SAVE = text(
+    """UPDATE ingestions SET state = 'processing', updated_at = now()
+       WHERE workspace_id = :ws AND id = :id AND state = 'partial'"""
 )
 # The save's row locked before anything of it is written: the order its first job and cancelIngestion take (the save,
 # then its jobs, items and resources), so a fetch's write and a cancel never wait on each other in a circle.
@@ -188,6 +216,16 @@ def end_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID, blocked: boo
     settle(w, ws, ended.ingestion_id)
 
 
+def reopen_fetch(w: jobs.Writes, ws: UUID, item: UUID, resource: UUID) -> None:
+    """A fetch job run again after it failed for good: its item, resource and save back to where the fetch began
+    (REOPEN_ITEM), so the fetch's end is written onto them as the first time. The save's row first (lock_save)."""
+    lock_save(w, ws, item)
+    reopened = w.execute(REOPEN_ITEM, {"ws": ws, "item": item, "blocked": FETCH_BLOCKED}).one_or_none()
+    if reopened is not None:
+        w.execute(UNBLOCK_RESOURCE, {"ws": ws, "id": resource})
+        w.execute(REOPEN_SAVE, {"ws": ws, "id": reopened.ingestion_id})
+
+
 def _fetch_failed(w: jobs.Writes, ws: UUID, payload: Mapping[str, Any], code: str) -> None:
     """A fetch job failed for good (its handler raised, its storage write failed, or its last lease ran out, each time
     it was tried): the link is kept, its body not had, as when the fetch was blocked (ADR-050 point 4)."""
@@ -202,9 +240,13 @@ jobs.register(
 )  # fmt: skip
 
 
-def fetch_key(item: UUID, url: str) -> str:
-    """A fetch job's dedupe key: stage, item, the hash of what is fetched, pipeline version (docs/09 section 3)."""
-    return f"{FETCH}:{item}:{hashlib.sha256(url.encode()).hexdigest()}:{FETCH_VERSION}"
+# A fetch job's dedupe key: stage, item, the hash of the item's link as written (its input), pipeline version (docs/09
+# section 3). getIngestion works it out from an item's row too, between these two ends, to read the job by it.
+FETCH_KEY_HEAD, FETCH_KEY_TAIL = f"{FETCH}:", f":{FETCH_VERSION}"
+
+
+def fetch_key(item: UUID, link: str) -> str:
+    return f"{FETCH_KEY_HEAD}{item}:{hashlib.sha256(link.encode()).hexdigest()}{FETCH_KEY_TAIL}"
 
 
 TITLE_MAX = 500  # resources.title's CHECK
@@ -424,12 +466,15 @@ def _claim(
                 raise ValueError("another link's alias holds this link's hash")
             return found.resource_id, made
     w.execute(text("RELEASE SAVEPOINT made"))
-    fetched = made["type"] == "article" and made["url"] is not None  # its page is fetched next (ADR-050 point 1)
+    # its page is fetched next (ADR-050 point 1), unless the request keeps the link only (R039)
+    options = raw.get("options") or {}
+    link_only = options.get("fetch_content") is False or options.get("archive_policy") == "link_only"
+    fetched = made["type"] == "article" and made["url"] is not None and not link_only
     _source(w, ws, ingestion, raw, capture, item, resource, "processing" if fetched else "succeeded")
     if fetched:
         jobs.enqueue(
             w, ws, FETCH, {"resource_id": str(resource), "item_id": str(item.id)},
-            dedupe_key=fetch_key(item.id, made["url"]), ingestion_id=ingestion, item_id=item.id,
+            dedupe_key=fetch_key(item.id, item.input_url), ingestion_id=ingestion, item_id=item.id,
         )  # fmt: skip
     return resource
 

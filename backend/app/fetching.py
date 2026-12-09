@@ -6,25 +6,28 @@ processing. An attempt:
 1. reads the resource: one gone, deleted, no longer an article, with an original already, or whose save was
    cancelled, is not fetched; its item ends succeeded (the link is there, as the save made it);
 2. counts the request (usage_counters fetch_requests, this month) in a transaction of its own, before anything is sent,
-   so attempts that fail count too;
+   so attempts that fail count too; after the count (which may wait for another's), with the save's row locked, it
+   checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts nothing; a job an
+   administrator queued again after it failed for good takes its item back there (pipeline.reopen_fetch);
 3. fetches the resource's original_url (app.fetch, through the egress proxy when one is set), within TIMEOUT;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
    succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
    another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
    and a transient one on the last attempt, blocks the job with the fetch's reason as its error code; its item and
-   resource then need action (FETCH_BLOCKED), the link and the raw input kept.
+   resource then need action (FETCH_BLOCKED), the link and the raw input kept. The waits are the job's backoff spread
+   by up to half of it (docs/09 section 3: backoff and jitter), at least as long as Retry-After asks.
 
 Every write first locks the save's row (pipeline.lock_save), the order cancelIngestion takes too. A cancel clears the
 job's lease, so a write that comes after it is rolled back whole.
 """
 
+import random
 import threading
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
@@ -39,7 +42,8 @@ WARC = "application/warc"
 TRANSIENT = frozenset({"connection_failed", "timed_out", "incomplete_reply", "unresolvable"})
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 TOKEN = frozenset("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")  # RFC 9110 5.6.2
-URI_SAFE = "!#$%&'()*+,/:;=?@[]~-._"  # kept as they are in a WARC-Target-URI; anything else is percent-encoded
+SPREAD = 0.5  # a retry's wait is its backoff times 1 to 1 + SPREAD
+spread: Callable[[], float] = random.random  # in [0, 1): where in that range (a test sets it)
 
 READ = text(
     """SELECT r.type, r.original_url, r.source_artifact_id, r.deleted_at, r.library_state, g.state AS saved
@@ -56,6 +60,10 @@ ATTACH = text(
     """UPDATE resources SET source_artifact_id = :artifact, updated_at = now()
        WHERE workspace_id = :ws AND id = :id AND source_artifact_id IS NULL"""
 )
+HELD = text(
+    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id AND state = 'running' AND lease_token = :token
+         AND lease_expires_at > clock_timestamp() FOR SHARE"""
+)  # still this attempt's: a cancel (which takes the row FOR UPDATE) has not cleared its lease, and waits for this
 COUNT = text(
     """INSERT INTO usage_counters(workspace_id, period, metric, value)
        VALUES (:ws, date_trunc('month', now())::date, 'fetch_requests', 1)
@@ -75,9 +83,10 @@ def _fetchable(row: Any) -> bool:
     )
 
 
-def warc_record(page: fetch.Page, started: datetime) -> bytes:
-    """The page as one WARC 1.1 resource record (ADR-050 point 3): the final address, the time the fetch began, the
-    reply's media type with its charset, then the body as fetched (its codings undone)."""
+def warc_record(page: fetch.Page, uri: str, started: datetime) -> bytes:
+    """The page as one WARC 1.1 resource record (ADR-050 point 3): the URI the final request was for
+    (fetch.request_uri), the time the fetch began, the reply's media type with its charset, then the body as fetched
+    (its codings undone)."""
     media = page.media_type or "application/octet-stream"
     if page.media_type and page.charset and set(page.charset) <= TOKEN:
         media += f"; charset={page.charset}"
@@ -86,7 +95,7 @@ def warc_record(page: fetch.Page, started: datetime) -> bytes:
         "WARC-Type: resource",
         f"WARC-Record-ID: <urn:uuid:{uuid.uuid4()}>",
         f"WARC-Date: {started.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}",
-        f"WARC-Target-URI: {quote(page.url, safe=URI_SAFE)}",
+        f"WARC-Target-URI: {uri}",
         f"Content-Type: {media}",
         f"Content-Length: {len(page.body)}",
     ]
@@ -104,6 +113,31 @@ def _ended(ws: UUID, item: UUID, resource: UUID) -> jobs.WriteBack:
 
 def _blocked(ws: UUID, item: UUID, resource: UUID, code: str) -> worker.Block:
     return worker.Block(code, write=lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=True))
+
+
+def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> bool:
+    """The attempt counted, and its item taken back when the job runs again after failing for good, in one
+    transaction, once the job is found still to hold its lease (HELD, after the save's row: the order a cancel takes);
+    False, with nothing written, when it does not."""
+    ws = job.workspace_id
+    try:
+        with engine.begin() as conn:
+            _scope(conn, ws)
+            conn.execute(COUNT, {"ws": ws})
+            w = jobs.Writes(conn)
+            pipeline.lock_save(w, ws, item)
+            if conn.execute(HELD, {"ws": ws, "id": job.id, "token": job.lease_token}).one_or_none() is None:
+                raise jobs.LeaseLost  # the transaction rolled back as it leaves
+            pipeline.reopen_fetch(w, ws, item, resource)
+    except jobs.LeaseLost:
+        return False
+    return True
+
+
+def _wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
+    """The wait before the next attempt: the job's backoff, spread (SPREAD), at least what Retry-After asks."""
+    waited = jobs.backoff(job.attempt) * (1 + SPREAD * spread())
+    return waited if retry_after is None else max(waited, timedelta(seconds=retry_after))
 
 
 def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes) -> jobs.WriteBack:
@@ -138,9 +172,8 @@ def run(
         row = conn.execute(READ, {"ws": ws, "id": resource, "item": item}).one_or_none()
     if row is None or row.saved == "cancelled" or row.original_url is None or not _fetchable(row):
         return worker.Done(write=_ended(ws, item, resource))
-    with engine.begin() as conn:
-        _scope(conn, ws)
-        conn.execute(COUNT, {"ws": ws})
+    if not _counted(engine, job, item, resource):
+        return worker.Drop("lease lost before the request")
     started = datetime.now(UTC)
     try:
         page = get(config, row.original_url, accept=ACCEPT, timeout=TIMEOUT, trust=trust)
@@ -152,12 +185,12 @@ def run(
             failed.reason == "http_status" and failed.status in TRANSIENT_STATUSES
         )
         if transient and job.attempt < job.max_attempts:
-            after = None if failed.retry_after is None else timedelta(seconds=failed.retry_after)
-            return worker.Retry(code, after)
+            return worker.Retry(code, _wait(job, failed.retry_after))
         return _blocked(ws, item, resource, code)
     if lost.is_set():
         return worker.Drop("lease lost while fetching")
-    return worker.Done(write=_kept(config, ws, item, resource, warc_record(page, started)))
+    record = warc_record(page, fetch.request_uri(config, page.url), started)
+    return worker.Done(write=_kept(config, ws, item, resource, record))
 
 
 def handler(

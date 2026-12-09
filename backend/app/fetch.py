@@ -96,12 +96,14 @@ class Failed(Exception):
 
 RETRY_AFTER_STATUSES = frozenset({429, 503})  # the statuses RFC 9110 section 10.2.3 and RFC 6585 give it with
 RETRY_AFTER_MAX = 10**9  # seconds; a longer number is taken as this (the job caps its wait at an hour anyway)
+RETRY_AFTER_DIGITS = 9  # a number with more significant digits is at least RETRY_AFTER_MAX (ten digits)
 
 
 def _retry_after(response: http.client.HTTPResponse) -> float | None:
     """The wait a 429 or 503 reply asks for in its one Retry-After field (RFC 9110 section 10.2.3): a number of
-    seconds, or an HTTP date (seconds from now, none when it has passed). None for any other status, for no field or
-    more than one, and for a value that is neither."""
+    seconds (leading zeros and all), or an HTTP date in any of its three forms, each in GMT (section 5.6.7; seconds
+    from now, none when it has passed). None for any other status, for no field or more than one, and for a value that
+    is neither."""
     if response.status not in RETRY_AFTER_STATUSES:
         return None
     values = response.headers.get_all("Retry-After") or []
@@ -109,13 +111,14 @@ def _retry_after(response: http.client.HTTPResponse) -> float | None:
         return None
     value = values[0].strip(" \t")
     if value.isascii() and value.isdigit():
-        return float(min(int(value[:12]), RETRY_AFTER_MAX))
+        digits = value.lstrip("0") or "0"
+        return float(RETRY_AFTER_MAX if len(digits) > RETRY_AFTER_DIGITS else min(int(digits), RETRY_AFTER_MAX))
     try:
         when = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError, IndexError):
         return None
-    if when.tzinfo is None:  # "-0000": no zone the date is in
-        return None
+    if when.tzinfo is None:  # asctime's form names no zone: an HTTP date is in GMT whatever its form
+        when = when.replace(tzinfo=datetime.UTC)
     return max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
 
 
@@ -429,6 +432,15 @@ def _target(config: AppConfig, url: str) -> tuple[str, str, int, str]:
     if port != default and not any(site.port == port for site in config.fetch_test_allow):
         raise Refused("port_not_allowed")
     return parts.scheme, host, port, target
+
+
+def request_uri(config: AppConfig, url: str) -> str:
+    """The absolute URI a fetch of `url` asks for: its scheme, the host it reaches (in ASCII; an IPv6 address in
+    brackets), the port unless the scheme's own, and the path and query as the request line carries them; no fragment.
+    Refused as the fetch is."""
+    scheme, host, port, target = _target(config, url)
+    named = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{named}{'' if port == DEFAULT_PORT[scheme] else f':{port}'}{target}"
 
 
 def _allowed(config: AppConfig, candidate: outbound.Candidate, scheme: str, port: int) -> bool:

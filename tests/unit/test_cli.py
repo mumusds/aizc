@@ -91,7 +91,8 @@ def unreachable_database(tmp_path: Path) -> Path:
 def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: Path) -> None:
     proc = techvault("worker", config=unreachable_database(tmp_path))
     try:
-        assert "worker started; handlers: ai_probe, ingest" in read_line(proc)  # T029: probes run in the worker
+        # every handler cli.py wires: the probes (T029), the fetch (ADR-050), the save, the suggested tags
+        assert "worker started; handlers: ai_probe, fetch, ingest, intent" in read_line(proc)
     finally:
         proc.send_signal(stop_signal)
         _, rest = proc.communicate(timeout=START_TIMEOUT)

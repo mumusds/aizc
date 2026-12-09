@@ -38,7 +38,19 @@ from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy, still_signed_in
 from app.errors import ApiError, error_response
 from app.links import links_in
-from app.pipeline import INGEST, ITEM_FAILED, first_job_id, first_job_key, kind_of, title_of
+from app.pipeline import (
+    FETCH,
+    FETCH_BLOCKED,
+    FETCH_KEY_HEAD,
+    FETCH_KEY_TAIL,
+    INGEST,
+    ITEM_FAILED,
+    first_job_id,
+    first_job_key,
+    kind_of,
+    state_of,
+    title_of,
+)
 
 router = APIRouter()
 
@@ -244,7 +256,9 @@ def create_ingestion(
 # the input text, read only then (it may be 2 MiB). Generated content is an article titled by its own title (ADR-039),
 # read without its Markdown or its input text (? and #> look into the payload in place, copying no part of it). The
 # payload is read only while an item is not made: once every item is, each shows its resource's own. Its tags are its
-# resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them.
+# resource's user tags, none (null) before it has one (ADR-044): no part of the payload is read for them. An item's
+# fetch job (ADR-050) is read by its key too: what an administrator did to it shows before the worker catches up
+# (fetching_now).
 READ_STATUS = """
     SELECT g.state,
            (SELECT j.state FROM jobs j WHERE j.workspace_id = g.workspace_id AND j.dedupe_key = :job_key) AS job,
@@ -262,7 +276,13 @@ READ_STATUS = """
                 WHEN g.raw_payload ? 'generated_content' THEN NULL  -- CASE goes in order: only then the payload
                 ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
-                                                      i.input_url, r.type, r.subtype, r.title, CASE WHEN :titles THEN
+                                                      i.input_url,
+                                                      (SELECT j.state FROM jobs j
+                                                       WHERE j.workspace_id = i.workspace_id
+                                                         AND j.dedupe_key = :fetch_head || i.id::text || ':'
+                                                             || encode(sha256(convert_to(i.input_url, 'UTF8')), 'hex')
+                                                             || :fetch_tail),
+                                                      r.type, r.subtype, r.title, CASE WHEN :titles THEN
                                                           (SELECT COALESCE(json_agg(t.name ORDER BY
                                                                    t.normalized_name COLLATE "C"), '[]')
                                                            FROM resource_tags a
@@ -277,6 +297,9 @@ READ_STATUS = """
                      WHERE i.workspace_id = g.workspace_id AND i.ingestion_id = g.id), '[]') AS items
     FROM ingestions g
     WHERE g.workspace_id = :ws AND g.id = :id"""
+
+
+FETCH_KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL}  # READ_STATUS's, around an item's
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -295,6 +318,7 @@ def get_ingestion(
             "ws": ctx.principal.workspace_id,
             "id": ingestion_id,
             "job_key": first_job_key(ingestion_id),
+            **FETCH_KEY_ENDS,
             "titles": titles,
         },
     ).one_or_none()
@@ -311,9 +335,12 @@ def get_ingestion(
         status, follows = "processing", "queued"
     else:
         follows = None
-    for item_id, state, resource_id, warnings, error_code, link, *made in row.items:
+    shown_states, caught_up = [], True
+    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        notes = list(warnings) + ([error_code] if error_code else [])  # an item's error code is its warning
+        state = fetching_now(stored, error_code, fetch_job)
+        caught_up = caught_up and state == stored
+        notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
             follows is not None
             and resource_id is None
@@ -321,6 +348,7 @@ def get_ingestion(
             and error_code != ITEM_FAILED
         ):
             state, notes = follows, list(warnings)
+        shown_states.append(state)
         kind = (made_type, made_subtype) if resource_id is not None else kind_of(row.asked, link)
         shown = made_title if resource_id is not None else title_of(row.asked, row.input_text or "", link)
         title = shown if titles else None
@@ -332,14 +360,30 @@ def get_ingestion(
                 {"id": item_id, "status": state, "resource_id": resource_id, "warnings": notes, **fields}
             )
         )
+    if not caught_up and status in ("processing", "partial"):
+        status = state_of(shown_states)  # as the items show it, what an administrator did to a fetch job included
     return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))
+
+
+def fetching_now(state: str, error_code: str | None, fetch_job: str | None) -> str:
+    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050): an
+    administrator cancelled the job while the item waited for its page (admin_job_action): cancelled; or queued it
+    again after it failed for good, and the worker has not taken it back yet (pipeline.reopen_fetch): processing."""
+    if state == "processing" and fetch_job == "cancelled":
+        return "cancelled"
+    if state == "needs_action" and error_code == FETCH_BLOCKED and fetch_job in AGAIN:
+        return "processing"
+    return state
 
 
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id ORDER BY id FOR UPDATE"""
+    """SELECT id, state, type, item_id FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+       ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
+# Its items as they stand, read under the save's row, which every writer of them takes first.
+ITEMS = text("SELECT id, state, error_code FROM ingestion_items WHERE workspace_id = :ws AND ingestion_id = :id")
 # Their times on the clock, after the locks: a worker that changed a job while this waited wrote its own time then,
 # after this transaction's start (now()), and a job's time does not go back.
 CANCEL_SAVE = text(
@@ -349,23 +393,24 @@ CANCEL_JOBS = text(
     """UPDATE jobs SET state = 'cancelled', lease_token = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
        WHERE workspace_id = :ws AND ingestion_id = :id AND state IN ('queued', 'retry_wait', 'running', 'blocked')"""
 )
-# The items with work left: not made yet, made and waiting for their page (ADR-050), or failed with their job (its
-# code), waiting for the job queued again. An item's own result, once committed, stays: made, merged, blocked, or
-# failed for its data (ITEM_FAILED). Gives the resources the cancelled items made.
+# The items with work left: not made yet, made and waiting for their page (ADR-050), blocked but with their fetch job
+# queued again (:again), or failed with their job (its code), waiting for the job queued again. An item's own result,
+# once committed, stays: made, merged, blocked, or failed for its data (ITEM_FAILED).
 CANCEL_ITEMS = text(
     """UPDATE ingestion_items SET state = 'cancelled', error_code = NULL
        WHERE workspace_id = :ws AND ingestion_id = :id
-         AND (state IN ('queued', 'processing')
-              OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))
-       RETURNING resource_id"""
+         AND (state IN ('queued', 'processing') OR id = ANY(:again)
+              OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))"""
 )
-# What a cancelled item made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5):
-# only when this save is its one source, no user has changed it (user_revision is still its first), and it has no
-# annotation. Anything else made stays.
+# What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
+# resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
+# one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
 TRASH = text(
     """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
                               updated_at = clock_timestamp(), revision = r.revision + 1
-       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL AND r.user_revision = 1
+       WHERE r.workspace_id = :ws AND r.deleted_at IS NULL AND r.user_revision = 1
+         AND r.id IN (SELECT i.resource_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                      AND i.resource_id IS NOT NULL AND i.state <> 'duplicate')
          AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
@@ -380,26 +425,35 @@ def cancel_ingestion(
     """Stops a save still in progress (ADR-040, J04, ADR-050 point 5).
 
     In progress is what getIngestion shows as accepted or processing: the save is accepted or processing, or it failed
-    and its first job is queued again (retried). The save's row first, then its jobs' (the order the worker's
-    write-back takes them in): the save, and each job not yet ended, become cancelled (a running job's lease cleared,
-    so its write-back is rolled back whole); so do its items with work left (CANCEL_ITEMS). The first job's writes and
-    its end are one transaction, so a cancel comes either before them (nothing is made) or after; after, the save is
-    in progress only while its articles' pages are fetched (ADR-050), and the resources those items made go to the
-    trash when the caller may delete and no one else has a hand in them (TRASH); a caller that may only save leaves
-    them. A save done is 409. One already shown cancelled is answered 200 (a repeat whose answer was lost; or its first
-    job was cancelled by an administrator, and the rest of it is cancelled now); another workspace's, or none, 404.
+    and its first job is queued again (retried), or an item's fetch job is (fetching_now). The save's row first, then
+    its jobs' (the order the worker's write-backs take them in): the save, and each job not yet ended, become cancelled
+    (a running job's lease cleared, so its write-back is rolled back whole); so do its items with work left
+    (CANCEL_ITEMS). The first job's writes and its end are one transaction, so a cancel comes either before them
+    (nothing is made) or after; after, the save is in progress only while its articles' pages are fetched (ADR-050),
+    and what it made goes to the trash when the caller may delete and no one else has a hand in it (TRASH); a caller
+    that may only save leaves it. A save done is 409. One already shown cancelled is answered 200 (a repeat whose
+    answer was lost; or its first job was cancelled by an administrator, and the rest of it is cancelled now); another
+    workspace's, or none, 404.
     """
     conn, p = ctx.conn, ctx.principal
     params = {"ws": p.workspace_id, "id": ingestion_id}
     save = conn.execute(LOCK_SAVE, params).one_or_none()
-    states = {row.id: row.state for row in conn.execute(LOCK_JOBS, params)} if save else {}
+    held = conn.execute(LOCK_JOBS, params).all() if save else []
     still_signed_in(conn, p)  # after the locks it may have waited for, before anything found under them is answered
     if save is None:
         raise ApiError("not_found")
     if save.state == "cancelled":
         return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
+    states = {row.id: row.state for row in held}
+    fetches = {row.item_id: row.state for row in held if row.type == FETCH}
+    items = conn.execute(ITEMS, params).all()
+    now = [fetching_now(item.state, item.error_code, fetches.get(item.id)) for item in items]
+    shown = save.state
+    if save.state in ("processing", "partial") and now != [item.state for item in items]:
+        shown = state_of(now)  # as getIngestion shows it
+    again = [item.id for item, state in zip(items, now, strict=True) if state != item.state and state == "processing"]
     first = states.get(first_job_id(ingestion_id))
-    in_progress = save.state in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
+    in_progress = shown in ("accepted", "processing") or (save.state == "failed" and first in AGAIN)
     # Its first job cancelled by an administrator: getIngestion shows the save cancelled already, and the user's cancel
     # makes it so in its rows too (the save, its other jobs, its items).
     shown_cancelled = first == "cancelled" and save.state in ("accepted", "processing", "failed")
@@ -407,7 +461,7 @@ def cancel_ingestion(
         raise ApiError("invalid_state")  # ended, as getIngestion shows it, whatever another job of it does
     conn.execute(CANCEL_SAVE, params)
     conn.execute(CANCEL_JOBS, params)
-    made = [row.resource_id for row in conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED}) if row.resource_id]
-    if made and DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
-        conn.execute(TRASH, params | {"made": made})
+    conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
+    if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
+        conn.execute(TRASH, params)
     return schemas.OK(ok=True)

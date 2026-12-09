@@ -690,7 +690,12 @@ def test_a_link_without_an_identity_does_not_hold_back_the_others_of_its_save(
     saved = page.save("https://ab\uff3bcd.example/doc https://example.org/fine")
     run_jobs()
     status = page.status(saved)
-    assert status["status"] == "completed" and status["items"]
+    # both made; the first's page is not had, as the fetcher refuses its address (ADR-050), so the save is partial
+    assert [(item["status"], bool(item["resource_id"])) for item in status["items"]] == [
+        ("needs_action", True),
+        ("succeeded", True),
+    ]
+    assert status["status"] == "partial"
 
 
 def test_a_tag_nfkc_writes_with_a_space_is_one_tag(page: Page, run_jobs: Callable[[], None]) -> None:
