@@ -59,7 +59,15 @@ def _extract(data: bytes) -> dict[str, Any]:
     return {"ok": {"url": captured.url, "captured_at": when, "encoding": encoding, **found}}
 
 
-ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract}
+def _markdown(data: bytes) -> dict[str, Any]:
+    """A title and its Markdown (an AI-written article's original, ADR-039) as blocks (markdown.py): what
+    extract.extract gives."""
+    from app.content import markdown
+
+    return {"ok": markdown.blocks(data)}
+
+
+ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract, "markdown": _markdown}
 
 
 def main(argv: list[str]) -> int:

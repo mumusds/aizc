@@ -1,6 +1,7 @@
 """Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7): the child bounds itself before it
 reads anything (no socket, no process, no file written, memory, output), runs with none of the worker's environment, in
-a process group of its own that is killed whole when it ends or its time is over, and nothing else is."""
+a process group of its own that is killed whole when it ends or its time is over, and nothing else is. Its entries: a
+stored page (ADR-056) and Markdown (ADR-064)."""
 
 import contextlib
 import json
@@ -212,3 +213,21 @@ def test_a_page_that_is_not_html_is_not_parsed() -> None:
     with pytest.raises(Failed) as caught:
         sandbox.run("extract", stored(b"{}", media_type="application/json"))
     assert caught.value.code == "NOT_HTML"
+
+
+def test_markdown_is_made_blocks_in_the_child() -> None:
+    """The parser is imported under the child's bounds (its audit hook refuses no file it reads)."""
+    data = json.dumps({"title": " 标题 ", "markdown": "# 一\n\n<b>正文</b>\n\n```sh\nls -l\n```"}).encode()
+    found = sandbox.run("markdown", data)
+    assert found["title"] == "标题"
+    assert [(block["type"], block["text"]) for block in found["blocks"]] == [
+        ("heading", "一"),
+        ("paragraph", "<b>正文</b>"),
+        ("code", "ls -l\n"),
+    ]
+
+
+def test_markdown_input_the_child_cannot_take_is_its_own_code() -> None:
+    with pytest.raises(Failed) as caught:
+        sandbox.run("markdown", b'{"title": "T"}')
+    assert caught.value.code == "MARKDOWN_INPUT"
