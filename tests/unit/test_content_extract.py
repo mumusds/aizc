@@ -154,6 +154,11 @@ def test_the_blog_s_marks_code_and_metadata() -> None:
          [("heading", "T"), ("paragraph", "x" * 40)]),
         ("<div>chrome</div><main><p>" + "y" * 40 + "</p></main>", [("paragraph", "y" * 40)]),
         ("<div role=main><p>" + "y" * 40 + "</p></div><p>z</p>", [("paragraph", "y" * 40)]),
+        # the <main> holding half the page's text, not the parent whose paragraphs hold the most
+        ("<div><p>" + "s" * 30 + "</p></div><main><section><p>" + "m" * 20 + "</p></section><section><p>" + "n" * 20
+         + "</p></section></main>", [("paragraph", "m" * 20), ("paragraph", "n" * 20)]),
+        ("<div><p>" + "s" * 30 + "</p></div><div role=main><section><p>" + "m" * 20 + "</p></section><section><p>"
+         + "n" * 20 + "</p></section></div>", [("paragraph", "m" * 20), ("paragraph", "n" * 20)]),
         # no such element: the parent whose paragraphs hold the most text, a list read whole
         ("<div><a href=/a>link link link link</a></div><div><ul><li>" + "w" * 30 + "</li></ul></div>",
          [("list", "", [("list_item", "w" * 30)])]),
@@ -187,6 +192,12 @@ def test_what_is_dropped_is_recorded(html: str, rule: str) -> None:
     found = cleaned(f"<div><p>kept</p>{html}</div>")
     assert shape(found["blocks"]) == [("paragraph", "kept")]
     assert [r["rule"] for r in found["report"]["removed"]] == [rule]
+
+
+@pytest.mark.parametrize("size", ["width=2", "height=' 10 '", "width=640 height=480", "width=10%"])
+def test_an_image_bigger_than_a_pixel_is_kept(size: str) -> None:
+    found = cleaned(f"<p>kept</p><img src=/i.png {size}>")
+    assert (shape(found["blocks"]), found["report"]["removed"]) == ([("paragraph", "kept"), ("image", "")], [])
 
 
 def test_tags_that_hold_none_of_the_page_s_content_are_dropped_unrecorded() -> None:
@@ -229,6 +240,7 @@ def test_past_its_bound_the_record_counts_drops() -> None:
         ("<p>a<!-- note -->b&amp;c&nbsp;</p>", "ab&c\xa0", []),
         ("<p><a href='/x'></a>a<kbd> </kbd></p>", "a", []),
         ("<p><br> <a href='/a'>x</a></p>", "x", [{"type": "link", "start": 0, "end": 1, "href": "https://e.org/a"}]),
+        ("<p>a<code> x</code></p>", "a x", [{"type": "code", "start": 2, "end": 3}]),
         ("<p><kbd>K</kbd>+<samp>S</samp><tt>T</tt><strike>D</strike></p>", "K+STD",
          [{"type": "code", "start": 0, "end": 1}, {"type": "code", "start": 2, "end": 3},
           {"type": "code", "start": 3, "end": 4}, {"type": "del", "start": 4, "end": 5}]),
@@ -263,6 +275,13 @@ def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() 
 )  # fmt: skip
 def test_blocks_follow_the_page_s_structure(html: str, expected: list[Any]) -> None:
     assert blocks(html) == expected
+
+
+@pytest.mark.parametrize(("tag", "level"), [("h1", 1), ("h2", 2), ("h4", 4), ("h6", 6)])
+def test_a_heading_keeps_its_level_and_marks(tag: str, level: int) -> None:
+    heading = first(f"<{tag}>Use <code>f()</code></{tag}>")
+    assert (heading["type"], heading["text"]) == ("heading", "Use f()")
+    assert heading["attrs"] == {"level": level, "marks": [{"type": "code", "start": 4, "end": 7}]}
 
 
 @pytest.mark.parametrize(
@@ -337,6 +356,9 @@ def test_a_figure_s_caption_is_its_first_image_s() -> None:
     assert [b["attrs"].get("caption") for b in found["blocks"]] == ["图 1", None]
     assert blocks("<figure><pre>x</pre><figcaption>清单 1</figcaption></figure>") == [
         ("code", "x"), ("paragraph", "清单 1"),
+    ]  # fmt: skip
+    assert blocks("<figure><figcaption>清单 2</figcaption><pre>y</pre></figure>") == [
+        ("paragraph", "清单 2"), ("code", "y"),
     ]  # fmt: skip
     assert blocks("<figure><h4><img src=/a.png></h4><figcaption>图 2</figcaption></figure>") == [
         ("paragraph", "图 2"),
@@ -418,6 +440,13 @@ def test_a_page_nested_past_its_bound_is_refused_not_cut_short() -> None:
     depth = extracting.DOM_DEPTH
     assert shown(cleaned("<div>" * (depth - 1) + "<p>deep</p>")) == "deep"
     limited("<div>" * depth + "<p>deep</p>")
+
+
+def test_blocks_nested_past_the_ast_s_depth_are_refused_not_cut_short() -> None:
+    at = "<blockquote>" * (canonical.MAX_DEPTH + 1) + "deep"
+    assert shown(cleaned(at)) == "deep"
+    limited("<blockquote>" * (canonical.MAX_DEPTH + 2) + "deep")
+    limited("<blockquote>" * (extracting.DOM_DEPTH - 1) + "deep")  # read whole first, deeper than Python's own bound
 
 
 @pytest.mark.parametrize(
