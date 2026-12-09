@@ -2930,3 +2930,58 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `frontend/apps/web/src/App.tsx`、`Receipts.tsx`、`router.ts`、`ui/RowList.tsx`、`ui/ui.css`、`home.test.tsx`、`receipts.test.tsx`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改合同。
+
+## ADR-078｜T027：版本、高亮与批注的锚点与重定位｜接受
+
+**背景。**
+- T027 的验收：高亮与批注锚定到块与偏移；正文出新版本后能重新定位，定位不唯一时提示而不是悄悄挪动；旧版本可查看可恢复。
+- docs/10 第 7 节：锚点记录 version_id、block_id、exact quote、prefix/suffix 和偏移；新版本用 exact quote 加上下文重定位；不唯一则标记“需定位”，保留旧版高亮，不能移到错误段落装作成功。
+- 合同已有：
+  - `annotations` 表：version_id、block_id、quote、prefix、suffix、note、color、`anchor_state`（exact、relocated、needs_action）、revision；
+  - `listAnnotations`、`createAnnotation`、`updateAnnotation`（带整个锚点，If-Match）、`deleteAnnotation`；
+  - `listContentVersions`、`activateContentVersion`（If-Match）、`getContent` 的 `version_id`。
+- 合同与文档的出入：
+  - `Annotation` 的响应里没有 `anchor_state`，页面无从知道哪条需要定位，验收的“提示”做不到。
+  - 表与接口都没有偏移的列。docs/10 说记录偏移；按事实来源的顺序以合同为准，偏移不存，由 quote 与上下文在块里算出。
+- 正文版本在这几处成为当前版本：抓取后的抽取（T007）、图片归档（ADR-071）、AI 结构操作（ADR-065）、Markdown 转换（ADR-066），以后还有用户恢复旧版本。
+
+**决定。**
+
+1. **合同：`Annotation` 加 `anchor_state`。**
+   - 类型与表的列相同（`exact`、`relocated`、`needs_action`），必填。
+   - 这是本 ADR 唯一的合同改动，由人合并。
+2. **锚点。**
+   - 一条高亮落在一个块里：块的文字是它的行内文字按顺序连起来（标记不算）。跨块的选择不能高亮，工具条不出现。
+   - `quote` 是选中的文字；`prefix`、`suffix` 是块里紧挨着它的前后文字，各取最多 32 个字符（块的开头或结尾就短一些）。
+   - 偏移不存：在块的文字里找 `prefix + quote + suffix`，找到的位置就是偏移；找不到就退到只找 `quote`。
+3. **重定位：版本成为当前时，在同一个事务里做。**
+   - 对象：这个资源里锚在别的版本上的批注。
+   - 在新版本的所有块里找 `quote` 出现的位置：
+     - 只出现一次：移过去，`relocated`；
+     - 出现几次：只留前后文字都对上的；剩一处就移过去，`relocated`；
+     - 其余情况（没有，或前后文字也分不出）：不移，`needs_action`，仍锚在旧版本上。
+   - 移过去时更新 version_id、block_id、prefix、suffix（取新位置的前后文字），revision 加一。
+   - 锚在新的当前版本上、原来是 `needs_action` 的（用户恢复了那个旧版本），改回 `exact`。
+   - 五处让版本成为当前的代码都调用同一个函数，测试逐处核对。
+4. **页面。**
+   - 阅读页的清洁正文视图里，当前版本上的批注画成高亮，颜色照 `color`；有批注文字的高亮可以点开看、改、删。
+   - 选中一个块里的文字，出现工具条：四种颜色与“批注”。键盘使用者用 Shift 加方向键选中后，Tab 到工具条。
+   - 需要定位的批注列在目录下方，显示原文与批注；可以打开它锚着的旧版本看，或在当前版本里重新选中文字、把它锚过来（`updateAnnotation` 带新的锚点，成为 `exact`），或删除。
+   - 版本：列出各个版本（时间、解析器、当前的那个）；可以只读地看旧版本，页面上方说明这是旧版本，有“恢复为当前”。
+5. **不在 T027。** 跨块高亮、导出批注（T038）、批注的搜索。
+
+**代价。**
+- 不存偏移，块里同一段文字出现几次、前后文字也一样时，新建的高亮落在第一处。
+- 跨块的选择不能高亮，要分几次。
+
+**验收。**
+- 后端（`tests/integration`，真实 PostgreSQL）：
+  - 批注的增删改查、If-Match、别的工作区看不到；
+  - 重定位的三种结果，`needs_action` 不移动、旧版本恢复以后回到 `exact`；
+  - 五处成为当前版本的地方都会重定位。
+- 页面（jsdom）：画高亮、选中后的工具条、新建、改、删、需要定位的列表、版本列表、看旧版本、恢复。
+- 端到端：高亮一段文字，正文出新版本以后高亮还在对的地方；出现两处无法分辨时提示需要定位。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `contracts/openapi.yaml`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`（本条）；实现在后续提交。

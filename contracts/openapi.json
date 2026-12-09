@@ -14361,6 +14361,15 @@
           "anchor": {
             "$ref": "#/components/schemas/AnnotationWrite"
           },
+          "anchor_state": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "relocated",
+              "needs_action"
+            ],
+            "description": "exact：锚在它建立时的版本上；relocated：正文出了新版本，按原文与前后文字唯一地找到并移了过去；needs_action：没有找到或找到不止一处，仍锚在旧版本上，等用户重新定位（docs/10 第 7 节，ADR-078）。"
+          },
           "revision": {
             "type": "integer",
             "minimum": 1
@@ -14370,6 +14379,7 @@
           "id",
           "resource_id",
           "anchor",
+          "anchor_state",
           "revision"
         ],
         "additionalProperties": false
