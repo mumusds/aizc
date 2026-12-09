@@ -25,7 +25,7 @@ import {
   SAVE_WAIT_MS,
 } from './ingest.ts';
 import { readFileSync } from 'node:fs';
-import { rulesOf } from './css.testing.ts';
+import { plain, rulesOf } from './css.testing.ts';
 import { navigate } from './router.ts';
 
 const { document } = dom.window;
@@ -459,13 +459,42 @@ test('a stored item opens its reader from its row; one not stored, or a secret, 
     ['没存上', null, null],
   ]);
   const first = page.container.querySelector<HTMLAnchorElement>('.receipts a.row__link');
-  // With a modifier the browser opens it elsewhere: the page stays.
-  first?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
-  assert.equal(dom.window.location.pathname, '/');
-  await act(async () => {
-    first?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
-  });
+  assert.ok(first, 'a link');
+  /** Clicks the link; true when the click is left to the browser (not cancelled). */
+  const click = async (init: MouseEventInit) => {
+    let left = true;
+    await act(async () => {
+      left = first.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    });
+    return left;
+  };
+  // With a modifier or another button the browser opens it elsewhere (a new tab or window): the page stays.
+  for (const init of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+    assert.equal(await click(init), true, `left to the browser: ${JSON.stringify(init)}`);
+    assert.equal(dom.window.location.pathname, '/', JSON.stringify(init));
+  }
+  // A click another handler has already taken is left to it.
+  const take = (event: Event) => event.preventDefault();
+  first.addEventListener('click', take);
+  await click({});
+  first.removeEventListener('click', take);
+  assert.equal(dom.window.location.pathname, '/', 'taken by another handler');
+  // A plain click opens the reader in the page, the browser's own loading of it cancelled.
+  assert.equal(await click({ button: 0 }), false);
   assert.equal(dom.window.location.pathname, `/item/${resource(1)}`);
+});
+
+test('a row that opens its item reads as the row it is, its title underlined under the pointer (ADR-077)', () => {
+  const css = readFileSync(new URL('./ui/ui.css', import.meta.url), 'utf8');
+  const found = rulesOf(css, 'ui.css');
+  const of = (selector: string) =>
+    plain(found.find((rule) => rule.selector === selector && rule.context === '')?.declarations);
+  assert.deepEqual(of('.row__link'), [
+    { property: 'display', value: 'block' },
+    { property: 'color', value: 'inherit' },
+    { property: 'text-decoration', value: 'none' },
+  ]);
+  assert.deepEqual(of('.row__link:hover .row__title'), [{ property: 'text-decoration', value: 'underline' }]);
 });
 
 /** Each row's tags (its foot), as the page shows them: each one's name and whose it says it is; null for no foot. */
