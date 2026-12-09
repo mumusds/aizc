@@ -199,8 +199,7 @@ def _tight(item: Block) -> bool:
     """An item written with no blank line in it: its text and then blocks that may each follow a line of text (two
     quotes one after the other would be read as one)."""
     children = _shown(item["children"])
-    as_text = bool(item["text"].strip()) or not children or children[0]["type"] != "paragraph"
-    return (item["type"] == "list_item" and as_text and all(_starts_tight(child) for child in children)
+    return (item["type"] == "list_item" and all(_starts_tight(child) for child in children)
             and not any(a["type"] == b["type"] == "quote" for a, b in pairwise(children)))  # fmt: skip
 
 

@@ -103,6 +103,11 @@ def test_text_is_escaped_where_it_could_start_markdown_and_a_line_break_is_a_har
     )
 
 
+def test_a_line_after_a_mark_is_escaped_at_its_start_too() -> None:
+    after = block("paragraph", "甲 乙\n- 丙\n1. 丁", marks=[{"type": "code", "start": 0, "end": 1}])
+    assert written(after) == "# T\n\n`甲` 乙\\\n\\- 丙\\\n1\\. 丁\n"
+
+
 def test_code_is_fenced_as_written_with_a_fence_longer_than_any_run_of_backticks_in_it() -> None:
     code = block("code", "x", raw_code="a\n```\nb", language="python")
     assert written(code) == "# T\n\n````python\na\n```\nb\n````\n"
