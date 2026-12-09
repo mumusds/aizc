@@ -1838,3 +1838,61 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/unit/test_content_tables_math.py`：数据表的单元格、表头、`colspan`、`rowspan`、链接标记、说明与 `text`；隐式结束的单元格与行、不在行里的单元格、各分组里的行、空行；不在单元格里的内容在表格之前；span 只认 ASCII 数字且有上限；单元格文字的换行、列表、代码、图片的 `alt`、上标；`role`、一个单元格、嵌套的表格、标题、超长单元格（边界上两侧）都按容器读；数据表的单元格不是正文、排版表格的可以是；KaTeX 的行间公式（TeX 原样、MathML、定位）、只有 MathML 的公式（显示的文字、不含注释）、空公式不成块；行内公式的标记（TeX 折叠、MathML）；`math/tex` 脚本的行内与行间公式（只有 TeX、定位）；超长的 MathML 整页拒绝。每个结果都通过 `canonical.checked`。第三片的测试照样通过。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/extract.py`、`tests/unit/test_content_tables_math.py`（新）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。补全 ADR-056 第 13 条；不改接口、表、列、命令、枚举值。
+
+## ADR-058｜T007 第五片：抽取任务从原件建首个正文版本｜接受
+
+**背景。** ADR-050 第 1 条：资源在抓取期间与抓到以后都是 `partial`，正文版本由 T007 建。ADR-055、056、057 做好了子进程里的 `extract` 入口；ADR-056 第 1 条把“父进程拼成文档以后照样用 `canonical.checked` 整份核对”留给抽取任务这一片。docs/09 第 1 节：慢路径 INTENT → FETCH → EXTRACT …；第 2 节：资源的 `ready` 是“该资源类型要求的基础产物可用”；第 3 节：去重键是阶段、项、输入哈希与管线版本；第 4 节：已存的原件不被重试覆盖，取消任务以后迟到的结果不能激活任何版本。docs/16 第 3 节：数据修改与下一阶段的任务在同一事务写入。docs/06：`content_versions` 的 `source_hash` 对抓取来的版本取原件的哈希，同一资源、`source_hash`、`parser_version`、`pipeline_version` 唯一，真正同内容复用旧版本；版本激活在同一事务里更新 `current_version_id`、`revision` 加一；`version_artifacts` 登记版本引用的原件与图片。docs/05：正文的幂等由资源、`source_hash` 与 `parser_version` 控制。`contracts/content.schema.json`：文档的 `source.captured_at` 必填。
+
+**决定。**
+
+1. **何时排抽取任务。** 抓取任务把原件存下、资源指向它的那个写回里（`fetching._kept`，与原件、项的结束同一事务），排一个 `extract` 任务：载荷 `resource_id`、`item_id`、`artifact_id`（只放引用），任务行带 `ingestion_id` 与 `item_id`，去重键 `extract:<item_id>:<原件的 SHA-256>:<抽取版本>`，至多 3 次。资源已不要原件（ADR-050 第 2 条）时不存原件，也不排。`refreshResource` 重新抓到的（ADR-052）走同一个写回，同样排。
+2. **项不等抽取。** 抓取存下原件时这一项照 ADR-050 第 4 条结束为 `succeeded`，存入照各项计算，回执照旧。抽取失败时，使用者在回执上没有什么可做（链接与原件都在）。而项若等抽取，管理员取消、重试抽取任务时，回执与撤销都要再按抽取任务判断（ADR-050 第 4 条对抓取任务的那一套），多一份状态，却不给使用者多一点东西。撤销照 ADR-050 第 5 条：存入还在处理时撤销，它没有结束的任务（含抽取任务）一起取消，运行中的抽取的写回整个回滚。
+3. **一次尝试。**
+   - 先读资源。下列情形不抽取，任务成功，什么也不写：资源不在了、不再是文章、指向的原件不是载荷里的那一个、已有正文版本（`current_version_id` 不空）。回收站里的资源照样抽取：它可以恢复，恢复以后就有正文。
+   - 再读原件（`storage.read`，核对大小与哈希）。存储读不了时照任务的退避重试（`storage_unavailable`）；原件不可用、损坏时任务失败（`original_unavailable`、`original_corrupt`）。
+   - 原件交给子进程的 `extract` 入口。`PARSER_TIMEOUT` 照退避重试。子进程的别的错误代码（`WARC_INVALID`、`NOT_HTML`、`AST_LIMIT_EXCEEDED`、`PARSER_CRASHED`、`PARSER_OUTPUT`）对同一个原件再试也一样，任务直接失败，错误码就是它。
+   - 父进程把回答拼成文档：`schema_version` 1.0；标题与语言是子进程给的；`source` 是 `{kind: 资源的 source_kind, url: 记录的 WARC-Target-URI, author, published_at, captured_at: 记录的 WARC-Date}`；块是子进程给的。整份用 `canonical.checked` 核对，不信子进程的输出；不合格时任务失败，错误码是它的代码（`AST_INVALID` 等）。没有块的网页照样成为一个版本（正文过短的处理在第七片）。
+   - 租约在子进程运行期间丢了，就什么也不写。
+4. **记录的时刻。** 读原件时 `WARC-Date` 必须有，并且是 ADR-050 第 3 条写的样子（`YYYY-MM-DDThh:mm:ssZ`，真实的时刻），否则是 `WARC_INVALID`（WARC 1.1 要求每条记录都有它）。子进程把它作为 `captured_at` 回答。这一条补全 ADR-055 第 2 条。
+5. **写回**（与任务成功同一事务）。先锁存入记录（`pipeline.lock_save`，与抓取、撤销同一顺序），再锁资源行，重新判断第 3 条的条件；等锁期间变了的，什么也不写。然后：
+   - `content_versions` 加一行：
+     - `canonical_ast` 是核对过的文档，`content_hash` 是 `canonical.document_hash`；
+     - `source_hash` 是原件的 SHA-256，`raw_artifact_id` 是原件；
+     - `parser_version` 是 `extract/<抽取版本> bs4/<beautifulsoup4 的版本>`，`pipeline_version` 是 `rules/1`（只有规则清洗，没有模型的结构操作）；
+     - `cleaning_report` 是子进程的清洗记录加读入时用的编码；`fidelity_report` 是 `{}`：还没有结构操作，没有前后两版可核对；
+     - `status` 为 `validated`，`author_kind` 为 `parser`。
+     同一资源、原件与两个版本号已有一行时用那一行，不多建。
+   - `version_artifacts` 登记原件（`source`）。
+   - 资源：`current_version_id` 指向这个版本，`processing_state` 为 `ready`，`revision` 加一，`content_language` 是网页的语言（为空时不改）。
+   标题仍是链接，换成网页标题在第六片。任务被取消或租约丢了，写回整个回滚（worker 的围栏），迟到的结果不激活任何版本。
+6. **失败到底**（任务的 `when_failed`：直接失败、重试用完、处理出错 3 次）。资源还没有正文版本、仍是 `partial` 时改为 `failed`（docs/09 第 2 节：这一类型要求的正文不可用）；链接与原件都留着（`getAsset` 可以下载原件）。项与存入不变。管理员重试失败的抽取任务（`admin_job_action`）成功时照第 5 条写，资源成为 `ready`。
+7. **测试。** 抽取任务的测试用真实 PostgreSQL 与真的子进程；抓取照 ADR-050 第 7 条用本机受控站点或替身，不连公网。`tests/conftest.py` 的 `stages` 与端到端测试的 worker（`tests/e2e/backend.py`）加上抽取任务，替身的网页因此在那些测试里也被抽取。
+8. **不在本片。**
+   - 标题换成网页标题，回执的端到端测试改用受控文章页（第六片，T007 的第 4 步）。
+   - 正文过短降为网址（docs/09 2.0，第七片）。
+   - `getContent`、图片本地化，以及使用者自己重试抽取（阅读器那一片）。
+   - 已有正文版本的资源再抓到新原件时建候选版本（docs/09 第 4 节）。
+   - M1 里存下的生成文章补建版本。
+
+**代价。**
+- 回执在抽取结束以前就显示完成：使用者马上打开刚存的文章，正文可能还在处理（资源仍是 `partial`）。
+- 抽取失败不在回执上显示，只在资源的状态（`failed`）与任务记录上；在阅读器那一片以前，只有管理员能重试。
+- 管理员取消一个还没有运行的抽取任务以后，资源停在 `partial`、没有正文，要等以后的重新抽取。
+- 每次抽取起一个子进程，并把原件整个读进内存（网页至多 10 MiB，加记录头）。
+- `parser_version` 带着解析库的版本：升级 beautifulsoup4 以后，同一原件再抽取会建新的版本，不复用旧的。
+
+**验收。** `tests/security/test_extract_job.py` 用真实 PostgreSQL 与本机受控站点验收：
+- **排任务。** 存入一篇文章链接，抓取写回的同一事务里排了抽取任务（载荷、任务行的存入与项、去重键按上面的写法独立算出、至多 3 次），项 `succeeded`、存入 `completed`，资源在抽取以前仍是 `partial`。
+- **写版本。** 抽取以后有一个正文版本：`canonical_ast` 通过 `canonical.checked`，各列按第 5 条；来源是重定向以后的地址、记录的时刻、网页的作者与发布时间；原件登记在 `version_artifacts`；资源 `ready`、`current_version_id` 指向它、`revision` 加一、`content_language` 是网页的语言、标题不变。
+- **不抽取。** 同一个任务再跑一次不多建版本。资源已删除（永久）、不再是文章、已有版本时不建版本；在回收站里照样建。
+- **失败。**
+  - 不是 HTML 的网页：任务 `failed`、错误码 `NOT_HTML`，资源 `failed`，项与存入不变。
+  - 超出界限是 `AST_LIMIT_EXCEEDED`。
+  - 子进程超时重试，3 次以后失败。
+  - 存储读不了时重试；原件损坏时失败。
+  - 子进程的回答通不过 `canonical.checked` 时失败、不写版本。
+- **取消与重试。** 撤销存入取消它的抽取任务；运行中被取消的抽取不写版本。管理员重试失败的抽取任务成功以后资源 `ready`。
+- **单元测试。** `tests/unit/test_content_page.py`：缺少、格式不对、日期不存在的 `WARC-Date` 都是 `WARC_INVALID`。`tests/security/test_content_sandbox.py`：子进程回答 `captured_at`。
+- **变更测试。** 去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/extracting.py`（新，抽取任务）、`backend/app/fetching.py`（排任务）、`backend/app/pipeline.py`（`lock_save` 给出存入）、`backend/app/content/page.py` 与 `child.py`（`WARC-Date`）、`backend/app/cli.py`、`tests/conftest.py`、`tests/e2e/backend.py`、测试（`tests/security/test_extract_job.py` 新，`test_fetch_job.py`、`test_refresh_api.py` 与别的跑全部阶段的测试按资源成为 `ready` 改）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
