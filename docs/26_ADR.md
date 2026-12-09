@@ -1697,3 +1697,24 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/security/test_fetch_job.py` 用真实 PostgreSQL 与本机受控站点（ADR-047 的测试端点）验收：存入一篇文章链接，项在抓取以前是 `processing`、存入是 `processing`，抓取任务处理以后原件是一条 WARC 记录（逐个字段核对记录头，正文与站点发出的字节一致，最终地址是重定向以后的），资源的 `source_artifact_id` 指向它、资源仍是 `partial`，项 `succeeded`，存入 `completed`，`fetch_requests` 加一；仓库、网址、视频、笔记与合并进已有资源的项不排抓取任务；同一项不重复排，去重键按合同的写法独立算出；只要网址的两种请求不排抓取；每一种暂时失败（408、425、429、500、502、503、504，连不上、超时、解析不到、回复不完整；Retry-After 的秒数、前导零、过大的数、两个字段、日期的两种写法）重试的等候时刻，等候在退避的 1 到 1.5 倍之间，第 3 次暂时失败与每一种别的失败都使任务 `blocked`、错误码是原因码、项 `needs_action` 带 `FETCH_BLOCKED`、资源 `needs_action`、存入 `partial`，不存原件；两项中一项抓到、一项受阻时存入 `partial`；资源在抓取之前被删除、不再是文章、已有原件时不发请求；原件存不下时重试，3 次以后任务 `failed`、项 `FETCH_BLOCKED`；管理员重试失败的抓取任务以后回执立刻显示处理中，抓到以后项 `succeeded`、警告去掉、存入 `completed`，这时撤销会撤销这一项；管理员取消抓取任务以后回执显示这一项 `cancelled`、存入结束，撤销回 409；带方括号的重定向地址，记录里的地址与站点收到的请求一致；带空查询的链接按写下的样子请求，原件是那个地址的；全角数字的 IPv4 与带反斜杠的链接按写下的样子拒绝（`obfuscated_address`、`bad_url`），不发请求；视频（直接的、重定向到的、正文完整的短视频）不读正文、不存原件、项 `succeeded`；Retry-After 是两位数年份的 RFC 850 日期、是邮件日期时的等候，HTTP 日期另有单元测试（`tests/unit/test_http_date.py`）；管理员重试以后又取消、worker 领到以前，回执显示 `cancelled`、撤销回 409；重试以后没有可抓的，不计数、不发请求，项 `succeeded`、警告去掉；撤销等资源锁期间提交的来源使资源留下；等任务行期间租约过期，不计数、不发请求；改回项与资源时等别人的锁，不挡心跳续租；替身拒绝非公网的 IP（`tests/unit/test_test_support.py`）；计数等待期间撤销提交，不计数、不发请求；撤销与标签建议的写回两种先后顺序都不互等成环；抓取期间撤销：抓取的写回被回滚、项 `cancelled`、调用方有 `resource:delete` 时这次存入建的资源（含已经结束的项建的）都进回收站，只有 `ingest:write` 时留下，另有来源（`user_revision` 仍是 1）、使用者改过、有标注的资源留下；撤销以后迟到的结果不写原件。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/fetching.py`（新，抓取任务）、`backend/app/pipeline.py`（排任务、项与存入的状态）、`backend/app/api/ingestions.py`（撤销）、`backend/app/worker.py` 与 `backend/app/jobs.py`（重试的最早时刻）、`backend/app/fetch.py`（Retry-After）、`backend/app/cli.py`、`tests/conftest.py`（替身）、`tests/e2e/backend.py`、测试（含 `tests/unit/test_http_date.py`、`tests/unit/test_test_support.py`）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
+
+## ADR-051｜T006 第五片：下载原件（getAsset）｜接受
+
+**背景。** R006 的接口是 `getAsset` 与 `getContent`；第四片（ADR-050）把抓到的网页存成原件（WARC 记录，`application/warc`），还没有接口能把它取回。合同（`contracts/openapi.yaml`）：`GET /api/v1/assets/{id}`，权限 `resource:read`，200 是 `application/octet-stream` 的二进制，另有 401、403、404、422、429、503 与 default。docs/07 第 3 节：先鉴权后流式读取，Content-Type 由服务端决定；原始 HTML 以 attachment 下载或在隔离站点显示；SVG 默认作为下载附件，不以内联可执行内容显示。docs/17：下载对象设置 nosniff，危险的类型作为附件；两个工作区之间在对象下载上零泄漏；404 防枚举。docs/07 的表：令牌或会话都可以调用。存储的规则见 ADR-048（`app.storage`：按内容哈希存放、读取时核对大小与哈希）。
+
+**决定。**
+
+1. **谁能读什么。** 有 `resource:read` 的会话或令牌（与 `getContent` 相同：能读正文的调用方也能读它的原件；ADR-037 只限制 `getIngestion` 的标题，那里要的权限是 `jobs:read`）。只读调用方工作区里状态为 `available` 的原件（行级安全之外，查询也写明工作区）；不存在、别的工作区的、`staged`、`quarantined`、`deleted` 的一律 404 `not_found`，回复相同，不说是哪一种。`id` 不是 UUID 时 422（与别的接口的路径参数相同）。指向它的资源在回收站里时照样能读（回收站里的资源可以恢复）。
+2. **先核对，再发出。** 打开原件的文件（按 ADR-048 的规则，不跟随链接，只打开普通文件），一块一块（1 MiB）读完一遍，大小与 SHA-256 都与记录相符才开始回复，再从同一个打开的文件从头一块一块发出：内存里只有一块，损坏的原件不会发出任何一个字节。文件只经改名替换、不在原处改写（ADR-048），打开的那一份在两遍之间不变。文件在回复发完、或客户端断开时关闭；回复没有发出（请求在那之前出错）时，回复对象被回收时关闭。
+3. **回复的头。**
+   - `Content-Type`：原件记录的媒体类型，小写以后是合法的 `type/subtype`（RFC 9110 的 token，与抓取器认的写法相同）时用它，否则 `application/octet-stream`；不带参数。
+   - `Content-Disposition`：阅读器要显示的位图（`image/png`、`image/jpeg`、`image/gif`、`image/webp`、`image/avif`）是 `inline`，别的一律 `attachment`（HTML、SVG、XML、WARC、PDF、文本与未知类型都在内）。原件有原始文件名时加 `filename*=UTF-8''…`（RFC 6266、RFC 8187：UTF-8 字节按百分号转义，只留 attr-char）。
+   - `X-Content-Type-Options: nosniff`；`Content-Security-Policy: default-src 'none'; sandbox`（直接打开时什么也不执行、不加载）；`Cross-Origin-Resource-Policy: same-origin`（别的站点不能嵌入）；`Cache-Control: private, no-store`（私人内容，不留在共享缓存与浏览器缓存里）；`Content-Length` 是原件的字节数。
+4. **错误。** 未登录 401；没有 `resource:read` 403 `insufficient_scope`；原件找不到见第 1 条。对象存储没有配置或读不了 503 `unavailable`；文件缺失、不是普通文件、大小或哈希不符 500 `internal_error`，日志只记原件号与原因类别；两种都不发原件的任何字节。
+5. **不在本片。** 上传（`uploadAsset`，T003、T048）；图片本地化与改写引用、`getContent`（T007 有了正文版本以后）；在隔离站点显示原始 HTML；条件请求、范围请求与缓存；`HEAD`；回收暂存文件（ADR-048 第 5 条的收集器）。
+
+**代价。** 每次下载把原件读两遍（核对一遍、发出一遍），大的原件（上传上限 25 MiB）多一倍磁盘读取；换来的是损坏的原件不会以半截内容发出。`no-store` 使阅读器每次显示图片都重新下载，缓存与条件请求留到阅读器那一片按需要加。原件的媒体类型只按记录取，不按内容嗅探：记错了类型的原件按记的类型发出，浏览器在 nosniff 下不会另作解释。
+
+**验收。** `tests/security/test_assets_api.py` 用真实 PostgreSQL 与临时的对象存储目录验收：会话与带 `resource:read` 的令牌下载到逐字节相同的内容与上面的每一个头；没有登录 401、令牌没有 `resource:read` 403；另一个工作区的原件、不存在的 id、`staged`、`quarantined`、`deleted` 的原件都是相同的 404；非 UUID 422；位图 `inline`，HTML、SVG、WARC、未知类型 `attachment`，记录的媒体类型不合法时 `application/octet-stream`；非 ASCII、带引号与空格的原始文件名按 RFC 8187 转义；大于一块的原件完整发出；文件改了一个字节（最后一块里）、被删除、换成链接时 500 且不发原件的字节，对象存储没有配置时 503；错误的回复按合同的 Error 校验。变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/api/assets.py`（新）、`backend/app/storage.py`（`opened`）、`backend/app/main.py`、`tests/security/test_assets_api.py`（新）、`tests/contract/test_auth_contract.py`（`getAsset` 先于 R006 的其余部分提供）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
