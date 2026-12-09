@@ -20,3 +20,7 @@
   - “只有受阻项的 `partial` 也等着使用者”（`unsettled`）与“只有受阻项的 `partial` 也能放回命令栏”（`undone`）：回执的显示只让 `failed` 的项等着使用者，补救也只放在第一个 `failed` 的项上（`Receipts.tsx` 的 `shownRows` 与 `first`），只有受阻项的存入本来就不等着、不显示“放回命令栏”。这两处改动看不出效果。
 - 修复 `2bd0b8a`：新增测试“重新抓取回 403、回复不是完整的 JSON：照样确认会话”；`unsettled` 与 `undone` 改回原样（ADR-053 第 5 条由显示规则保证，原有的两个测试照旧验收）。脚本随之去掉那两个变异体，其余不变。
 - `2bd0b8a`：日志 `s7-mutants-2bd0b8a.log`（SHA-256 `7eb36674e91c6f0f73cf9cd869df983a9871fa8e19cd3590c685a7b2e388588c`），脚本 SHA-256 `fdf677d36c5234fdd0880b010a16f5db4130a567a708a0bdc83f4bb9e143d242`。未变异 140 个通过；25 个全部被杀。
+
+## 门禁（审核之前）
+
+`e43e677`：`run_gates.py --established` 全部 PASS（G1 776 + 3，G2 835，G3 385，G4 190，G6 1992），工作区干净。结果 `reports/runtime/t006-slice7-gates-e43e677/20261209T034719-gates/gates.json`（SHA-256 `6ac6cc455b1a1e1e0acef96cafe6be8d60cf22e3fd56a1cfda62dd0079782583`）。
