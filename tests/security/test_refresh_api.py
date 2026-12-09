@@ -1,7 +1,8 @@
-"""refreshResource's content target (ADR-052), against the live database and a local site the test controls: an
-article whose fetch was blocked, or failed for good, has its latest fetch job queued again within retryJob's bound
-(ADR-040); getIngestion shows its item processing at once, and the worker ends it as the first time (ADR-050). Anything
-else is 409 invalid_state, with nothing changed."""
+"""refreshResource's content target (ADR-052, ADR-063), against the live database and a local site the test controls:
+an article whose fetch was blocked, or failed for good, has its latest fetch job queued again within retryJob's bound
+(ADR-040); getIngestion shows its item processing at once, and the worker ends it as the first time (ADR-050). An
+article whose page was kept but could not be read has its latest extract job queued again within the same bound, and is
+ready once it is read. Anything else is 409 invalid_state, with nothing changed."""
 
 import json
 import time
@@ -16,6 +17,7 @@ from fastapi import FastAPI
 from jsonschema import Draft202012Validator, FormatChecker
 from sqlalchemy import Engine
 from test_cancel_retry_api import Background, blockers, cancel, end, issue, waiting
+from test_extract_job import due_now
 from test_fetch import Site, reply
 from test_fetch_job import (
     HTML,
@@ -37,6 +39,7 @@ from test_fetch_job import (
 )
 from test_ingestions_api import Saver
 
+from app import extracting
 from app.api.jobs import ATTEMPTS_MAX
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
@@ -432,3 +435,167 @@ def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_n
         holder.commit()
     assert code(asked.finish()) == (401, "unauthenticated")
     assert job_row(saver)[:4] == ("blocked", 1, 3, "http_404")
+
+
+# ---------------------------------------------------------------- read again (ADR-063)
+
+
+def extract_job(saver: Saver) -> tuple[Any, ...]:
+    """The workspace's one extract job: id, state, attempt, max_attempts, error code, lease token, whether it is due."""
+    (row,) = saver.rows(
+        """SELECT id, state, attempt, max_attempts, error_code, lease_token, next_run_at <= clock_timestamp()
+           FROM jobs WHERE workspace_id = %s AND type = 'extract'""",
+        saver.account.workspace_id,
+    )
+    return row
+
+
+def out_of_time(saver: Saver, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch, times: int = 3) -> None:
+    """The extract jobs run `times` times with the parsing child out of time each time, then made due again."""
+    with monkeypatch.context() as patched:
+        patched.setattr(extracting, "WALL_S", 0.001)
+        for _ in range(times):
+            run()
+            due_now(saver)
+
+
+def unread(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict[str, Any], str, Any]:
+    """A saved article whose page was kept and could not be read: its extract job failed for good (the parsing child
+    out of time three times), the resource failed, the item succeeded."""
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    url = link(site, "/a")
+    receipt = saver.save(url)
+    out_of_time(saver, run, monkeypatch)
+    assert extract_job(saver)[1:5] == ("failed", 3, 3, "PARSER_TIMEOUT")
+    resource, state, original, *_ = resource_of(saver, url)
+    assert (state, original is not None, item_of(saver, receipt)) == ("failed", True, ("completed", "succeeded", []))
+    return receipt, url, resource
+
+
+def current_version(saver: Saver, resource: Any) -> Any:
+    ((version,),) = saver.rows("SELECT current_version_id FROM resources WHERE id = %s", resource)
+    return version
+
+
+def test_an_article_that_could_not_be_read_is_read_again_and_made_ready(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt, url, resource = unread(saver, site, run, monkeypatch)
+    answered = refresh(saver, resource)
+    job = extract_job(saver)
+    assert answered.status_code == 202
+    assert answered.json() == {"job_id": str(job[0]), "status_url": f"/api/v1/jobs/{job[0]}"}
+    assert job[1:] == ("queued", 3, 6, None, None, True)
+    assert resource_of(saver, url)[1] == "failed"  # until the job ends (ADR-063 point 3)
+    run()
+    assert extract_job(saver)[1:3] == ("succeeded", 4)
+    assert resource_of(saver, url)[1] == "ready"
+    assert current_version(saver, resource) is not None
+    assert item_of(saver, receipt) == ("completed", "succeeded", [])
+
+
+def test_an_extraction_runs_at_most_twelve_times_however_often_it_is_read_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, url, resource = unread(saver, site, run, monkeypatch)
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = 11, max_attempts = 11 WHERE id = %s", (extract_job(saver)[0],))
+    assert refresh(saver, resource).status_code == 202
+    assert extract_job(saver)[1:4] == ("queued", 11, ATTEMPTS_MAX)  # 11 + 3, cut to 12: one try left
+    out_of_time(saver, run, monkeypatch, times=1)
+    assert extract_job(saver)[1:5] == ("failed", ATTEMPTS_MAX, ATTEMPTS_MAX, "PARSER_TIMEOUT")
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert extract_job(saver)[1:4] == ("failed", ATTEMPTS_MAX, ATTEMPTS_MAX)
+    assert resource_of(saver, url)[1] == "failed"
+
+
+def a_version(saver: Saver, resource: Any) -> None:
+    """A version made current meanwhile (a user's, say): the resource has its body."""
+    with saver.db.admin() as su:
+        made = su.execute(
+            """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
+                                           parser_version, pipeline_version, status, author_kind)
+               SELECT workspace_id, id, '{}'::jsonb, repeat('c', 64), repeat('c', 64), 'edit/1', 'user/1',
+                      'validated', 'user'
+               FROM resources WHERE id = %s RETURNING id""",
+            (resource,),
+        ).fetchone()
+        assert made is not None
+        su.execute("UPDATE resources SET current_version_id = %s WHERE id = %s", (made[0], resource))
+
+
+def extract_state(state: str) -> Callable[[Saver, Any], None]:
+    def change(saver: Saver, _resource: Any) -> None:
+        held = state == "running"  # a running job holds a lease (the table's CHECK)
+        with saver.db.admin() as su:
+            su.execute(
+                "UPDATE jobs SET state = %s,"
+                " lease_token = CASE WHEN %s THEN gen_random_uuid() END,"
+                " lease_expires_at = CASE WHEN %s THEN now() + interval '1 minute' END WHERE id = %s",
+                (state, held, held, extract_job(saver)[0]),
+            )
+
+    change.__name__ = f"extract_{state}"
+    return change
+
+
+def no_extract_job(saver: Saver, _resource: Any) -> None:
+    """Its row cleared after its retention (docs/16)."""
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM jobs WHERE id = %s", (extract_job(saver)[0],))
+
+
+def a_later_extract_job(saver: Saver, _resource: Any) -> None:
+    """A later extract job of the resource's, one that succeeded: the latest is the one that counts."""
+    later = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            """INSERT INTO jobs(id, workspace_id, type, payload, dedupe_key, state, attempt, created_at)
+               SELECT %s, workspace_id, 'extract', payload, %s, 'succeeded', 1, created_at + interval '1 second'
+               FROM jobs WHERE id = %s""",
+            (later, f"extract:later:{later}", extract_job(saver)[0]),
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        trash,
+        no_article,
+        a_version,
+        *(extract_state(state) for state in ("queued", "retry_wait", "running", "succeeded", "cancelled")),
+        no_extract_job,
+        a_later_extract_job,
+    ],
+    ids=lambda change: change.__name__,
+)
+def test_an_article_with_nothing_to_read_again_is_invalid_state_and_left_as_it_is(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[Saver, Any], None],
+) -> None:  # fmt: skip
+    _, url, resource = unread(saver, site, run, monkeypatch)
+    change(saver, resource)
+    every_job = "SELECT id, state, attempt, max_attempts FROM jobs WHERE workspace_id = %s ORDER BY id"
+    jobs_before, resource_before = saver.rows(every_job, saver.account.workspace_id), resource_of(saver, url)
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert (saver.rows(every_job, saver.account.workspace_id), resource_of(saver, url)) == (
+        jobs_before,
+        resource_before,
+    )
+
+
+def test_a_failed_fetch_of_an_article_with_its_page_kept_is_not_fetched_again(
+    saver: Saver, site: Site, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its original there, a later fetch job of its failed: its extraction is what is done again, not a fetch."""
+    _, _, resource = unread(saver, site, run, monkeypatch)
+    with saver.db.admin() as su:
+        su.execute(
+            "UPDATE jobs SET state = 'failed', error_code = 'fetch_failed' WHERE workspace_id = %s AND type = 'fetch'",
+            (saver.account.workspace_id,),
+        )
+    assert refresh(saver, resource).status_code == 202
+    assert extract_job(saver)[1] == "queued"
+    assert job_row(saver)[0] == "failed"
