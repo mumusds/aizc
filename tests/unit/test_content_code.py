@@ -163,7 +163,8 @@ def test_a_column_two_cells_up_is_the_code_s_pygments() -> None:
         '<table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre>1\n2</pre></div></td>'
         '<td class="code"><div class="highlight"><pre><span></span>a\nb</pre></div></td></tr></table>'
     )
-    assert [(block["type"], block["text"]) for block in blocks(page)] == [("code", "a\nb")]
+    found = blocks(f"<article><p>前</p>{page}</article>")  # the table in the body: no column left in it as a cell
+    assert [(block["type"], block["text"]) for block in found] == [("paragraph", "前"), ("code", "a\nb")]
 
 
 @pytest.mark.parametrize(
