@@ -551,3 +551,16 @@ def test_the_proxy_is_named_by_a_host_name_or_an_address(host: str) -> None:
 def test_a_proxy_host_that_is_no_name_or_address_is_refused(host: str) -> None:
     with pytest.raises(ValidationError):
         ProxyEndpoint(host=host, port=3128)
+
+
+@pytest.mark.parametrize("port", [1, 3128, 65535])
+def test_the_proxy_s_port_is_a_tcp_port(port: int) -> None:
+    assert ProxyEndpoint(host="egress", port=port).port == port
+
+
+# 0 is no port a proxy listens on; getaddrinfo takes 65536 + n as port n (68664 would reach 3128), and connect()
+# refuses the rest with OverflowError, which is no OSError the fetcher maps to a reason
+@pytest.mark.parametrize("port", [0, -1, 65536, 68664, 2**31])
+def test_a_proxy_port_outside_tcp_s_range_is_refused(port: int) -> None:
+    with pytest.raises(ValidationError):
+        ProxyEndpoint(host="egress", port=port)
