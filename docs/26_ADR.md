@@ -1946,3 +1946,36 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/extracting.py`、`backend/app/api/search.py`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_search_api.py`、`tests/security/test_ingestions_api.py`、`tests/e2e/ingest.spec.ts`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-060｜T007 第七片：正文过短的网页按网址保存｜接受
+
+**背景。** docs/09 的 2.0 增补与 docs/11：抓取并清洗后正文少于 500 个字符时，按网址（`website`，`bookmark`）保存，不当文章；阈值与 Mozilla Readability 的默认值 charThreshold=500 一致（S12）。docs/02 第 1 节：类型在存入时确定，之后只能改子类型。docs/31 第 2 节：`/网页` 是“按文章处理，抓正文并存整页快照”，命令带 `hints.type_hint` 为 `article`（`contracts/commands.json`）。ADR-058：文章项等抽取结束，存入到那时才结束；第 4 条：没有块的网页照样成为一个版本，正文过短留给本片。ADR-059：标题换成网页标题。
+
+**决定。**
+
+1. **怎么数。** 正文的字符数是核对过的文档里每一个块（含嵌套的，`canonical.walk` 走到的）的 `text` 的 Unicode 字符数之和。容器块（列表、引用）自己的 `text` 为空，不重复数；代码、表格（单元格之间的制表符与换行也算）、公式、引用里的字都算。Readability 数的是正文节点 `textContent` 的长度（UTF-16 码元），中文与常用字符两者一样，只在补充平面的字符上差一。
+2. **何时按网址保存。** 抽取任务的写回里，锁下再判断（ADR-058 第 6 条）之后，正文少于 500 个字符、存入请求没有指明文章（`hints.type_hint` 不是 `article`）时：
+   - 不写正文版本；
+   - 资源改为 `website`、`bookmark`，`processing_state` 为 `ready`（网址要求的基础产物是链接），`revision` 加一；标题照 ADR-059 换成网页标题，`content_language` 照 ADR-058 第 6 条写；
+   - 原件留着（`source_artifact_id` 不变，`getAsset` 可以下载）；
+   - 这一项结束为 `succeeded`，存入随之。
+   这一步仍在存入之内（项等抽取，ADR-058 第 2 条），类型是在存入时定下的，不违反 docs/02 第 1 节。
+3. **指明是文章的不降。** 用 `/网页` 或接口带 `hints.type_hint: article` 存入的，正文再短也照 ADR-058 写版本、仍是文章：使用者说了按文章处理。
+4. **回执。** `getIngestion` 的项类型是资源的（ADR-037），回执最后一次读到的就是网址的类型标记与网页标题；前端不用改。
+5. **测试的替身网页。** 跑全部阶段的测试里，替身网页（`tests/conftest.py` 的 `PAGE`、`tests/security/test_fetch_job.py` 的 `PAGE`）与抽取任务测试的文章页，正文都至少 500 个字符，仍是文章；正文过短另有测试。
+6. 不改接口、表、列、命令、枚举值。
+
+**代价。**
+- 只数字数：500 个字符的导航残留与 499 个字符的短文，前者成为文章、后者成为网址。
+- 中文的 500 个字比英文的 500 个字母内容多得多，阈值不分语言。
+- 回执上这一项的类型标记在抽取完成时从网页变成网址。
+
+**验收。** `tests/security/test_extract_job.py` 用真实 PostgreSQL 与本机受控站点：
+- 正文 499 个字符的网页：没有版本，资源 `website`、`bookmark`、`ready`，`revision` 加一，标题是网页标题，原件还在；回执的项类型是网址，项 `succeeded`、存入 `completed`。
+- 正文恰好 500 个字符的仍是文章，写版本。
+- 字符只在嵌套的列表项里的，照样数到。
+- 用 `hints.type_hint: article` 存入的短网页仍是文章，写版本。
+- 按网址保存以后，同一个任务再跑一次什么也不改。
+- 变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/extracting.py`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_fetch_job.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
