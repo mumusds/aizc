@@ -2,6 +2,16 @@
 
 > 知藏 · TechVault｜开发规格 2.1｜2026-11-24｜文档状态：实施基线，不是已上线的产品。
 
+## 2.1 第五十五批：先提供 getResource（2026-12-09）
+
+按 [ADR-073](26_ADR.md)（T008 第一片）：`GET /api/v1/resources/{id}` 先于 T004 提供，给阅读器读资源的类型、原址、处理状态与简介。
+
+- 权限、404 与回收站与 getContent 相同，不缓存。
+- 用户标签含规则给的；模型的标签不含使用者也给了的；分类不论来源。三者都按规范名排序。
+- GitHub 的数字来自资源的仓库那一行，没有时为 null。
+
+`listResources` 仍归 T004。
+
 ## 2.1 第五十四批：正文导出成 Markdown（2026-12-09）
 
 按 [ADR-072](26_ADR.md)（T006 第十一片），`getContent` 的 `format=markdown` 把版本的文档导出成 Markdown：CommonMark，加 GFM 的表格与删除线，回 `text/markdown; charset=utf-8`，不缓存。查找与 `format=ast` 相同。

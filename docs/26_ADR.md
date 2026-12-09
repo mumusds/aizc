@@ -2540,3 +2540,50 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/export.py`（新）、`backend/app/api/content.py`、`tests/unit/test_content_export.py`（新）、`tests/security/test_content_api.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-073｜T008 第一片：`getResource` 先于 T004 提供，给阅读器读资源｜接受
+
+**背景。**
+- T008（阅读器）的步骤：原文、清洁正文、简介三个视图可以切换。`getContent`（ADR-069、ADR-072）给出正文。资源的类型、原址、处理状态与简介不在正文里，在资源上。
+- 合同（`contracts/openapi.yaml`）：`getResource`（`GET /api/v1/resources/{id}`，权限 `resource:read`，令牌或会话都可以），回复是 `Resource`：资源的列，加上 `user_tags`、`ai_tags`、`categories`、`stars`、`metadata_fetched_at`、`is_encrypted`。它是 R004（T004，M3）与 R016 的接口。
+- 表（`database/001_initial.sql`）：
+  - `resources.ai_summary` 是模型写的简介。保险箱条目（`type='secret'`）没有简介，也没有版本（表上的检查）。
+  - 标签在 `resource_tags`，来源 `assignment_source` 是 `user`、`ai` 或 `rule`。分类在 `resource_categories`，来源相同。
+  - GitHub 的数字在 `github_repositories`，每份资源至多一行。
+- getIngestion 的回执列出用户标签时，按规范名（`normalized_name`）的码位排序（ADR-044 第 2 条）。
+
+**决定。**
+
+1. **先提供 `getResource`。** 权限、404 与 getContent 相同（ADR-069 第 1 条）：
+   - 有 `resource:read` 的会话或令牌，只读自己工作区里的资源（行级安全之外，查询也写明工作区）。令牌与会话读到的相同，同 getContent。getIngestion 只要 `jobs:read`，它的标题与标签对令牌为 null（ADR-037、ADR-044），这里要的是读资源的权限。
+   - 资源不存在或属于别的工作区，都是相同的 404 `not_found`；`id` 不是 UUID 是 422。
+   - 回收站里的资源照样能读（可以恢复）。
+   - 只读，不写任何东西；`Cache-Control: private, no-store`。
+
+   R004 的 `listResources` 仍归 T004；`tests/contract/test_auth_contract.py` 把 `getResource` 记为先于 R004 提供的接口。
+2. **各个字段。**
+   - 资源的列照合同的名字给出：`summary` 是 `ai_summary`；`is_encrypted` 是 `type = 'secret'`。
+   - `user_tags`：来源为 `user` 或 `rule` 的标签。规则是使用者自己定的，算使用者的标签。
+   - `ai_tags`：来源为 `ai`、使用者没有给的标签。
+   - `categories`：分类的名字，不论来源。
+   - 以上三项每个名字只列一次，按规范名（`COLLATE "C"`）排序，同名再按 id。
+   - `stars` 与 `metadata_fetched_at`：资源的 GitHub 仓库那一行的值，没有那一行时为 null。
+3. **不在本片。**
+   - 改资源（`updateResource`，T009）与资源列表（`listResources`，T004）；
+   - 阅读器的页面（T008 以后的几片）。
+
+**代价。** 规则给的标签算作使用者的。写规则功能的任务如果要分开显示，需要另写 ADR。
+
+**验收。** `tests/security/test_resource_api.py`（真实 PostgreSQL）：
+- 一篇生成的文章回来是合同的 `Resource`，各字段是它的值，不缓存；
+- 标签、分类、简介与 GitHub 的数字：
+  - 使用者的（含规则的）与模型的分开；
+  - 使用者也给了的不算模型的；
+  - 按规范名排序；
+- 回收站里的照样读；保险箱条目 `is_encrypted` 为 true，没有简介与版本；
+- 令牌要有 `resource:read`，没有时 403，不登录时 401；
+- 别的工作区的资源、不存在的资源都是相同的 404；`id` 不是 UUID 是 422。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/api/resource.py`（新）、`backend/app/main.py`、`tests/security/test_resource_api.py`（新）、`tests/contract/test_auth_contract.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
