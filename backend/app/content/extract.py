@@ -2,6 +2,10 @@
 
 Deterministic, no model; run in the parsing child (child.py). In order:
 
+0. Code first (docs/36 section 2, ADR-068; code.py): each code container (a <pre>, a cell classed `code` with no
+   <pre>) is read before anything else reads the page: its language, its lines, the decoration in it and the
+   line-number columns beside it taken out. It gives way to a <pre> of its code alone, which no later step reads into;
+   one with no code goes, and so does a <pre> of line numbers in a highlighter's gutter.
 1. The tree as a browser builds it where html.parser does not: an element a browser closes when the next of its kind
    starts (`<p>a<p>b`, `<li>a<li>b`, a <dt> or <dd> in another, a cell in a cell, a row in a row or a cell) is moved
    out of the one it was parsed into, with what follows it. A tree nested deeper than DOM_DEPTH is refused
@@ -14,10 +18,10 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    of a "read more"). A form, a header, a footer or an aside is content when it is in the body.
 3. The body: the page's <article> with the most text (link text not counted) if it holds at least half of the page's,
    else its <main> the same way, else the element whose paragraphs hold the most text, else the whole page.
-4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (a <pre>, its text as
-   written), tables (each cell's text, whether a header, its spans; a table that lays out the page, not data, is read
-   as containers), math (its TeX when the page gives it, else its text, and the page's MathML), images (where the page
-   says to load them from, with alt and caption; not fetched here), quotes, dividers.
+4. Its content as blocks, in document order: headings, paragraphs, lists and their items, code (step 0's, with its
+   language when the page gave one), tables (each cell's text, whether a header, its spans; a table that lays out the
+   page, not data, is read as containers), math (its TeX when the page gives it, else its text, and the page's
+   MathML), images (where the page says to load them from, with alt and caption; not fetched here), quotes, dividers.
    A container's text is its own; what follows a nested block in it is a paragraph. An inline element that holds a
    block is read as a container. Whitespace is collapsed as a browser shows it, a <br> is a line break, and links,
    code, superscripts, subscripts, deletions and inline math are marks on the text (code-point offsets). A short
@@ -37,6 +41,7 @@ from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
+from app.content import code as code_blocks
 from app.content.canonical import DATE_TIME, LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 
 DOM_DEPTH = 1024  # elements nested in the page
@@ -51,7 +56,7 @@ PROMO_MAX = 120  # a paragraph longer than this is no such call, whatever it say
 DROPPED = frozenset({"script", "style", "noscript", "template", "title", "link", "meta", "iframe", "frame", "frameset",
                      "object", "embed", "applet", "video", "audio", "canvas", "svg", "input", "button", "select",
                      "textarea", "nav", "dialog"})  # fmt: skip
-SILENT = frozenset({"script", "style", "template", "title", "link", "meta"})  # none of the page's content
+SILENT = code_blocks.SILENT  # none of the page's content
 HEADINGS = {f"h{n}": n for n in range(1, 7)}
 CONTAINERS = frozenset(
     {
@@ -133,7 +138,6 @@ MARKS = {"code": "code", "kbd": "code", "samp": "code", "tt": "code", "sup": "su
 SPACE = re.compile(r"[ \t\n\f\r]+")  # ASCII whitespace, collapsed as HTML shows it (not U+00A0, not U+3000)
 LAZY = ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "src")  # an image's address, first found
 LANGUAGE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
-CODE_LANGUAGE = re.compile(r"(?:language|lang)-([A-Za-z0-9+#.-]{1,30})")
 
 
 def _collapsed(text: str) -> str:
@@ -252,9 +256,7 @@ def _laid_out(table: Tag, rows: list[list[Tag]]) -> bool:
     )
 
 
-def _classes(tag: Tag) -> list[str]:
-    classes = tag.get("class")
-    return [str(c) for c in classes] if isinstance(classes, list) else str(classes or "").split()
+_classes = code_blocks.classes
 
 
 def _tokens(tag: Tag) -> set[str]:
@@ -413,7 +415,8 @@ class _Cleaner:
         self.more = 0
         self.skip: set[int] = set()
         self.made: set[int] = set()  # <math> made from a TeX script: no MathML of the page's
-        self.kept: list[Tag] = []  # what they replaced, kept so that no id is reused
+        self.kept: list[PageElement] = []  # what they replaced or code first took out, kept so that no id is reused
+        self.codes: dict[int, tuple[str, str | None, Tag]] = {}  # by step 0's <pre>: its code, language, origin
 
     def inline(self) -> _Inline:
         return _Inline(self)
@@ -444,6 +447,37 @@ class _Cleaner:
             if isinstance(shown, Tag) and not wrapper.decomposed:
                 shown["display"] = "block"
                 self.replace(wrapper, shown.extract())
+
+    def code_first(self) -> None:
+        """Step 0 (see the module's docstring)."""
+        for container in code_blocks.containers(self.soup):
+            if not any(above is self.soup for above in container.parents):
+                continue  # in a container, or a column, taken out before it
+            numbers = code_blocks.column(container)
+            if numbers is not None:
+                self.cut(numbers)
+                continue
+            language = code_blocks.language(container)
+            for tag in [*code_blocks.decorations(container), *code_blocks.columns(container)]:
+                self.cut(tag)
+            text = code_blocks.text(container)
+            for child in [] if container.name == "pre" else list(container.contents):
+                self.cut(child)  # a cell keeps its place in its table; the code is in it
+            if not text:
+                if container.name == "pre":
+                    self.cut(container)
+                continue
+            made = self.soup.new_tag("pre")
+            made.string = text
+            if container.name == "pre":
+                self.replace(container, made)
+            else:
+                container.append(made)
+                self.steps[id(made)] = "pre"
+            self.codes[id(made)] = (text, language, made if container.name == "pre" else container)
+
+    def cut(self, node: PageElement) -> None:
+        self.kept.append(node.extract())
 
     def replace(self, old: Tag, new: Tag) -> None:
         old.replace_with(new)
@@ -578,17 +612,10 @@ class _Cleaner:
         return [self.block("list", tag, "", attrs, items)]
 
     def code(self, pre: Tag) -> dict[str, Any]:
-        """A <pre>'s text as written (_pre_text); the language a class on it or its <code> names (`language-x`,
-        `lang-x`)."""
-        raw = _pre_text(pre)
-        attrs: dict[str, Any] = {"raw_code": raw}
-        inner = pre.find("code")
-        for tag in (pre, inner) if isinstance(inner, Tag) else (pre,):
-            for token in _classes(tag):
-                found = CODE_LANGUAGE.fullmatch(token)
-                if found and "language" not in attrs:
-                    attrs["language"] = found.group(1).lower()
-        return self.block("code", pre, raw, attrs)
+        """Step 0's code, as it made it (every <pre> left is one of step 0's): its text, raw_code the same, and its
+        language when the page gave one; where the page had the container."""
+        text, language, origin = self.codes[id(pre)]
+        return self.block("code", origin, text, {"raw_code": text, **({"language": language} if language else {})})
 
     def figure(self, figure: Tag) -> list[dict[str, Any]]:
         """A figure's content; its caption, when it shows an image, is that first image's."""
@@ -708,6 +735,7 @@ def extract(html: str, url: str) -> dict[str, Any]:
     title = _collapsed(title_tag.get_text()) if title_tag else ""
     _unnest(soup)
     cleaner = _Cleaner(soup, base)
+    cleaner.code_first()
     cleaner.formulas()
     cleaner.drop()
     root = _root(soup)

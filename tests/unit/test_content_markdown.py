@@ -111,15 +111,18 @@ def test_text_is_kept_as_written_no_typography_no_bare_address_linked() -> None:
 @pytest.mark.parametrize(
     ("markdown", "raw", "language"),
     [
-        ('```python extra\ndef f():\t\n    return "<b>"  \n```\n', 'def f():\t\n    return "<b>"  \n', "python"),
-        ("~~~\n<script>x</script>\n\n\n~~~", "<script>x</script>\n\n\n", None),
-        ("````c++\n```\nnot closed\n````", "```\nnot closed\n", "c++"),
-        ("    indented = 1\n      kept\n", "indented = 1\n  kept\n", None),
+        ('```python extra\ndef f():\t\n    return "<b>"  \n```\n', 'def f():\t\n    return "<b>"', "python"),
+        ("~~~\n\n<script>x</script>\n\n  y\n\n\n~~~", "<script>x</script>\n\n  y", None),
+        ("````c++\n```\nnot closed\n````", "```\nnot closed", "c++"),
+        ("    indented = 1\n      kept\n", "indented = 1\n  kept", None),
         ("```js\nunclosed", "unclosed", "js"),
     ],
     ids=["info string", "tildes and HTML", "a fence in a fence", "indented", "closed by the end"],
 )
-def test_code_is_kept_exactly_as_written(markdown: str, raw: str, language: str | None) -> None:
+def test_code_is_kept_as_written_but_for_blank_lines_before_and_space_after(
+    markdown: str, raw: str, language: str | None
+) -> None:
+    """As any page's code (ADR-068): the line end a fence closes on, and blank lines it opens on, are no code's."""
     (block,) = every(markdown)
     assert block == ("code", raw, {"raw_code": raw} | ({"language": language} if language else {}))
 
@@ -185,7 +188,7 @@ chunks = split(text, size=400, overlap=50)
 """
 AI_GOLDEN = ["为什么要切块", "模型一次读的字数有限，长文要先切开。切块的大小影响召回：", "太小，上下文断了；",
              "太大，混进无关的句子。", "经验值：每块 300 到 500 字，相邻两块重叠 50 字。", "代码",
-             "chunks = split(text, size=400, overlap=50)\n", "方法\t召回率\n固定长度\t0.71\n按段落\t0.78",
+             "chunks = split(text, size=400, overlap=50)", "方法\t召回率\n固定长度\t0.71\n按段落\t0.78",
              "最后，原文 里有完整的实验。关注作者看更多。"]  # fmt: skip
 
 

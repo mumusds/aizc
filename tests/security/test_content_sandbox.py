@@ -223,7 +223,7 @@ def test_markdown_is_made_blocks_in_the_child() -> None:
     assert [(block["type"], block["text"]) for block in found["blocks"]] == [
         ("heading", "一"),
         ("paragraph", "<b>正文</b>"),
-        ("code", "ls -l\n"),
+        ("code", "ls -l"),
     ]
 
 

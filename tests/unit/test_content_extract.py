@@ -52,14 +52,14 @@ def test_the_dirty_article_fixture_is_cleaned_block_by_block() -> None:
         ("heading", "Agent 记忆实现"),
         ("paragraph", "本文说明记忆写入和检索的区别。Rust & Python 都可实现。"),
         ("heading", "关键代码"),
-        ("code", "def save(x):\n    return x < 3 and x != 0\n"),
+        ("code", "def save(x):\n    return x < 3 and x != 0"),  # the line end after it no code's (ADR-068)
         ("paragraph", "实现参考 memory 项目。"),
         ("image", ""),
         ("paragraph", "关注账号领取广告"),  # the footer's call to follow: kept, folded
     ]
     heading, _, _, code, link, image, promo = found["blocks"]
     assert heading["attrs"] == {"level": 1}
-    assert code["attrs"] == {"raw_code": "def save(x):\n    return x < 3 and x != 0\n"}
+    assert code["attrs"] == {"raw_code": "def save(x):\n    return x < 3 and x != 0"}
     assert link["attrs"]["marks"] == [
         {"type": "link", "start": 5, "end": 14, "href": "https://github.com/example/memory/tree/main"}
     ]
@@ -321,8 +321,8 @@ def test_lists_keep_their_items_and_what_pages_put_between_them(
 @pytest.mark.parametrize(
     ("html", "raw", "language"),
     [
-        ("<pre>\n  a &lt; b\n\n</pre>", "  a < b\n\n", None),  # the newline right after <pre> is not the code's
-        ("<pre><code>\nx</code></pre>", "\nx", None),
+        ("<pre>\n  a &lt; b\n\n</pre>", "  a < b", None),  # blank lines before it, space after it: no code's
+        ("<pre><code>\nx</code></pre>", "x", None),
         ("<pre class='lang-Rust'>a<br>b<!-- c --><span> d</span></pre>", "a\nb d", "rust"),
         ("<pre class='x language-ts'><code class='language-js'>t</code></pre>", "t", "ts"),
         ("<pre><code class='language-c++'>c 关注我们</code></pre>", "c 关注我们", "c++"),
