@@ -25,10 +25,13 @@ export interface Block {
 const SCHEMES = /^(https?:|mailto:)/i; // the links followed (the export's too); any other is its text alone
 export const ASSET = (artifact: string) => `/api/v1/assets/${encodeURIComponent(artifact)}`;
 
-/** The user's retry of the images not fetched (ADR-071, ADR-075): under way, or ended with some still missing. */
+/**
+ * The user's retry of the images not fetched (ADR-071, ADR-075): under way, or ended (an image still missing then says
+ * so).
+ */
 export interface ImagesRetry {
   busy: boolean;
-  again: boolean;
+  tried: boolean;
   retry: () => void;
 }
 /** Where the text is an item's, the reader gives the retry; elsewhere there is none, and no button. */
@@ -37,10 +40,6 @@ export const Retry = createContext<ImagesRetry | null>(null);
 /** Whether an image can be fetched again (ADR-071): missing, with its address (the images job's own test). */
 export const retryable = (block: Block) =>
   block.type === 'image' && block.attrs.image_state === 'missing' && typeof block.attrs.src === 'string';
-
-/** Whether the blocks shown hold an image that can be fetched again. */
-export const anyRetryable = (blocks: Block[]): boolean =>
-  blocks.some((block) => block.attrs.excluded !== true && (retryable(block) || anyRetryable(block.children)));
 
 const marksOf = (value: unknown, length: number): Mark[] =>
   (Array.isArray(value) ? value : [])
@@ -297,7 +296,7 @@ function Figure({ attrs, fetchable }: { attrs: Record<string, unknown>; fetchabl
           {alt !== '' && <small>{alt}</small>}
           {fetchable && retry && (
             <>
-              {retry.again && !retry.busy && <small role="status">{text('reader.image_still_missing')}</small>}
+              {retry.tried && <small role="status">{text('reader.image_still_missing')}</small>}
               <Button small disabled={retry.busy} onClick={retry.retry}>
                 {text(retry.busy ? 'reader.image_retrying' : 'error.retry')}
               </Button>

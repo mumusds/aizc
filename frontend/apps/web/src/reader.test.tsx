@@ -512,7 +512,12 @@ test('an image not fetched is fetched again on request: its job followed to the 
 });
 
 test('a retry that leaves images missing says so, and can be asked again; a 409 reads the text again at once', async (t) => {
-  const answers = [() => receipt(), () => json(409, { error: { code: 'invalid_state' } }), () => json(503, {})];
+  const answers = [
+    () => receipt(),
+    () => json(409, { error: { code: 'invalid_state' } }),
+    () => json(503, {}),
+    () => json(200, { job_id: JOB, status_url: `/api/v1/jobs/${JOB}` }), // not the operation's 202: not known sent
+  ];
   const { container, asked, click } = await reader(`/item/${ID}`, {
     content: () => page(missing()),
     refresh: () => (answers.shift() as () => Response)(),
@@ -536,12 +541,15 @@ test('a retry that leaves images missing says so, and can be asked again; a 409 
   await flush();
   assert.deepEqual(asked.slice(before), [REFRESH, CONTENT_READ]);
   assert.equal(said(), zh['reader.image_still_missing']);
-  // Not sent: said the same, the text not read.
-  before = asked.length;
-  await click(button());
-  await flush();
-  assert.deepEqual(asked.slice(before), [REFRESH]);
-  assert.deepEqual([said(), button()?.disabled], [zh['reader.image_still_missing'], false]);
+  // Not sent, or not known sent: said the same, nothing followed, the text not read.
+  for (const answered of ['503', '200']) {
+    before = asked.length;
+    await click(button());
+    await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
+    await flush();
+    assert.deepEqual(asked.slice(before), [REFRESH]);
+    assert.deepEqual([said(), button()?.disabled], [zh['reader.image_still_missing'], false], answered);
+  }
 });
 
 test('leaving the page stops following the retry; an image with no address has no retry', async (t) => {
@@ -564,12 +572,17 @@ test('leaving the page stops following the retry; an image with no address has n
 });
 
 test('an archived image opens large in a dialog named by its text, and closes back to it', async () => {
+  const image = (attrs: Record<string, unknown>) => block('image', '', { ...archived().attrs, ...attrs });
   const { container, click } = await reader(`/item/${ID}`, {
-    content: () => page({ ...archived(), attrs: { ...archived().attrs, caption: '图一' } }, archived()),
+    content: () => page(image({ caption: '图一' }), image({ alt: '', caption: '图二' }), image({ alt: '' })),
   });
-  const [named, plain] = [...container.querySelectorAll<HTMLButtonElement>('.figure__open')];
-  assert.ok(named && plain);
-  assert.equal(named.getAttribute('aria-label'), zh['reader.image_open'].replace('{name}', '流程图'));
+  const opens = [...container.querySelectorAll<HTMLButtonElement>('.figure__open')];
+  // Named by its alt, else its caption, else as an image.
+  assert.deepEqual(
+    opens.map((open) => open.getAttribute('aria-label')),
+    ['流程图', '图二', zh['reader.image']].map((name) => zh['reader.image_open'].replace('{name}', name)),
+  );
+  const named = opens[0] as HTMLButtonElement;
   named.focus(); // as a keyboard user reaches it (jsdom's click() moves no focus)
   await click(named);
   const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
@@ -583,4 +596,17 @@ test('an archived image opens large in a dialog named by its text, and closes ba
   });
   none(document.querySelector('[role="dialog"]'), 'the dialog closed');
   assert.ok(document.activeElement === named, 'focus goes back to the image'); // (not equal(): it prints the DOM)
+});
+
+test('an image opened large stays within its dialog; the image that opens it, within the column', () => {
+  const entries = cascade(rulesOf(readFileSync(new URL('./reader.css', import.meta.url), 'utf8'), 'reader.css'));
+  const value = (selector: string, property: string) => {
+    const entry = entries.find((each) => each.selector === selector && each.context === '');
+    return entry && last(entry, property);
+  };
+  assert.deepEqual(
+    ['.figure__open', '.figure__large'].map((selector) => value(selector, 'max-width')),
+    ['100%', '100%'],
+  );
+  assert.equal(value('.figure__large', 'height'), 'auto');
 });

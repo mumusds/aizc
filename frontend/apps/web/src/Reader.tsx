@@ -3,7 +3,7 @@ import { ApiFailure } from './api.ts';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { followed, jobOf } from './probes.ts';
-import { anyRetryable, type Block, Blocks, Inline, Retry } from './Prose.tsx';
+import { type Block, Blocks, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
 import { useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
@@ -64,7 +64,7 @@ export function Reader({ id }: { id: string }) {
   const [loaded, setLoaded] = useState<Loaded>({ state: 'loading' });
   const [view, setView] = useState<View>('clean');
   const [attempt, setAttempt] = useState(0);
-  const [images, setImages] = useState<'idle' | 'busy' | 'again'>('idle');
+  const [images, setImages] = useState<'idle' | 'busy' | 'tried'>('idle');
   const left = useRef<AbortController | null>(null); // aborted when the page goes: a retry under way stops there
   useEffect(() => {
     const over = new AbortController();
@@ -120,7 +120,7 @@ export function Reader({ id }: { id: string }) {
   // 409: one under way already, or none left), then the text read again. Those still missing can be retried again.
   const retryImages = async () => {
     const over = left.current;
-    if (!over || images === 'busy') return;
+    if (!over) return;
     setImages('busy');
     try {
       let receipt: unknown = null;
@@ -143,9 +143,9 @@ export function Reader({ id }: { id: string }) {
       const fresh = await call<Content>('GET', `/resources/${id}/content`, undefined, { signal: over.signal });
       if (over.signal.aborted) return;
       setLoaded({ state: 'ready', resource, content: fresh });
-      setImages(anyRetryable(fresh.blocks) ? 'again' : 'idle');
+      setImages('tried');
     } catch {
-      if (!over.signal.aborted) setImages('again');
+      if (!over.signal.aborted) setImages('tried');
     }
   };
   const toc = view === 'clean' && content ? headings(content.blocks) : [];
@@ -212,7 +212,7 @@ export function Reader({ id }: { id: string }) {
             )
           ) : content ? (
             <Retry.Provider
-              value={{ busy: images === 'busy', again: images === 'again', retry: () => void retryImages() }}
+              value={{ busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }}
             >
               <Blocks blocks={content.blocks} />
             </Retry.Provider>
