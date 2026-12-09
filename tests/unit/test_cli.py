@@ -93,7 +93,7 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: P
     try:
         # every handler cli.py wires: the probes (T029), the page read (ADR-058), the fetch (ADR-050), the save, the
         # suggested tags
-        assert "worker started; handlers: ai_probe, extract, fetch, ingest, intent" in read_line(proc)
+        assert "worker started; handlers: ai_probe, extract, fetch, ingest, intent, structure" in read_line(proc)
     finally:
         proc.send_signal(stop_signal)
         _, rest = proc.communicate(timeout=START_TIMEOUT)

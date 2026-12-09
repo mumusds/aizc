@@ -1,0 +1,1 @@
+../../../prompts/structure.md

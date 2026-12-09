@@ -13,13 +13,13 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    the time it was captured) with the resource's source kind, and checks it whole (canonical.checked): the child's
    answer is not trusted;
 4. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
-   current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
-   it); a page with less body than SHORT_CHARS, saved with no type named, is kept as a link instead, no version
-   written (ADR-060). The item ends, in the transaction that ends the job: the save's row first (the order a fetch and
-   a cancel take), then the resource's, which is checked again under its lock. A child out of time
-   (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
-   and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
-   the item.
+   current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave it),
+   and its structure job queued (app.structuring, ADR-062); a page with less body than SHORT_CHARS, saved with no type
+   named, is kept as a link instead, no version written (ADR-060). The item ends, in the transaction that ends the job:
+   the save's row first (the order a fetch and a cancel take), then the resource's, which is checked again under its
+   lock. A child out of time (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails
+   the job with its code, and an extraction failed for good leaves the resource failed (when_failed), its link and
+   original kept, and ends the item.
 """
 
 import json
@@ -32,7 +32,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import jobs, pipeline, storage, worker
+from app import jobs, pipeline, storage, structuring, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 from app.content.canonical import Invalid
@@ -58,9 +58,9 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
-# The item's link as written, and the type its save named (hints.type_hint), if any.
+# The item's link as written, the type its save named (hints.type_hint), if any, and who saved it.
 ITEM = text(
-    """SELECT i.input_url, g.raw_payload #>> '{hints,type_hint}' AS named
+    """SELECT i.input_url, g.raw_payload #>> '{hints,type_hint}' AS named, g.created_by AS saver
        FROM ingestion_items i JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
        WHERE i.workspace_id = :ws AND i.id = :id"""
 )
@@ -192,6 +192,7 @@ class Cleaned:
     report: dict[str, Any]
     saved: str | None
     as_link: bool
+    saver: UUID | None = None  # who saved the page: the structure job's calls are theirs (ADR-062)
 
 
 def page_title(made: Mapping[str, Any]) -> str | None:
@@ -234,6 +235,8 @@ def _version(
     current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
     w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
     w.execute(MAKE_CURRENT, page | {"version": current})
+    if cleaned.saver is not None:
+        structuring.queue(w, ws, resource, current, cleaned.saver)  # the next stage (ADR-062)
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -264,10 +267,11 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         made, report = document(found, row.source_kind)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    written, named = (asked.input_url, asked.named) if asked is not None else (None, None)
+    written, named, saver = (asked.input_url, asked.named, asked.saver) if asked is not None else (None, None, None)
     saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
     as_link = body_length(made) < SHORT_CHARS and named != "article"  # /网页 is kept as an article (ADR-060 point 3)
-    return worker.Done(write=_kept(ws, item, resource, original, Cleaned(made, report, saved, as_link)))
+    cleaned = Cleaned(made, report, saved, as_link, None if saver is None else UUID(str(saver)))
+    return worker.Done(write=_kept(ws, item, resource, original, cleaned))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:
