@@ -63,8 +63,8 @@ from app.security.passwords import hash_password
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en", "tags", "retry", "blocked", "tokens", "devices", "models", "model_saves", "routing",
-    "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
+    "ingest", "ingest_en", "tags", "retry", "blocked", "reader", "tokens", "devices", "models", "model_saves",
+    "routing", "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
 # What the search tests find (T037, tests/e2e/search.spec.ts): one resource by its title alone and one by the raw

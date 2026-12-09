@@ -23,6 +23,7 @@ export type Name =
   | 'tags'
   | 'retry'
   | 'blocked'
+  | 'reader'
   | 'tokens'
   | 'devices'
   | 'models'
