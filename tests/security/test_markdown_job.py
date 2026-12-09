@@ -276,12 +276,38 @@ def test_a_child_out_of_time_is_tried_again_then_fails(
     failed_for_good(saver, ingestion, "PARSER_TIMEOUT", attempts=3)
 
 
-def test_a_save_without_its_markdown_fails_the_job(saver: Saver, agent: Agent, run: Callable[..., None]) -> None:
+@pytest.mark.parametrize(
+    "left",
+    ["raw_payload - 'generated_content'", "raw_payload #- '{generated_content,markdown}'"],
+    ids=["no generated content", "no Markdown in it"],
+)
+def test_a_save_without_its_markdown_fails_the_job(
+    saver: Saver, agent: Agent, run: Callable[..., None], left: str
+) -> None:
     ingestion = save(agent)
     run(converts_run=0)
-    admin(saver, "UPDATE ingestions SET raw_payload = raw_payload - 'generated_content' WHERE id = %s", ingestion)
+    admin(saver, f"UPDATE ingestions SET raw_payload = {left} WHERE id = %s", ingestion)  # noqa: S608  # constants
     run()
     failed_for_good(saver, ingestion, "original_unavailable")
+
+
+def test_a_failed_conversion_leaves_a_version_made_meanwhile_as_it_is(
+    saver: Saver, agent: Agent, run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingestion = save(agent, markdown=">" * 100 + " 太深")
+    run(converts_run=0)
+    resource = article_of(saver, ingestion)[0]
+    real = sandbox.run
+
+    def meanwhile(entry: str, data: bytes, wall_s: float) -> Any:
+        user_version(saver, resource)
+        return real(entry, data, wall_s)
+
+    monkeypatch.setattr(sandbox, "run", meanwhile)
+    run()
+    assert job_of(saver)[:3] == ("failed", 1, "AST_LIMIT_EXCEEDED")
+    assert article_of(saver, ingestion)[1] == "partial"  # not failed: it has a body now
+    assert [row[1] for row in versions(saver)] == ["user"]
 
 
 @pytest.mark.parametrize(
