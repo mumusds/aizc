@@ -1,0 +1,176 @@
+"""Parsing in a child process with bounds (T007 slice 2, ADR-055; docs/16 section 7): the child bounds itself before it
+reads anything (no socket, no process, no file written, memory, output), runs with none of the worker's environment, in
+a process group of its own that is killed whole when it ends or its time is over, and nothing else is."""
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from app import fetch, fetching
+from app.content import sandbox
+from app.content.sandbox import Failed
+
+PYTHON = [sys.executable, "-I", "-B", "-c"]
+GUARDED = "from app.content import child; child.guard()\n"
+
+
+def failure(command: list[str], data: bytes = b"", wall_s: float = 30.0) -> str:
+    with pytest.raises(Failed) as caught:
+        sandbox.spawn(command, data, wall_s)
+    return caught.value.code
+
+
+def gone(pid: int) -> bool:
+    """Whether `pid` has ended (or is a zombie no one has reaped yet, which runs nothing)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return True
+    return state == "Z"
+
+
+def wait_gone(pid: int) -> bool:
+    for _ in range(250):  # a killed process is reaped by init: give it its moment
+        if gone(pid):
+            return True
+        time.sleep(0.02)
+    return gone(pid)
+
+
+@pytest.fixture
+def left(tmp_path: Path) -> Iterator[Path]:
+    """Where a test's child writes the id of the process it leaves behind; that process is killed after the test
+    whatever happened (it must be gone before that)."""
+    where = tmp_path / "pid"
+    yield where
+    if where.exists():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(where.read_text()), signal.SIGKILL)
+
+
+def leaving(where: Path, then: str) -> list[str]:
+    """A child (not guarded) that starts a process sleeping a minute, writes its id to `where`, then runs `then`."""
+    return [*PYTHON, f"import os, sys, time\npid = os.fork()\nif pid == 0:\n    time.sleep(60)\n    os._exit(0)\n"
+            f"open({str(where)!r}, 'w').write(str(pid))\n{then}"]  # fmt: skip
+
+
+def test_a_child_given_up_on_is_killed_with_its_whole_group(left: Path) -> None:
+    assert failure(leaving(left, "time.sleep(60)"), wall_s=1.0) == "PARSER_TIMEOUT"
+    assert wait_gone(int(left.read_text())), "what the child started is killed with it"
+
+
+def test_a_child_that_ended_leaves_nothing_behind(left: Path) -> None:
+    assert sandbox.spawn(leaving(left, "print('done')"), b"") == b"done\n"
+    assert wait_gone(int(left.read_text()))
+
+
+def test_nothing_outside_the_child_s_group_is_killed() -> None:
+    neighbour = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )  # in this test's group, not the child's
+    try:
+        assert failure([*PYTHON, "import time; time.sleep(60)"], wall_s=0.5) == "PARSER_TIMEOUT"
+        assert neighbour.poll() is None, "a process of another group is not killed"
+    finally:
+        neighbour.kill()
+        neighbour.wait()
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "import socket; socket.socket()",
+        "import socket; socket.create_connection(('127.0.0.1', 9))",
+        "import socket; socket.getaddrinfo('localhost', 80)",
+        "import subprocess; subprocess.run(['true'])",
+        "import os; os.system('true')",
+        "import os; os.fork()",
+        "import os; os.execv('/bin/true', ['true'])",
+        "import os; os.posix_spawn('/bin/true', ['true'], {})",
+        "import os; os.kill(os.getppid(), 0)",
+        "open('/tmp/written-by-a-parser', 'w')",
+        "import os; os.open('/tmp/written-by-a-parser', os.O_WRONLY | os.O_CREAT)",
+        "open('/tmp/written-by-a-parser', 'a+')",
+        "import ctypes; ctypes.CDLL(None)",
+        "bytearray(2 * 1024 * 1024 * 1024)",  # past its memory
+    ],
+)
+def test_a_guarded_child_may_not(action: str) -> None:
+    assert failure([*PYTHON, GUARDED + action]) == "PARSER_CRASHED"
+    assert not Path("/tmp/written-by-a-parser").exists()  # noqa: S108 -- the path a refused child would write
+
+
+def test_a_guarded_child_may_read_its_input_and_answer() -> None:
+    command = [*PYTHON, GUARDED + "import sys; sys.stdout.write(sys.stdin.read()[::-1])"]
+    assert sandbox.spawn(command, "正文".encode()) == "文正".encode()
+
+
+def test_an_answer_past_the_child_s_bound_is_refused() -> None:
+    write = "import sys; from app.content import child\nsys.stdout.buffer.write(b'x' * (child.OUTPUT_MAX + 1))"
+    assert failure([*PYTHON, GUARDED + write]) == "PARSER_OUTPUT"
+
+
+def test_the_child_has_none_of_the_worker_s_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TECHVAULT_DATABASE_URL", "postgresql://secret@db/x")
+    names = json.loads(sandbox.spawn([*PYTHON, "import json, os; print(json.dumps(sorted(os.environ)))"], b""))
+    assert set(names) <= {"PATH", "LANG", "LC_CTYPE"}
+
+
+def test_a_child_that_ends_but_with_0_has_no_answer() -> None:
+    assert failure([*PYTHON, "import sys; print('{\"ok\": 1}'); sys.exit(3)"]) == "PARSER_CRASHED"
+    assert failure([*PYTHON, "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"]) == "PARSER_CRASHED"
+
+
+@pytest.mark.parametrize(
+    ("written", "code"),
+    [
+        (b"[]", "PARSER_OUTPUT"),
+        (b"{", "PARSER_OUTPUT"),
+        (b"\xff", "PARSER_OUTPUT"),
+        (b'{"ok": 1, "error": "NOT_HTML"}', "PARSER_OUTPUT"),
+        (b'{"result": 1}', "PARSER_OUTPUT"),
+        (b'{"error": "not_html"}', "PARSER_OUTPUT"),
+        (b'{"error": "\\u00c9CHEC"}', "PARSER_OUTPUT"),
+        (b'{"error": 1}', "PARSER_OUTPUT"),
+        (b'{"error": "NOT_HTML"}', "NOT_HTML"),
+    ],
+)
+def test_an_answer_is_an_ok_or_an_error_code(written: bytes, code: str) -> None:
+    with pytest.raises(Failed) as caught:
+        sandbox.answer(written)
+    assert caught.value.code == code
+
+
+def test_an_ok_answer_is_its_value() -> None:
+    assert sandbox.answer(b'{"ok": {"title": "\\u6807\\u9898"}}') == {"title": "标题"}
+
+
+def test_a_stored_page_is_read_in_the_child() -> None:
+    body = "<html><head><title> 标题\n一 </title></head><body><p>正文</p></body></html>".encode("gbk")
+    page = fetch.Page(url="https://e.org/a", status=200, media_type="text/html", charset="gbk", body=body)
+    stored = fetching.warc_record(page, "https://e.org/a", datetime(2026, 12, 8, tzinfo=UTC))
+    assert sandbox.run("page", stored) == {"url": "https://e.org/a", "title": "标题 一", "encoding": "gb18030"}
+
+
+@pytest.mark.parametrize(("data", "code"), [(b"junk", "WARC_INVALID")])
+def test_an_original_that_is_no_page_s_record_is_the_child_s_own_code(data: bytes, code: str) -> None:
+    with pytest.raises(Failed) as caught:
+        sandbox.run("page", data)
+    assert caught.value.code == code
+
+
+def test_a_page_that_is_not_html_is_not_parsed() -> None:
+    page = fetch.Page(url="https://e.org/a.json", status=200, media_type="application/json", charset=None, body=b"{}")
+    stored = fetching.warc_record(page, "https://e.org/a.json", datetime(2026, 12, 8, tzinfo=UTC))
+    with pytest.raises(Failed) as caught:
+        sandbox.run("page", stored)
+    assert caught.value.code == "NOT_HTML"
