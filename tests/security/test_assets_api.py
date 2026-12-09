@@ -2,11 +2,12 @@
 back byte for byte with headers that keep a browser from running or sniffing it; only the caller's workspace's
 available originals are found, all else is the same 404; a corrupt original sends none of its bytes."""
 
+import asyncio
 import hashlib
 import os
 import secrets
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -303,12 +304,7 @@ def test_every_file_opened_is_closed(
         assert get(user.page, good.id).status_code == 200
         assert get(user.page, bad.id).status_code == 500
     assert open_files() == before
-    with engine.begin() as conn:
-        conn.execute(
-            text("SELECT set_config(:name, :ws, true)"),
-            {"name": WORKSPACE_SETTING, "ws": str(user.account.workspace_id)},
-        )
-        found = storage.opened(conn, app.state.config, user.account.workspace_id, good.id)
+    found = opened(engine, app, user.account, good)
     reply = assets.Original(found)
     kept = str(path_of(store, user.account, good))
     assert held(found.fd) == kept  # open while the reply is held
@@ -322,3 +318,41 @@ def held(fd: int) -> str | None:
         return os.readlink(f"/proc/self/fd/{fd}")
     except FileNotFoundError:
         return None
+
+
+def opened(engine: Engine, app: FastAPI, account: Account, stored: storage.Stored) -> storage.Opened:
+    with engine.begin() as conn:
+        conn.execute(
+            text("SELECT set_config(:name, :ws, true)"), {"name": WORKSPACE_SETTING, "ws": str(account.workspace_id)}
+        )
+        return storage.opened(conn, app.state.config, account.workspace_id, stored.id)
+
+
+def messages(reply: assets.Original) -> list[MutableMapping[str, Any]]:
+    """What the reply sends, message by message, as a server takes them (ASGI http.response.*)."""
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    async def receive() -> MutableMapping[str, Any]:
+        raise AssertionError("the reply reads nothing of the request")
+
+    asyncio.run(reply({"type": "http"}, receive, send))
+    return sent
+
+
+@pytest.mark.parametrize("size", [0, 1, storage.CHUNK, storage.CHUNK + 1])
+def test_the_reply_s_last_message_ends_its_body(
+    user: User, stash: Callable[..., storage.Stored], engine: Engine, app: FastAPI, size: int
+) -> None:
+    """ASGI: a body ends with a message whose more_body is false, an empty file's too; a server otherwise waits for
+    more, or drops the connection when the application returns. The test client reads a reply of the length it was
+    told as whole either way, so the messages are taken here as a server takes them."""
+    data = secrets.token_bytes(size)
+    found = opened(engine, app, user.account, stash(user.account, data, "application/octet-stream"))
+    start, *bodies = messages(assets.Original(found))
+    assert (start["type"], start["status"]) == ("http.response.start", 200)
+    assert bodies and {body["type"] for body in bodies} == {"http.response.body"}
+    assert [body["more_body"] for body in bodies] == [True] * (len(bodies) - 1) + [False]
+    assert b"".join(body["body"] for body in bodies) == data
