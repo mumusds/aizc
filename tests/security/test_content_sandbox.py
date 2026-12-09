@@ -176,23 +176,36 @@ def test_an_ok_answer_is_its_value() -> None:
     assert sandbox.answer(b'{"ok": {"title": "\\u6807\\u9898"}}') == {"title": "标题"}
 
 
-def test_a_stored_page_is_read_in_the_child() -> None:
+def stored(body: bytes, media_type: str = "text/html", charset: str | None = None) -> bytes:
+    page = fetch.Page(url="https://e.org/a", status=200, media_type=media_type, charset=charset, body=body)
+    return fetching.warc_record(page, "https://e.org/a", datetime(2026, 12, 8, tzinfo=UTC))
+
+
+def test_a_stored_page_is_cleaned_in_the_child() -> None:
     body = "<html><head><title> 标题\n一 </title></head><body><p>正文</p></body></html>".encode("gbk")
-    page = fetch.Page(url="https://e.org/a", status=200, media_type="text/html", charset="gbk", body=body)
-    stored = fetching.warc_record(page, "https://e.org/a", datetime(2026, 12, 8, tzinfo=UTC))
-    assert sandbox.run("page", stored) == {"url": "https://e.org/a", "title": "标题 一", "encoding": "gb18030"}
+    found = sandbox.run("extract", stored(body, charset="gbk"))
+    assert (found["url"], found["title"], found["encoding"]) == ("https://e.org/a", "标题 一", "gb18030")
+    assert [(block["type"], block["text"]) for block in found["blocks"]] == [("paragraph", "正文")]
 
 
-@pytest.mark.parametrize(("data", "code"), [(b"junk", "WARC_INVALID")])
-def test_an_original_that_is_no_page_s_record_is_the_child_s_own_code(data: bytes, code: str) -> None:
+@pytest.mark.parametrize(
+    ("data", "code"),
+    [(b"junk", "WARC_INVALID"), (stored(b"<div>" * 1100), "AST_LIMIT_EXCEEDED")],
+    ids=["no record", "a page past its bounds"],
+)
+def test_an_original_the_child_cannot_take_is_its_own_code(data: bytes, code: str) -> None:
     with pytest.raises(Failed) as caught:
-        sandbox.run("page", data)
+        sandbox.run("extract", data)
     assert caught.value.code == code
 
 
-def test_a_page_that_is_not_html_is_not_parsed() -> None:
-    page = fetch.Page(url="https://e.org/a.json", status=200, media_type="application/json", charset=None, body=b"{}")
-    stored = fetching.warc_record(page, "https://e.org/a.json", datetime(2026, 12, 8, tzinfo=UTC))
+def test_an_entry_the_child_does_not_have_is_a_crash() -> None:
     with pytest.raises(Failed) as caught:
-        sandbox.run("page", stored)
+        sandbox.run("page", stored(b"<p>x</p>"))  # slice 2's, replaced by extract
+    assert caught.value.code == "PARSER_CRASHED"
+
+
+def test_a_page_that_is_not_html_is_not_parsed() -> None:
+    with pytest.raises(Failed) as caught:
+        sandbox.run("extract", stored(b"{}", media_type="application/json"))
     assert caught.value.code == "NOT_HTML"

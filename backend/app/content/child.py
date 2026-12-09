@@ -9,7 +9,6 @@ opened to write; what it refuses raises, and the child exits non-zero.
 
 import json
 import os
-import re
 import resource
 import signal
 import sys
@@ -22,7 +21,6 @@ OUTPUT_MAX = 64 * 1024 * 1024
 # Audit events the child never raises: a socket, a process (started, replaced or signalled).
 REFUSED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
            "os.kill", "os.killpg", "pty.spawn", "ctypes.")  # fmt: skip
-SPACES = re.compile(r"[ \t\n\f\r]+")  # ASCII whitespace, collapsed in a title as HTML has it (not U+3000)
 WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 
@@ -48,21 +46,19 @@ def guard() -> None:
     sys.addaudithook(_audit)
 
 
-def _page(data: bytes) -> dict[str, Any]:
-    """A stored original (a page's WARC record): the URI it came from, its title and the encoding it was read in."""
-    from bs4 import BeautifulSoup
-
-    from app.content import page
+def _extract(data: bytes) -> dict[str, Any]:
+    """A stored original (a page's WARC record) cleaned into blocks (extract.py): the URI it came from, the encoding it
+    was read in, and what extract.extract gives."""
+    from app.content import extract, page
 
     captured = page.read_record(data)
     if captured.media_type not in page.HTML:
         return {"error": "NOT_HTML"}
-    soup = BeautifulSoup(page.decoded(captured), "html.parser")
-    title = SPACES.sub(" ", soup.title.get_text()).strip(" ") if soup.title else ""
-    return {"ok": {"url": captured.url, "title": title, "encoding": page.encoding(captured)}}
+    found = extract.extract(page.decoded(captured), captured.url)
+    return {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
 
 
-ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"page": _page}
+ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract}
 
 
 def main(argv: list[str]) -> int:
@@ -70,12 +66,13 @@ def main(argv: list[str]) -> int:
     entry = ENTRIES.get(argv[1]) if len(argv) == 2 else None
     if entry is None:
         return 2
+    from app.content.canonical import Invalid
     from app.content.page import NotAPage
 
     data = sys.stdin.buffer.read()
     try:
         answer = entry(data)
-    except NotAPage as wrong:
+    except (NotAPage, Invalid) as wrong:  # a fixed code, no content
         answer = {"error": wrong.code}
     sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
     sys.stdout.flush()
