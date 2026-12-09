@@ -1908,3 +1908,41 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - **变更测试。** 去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/extracting.py`（新，抽取任务）、`backend/app/fetching.py`（排任务，项留着）、`backend/app/pipeline.py`（`lock_save` 给出存入）、`backend/app/api/ingestions.py`（回执与撤销跟随抽取任务）、`backend/app/content/page.py` 与 `child.py`（`WARC-Date`）、`backend/app/content/extract.py`（U+0000）、`backend/app/content/sandbox.py`（嵌套过深的回答）、`backend/app/cli.py`、`tests/conftest.py`、`tests/e2e/backend.py`、测试（`tests/security/test_extract_job.py` 新，`test_fetch_job.py`、`test_refresh_api.py` 与别的跑全部阶段的测试按资源成为 `ready` 改）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值。
+
+## ADR-059｜T007 第六片：取到网页标题以后，资源的标题从链接换成网页标题｜接受
+
+**背景。** docs/31 第 5 节：回执每一项显示标题，“先是链接，取到后换成标题”。存入建资源时标题是项写下的链接（`pipeline.title_of`，至多 500 字符）；`getIngestion` 的项标题是资源的（ADR-037）。ADR-058 第 2 条让文章项等抽取结束，回执因此跟到抽取写回；第 6 条写版本时标题不变，换标题留给本片。T007 第 4 步：用受控页面（网页标题与链接不同）在端到端测试里验证；T001 与原型比回执行的端到端测试改用受控文章页、延迟返回正文：先比类型标记、标题与说明，放行抓取、两端完成以后再比状态（ADR-038）。原型没有后端，标题一直是链接。
+
+**决定。**
+
+1. **何时换。** 抽取任务的写回写好版本、让资源指向它时（ADR-058 第 6 条；同一条语句，`revision` 只加一），资源的标题换成文档的标题，下面两条都满足才换：
+   - 资源的标题仍是这次存入给它的：项写下的链接（`ingestion_items.input_url`，不是改写过的 `original_url`）按 `pipeline.title_of` 得出的那一个。使用者改过的标题（以后的 `updateResource`）不动。同一链接再次存入合并进来时不改标题，不影响判断。
+   - 文档的标题是网页给的：不等于文档来源的地址。网页没有 `<title>`、也没有标题块时，清洗用记录的地址作标题（ADR-056），这时保留链接，不换成重定向以后的地址。
+   文档标题至多 500 字符（`contracts/content.schema.json`），与资源标题的上限相同，不再截断。不必抽取（ADR-058 第 4 条）、等锁期间资源变了、抽取失败时都不换。
+2. **回执。** 项在抽取写回的同一事务里结束（ADR-058 第 2 条），回执最后一次读到的就是网页标题；前端按每次读到的项标题画（`Receipts.tsx`），不用改。搜索结果读资源的标题，随之改变。
+3. **在网址里找**（`scope=urls`，`/网址`；docs/13：在原始链接、标题、域名、备注里匹配）。以前文章的标题就是写下的链接，链接里别的文字的字（路径、查询里的中文）靠标题找到；资源存的链接是改写过的 URI（`links.openable`：这些字按 UTF-8 百分号转义），换了标题以后就找不到了。所以在链接里找每个词时，既按写下的样子找，也按链接存它的样子找：URI 照原样容纳的字符（字母、数字、`-._~!$&'()*+,;=:@/?#%`）不变，别的字符按 UTF-8 转义成小写的 `%xx`（链接按小写比较）。只在 `scope=urls` 的链接这一处；词本身仍只在查询里，作为参数传入。
+4. **测试的替身网页。** `tests/conftest.py` 的 `PAGE_TITLE` 是替身网页的标题；跑全部阶段的测试里，文章的标题最后是它。只看存入本身给的标题的测试（ADR-037：worker 之前与之后一样；标题至多 500 个字符）只跑存入的任务（`pipeline.HANDLERS`），再跑全部阶段时文章的标题是 `PAGE_TITLE`。
+5. **端到端测试**（T007 第 4 步）。
+   - 与原型比回执行（ADR-038）：同一篇文章链接，worker 停住时比类型标记、字符、标题（两边都是链接）与说明；放行以后两边都完成，再比状态。那时产品的标题是受控页面的标题（端到端测试的替身网页 `tests/conftest.py` 的 `PAGE`，标题与链接不同），原型仍是链接：这是 docs/31 第 5 节要的差别。
+   - 存入以后用搜索找回的测试：结果的标题是网页标题。
+   - 别的端到端测试存的文章链接只看状态，不改。
+6. 不改接口、表、列、命令、枚举值。这一条改 ADR-058 第 6 条的“标题仍是链接”与它验收里的“标题不变”，补全 ADR-023 交给 T037 的 `scope=urls`。
+
+**代价。**
+- 资源的标题在抽取写回时变一次：使用者那时看着的回执，标题从链接变成网页标题。
+- 标题由网页决定；网页标题不好时要使用者自己改（编辑资源在以后的任务里）。
+- “仍是这次存入给的”只比文字：使用者恰好把标题改成链接本身时，也会被换掉。
+- 国际化域名的主机名存成 punycode，不是百分号转义：文章换了标题以后，按主机名里的中文在 `scope=urls` 里找不到它（`scope=all` 仍按存入的原始输入找得到）。
+- `scope=urls` 每个词在每条链接里多找一次。
+
+**验收。** `tests/security/test_extract_job.py` 用真实 PostgreSQL 与本机受控站点：
+- 抽取以后资源的标题是网页的 `<title>`，`revision` 只加一；回执的项标题随之。
+- 网页没有 `<title>` 时是第一个标题块的文字；两者都没有时标题仍是链接，重定向以后也不换成最终地址。
+- 抽取以前标题已经不是链接（被改过）时保留。
+- 写下的链接与资源的 `original_url` 不同（查询里的方括号被转义）时照样换。
+- 不必抽取、等锁期间资源变了、抽取失败时不换。
+- `tests/security/test_search_api.py`：`scope=urls` 按转义的样子找到链接里的中文、带查询的词、转义本身，大小写不论；主机名里的中文、别的字找不到。`tests/security/test_ingestions_api.py`：另一种文字的链接跑完全部阶段以后，`scope=all` 与 `scope=urls` 都找得到。
+- 端到端：`tests/e2e/ingest.spec.ts` 按第 3 条。
+- 变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/extracting.py`、`backend/app/api/search.py`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_search_api.py`、`tests/security/test_ingestions_api.py`、`tests/e2e/ingest.spec.ts`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
