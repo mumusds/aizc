@@ -282,7 +282,8 @@ test('the contents list the headings of levels 1 to 3 and take the reader to eac
     { behavior: 'smooth', block: 'start' },
     { behavior: 'auto', block: 'start' },
   ]);
-  assert.equal(dom.window.location.pathname, `/item/${ID}`); // the address stays the item's
+  await settle(); // jsdom follows a fragment link a task later
+  assert.equal(dom.window.location.href, `https://testserver/item/${ID}`); // the address stays the item's, no #h-…
 });
 
 test('a code block is copied as written', async () => {
