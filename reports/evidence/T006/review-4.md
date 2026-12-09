@@ -1,0 +1,74 @@
+# T006 第 4 片审核记录：抓取任务（ADR-050）
+
+Codex（GPT-6.2-Astra，只读，effort xhigh：外发、撤销与数据）审核相对第 3 片分支 `agent/T006-egress-proxy` 的差异。本片叠在第 3 片之上：第 3 片合并以前，本片的 PR 以它为基；前几片的修复经合并提交带进来，不在本片的审核范围里。审核合同是 ADR-050 第 1–7 条，以及它引用的 ADR-040 第 1 条、ADR-047 至 ADR-049、docs/09 第 2、3、6 节。
+
+本片的改动：
+- 新文件 `backend/app/fetching.py`：抓取任务的一次尝试、WARC 记录、写回。
+- `backend/app/pipeline.py`：为新建的文章排抓取任务，项留在 `processing`；存入的状态按各项计算（`settle`）；`end_fetch` 与失败处理。
+- `backend/app/api/ingestions.py`：撤销抓取中的存入，有 `resource:delete` 时把只属于这次存入、没人改过的资源移到回收站。
+- `backend/app/fetch.py`：429、503 的 Retry-After；`backend/app/worker.py`、`backend/app/jobs.py`：重试的最早时刻。
+- `backend/app/cli.py`：worker 进程接上抓取任务。
+- 测试：新文件 `tests/security/test_fetch_job.py`（本机受控站点）；`tests/conftest.py` 的 `stages` 与 `page_double`（别的存入测试与端到端测试的抓取替身）；改了依赖“文章存入以后立刻完成”的几处用例。
+- ADR-050、docs/29、`MANIFEST.json`。
+
+审核之前：`tests/security/test_fetch_job.py` 31 个通过；存入、撤销、标签建议、链接身份等相关用例全部通过（`-W error`）。
+
+## 第 1 轮
+
+审核 `agent/T006-egress-proxy...3dd26bc`（合并基 `5a31952`），结果 `reports/runtime/codex-review-20261208T234335Z-r1.VIcXcN/review.json`（SHA-256 `8bf66e982fc8200841f580af403e2eea6311025ca857c583161769dc6ba91f80`）：5 高 5 中 0 低，没有后续待办。十条都核实成立，修复在 `a0a96b5`。
+
+| 编号 | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| J1-1 | 高 | 只要网址的请求（`archive_policy=link_only`，或 `fetch_content=false` 加 `type_hint=article`）仍排抓取 | 已修复：这两种请求不排抓取，项直接 `succeeded`；用例经 `createIngestion` 提交两种请求，断言没有抓取任务、请求与原件 |
+| J1-2 | 高 | 管理员取消或重试抓取任务（`admin_job_action`）以后，任务与回执分离：取消后项永远 `processing`；重试成功后项仍报 `FETCH_BLOCKED` | 已修复：`getIngestion` 与 `cancelIngestion` 按去重键读每一项的抓取任务（`fetching_now`）：取消的显示 `cancelled`，又排上的显示 `processing`，存入按各项显示的状态计算；worker 领到重试的任务时在计数事务里把项、资源与存入改回抓取开始时（`pipeline.reopen_fetch`）；去重键改为按这一项的链接原文算（合同原样：输入哈希），回执可在 SQL 里算出它。用例用真实的 `admin_job_action` 验收两条路径，以及重试后再撤销 |
+| J1-3 | 高 | 真实抓取的用例的 worker 会领其他用例留下的公网抓取任务，未登记的名称交给系统解析器 | 已修复：本文件的 worker 只领本用例的工作区（`alone`）；`dns` 对未登记的名称直接报找不到；用例预置另一工作区的公网抓取任务，断言它没有被领取 |
+| J1-4 | 高 | 撤销（存入、任务、资源）与标签建议的写回（资源、任务）锁的顺序相反，会互等成环 | 已修复：`suggest._store` 先锁存入记录；用例用两个真实事务交错，两种先后顺序：写回在先时撤销等它、之后把资源移到回收站；撤销在先时写回等存入记录、之后租约不符整体回滚 |
+| J1-5 | 高 | 计数可能等别的事务，撤销在这期间提交，旧尝试仍会计数并发出请求 | 已修复：计数之后在同一事务里锁存入记录、确认租约（`HELD`），不符就整体回滚、不发请求；用例先占住计数行，撤销返回以后再放开，断言站点收到零次请求、计数为 0 |
+| J1-6 | 中 | Retry-After 的 `000000000000600` 被截成 0；asctime 写法的日期没有时区被丢弃 | 已修复：先去掉前导零再按位数封顶；没有时区的 HTTP 日期按 GMT；用例经 503 回复核对 `next_run_at` |
+| J1-7 | 中 | 抓取重试没有 docs/09 第 3 节要求的抖动 | 已修复：等候是退避乘以 1 到 1.5（`fetching.spread` 可在测试里控制），不短于 Retry-After；用例核对上下界与 Retry-After 的下限 |
+| J1-8 | 中 | WARC-Target-URI 与站点收到的请求地址不同（方括号没有转义） | 已修复：`fetch.request_uri` 按抓取器发出请求时的写法给出地址（ASCII 主机、IPv6 方括号、省略默认端口、请求行的转义、没有片段）；用例用带方括号的重定向核对站点收到的路径与记录头，另有三个地址的写法用例 |
+| J1-9 | 中 | 撤销只回收被撤销的项建的资源，ADR-040 第 1 条要回收本次存入新建、无他人参与的全部产物 | 已修复：`TRASH` 取这次存入各项建的资源（合并的除外），不论项的状态；各项保留自己的状态；用例：仓库已建成、文章还在抓取时撤销，两份资源都进回收站 |
+| J1-10 | 中 | 验收不足：425、502、504 没有用例；没有“已有原件”的用例；Accept 与去重键的期望取自产品代码；“另一次存入”的用例同时改了 `user_revision` | 已修复：按合同字面值写 Accept 与去重键；七个状态码与四种原因逐一用例；已有原件不发请求；另有来源而 `user_revision` 仍是 1 的资源保留 |
+
+修复带进来的改动：抓取替身 `page_double` 现在对抓取器在发请求之前就拒绝的地址照样拒绝（`fetch.request_uri`），否则替身会给端口 8443 这类地址一个网页，记录地址时才报错；两处原先断言“全部 `succeeded`”的用例（`test_intent_job` 的短输入、`test_identity` 的无身份链接）改为断言各项都建成、被拒绝的地址是 `needs_action`。`tests/unit/test_cli.py` 的 worker 启动日志加上 `fetch`。
+
+ADR-050 第 1、2、3、4、5、7 条、代价与验收按上面改写。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4r1.py`（SHA-256 `e1e052568bd62c4c2c15c670541bbb3cc2353a804f54f05c43ba9c00cf7f6a6a`）在 `a0a96b5` 的干净检出上逐条放回旧行为：不变异时 62 个用例通过；16 个变异里 15 个被新用例抓到，日志 `s4-r1-mutants.log`（SHA-256 `90ed5128905874c2df87463cff36bda2f4b67ff9a371251a0177907f3e1372c5`）。存活的是 J1-3 的“worker 领所有工作区的任务”：那个用例自己把 worker 设回本工作区，测的是它自己而不是 `alone`。改为恢复 `alone` 留下的设置（`77594b3`）以后，用例通过，在这个变异上失败（另一工作区的任务被领走、变成 `retry_wait`；名称没有登记，没有向外解析），日志 `s4-r1-f3.log`（SHA-256 `6ac1e3aebf332ac8565a36bc6f8d4d70fa14f73fda4626ea043c553fa184ce17`）。
+
+J1-10 的五个测试缺口（Accept、去重键的写法、425、已有原件、另有来源）：第 0 轮的用例文件（只加了让重试等候不带抖动的夹具，`test_fetch_job_r0_even.py`，SHA-256 `ef8b3ae1fdb8b585f4a8e25b0a12fb301da22b52a36d0fd42003dd41d016b320`）在不变异与五个变异上都是 31 个全部通过，即都没有抓到；新用例都抓到。脚本 `gaps-s4r1.py`（SHA-256 `2a9e606337ba66793785136864031982c2ded03ff241da1ed636500d7ef2f791`），日志 `s4-r1-gaps.log`（SHA-256 `0daf3c754761d77542e78c9a9d471f5afbaac9f6d89d01d4bcef95adfcf21d2c`）。
+
+第 1 轮：高、中级 10 条，误报 0，修复带进来的新问题待第 2 轮。
+
+## 第 2 轮
+
+审核 `agent/T006-egress-proxy`（`7347cf0`）到 `a0a96b5` 的差异，重点是第 1 轮的修复 `3dd26bc..a0a96b5`（`77594b3` 只改测试，审核开始以后提交），结果 `reports/runtime/codex-review-20261209T002959Z-r2.RE4DLE/review.json`（SHA-256 `8f63579b3fe451c6cc0b85dddae9e8610f9cf88674df7dfda8e7529fe18ab4e0`）：3 高 5 中 0 低，后续待办 1 条。八条都核实成立，修复在 `8cb3db8`。
+
+| 编号 | 级别 | 问题 | 处理 |
+|---|---|---|---|
+| J2-1 | 高 | 首跳校验用的是改写过的地址：抓取任务把资源的 `original_url` 交给抓取器，全角数字、反斜杠在那里已经改写，ADR-047 第 2 条要拒绝的写法看不到；空查询的“?”也被去掉，抓到另一个网页 | 已修复：抓这一项的链接原文（`ingestion_items.input_url`，去重键本来就按它算）；用例：`/page?#top` 的请求是 `/page?`、原件是那个地址的正文；全角数字的 `127.0.0.1`（测试允许抓它）与带反斜杠的链接分别得到 `obfuscated_address`、`bad_url`，站点零次请求 |
+| J2-2 | 高 | 撤销的 `TRASH` 在一条 UPDATE 里判断来源与标注：等资源锁期间别人提交的来源，语句开始时的快照看不到，资源连同新来源一起进回收站 | 已修复：先按资源号的顺序锁住这次存入建的资源（`MADE`），再用另一条语句判断（新的快照）；给资源加来源的写入（`pipeline._merge`）本来就先锁资源行；用例：另一个事务锁住资源、加上来源，撤销等它，它提交以后撤销返回，资源留下 |
+| J2-3 | 高 | 普通主机上的视频直链归为文章，抓取会读取整段视频并存成 WARC，违反 D09 | 已修复：抓取器可以给出不要的媒体类型（`fetch.fetch` 的 `unwanted`），最终的 2xx 回复是 `video/` 时不读正文、报 `unwanted_media`，抓取任务按“不抓取”结束：项 `succeeded`、不存原件、任务成功；用例：直链（正文永不结束，读它就会超时）、重定向到视频、正文完整的短视频（读了就会存下） |
+| J2-4 | 中 | 计数事务里的 `HELD` 把行锁与租约检查放在一条查询：等锁时持锁方没改这一行就结束，条件不会重算，过期的租约照样通过；之后的 `reopen_fetch` 等资源锁时，任务行上的 `FOR SHARE` 挡住心跳续租 | 已修复：先改回项与资源（`reopen_fetch`，它先锁存入记录），再锁任务行（`LOCK_JOB`），然后单独检查租约（`jobs.STILL_HELD`），与 worker 的写回相同；worker 已发现租约丢失（`lost`）时也不发；用例：另一个事务锁住任务行，租约在等待期间过期，放开以后不计数、不发请求；改回项与资源时等资源锁，心跳照样续租；`lost` 已置位时不发 |
+| J2-5 | 中 | 管理员重试以后资源已不必抓取（已删除、已有原件、不再是文章）时，提前返回跳过了 `reopen_fetch`，项仍是 `needs_action`、`FETCH_BLOCKED`，回执 `partial` | 已修复：这条路径的写回也先改回项与资源，再结束为 `succeeded`；用例：删除与改类型两种，各断言零请求、计数不变、项的记录与显示都是 `succeeded`、警告去掉、存入 `completed` |
+| J2-6 | 中 | 管理员重试以后、worker 领取以前又取消：项的记录仍是 `needs_action`，回执先显示处理中，又回到需要处理 | 已修复：`fetching_now` 也看抓取任务的错误码：`needs_action`、`FETCH_BLOCKED` 的项，任务已取消且没有错误码（重试清掉错误码，取消不动它）时显示 `cancelled`；受阻以后被取消的任务带着原因码，项照记录显示；回执与撤销用同一个判断；用例：重试再取消显示 `cancelled`、撤销回 409，受阻再取消仍是需要处理 |
+| J2-7 | 中 | `email.utils.parsedate_to_datetime` 按邮件的规则：RFC 850 的 `01-Jan-75` 算成 1975 年、等候为 0；带 `+0530` 的邮件日期被接受，等候拉长到一小时 | 已修复：`fetch.http_date` 按 RFC 9110 第 5.6.7 节的三种写法严格解析（名称的大小写、位数、只用 ASCII 数字、写明 `GMT`），两位数的年份取不超过此刻 50 年以后的最近一个（精确到秒），秒可以是闰秒的 60；单元测试 `tests/unit/test_http_date.py`；经 503 回复核对两位数年份与邮件日期的等候 |
+| J2-8 | 中 | 抓取替身只校验地址的写法：默认端口上的私网 IP 在产品里是 `address_not_allowed`，替身却给网页、成功 | 已修复：替身对直接写成 IP 的地址按抓取器的规则（`fetch._allowed`）检查，名称当作公网站点、不解析；单元测试 `tests/unit/test_test_support.py` 核对九种拒绝与三种放行 |
+
+后续待办（回执页的跟进至多十分钟，抓取重试可以等一小时）：照办，写进 ADR-050 第 6 条，交给回执界面那一片。
+
+修复中自己发现的：HTTP 日期的模式起初用 `\d`，在 Python 里也匹配别的文字的数字（全角、阿拉伯-印度数字）；改为 `[0-9]`，单元测试各有一例。
+
+ADR-050 第 2、3、4、5、6、7 条、代价、验收与影响的文件按上面改写。
+
+回归：修复以后 `test_fetch_job.py`、存入、撤销、意图、标签建议、生成内容、链接身份与 `tests/unit` 共 1263 个用例，一个失败：`test_ingestions_api.py` 的方括号用例原先断言 IPv6 文档地址（`2001:db8::1`）的项抓到网页，替身按 J2-8 拒绝它以后是 `needs_action`（与产品相同），改了断言，单独重跑通过。输出 `reports/runtime/t006-mutants/s4-r2-related.out`（SHA-256 `f84ee2b73cbfa9c0e4b05cf8172c2a8ad4f4987eee48b7d316a9f320b424ae55`）。
+
+复现（变异）：脚本 `reports/runtime/t006-mutants/mutants-s4r2.py`（SHA-256 `429338efc09fc79ed6b1523e78b0791a337415d6d069534f78c771d4b443bd3d`）在 `8cb3db8` 的干净检出上逐条放回旧行为：不变异时新用例 128 个通过；15 个变异全部被新用例抓到（J2-1 至 J2-8 各至少一个，J2-4、J2-6、J2-7 各有几个方面）。第 1 轮的用例文件（`77594b3` 的 `test_fetch_job.py`，存为 `test_fetch_job_r1.py`，SHA-256 `d6eb58021ee1c9d5db1ecfea1c39d2216da0d1b45c6a041ae319057fc2c068b3`）在不变异与 15 个变异上都是 62 个全部通过：八条都是第 1 轮的用例看不出的缺陷。日志 `s4-r2-mutants.log`（SHA-256 `917f63e15a6f86a819bc87d0a2b7d2a861fa305b70752b0deba7fe96a2ba4c48`）。
+
+第 2 轮：高、中级 8 条（第 1 轮 10 条），误报 0。修复带进来或修得不完整的 4 条：J2-4（J1-5 的修复把锁与检查放在一条查询里），J2-5、J2-6（J1-2 的修复漏了这两种次序），J2-8（第 1 轮改的替身只查写法）；其余 4 条（J2-1、J2-2、J2-3、J2-7）在 `3dd26bc` 里就有。
+
+## 第 3 轮（未完成）
+
+2026-12-08 17:06（PST）开始审核 `agent/T006-egress-proxy`（`5320d66`）到 `8cb3db8`，重点 `77594b3..8cb3db8`。Codex 报用量已到上限（`reports/runtime/codex-review-20261209T010634Z-r3.68LuQ1/codex.log`：“You've hit your usage limit … try again at Dec 9th, 2026 11:41 PM”），没有给出结果，不算一轮。第 3 轮记为 BLOCKED，等用量恢复以后重新开始。
+
+之后在本分支合并了第三片的最终版本（`5277a7e`：端口用例与审核记录，`MANIFEST.json` 按合并后的文件重新生成）；下一轮的审核范围相对 `agent/T006-egress-proxy` 的新位置（`d52e151`）计算，合并带进来的不在本片的审核范围里。
