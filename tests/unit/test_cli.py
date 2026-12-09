@@ -92,8 +92,9 @@ def test_worker_stops_cleanly_on_signal(stop_signal: signal.Signals, tmp_path: P
     proc = techvault("worker", config=unreachable_database(tmp_path))
     try:
         # every handler cli.py wires: the probes (T029), the page read (ADR-058), the fetch (ADR-050), the save, the
-        # suggested tags
-        assert "worker started; handlers: ai_probe, extract, fetch, ingest, intent, markdown, structure" in read_line(proc)
+        # suggested tags, the Markdown (ADR-066), the structure (ADR-062)
+        handlers = "ai_probe, extract, fetch, ingest, intent, markdown, structure"
+        assert f"worker started; handlers: {handlers}" in read_line(proc)
     finally:
         proc.send_signal(stop_signal)
         _, rest = proc.communicate(timeout=START_TIMEOUT)
