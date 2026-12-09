@@ -19,8 +19,8 @@ Deterministic, no model; run in the parsing child (child.py). In order:
    block is read as a container. Whitespace is collapsed as a browser shows it, a <br> is a line break, and links,
    code, superscripts, subscripts and deletions are marks on the text (code-point offsets). A short paragraph that asks
    the reader to follow or scan (PROMO) is kept, folded. Ids are b_1, b_2, … in document order; each block's hash is
-   canonical.block_hash. Past the AST's bounds (a block's text, its children, the blocks in all) the page is refused,
-   AST_LIMIT_EXCEEDED, never cut short.
+   canonical.block_hash. Past the AST's bounds (a block's text, its children, its depth, the blocks in all) the page is
+   refused, AST_LIMIT_EXCEEDED, never cut short.
 
 Tables and math are slice 4's: until then a table's parts are containers and math is text.
 """
@@ -30,13 +30,13 @@ import sys
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PageElement, PreformattedString, Tag
 
-from app.content.canonical import DATE_TIME, LIMIT, MAX_BLOCKS, Invalid, block_hash
+from app.content.canonical import DATE_TIME, LIMIT, MAX_BLOCKS, Invalid, block_hash, walk
 
 DOM_DEPTH = 1024  # elements nested in the page
 CHILDREN_MAX = 10_000  # a block's children (contracts/content.schema.json)
@@ -428,8 +428,10 @@ class _Cleaner:
 
 
 def _number(blocks: list[dict[str, Any]]) -> None:
-    """Ids in document order (b_1, b_2, …), and each block's hash."""
-    for n, block in enumerate(_preorder(blocks), start=1):
+    """Ids in document order (b_1, b_2, …), and each block's hash; blocks nested past the AST's depth are refused
+    (canonical.walk), before any of it is written out."""
+    for n, found in enumerate(walk(blocks), start=1):
+        block = cast(dict[str, Any], found)
         block["id"] = f"b_{n}"
         block["content_hash"] = block_hash(block)
 
