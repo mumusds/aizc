@@ -1,8 +1,8 @@
-"""getContent (T006 slice 8, ADR-069) against the live database: a resource's current version, or the one asked for,
-comes back as the document the version holds, the contract's ContentDocument; only with resource:read, only in the
-caller's workspace; anything else is the same 404, not cached; a read writes nothing. The versions read are those the
-extract job writes (ADR-058): an article saved, its page fetched from a local site the test controls and cleaned in the
-parsing child; other versions are written beside them as the database's administrator."""
+"""getContent (T006 slices 8 and 11, ADR-069, ADR-072) against the live database: a resource's current version, or the
+one asked for, comes back as the document the version holds, the contract's ContentDocument, or as Markdown; only with
+resource:read, only in the caller's workspace; anything else is the same 404, not cached; a read writes nothing. The
+versions read are those the extract job writes (ADR-058): an article saved, its page fetched from a local site the test
+controls and cleaned in the parsing child; other versions are written beside them as the database's administrator."""
 
 import copy
 import json
@@ -22,7 +22,7 @@ from test_fetch_job import HTML, alone, config, dns, engine, link, saver, site, 
 from test_ingestions_api import Saver
 
 from app.api import content as reading
-from app.content import canonical
+from app.content import canonical, export
 from app.db import create_db_engine
 
 __all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
@@ -328,6 +328,9 @@ def test_a_read_writes_nothing(
     for asked, expected in (({}, document), ({"version_id": str(other)}, kept)):
         assert read(contract, content(saver, resource, **asked)) == exactly(expected)
         assert written(saver, resource) == before
+        as_markdown = content(saver, resource, format="markdown", **asked)  # ADR-072 point 1: as a read
+        assert markdown(contract, as_markdown) == export.markdown(expected)
+        assert written(saver, resource) == before
 
 
 @pytest.mark.parametrize("asked", ["none", "the current one", "another"])
@@ -425,9 +428,13 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
             content(saver, resource, version_id=str(uuid.uuid4())),
             content(saver, resource, version_id=str(current_of(saver, second))),  # another resource's version
             content(saver, waiting),  # no version yet
+            content(other, resource, format="markdown"),  # as Markdown too (ADR-072 point 1)
+            content(saver, resource, version_id=str(uuid.uuid4()), format="markdown"),
+            content(saver, resource, version_id=str(current_of(saver, second)), format="markdown"),
+            content(saver, waiting, format="markdown"),
         )
     ]
-    assert errors == [errors[0]] * 6  # the same reply, saying nothing of which
+    assert errors == [errors[0]] * 10  # the same reply, saying nothing of which
     assert errors[0]["code"] == "not_found"
     assert read(contract, content(saver, resource)) == exactly(document)
 
@@ -440,6 +447,7 @@ def test_none_but_the_caller_s_own_version_is_found_and_all_else_is_the_same_404
         (None, {"version_id": "v1"}, "query.version_id"),
         *[(None, {"version_id": loose}, "query.version_id") for loose in LOOSE],
         (None, {"format": "html"}, "query.format"),
+        (None, {"format": "Markdown"}, "query.format"),  # the contract's value in its own case only
         (None, {"versionId": SOME}, "query.versionId"),  # not read as none given
         (None, {"format": "ast", "version": "1"}, "query.version"),
     ],
@@ -456,22 +464,54 @@ def test_a_request_the_contract_does_not_take_is_422(
     assert checked(contract, response)["error"]["details"] == {"fields": [field]}
 
 
+# A page whose Markdown needs its escapes (ADR-072 points 4 and 5): a pipe in code and in a cell, a parenthesis in a
+# link's address, a fence in a code block's content; its first paragraph plain, the one another_version rewrites.
+MARKED = (
+    '<html lang="zh-CN"><head><title>页的标题</title></head><body><article><h1>向量检索</h1><p>正文第一段。</p>'
+    '<p>先看 <code>k|v</code> 与 <a href="https://example.com/a(b)">文档</a>：</p>'
+    "<table><tr><th>名</th><th>值</th></tr><tr><td>a|b</td><td><code>x|y</code></td></tr></table>"
+    f'<pre><code class="language-python">print("```")</code></pre><p>{"字" * 500}</p></article></body></html>'
+).encode()
+
+
+def markdown(contract: Contract, response: httpx.Response) -> str:
+    """A Markdown read that succeeded (ADR-072 point 1): 200, the contract's text/markdown in UTF-8, not cached; its
+    text."""
+    assert response.status_code == 200, response.text
+    assert "text/markdown" in contract.operations["getContent"][2]["responses"]["200"]["content"]
+    assert response.headers.get("content-type") == "text/markdown; charset=utf-8"
+    assert response.headers.get("cache-control") == "private, no-store"
+    return response.text
+
+
 @pytest.mark.parametrize("version", [False, True])
 @pytest.mark.parametrize("who", ["a session", "a token"])
-def test_markdown_is_a_422_not_kept_till_its_slice(
+def test_format_markdown_sends_the_version_as_markdown_not_cached(
     saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI, contract: Contract, who: str, version: bool
 ) -> None:
-    """ADR-069 point 4 and its cost: format=markdown, a later slice's, is a 422 for now, to a session and to a token
-    with resource:read alike, with a version asked for too; not cached, as it will be a 200 then."""
-    resource, _ = made(saver, site, run)
-    assert takes(contract, "query", "format", "markdown")  # the contract's: a later slice's
-    asked = {"format": "markdown"} | ({"version_id": str(current_of(saver, resource))} if version else {})
+    """ADR-072 point 1: format=markdown finds the version as format=ast does (ADR-069 point 1), to a session and to a
+    token with resource:read alike, the current one or the one asked for: the Markdown content.export makes of the
+    document it holds, not cached."""
+    resource, document = made(saver, site, run, "/m", MARKED)
+    other, kept = another_version(saver, resource, document)
+    asked = {"format": "markdown"} | ({"version_id": str(other)} if version else {})
     if who == "a session":
         response = content(saver, resource, **asked)
     else:  # no cookie of the saver's
         stranger = as_a_browser_sees_it(browser(live_app))
         path = f"/api/v1/resources/{resource}/content"
         response = stranger.get(path, params=asked, headers=token(saver, ["resource:read"]))
-    assert response.status_code == 422, response.text
-    assert response.headers.get("cache-control") == "private, no-store"
-    assert checked(contract, response)["error"]["details"] == {"fields": ["query.format"]}
+        refused = stranger.get(path, params=asked, headers=token(saver, ["ingest:write", "resource:write"]))
+        assert refused.status_code == 403, refused.text  # resource:read still asked for, as for format=ast
+        assert checked(contract, refused)["error"]["code"] == "insufficient_scope"
+    expected = export.markdown(kept if version else document)
+    assert expected != export.markdown(document if version else kept)  # the version read, not the other one
+    assert markdown(contract, response) == expected
+    assert expected.startswith(f"# {(kept if version else document)['title']}\n\n# 向量检索\n\n")
+    for escaped in (
+        "`k|v`",
+        "[文档](https://example.com/a\\(b\\))",
+        "| a\\|b | `x\\|y` |",
+        '````python\nprint("```")\n````',
+    ):
+        assert escaped in expected

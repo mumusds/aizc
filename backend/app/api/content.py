@@ -6,24 +6,26 @@ A resource of another workspace or none, one with no version yet, an id of no ve
 never saying which. A resource in the trash reads as any other (it may be restored; getAsset reads its original too).
 The document is sent as the version holds it (written checked, canonical.checked), not cached; nor are this
 operation's own 404 and 422 (the version may be written later, as ADR-051 point 3). A query parameter outside the
-contract is a 422, never read as none given (docs/07 section 7). `format=markdown` is a later slice's (ADR-069 point
-4): 422 till then. A read writes nothing (point 3).
+contract is a 422, never read as none given (docs/07 section 7). `format=markdown` sends it as Markdown instead
+(content.export, ADR-072), `text/markdown` in UTF-8, not cached either. A read writes nothing (point 3).
 """
 
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
 
 from app.api import schemas
 from app.auth import AuthContext, authenticated_transaction, policy
+from app.content import export
 from app.errors import ApiError
 
 router = APIRouter()
 
 READ = policy("getContent", scopes=("resource:read",))
 HEADERS = {"Cache-Control": "private, no-store"}  # a private body: kept by no cache on the way (as getAsset)
+MARKDOWN = "text/markdown; charset=utf-8"
 
 
 class ContentQuery(schemas.Body):
@@ -46,13 +48,11 @@ def get_content(
     resource_id: Annotated[schemas.Uuid, Path(alias="id")],
     ctx: Annotated[AuthContext, Depends(authenticated_transaction(READ), scope="function")],
     query: Annotated[ContentQuery, Query()],
-) -> JSONResponse:
-    if query.format == "markdown":
-        raise ApiError(
-            "invalid_request", "正文还不能导出成 Markdown。", details={"fields": ["query.format"]}, headers=HEADERS
-        )
+) -> Response:
     params = {"ws": ctx.principal.workspace_id, "id": resource_id, "version": query.version_id}
     found = ctx.conn.execute(VERSION, params).one_or_none()
     if found is None:
         raise ApiError("not_found", headers=HEADERS)
+    if query.format == "markdown":
+        return Response(export.markdown(found.canonical_ast), media_type=MARKDOWN, headers=HEADERS)
     return JSONResponse(found.canonical_ast, headers=HEADERS)
