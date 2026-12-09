@@ -51,9 +51,9 @@ def test_engine_refuses_roles_that_would_bypass_isolation(live_db: LiveDatabase,
 
 
 def test_migration_is_recorded_outside_public_and_is_idempotent(live_db: LiveDatabase, engine: Engine) -> None:
-    assert migrate.current(live_db.migrator_url) == "0001"
+    assert migrate.current(live_db.migrator_url) == "0002"
     migrate.upgrade(live_db.migrator_url)
-    assert migrate.current(live_db.migrator_url) == "0001"
+    assert migrate.current(live_db.migrator_url) == "0002"
     with engine.connect() as conn, pytest.raises(ProgrammingError, match="permission denied for schema alembic"):
         conn.execute(text("SELECT version_num FROM alembic.alembic_version"))
 
