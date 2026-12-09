@@ -53,7 +53,7 @@ import uvicorn
 from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import extracting, fetch, fetching, jobs, pipeline, structuring, worker
+from app import extracting, fetch, fetching, jobs, markdowning, pipeline, structuring, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
@@ -258,6 +258,7 @@ def handlers(
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
         structuring.STRUCTURE: structuring.handler(config, engine, fake=fake),
+        markdowning.MARKDOWN: markdowning.handler(config, engine),
     }
 
 

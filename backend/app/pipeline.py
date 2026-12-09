@@ -19,9 +19,10 @@ hints.note alone. It is ready.
 Every item the save makes gets the user tags its text's #tags and hints.tags name (ADR-044).
 
 Generated content (T015, ADR-039) is one item without a link: an article titled by its own title, source kind
-ai_generated, its note the request's hints.note, partial until a later stage makes its body version from the Markdown
-the ingestion keeps (T007, T033). It has no identity: each save is a resource of its own. It gets a derived_from
-relation to each resource it cites that is still there, and, citing any, an explicit disabled AI policy.
+ai_generated, its note the request's hints.note, partial until its markdown job (app.markdowning, ADR-066), queued
+with it, makes its body version from the Markdown the ingestion keeps. It has no identity: each save is a resource of
+its own. It gets a derived_from relation to each resource it cites that is still there, and, citing any, an explicit
+disabled AI policy.
 
 Every resource keeps the raw input it came from (resource_sources.raw_input) and the request's AI policy (applied the
 first time any model could read it, docs/12 section 3), and goes into Later when options.read_later asks. Its item
@@ -43,7 +44,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.exc import DataError, IntegrityError
 
-from app import intent, jobs, links, worker
+from app import intent, jobs, links, markdowning, worker
 from app.ai import policy
 from app.detect import LIMITS, detect_secret, names_a_key
 
@@ -532,6 +533,7 @@ def _article(
             {"ws": ws, "article": resource, "source": source},
         )
     _source(w, ws, ingestion, raw, capture, item, resource, "succeeded")
+    markdowning.queue(w, ws, ingestion, resource, str(raw["generated_content"]["markdown"]))  # its body (ADR-066)
     return resource
 
 

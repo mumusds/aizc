@@ -247,7 +247,7 @@ def test_an_ingest_write_token_saves_markdown_as_one_ai_generated_article(
     assert out["sources"] == [(body["input_text"], "https://example.org/notes", "mcp", receipt["ingestion_id"])]
     assert out["relations"] == sorted([(first, "derived_from"), (second, "derived_from")])
     assert out["ai_policy"] == "disabled"  # it cites resources: no model gets it until the user says so
-    assert out["versions"] == 0  # its body version is T007's and T033's, from the original kept below
+    assert out["versions"] == 0  # its body version is its markdown job's (ADR-066), from the original kept below
     assert saver.rows("SELECT type FROM jobs WHERE ingestion_id = %s", receipt["ingestion_id"]) == [
         (pipeline.INGEST,)
     ]  # no suggested tags for generated content, its input text or not (ADR-044 point 3)
