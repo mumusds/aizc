@@ -541,6 +541,18 @@ def extract_state(state: str) -> Callable[[Saver, Any], None]:
     return change
 
 
+def deleted_only(saver: Saver, resource: Any) -> None:
+    """Its library state deleted, no time of deletion recorded: either one keeps it from being read again."""
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET library_state = 'deleted' WHERE id = %s", (resource,))
+
+
+def dated_only(saver: Saver, resource: Any) -> None:
+    """A time of deletion recorded, its library state not deleted."""
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET deleted_at = now() WHERE id = %s", (resource,))
+
+
 def no_extract_job(saver: Saver, _resource: Any) -> None:
     """Its row cleared after its retention (docs/16)."""
     with saver.db.admin() as su:
@@ -563,9 +575,11 @@ def a_later_extract_job(saver: Saver, _resource: Any) -> None:
     "change",
     [
         trash,
+        deleted_only,
+        dated_only,
         no_article,
         a_version,
-        *(extract_state(state) for state in ("queued", "retry_wait", "running", "succeeded", "cancelled")),
+        *(extract_state(state) for state in ("queued", "retry_wait", "running", "blocked", "succeeded", "cancelled")),
         no_extract_job,
         a_later_extract_job,
     ],
