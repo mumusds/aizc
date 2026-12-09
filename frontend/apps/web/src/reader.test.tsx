@@ -159,6 +159,12 @@ async function reader(path = `/item/${ID}`, answers: Answers = {}) {
 }
 
 const prose = (container: HTMLElement) => container.querySelector('.prose') as HTMLElement;
+/**
+ * Asserts nothing is found. Not assert.equal(found, null): when that fails it prints the element, and with it the whole
+ * jsdom document, which takes gigabytes; this prints the start of its markup.
+ */
+const none = (found: Element | null, what: string) =>
+  assert.ok(found === null, `${what}: ${found?.outerHTML.slice(0, 200) ?? ''}`);
 
 test('the item comes with its title, type, source and the model summary, its text drawn block by block', async () => {
   const { container, asked } = await reader();
@@ -238,7 +244,7 @@ test('the item comes with its title, type, source and the model summary, its tex
   assert.equal((table.querySelector('td') as HTMLTableCellElement).rowSpan, 2);
   const crossed = [...text.querySelectorAll('p')].find((p) => p.textContent?.startsWith('abc')) as HTMLElement;
   assert.deepEqual(
-    [crossed.textContent, crossed.querySelector('del')?.textContent, crossed.querySelector('sup')],
+    [crossed.textContent, crossed.querySelector('del')?.textContent, crossed.querySelector('sup')?.outerHTML ?? null],
     ['abcdef第二行', 'abc', null],
   );
   assert.equal(crossed.querySelectorAll('br').length, 1);
@@ -328,7 +334,7 @@ test('the original view opens the source elsewhere, the summary view shows the s
   assert.equal(container.querySelectorAll('nav.toc a[href^="#h-"]').length, 0); // the contents are the text's
   await click(views[2]);
   assert.equal(prose(container).textContent, RESOURCE.summary);
-  assert.equal(container.querySelector('.article__summary'), null);
+  none(container.querySelector('.article__summary'), 'no summary box above the summary');
   await mounted?.();
   const bare = { ...RESOURCE, original_url: null, summary: null };
   const other = await reader(`/item/${ID}`, { resource: () => json(200, bare) });
@@ -337,7 +343,7 @@ test('the original view opens the source elsewhere, the summary view shows the s
   assert.equal(prose(other.container).textContent, zh['reader.original.none']);
   await other.click(summary);
   assert.equal(prose(other.container).textContent, zh['reader.summary.none']);
-  assert.equal(other.container.querySelector('.article__meta a.src'), null);
+  none(other.container.querySelector('.article__meta a.src'), 'no source link');
 });
 
 test('an item with no version yet says it is being organized, or has no text; its content is not asked for', async () => {
@@ -358,8 +364,8 @@ test('an item with no version yet says it is being organized, or has no text; it
   // A note is the user's own words: no model summary above them, as in the prototype.
   const note = { ...RESOURCE, type: 'note', subtype: 'memo', original_url: null };
   const memo = await reader(`/item/${ID}`, { resource: () => json(200, note) });
-  assert.equal(memo.container.querySelector('.article__summary'), null);
-  assert.equal(memo.container.querySelector('.seg'), null);
+  none(memo.container.querySelector('.article__summary'), 'no summary box above a note');
+  none(memo.container.querySelector('.seg'), 'no views for a note');
   assert.match(memo.container.querySelector('.article__meta')?.textContent ?? '', new RegExp(zh['type.note.memo']));
   assert.ok(prose(memo.container).querySelector('h2')); // its text is drawn as any other's
   await mounted?.();
@@ -372,7 +378,7 @@ test('an item with no version yet says it is being organized, or has no text; it
 test('an item not found says so; one that could not be read can be asked for again', async () => {
   const gone = await reader(`/item/${ID}`, { resource: () => json(404, { error: { code: 'not_found' } }) });
   assert.match(gone.container.textContent ?? '', new RegExp(zh['reader.missing']));
-  assert.equal(gone.container.querySelector('button'), null);
+  none(gone.container.querySelector('button'), 'no retry for an item not found');
   await mounted?.();
   mounted = null;
   let tries = 0;
@@ -392,7 +398,7 @@ test('an item address is a UUID; its letters in either case name the same item',
   await mounted?.();
   mounted = null;
   const home = await reader('/item/not-an-id');
-  assert.equal(home.container.querySelector('.reader'), null);
+  none(home.container.querySelector('.reader'), 'no reader for an address not an item');
   assert.ok(!home.asked.some((each) => each.includes('/resources/')));
 });
 
