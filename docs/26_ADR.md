@@ -1818,3 +1818,23 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/unit/test_content_extract.py`：`fixtures/dirty_article.html` 逐块比对（导航、广告、脚本不在；代码逐字符一致；链接的标记；图片的说明与地址；页脚的关注推广折叠）与它的清洗记录；一篇博客与一篇公众号文章（正文用样式藏起来、懒加载图片、二维码推广）的正文保留率为 100%、显示的噪声为 0；正文的选择（够大的 article、main、role=main、段落最多的父元素、不停在列表上）；每条删除规则与它的记录、不记的标签、记录的上限；藏起来的内容、`data-ad="false"`、不是广告词的 class、表单里的内容、正常尺寸的图片都保留；空白折叠、换行、各种行内标记及其偏移、外层在前、空标记去掉、`<base>`、地址的长度；隐式结束的段落、列表项与定义列表；段落里的块、包着图片的行内元素；列表的编号、项之间的内容；代码的原文、第一个换行、语言；图片的懒加载地址、`data:`、`srcset`、不收的协议；`figure` 的说明；推广折叠的长度边界；id 的顺序、定位按删除前的页面、同样的输入同样的输出；标题、语言、作者、发布时间的取法；嵌套层数、块数、文字长度、子块数在界限上通过、超出一个就拒绝。每个结果都通过 `canonical.checked`。`tests/security/test_content_sandbox.py`：子进程的 `extract` 入口清洗 GBK 网页；超出界限是 `AST_LIMIT_EXCEEDED`；没有的入口（`page`）是 `PARSER_CRASHED`。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/extract.py`（新）、`backend/app/content/child.py`、`tests/unit/test_content_extract.py`（新）、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不改接口、表、列、命令、枚举值；`attrs` 里的新属性名由本 ADR 定下。
+
+## ADR-057｜T007 第四片：表格与公式成为块（单元格、排版用的表格、TeX 与 MathML）｜接受
+
+**背景。** ADR-056 第 13 条把表格与公式留给第四片，属性由第四片写定。docs/10 第 2 节：表格保留单元格与 span，合并单元格不能悄悄摊平；数学保留原始 TeX 或 MathML，不猜截图里的公式。docs/36 第 4 节与 ADR-054：`table`、`math` 是冻结块，冻结的是类型、文字与全部属性。参考实现的测试（`validation/test_reference.py`）把表格的单元格写在 `attrs.cells`。老网页常用表格排版整页，单元格里是整篇文章；数据表的单元格也常包着 `<p>`。
+
+**决定。**
+
+1. **隐式结束。** 单元格（`td`、`th`）直接在单元格里、行（`tr`）直接在行或单元格里，照 ADR-056 第 2 条移出来，一层一层直到不在里面为止。
+2. **排版用的表格。** 表格自己说是排版（`role` 为 `presentation` 或 `none`）、只有一个单元格、某个单元格里有表格或标题、或某个单元格的文字超过 1000 个字符，就是排版用的表格，照 ADR-056 按容器读（行与单元格都是容器）。其余的是数据表，成为一个 `table` 块。选正文时（ADR-056 第 5 条），数据表的单元格同列表一样不能是正文，往外取；排版表格的单元格可以是正文。
+3. **数据表的块。** 行是表格里（直接或在 `thead`、`tbody`、`tfoot` 里）的 `tr`，按文档顺序；不在 `tr` 里的连续单元格自成一行（浏览器如此）；没有单元格的行不算。`attrs.cells` 是行的列表，每行是单元格的列表，每个单元格是 `{text, header}`（`header` 表示是 `th`），`colspan`、`rowspan` 大于 1 时记下（只认 ASCII 数字，分别最多 1000 与 65534，同 HTML），有行内标记时记 `marks`（ADR-056 第 7 条）。`attrs.caption` 是表格的 `caption` 文字（空白折叠）。块的 `text` 是各单元格的文字，单元格之间一个制表符，行之间一个换行。单元格的文字照段落的规则取，另外：其中的块元素另起一行，`pre` 原样保留（加 `code` 标记），图片取它的 `alt`（比较表里的对勾常是图片）；标题里的图片也一样。表格里不在任何单元格中的内容（浏览器把它显示在表格之前）成为表格之前的块；没有一行的表格只留这些内容。
+4. **公式块。** `display="block"`（不分大小写）的 `<math>` 是 `math` 块：有 `application/x-tex` 注释（不分大小写）时 `text` 是这段 TeX（去掉首尾空白，中间原样），`attrs.notation` 为 `tex`；没有时 `text` 是公式显示出来的文字（不含各种注释，空白折叠），`notation` 为 `text`；两样都没有就不成块。`attrs.mathml` 是页面原有的 MathML 标记（序列化的 `<math>` 元素）。MathML 是数据，阅读器只按 MathML 白名单渲染（T008），不当作 HTML 插入。
+5. **行内公式。** 不是行间的 `<math>` 在段落里，文字同上（TeX 的空白也折叠），加一个行内标记 `{type: "math", start, end, notation}`，页面有 MathML 时另带 `mathml`。
+6. **页面的其他写法。** `<script type="math/tex">`（MathJax 2 预处理过的页面；`mode=display` 是行间公式）换成只带 TeX 的公式，没有 `mathml`；KaTeX 的行间公式（`.katex-display`）换成它里面的 `<math>` 并标上 `display="block"`（这一处 `mathml` 因此多了这个属性）；KaTeX 渲染出的 HTML 是 `aria-hidden` 的，照 ADR-056 第 3 条删掉。换上的公式的定位是被换掉的元素在页面里的位置。
+7. **界限。** 公式的 MathML 超过 200,000 字符，整页是 `AST_LIMIT_EXCEEDED`（同块的文字），不截断。
+
+**代价。** 排版表格的判断是启发式的：数据表里有超过 1000 字的单元格会按容器读（文字不丢，结构变成段落）；只有一个单元格的数据表同样。数据表单元格里的列表、段落只留下换行，代码只留文字与标记，图片只留 `alt`，不成为单独的块（它们在冻结的表格里）。KaTeX 以外的前端排版（MathJax 3 的 `mjx-container`）在服务端抓取的页面里通常还是原始的 TeX 文字，按文字保留，不猜。
+
+**验收。** `tests/unit/test_content_tables_math.py`：数据表的单元格、表头、`colspan`、`rowspan`、链接标记、说明与 `text`；隐式结束的单元格与行、不在行里的单元格、各分组里的行、空行；不在单元格里的内容在表格之前；span 只认 ASCII 数字且有上限；单元格文字的换行、列表、代码、图片的 `alt`、上标；`role`、一个单元格、嵌套的表格、标题、超长单元格（边界上两侧）都按容器读；数据表的单元格不是正文、排版表格的可以是；KaTeX 的行间公式（TeX 原样、MathML、定位）、只有 MathML 的公式（显示的文字、不含注释）、空公式不成块；行内公式的标记（TeX 折叠、MathML）；`math/tex` 脚本的行内与行间公式（只有 TeX、定位）；超长的 MathML 整页拒绝。每个结果都通过 `canonical.checked`。第三片的测试照样通过。变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/content/extract.py`、`tests/unit/test_content_tables_math.py`（新）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。补全 ADR-056 第 13 条；不改接口、表、列、命令、枚举值。
