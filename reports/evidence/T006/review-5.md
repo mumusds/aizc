@@ -22,3 +22,7 @@
   - “空文件不发最终的 body 消息”存活：测试客户端按 `Content-Length: 0` 就认为回复完整，看不出 body 有没有结束；真实的服务器会一直等，或在应用返回时断开连接。
 - 修复 `f3184ea`：新增 `test_the_reply_s_last_message_ends_its_body`，按服务器的方式逐条接住回复发出的 ASGI 消息（大小 0、1、一块、一块加一），要求第一条是 200 的 start，其余都是 body，只有最后一条 `more_body` 为假，拼起来是原件的字节。
 - `f3184ea`：日志 `s5-mutants-f3184ea.log`（SHA-256 `63f07d108432a0a41649323180033b7a7c7a6d2c544d7a701caeacd5d25c428e`）。未变异 112 个通过；20 个全部被杀，“文件名照写”在 `test_the_original_file_name_is_given_as_rfc_8187_has_it` 失败，“空文件不发最终的 body 消息”在新用例失败。
+
+## 门禁（审核之前）
+
+`346fa66`：`run_gates.py --established` 全部 PASS（G1 761 + 3，G2 834，G3 385，G4 187，G6 1956），工作区干净。结果 `reports/runtime/t006-slice5-gates-346fa66/20261209T022821-gates/gates.json`（SHA-256 `0a268fc0f5e3fac3ab2f6dc87d6f5205154d7af052a38987700dbcdf399f726d`）。
