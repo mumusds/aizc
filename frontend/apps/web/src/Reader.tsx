@@ -1,0 +1,194 @@
+import { useEffect, useState } from 'react';
+import { ApiFailure } from './api.ts';
+import { useText } from './I18nProvider.tsx';
+import type { MessageKey } from './i18n.ts';
+import { type Block, Blocks, Inline } from './Prose.tsx';
+import { navigate } from './router.ts';
+import { useApi } from './session.tsx';
+import { Button } from './ui/Button.tsx';
+import { markFor, TypeMark } from './ui/TypeMark.tsx';
+
+export const ITEM = /^\/item\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+interface Resource {
+  id: string;
+  type: string;
+  subtype: string | null;
+  title: string;
+  original_url: string | null;
+  processing_state: string;
+  summary: string | null;
+  current_version_id: string | null;
+  is_encrypted: boolean;
+}
+
+interface Content {
+  title: string;
+  blocks: Block[];
+}
+
+type View = 'clean' | 'original' | 'summary';
+const VIEWS: readonly [View, MessageKey][] = [
+  ['clean', 'reader.view.clean'],
+  ['original', 'reader.view.original'],
+  ['summary', 'reader.view.summary'],
+];
+const VIEWED = new Set(['article', 'document']); // the types with three views (the prototype's)
+
+type Loaded =
+  | { state: 'loading' }
+  | { state: 'missing' } // not found: none, another workspace's, or gone meanwhile
+  | { state: 'failed' }
+  | { state: 'ready'; resource: Resource; content: Content | null };
+
+/** The headings of the contents (levels 1–3), in document order, folded ones too, excluded ones not. */
+function headings(blocks: Block[], into: Block[] = []): Block[] {
+  for (const block of blocks) {
+    if (block.attrs.excluded === true) continue;
+    if (block.type === 'heading' && Number(block.attrs.level) <= 3 && block.text.trim() !== '') into.push(block);
+    headings(block.children, into);
+  }
+  return into;
+}
+
+/**
+ * The reader (w08-reader, T008, ADR-074): an item's title, its type and source, the model's summary when there is one,
+ * and its text in one of three views: the clean text (its current version, through Prose), the original (its address,
+ * opened elsewhere), the summary. The contents list its headings. docs/14 §5: the column is at most 720px, the text 17px
+ * with a line height of 1.85, the headings serif.
+ */
+export function Reader({ id }: { id: string }) {
+  const text = useText();
+  const call = useApi();
+  const [loaded, setLoaded] = useState<Loaded>({ state: 'loading' });
+  const [view, setView] = useState<View>('clean');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const stop = new AbortController();
+    setLoaded({ state: 'loading' });
+    (async () => {
+      try {
+        const resource = await call<Resource>('GET', `/resources/${id}`, undefined, { signal: stop.signal });
+        const content =
+          resource.current_version_id === null || resource.is_encrypted
+            ? null
+            : await call<Content>('GET', `/resources/${id}/content`, undefined, { signal: stop.signal });
+        if (!stop.signal.aborted) setLoaded({ state: 'ready', resource, content });
+      } catch (failure) {
+        if (stop.signal.aborted) return;
+        setLoaded({ state: failure instanceof ApiFailure && failure.status === 404 ? 'missing' : 'failed' });
+      }
+    })();
+    return () => stop.abort();
+  }, [call, id, attempt]);
+
+  const back = (
+    <a
+      href="/"
+      onClick={(event) => {
+        event.preventDefault();
+        if (window.history.length > 1) window.history.back();
+        else navigate('/');
+      }}
+    >
+      {text('reader.back')}
+    </a>
+  );
+  if (loaded.state === 'loading') return <main className="page" aria-busy="true" />;
+  if (loaded.state !== 'ready')
+    return (
+      <main className="page">
+        <nav className="reader__back">{back}</nav>
+        <p className="muted">{text(loaded.state === 'missing' ? 'reader.missing' : 'reader.failed')}</p>
+        {loaded.state === 'failed' && (
+          <Button small onClick={() => setAttempt((n) => n + 1)}>
+            {text('error.retry')}
+          </Button>
+        )}
+      </main>
+    );
+  const { resource, content } = loaded;
+  const toc = view === 'clean' && content ? headings(content.blocks) : [];
+  const mark = markFor(resource.type, resource.subtype);
+  return (
+    <main className="reader">
+      <nav className="toc" aria-label={text('reader.contents')}>
+        {back}
+        {toc.map((heading) => (
+          <a
+            key={heading.id}
+            href={`#h-${heading.id}`}
+            className={Number(heading.attrs.level) === 3 ? 'l3' : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+              document.getElementById(`h-${heading.id}`)?.scrollIntoView({
+                behavior: reduced ? 'auto' : 'smooth',
+                block: 'start',
+              });
+            }}
+          >
+            <Inline text={heading.text} marks={heading.attrs.marks} />
+          </a>
+        ))}
+      </nav>
+      <article>
+        <h1 className="article__title">{resource.title}</h1>
+        <div className="article__meta">
+          {mark && <TypeMark type={mark} small />}
+          {mark && <span>{text(`type.${mark}`)}</span>}
+          {resource.original_url !== null && (
+            <a className="src" href={resource.original_url} target="_blank" rel="noopener noreferrer">
+              {hostOf(resource.original_url)}
+            </a>
+          )}
+          {VIEWED.has(resource.type) && (
+            <div className="seg" role="group" aria-label={text('reader.views')}>
+              {VIEWS.map(([each, key]) => (
+                <button key={each} type="button" aria-pressed={view === each} onClick={() => setView(each)}>
+                  {text(key)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {resource.summary !== null && view !== 'summary' && resource.type !== 'note' && (
+          <div className="article__summary">
+            <b>{text('reader.ai_summary')}</b> {resource.summary}
+          </div>
+        )}
+        <div className="prose">
+          {view === 'summary' ? (
+            <p>{resource.summary ?? text('reader.summary.none')}</p>
+          ) : view === 'original' ? (
+            resource.original_url === null ? (
+              <p className="muted">{text('reader.original.none')}</p>
+            ) : (
+              <p>
+                <a href={resource.original_url} target="_blank" rel="noopener noreferrer">
+                  {text('reader.original.open')}
+                </a>
+              </p>
+            )
+          ) : content ? (
+            <Blocks blocks={content.blocks} />
+          ) : (
+            <p className="muted">
+              {text(
+                ['queued', 'processing'].includes(resource.processing_state) ? 'reader.processing' : 'reader.no_text',
+              )}
+            </p>
+          )}
+        </div>
+      </article>
+    </main>
+  );
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}

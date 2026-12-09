@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { App } from './App.tsx';
 import { keepOnlyFor } from './modelSaves.ts';
+import { ITEM, Reader } from './Reader.tsx';
 import { navigate, usePath } from './router.ts';
 import { SECTIONS, Settings } from './Settings.tsx';
 import { useSession } from './session.tsx';
@@ -9,7 +10,7 @@ import { Unreachable } from './Unreachable.tsx';
 
 /**
  * Signed out, every address shows the sign-in page at /login; signed in, /login moves on to the home page, /settings
- * and its sections (/settings/tokens) are the settings page, and anything else is home.
+ * and its sections (/settings/tokens) are the settings page, /item/<id> is the item's reader, and anything else is home.
  */
 export function Root() {
   const { session, check } = useSession();
@@ -31,5 +32,9 @@ export function Root() {
   // Each session is a page of its own: another session (another account, after a CSRF refusal in a tab signed in
   // again elsewhere) starts from nothing, with no dialog or form of the last one left open.
   const section = SECTIONS[path];
-  return section ? <Settings key={session.since} section={section} /> : <App key={session.since} />;
+  if (section) return <Settings key={session.since} section={section} />;
+  const item = ITEM.exec(path)?.[1];
+  // An item's page is its reader (T008): each item and each session a page of its own.
+  if (item) return <Reader key={`${session.since}:${item}`} id={item.toLowerCase()} />;
+  return <App key={session.since} />;
 }

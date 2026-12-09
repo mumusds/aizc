@@ -4,6 +4,7 @@ import '../../../../design/tokens.css';
 import './ui/ui.css';
 import './shell.css';
 import './pages.css';
+import './reader.css';
 import { pickLocale } from './i18n.ts';
 import { Providers } from './Providers.tsx';
 import { Root } from './Root.tsx';

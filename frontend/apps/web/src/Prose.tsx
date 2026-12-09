@@ -1,0 +1,271 @@
+// A content version's blocks as the reader shows them (T008, ADR-074; docs/10 §7): the AST only, through a fixed set of
+// components, never HTML of its own. Marks nest as their ranges do; one that crosses another's boundary is left out (its
+// text kept), as the Markdown export does (ADR-072).
+import { type ReactNode, useState } from 'react';
+import { useText } from './I18nProvider.tsx';
+import { Button } from './ui/Button.tsx';
+
+export interface Mark {
+  type: string;
+  start: number;
+  end: number;
+  href?: unknown;
+  notation?: unknown;
+}
+
+export interface Block {
+  id: string;
+  type: string;
+  text: string;
+  attrs: Record<string, unknown>;
+  children: Block[];
+}
+
+const SCHEMES = /^(https?:|mailto:)/i; // the links followed (the export's too); any other is its text alone
+export const ASSET = (artifact: string) => `/api/v1/assets/${encodeURIComponent(artifact)}`;
+
+const marksOf = (value: unknown, length: number): Mark[] =>
+  (Array.isArray(value) ? value : [])
+    .filter(
+      (mark): mark is Mark =>
+        typeof mark === 'object' &&
+        mark !== null &&
+        Number.isInteger(mark.start) &&
+        Number.isInteger(mark.end) &&
+        mark.start >= 0 &&
+        mark.start < mark.end &&
+        mark.end <= length,
+    )
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+
+/** Text with its line breaks kept. */
+function lines(text: string, key: string): ReactNode[] {
+  return text.split('\n').flatMap((line, n) => (n === 0 ? [line] : [<br key={`${key}-${n}`} />, line]));
+}
+
+/** text[lo, hi) with the marks within it, each nested in the one before it that holds it. */
+function marked(text: string, lo: number, hi: number, marks: Mark[], linked: boolean): ReactNode[] {
+  const out: ReactNode[] = [];
+  let pos = lo;
+  let rest = marks;
+  while (rest.length > 0) {
+    const [mark, ...others] = rest as [Mark, ...Mark[]];
+    const inside = others.filter((other) => other.start < mark.end && other.end <= mark.end);
+    rest = others.filter((other) => other.start >= mark.end);
+    out.push(...lines(text.slice(pos, mark.start), `t${pos}`));
+    out.push(span(mark, text, inside, linked));
+    pos = mark.end;
+  }
+  out.push(...lines(text.slice(pos, hi), `t${pos}`));
+  return out;
+}
+
+function span(mark: Mark, text: string, inner: Mark[], linked: boolean): ReactNode {
+  const key = `m${mark.start}-${mark.end}-${mark.type}`;
+  const raw = text.slice(mark.start, mark.end);
+  if (mark.type === 'code') return <code key={key}>{raw}</code>;
+  const href = mark.type === 'link' && !linked && typeof mark.href === 'string' && SCHEMES.test(mark.href);
+  const shown = marked(text, mark.start, mark.end, inner, linked || href);
+  if (href)
+    return (
+      <a key={key} href={mark.href as string} target="_blank" rel="noopener noreferrer">
+        {shown}
+      </a>
+    );
+  if (mark.type === 'del') return <del key={key}>{shown}</del>;
+  if (mark.type === 'sup') return <sup key={key}>{shown}</sup>;
+  if (mark.type === 'sub') return <sub key={key}>{shown}</sub>;
+  if (mark.type === 'math')
+    return (
+      <span key={key} className="math">
+        {shown}
+      </span>
+    );
+  return <span key={key}>{shown}</span>;
+}
+
+export function Inline({ text, marks }: { text: string; marks?: unknown }) {
+  return <>{marked(text, 0, text.length, marksOf(marks, text.length), false)}</>;
+}
+
+/** Each block, in order: a list's items, a heading's anchor (`h-` and its id) for the contents. */
+export function Blocks({ blocks }: { blocks: Block[] }) {
+  return (
+    <>
+      {blocks
+        .filter((block) => block.attrs.excluded !== true)
+        .map((block) => (
+          <One key={block.id} block={block} />
+        ))}
+    </>
+  );
+}
+
+function One({ block }: { block: Block }) {
+  const text = useText();
+  const shown = <Shown block={block} />;
+  if (block.attrs.folded !== true) return shown;
+  return (
+    <details className="folded">
+      <summary>{text('reader.folded')}</summary>
+      {shown}
+    </details>
+  );
+}
+
+function Shown({ block }: { block: Block }) {
+  const { type, attrs } = block;
+  const inline = <Inline text={block.text} marks={attrs.marks} />;
+  const children = block.children.length > 0 && <Blocks blocks={block.children} />;
+  switch (type) {
+    case 'heading': {
+      const level = Math.min(Math.max(Number(attrs.level) || 1, 1), 5) + 1; // the title is the page's h1
+      const Tag = `h${level}` as 'h2';
+      return <Tag id={`h-${block.id}`}>{inline}</Tag>;
+    }
+    case 'list': {
+      const items = block.children.filter((item) => item.attrs.excluded !== true);
+      const each = items.map((item) => (
+        <li key={item.id}>
+          {item.type === 'list_item' ? (
+            <>
+              <Inline text={item.text} marks={item.attrs.marks} />
+              <Blocks blocks={item.children} />
+            </>
+          ) : (
+            <One block={item} />
+          )}
+        </li>
+      ));
+      const start = Number.isInteger(attrs.start) ? (attrs.start as number) : undefined;
+      return attrs.ordered === true ? <ol start={start}>{each}</ol> : <ul>{each}</ul>;
+    }
+    case 'quote':
+      return (
+        <blockquote>
+          {block.text.trim() !== '' && <p>{inline}</p>}
+          {children}
+        </blockquote>
+      );
+    case 'code':
+      return <Code code={typeof attrs.raw_code === 'string' ? attrs.raw_code : block.text} language={attrs.language} />;
+    case 'math':
+      return attrs.notation === 'tex' ? (
+        <pre className="math math--block">{block.text}</pre>
+      ) : (
+        <p className="math math--block">{block.text}</p>
+      );
+    case 'table':
+      return <Table attrs={attrs} text={block.text} />;
+    case 'image':
+      return <Figure attrs={attrs} />;
+    case 'divider':
+      return <hr />;
+    case 'footnote':
+      return (
+        <div className="prose__footnote">
+          <p>{inline}</p>
+          {children}
+        </div>
+      );
+    default: // a paragraph, a list item out of its list
+      return (
+        <>
+          {block.text.trim() !== '' && <p>{inline}</p>}
+          {children}
+        </>
+      );
+  }
+}
+
+/** docs/36 §5: monospaced, indentation kept, scrolled across rather than wrapped, copied as written. */
+function Code({ code, language }: { code: string; language: unknown }) {
+  const text = useText();
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+    } catch {
+      setCopied(false); // not copied (no permission): the button stays as it was
+    }
+  };
+  return (
+    <div className="code">
+      <div className="code__head">
+        <span className="mono">
+          {typeof language === 'string' && language !== '' ? language : text('reader.code.unknown')}
+        </span>
+        <Button small variant="ghost" onClick={() => void copy()} onBlur={() => setCopied(false)}>
+          {text(copied ? 'reader.copied' : 'reader.copy')}
+        </Button>
+      </div>
+      <pre tabIndex={0}>
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+interface Cell {
+  text?: unknown;
+  header?: unknown;
+  colspan?: unknown;
+  rowspan?: unknown;
+  marks?: unknown;
+}
+
+/** docs/14 §5: a table too wide scrolls across in its own box, never the page. */
+function Table({ attrs, text }: { attrs: Record<string, unknown>; text: string }) {
+  const say = useText();
+  const rows = Array.isArray(attrs.cells) ? (attrs.cells as unknown[]) : [];
+  if (rows.length === 0 || !rows.every(Array.isArray)) return <p>{lines(text, 'table')}</p>;
+  const span = (value: unknown) => (Number.isInteger(value) && (value as number) > 1 ? (value as number) : undefined);
+  const caption = typeof attrs.caption === 'string' && attrs.caption !== '' ? attrs.caption : null;
+  return (
+    // A box that scrolls is reached by the keyboard too, named by the table's caption (docs/14 §5, §9).
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={caption ?? say('reader.table')}>
+      <table>
+        {caption !== null && <caption>{caption}</caption>}
+        <tbody>
+          {(rows as Cell[][]).map((row, r) => (
+            // rows and cells have no ids of their own: their places are the table's
+            <tr key={r}>
+              {row.map((cell, c) => {
+                const content = typeof cell.text === 'string' ? cell.text : '';
+                const Tag = cell.header === true ? 'th' : 'td';
+                return (
+                  <Tag key={c} colSpan={span(cell.colspan)} rowSpan={span(cell.rowspan)}>
+                    <Inline text={content} marks={cell.marks} />
+                  </Tag>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** An archived image from its original (getAsset); one not archived is a placeholder, never loaded from elsewhere. */
+function Figure({ attrs }: { attrs: Record<string, unknown> }) {
+  const text = useText();
+  if (attrs.image_state === 'excluded') return null;
+  const alt = typeof attrs.alt === 'string' ? attrs.alt : '';
+  const caption = typeof attrs.caption === 'string' && attrs.caption !== '' ? attrs.caption : null;
+  const archived = attrs.image_state === 'archived' && typeof attrs.artifact_id === 'string';
+  return (
+    <figure className="figure">
+      {archived ? (
+        <img src={ASSET(attrs.artifact_id as string)} alt={alt} loading="lazy" />
+      ) : (
+        <div className="figure__missing" role="img" aria-label={alt || text('reader.image_missing')}>
+          <span>{text('reader.image_missing')}</span>
+          {alt !== '' && <small>{alt}</small>}
+        </div>
+      )}
+      {caption && <figcaption>{caption}</figcaption>}
+    </figure>
+  );
+}
