@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type Annotation, type Color, type Painted, painted } from './annotations.ts';
+import { type Annotation, anchoredTexts, type Color, type Painted, painted } from './annotations.ts';
 import { ApiFailure } from './api.ts';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
@@ -8,7 +8,9 @@ import { useNotify } from './notices.tsx';
 import { followed, jobOf } from './probes.ts';
 import { type Block, Blocks, Highlights, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
+import { type Selected, selected } from './selected.ts';
 import { SessionEnded, useApi } from './session.tsx';
+import { Toolbar } from './Toolbar.tsx';
 import { Button } from './ui/Button.tsx';
 import { classes } from './ui/classes.ts';
 import { markFor, TypeMark } from './ui/TypeMark.tsx';
@@ -51,6 +53,9 @@ type Ready = { state: 'ready'; resource: Resource; content: Content | null; note
 
 /** A write refused because the note changed or went meanwhile (412, 404): what the page holds is old. */
 const stale = (failure: unknown) => failure instanceof ApiFailure && (failure.status === 412 || failure.status === 404);
+/** A new anchor that no longer fits (409: the version shown is not the current one; 422: the text is not there). */
+const misplaced = (failure: unknown) =>
+  failure instanceof ApiFailure && (failure.status === 409 || failure.status === 422);
 /** A note's change or removal is sent with the revision read (If-Match): one changed meanwhile is refused (412). */
 const ifMatch = (note: Annotation) => ({ 'If-Match': `"${note.revision}"` });
 
@@ -79,7 +84,8 @@ export function Reader({ id }: { id: string }) {
   const [images, setImages] = useState<'idle' | 'busy' | 'tried'>('idle');
   const notify = useNotify();
   const [editing, setEditing] = useState<string | null>(null); // the note whose dialog is open
-  const [saving, setSaving] = useState<'idle' | 'busy' | 'failed'>('idle');
+  const [saving, setSaving] = useState<'idle' | 'busy' | 'failed'>('idle'); // the open dialog's save
+  const [adding, setAdding] = useState<Selected | null>(null); // the selection a note is being written for
   const left = useRef<AbortController | null>(null); // aborted when the page goes: a retry under way stops there
   useEffect(() => {
     const over = new AbortController();
@@ -172,6 +178,36 @@ export function Reader({ id }: { id: string }) {
     return () => document.removeEventListener('keydown', press);
   }, [source]);
 
+  // ADR-079 point 4: a selection within one anchored block of the clean text, not all white space, brings the toolbar.
+  // It goes with the selection, or on Esc (which also stops placing a note again); while it has the focus (a keyboard
+  // user tabbed to it from the selection), it stays.
+  const [chosen, setChosen] = useState<Selected | null>(null);
+  const [placing, setPlacing] = useState<string | null>(null); // the note to place again (ADR-079 point 5)
+  const selectable = loaded.state === 'ready' && view === 'clean' ? loaded.content : null;
+  useEffect(() => {
+    if (selectable === null) return;
+    const texts = anchoredTexts(selectable.blocks);
+    const follow = () => {
+      const now = selected(document.getSelection(), texts);
+      if (now === null && document.activeElement?.closest('[role="toolbar"]')) return;
+      setChosen(now);
+    };
+    document.addEventListener('selectionchange', follow);
+    return () => {
+      document.removeEventListener('selectionchange', follow);
+      setChosen(null);
+    };
+  }, [selectable]);
+  useEffect(() => {
+    const press = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || document.querySelector('[aria-modal="true"]')) return;
+      setChosen(null);
+      setPlacing(null);
+    };
+    document.addEventListener('keydown', press);
+    return () => document.removeEventListener('keydown', press);
+  }, []);
+
   const back = (
     <a
       href="/"
@@ -198,6 +234,7 @@ export function Reader({ id }: { id: string }) {
       </main>
     );
   const { resource, content, notes } = loaded;
+  const version = resource.current_version_id ?? '';
   // ADR-075: the images not fetched are fetched again (refreshResource, ADR-071), the job followed to its end (or a
   // 409: one under way already, or none left), then the item read again (its text, a new version, and the notes moved to
   // it). Those still missing can be retried again.
@@ -250,6 +287,74 @@ export function Reader({ id }: { id: string }) {
     notify('reader.annotation.changed', 'warn');
     void readNotes();
   };
+  // The item read again (its current version, text and notes): a new anchor did not fit what the page showed.
+  const reread = async () => {
+    const over = left.current;
+    if (!over) return;
+    try {
+      const fresh = await item(over.signal);
+      if (!over.signal.aborted) setLoaded(fresh);
+    } catch {
+      // the page shows what it had
+    }
+  };
+  // What a selection was used for is done: the toolbar goes with it.
+  const done = () => {
+    setChosen(null);
+    document.getSelection()?.removeAllRanges();
+  };
+  // ADR-079 point 4: a new highlight on the selection, in the version shown. True once made, false when refused, null
+  // when the page or the session went meanwhile.
+  const create = async (selection: Selected, color: Color, written: string) => {
+    const over = left.current;
+    if (!over) return null;
+    try {
+      const made = await call<Annotation>(
+        'POST',
+        `/resources/${id}/annotations`,
+        { version_id: version, ...selection, note: written, color },
+        { signal: over.signal, status: 201 },
+      );
+      setNotes((list) => [...list, made]);
+      done();
+      return true;
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return null;
+      if (misplaced(failure)) void reread();
+      return false;
+    }
+  };
+  const highlight = async (selection: Selected, color: Color) => {
+    if ((await create(selection, color, '')) === false) notify('reader.annotation.failed', 'danger');
+  };
+  const addNote = async (selection: Selected, written: string, color: Color) => {
+    setSaving('busy');
+    const made = await create(selection, color, written);
+    if (made === null) return;
+    setSaving(made ? 'idle' : 'failed');
+    if (made) setAdding(null);
+  };
+  // ADR-079 point 5: the note waiting is placed on the selection, its note and colour as they were.
+  const place = async (selection: Selected) => {
+    const note = notes.find((each) => each.id === placing);
+    const over = left.current;
+    if (!note || !over) return;
+    try {
+      const anchor = { ...selection, version_id: version, note: note.anchor.note, color: note.anchor.color };
+      const options = { headers: ifMatch(note), signal: over.signal };
+      const saved = await call<Annotation>('PATCH', `/annotations/${note.id}`, anchor, options);
+      setNotes((list) => list.map((each) => (each.id === saved.id ? saved : each)));
+      setPlacing(null);
+      done();
+    } catch (failure) {
+      if (failure instanceof SessionEnded || over.signal.aborted) return;
+      if (stale(failure)) changedMeanwhile();
+      else {
+        if (misplaced(failure)) void reread();
+        notify('reader.annotation.failed', 'danger');
+      }
+    }
+  };
   const save = async (note: Annotation, written: string, color: Color) => {
     const over = left.current;
     if (!over) return;
@@ -283,7 +388,6 @@ export function Reader({ id }: { id: string }) {
       else notify('reader.annotation.failed', 'danger');
     }
   };
-  const version = resource.current_version_id ?? '';
   // ADR-079 point 2: the notes on the version shown, painted where their quotes are (the clean text only: the side
   // column's quotes go to them).
   const paint = view === 'clean' && content ? painted(content.blocks, notes, version) : new Map<string, Painted[]>();
@@ -294,6 +398,21 @@ export function Reader({ id }: { id: string }) {
       block: 'center',
     });
   const open = notes.find((each) => each.id === editing);
+  // The toolbar under the block the selection is in, while no dialog is open.
+  const toolbar =
+    chosen === null || open !== undefined || adding !== null
+      ? null
+      : {
+          block: chosen.block_id,
+          shown: (
+            <Toolbar
+              placing={placing !== null}
+              onColor={(color) => void highlight(chosen, color)}
+              onNote={() => setAdding(chosen)}
+              onPlace={() => void place(chosen)}
+            />
+          ),
+        };
   const toc = view === 'clean' && content ? headings(content.blocks) : [];
   const mark = markFor(resource.type, resource.subtype);
   return (
@@ -360,7 +479,7 @@ export function Reader({ id }: { id: string }) {
             <Retry.Provider
               value={{ busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }}
             >
-              <Highlights.Provider value={{ byBlock: paint, open: setEditing }}>
+              <Highlights.Provider value={{ byBlock: paint, open: setEditing, under: toolbar }}>
                 <Blocks blocks={content.blocks} />
               </Highlights.Provider>
             </Retry.Provider>
@@ -382,6 +501,8 @@ export function Reader({ id }: { id: string }) {
             onGo={go}
             onEdit={setEditing}
             onDelete={(note) => void remove(note)}
+            placing={placing}
+            onPlace={(note) => setPlacing((now) => (now === note ? null : note))}
           />
         </aside>
       )}
@@ -398,6 +519,22 @@ export function Reader({ id }: { id: string }) {
           onSave={(written, color) => void save(open, written, color)}
           onClose={() => {
             setEditing(null);
+            setSaving('idle');
+          }}
+        />
+      )}
+      {adding && (
+        <NoteDialog
+          title={text('reader.annotation.add_title')}
+          quote={adding.quote}
+          note=""
+          color="yellow"
+          required
+          busy={saving === 'busy'}
+          failed={saving === 'failed'}
+          onSave={(written, color) => void addNote(adding, written, color)}
+          onClose={() => {
+            setAdding(null);
             setSaving('idle');
           }}
         />

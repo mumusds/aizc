@@ -45,6 +45,7 @@ export const CONTENT = {
   language: 'zh',
   source: { kind: 'manual', url: null, captured_at: '2026-12-09T00:00:00Z' },
   blocks: [
+    block('b_h', 'heading', '第一节', { level: 1 }),
     block('b_p', 'paragraph', '先用 HNSW 建索引，再查询。', {
       marks: [
         { type: 'del', start: 8, end: 11 },
@@ -54,6 +55,8 @@ export const CONTENT = {
     block('b_l', 'list', '', {}, [block('b_i', 'list_item', '列表里的 HNSW')]),
     block('b_c', 'code', 'x', { raw_code: 'index = hnsw.build()', language: 'python' }),
     block('b_m', 'math', 'a^2+b^2', { notation: 'tex' }),
+    block('b_t', 'table', '', { cells: [[{ text: '表格里的 HNSW' }]] }),
+    block('b_f', 'footnote', '脚注里的话'),
   ],
 };
 /** A note on the current version's paragraph, unless `more` says otherwise. */
@@ -83,10 +86,10 @@ export async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => new Promise((done) => setTimeout(done, 0)));
 }
 
-/** The answer to a write to /annotations/<id>. */
-export type Answer = (method: string, body: string | undefined, headers: Headers) => Response;
+/** The answer to a write of a note: a new one (POST /resources/<id>/annotations) or a change (/annotations/<id>). */
+export type Answer = (method: string, body: string | undefined, headers: Headers, at: string) => Response;
 
-/** The reader of the item with these notes; a note's change and removal answered by `write` (none: 500). */
+/** The reader of the item with these notes; the writes of notes answered by `write` (none: 500). */
 export async function reader(notes: unknown[], write?: Answer, resource: object = RESOURCE) {
   const asked: string[] = [];
   let listed = notes;
@@ -98,11 +101,11 @@ export async function reader(notes: unknown[], write?: Answer, resource: object 
     if (at === '/settings/preferences') return json(200, {});
     if (at === `/resources/${ID}`) return json(200, resource);
     if (at === `/resources/${ID}/content`) return json(200, CONTENT);
-    if (at === `/resources/${ID}/annotations`) return json(200, { items: listed });
-    if (at.startsWith('/annotations/')) {
+    if (method !== 'GET' && (at === `/resources/${ID}/annotations` || at.startsWith('/annotations/'))) {
       const body = typeof init?.body === 'string' ? init.body : undefined;
-      return write?.(method, body, new Headers(init?.headers)) ?? failure(500, 'internal');
+      return write?.(method, body, new Headers(init?.headers), at) ?? failure(500, 'internal');
     }
+    if (at === `/resources/${ID}/annotations`) return json(200, { items: listed });
     throw new Error(`unexpected ${url}`);
   }) as typeof fetch;
   dom.window.history.replaceState(null, '', `/item/${ID}`);

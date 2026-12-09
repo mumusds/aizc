@@ -39,12 +39,14 @@ export interface ImagesRetry {
 export const Retry = createContext<ImagesRetry | null>(null);
 
 /**
- * The highlights the reader paints (T027, ADR-079 point 2): by block id, the stretches of its text, and what a click on
- * one opens. Elsewhere (search snippets, the answer's citations) there are none.
+ * The highlights the reader paints (T027, ADR-079 points 2, 4): by block id, the stretches of its text, what a click on
+ * one opens, and what is shown under a block (the toolbar of a selection in it). Elsewhere (search snippets, the
+ * answer's citations) there are none.
  */
 export interface Highlighting {
   byBlock: ReadonlyMap<string, readonly Painted[]>;
   open: (id: string) => void;
+  under?: { block: string; shown: ReactNode } | null;
 }
 export const Highlights = createContext<Highlighting | null>(null);
 type Paint = { list: readonly Painted[]; open: (id: string) => void } | null;
@@ -86,7 +88,9 @@ function leaves(text: string, from: number, to: number, paint: Paint): ReactNode
         key={`h${start}`}
         className={`hl hl--${over.color}${over.noted ? ' hl--noted' : ''}`}
         data-annotation={over.id}
-        onClick={() => paint.open(over.id)}
+        onClick={() => {
+          if (document.getSelection()?.isCollapsed !== false) paint.open(over.id); // a drag over it selects, no more
+        }}
       >
         {shown}
       </mark>
@@ -169,7 +173,25 @@ function One({ block }: { block: Block }) {
   );
 }
 
+/** What is shown under a block (the toolbar of a selection in it), if anything. */
+const underOf = (highlights: Highlighting | null, id: string) =>
+  highlights?.under?.block === id ? <div className="under">{highlights.under.shown}</div> : null;
+
 function Shown({ block }: { block: Block }) {
+  const under = underOf(useContext(Highlights), block.id);
+  return (
+    <>
+      <Drawn block={block} />
+      {under}
+    </>
+  );
+}
+
+/**
+ * A block as the reader draws it. The element that holds an anchored block's text, and nothing else, is marked with
+ * its id (data-block): where a selection is (selected.ts).
+ */
+function Drawn({ block }: { block: Block }) {
   const { type, attrs } = block;
   const highlights = useContext(Highlights);
   const paint = paintOf(highlights, block.id);
@@ -179,7 +201,11 @@ function Shown({ block }: { block: Block }) {
     case 'heading': {
       const level = Math.min(Math.max(Number(attrs.level) || 1, 1), 5) + 1; // the title is the page's h1
       const Tag = `h${level}` as 'h2';
-      return <Tag id={`h-${block.id}`}>{inline}</Tag>;
+      return (
+        <Tag id={`h-${block.id}`} data-block={block.id}>
+          {inline}
+        </Tag>
+      );
     }
     case 'list': {
       const items = block.children.filter((item) => item.attrs.excluded !== true);
@@ -187,7 +213,10 @@ function Shown({ block }: { block: Block }) {
         <li key={item.id}>
           {item.type === 'list_item' ? (
             <>
-              <Inline text={item.text} marks={item.attrs.marks} paint={paintOf(highlights, item.id)} />
+              <span data-block={item.id}>
+                <Inline text={item.text} marks={item.attrs.marks} paint={paintOf(highlights, item.id)} />
+              </span>
+              {underOf(highlights, item.id)}
               <Blocks blocks={item.children} />
             </>
           ) : (
@@ -211,14 +240,19 @@ function Shown({ block }: { block: Block }) {
           code={typeof attrs.raw_code === 'string' ? attrs.raw_code : block.text}
           language={attrs.language}
           paint={paint}
+          id={block.id}
         />
       );
     case 'math': {
       const shown = leaves(block.text, 0, block.text.length, paint);
       return attrs.notation === 'tex' ? (
-        <pre className="math math--block">{shown}</pre>
+        <pre className="math math--block" data-block={block.id}>
+          {shown}
+        </pre>
       ) : (
-        <p className="math math--block">{shown}</p>
+        <p className="math math--block" data-block={block.id}>
+          {shown}
+        </p>
       );
     }
     case 'table':
@@ -230,14 +264,14 @@ function Shown({ block }: { block: Block }) {
     case 'footnote':
       return (
         <div className="prose__footnote">
-          <p>{inline}</p>
+          <p data-block={block.id}>{inline}</p>
           {children}
         </div>
       );
     default: // a paragraph, a list item out of its list
       return (
         <>
-          {block.text.trim() !== '' && <p>{inline}</p>}
+          {block.text.trim() !== '' && <p data-block={block.id}>{inline}</p>}
           {children}
         </>
       );
@@ -245,7 +279,7 @@ function Shown({ block }: { block: Block }) {
 }
 
 /** docs/36 §5: monospaced, indentation kept, scrolled across rather than wrapped, copied as written. */
-function Code({ code, language, paint }: { code: string; language: unknown; paint: Paint }) {
+function Code({ code, language, paint, id }: { code: string; language: unknown; paint: Paint; id: string }) {
   const text = useText();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -267,7 +301,7 @@ function Code({ code, language, paint }: { code: string; language: unknown; pain
         </Button>
       </div>
       <pre tabIndex={0}>
-        <code>{paint === null ? code : leaves(code, 0, code.length, paint)}</code>
+        <code data-block={id}>{paint === null ? code : leaves(code, 0, code.length, paint)}</code>
       </pre>
     </div>
   );

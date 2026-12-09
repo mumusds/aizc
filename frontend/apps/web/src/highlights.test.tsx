@@ -48,7 +48,7 @@ test('the notes on the current version are painted where their quotes are, in th
   assert.equal(del?.querySelector('mark')?.textContent, '建索');
   assert.equal(container.querySelector('.prose p > mark')?.textContent, 'HNSW ');
   assert.equal(container.querySelector('.prose p code mark')?.textContent, '查');
-  assert.equal(container.querySelector('.prose p')?.textContent, CONTENT.blocks[0]?.text); // the text unchanged
+  assert.equal(container.querySelector('.prose p')?.textContent, CONTENT.blocks[1]?.text); // the text unchanged
   assert.equal(container.querySelector('.code code')?.textContent, 'index = hnsw.build()');
 });
 

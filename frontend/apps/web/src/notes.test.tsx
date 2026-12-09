@@ -30,12 +30,14 @@ afterEach(async () => {
 
 /** Each row of the side column's notes: its quote, its note (null: none shown), and its two buttons' names. */
 const rows = (container: HTMLElement) =>
-  [...container.querySelectorAll('.aside .mini')].map((row) => [
-    row.querySelector('.mini__quote')?.textContent,
-    row.querySelector('small')?.textContent ?? null,
-    row.querySelector('.btn')?.textContent,
-    row.querySelector('.tag__x')?.getAttribute('aria-label'),
-  ]);
+  [...container.querySelectorAll('.aside .mini')]
+    .filter((row) => row.closest('.aside__waiting') === null) // those waiting to be placed again: toolbar.test.tsx
+    .map((row) => [
+      row.querySelector('.mini__quote')?.textContent,
+      row.querySelector('small')?.textContent ?? null,
+      row.querySelector('.btn')?.textContent,
+      row.querySelector('.tag__x')?.getAttribute('aria-label'),
+    ]);
 const row = (quote: string, text: string | null = null) => [
   quote,
   text,
@@ -68,8 +70,8 @@ test('the side column lists the notes on the current version in the order made, 
     note('n7', 'HNSW', { version_id: OLD }, { anchor_state: 'needs_action' }), // waits for its user: listed elsewhere
   ]);
   assert.deepEqual(rows(container), [row('HNSW', '图索引'), row('没有的话')]);
-  none(container.querySelector('.aside .aside__hint'), 'no hint while there are notes');
-  const dots = [...container.querySelectorAll('.aside .mini .swatch-dot')].map((dot) => dot.className);
+  none(container.querySelector('.aside > section > .aside__hint'), 'no hint while there are notes');
+  const dots = [...container.querySelectorAll('.aside > section > .mini .swatch-dot')].map((dot) => dot.className);
   assert.deepEqual(dots, ['swatch-dot hl hl--green', 'swatch-dot hl hl--yellow']);
   const [first, second] = [...container.querySelectorAll<HTMLButtonElement>('.aside .mini__quote')];
   assert.ok(second?.disabled, 'a note not found in the text has nowhere to go');
