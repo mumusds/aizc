@@ -187,7 +187,7 @@ def test_a_stored_page_is_cleaned_in_the_child() -> None:
     body = "<html><head><title> 标题\n一 </title></head><body><p>正文</p></body></html>".encode("gbk")
     found = sandbox.run("extract", stored(body, charset="gbk"))
     assert (found["url"], found["title"], found["encoding"]) == ("https://e.org/a", "标题 一", "gb18030")
-    assert found["captured_at"] == "2026-12-08T00:00:00Z"  # the record's WARC-Date (ADR-058 point 4)
+    assert found["captured_at"] == "2026-12-08T00:00:00Z"  # the record's WARC-Date (ADR-058 point 5)
     assert [(block["type"], block["text"]) for block in found["blocks"]] == [("paragraph", "正文")]
 
 
