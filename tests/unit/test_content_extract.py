@@ -281,6 +281,7 @@ def test_blocks_follow_the_page_s_structure(html: str, expected: list[Any]) -> N
          {"ordered": False}),
         ("<ol start=-2><li>a</ol>", [("list", "", [("list_item", "a")])], {"ordered": True, "start": -2}),
         ("<ul start=2><li>a</ul>", [("list", "", [("list_item", "a")])], {"ordered": False}),
+        ("<ol start='٣'><li>a</ol>", [("list", "", [("list_item", "a")])], {"ordered": True}),  # no ASCII digit
     ],
 )  # fmt: skip
 def test_lists_keep_their_items_and_what_pages_put_between_them(

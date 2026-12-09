@@ -368,7 +368,7 @@ class _Cleaner:
             return []
         attrs: dict[str, Any] = {"ordered": tag.name == "ol"}
         start = str(tag.get("start", "")).strip()
-        if tag.name == "ol" and re.fullmatch(r"-?\d{1,9}", start):
+        if tag.name == "ol" and re.fullmatch(r"-?[0-9]{1,9}", start):
             attrs["start"] = int(start)
         return [self.block("list", tag, "", attrs, items)]
 
