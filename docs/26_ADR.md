@@ -2068,3 +2068,22 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/structuring.py`（新）、`backend/app/extracting.py`、`backend/app/cli.py`、`backend/app/prompts/structure.md` 与 `backend/app/contracts/structure_ops.schema.json`（指向仓库里的文件的链接）、`tests/security/test_structure_job.py`（新）、`tests/unit/test_cli.py`、`tests/e2e/backend.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-063｜T007 第十片：抽取失败的文章经 `refreshResource` 重新抽取｜接受
+
+**背景。**
+- T007 的验收：“解析失败时用户的原始输入仍在，可以重试。”ADR-058：抽取失败到底时资源为 `failed`，链接与原件都留着，项照样 `succeeded`；第 6 条只给了管理员的重试（`admin_job_action`）。`retryJob` 只重试失败的存入任务（ADR-040）。
+- ADR-052：`refreshResource` 的 `content` 目标是“更新外部信息”：重新抓取受阻的文章；第 2 条把“已有原件”列为 409。docs/07 第 2 节：`refreshResource` 按目标更新元数据或派生内容。正文版本是原件的派生内容（docs/10 的四层不变）。
+
+**决定。**
+
+1. **`content` 目标也重新抽取。** 资源是文章、已有原件、还没有正文版本、不在回收站（`library_state` 不是 `deleted`，`deleted_at` 为空），它最新的抽取任务（载荷的 `resource_id` 是它，按建立时刻取最后一个）是 `failed`，并且还没有做满 12 次（ADR-040 的总数）：这个抽取任务改回 `queued`，界与 ADR-052 第 3 条相同（已做的次数不清零，`max_attempts` 改为已做的次数加 3 与 12 中较小的一个，错误码与租约清掉，只锁任务这一行，锁住以后先确认会话仍然有效），回 202，`JobReceipt` 指向这个抽取任务。
+2. 没有原件的文章照 ADR-052 重新抓取，两条互不重叠（有没有原件）。有原件时，不满足第 1 条的任何一条（有了版本、在回收站、没有抽取任务、任务行已清理、任务在排队、等候、运行、成功或已取消、次数用完）都回 409 `invalid_state`，什么也不改。ADR-052 第 2 条的“已有原件回 409”因此只对没有失败的抽取任务的资源成立。
+3. **之后。** 抽取任务照 ADR-058 运行：读出版本时资源 `ready`、标题照 ADR-059、排结构任务（ADR-062）；正文太少照 ADR-060 存成链接；又失败到底，资源仍是 `failed`。重新抽取期间资源仍是 `failed`（项早已结束，回执不受影响），直到任务结束。
+4. 不改接口、表、列、命令、枚举值。
+
+**代价。** 重新抽取期间资源的状态不变，等以后的资源页按任务的状态显示“处理中”。任务行按保留期清理以后，不能再经这个接口重新抽取（同 ADR-052）。
+
+**验收。** `tests/security/test_refresh_api.py`：抽取失败到底（解析子进程三次超时）的文章，`refreshResource` 回 202、指向抽取任务，任务 `queued`、错误码清空、`max_attempts` 按界，资源在任务结束以前仍是 `failed`；任务处理以后资源 `ready`、有了版本；做满 12 次以后 409；不是文章、有了版本、在回收站、抽取任务在排队、等候、运行、成功或已取消、没有抽取任务、更晚的抽取任务成功了，都回 409，任务与资源不变；有原件时即使抓取任务失败了，重做的也是抽取。变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/api/resources.py`、`tests/security/test_refresh_api.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
