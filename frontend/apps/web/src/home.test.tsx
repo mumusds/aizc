@@ -762,6 +762,11 @@ test('a result chosen with the arrows is opened by Enter; each row links to its 
     links.map((link) => [link.getAttribute('href'), link.tabIndex]),
     [1, 2].map((n) => [`/item/${HIT.resource_id.slice(0, -1)}${n}`, -1]),
   );
+  // None chosen: Enter searches again, as it did, and the page stays.
+  const first = asked();
+  await page.press('Enter');
+  assert.equal(dom.window.location.pathname, '/');
+  assert.equal(asked(), first + 1, 'searched again');
   const searches = asked();
   await page.press('ArrowDown');
   await page.press('ArrowDown');
