@@ -2189,3 +2189,45 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/markdowning.py`（新）、`backend/app/pipeline.py`、`backend/app/cli.py`、`tests/e2e/backend.py`、`tests/security/test_markdown_job.py`（新）、`tests/security/test_generated_content_api.py`、`tests/unit/test_cli.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-067｜T007 第十四片：迁移 0002，给 M1 建好的库补上 `ai` 与生成文章的任务｜接受
+
+**背景。**
+- T007 的验收：M1 里按 ADR-039 存下、还没有正文版本的生成文章，从存入记录的原件补建首个正文版本，重跑不多建版本。
+- ADR-066 只给新的存入排 `markdown` 任务；M1 存下的生成文章没有这个任务，一直是 `partial`。ADR-066 第 5 条说由下一片在 worker 启动时补排。
+- ADR-065 直接改了 `database/001_initial.sql`。迁移 0001 原样执行这个脚本，但在 ADR-065 以前由 0001 建好的库不会再执行它，所以那样的库里 `author_kind` 仍没有 `ai`；ADR-065 第 2 条只给了手动的一句。
+- docs/06 第 7 节：迁移按 expand → backfill → validate → contract；docs/21：升级时执行一次性的 `migrate` 任务（迁移角色）。
+
+**决定。**
+
+1. **迁移 0002**（`backend/app/migrations/versions/v0002_generated_versions.py`）。由迁移角色（表的所有者）执行（`techvault migrate`；同一次执行的迁移在一个事务里）。它做两件事，重跑什么也不多做：
+   - **作者。** 删掉 `content_versions_author_kind_check`，再按 ADR-065 建回。在 ADR-065 以后由 0001 建的库上，这是同一个约束。ADR-065 第 2 条的手动一句因此不再需要：执行 `techvault migrate` 即可。
+   - **补排任务。** 逐个工作区（行级安全对所有者也是强制的，`app.workspace_id` 逐个设置，最后清空）给每篇这样的生成文章排 `markdown` 任务：
+     - 资源是 `article`、`ai_generated`，没有正文版本，`processing_state` 为 `partial`（回收站里的也算，任务照 ADR-066 处理它）；
+     - 它的存入的原始载荷里有字符串的 `generated_content.markdown`。
+     载荷与去重键照 ADR-066（`markdown:<资源>:<Markdown 的 SHA-256>:1`，不挂在存入或项上）；同一个键的任务已经在的不动（`ON CONFLICT DO NOTHING`）。之后 worker 照 ADR-066 运行这些任务。
+2. **放在迁移里，不在 worker 启动时。** 改 ADR-066 第 5 条：
+   - 补排是一次性的回填，docs/06 第 7 节的迁移步骤里有它（backfill）；放在 worker 启动时，每次启动都要逐个工作区再扫一遍，第一次以后扫到的都是空的。
+   - 改约束要表的所有者（迁移角色）；运行中的 worker 拿不到迁移角色的凭据（docs/21）。两件事放进同一个迁移，升级时执行一次 `migrate` 就都做完。
+3. **冻结的写法。** 迁移里的任务类型与去重键照 ADR-066 写出，不从 `app.markdowning` 读：迁移保持写成时的样子。测试核对两者一致。
+4. `schema_metadata` 仍是 `0001`（表结构与合同的 `001_initial.sql` 相同）；Alembic 的版本到 `0002`。不改接口、表、列、命令、枚举值。
+
+**代价。**
+- 补排的任务在迁移的事务里写进 `jobs`，大库上这一步与生成文章的数量成正比（每篇一行，M1 的试用库很小）。
+- 迁移不可回退（同 0001）：要回退就从迁移以前的备份恢复。
+
+**验收。** `tests/security/test_migration_0002.py`：
+- M1 那样的生成文章（建好、`partial`、没有任务）排上一个任务，载荷与去重键与 ADR-066 的相同；两个工作区里的都排上，报的个数与所有工作区里新增的任务数相同；
+- 就绪的、失败的、不是 `ai_generated` 的、不是文章的、已有版本的、存入里没有 Markdown 的，都不排；
+- 回收站里的照样排；已经有任务的不动；
+- 重跑在任何工作区都不再排；
+- 任务运行以后文章 `ready`，版本作者为 `ai`；
+- 排完以后同一个事务里不再停在哪个工作区（`app.workspace_id` 为空）；
+- 照 M1 改回约束的库写不进 `ai`，执行第一步以后写得进（整个在回滚的事务里）；
+- 照 `techvault migrate` 的做法（Alembic、一个事务、迁移角色）把测试库退回 `0001` 与 M1 的约束再升级：约束与 0001 现在建的相同，文章排上任务，版本到 `0002`；之后不论成败，测试库复原。
+
+`tests/integration/test_runtime_role.py`：迁移到 `0002`，再跑不变。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/migrations/versions/v0002_generated_versions.py`（新）、`tests/security/test_migration_0002.py`（新）、`tests/integration/test_runtime_role.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
