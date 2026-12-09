@@ -103,6 +103,11 @@ def test_each_markdown_structure_becomes_the_block_its_html_would() -> None:
     ]  # fmt: skip
 
 
+def test_text_is_kept_as_written_no_typography_no_bare_address_linked() -> None:
+    written = '"引号" -- (c) ... https://e.org/x'
+    assert every(written) == [("paragraph", written, {})]
+
+
 @pytest.mark.parametrize(
     ("markdown", "raw", "language"),
     [
