@@ -30,10 +30,11 @@ def failure(command: list[str], data: bytes = b"", wall_s: float = 30.0) -> str:
 
 
 def gone(pid: int) -> bool:
-    """Whether `pid` has ended (or is a zombie no one has reaped yet, which runs nothing)."""
+    """Whether `pid` has ended (or is a zombie no one has reaped yet, which runs nothing). A process reaped while its
+    stat is read answers ESRCH (ProcessLookupError), one reaped before it no such file."""
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
     return state == "Z"
 
