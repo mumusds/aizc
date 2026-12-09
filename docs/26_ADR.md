@@ -2995,3 +2995,99 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `contracts/openapi.yaml`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`（本条）；实现在后续提交。
+
+## ADR-079｜T027 的页面：高亮、批注与版本，侧栏与文案键｜接受
+
+**背景。**
+- ADR-078 第 4 条定了页面要做的事：画高亮、选中文字后的工具条、改与删、需要定位的列表、版本列表、看旧版本、恢复。接口由 T027 第 1、2 片提供。
+- 原型 `w08-reader`（`design/web/app.js` 的 `W.views.item`，`design/app.css` 的 `.reader`、`.aside`、`.mini`、`.prose mark`）：
+  - 阅读页三栏：目录、文章、280 像素的侧栏；1100 像素以下只有一栏，侧栏排到文章下面。
+  - 侧栏的“批注”一节列出批注（原文与批注文字，“×”删除，`aria-label` 是“删除批注”）；没有批注时说“选中正文里的一句话，再点“加批注”。”；“加批注”按钮取当前选中的文字，弹出对话框写批注，批注不能是空的（“写点什么”）。
+  - 正文里有批注的原文画成 `<mark>`：琥珀色（`--hue-amber`）34% 的底，字色不变。
+- 原型的侧栏还有隐私、相关的旧收藏、归档与删除，分别属于别的任务（T034、T030 等），T027 只做“批注”与“版本”两节。
+- 界面文案只来自 `contracts/i18n`（D19），颜色、间距只用令牌（D24）。
+
+**决定。**
+
+1. **侧栏。** 阅读页照原型改为三栏，`.reader` 加第三列 280 像素的侧栏（`aside`），1100 像素以下一栏、侧栏在文章之后。资源有正文（有当前版本、不是保险箱条目）时才有侧栏，侧栏里依次是“批注”“版本”两节。
+2. **画高亮。**
+   - 清洁正文视图里，锚在正在看的那个版本上的批注（当前版本：`exact` 与 `relocated`；旧版本见第 5 条）画成 `<mark>`。
+   - 位置：在块的文字里找“前文 + 原文 + 后文”，找到就取其中的原文；找不到退到原文第一次出现的地方；都找不到就不画（侧栏里照样列出）。
+   - 颜色照 `color`：黄 `--hue-amber`、绿 `--hue-green`、蓝 `--hue-blue`、粉 `--hue-rose`，都与原型一样取 34% 的底；`none` 不上底色，有批注文字时画一条虚线下划线。
+   - 一段高亮跨过粗体、链接这些标记时，分成几段画，每段都是同一条批注的。点一段高亮打开这条批注的修改框。
+3. **侧栏的“批注”。**
+   - 先列锚在当前版本上的，按新建的先后：颜色块、原文（点它滚动到正文里的高亮）、批注文字、“修改”、“删除批注”（×）。
+   - 再列需要定位的（`needs_action`），小标题“需要重新定位”，下面一句说明；每条有“重新定位”“看它原来的版本”“删除批注”。
+   - 修改框：原文、批注文字、颜色（五个选项），“取消”“保存”。保存发 `updateAnnotation`，锚点照旧，带读到的 revision。
+   - 删除直接删，与原型一样不再确认。
+   - 412：别处刚改过，重新读一遍批注，提示“批注刚在别处改过，已重新读取。”，什么都不覆盖。别的失败提示“没能保存批注，请再试一次。”，修改框不关。
+4. **选中文字后的工具条。**
+   - 只在清洁正文视图的当前版本里：选中的文字在同一个能高亮的块里（ADR-078 第 2 条），且不全是空白，就在选区旁边出现工具条（`role="toolbar"`，名字“高亮”）：四种颜色的按钮（“用黄色高亮”等）与“加批注”。跨块、在表格或图片里、在旧版本里，都不出现。Esc 或选区消失就收起。
+   - 工具条在文档顺序里紧跟正文，用 Shift 加方向键选中文字的键盘使用者按 Tab 就到。
+   - 点颜色：新建一条这个颜色、批注文字为空的高亮。点“加批注”：对话框“加批注”，写批注（不能空，“写点什么”），黄色。
+   - 前后文字取选区在块里前后各 32 个字符（按字符算，不按 UTF-16 码元），与后端一致。
+   - 新建成功，这条加进侧栏、画进正文，选区收起。失败：409（正在看的版本已经不是当前的）或 422（选中的文字与正文对不上）时重新读取这一项（资源、正文与批注）；任何失败都提示“没能保存批注，请再试一次。”，“加批注”的对话框不关，已写的批注留着。
+5. **需要定位的批注。**
+   - “重新定位”：这条进入“待放”状态，侧栏说“在正文里选中要放的文字，再点“放在这里”。”；工具条多一个“放在这里”，点了发 `updateAnnotation`，新的锚点、原来的批注文字与颜色，成为 `exact`。Esc 取消待放。
+   - “看它原来的版本”：打开它锚着的旧版本（第 6 条），这条画在那里。
+6. **版本。**
+   - 侧栏的“版本”一节列出 `listContentVersions` 的结果：时间、解析器；当前的那个标“当前”，别的有“查看”。
+   - 查看旧版本：正文换成那个版本（`getContent` 带 `version_id`），上方一条说明“这是 {time} 的版本，只能看。”，带“恢复为当前”与“回到当前版本”。旧版本里不出现工具条，锚在那个版本上的批注照第 2 条画出来。
+   - “恢复为当前”：`activateContentVersion`，If-Match 是资源的 revision。成功以后重新读资源、正文、批注与版本，提示“已恢复为当前版本。”。412：重新读一遍，提示“这一项刚在别处改过，已重新读取，请再试一次。”。别的失败：“没能恢复这个版本，请再试一次。”。
+7. **样式。** 高亮的底色在明暗两套主题下与正文字色的对比度都要达到 AA，进 T061 的对比度检查；侧栏用原型的 `.aside`、`.mini` 的做法，取已有的令牌。
+8. **文案键**（`contracts/i18n/zh-CN.json` 与 `en.json`，32 个）：
+
+   | 键 | 中文 | 英文 |
+   |---|---|---|
+   | `reader.annotations.empty` | 选中正文里的一句话，再点“加批注”。 | Select a sentence in the text, then “Add note”. |
+   | `reader.annotation.add` | 加批注 | Add note |
+   | `reader.annotation.add_title` | 加批注 | Add a note |
+   | `reader.annotation.note` | 批注 | Note |
+   | `reader.annotation.required` | 写点什么 | Write something |
+   | `reader.annotation.edit` | 修改 | Edit |
+   | `reader.annotation.edit_title` | 修改批注 | Edit note |
+   | `reader.annotation.delete` | 删除批注 | Delete note |
+   | `reader.annotation.color` | 颜色 | Colour |
+   | `reader.color.yellow` | 黄色 | Yellow |
+   | `reader.color.green` | 绿色 | Green |
+   | `reader.color.blue` | 蓝色 | Blue |
+   | `reader.color.pink` | 粉色 | Pink |
+   | `reader.color.none` | 不高亮 | No highlight |
+   | `reader.highlight.toolbar` | 高亮 | Highlight |
+   | `reader.highlight.with` | 用{color}高亮 | Highlight in {color} |
+   | `reader.annotation.failed` | 没能保存批注，请再试一次。 | The note could not be saved. Try again. |
+   | `reader.annotation.changed` | 批注刚在别处改过，已重新读取。 | The notes were just changed elsewhere and have been reloaded. |
+   | `reader.annotation.needs_action` | 需要重新定位 | Needs placing again |
+   | `reader.annotation.needs_action_help` | 正文换了版本，这些批注在新的正文里没有确定的位置。 | The text has a new version, and these notes have no certain place in it. |
+   | `reader.annotation.place` | 重新定位 | Place again |
+   | `reader.annotation.place_help` | 在正文里选中要放的文字，再点“放在这里”。 | Select the text in the article, then “Place here”. |
+   | `reader.annotation.place_here` | 放在这里 | Place here |
+   | `reader.annotation.view_version` | 看它原来的版本 | See the version it was on |
+   | `reader.version.current` | 当前 | Current |
+   | `reader.version.view` | 查看 | View |
+   | `reader.version.old` | 这是 {time} 的版本，只能看。 | This is the version from {time}. It is read only. |
+   | `reader.version.restore` | 恢复为当前 | Make it current |
+   | `reader.version.back` | 回到当前版本 | Back to the current version |
+   | `reader.version.restored` | 已恢复为当前版本。 | This version is now the current one. |
+   | `reader.version.changed` | 这一项刚在别处改过，已重新读取，请再试一次。 | This item was just changed elsewhere and has been reloaded. Try again. |
+   | `reader.version.failed` | 没能恢复这个版本，请再试一次。 | That version could not be made current. Try again. |
+
+   原型里有这句话的（`reader.annotations.empty`、`reader.annotation.add`、`reader.annotation.add_title`、`reader.annotation.note`、`reader.annotation.required`、`reader.annotation.delete`），中英文都照原型。“取消”“保存”用已有的 `common.cancel`、`common.save`。
+
+9. **分片。** 第 3 片分两半，各自不超过 400 行手写代码：3a 读批注、画高亮（第 2 条）；3b 侧栏、侧栏的列表、修改与删除（第 1、3 条）。第 4 片：工具条与新建、需要定位的批注（“看它原来的版本”要用第 5 片的旧版本视图，随第 5 片做）。第 5 片：版本。第 6 片：端到端测试。
+
+**代价。**
+- 侧栏占去 280 像素，1100 到 1300 像素宽的窗口里正文栏窄于 720 像素（原型也是这样）。
+- 用键盘选中文字要靠浏览器的光标浏览（多数浏览器按 F7 打开）；侧栏的列表与修改框不依赖选中，键盘都能用。
+- 删除不再确认，与原型一致；误删只能重写。
+
+**验收。**
+- 页面（jsdom，`frontend/apps/web/src/`）：第 1–6 条的每一条：侧栏有无与两节；高亮的位置、颜色、跨标记分段、找不到时不画；列表的顺序与内容；修改、删除、412 与失败；工具条出现与不出现的情况、新建两种、前后文字；待放与放在这里；版本列表、看旧版本、恢复、412 与失败。
+- 样式与对比度：三栏与一栏；四种高亮底色在明暗主题下都达到 AA。
+- 端到端（第 6 片）：高亮一段文字，正文出新版本以后高亮还在对的地方；出现两处无法分辨时提示需要定位；恢复旧版本。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增接口、表、列、命令、类型、枚举值、令牌。
+- 实现：`frontend/apps/web/src/` 下的阅读页（`Reader.tsx`、`Prose.tsx`、`reader.css` 与新的批注、版本组件）及其测试，`tests/e2e/`。
