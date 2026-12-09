@@ -21,6 +21,10 @@ good (handler_error, as a handler's failure with no retry of its own) until the 
 directory, with a file <pid>-<username>.release of a live process; then their jobs run as anywhere. The double lives
 here, not in the product's code (backend/app).
 
+The blocked test's accounts (BLOCKING) cannot have their articles' pages (T006, ADR-053): in their workspaces every
+fetch is refused as an address the fetcher does not reach (FETCH_BLOCKED), nothing sent, until the test lets them go
+the same way; then their pages come from the stand-in as anywhere.
+
 The API answers only once the worker has done a first cycle, and a worker that fails stops the API: a save would get its
 202 with no worker to do its job. Stopping fits in Playwright's grace (tests/e2e/playwright.config.ts): the API, then
 the worker (its cycle ends), then the database, dropped WITH (FORCE) so that a worker still in a transaction cannot
@@ -40,6 +44,7 @@ import traceback
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # tests/, for conftest
@@ -48,7 +53,7 @@ import uvicorn
 from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import fetching, jobs, pipeline, worker
+from app import fetch, fetching, jobs, pipeline, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
@@ -58,7 +63,7 @@ from app.security.passwords import hash_password
 # One per test file that changes what an account is, for each engine the tests run in (tests/e2e/playwright.config.ts).
 ACCOUNTS = (
     "signin", "shell", "account", "language", "throttled", "commands", "search", "search_prompt", "search_memo",
-    "ingest", "ingest_en", "tags", "retry", "tokens", "devices", "models", "model_saves", "routing",
+    "ingest", "ingest_en", "tags", "retry", "blocked", "tokens", "devices", "models", "model_saves", "routing",
     "unsaved", "unsaved_other", "unsaved_again", "unsaved_moved",
 )  # fmt: skip
 LOCALES = {"ingest_en": "en"}  # an account whose interface is in English from the start (the save tests)
@@ -95,6 +100,7 @@ SECOND_ENTRY = "另一个云"
 FAKE_HOST = HostModel(base_url="http://127.0.0.1:8090/v1", provider_type="fake", role="generation", model_name="fake-h")
 FAILING = ("retry",)  # accounts whose saves' jobs fail until their test lets them go (T035, ADR-040)
 FAILED = "handler_error"  # the code their jobs fail with
+BLOCKING = ("blocked",)  # accounts whose articles' pages are refused until their test lets them go (T006, ADR-053)
 ENGINES = ("chromium", "firefox", "webkit")
 READY_S = 60  # the worker's first cycle, within Playwright's start timeout (120 s)
 API_STOP_S = 5  # requests still open when the API stops
@@ -211,13 +217,26 @@ def with_models(db: LiveDatabase, workspaces: list[UUID], unsaved: list[UUID], s
             su.execute(entry, (workspace, SECOND_ENTRY, model, prices))
 
 
+def unreachable(config: AppConfig, url: str, **_how: Any) -> fetch.Page:
+    """A blocking account's page: refused, nothing sent, as page_double refuses an address not to be reached."""
+    raise fetch.Refused("address_not_allowed")
+
+
 def handlers(
-    failing: Mapping[UUID, str], holds: Path | None, config: AppConfig, engine: Engine, fake: Fake
+    failing: Mapping[UUID, str],
+    blocking: Mapping[UUID, str],
+    holds: Path | None,
+    config: AppConfig,
+    engine: Engine,
+    fake: Fake,
 ) -> Mapping[str, worker.Handler]:
     """The pipeline's handlers, the fetch job's (with the page stand-in), the probes' and the intent job's (with the
-    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good
-    until its test lets it go (released); then it runs as the pipeline's own does."""
+    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good,
+    and a fetch in a blocking account's is refused, until its test lets it go (released); then each runs as the
+    pipeline's own does."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
+    fetched = fetching.handler(config, engine, fake=page_double)
+    refused = fetching.handler(config, engine, fake=unreachable)
 
     def run(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
         username = failing.get(job.workspace_id)
@@ -225,10 +244,16 @@ def handlers(
             return worker.Fail(FAILED)
         return ingest.run(job, lost)
 
+    def page(job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
+        username = blocking.get(job.workspace_id)
+        if username is not None and not released(holds, username):
+            return refused.run(job, lost)
+        return fetched.run(job, lost)
+
     return {
         **pipeline.HANDLERS,
         pipeline.INGEST: worker.Handler(run, ingest.step),
-        pipeline.FETCH: fetching.handler(config, engine, fake=page_double),
+        pipeline.FETCH: worker.Handler(page, fetched.step),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
     }
@@ -238,19 +263,20 @@ def work(
     config: AppConfig,
     fake: Fake,
     failing: Mapping[UUID, str],
+    blocking: Mapping[UUID, str],
     stop: threading.Event,
     ready: threading.Event,
     failed: list[BaseException],
 ) -> None:
     """The worker for the save and model tests: the pipeline's jobs and the probes (with `fake`), a cycle at a time, as
     the worker process runs them, until the API stops (before its database is dropped); the failing accounts' saves
-    fail until let go (handlers). `ready`
+    fail, and the blocking accounts' pages are refused, until let go (handlers). `ready`
     once a first cycle is done; a failure goes into `failed` and stops the process (SIGTERM: the API shuts down, the
     database is dropped, the exit is not 0)."""
     holds = Path(os.environ["TV_E2E_WORKER_PAUSE"]) if os.environ.get("TV_E2E_WORKER_PAUSE") else None
     try:
         engine = worker.worker_engine(config.database_url, jobs.LEASE)
-        run = handlers(failing, holds, config, engine, fake)
+        run = handlers(failing, blocking, holds, config, engine, fake)
         try:
             while not stop.is_set():
                 if ready.is_set() and holds and holding(holds):
@@ -286,6 +312,7 @@ def main() -> None:
 def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed: list[BaseException]) -> None:
     accounts = {f"{engine}:{name}": add_account(db, engine, name) for engine in ENGINES for name in ACCOUNTS}
     failing = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in FAILING])
+    blocking = workspaces_of(db, [accounts[f"{engine}:{name}"]["username"] for engine in ENGINES for name in BLOCKING])
 
     def workspaces(names: tuple[str, ...]) -> list[UUID]:
         return list(workspaces_of(db, [accounts[f"{e}:{name}"]["username"] for e in ENGINES for name in names]))
@@ -304,7 +331,7 @@ def serve(db: LiveDatabase, port: int, origin: str, accounts_file: Path, failed:
         app = create_app(config, fake=fake)
         stop, ready = threading.Event(), threading.Event()
         thread = threading.Thread(
-            target=work, args=(config, fake, failing, stop, ready, failed), daemon=True, name="worker"
+            target=work, args=(config, fake, failing, blocking, stop, ready, failed), daemon=True, name="worker"
         )
         thread.start()
         try:

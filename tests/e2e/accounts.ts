@@ -22,6 +22,7 @@ export type Name =
   | 'ingest_en'
   | 'tags'
   | 'retry'
+  | 'blocked'
   | 'tokens'
   | 'devices'
   | 'models'
