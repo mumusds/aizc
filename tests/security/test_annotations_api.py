@@ -84,8 +84,8 @@ def inserted(saver: Saver, resource: Any, document: dict[str, Any], status: str 
         row = su.execute(
             """INSERT INTO content_versions(workspace_id, resource_id, canonical_ast, content_hash, source_hash,
                                             parser_version, pipeline_version, status, author_kind)
-               SELECT workspace_id, id, %s::jsonb, md5(random()::text) || md5(random()::text), repeat('e', 64),
-                      'edit/1', 'user/1', %s, 'user'
+               SELECT workspace_id, id, %s::jsonb, md5(random()::text) || md5(random()::text),
+                      md5(random()::text) || md5(random()::text), 'edit/1', 'user/1', %s, 'user'
                FROM resources WHERE id = %s RETURNING id""",
             (json.dumps(document, ensure_ascii=False), status, resource),
         ).fetchone()

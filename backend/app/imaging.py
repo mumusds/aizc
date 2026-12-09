@@ -34,7 +34,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import fetch, jobs, storage, worker
+from app import annotating, fetch, jobs, storage, worker
 from app.config import AppConfig
 from app.content import canonical
 from app.db import WORKSPACE_SETTING
@@ -194,6 +194,7 @@ def _kept(config: AppConfig, ws: UUID, resource: UUID, taken: Mapping[str, Image
                 image_id = kept["attrs"]["artifact_id"]
                 w.execute(REGISTER, {"ws": ws, "version": version, "artifact": image_id, "role": "image"})
         w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": version})
+        annotating.relocate(w, ws, resource, version)  # the resource's annotations follow it (ADR-078)
 
     return write
 

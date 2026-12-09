@@ -20,13 +20,19 @@ is written while they are moved.
 """
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
-from sqlalchemy import Connection, text
+from sqlalchemy import CursorResult, Executable, text
 
 CONTEXT = 32  # characters of the block kept before and after a quote
 ANCHORED = frozenset({"heading", "paragraph", "list_item", "code", "footnote", "math"})
+
+
+class Statements(Protocol):
+    """Runs statements in the transaction that makes a version current: a connection, or a job's write-back."""
+
+    def execute(self, statement: Executable, parameters: Mapping[str, Any] | None = None, /) -> CursorResult[Any]: ...
 
 
 def texts(document: Mapping[str, Any]) -> dict[str, str]:
@@ -76,7 +82,7 @@ def place(blocks: Mapping[str, str], quote: str, prefix: str, suffix: str) -> tu
     return found[0] if len(found) == 1 else None
 
 
-def relocate(conn: Connection, ws: UUID, resource: UUID, version: UUID) -> None:
+def relocate(conn: Statements, ws: UUID, resource: UUID, version: UUID) -> None:
     """Moves the resource's annotations to `version`, now its current one, where each can be placed for sure."""
     ((document,),) = conn.execute(
         text("SELECT canonical_ast FROM content_versions WHERE workspace_id = :ws AND resource_id = :r AND id = :v"),

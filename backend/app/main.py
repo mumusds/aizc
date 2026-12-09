@@ -26,6 +26,7 @@ from app.api import (
     resources,
     search,
     tokens,
+    versions,
 )
 from app.api import commands as commands_api
 from app.api import jobs as jobs_api
@@ -78,6 +79,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
             *resource.router.routes,
             *content.router.routes,
             *annotations.router.routes,
+            *versions.router.routes,
         ],
     )
     app.state.config = config

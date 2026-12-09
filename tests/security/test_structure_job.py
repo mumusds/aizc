@@ -13,6 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
+from annotated import anchored_on, waiting_elsewhere
 from conftest import ROOT, LiveDatabase
 from sqlalchemy import Engine
 from test_egress import remote_allowed, routing, settings
@@ -473,3 +474,16 @@ def test_a_job_whose_last_lease_ran_out_after_its_replies_were_dropped_failed_fo
     assert [row[1:3] for row in structure_jobs(saver)] == [("failed", code)]
     discarded = f"structure reply discarded: not the contract's twice (job {job})"
     assert (discarded in caplog.messages) is (code == "invalid_output")
+
+
+def test_the_version_made_current_takes_the_resource_s_annotations(
+    saver: Saver, site: Site, run: Callable[..., None], fake: Model
+) -> None:
+    """ADR-078 point 3: the version made current takes the resource's annotations, in the same transaction."""
+    url = saved(saver, site, run)
+    made, _, rules, *_ = resource(saver, url)
+    fake.reply_for("structure", answer({"op": "set_heading", "block_ids": ["b_2"], "level": 2}, version=rules))
+    note = waiting_elsewhere(saver, made, "正文第一段")
+    run()
+    current = resource(saver, url)[2]
+    assert current != rules and anchored_on(saver, note) == (current, "relocated")

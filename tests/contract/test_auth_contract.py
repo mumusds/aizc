@@ -27,16 +27,16 @@ SERVED = (
     "R019",
     "R029",
     "R006",
+    "R027",
 )  # requirements whose operations are implemented so far
 # Operations served before the rest of their requirement: the process's liveness came with the scaffold (T000), R036's
 # readiness comes with its own task; getResource came with the reader's first slice (T008, ADR-073), R004's
-# listResources comes with T004; R027's annotations came with T027's first slice (ADR-078), its versions come with the
-# second. (R037's searchKnowledge came with T037, its createIngestion with T001; R006's getAsset
-# with T006's fifth slice, ADR-051, ahead of its getContent, ADR-069.)
+# listResources comes with T004. (R027's annotations came with T027's first slice, ADR-078, ahead of its versions;
+# R037's searchKnowledge came with T037, its createIngestion with T001; R006's getAsset with T006's fifth slice,
+# ADR-051, ahead of its getContent, ADR-069.)
 SERVED_AHEAD: dict[str, str] = {
     "liveness": "R036",
     "getResource": "R004",
-    **dict.fromkeys(("listAnnotations", "createAnnotation", "updateAnnotation", "deleteAnnotation"), "R027"),
 }
 # Operations served for part of what they take before their requirement's task, which serves the rest: refreshResource's
 # content target, for an article whose fetch was blocked, came with T006's sixth slice (ADR-052); its other targets, and
@@ -81,6 +81,8 @@ MODELS: dict[str, type[BaseModel]] = {
         "AnnotationWrite",
         "Annotation",
         "Annotations",
+        "VersionInfo",
+        "Versions",
     )
 }
 CONSTRAINTS = ("format", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "const")

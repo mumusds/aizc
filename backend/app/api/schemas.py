@@ -714,3 +714,15 @@ class Annotation(Body):
 
 class Annotations(Body):
     items: list[Annotation]
+
+
+class VersionInfo(Body):
+    id: UUID
+    created_at: AwareDatetime
+    parser_version: str
+    content_hash: str
+    is_current: bool
+
+
+class Versions(Body):
+    items: list[VersionInfo]

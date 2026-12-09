@@ -41,7 +41,7 @@ from uuid import UUID
 from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import InterfaceError, OperationalError
 
-from app import imaging, jobs, pipeline, worker
+from app import annotating, imaging, jobs, pipeline, worker
 from app.ai import adapter, egress, generate, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig
@@ -281,6 +281,7 @@ def _store(
     if version.artifact is not None:
         w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": version.artifact})
     w.execute(MAKE_CURRENT, {"ws": ws, "id": version.resource, "version": current})
+    annotating.relocate(w, ws, version.resource, current)  # the resource's annotations follow it (ADR-078)
 
 
 def _read(engine: Engine, job: jobs.Claimed) -> Version | None:

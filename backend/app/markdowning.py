@@ -32,7 +32,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import jobs, worker
+from app import annotating, jobs, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 from app.content.canonical import Invalid
@@ -159,6 +159,7 @@ def _kept(ws: UUID, resource: UUID, source: str, made: dict[str, Any], report: d
         ).scalar_one_or_none()
         current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
         w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, "language": made["language"]})
+        annotating.relocate(w, ws, resource, current)  # the resource's annotations follow it (ADR-078)
 
     return write
 

@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from annotated import anchored_on, waiting_elsewhere
 from sqlalchemy import Engine
 from test_egress import remote_allowed
 from test_extract_job import FILLER, admin, resource, versions
@@ -424,3 +425,16 @@ def test_a_store_that_cannot_keep_them_has_the_job_tried_again(
     run()
     assert [state for state, *_ in images_jobs(saver)] == ["retry_wait"]
     assert resource(saver, url)[2:4] == before
+
+
+def test_the_version_made_current_takes_the_resource_s_annotations(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-078 point 3: the version made current takes the resource's annotations, in the same transaction."""
+    site.routes["/p.png"] = reply(200, PNG, TEXT)
+    url = saved(saver, site, run, "/p.png")
+    made, _, first, *_ = resource(saver, url)
+    note = waiting_elsewhere(saver, made, "标题")
+    run()
+    current = resource(saver, url)[2]
+    assert current != first and anchored_on(saver, note) == (current, "relocated")

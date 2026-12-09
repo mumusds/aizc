@@ -32,7 +32,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import jobs, pipeline, storage, structuring, worker
+from app import annotating, jobs, pipeline, storage, structuring, worker
 from app.config import AppConfig
 from app.content import canonical, sandbox
 from app.content.canonical import Invalid
@@ -235,6 +235,7 @@ def _version(
     current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
     w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
     w.execute(MAKE_CURRENT, page | {"version": current})
+    annotating.relocate(w, ws, resource, current)  # the resource's annotations follow it (ADR-078)
     if cleaned.saver is not None:
         structuring.queue(w, ws, resource, current, cleaned.saver)  # the next stage (ADR-062)
 

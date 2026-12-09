@@ -10,6 +10,7 @@ from datetime import UTC, timedelta
 from typing import Any
 
 import pytest
+from annotated import anchored_on, waiting_elsewhere
 from fastapi import FastAPI
 from sqlalchemy import Engine
 from test_fetch_job import alone, config, dns, engine, saver, site, sites
@@ -353,3 +354,15 @@ def test_a_lease_lost_while_the_markdown_was_converted_writes_nothing(
     lost.set()
     assert isinstance(markdowning.run(engine, claimed, lost), worker.Drop)
     assert (versions(saver), article_of(saver, ingestion)[1:3]) == ([], ("partial", None))
+
+
+def test_the_version_made_current_takes_the_resource_s_annotations(
+    saver: Saver, agent: Agent, run: Callable[..., None]
+) -> None:
+    """ADR-078 point 3: the version made current takes the resource's annotations, in the same transaction."""
+    ingestion = save(agent)
+    run(converts_run=0)
+    made, *_ = article_of(saver, ingestion)
+    note = waiting_elsewhere(saver, made, "分层缓存")
+    run()
+    assert anchored_on(saver, note) == (article_of(saver, ingestion)[2], "relocated")

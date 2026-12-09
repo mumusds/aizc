@@ -11,6 +11,7 @@ from importlib.metadata import version
 from typing import Any
 
 import pytest
+from annotated import anchored_on, waiting_elsewhere
 from sqlalchemy import Engine
 from test_cancel_retry_api import cancel
 from test_fetch import Site, reply
@@ -576,3 +577,14 @@ def test_a_failure_for_good_fails_only_a_partial_resource_with_no_version(
         extracting._scope(conn, ws)
         jobs._when_failed(conn, extracting.EXTRACT, ws, payload, "PARSER_CRASHED")
     assert resource(saver, url)[1:3] == kept
+
+
+def test_the_version_made_current_takes_the_resource_s_annotations(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    """ADR-078 point 3: the version made current takes the resource's annotations, in the same transaction."""
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    note = waiting_elsewhere(saver, made, "正文第一段")
+    run()
+    assert anchored_on(saver, note) == (resource(saver, url)[2], "relocated")
