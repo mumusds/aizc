@@ -161,9 +161,11 @@ def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Call
     ((made_id, *_),) = versions(saver)
     made, *_ = resource(saver, url)
     again = "UPDATE jobs SET state = 'queued', next_run_at = now() WHERE id = %s"
+    revision = resource(saver, url)[3]
     admin(saver, again, job)  # the resource has its version: nothing is written
     run()
     assert [row[0] for row in versions(saver)] == [made_id]
+    assert resource(saver, url)[1:4] == ("ready", made_id, revision)
     admin(saver, "UPDATE resources SET current_version_id = NULL WHERE id = %s", made)
     admin(saver, again, job)  # the same original, parser and pipeline: the version there is used
     run()
@@ -430,7 +432,8 @@ def test_a_failure_for_good_fails_only_a_partial_resource_with_no_version(
     url = fetched(saver, site, run)
     made, *_ = resource(saver, url)
     if before == "extracted":
-        run()
+        run()  # its body there, partial as one with images missing is (docs/09 section 2)
+        admin(saver, "UPDATE resources SET processing_state = 'partial' WHERE id = %s", made)
     else:
         admin(saver, "UPDATE resources SET processing_state = 'needs_action' WHERE id = %s", made)
     kept = resource(saver, url)[1:3]
