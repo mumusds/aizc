@@ -1,0 +1,183 @@
+"""Tables and math cleaned into blocks (T007 slice 4, ADR-057; docs/10 section 2): a table of data is one frozen block
+of cells, a table that lays out the page is read as containers, math keeps its TeX and the page's MathML. Every page
+cleaned here is checked as a Canonical AST (canonical.checked)."""
+
+from typing import Any
+
+import pytest
+
+from app.content import canonical
+from app.content import extract as extracting
+from app.content.canonical import Invalid
+
+URL = "https://e.org/post/1"
+
+
+def cleaned(html: str) -> list[dict[str, Any]]:
+    found = extracting.extract(html, URL)
+    source = {"kind": "manual", "url": URL, "captured_at": "2026-12-08T09:00:00Z"}
+    canonical.checked({"schema_version": "1.0", "title": found["title"], "language": found["language"],
+                       "source": source, "blocks": found["blocks"]})  # fmt: skip
+    blocks: list[dict[str, Any]] = found["blocks"]
+    return blocks
+
+
+def table(html: str) -> dict[str, Any]:
+    found = [block for block in cleaned(html) if block["type"] == "table"]
+    assert len(found) == 1
+    return found[0]
+
+
+def cells(html: str) -> list[list[str]]:
+    return [[cell["text"] for cell in row] for row in table(html)["attrs"]["cells"]]
+
+
+def test_a_table_of_data_is_one_block_of_its_cells() -> None:
+    block = table(
+        "<table><caption> 速度 \n对比 </caption><thead><tr><th>库<th colspan=2>QPS</thead>"
+        "<tbody><tr><td><a href='/pg'>pgvector</a><td>3.2<td rowspan=2>k</tbody></table>"
+    )
+    assert block["text"] == "库\tQPS\npgvector\t3.2\tk"
+    assert block["attrs"] == {
+        "caption": "速度 对比",
+        "cells": [
+            [{"text": "库", "header": True}, {"text": "QPS", "header": True, "colspan": 2}],
+            [
+                {"text": "pgvector", "header": False,
+                 "marks": [{"type": "link", "start": 0, "end": 8, "href": "https://e.org/pg"}]},
+                {"text": "3.2", "header": False},
+                {"text": "k", "header": False, "rowspan": 2},
+            ],
+        ],
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<table><tr><td>a<td>b<tr><td>c<td>d</table>", [["a", "b"], ["c", "d"]]),  # ends a browser implies
+        ("<table><td>a</td> <td>b</td><tr><td>c</td></tr><td>d</table>", [["a", "b"], ["c"], ["d"]]),
+        ("<table><tbody><td>a<td>b</tbody><tfoot><tr><td>f<td>g</tfoot></table>", [["a", "b"], ["f", "g"]]),
+        ("<table><tr></tr><tr><td>a<td>b</table>", [["a", "b"]]),
+    ],
+)
+def test_rows_and_cells_are_as_a_browser_builds_them(html: str, expected: list[list[str]]) -> None:
+    assert cells(html) == expected
+
+
+def test_what_is_in_a_table_but_in_no_cell_comes_before_it() -> None:
+    blocks = cleaned("<table><tr><td>a<td>b</tr><p>note</p>loose<colgroup><col></colgroup></table>")
+    assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "note"), ("paragraph", "loose"),
+                                                        ("table", "a\tb")]  # fmt: skip
+    assert cleaned("<table><caption>c</caption><tr></tr></table>") == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "span"),
+    [("colspan", "2", 2), ("colspan", " 3 ", 3), ("colspan", "1", None), ("colspan", "0", None),
+     ("colspan", "x", None), ("colspan", "2px", None), ("colspan", "٢", None), ("colspan", "5000", 1000),
+     ("rowspan", "2", 2), ("rowspan", "70000", 65_534), ("rowspan", "0", None)],
+)  # fmt: skip
+def test_a_span_is_kept_when_it_is_one_a_browser_reads(name: str, value: str, span: int | None) -> None:
+    entry = table(f"<table><tr><td {name}='{value}'>a<td>b</table>")["attrs"]["cells"][0][0]
+    assert entry.get(name) == span
+
+
+@pytest.mark.parametrize(
+    ("cell", "text", "marks"),
+    [
+        ("<p>one</p><p>two</p>", "one\ntwo", []),
+        ("a<br>b", "a\nb", []),
+        ("<ul><li>a<li>b</ul>", "a\nb", []),
+        ("<pre>x\n  y</pre>", "x\n  y", [{"type": "code", "start": 0, "end": 5}]),
+        ("<img src=/yes.png alt=' ✓ '>", "✓", []),
+        ("<p> 10<sup>3</sup> </p>", "103", [{"type": "sup", "start": 2, "end": 3}]),
+    ],
+)
+def test_a_cell_s_text_keeps_its_lines_code_and_images_as_text(cell: str, text: str, marks: list[Any]) -> None:
+    entry = table(f"<table><tr><td>{cell}<td>b</table>")["attrs"]["cells"][0][0]
+    assert (entry["text"], entry.get("marks", [])) == (text, marks)
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<table role=presentation><tr><td>a<td>b</table>", [("paragraph", "a"), ("paragraph", "b")]),
+        ("<table role=NONE><tr><td>a<td>b</table>", [("paragraph", "a"), ("paragraph", "b")]),
+        ("<table><tr><td><pre>only</pre></table>", [("code", "only")]),  # one cell: a box around content
+        ("<table><tr><td><table><tr><td>x<td>y</table><td>b</table>",
+         [("table", "x\ty"), ("paragraph", "b")]),
+        ("<table><tr><td><h3>T</h3>body<td>b</table>", [("heading", "T"), ("paragraph", "body"), ("paragraph", "b")]),
+        ("<table><tr><td>" + "w" * (extracting.LAYOUT_TEXT + 1) + "<td>b</table>",
+         [("paragraph", "w" * (extracting.LAYOUT_TEXT + 1)), ("paragraph", "b")]),
+        ("<table><tr><td>" + "w" * extracting.LAYOUT_TEXT + "<td>b</table>",
+         [("table", "w" * extracting.LAYOUT_TEXT + "\tb")]),
+    ],
+)  # fmt: skip
+def test_a_table_that_lays_out_the_page_is_read_as_containers(html: str, expected: list[Any]) -> None:
+    assert [(b["type"], b["text"]) for b in cleaned(html)] == expected
+
+
+def test_a_cell_is_the_body_only_in_a_table_that_lays_out_the_page() -> None:
+    data = cleaned("<h1>T</h1><table><tr><td><p>one</p><p>two</p></td><td><pre>a</pre></td></tr></table>")
+    assert [(b["type"], b["text"]) for b in data] == [("heading", "T"), ("table", "one\ntwo\ta")]
+    layout = cleaned("<table><tr><td><a href=/>nav</a></td><td><p>" + "text " * 300 + "</p><p>more</p></td></table>")
+    assert [b["text"] for b in layout] == [("text " * 300).strip(), "more"]
+
+
+KATEX = ('<span class="katex"><span class="katex-mathml"><math><semantics><mi>a</mi>'
+         '<annotation encoding="Application/X-TeX">{tex}</annotation></semantics></math></span>'
+         '<span class="katex-html" aria-hidden="true">rendered</span></span>')  # fmt: skip
+
+
+def test_display_math_is_a_block_of_its_tex_with_the_page_s_mathml() -> None:
+    blocks = cleaned(
+        f'<p>before</p><div><span class="katex-display">{KATEX.format(tex=" \\frac{1}{2}\n+ x ")}</span></div>'
+    )
+    assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "before"), ("math", "\\frac{1}{2}\n+ x")]
+    math = blocks[1]
+    assert math["attrs"] == {
+        "notation": "tex",
+        "mathml": '<math display="block"><semantics><mi>a</mi><annotation encoding="Application/X-TeX"> \\frac{1}{2}'
+                  "\n+ x </annotation></semantics></math>",
+    }  # fmt: skip
+    assert math["origin"]["locator"] == "div > span"  # where the page had it
+
+
+def test_math_with_no_tex_is_its_text_as_shown() -> None:
+    math = cleaned(
+        '<math display="BLOCK"><mi>x</mi><mo>+</mo><mn>1</mn>'
+        '<annotation encoding="text/x-maple">x plus 1</annotation><annotation-xml>y</annotation-xml></math>'
+    )[0]
+    assert (math["type"], math["text"], math["attrs"]["notation"]) == ("math", "x+1", "text")
+    assert math["attrs"]["mathml"].startswith('<math display="BLOCK"><mi>x</mi>')
+    assert cleaned('<math display="block"><annotation encoding="text/x-maple">m</annotation></math>') == []
+
+
+def test_inline_math_is_marked_in_its_paragraph() -> None:
+    paragraph = cleaned(f"<p>设 {KATEX.format(tex='a^2  +b')} 为正</p>")[0]
+    assert paragraph["text"] == "设 a^2 +b 为正"
+    [mark] = paragraph["attrs"]["marks"]
+    assert {k: v for k, v in mark.items() if k != "mathml"} == {"type": "math", "start": 2, "end": 8, "notation": "tex"}
+    assert mark["mathml"].startswith("<math><semantics><mi>a</mi>")
+    shown = cleaned("<p>x <math><mi>y</mi><mo>=</mo><mn>2</mn></math>.</p>")[0]
+    assert (shown["text"], shown["attrs"]["marks"][0]["notation"]) == ("x y=2.", "text")
+
+
+def test_math_a_page_writes_as_a_tex_script_keeps_its_tex_only() -> None:
+    blocks = cleaned(
+        '<div><p>m <script type="math/tex">x_1</script> and</p>'
+        '<script type="math/tex; mode=display">E=mc^2</script><script>no()</script></div>'
+    )
+    assert [(b["type"], b["text"]) for b in blocks] == [("paragraph", "m x_1 and"), ("math", "E=mc^2")]
+    assert blocks[0]["attrs"]["marks"] == [{"type": "math", "start": 2, "end": 5, "notation": "tex"}]
+    assert blocks[1]["attrs"] == {"notation": "tex"}
+    assert blocks[1]["origin"]["locator"] == "div > script:nth-of-type(1)"  # where the page had it
+
+
+def test_mathml_past_a_block_s_bound_is_refused_not_cut_short() -> None:
+    huge = "<mi>x</mi>" * (extracting.TEXT_MAX // 10)
+    for html in (f"<math display=block>{huge}</math>", f"<p>a <math>{huge}</math></p>"):
+        with pytest.raises(Invalid) as caught:
+            extracting.extract(html, URL)
+        assert caught.value.code == "AST_LIMIT_EXCEEDED"
