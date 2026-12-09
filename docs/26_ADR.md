@@ -1979,3 +1979,53 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/extracting.py`、`tests/conftest.py`、`tests/security/test_extract_job.py`、`tests/security/test_fetch_job.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-061｜T007 第八片：模型的结构操作先核对、再应用，结果整份再核对｜接受
+
+**背景。**
+- docs/10 第 4 节：模型只能提出五种结构操作；代码、表格、公式先冻结；应用以后核对冻结块哈希不变、非排除正文文本守恒、块覆盖完整、链接映射保留、无重复或悬空引用；保真失败时回退规则版本。
+- docs/36 第 4 节：冻结哈希不含代码块的 `language`。
+- `prompts/structure.md`：冻结块只许 `set_code_language`；“服务端会校验文本守恒、块覆盖与冻结块的哈希，不合格的操作被拒绝”。
+- `contracts/structure_ops.schema.json`：“不在白名单内的输出整体作废”。docs/12 第 6 节：模型输出格式不合法时最多请模型重出一次，仍不合法就整体丢弃，不做宽松解析。
+- docs/05：保真失败产生 `CONTENT_REVIEW_REQUIRED`，不激活破损版本。ADR-056 第 10 条：结构操作的 `fold` 也记在 `attrs.folded`。ADR-054：`fidelity.preserved`。
+
+本片只做核对与应用（`app.content.structure`，纯函数，不碰数据库与模型）；请模型、写版本的结构任务在下一片。
+
+**决定。**
+
+1. **回复的核对**（`parsed`）。按合同严格核对：不许别的字段，不转换类型（只有 `level`：没有小数部分的数，写成 `2.0` 或按 Decimal 读出的 `2`，照 JSON Schema 2020-12 算整数），模式整串匹配；`source_version_id` 必须是问的那个版本；合同里各操作的条件（`set_code_language` 要有 `language`、只点一个块；`set_heading` 要有 `level` 字段，可以是 null；`language` 给了就是字符串）。不合格时整个回复作废（`STRUCTURE_OUTPUT`），一个操作也不应用；下一片照 docs/12 第 6 节请模型重出一次。
+2. **逐个操作的核对**（文档允不允许）。按回复的顺序；不允许的只拒绝那一个，记下代码，其余照样应用：
+   - 点名的块都在文档里，给了“模型看过的块”时还要在其中（`unknown_block`；下一片只给模型看一部分块）；一个操作里不重复，也没有被前面应用了的操作点过名或合并掉（`named_twice`）。
+   - 冻结块（`code`、`math`、`table`，不论嵌在哪里）与含冻结块的块，只有 `set_code_language` 能点名（`frozen`）；`set_code_language` 只能点名代码块（`not_code`）。
+   - `set_heading`：段落或标题（`not_text`），`level` 不是 null（`no_level`）。
+   - `merge_adjacent`：至少两个、都是段落（`not_text`），同一个父块下按给的顺序紧挨着（`not_adjacent`），都没有折叠或建议排除（`folded`）。
+3. **应用。**
+   - `set_heading`：块的类型改为 `heading`，`attrs.level` 为给的层级，别的属性（行内标记）留着。
+   - `merge_adjacent`：合进第一个段落（id 与来源位置用它的）。文字依次接上：接口两边的字符都是宽字符（East Asian Width 为 W 或 F，中日韩文字）时直接接，否则加一个空格；后面各段的行内标记按接上以后的位置平移；其余段落从父块里去掉。
+   - `fold`：`attrs.folded` 为 true；`exclude_suggestion`：`attrs.excluded` 为 true。块都留着（阅读器默认收起，可以展开），不删任何文字。
+   - `set_code_language`：`attrs.language` 为给的标注。
+   改过的块重新算 `content_hash`。
+4. **结果整份再核对**，有一条不过就整个不要（`CONTENT_REVIEW_REQUIRED`）：
+   - 冻结块的冻结哈希与顺序不变，全部文字（不计空白）不变（`fidelity.preserved`）；
+   - 块覆盖：原版本的每个块要么还在、顺序不变，要么被合并进前面的块，没有新块；
+   - 链接映射：全部链接标记的地址按文档顺序不变；
+   - `canonical.checked`：id 在版本里唯一，哈希对得上，各类型的属性合格。
+   第 2、3 条的规则本来保证这些成立；这一步防的是实现出错时把破损的正文写成版本。
+5. **结果。** 应用以后的文档；应用了哪几个操作（在回复里的位置）；拒绝了哪几个，各自的代码。操作的理由与依据不进文档。
+6. 不改接口、表、列、命令、枚举值。`attrs.excluded` 是 `attrs` 这个开放对象里的属性，与图片的 `image_state: excluded` 无关。
+
+**代价。**
+- 不合规的操作只拒绝它自己：一个回复里有一个操作点错了块，其余照样采用。每个操作单独核对、彼此独立，合规的仍有用；“整体作废”只用于不合合同格式的回复。
+- `exclude_suggestion` 不删块：建议排除的块留在正文里（阅读器收起），它的文字照样能搜到。
+- 合并时加不加空格只看接口两边的字符，中英混排处可能多一个或少一个空格（空白不计入文字守恒）。
+
+**验收。** `tests/unit/test_content_structure.py`：
+- 不合合同的回复（版本号、字段、类型、模式、数量、各操作的条件）整体作废；`level` 照 schema 读数（`2.0` 算整数，`2.5`、`true`、`"2"` 不算）；
+- 每种操作照第 3 条应用；
+- 每种拒绝照第 2 条，只拒绝那一个，其余照样应用；给了模型看过的块时，点名别的块被拒绝；
+- 冻结块：除 `set_code_language` 以外不能点名代码、公式、表格，也不能点名含它们的块；`set_code_language` 以后冻结哈希不变；
+- 给的文档不被改动；
+- 应用出错（改了文字、丢了链接、多了块、块的顺序变了）时整个结果不要；
+- 变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/content/structure.py`（新）、`tests/unit/test_content_structure.py`（新）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
