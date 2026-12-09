@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
-from conftest import Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
+from conftest import PAGE_TITLE, Account, Contract, LiveDatabase, Stages, bearer, browser, sign_in, writes
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
@@ -107,6 +107,20 @@ def run_jobs(live_db: LiveDatabase, stages: Stages) -> Iterator[Callable[[], Non
 
     def run() -> None:
         while worker.cycle(engine, handlers, timedelta(seconds=30)):
+            pass
+
+    yield run
+    engine.dispose()
+
+
+@pytest.fixture
+def run_saves(live_db: LiveDatabase) -> Iterator[Callable[[], None]]:
+    """Runs the save's own jobs (pipeline.HANDLERS), not the stages after it (an article's page fetched and read),
+    until none is left to take."""
+    engine = create_db_engine(live_db.app_url, pool_size=2)
+
+    def run() -> None:
+        while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
             pass
 
     yield run
@@ -359,10 +373,11 @@ def test_where_it_came_from_a_type_named_by_the_request_and_a_link_at_the_end_of
     ) == [("bookmark", "https://github.com/a/b", "extension")]  # the full stop after it is the sentence's
 
 
-def test_a_title_is_at_most_500_characters(saver: Saver, run_jobs: Callable[[], None]) -> None:
+def test_a_title_is_at_most_500_characters(saver: Saver, run_saves: Callable[[], None]) -> None:
+    """The title the save gives (an article's is its page's once read, ADR-059)."""
     long_link = "https://example.com/" + "a" * 600
     receipt = saver.save(long_link)
-    run_jobs()
+    run_saves()
     (item,) = saver.status(receipt["ingestion_id"])["items"]
     ((title, url),) = saver.rows("SELECT title, original_url FROM resources WHERE id = %s", item["resource_id"])
     assert (len(title), title[-1], url) == (500, "…", long_link)
@@ -1114,9 +1129,14 @@ def test_a_first_job_s_failure_takes_the_ingestion_s_row_before_its_items(saver:
     ],
 )  # fmt: skip
 def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
-    saver: Saver, run_jobs: Callable[[], None], body: dict[str, Any], expected: list[tuple[str, str | None, str]]
+    saver: Saver,
+    run_saves: Callable[[], None],
+    run_jobs: Callable[[], None],
+    body: dict[str, Any],
+    expected: list[tuple[str, str | None, str]],
 ) -> None:
-    """getIngestion before the first job ran, and after: the same type, subtype and title (ADR-037)."""
+    """getIngestion before the first job ran, and after: the same type, subtype and title (ADR-037); once its page is
+    read, an article is titled by it (ADR-059)."""
     receipt = saver.save(body.pop("input_text"), **body)
 
     def shown() -> list[tuple[str, str | None, str]]:
@@ -1124,7 +1144,7 @@ def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
         return [(i["resource_type"], i["resource_subtype"], i["title"]) for i in items]
 
     assert shown() == expected
-    run_jobs()
+    run_saves()
     assert shown() == expected
     status = saver.status(receipt["ingestion_id"])
     made = [
@@ -1132,6 +1152,8 @@ def test_an_item_shows_before_the_worker_the_type_and_title_the_worker_gives_it(
         for i in status["items"]
     ]
     assert made == expected
+    run_jobs()
+    assert shown() == [(kind, sub, PAGE_TITLE if kind == "article" else title) for kind, sub, title in expected]
 
 
 def test_an_item_that_failed_before_its_resource_was_made_keeps_its_type(saver: Saver, live_db: LiveDatabase) -> None:

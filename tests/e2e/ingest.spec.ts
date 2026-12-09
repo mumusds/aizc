@@ -2,7 +2,8 @@
 // save mode frees the bar at once and the receipt says 已存入 only after the 202; each item's row shows its type (by
 // contracts/vectors/url_kind.json), title and state, and follows the job to the end; a link, text with a link and a
 // long text, in Chinese and in English; offline nothing is sent and the input stays; after a refresh the command bar's
-// search finds what was saved; and the row says what the prototype's says for the same save (ADR-038).
+// search finds what was saved; and the row says what the prototype's says for the same save (ADR-038), its title the
+// link until the page is read and then the page's (docs/31 section 5, ADR-059).
 import { randomUUID } from 'node:crypto';
 import { expect, type Page, type Request, test } from '@playwright/test';
 import { account, type Name } from './accounts.ts';
@@ -14,6 +15,9 @@ type Locale = 'zh-CN' | 'en';
 const WORKER_MS = 20_000; // the worker takes a job within a cycle; generous for three engines on one machine
 const QUIET_MS = 6_500; // longer than any of the page's own timers (a status read's 3 s, the session check's 5 s)
 const SAVES = '/api/v1/ingestions';
+// The title of the page every article link is in these tests (tests/conftest.py PAGE, the worker's stand-in for the
+// web): not its link, so the row's title changes once the page is read (ADR-059).
+const PAGE_TITLE = 'page';
 
 /** What createIngestion answered: its status and the ingestion it names. */
 interface Answer {
@@ -238,7 +242,8 @@ for (const [locale, name] of [
       await field.fill(word); // short text: searched, as the account's preferences have it
       await expect(page.locator('.mode-label')).toHaveText(text('command.mode.search'));
       await field.press('Enter');
-      await expect(page.locator('[role="listbox"] .row__title')).toHaveText([link]); // found by what was typed, alone
+      // found by what was typed, alone; titled by its page, read before the save ended (ADR-059)
+      await expect(page.locator('[role="listbox"] .row__title')).toHaveText([PAGE_TITLE]);
     });
 
     test(`已存入 only after the server answered, and offline nothing is sent and the input stays (${locale})`, async ({
@@ -351,7 +356,9 @@ for (const [locale, name] of [
       await expect(state).toBeInViewport({ ratio: 1 }); // all of it on the screen
     });
 
-    test(`the row says what the prototype's says for the same save (ADR-038, ${locale})`, async ({ page }) => {
+    test(`the row says what the prototype's says for the same save, then the page's title (ADR-038, ADR-059, ${locale})`, async ({
+      page,
+    }) => {
       const link = 'https://example.com/post/1';
       const lang = locale === 'en' ? 'en' : 'zh';
       await page.goto(`${DESIGN}/web/index.html?theme=light&lang=${lang}&fresh=1#/home`);
@@ -368,9 +375,29 @@ for (const [locale, name] of [
         state: row.querySelector('.pill')?.textContent ?? null,
       }));
 
-      const { rows } = await home(page, name, locale);
-      await save(page, link, locale);
-      expect((await rows())[0]).toEqual(prototype);
+      const { field, rows } = await home(page, name, locale);
+      const { state, ...shown } = prototype;
+      const head = (row: Row | undefined) =>
+        row && { type: row.type, glyph: row.glyph, title: row.title, sub: row.sub };
+      // Before the page is read (the worker held): the mark, the title (the link) and the detail as the prototype's.
+      const go = await holdWorker();
+      try {
+        await field.fill(link);
+        await field.press('Enter');
+        await expect(field).toHaveValue('');
+        await expect.poll(async () => head((await rows())[0])).toEqual(shown);
+      } finally {
+        go();
+      }
+      // Both done: the state as the prototype's; the title the page's, where the prototype, with no backend to read
+      // the page, keeps the link (docs/31 section 5: the link first, then the title).
+      await expect
+        .poll(async () => (await rows())[0], { timeout: WORKER_MS })
+        .toEqual({
+          ...shown,
+          title: PAGE_TITLE,
+          state,
+        });
     });
   });
 }

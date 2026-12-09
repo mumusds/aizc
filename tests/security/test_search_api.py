@@ -154,6 +154,30 @@ def test_scope_urls_looks_in_the_title_the_link_and_the_note_not_the_raw_input(s
     assert searcher.ids("rawonlyword") == [linked]
 
 
+@pytest.mark.parametrize(
+    ("word", "found"),
+    [
+        ("中文手册", True),  # escaped as the link holds it, case aside
+        ("手册?q=值", True),  # what a URI holds as it is stays, the rest escaped
+        ("册 值", True),  # each word on its own
+        ("%E5%86%8C", True),  # the escapes themselves, as the link has them
+        ("例子", False),  # a host is in punycode, not escaped: not found by its words (ADR-059)
+        ("中文手冊", False),  # another character: other bytes
+    ],
+)
+def test_scope_urls_finds_a_link_by_the_words_it_holds_escaped(searcher: Searcher, word: str, found: bool) -> None:
+    """ADR-059: an article's title is its page's once read, so the words of its link written in another script are
+    found in its link, which holds them percent-escaped as UTF-8 (links.openable)."""
+    linked = searcher.seed(
+        "page",
+        type="article",
+        original_url="https://xn--fsqu00a.xn--0zwm56d/%E4%B8%AD%E6%96%87%E6%89%8B%E5%86%8C?q=%E5%80%BC",
+    )
+    hits = searcher.search(word, scope="urls")["results"]
+    assert [uuid.UUID(hit["resource_id"]) for hit in hits] == ([linked] if found else [])
+    assert all(hit["match_reasons"] == ["original_url"] for hit in hits)
+
+
 def test_each_filter_narrows_the_results(searcher: Searcher) -> None:
     now = datetime.now(UTC)
     memo = searcher.seed("过滤 一", subtype="memo", content_language="zh-CN", created_at=now - timedelta(days=10))

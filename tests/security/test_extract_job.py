@@ -1,7 +1,8 @@
 """The extract job (ADR-058) against the live database, the parsing child and a local site the test controls: a fetched
 article's original becomes its resource's first content version (checked whole, validated, by the parser), the resource
-ready; the item waits for it and then ends succeeded, as the receipt shows; what the child or the store cannot do
-retries or fails the job, and a failure for good leaves the resource failed, its link and original kept."""
+ready and titled by its page when its title is still its link (ADR-059); the item waits for it and then ends succeeded,
+as the receipt shows; what the child or the store cannot do retries or fails the job, and a failure for good leaves the
+resource failed, its link and original kept."""
 
 import threading
 from collections.abc import Callable
@@ -149,9 +150,61 @@ def test_the_original_becomes_the_resource_s_first_version(
         (made_id, artifact, "source")
     ]
     _, state, current, now, language, title, _ = resource(saver, url)
-    assert (state, current, now, language, title) == ("ready", made_id, revision + 1, "zh-CN", url)  # title: slice 6
+    assert (state, current, now, language, title) == ("ready", made_id, revision + 1, "zh-CN", "页的标题")
     status = saver.status(receipt["ingestion_id"])
-    assert (status["status"], [item["status"] for item in status["items"]]) == ("completed", ["succeeded"])
+    assert [(item["status"], item["title"]) for item in status["items"]] == [("succeeded", "页的标题")]
+    assert status["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("body", "title"),
+    [
+        ("<html><body><p>x</p><h2> \n小标题 </h2><h1>later</h1></body></html>".encode(), "小标题"),
+        (b"<html><body><p>x</p></body></html>", None),
+    ],
+    ids=["first heading", "neither"],
+)
+def test_a_page_with_no_title_is_titled_by_its_first_heading_else_keeps_its_link(
+    saver: Saver, site: Site, run: Callable[..., None], body: bytes, title: str | None
+) -> None:
+    """ADR-059 point 1: the address cleaning puts there for a page with neither is not a title of the page's; the link
+    stays, not the address it led to."""
+    site.routes["/a"] = reply(301, b"", ("Location", "/final"))
+    site.routes["/final"] = reply(200, body, HTML)
+    url = link(site, "/a")
+    saver.save(url)
+    run()
+    ((made_id, _, _, ast, *_),) = versions(saver)
+    assert ast["title"] == (title or link(site, "/final"))  # cleaning's (ADR-056)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, title or url)
+
+
+def test_a_title_that_is_no_longer_the_link_is_kept(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    url = fetched(saver, site, run)
+    made, *_ = resource(saver, url)
+    admin(saver, "UPDATE resources SET title = %s WHERE id = %s", "使用者的标题", made)
+    run()
+    ((made_id, *_),) = versions(saver)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("ready", made_id, "使用者的标题")
+
+
+@pytest.mark.parametrize(
+    ("path", "asked"), [("/a?x[]=1", "/a?x%5B%5D=1"), ("/a?#top", "/a?")], ids=["brackets", "empty query"]
+)
+def test_the_link_as_written_is_the_title_the_page_s_replaces(
+    saver: Saver, site: Site, run: Callable[..., None], path: str, asked: str
+) -> None:
+    """The save titled the resource by its link as written; its original_url is the link rewritten for browsers."""
+    site.routes[asked] = reply(200, ARTICLE, HTML)
+    url = link(site, path)
+    receipt = saver.save(url)
+    run()
+    ((resource_id,),) = [(item["resource_id"],) for item in saver.status(receipt["ingestion_id"])["items"]]
+    ((original_url, title, state),) = saver.rows(
+        "SELECT original_url, title, processing_state FROM resources WHERE id = %s", resource_id
+    )
+    assert original_url != url
+    assert (title, state) == ("页的标题", "ready")
 
 
 def test_a_run_again_makes_no_second_version(saver: Saver, site: Site, run: Callable[..., None]) -> None:
@@ -219,7 +272,7 @@ def test_a_resource_changed_while_its_page_was_cleaned_gets_no_version(
     monkeypatch.setattr(sandbox, "run", meanwhile)
     run()
     assert ([row[1] for row in jobs_of(saver)], versions(saver)) == (["succeeded"], [])
-    assert resource(saver, url)[1:3] == ("partial", None)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == ("partial", None, url)
     ended(saver)
 
 
@@ -231,10 +284,11 @@ def ended(saver: Saver) -> None:
 
 
 def failed_for_good(saver: Saver, url: str, code: str, state: str = "failed") -> None:
-    """The job failed with `code`, no version, the resource `state`; the item ended all the same (ended)."""
+    """The job failed with `code`, no version, the resource `state` and still titled by its link; the item ended all the
+    same (ended)."""
     ((_, job_state, _, job_code, *_),) = jobs_of(saver)
     assert (job_state, job_code, versions(saver)) == ("failed", code, [])
-    assert resource(saver, url)[1:3] == (state, None)
+    assert resource(saver, url)[1:3] + resource(saver, url)[5:6] == (state, None, url)
     ended(saver)
 
 

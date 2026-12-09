@@ -13,8 +13,9 @@ there), so the receipt follows the save until the page is read (ADR-058 point 2)
    the time it was captured) with the resource's source kind, and checks it whole (canonical.checked): the child's
    answer is not trusted;
 4. ends. The version is written (validated, by the parser), the original its source artifact, and made the resource's
-   current one, the resource ready, and the item ends, in the transaction that ends the job: the save's row first (the
-   order a fetch and a cancel take), then the resource's, which is checked again under its lock. A child out of time
+   current one, the resource ready and titled by the page (ADR-059: when its title is still the link the save gave
+   it), and the item ends, in the transaction that ends the job: the save's row first (the order a fetch and a cancel
+   take), then the resource's, which is checked again under its lock. A child out of time
    (PARSER_TIMEOUT) and a store that cannot be read are tried again; any other failure fails the job with its code,
    and an extraction failed for good leaves the resource failed (when_failed), its link and original kept, and ends
    the item.
@@ -53,6 +54,7 @@ RESOURCE = """SELECT type, source_artifact_id, current_version_id, source_kind F
               WHERE workspace_id = :ws AND id = :id"""
 READ = text(RESOURCE)
 LOCK_RESOURCE = text(RESOURCE + " FOR UPDATE")
+LINK = text("SELECT input_url FROM ingestion_items WHERE workspace_id = :ws AND id = :id")  # as written
 # A run again of the same original, parser and pipeline uses the version there (docs/06: the same content reuses it).
 ADD_VERSION = text(
     """INSERT INTO content_versions(workspace_id, resource_id, raw_artifact_id, canonical_ast, content_hash,
@@ -71,10 +73,14 @@ ADD_SOURCE = text(
     """INSERT INTO version_artifacts(workspace_id, version_id, artifact_id, role)
        VALUES (:ws, :version, :artifact, 'source') ON CONFLICT DO NOTHING"""
 )
-# docs/06: a version made current in one transaction, the resource's revision one more.
+# docs/06: a version made current in one transaction, the resource's revision one more. Its title becomes the page's
+# when it is still the one the save gave it, the link as written (ADR-059).
 MAKE_CURRENT = text(
     """UPDATE resources SET current_version_id = :version, processing_state = 'ready', revision = revision + 1,
-                            content_language = COALESCE(NULLIF(:language, ''), content_language), updated_at = now()
+                            content_language = COALESCE(NULLIF(:language, ''), content_language),
+                            title = CASE WHEN title = CAST(:saved AS text) THEN COALESCE(CAST(:title AS text), title)
+                                         ELSE title END,
+                            updated_at = now()
        WHERE workspace_id = :ws AND id = :id"""
 )
 FAIL_RESOURCE = text(
@@ -156,25 +162,45 @@ def document(found: Any, kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return made, {"encoding": found["encoding"], **found["report"]}
 
 
+def page_title(made: Mapping[str, Any]) -> str | None:
+    """The document's title when the page gave one: not its address, which cleaning puts there for a page with no title
+    and no heading (ADR-056; ADR-059 point 1)."""
+    title: str = made["title"]
+    return None if title == made["source"]["url"] else title
+
+
 def _kept(
-    ws: UUID, item: UUID, resource: UUID, original: storage.Stored, made: dict[str, Any], report: dict[str, Any]
+    ws: UUID,
+    item: UUID,
+    resource: UUID,
+    original: storage.Stored,
+    made: dict[str, Any],
+    report: dict[str, Any],
+    saved: str | None,
 ) -> jobs.WriteBack:
     """The version written and made the resource's current one, when the resource still wants it (wanted); the item
-    ends either way."""
+    ends either way. `saved`: the title the save gave the resource (its link's)."""
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
         if wanted(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none(), original.id):
-            _version(w, ws, resource, original, made, report)
+            _version(w, ws, resource, original, made, report, saved)
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
     return write
 
 
 def _version(
-    w: jobs.Writes, ws: UUID, resource: UUID, original: storage.Stored, made: dict[str, Any], report: dict[str, Any]
+    w: jobs.Writes,
+    ws: UUID,
+    resource: UUID,
+    original: storage.Stored,
+    made: dict[str, Any],
+    report: dict[str, Any],
+    saved: str | None,
 ) -> None:
-    """A version of the checked document, the original its source, made the resource's current one (docs/06)."""
+    """A version of the checked document, the original its source, made the resource's current one (docs/06), the
+    resource titled by the page when its title is still `saved` (ADR-059)."""
     params = {"ws": ws, "resource": resource, "artifact": original.id, "source": original.sha256,
               "parser": PARSER_VERSION, "pipeline": PIPELINE_VERSION}  # fmt: skip
     made_id = w.execute(
@@ -183,7 +209,11 @@ def _version(
     ).scalar_one_or_none()
     current = made_id if made_id is not None else w.execute(SAME_VERSION, params).scalar_one()
     w.execute(ADD_SOURCE, {"ws": ws, "version": current, "artifact": original.id})
-    w.execute(MAKE_CURRENT, {"ws": ws, "id": resource, "version": current, "language": made["language"]})
+    w.execute(
+        MAKE_CURRENT,
+        {"ws": ws, "id": resource, "version": current, "language": made["language"], "saved": saved,
+         "title": page_title(made)},
+    )  # fmt: skip
 
 
 def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Event) -> worker.Outcome:
@@ -195,6 +225,7 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         row = conn.execute(READ, {"ws": ws, "id": resource}).one_or_none()
         if row is None or not wanted(row, artifact):
             return worker.Done(write=_ended(ws, item, resource))
+        written = conn.execute(LINK, {"ws": ws, "id": item}).scalar_one_or_none()
         try:
             original, data = storage.read(conn, config, ws, artifact)
         except storage.StorageUnavailable:
@@ -213,7 +244,8 @@ def run(engine: Engine, config: AppConfig, job: jobs.Claimed, lost: threading.Ev
         made, report = document(found, row.source_kind)
     except Invalid as wrong:
         return worker.Fail(wrong.code)
-    return worker.Done(write=_kept(ws, item, resource, original, made, report))
+    saved = None if written is None else pipeline.title_of({}, "", written)  # the save's title (pipeline._resource)
+    return worker.Done(write=_kept(ws, item, resource, original, made, report, saved))
 
 
 def handler(config: AppConfig, engine: Engine | None = None) -> worker.Handler:

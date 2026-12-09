@@ -3,9 +3,10 @@
 Permission comes first: only the caller's workspace (also enforced by row security), never a deleted resource, and only
 the library states asked for (saved by default). Then every word of the query must appear, case aside, in the title or
 in the raw input the resource was saved from (resource_sources.raw_input); with scope=urls, only among resources with
-a link, in the title, the link or the user's note instead. A secret is found by its title (its label) alone: its
-snippet stays empty and its link is not shown. No model is asked. T012 widens the keyword search, T013 adds hybrid
-search and T014 answers; until then hybrid runs as keyword and an answer is not given, each said in degraded_reasons.
+a link, in the title, the link (each word as written, or escaped as the link holds it: ADR-059) or the user's note
+instead. A secret is found by its title (its label) alone: its snippet stays empty and its link is not shown. No model
+is asked. T012 widens the keyword search, T013 adds hybrid search and T014 answers; until then hybrid runs as keyword
+and an answer is not given, each said in degraded_reasons.
 
 The sources are read once per search, all of the workspace's in one pass, and only the page's snippets are cut. Pages
 go by the sort keys of the last result shown (docs/07: what is saved or deleted meanwhile neither repeats nor skips a
@@ -54,8 +55,15 @@ HOST = (
 
 # The words, numbered, lower-cased in the database as the texts are. Only fixed expressions go into the statements;
 # what the caller sent is always a bound parameter.
-# The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order.
-WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i
+# The words, lower-cased by the database as the texts are, each once (Go and go are one word), numbered in order; and
+# each as a link holds it (links.openable): a character a URI does not hold as it is, percent-escaped as UTF-8 (lower
+# case, as a lower-cased link has it), so an article's link is still found by the words in its path once its title is
+# no longer the link (ADR-059).
+WORDS = """SELECT word, row_number() OVER (ORDER BY first) AS i,
+                  (SELECT string_agg(CASE WHEN c ~ '[a-z0-9._~!$&''()*+,;=:@/?#%-]' THEN c
+                                          ELSE regexp_replace(encode(convert_to(c, 'UTF8'), 'hex'), '(..)', '%\\1', 'g')
+                                     END, '' ORDER BY k)
+                   FROM regexp_split_to_table(word, '') WITH ORDINALITY t(c, k)) AS escaped
            FROM (SELECT lower(w.word) AS word, min(w.n) AS first
                  FROM unnest(CAST(:words AS text[])) WITH ORDINALITY w(word, n) GROUP BY lower(w.word)) d"""
 COUNT = "(SELECT count(*) FROM words)"
@@ -91,11 +99,20 @@ def _found_in(column: str) -> str:
     return f"ARRAY(SELECT words.i FROM words WHERE strpos(lower(coalesce({column}, '')), words.word) > 0)"  # noqa: S608
 
 
+def _found_in_link(column: str) -> str:
+    """The numbers of the words a link column holds, as written or escaped as the link holds them (WORDS)."""
+    lowered = f"lower(coalesce({column}, ''))"
+    return (
+        f"ARRAY(SELECT words.i FROM words"  # noqa: S608
+        f" WHERE strpos({lowered}, words.word) > 0 OR strpos({lowered}, words.escaped) > 0)"
+    )
+
+
 # Where words are looked for besides the title, by scope; never in a secret, whose label alone is searched (its
 # sources are not read, and scope=urls leaves secrets out).
 FIELDS = {
     "all": {"raw_input": "coalesce(src.found, '{}')"},
-    "urls": {"original_url": _found_in("p.original_url"), "user_note": _found_in("p.user_note")},
+    "urls": {"original_url": _found_in_link("p.original_url"), "user_note": _found_in("p.user_note")},
 }
 
 
