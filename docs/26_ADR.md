@@ -2296,3 +2296,38 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/code.py`（新）、`backend/app/content/extract.py`、`tests/unit/test_content_code.py`（新）、`tests/unit/test_content_extract.py`、`tests/unit/test_content_markdown.py`、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-069｜T006 第八片：`getContent` 读出正文版本｜接受
+
+**背景。**
+- R006 的接口是 `getAsset` 与 `getContent`。ADR-051 做了 `getAsset`，`getContent` 留到 T007 有了正文版本以后（ADR-051 第 5 条）。T006 的验收：原站失效后仍能阅读已归档的正文。
+- 合同（`contracts/openapi.yaml`）：
+  - 请求：`GET /api/v1/resources/{id}/content`，权限 `resource:read`，令牌或会话都可以；查询参数 `version_id`（UUID）与 `format`（`ast`、`markdown`，默认 `ast`）。
+  - 回复：200 是 `ContentDocument`（JSON）或 `text/markdown`；另有 401、403、404、422、429、503 与 default。
+- docs/07：返回指定版本，默认当前版本。
+- 版本表 `content_versions`：一份资源可以有多个版本，状态为 `candidate`、`validated` 或 `rejected`；资源的 `current_version_id` 指向当前版本。
+
+**决定。**
+
+1. **谁能读什么。** 有 `resource:read` 的会话或令牌，只读自己工作区里的资源（行级安全之外，查询也写明工作区）：
+   - 给了 `version_id`：读这份资源的那个版本，不论状态（留下的版本是资源的历史；创建与切换版本的接口在 T027）；
+   - 没给：读当前版本。
+
+   以下一律 404 `not_found`，回复相同，不说是哪一种：资源不存在或属于别的工作区；资源还没有版本；`version_id` 不是这份资源的版本。回收站里的资源照样能读（可以恢复，同 ADR-051）。`id` 或 `version_id` 不是 UUID、`format` 不是合同里的值，都是 422，字段写在 `details.fields`。
+2. **回复。** 200，`application/json`：版本存着的文档原样返回。它写入时已整份核对（`canonical.checked`，ADR-054），所以就是合同的 `ContentDocument`。`Cache-Control: private, no-store`：私人的正文不留在途中的缓存里（同 ADR-051）。
+3. 只读，不写任何东西，不记阅读状态（阅读进度归阅读器 T008）。
+4. **不在本片。** `format=markdown`（把文档导出成 Markdown，docs/36 第 4 节的围栏规则等）归 T006 以后的一片（排在图片归档之后）；在那以前回 422，字段 `query.format`。
+
+**代价。** 在 `format=markdown` 做好以前，合同里的这个值回 422。这几片都还没有合并，用户看不到这段时间的行为。
+
+**验收。** `tests/security/test_content_api.py`：
+- 当前版本原样返回，合乎合同的 `ContentDocument`，不缓存；
+- 指定的版本（不是当前版本、状态为 `candidate`）照样返回；
+- 回收站里的照样读；
+- 令牌要有 `resource:read`，没有时 403，不登录时 401；
+- 别的工作区的资源与版本、不存在的资源与版本、别的资源的版本、还没有版本的资源，都是相同的 404；
+- 不合合同的路径与查询参数是 422（`format=markdown` 在本片也是）。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/api/content.py`（新）、`backend/app/main.py`、`tests/security/test_content_api.py`（新）、`tests/contract/test_auth_contract.py`（R006 的两个接口 `getAsset`、`getContent` 都有了：R006 记为已提供，`getAsset` 不再是先于需求提供的接口）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
