@@ -2087,3 +2087,27 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/security/test_refresh_api.py`：抽取失败到底（解析子进程三次超时）的文章，`refreshResource` 回 202、指向抽取任务，任务 `queued`、错误码清空、`max_attempts` 按界，资源在任务结束以前仍是 `failed`；任务处理以后资源 `ready`、有了版本；做满 12 次以后 409；不是文章、有了版本、在回收站、抽取任务在排队、等候、运行、成功或已取消、没有抽取任务、更晚的抽取任务成功了，都回 409，任务与资源不变；有原件时即使抓取任务失败了，重做的也是抽取。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/api/resources.py`、`tests/security/test_refresh_api.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-064｜T007 第十一片：Markdown 原件转成块（解析子进程的 `markdown` 入口）｜接受
+
+**背景。**
+- ADR-039：生成的文章（`generated_content`）的 Markdown 原样留在存入记录里，作为 AI 生成内容的原件；它的正文版本由建立正文版本的阶段（T007、T033）从这份原件做出。T007 的验收：M1 里存下、还没有正文版本的生成文章，从存入记录的原件补建首个正文版本（规范 AST，原件保真）。T033 依赖 T007，同一个转换以后也用于上传的 Markdown。
+- docs/10 第 6 节：Markdown 用真正的 Markdown 解析器，不用正则全文替换标题；禁用内联 HTML 执行；代码围栏原样保留。
+- ADR-055 到 ADR-057：解析在有界的子进程里做（`app.content.child`：内存、CPU、输出有界，不联网、不写文件），网页清洗成块（`extract.extract`），块的形状、行内标记、表格与代码的规则、AST 的界都在那里。
+
+**决定。**
+
+1. **解析器。** 后端新增依赖 `markdown-it-py`（CommonMark 的 Python 实现，MIT 许可，只依赖 `mdurl`），用它的 `js-default` 预设：原始 HTML 关闭（写在 Markdown 里的标签、注释照文字显示，不成为元素），表格与删除线打开，裸地址不自动成为链接，不做排版替换。
+2. **入口。** 解析子进程加 `markdown` 入口（`backend/app/content/markdown.py`）：输入是 UTF-8 的 JSON `{"title": 字符串, "markdown": 字符串}`；Markdown 由解析器渲染成 HTML，放进只有标题与一个 `<article>` 的页面，再由 `extract.extract` 按 ADR-056、ADR-057 转成块，回答与 `extract` 入口相同的标题、语言、作者、发布时间、块与清洗记录（没有地址、抓取时刻与编码）。页面没有自己的地址：相对地址的链接与图片不当作地址（链接的文字、图片的替代文字照留），绝对的 http(s) 与 `mailto` 照旧。标题照 `extract` 的规则：给的标题（空白折叠），空的取第一个标题块，都没有时为空（规范 AST 的标题不能为空，由写版本的那一片补上资源的标题）。输入不是这个形状（不是 UTF-8、不是 JSON 对象、嵌套深得 Python 读不了、少了或多了字段、字段不是字符串、字符串里有落单的代理码点）时回 `MARKDOWN_INPUT`（固定代码，不含内容），同 `WARC_INVALID` 一样是子进程自己的错误代码。
+3. **保真。** 渲染出的页面没有导航、广告标记、隐藏的元素，正文是整个 `<article>`：Markdown 里的每段文字都成为块；代码围栏的内容逐字是代码块的 `raw_code`，信息串的第一个词是语言；表格、引用、列表、分隔线、图片照 HTML 的规则；行内代码、删除线、链接是标记，粗体、斜体不成为标记（与网页的清洗相同）。U+0000 照 CommonMark 换成 U+FFFD。
+4. **界。** 解析器的块嵌套有上限（`maxNesting`，`js-default` 的 100），到了上限它略去更深的内容（嵌套 100 层的引用，里面的字全部没有了，剩下空的引用）。所以解析出的记号有一个的层级到了上限减一就整篇拒绝，`AST_LIMIT_EXCEEDED`，不截断。这个上限比 AST 的深度界（32 层）深得多，正常的文档先碰到 AST 的界，同样整篇拒绝；这一条只防解析器略去内容以后剩下的空块被当成全文。行内的嵌套到上限时解析器把余下的字照文字读，不丢字。别的界（块的字数、子块、块数、DOM 深度）照 ADR-056。
+5. 本片只做转换（子进程的入口与它的测试），不写版本：写版本的任务、`author_kind` 的 `ai` 在后面的片。不改接口、表、列、命令、枚举值。
+
+**代价。**
+- 多一个生产依赖（纯 Python）。
+- 先渲染成 HTML 再清洗，比直接从语法树建块多一步，但块的形状、界与标记只有一套规则。网页清洗的“短的关注提示折叠”也作用于 Markdown 里同样的句子（折叠不删字）；链接与图片的 `title` 不保留（同网页）。
+- 数学公式（`$…$`）、脚注、任务列表不是 CommonMark 的语法，照文字保留。
+
+**验收。** `tests/unit/test_content_markdown.py`：各种 Markdown 结构转成的块（ATX 与 setext 标题、软换行与硬换行、行内代码与删除线的标记、粗体斜体只留字、绝对与相对的链接和图片、`mailto`、尖括号自动链接、实体、有序与无序的嵌套列表、嵌套引用、分隔线、表格）；代码围栏（信息串、波浪线、围栏里的围栏、没有闭合）与缩进代码逐字保留；写在 Markdown 里的 HTML（脚本、HTML 块、行内标签、注释、像素图）是文字，清洗记录为空；标题（照给的、折叠空白、取第一个标题块、都没有时为空）；一篇 AI 写的文章金标准逐块比对，保留率 100%；嵌套到解析器上限的引用与列表整篇拒绝（同时证明解析器自己会略去），AST 深度界内保留、界外拒绝；行内嵌套过深照文字保留；块数、字数过界拒绝；十四种不合形状的输入回 `MARKDOWN_INPUT`。`tests/security/test_content_sandbox.py`：经子进程转换一篇、不合形状的输入回 `MARKDOWN_INPUT`。变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。** `backend/app/content/markdown.py`（新）、`backend/app/content/child.py`、`backend/pyproject.toml`、`uv.lock`、`tests/unit/test_content_markdown.py`（新）、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
