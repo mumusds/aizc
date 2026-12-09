@@ -22,3 +22,7 @@
   - “没有任务也不回 409”：单独的“找不到任务”分支与锁住任务行以后的检查重复。
 - 修复 `a47a5b6`（ADR 的说法在 `522f332`）：找最新的抓取任务与锁住它合成一条语句（`… ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE`，等锁以后读到的是那时的状态与次数），去掉重复的分支；新增 `test_only_the_resource_s_fetch_job_is_queued_again`：同一个资源旁边有一个更晚建立、载荷也写着它、已经失败的别种任务，重新抓取只改回抓取任务，那一个不动。脚本随代码改了三个变异体的位置（“锁住任务行”改为去掉 `FOR UPDATE`，“回执指向那个任务”跟随变量名，“没有任务也不回 409”换成“没有任务时不先判断”），其余不变。
 - `a47a5b6`：日志 `s6-mutants-a47a5b6.log`（SHA-256 `18797a8c78f04f844363ca22022a1fa96885dc56f2a99a61502b9a95ecc2db57`），脚本 SHA-256 `d9790f7f8999f3a7ed00b35ccdc2adbcb2d968e7e97299b3e10bc30da136fd64`。未变异 109 个通过；16 个全部被杀。
+
+## 门禁（审核之前）
+
+`479f11c`：`run_gates.py --established` 全部 PASS（G1 761 + 3，G2 835，G3 385，G4 187，G6 1992），工作区干净。结果 `reports/runtime/t006-slice6-gates-479f11c/20261209T030601-gates/gates.json`（SHA-256 `2d8276d25b296371f66fc37c6ae4ea4efc29448ad5271b417164eb6303434862`）。
