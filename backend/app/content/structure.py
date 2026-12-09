@@ -182,8 +182,8 @@ def _joint(left: str, right: str) -> str:
 
 
 def _merge(blocks: list[dict[str, Any]]) -> None:
-    """The paragraphs joined into the first (its id and origin kept), their marks moved along; the rest emptied of
-    their text, to be taken out by the caller."""
+    """The paragraphs joined into the first (its id and origin kept), their marks moved along, in the order the
+    paragraphs had them; the caller takes the rest out."""
     first = blocks[0]
     text, marks = first["text"], list(first["attrs"].get("marks", []))
     for block in blocks[1:]:
@@ -193,7 +193,7 @@ def _merge(blocks: list[dict[str, Any]]) -> None:
         text += block["text"]
     first["text"] = text
     if marks:
-        first["attrs"]["marks"] = sorted(marks, key=lambda m: (m["start"], -m["end"], m["type"]))
+        first["attrs"]["marks"] = marks
 
 
 def _apply(operation: Operation, places: Mapping[str, _Place]) -> list[str]:

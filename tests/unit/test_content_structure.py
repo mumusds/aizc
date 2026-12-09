@@ -86,6 +86,13 @@ def test_a_reply_that_is_not_the_contract_s_is_void_all_of_it(spoil: Any) -> Non
     assert caught.value.code == structure.OPS_INVALID
 
 
+def test_a_reply_names_its_version_in_either_case() -> None:
+    given = reply({"op": "fold", "block_ids": ["b_1"]})
+    given["source_version_id"] = VERSION.upper()
+    assert SCHEMA.is_valid(given)
+    assert structure.parsed(given, VERSION).source_version_id == VERSION.upper()
+
+
 VOID = object()
 
 
