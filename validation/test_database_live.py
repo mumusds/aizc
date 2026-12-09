@@ -166,6 +166,20 @@ def test_current_version_must_belong_to_same_resource(db):
             c.execute('ROLLBACK')
 
 
+def test_a_version_s_author_is_the_parser_a_user_or_ai(db):
+    """ADR-065：ai 是正文由生成模型写成的版本（生成的文章，ADR-039）；别的值仍被拒。"""
+    a = db['ids']['a']
+    c = db['conn']
+    r = new_resource(c, a['ws'], title='生成的文章')
+    insert = """INSERT INTO content_versions(workspace_id,resource_id,canonical_ast,content_hash,source_hash,parser_version,pipeline_version,status,author_kind)
+        VALUES (%s,%s,'{}',%s,%s,%s,'l1','validated',%s)"""
+    for author in ('parser', 'user', 'ai'):
+        c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'p-{author}', author))
+    for author in ('model', 'AI', ''):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            c.execute(insert, (a['ws'], r, 'a' * 64, 'b' * 64, f'q-{author}', author))
+
+
 def test_type_subtype_and_secret_constraints(db):
     a = db['ids']['a']
     c = db['conn']

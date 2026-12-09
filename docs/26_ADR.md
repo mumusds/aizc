@@ -2111,3 +2111,30 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **验收。** `tests/unit/test_content_markdown.py`：各种 Markdown 结构转成的块（ATX 与 setext 标题、软换行与硬换行、行内代码与删除线的标记、粗体斜体只留字、绝对与相对的链接和图片、`mailto`、尖括号自动链接、实体、有序与无序的嵌套列表、嵌套引用、分隔线、表格）；代码围栏（信息串、波浪线、围栏里的围栏、没有闭合）与缩进代码逐字保留；写在 Markdown 里的 HTML（脚本、HTML 块、行内标签、注释、像素图）是文字，清洗记录为空；标题（照给的、折叠空白、取第一个标题块、都没有时为空）；一篇 AI 写的文章金标准逐块比对，保留率 100%；嵌套到解析器上限的引用与列表整篇拒绝（同时证明解析器自己会略去），AST 深度界内保留、界外拒绝；行内嵌套过深照文字保留；块数、字数过界拒绝；十四种不合形状的输入回 `MARKDOWN_INPUT`。`tests/security/test_content_sandbox.py`：经子进程转换一篇、不合形状的输入回 `MARKDOWN_INPUT`。变更测试：去掉上面每一条规则，都有测试失败。
 
 **影响的文件。** `backend/app/content/markdown.py`（新）、`backend/app/content/child.py`、`backend/pyproject.toml`、`uv.lock`、`tests/unit/test_content_markdown.py`（新）、`tests/security/test_content_sandbox.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。
+
+## ADR-065｜T007 第十二片：正文版本的作者加 `ai`｜接受
+
+**背景。**
+- ADR-039：生成的文章（`generated_content`）的正文版本由建立正文版本的阶段从存入记录里的 Markdown 做出，作者记为 AI；“到那时由那个任务的 ADR 给 `content_versions.author_kind` 加 `ai`”。T007 的验收：补建的首个正文版本“作者为 ai”。
+- `database/001_initial.sql` 里 `content_versions.author_kind` 只能是 `parser` 或 `user`，写不进 `ai`。
+- `database/README.md`：第一次部署之后，表结构的修改一律追加新的迁移文件；在此之前（还没有任何部署过的库）的勘误直接改 `001_initial.sql`，并在本文件记录。代理没有部署过任何实例（AGENTS.md：不部署）。
+
+**决定。**
+
+1. `content_versions.author_kind` 的 CHECK 改为 `IN ('parser','user','ai')`。
+   - `ai`：版本的文字是生成模型写的，解析器只把它原样转成规范 AST（生成的文章，ADR-039、ADR-064）。
+   - 模型对网页正文提出的结构操作（ADR-061、ADR-062）不写文字，那样的版本仍是 `parser`。
+   - 使用者编辑出的版本是 `user`，不变。
+2. **迁移方式。** 照 ADR-011、ADR-016 直接改 `database/001_initial.sql`；迁移 0001 原样执行它（`backend/app/migrations/sql/0001_initial.sql` 是指向它的链接），`schema_metadata` 仍是 `0001`。
+   - 照 M1 的里程碑报告在本机试用时建好的库，结构里没有 `ai`，有两种办法：重建；或者由迁移角色执行一句：
+     ```sql
+     ALTER TABLE content_versions DROP CONSTRAINT content_versions_author_kind_check, ADD CONSTRAINT content_versions_author_kind_check CHECK (author_kind IN ('parser','user','ai'));
+     ```
+     约束名是 PostgreSQL 给列上的 CHECK 起的默认名。
+3. 不改接口（OpenAPI 里没有这一列）、命令、`contracts/enums.json`（没有作者的枚举）。
+
+**代价。** 已经按 M1 建好的试用库要手动执行上面那一句，或者重建；否则写 `ai` 版本的任务会因 CHECK 失败。
+
+**验收。** `validation/test_database_live.py`（规格校验的 db 档，PostgreSQL 17 实机）：`parser`、`user`、`ai` 都能写；`model`、`AI`、空串仍被拒绝。
+
+**影响的文件。** `database/001_initial.sql`、`validation/test_database_live.py`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。

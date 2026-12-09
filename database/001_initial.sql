@@ -146,7 +146,7 @@ resource_id uuid NOT NULL, raw_artifact_id uuid, canonical_ast jsonb NOT NULL CH
 content_hash char(64) NOT NULL CHECK(content_hash ~ '^[0-9a-f]{64}$'), source_hash char(64) NOT NULL,
 parser_version text NOT NULL, pipeline_version text NOT NULL,
 fidelity_report jsonb NOT NULL DEFAULT '{}'::jsonb, cleaning_report jsonb NOT NULL DEFAULT '{}'::jsonb,
-status text NOT NULL CHECK(status IN ('candidate','validated','rejected')), author_kind text NOT NULL CHECK(author_kind IN ('parser','user')),
+status text NOT NULL CHECK(status IN ('candidate','validated','rejected')), author_kind text NOT NULL CHECK(author_kind IN ('parser','user','ai')),
 created_at timestamptz NOT NULL DEFAULT now(),
 UNIQUE(workspace_id,id), UNIQUE(workspace_id,resource_id,id), UNIQUE(workspace_id,resource_id,source_hash,parser_version,pipeline_version),
 FOREIGN KEY(workspace_id,resource_id) REFERENCES resources(workspace_id,id) ON DELETE CASCADE,
