@@ -1,13 +1,13 @@
 """T002's evaluation in development (ADR-044 point 4, docs/19): the explicit-tag retention rate on the real pipeline.
 
 Every input of contracts/vectors/intent_split.json is saved through the API, each by an account of its own (a tag keeps
-the name it was first written with in a workspace, and a link saved before would be merged into), and its ingest job is
-run. The save must make what the vector says, not what it happened to make (slice 4 R1-02): a resource for each link,
-in the order written, its URL the vector's as the save opens it (`links.canonical_url`), or, with no link, one resource
-of the text's own content. Then each #tag the vector names must be a user tag, as written, of every one of them; each
-a link made must have the vector's note, and a text without a link must be its own content, the request's note its
-only note. The rate is the tags kept over the tags named, once per item: 100% is the bar, over at least as many
-tags as the vectors name (every save made something)."""
+the name it was first written with in a workspace, and a link saved before would be merged into), and its jobs are run
+as the worker runs them, the fetch stage too (conftest.stages). The save must make what the vector says, not what it
+happened to make (slice 4 R1-02): a resource for each link, in the order written, its URL the vector's as the save opens
+it (`links.canonical_url`), or, with no link, one resource of the text's own content. Then each #tag the vector names
+must be a user tag, as written, of every one of them; each a link made must have the vector's note, and a text without a
+link must be its own content, the request's note its only note. The rate is the tags kept over the tags named, once per
+item: 100% is the bar, over at least as many tags as the vectors name (every save made something)."""
 
 import json
 import uuid
@@ -29,6 +29,10 @@ CASES: list[dict[str, Any]] = json.loads((ROOT / "contracts/vectors/intent_split
 # A link the save reads whose URL is no URI, which the vector does not list: it takes the pipe right after it, and the
 # host then holds one (the vector's own words). The save keeps it as written.
 UNLISTED = {"|https://example.org| 表格": ["https://example.org|"]}
+# The articles whose link the fetcher refuses as written (ADR-047 point 2: a host with %2F in it, a port it does not
+# fetch): the save keeps each, its item and resource needing action (FETCH_BLOCKED, ADR-050 point 4), its tags and note
+# kept all the same. Every other item ends succeeded, or as a duplicate (the link above makes no article: not fetched).
+REFUSED = {"https://docs.example%2Farchive/item 看 #收藏", "https://[2001:DB8::1]:8080/文档 看 #存档"}
 STORED = """SELECT r.original_url, r.user_note, s.raw_input, r.type, r.subtype FROM resources r
             JOIN resource_sources s ON s.workspace_id = r.workspace_id AND s.resource_id = r.id WHERE r.id = %s"""
 
@@ -41,6 +45,7 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
     run_jobs: Callable[[], None],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert {case["input"] for case in CASES} >= REFUSED  # each one the vectors' own
     named = kept = 0
     wrong: list[tuple[str, Any, Any]] = []  # the input, what was stored, what the vector says
     for case in CASES:
@@ -54,7 +59,12 @@ def test_every_tag_the_vectors_write_is_kept_by_the_real_pipeline_with_every_not
         receipt = saver.save(case["input"])
         run_jobs()
         items = saver.status(receipt["ingestion_id"])["items"]
-        assert items and all(item["status"] in ("succeeded", "duplicate") for item in items), case["input"]
+        if case["input"] in REFUSED:
+            assert [(item["status"], item["warnings"]) for item in items] == [("needs_action", ["FETCH_BLOCKED"])], (
+                case["input"]
+            )
+        else:
+            assert items and all(item["status"] in ("succeeded", "duplicate") for item in items), case["input"]
         resources = [item["resource_id"] for item in items]  # every item, as the receipt has them (slice 4 R3-01)
         made = saver.rows("SELECT id::text FROM resources WHERE workspace_id = %s", account.workspace_id)
         assert sorted(made) == sorted({(str(resource),) for resource in resources}), case["input"]  # no more (R4-02)
