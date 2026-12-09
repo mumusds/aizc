@@ -47,15 +47,16 @@ def guard() -> None:
 
 
 def _extract(data: bytes) -> dict[str, Any]:
-    """A stored original (a page's WARC record) cleaned into blocks (extract.py): the URI it came from, the encoding it
-    was read in, and what extract.extract gives."""
+    """A stored original (a page's WARC record) cleaned into blocks (extract.py): the URI it came from, when, the
+    encoding it was read in, and what extract.extract gives."""
     from app.content import extract, page
 
     captured = page.read_record(data)
     if captured.media_type not in page.HTML:
         return {"error": "NOT_HTML"}
     found = extract.extract(page.decoded(captured), captured.url)
-    return {"ok": {"url": captured.url, "encoding": page.encoding(captured), **found}}
+    when, encoding = captured.captured_at, page.encoding(captured)
+    return {"ok": {"url": captured.url, "captured_at": when, "encoding": encoding, **found}}
 
 
 ENTRIES: dict[str, Callable[[bytes], dict[str, Any]]] = {"extract": _extract}

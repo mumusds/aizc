@@ -10,6 +10,7 @@ from app.content import page
 from app.content.page import Captured, NotAPage
 
 STARTED = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+WHEN = "2026-12-08T09:00:00Z"  # WARC-Date as warc_record writes STARTED
 
 
 def record(body: bytes, media_type: str = "text/html", charset: str | None = None) -> bytes:
@@ -21,13 +22,13 @@ def record(body: bytes, media_type: str = "text/html", charset: str | None = Non
 @pytest.mark.parametrize("body", [b"", b"<p>x</p>", b"\r\n\r\nWARC/1.1\r\n\r\n", bytes(range(256))])
 def test_the_fetch_job_s_record_is_read_back_as_it_was_written(body: bytes, charset: str | None) -> None:
     assert page.read_record(record(body, charset=charset)) == Captured(
-        "https://e.org/a?b=1", "text/html", charset, body
+        "https://e.org/a?b=1", "text/html", charset, body, WHEN
     )
 
 
 def test_a_reply_that_named_no_type_is_read_with_none() -> None:
     assert page.read_record(record(b"x", media_type="")) == Captured(
-        "https://e.org/a?b=1", "application/octet-stream", None, b"x"
+        "https://e.org/a?b=1", "application/octet-stream", None, b"x", WHEN
     )
 
 
@@ -48,6 +49,15 @@ def _broken() -> list[tuple[str, bytes]]:
         ("a field twice", head + b"\r\nWARC-Type: resource\r\n\r\n" + rest),
         ("a line that is no field", head + b"\r\nnothing\r\n\r\n" + rest),
         ("a head not ASCII", good.replace(b"https://e.org/a?b=1", "https://例.org/".encode(), 1)),
+        # WARC-Date (ADR-058 point 4): there, as warc_record writes it, a time that was
+        ("no date", good.replace(f"WARC-Date: {WHEN}\r\n".encode(), b"", 1)),
+        ("a date with an offset", good.replace(WHEN.encode(), b"2026-12-08T09:00:00+00:00", 1)),
+        ("a date with a space", good.replace(WHEN.encode(), b"2026-12-08 09:00:00Z", 1)),
+        ("a date to the minute", good.replace(WHEN.encode(), b"2026-12-08T09:00Z", 1)),
+        ("a date with fractions", good.replace(WHEN.encode(), b"2026-12-08T09:00:00.5Z", 1)),
+        ("a date with a lower z", good.replace(WHEN.encode(), b"2026-12-08T09:00:00z", 1)),
+        ("no such day", good.replace(WHEN.encode(), b"2026-02-30T09:00:00Z", 1)),
+        ("a leap second", good.replace(WHEN.encode(), b"2016-12-31T23:59:60Z", 1)),
     ]
 
 
@@ -59,7 +69,7 @@ def test_anything_but_such_a_record_is_not_a_page(name: str, broken: bytes) -> N
 
 
 def captured(body: bytes, charset: str | None = None) -> Captured:
-    return Captured("https://e.org/a", "text/html", charset, body)
+    return Captured("https://e.org/a", "text/html", charset, body, WHEN)
 
 
 @pytest.mark.parametrize(

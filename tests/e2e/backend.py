@@ -53,7 +53,7 @@ import uvicorn
 from conftest import LiveDatabase, build_database, page_double
 from sqlalchemy import Engine
 
-from app import fetch, fetching, jobs, pipeline, worker
+from app import extracting, fetch, fetching, jobs, pipeline, worker
 from app.ai import probe, suggest
 from app.ai.fake import Fake
 from app.config import AppConfig, HostModel
@@ -230,10 +230,10 @@ def handlers(
     engine: Engine,
     fake: Fake,
 ) -> Mapping[str, worker.Handler]:
-    """The pipeline's handlers, the fetch job's (with the page stand-in), the probes' and the intent job's (with the
-    fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace fails for good,
-    and a fetch in a blocking account's is refused, until its test lets it go (released); then each runs as the
-    pipeline's own does."""
+    """The pipeline's handlers, the fetch job's (with the page stand-in), the extract job's, the probes' and the intent
+    job's (with the fake), as the worker process has them, but a save's job (ingest) in a failing account's workspace
+    fails for good, and a fetch in a blocking account's is refused, until its test lets it go (released); then each
+    runs as the pipeline's own does."""
     ingest = pipeline.HANDLERS[pipeline.INGEST]
     fetched = fetching.handler(config, engine, fake=page_double)
     refused = fetching.handler(config, engine, fake=unreachable)
@@ -254,6 +254,7 @@ def handlers(
         **pipeline.HANDLERS,
         pipeline.INGEST: worker.Handler(run, ingest.step),
         pipeline.FETCH: worker.Handler(page, fetched.step),
+        extracting.EXTRACT: extracting.handler(config, engine),
         probe.AI_PROBE: probe.handler(config, engine, fake=fake),
         pipeline.INTENT: suggest.handler(config, engine, fake=fake),
     }

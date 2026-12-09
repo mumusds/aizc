@@ -1,7 +1,8 @@
 """A fetched page as its original holds it (T007 slice 2, ADR-055): the WARC record the fetch job stored (ADR-050 point
 3, fetching.warc_record), read back, and its body decoded as a browser would choose its encoding.
 
-`read_record` takes the record's bytes and gives the URI the page came from, its media type and charset as the reply
+`read_record` takes the record's bytes and gives the URI the page came from, when it was fetched (WARC-Date, which WARC
+1.1 requires of every record, as the fetch job writes it: ADR-058 point 4), its media type and charset as the reply
 named them, and the body; anything else is NotAPage, with a fixed code. `decoded` picks the encoding in the order the
 WHATWG encoding sniffing algorithm does, simplified: a byte order mark, then the reply's charset, then a <meta> in the
 first 1024 bytes, then UTF-8. A label is read as the WHATWG Encoding standard maps it where Python's codec differs
@@ -12,11 +13,13 @@ decode become U+FFFD.
 
 import codecs
 import re
+from datetime import datetime
 from typing import NamedTuple
 
 HTML = frozenset({"text/html", "application/xhtml+xml"})
 BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be"))
 PRESCAN = 1024
+MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")  # WARC-Date as warc_record writes it
 META = re.compile(rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([A-Za-z0-9._:-]+)", re.IGNORECASE)
 # WHATWG labels whose decoder is not the Python codec of the same name.
 LABELS = {
@@ -56,6 +59,7 @@ class Captured(NamedTuple):
     media_type: str  # type/subtype, lowercased; "" when the reply named none
     charset: str | None  # as the reply named it
     body: bytes
+    captured_at: str  # WARC-Date: when the fetch began, UTC, to the second
 
 
 def read_record(record: bytes) -> Captured:
@@ -78,6 +82,8 @@ def read_record(record: bytes) -> Captured:
     length = fields.get("content-length", "")
     if fields.get("warc-type") != "resource" or not length.isdigit() or "warc-target-uri" not in fields:
         raise NotAPage("WARC_INVALID")
+    if not _moment(fields.get("warc-date", "")):
+        raise NotAPage("WARC_INVALID")
     size = int(length)
     if len(rest) != size + 4 or rest[size:] != b"\r\n\r\n":
         raise NotAPage("WARC_INVALID")
@@ -87,7 +93,18 @@ def read_record(record: bytes) -> Captured:
         key, _, value = param.partition("=")
         if key.strip().lower() == "charset" and value.strip():
             charset = value.strip().strip('"')
-    return Captured(fields["warc-target-uri"], media.strip().lower(), charset, rest[:size])
+    return Captured(fields["warc-target-uri"], media.strip().lower(), charset, rest[:size], fields["warc-date"])
+
+
+def _moment(value: str) -> bool:
+    """Whether `value` is a time as warc_record writes it, one that was (no 30 February, no leap second)."""
+    if not MOMENT.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _codec(label: str | None, *, from_meta: bool = False) -> str | None:

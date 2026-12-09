@@ -251,6 +251,12 @@ def test_text_is_collapsed_as_shown_and_marked(html: str, text: str, marks: list
     assert (block["text"], block["attrs"].get("marks", [])) == (text, marks)
 
 
+def test_u_0000_is_left_out_as_a_browser_leaves_it_out_of_a_page_s_body() -> None:
+    found = cleaned("<title>a\x00b</title><p>x\x00y <a href='/q\x00'>l</a></p><pre>p\x00q</pre>")
+    assert (found["title"], shape(found["blocks"])) == ("ab", [("paragraph", "xy l"), ("code", "pq")])
+    assert found["blocks"][0]["attrs"]["marks"][0]["href"] == "https://e.org/q"
+
+
 def test_links_resolve_against_the_page_s_base_and_a_long_address_is_not_kept() -> None:
     marks = first("<base href='https://cdn.e.org/b/'><p><a href=c>c</a></p>")["attrs"]["marks"]
     assert marks[0]["href"] == "https://cdn.e.org/b/c"

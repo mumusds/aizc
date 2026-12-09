@@ -26,7 +26,7 @@ from test_cancel_retry_api import PID, Background, blockers, cancel, issue, wait
 from test_fetch import Site, reply
 from test_ingestions_api import Saver
 
-from app import fetch, fetching, jobs, pipeline, storage, worker
+from app import extracting, fetch, fetching, jobs, pipeline, storage, worker
 from app.ai import suggest
 from app.config import AppConfig, RecordingEndpoint
 from app.db import create_db_engine
@@ -113,9 +113,10 @@ def config(live_config: AppConfig, tmp_path: Path, site: Site) -> AppConfig:
 
 @pytest.fixture
 def run(engine: Engine, config: AppConfig) -> Callable[..., None]:
-    """Runs the save jobs, then the fetch jobs, until none is left to take now (`fetches`: the fetch handler's turns
-    at most)."""
+    """Runs the save jobs, then the fetch jobs (`fetches`: the fetch handler's turns at most), then the extract jobs of
+    the pages kept, which end their items (ADR-058), each until none is left to take now."""
     handlers = {pipeline.FETCH: fetching.handler(config, engine)}
+    extracts = {extracting.EXTRACT: extracting.handler(config, engine)}
 
     def go(fetches: int = 10) -> None:
         while worker.cycle(engine, pipeline.HANDLERS, timedelta(seconds=30)):
@@ -123,6 +124,8 @@ def run(engine: Engine, config: AppConfig) -> Callable[..., None]:
         for _ in range(fetches):
             if not worker.cycle(engine, handlers, timedelta(seconds=30)):
                 break
+        while worker.cycle(engine, extracts, timedelta(seconds=30)):
+            pass
 
     return go
 
@@ -214,7 +217,7 @@ def test_an_article_s_page_is_kept_as_a_warc_record_its_resource_points_at(
         [("succeeded", [])],
     )
     _, processing, artifact, library, _ = resource_of(saver, url)
-    assert (processing, library) == ("partial", "saved")  # its body version is T007's
+    assert (processing, library) == ("ready", "saved")  # its body version made from it after (ADR-058)
     media, fields, block = record_of(saver, config, artifact)
     assert media == "application/warc"
     assert block == PAGE
@@ -652,7 +655,8 @@ def test_an_administrator_s_retry_of_a_failed_fetch_shows_at_once_and_ends_it_an
     saver: Saver, site: Site, engine: Engine, config: AppConfig, run: Callable[..., None]
 ) -> None:
     """admin_job_action queues a failed fetch job again: the receipt shows the item processing before the worker takes
-    it, and the page kept then ends the item succeeded, its warning gone, the resource partial, the save completed."""
+    it, and the page kept and read then ends the item succeeded (ADR-058), its warning gone, the resource ready, the
+    save completed."""
     site.routes["/a"] = reply(200, PAGE, HTML)
     url = link(site, "/a")
     receipt = saver.save(url)
@@ -674,7 +678,7 @@ def test_an_administrator_s_retry_of_a_failed_fetch_shows_at_once_and_ends_it_an
         [],
     )
     _, processing, artifact, _, _ = resource_of(saver, url)
-    assert processing == "partial" and artifact is not None
+    assert processing == "ready" and artifact is not None  # its body version made from it after (ADR-058)
     assert fetch_jobs(saver)[0][0] == "succeeded"
 
 

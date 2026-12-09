@@ -13,12 +13,13 @@ processing. An attempt:
    for browsers: the fetcher judges an address as it was given, ADR-047 point 2) through app.fetch (and the egress
    proxy when one is set), within TIMEOUT; a final reply that is a video is not read (D09) and the item ends as when
    nothing was fetched;
-4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
-   succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
-   another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
-   and a transient one on the last attempt, blocks the job with the fetch's reason as its error code; its item and
-   resource then need action (FETCH_BLOCKED), the link and the raw input kept. The waits are the job's backoff spread
-   by up to half of it (docs/09 section 3: backoff and jitter), at least as long as Retry-After asks.
+4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its extract job
+   queued (app.extracting, ADR-058), which ends the item, in the transaction that ends the job. A transient failure
+   (TRANSIENT, TRANSIENT_STATUSES) waits for another attempt while attempts are left, at least as long as a 429 or
+   503's Retry-After asks. Any other failure, and a transient one on the last attempt, blocks the job with the fetch's
+   reason as its error code; its item and resource then need action (FETCH_BLOCKED), the link and the raw input kept.
+   The waits are the job's backoff spread by up to half of it (docs/09 section 3: backoff and jitter), at least as
+   long as Retry-After asks.
 
 Every write first locks the save's row (pipeline.lock_save), the order cancelIngestion takes too. A cancel clears the
 job's lease, so a write that comes after it is rolled back whole.
@@ -35,7 +36,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
 
-from app import fetch, jobs, pipeline, storage, worker
+from app import extracting, fetch, jobs, pipeline, storage, worker
 from app.config import AppConfig
 from app.db import WORKSPACE_SETTING
 
@@ -153,13 +154,16 @@ def _wait(job: jobs.Claimed, retry_after: float | None) -> timedelta:
 
 
 def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes) -> jobs.WriteBack:
-    """The record stored and the resource pointing at it, when the resource still wants it; the item ends either way."""
+    """The record stored, the resource pointing at it and its extract job queued, which ends the item, when the
+    resource still wants it; else the item ends here."""
 
     def write(w: jobs.Writes) -> None:
-        pipeline.lock_save(w, ws, item)
-        if fetchable(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
+        saved = pipeline.lock_save(w, ws, item)
+        if saved is not None and fetchable(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
             stored = storage.put(w, config, ws, record, WARC)
             w.execute(ATTACH, {"ws": ws, "id": resource, "artifact": stored.id})
+            extracting.queue(w, ws, saved, item, resource, stored)  # the next stage, which ends the item (ADR-058)
+            return
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
 
     return write

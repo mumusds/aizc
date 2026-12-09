@@ -86,7 +86,7 @@ def answer(written: bytes) -> Any:
     capitals and ASCII; any other, and anything but such an object, PARSER_OUTPUT)."""
     try:
         parsed = json.loads(written)
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):  # nested past what this process reads
         raise Failed("PARSER_OUTPUT") from None
     if not isinstance(parsed, dict) or set(parsed) not in ({"ok"}, {"error"}):
         raise Failed("PARSER_OUTPUT")

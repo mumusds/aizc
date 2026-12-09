@@ -116,7 +116,7 @@ def test_a_blocked_article_is_fetched_again_shown_at_once_and_kept_once_its_page
     run()
     assert item_of(saver, receipt) == ("completed", "succeeded", [])
     _, processing, artifact, _, _ = resource_of(saver, url)
-    assert processing == "partial" and artifact is not None
+    assert processing == "ready" and artifact is not None  # its body version made from it after (ADR-058)
     assert fetch_jobs(saver)[0][:3] == ("succeeded", 2, None)
     assert fetch_count(saver) == 2  # each attempt counted
 
