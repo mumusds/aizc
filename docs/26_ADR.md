@@ -1941,7 +1941,7 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 - 抽取以前标题已经不是链接（被改过）时保留。
 - 写下的链接与资源的 `original_url` 不同（查询里的方括号被转义）时照样换。
 - 不必抽取、等锁期间资源变了、抽取失败时不换。
-- `tests/security/test_search_api.py`：`scope=urls` 按转义的样子找到链接里的中文、带查询的词、转义本身，大小写不论；主机名里的中文、别的字找不到。`tests/security/test_ingestions_api.py`：另一种文字的链接跑完全部阶段以后，`scope=all` 与 `scope=urls` 都找得到。
+- `tests/security/test_search_api.py`：`scope=urls` 按转义的样子找到链接里的中文、带查询的词、转义本身，大小写不论；主机名里的中文、别的字找不到；备注里写着的转义不当作它转义的字。`tests/security/test_ingestions_api.py`：另一种文字的链接跑完全部阶段以后，`scope=all` 与 `scope=urls` 都找得到。
 - 端到端：`tests/e2e/ingest.spec.ts` 按第 3 条。
 - 变更测试：去掉上面每一条规则，都有测试失败。
 
