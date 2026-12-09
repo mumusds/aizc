@@ -146,10 +146,10 @@ def test_display_math_is_a_block_of_its_tex_with_the_page_s_mathml() -> None:
 
 def test_math_with_no_tex_is_its_text_as_shown() -> None:
     math = cleaned(
-        '<math display="BLOCK"><mi>x</mi><mo>+</mo><mn>1</mn>'
+        '<math display="BLOCK"><mi>x</mi>\n <mo>+</mo><mn>1</mn>'
         '<annotation encoding="text/x-maple">x plus 1</annotation><annotation-xml>y</annotation-xml></math>'
     )[0]
-    assert (math["type"], math["text"], math["attrs"]["notation"]) == ("math", "x+1", "text")
+    assert (math["type"], math["text"], math["attrs"]["notation"]) == ("math", "x +1", "text")
     assert math["attrs"]["mathml"].startswith('<math display="BLOCK"><mi>x</mi>')
     assert cleaned('<math display="block"><annotation encoding="text/x-maple">m</annotation></math>') == []
 
