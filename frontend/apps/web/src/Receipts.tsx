@@ -2,10 +2,19 @@
 // mark, its title and its state, and once stored (saved, or merged into one already there) the user's tags it has
 // (ADR-044: the #tags written in the input among them); one row for a save that has no items yet (sending, or not
 // saved), titled by the first line of what was typed. The latest save first. A save that ended with items it did not
-// make shows its one remedy (ADR-040) on the first of them: its job's retry, or its draft put back into the bar.
+// make shows its one remedy (ADR-040) on the first of them: its job's retry, or its draft put back into the bar. An
+// item whose page was not to be had says so, with its own remedies (ADR-053): its link kept as it is, or its page
+// fetched again; kept, it shows saved and done.
 import type { ReactNode } from 'react';
 import { useText } from './I18nProvider.tsx';
-import { type IngestionItem, RECEIPTS_KEPT, type Receipt, type Receipts as ReceiptsApi, unsettled } from './ingest.ts';
+import {
+  blocked,
+  type IngestionItem,
+  RECEIPTS_KEPT,
+  type Receipt,
+  type Receipts as ReceiptsApi,
+  unsettled,
+} from './ingest.ts';
 import { Pill, type PillTone } from './ui/Pill.tsx';
 import { Row, RowList } from './ui/RowList.tsx';
 import { Tag } from './ui/Tag.tsx';
@@ -13,10 +22,22 @@ import { markFor, TypeMark } from './ui/TypeMark.tsx';
 
 type Text = ReturnType<typeof useText>;
 
-/** An item's detail and state (ADR-037): saved, then queued, being processed or done; or what else became of it. */
-function stateOf(item: IngestionItem, text: Text): { sub: string | null; pill: string; tone: PillTone } {
+/**
+ * An item's detail and state (ADR-037): saved, then queued, being processed or done; or what else became of it. One
+ * whose page was not to be had says so (ADR-053), or, its link kept as it is on this receipt, shows saved and done.
+ */
+function stateOf(
+  item: IngestionItem,
+  receipt: Receipt,
+  text: Text,
+): { sub: string | null; pill: string; tone: PillTone } {
   const snippet = item.resource_type === 'note' && item.resource_subtype === 'snippet';
   const saved = text(snippet ? 'receipt.saved_snippet' : 'receipt.saved_processing');
+  if (blocked(item)) {
+    return receipt.linkOnly.includes(item.id)
+      ? { sub: text('receipt.saved'), pill: text('receipt.done'), tone: 'ok' }
+      : { sub: text('receipt.fetch_blocked'), pill: text('state.processing.needs_action'), tone: 'warn' };
+  }
   switch (item.status) {
     case 'queued':
       return { sub: saved, pill: text('state.processing.queued'), tone: 'plain' };
@@ -89,7 +110,18 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
         const first = receipt.status.items.find((item) => item.status === 'failed');
         return receipt.status.items.map((item) => {
           const mark = markFor(item.resource_type, item.resource_subtype);
-          const { sub, pill, tone } = stateOf(item, text);
+          const { sub, pill, tone } = stateOf(item, receipt, text);
+          // an item whose page was not to be had: its link kept as it is, or its page fetched again (ADR-053)
+          const keep = api.linkKeepable(receipt, item) && (
+            <button type="button" className="linkish" onClick={() => api.keepLink(receipt.id, item.id)}>
+              {text('error.fetch.keep_link')}
+            </button>
+          );
+          const again = api.refreshable(receipt, item) && (
+            <button type="button" className="linkish" onClick={() => api.refresh(receipt.id, item.id)}>
+              {text('error.retry')}
+            </button>
+          );
           const stored = item.status === 'succeeded' || item.status === 'duplicate';
           const tags =
             stored &&
@@ -111,6 +143,8 @@ function rowsOf(receipt: Receipt, api: ReceiptsApi, text: Text, barEmpty: boolea
                 <>
                   <Pill tone={tone}>{pill}</Pill>
                   {item === first && remedy}
+                  {keep}
+                  {again}
                 </>
               }
             />

@@ -15,9 +15,11 @@ import {
   forgetReceipts,
   type IngestionItem,
   type IngestionStatus,
+  POLL_FAST_FOR_MS,
   POLL_FIRST_MS,
   POLL_FOR_MS,
   POLL_LATER_MS,
+  POLL_SLOW_MS,
   READ_WAIT_MS,
   RECEIPTS_KEPT,
   SAVE_WAIT_MS,
@@ -55,6 +57,7 @@ const RECEIPT = {
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
 const JOB = RECEIPT.job_id;
+const FETCH_JOB = '77777777-7777-4777-8777-777777777777'; // an article's fetch job, queued again (refreshResource)
 /** The contract's Job (getJob), every field. */
 interface Job {
   id: string;
@@ -131,6 +134,7 @@ async function home(
     meWait,
     jobs = [],
     retried,
+    refreshed,
   }: {
     locale?: 'zh-CN' | 'en';
     post?: (sent: Sent, n: number) => Promise<Response> | Response;
@@ -143,6 +147,8 @@ async function home(
     // each GET of the save's job, the next of these (the last again when they run out); 'hang' never answers
     jobs?: (Job | 'fail' | 'gone' | 'hang')[];
     retried?: (n: number) => Promise<Response> | Response; // each POST of its retry (202 with its JobReceipt by default)
+    // each refreshResource (202 with a JobReceipt by default); 'hang' never answers
+    refreshed?: (n: number) => Promise<Response> | Response | 'hang';
   } = {},
 ) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 11, 3) });
@@ -154,6 +160,7 @@ async function home(
   const gets: string[] = [];
   const jobGets: string[] = [];
   let retries = 0;
+  const refreshes: { resource: string; body: unknown }[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const path = url.replace('/api/v1', '');
     const method = init?.method ?? 'GET';
@@ -229,6 +236,17 @@ async function home(
       return new Promise<Response>((resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
         Promise.resolve(answer).then(resolve, reject);
+      });
+    }
+    const refreshing = /^\/resources\/([^/]+)\/refresh$/.exec(path);
+    if (refreshing && method === 'POST') {
+      refreshes.push({ resource: refreshing[1] ?? '', body: JSON.parse(String(init?.body)) as unknown });
+      const answer = refreshed
+        ? refreshed(refreshes.length)
+        : json(202, { job_id: FETCH_JOB, status_url: `/api/v1/jobs/${FETCH_JOB}` });
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('given up', 'AbortError')));
+        if (answer !== 'hang') Promise.resolve(answer).then(resolve, reject);
       });
     }
     throw new Error(`unexpected ${method} ${url}`);
@@ -322,6 +340,7 @@ async function home(
     gets,
     jobGets,
     retries: () => retries,
+    refreshes,
     checksOut: () => checksOut,
     checks: () => checks,
   };
@@ -877,7 +896,7 @@ test('before the preferences come, a save whatever they say is saved at once; on
   assert.equal(page.field.value, long);
 });
 
-test('polling stops when the receipts are cleared, even with a read on its way, and after ten minutes', async (t) => {
+test('polling stops when the receipts are cleared, even with a read on its way, and after its hour', async (t) => {
   let late: (response: Response) => void = () => {};
   const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
   await page.type('https://e.org/a');
@@ -901,10 +920,11 @@ test('polling stops when the receipts are cleared, even with a read on its way, 
   await page.type('https://e.org/b');
   await page.enter();
   await page.wait(0);
-  for (let i = 0; i < 230; i += 1) await page.wait(3000);
+  for (let i = 0; i < 200; i += 1) await page.wait(POLL_LATER_MS); // ten minutes, a read every three seconds
+  for (let i = 0; i < 100; i += 1) await page.wait(POLL_SLOW_MS); // then every thirty, to the end of its hour
   const at = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, at, 'ten minutes on, no more reads');
+  assert.equal(page.gets.length, at, 'an hour on, no more reads');
 });
 
 test('the rows are the latest twelve, however many items one save had', async (t) => {
@@ -2030,7 +2050,7 @@ test('a job not read (no answer) is asked again while the save is followed', asy
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
-test('a save still in progress after its ten minutes is read again, ten minutes more, when the home page shows again', async (t) => {
+test('a save still in progress after its hour is read again, an hour more, when the home page shows again', async (t) => {
   const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
   await page.type(LINKS);
   await page.enter();
@@ -2038,7 +2058,7 @@ test('a save still in progress after its ten minutes is read again, ten minutes 
   await page.wait(POLL_FOR_MS);
   const stopped = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, stopped, 'followed ten minutes, then not');
+  assert.equal(page.gets.length, stopped, 'followed an hour, then not');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2050,7 +2070,7 @@ test('a save still in progress after its ten minutes is read again, ten minutes 
   await page.wait(POLL_FOR_MS);
   const again = page.gets.length;
   await page.wait(60_000);
-  assert.equal(page.gets.length, again, 'ten minutes more');
+  assert.equal(page.gets.length, again, 'an hour more');
 });
 
 test('a retry asked once the browser is signed in as another account sends nothing, and the receipts go', async (t) => {
@@ -2293,7 +2313,7 @@ test('a failed save whose job is no longer there can be put back, and its job is
   assert.equal(page.jobGets.length, 1);
 });
 
-test('a failed save whose job was queued again as its ten minutes ended is followed when the home page shows', async (t) => {
+test('a failed save whose job was queued again as its hour ended is followed when the home page shows', async (t) => {
   const page = await home(t, {
     statuses: [
       status('processing', [item({ status: 'processing' })]),
@@ -2310,7 +2330,7 @@ test('a failed save whose job was queued again as its ten minutes ended is follo
   await page.wait(1000); // failed, and its job queued again
   assert.equal(page.jobGets.length, 1);
   await page.wait(60_000);
-  assert.equal(page.gets.length, 2, 'its ten minutes are over');
+  assert.equal(page.gets.length, 2, 'its hour is over');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2522,7 +2542,7 @@ test('a retry answered once the same user is signed in again and checked is foll
   assert.deepEqual(metas(page).slice(-2), [zh['receipt.done'], zh['receipt.done']]);
 });
 
-test('a failed save whose job could not be read in its ten minutes is read again, ten minutes more, on the way back', async (t) => {
+test('a failed save whose job could not be read in its hour is read again, an hour more, on the way back', async (t) => {
   const page = await home(t, {
     statuses: [
       status('failed', failed()),
@@ -2534,10 +2554,10 @@ test('a failed save whose job could not be read in its ten minutes is read again
   await page.type(LINKS);
   await page.enter();
   await page.wait(0);
-  await page.later(POLL_FOR_MS); // the page held asleep past its ten minutes
+  await page.later(POLL_FOR_MS); // the page held asleep past its hour
   await page.wait(POLL_LATER_MS);
   await page.wait(60_000);
-  assert.equal(page.jobGets.length, 1, 'nothing read past the ten minutes');
+  assert.equal(page.jobGets.length, 1, 'nothing read past the hour');
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2627,7 +2647,7 @@ test('a retry refused (409) reads the job, and the save after it, even when the 
   assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'each read once');
 });
 
-test('back on the home page past its ten minutes, a read still to come goes on: ten minutes more', async (t) => {
+test('back on the home page past its hour, a read still to come goes on: an hour more', async (t) => {
   const processing = status('processing', [item({ status: 'processing' })]);
   const page = await home(t, {
     statuses: [processing, processing, status('completed', [item({ status: 'succeeded' })])],
@@ -2636,9 +2656,9 @@ test('back on the home page past its ten minutes, a read still to come goes on: 
   await page.enter();
   await page.wait(0);
   await page.later(POLL_FOR_MS - 1500);
-  await page.wait(0); // the read due: the next one three seconds on, after the ten minutes
+  await page.wait(0); // the read due: the next one thirty seconds on, after the hour
   assert.equal(page.gets.length, 2);
-  await page.later(2000); // past the ten minutes, that read still to come
+  await page.later(POLL_SLOW_MS - 1000); // past the hour, that read still to come
   await act(async () => navigate('/settings'));
   await settle();
   await act(async () => navigate('/'));
@@ -2739,7 +2759,7 @@ test('after a 409, no remedy is offered while the save read after the job has no
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED], 'the job and then the save read: a retry');
 });
 
-test('after a 409, the job and the save still to read past the ten minutes are read on the way back', async (t) => {
+test('after a 409, the job and the save still to read past the hour are read on the way back', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
     jobs: [job(), 'fail', job({ attempt: 6 })],
@@ -2754,7 +2774,7 @@ test('after a 409, the job and the save still to read past the ten minutes are r
   assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'the job read, not answered');
   await page.later(POLL_FOR_MS);
   await page.wait(POLL_LATER_MS);
-  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'past the ten minutes: not asked again here');
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 1], 'past the hour: not asked again here');
   assert.deepEqual(metas(page), [FAILED, FAILED], 'nor a remedy offered');
   await act(async () => navigate('/settings'));
   await settle();
@@ -2766,7 +2786,7 @@ test('after a 409, the job and the save still to read past the ten minutes are r
   assert.deepEqual(metas(page), [FAILED + zh['error.retry'], FAILED]);
 });
 
-test('after a 409, the job read but the save not answered past the ten minutes: both read on the way back', async (t) => {
+test('after a 409, the job read but the save not answered past the hour: both read on the way back', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed())],
     jobs: [job(), job({ attempt: 6 })],
@@ -2783,7 +2803,7 @@ test('after a 409, the job read but the save not answered past the ten minutes: 
   await page.later(POLL_FOR_MS);
   await page.wait(READ_WAIT_MS);
   await page.wait(POLL_LATER_MS);
-  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'past the ten minutes: not asked again here');
+  assert.deepEqual([page.jobGets.length, page.gets.length], [2, 2], 'past the hour: not asked again here');
   assert.deepEqual(metas(page), [FAILED, FAILED], 'nor a remedy offered on the job alone');
   page.hang(false);
   await act(async () => navigate('/settings'));
@@ -2897,7 +2917,7 @@ test('after a 409, a save read that was to come is not made while the job read a
   assert.ok(page.button(zh['receipt.restore']));
 });
 
-test('a retry queued (202), its save not read in its ten minutes: back home, a job no longer there has the save read first', async (t) => {
+test('a retry queued (202), its save not read in its hour: back home, a job no longer there has the save read first', async (t) => {
   const page = await home(t, {
     statuses: [status('failed', failed()), status('failed', failed()), status('completed', made())],
     jobs: [job(), 'gone'],
@@ -3013,7 +3033,7 @@ test('after a 409, a job read failed but a save read with only its items’ own 
   assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], FAILED], 'its job is done: the draft, not a retry');
 });
 
-test('a job read 404 whose session check gets no answer is read again in its ten minutes', async (t) => {
+test('a job read 404 whose session check gets no answer is read again in its hour', async (t) => {
   let checks = 0;
   const page = await home(t, {
     statuses: [status('failed', failed())],
@@ -3046,4 +3066,278 @@ test('a failed job read with a save whose items all failed for their own data ha
   await page.wait(0);
   assert.equal(page.jobGets.length, 3);
   assert.equal(page.button(zh['error.retry']), null, 'what was read of the job does not fit the save: no retry');
+});
+
+// ---------------------------------------------------------------- an item whose page was not to be had (T006, ADR-053)
+
+/** An article of a save, made: `b`'s resource is resource(2). */
+const article = (id: 'a' | 'b', over: Partial<IngestionItem> = {}) =>
+  item({
+    id,
+    status: 'succeeded',
+    resource_id: resource(id === 'a' ? 1 : 2),
+    resource_type: 'article',
+    title: `https://e.org/${id}`,
+    ...over,
+  });
+/** One whose page was not to be had: made, its link saved, its fetch blocked (ADR-050). */
+const stuck = (id: 'a' | 'b') => article(id, { status: 'needs_action', warnings: ['FETCH_BLOCKED'] });
+const ARTICLE = 'https://e.org/b 一篇';
+const NEEDS = zh['state.processing.needs_action'];
+const KEEP = zh['error.fetch.keep_link'];
+const AGAIN = zh['error.retry'];
+const subs = (page: Awaited<ReturnType<typeof home>>) => page.rows().map((row) => row.sub);
+
+test('an item whose page was not to be had says so, and offers its link kept or its page fetched again', async (t) => {
+  const page = await home(t, { statuses: [status('partial', [article('a'), stuck('b')])] });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(subs(page), [zh['receipt.saved_processing'], zh['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
+  assert.equal(page.button(zh['receipt.restore']), null, 'its link is saved: no draft to put back');
+  await page.wait(60_000);
+  assert.equal(page.gets.length, 1, 'ended: read no more');
+  assert.equal(page.refreshes.length, 0);
+});
+
+test('in English, the item says its link is saved and its page cannot be read for now', async (t) => {
+  const page = await home(t, { locale: 'en', statuses: [status('partial', [stuck('b')])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(subs(page), [en['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [
+    en['state.processing.needs_action'] + en['error.fetch.keep_link'] + en['error.retry'],
+  ]);
+});
+
+test('fetched again in the session that saved it: the save is read at once and followed to its end', async (t) => {
+  const page = await home(t, {
+    statuses: [
+      status('partial', [article('a'), stuck('b')]),
+      status('processing', [article('a'), article('b', { status: 'processing' })]),
+      status('completed', [article('a'), article('b')]),
+    ],
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.checks(), checks + 1, 'whose session it is, asked first');
+  assert.deepEqual(page.refreshes, [{ resource: resource(2), body: { target: 'content' } }]);
+  assert.equal(page.button(AGAIN), null, 'asked: no retry until the save is read after the answer');
+  assert.equal(page.button(KEEP), null, 'nor its link kept meanwhile');
+  await page.wait(0); // read again at once
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['state.processing.processing']]);
+  await page.wait(1000);
+  assert.deepEqual(metas(page), [zh['receipt.done'], zh['receipt.done']]);
+  assert.equal(page.refreshes.length, 1);
+});
+
+for (const [refused, code] of [
+  [409, 'invalid_state'],
+  [404, 'not_found'],
+] as const) {
+  test(`fetched again and refused (${refused}): the save is read again, and the item has no retry on this receipt`, async (t) => {
+    const page = await home(t, {
+      statuses: [status('partial', [stuck('b')])],
+      refreshed: () => json(refused, { error: { code } }),
+    });
+    await page.type(ARTICLE);
+    await page.enter();
+    await page.wait(0);
+    await act(async () => page.button(AGAIN)?.click());
+    await settle();
+    await page.wait(0);
+    assert.equal(page.gets.length, 2, 'read again');
+    assert.deepEqual(metas(page), [NEEDS + KEEP], 'nothing more to fetch: its link can still be kept');
+    await page.wait(60_000);
+    assert.equal(page.refreshes.length, 1);
+  });
+}
+
+test('fetched again with no good answer (a server error, or none in time): the retry is back once the save is read', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: (n) => (n === 1 ? json(503, { error: { code: 'unavailable' } }) : 'hang'),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(SAVE_WAIT_MS - 1);
+  assert.deepEqual([page.gets.length, metas(page)], [2, [NEEDS]], 'no answer yet: waiting');
+  await page.wait(1); // given up
+  await page.wait(0);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP + AGAIN]);
+  assert.equal(page.refreshes.length, 2);
+});
+
+test('fetched again and answered 403: nothing is read, and the browser is another session now, as for a retry', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')])],
+    refreshed: () => json(403, { error: { code: 'csrf_failed' } }),
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const checks = page.checks();
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(10_000);
+  assert.equal(page.refreshes.length, 1);
+  assert.equal(page.gets.length, 1, 'not done: the save is not read');
+  // before it is sent (inThisSession); after its 403, once (recheck); then the home page's own check of its session
+  assert.equal(page.checks() - checks, 3);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in another session now: not fetched again (ADR-037)');
+});
+
+test('a read begun before the answer, landing after it, does not give the retry back', async (t) => {
+  let land = () => {};
+  const going = [article('a', { status: 'processing' }), stuck('b')];
+  const page = await home(t, {
+    statuses: [
+      status('processing', going),
+      status('processing', going),
+      status('processing', [article('a', { status: 'processing' }), article('b', { status: 'processing' })]),
+    ],
+    held: (n) =>
+      n === 2
+        ? new Promise<void>((resolve) => {
+            land = resolve;
+          })
+        : undefined,
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  await page.wait(POLL_FIRST_MS); // the next read begins, its answer held
+  assert.equal(page.gets.length, 2);
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  assert.equal(page.refreshes.length, 1);
+  await act(async () => land());
+  await settle();
+  assert.equal(page.button(AGAIN), null, 'read before the answer: not what the item is now');
+  await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 3);
+  assert.deepEqual(metas(page), [zh['state.processing.processing'], zh['state.processing.processing']]);
+});
+
+test('fetched again late in its hour: the save is followed an hour from the answer, each second at first', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('processing', [article('b', { status: 'processing' })])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  await page.later(POLL_FOR_MS - 1000); // a second of its hour left
+  await act(async () => page.button(AGAIN)?.click());
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 12, 'each second, its hour begun again');
+});
+
+test('signed in again as the same user, an item of the earlier session is not fetched again; its link can be kept', async (t) => {
+  const me = lin();
+  const page = await home(t, { users: [me, me], statuses: [status('partial', [stuck('b')])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  const original = globalThis.fetch;
+  let ended = false;
+  globalThis.fetch = (async (url: string, init?: RequestInit) =>
+    url.endsWith('/auth/me') && !ended
+      ? ((ended = true), json(401, { error: { code: 'not_authenticated' } }))
+      : original(url, init)) as typeof fetch;
+  await act(async () => page.button(AGAIN)?.click()); // the session has ended meanwhile
+  await settle();
+  assert.equal(page.bar(), null, 'signed out');
+  await page.signIn();
+  await page.wait(0);
+  assert.equal(page.refreshes.length, 0);
+  assert.deepEqual(metas(page), [NEEDS + KEEP], 'saved in an earlier session: not fetched again in this one');
+});
+
+test('its link kept: nothing is sent, and the item shows saved and done, read again or not', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('a'), stuck('b')])],
+    refreshed: () => json(409, { error: { code: 'invalid_state' } }),
+  });
+  await page.type('https://e.org/a https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  const [keepA] = [...(page.section()?.querySelectorAll('button') ?? [])].filter((b) => b.textContent === KEEP);
+  await act(async () => keepA?.click());
+  await settle();
+  assert.equal(page.checks(), 0, 'nothing asked');
+  assert.deepEqual(subs(page), [zh['receipt.saved'], zh['receipt.fetch_blocked']]);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP + AGAIN]);
+  await act(async () => page.button(AGAIN)?.click()); // the other item, fetched again: the save is read again
+  await settle();
+  await page.wait(0);
+  assert.equal(page.gets.length, 2);
+  assert.deepEqual(metas(page), [zh['receipt.done'], NEEDS + KEEP], 'still kept as its link');
+  assert.deepEqual(
+    page.refreshes.map((r) => r.resource),
+    [resource(2)],
+  );
+});
+
+test('a save whose only items not made are pages not to be had does not wait: the twelve after it push it out', async (t) => {
+  const page = await home(t, {
+    statuses: [status('partial', [stuck('b')]), status('completed', [item({ status: 'succeeded' })])],
+  });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < RECEIPTS_KEPT; n += 1) {
+    await page.type(`https://e.org/${n}`);
+    await page.enter();
+    await page.wait(0);
+  }
+  assert.equal(page.rows().length, RECEIPTS_KEPT);
+  assert.equal(page.button(KEEP), null, 'pushed out');
+});
+
+test('a save with a failed item too: its draft back on the failed one, the blocked one with its own remedies', async (t) => {
+  const own = item({ id: 'x', status: 'failed', warnings: ['ITEM_FAILED'], title: 'https://e.org/x' });
+  const page = await home(t, { statuses: [status('partial', [own, stuck('b')])] });
+  await page.type('https://e.org/x https://e.org/b 两篇');
+  await page.enter();
+  await page.wait(0);
+  assert.deepEqual(metas(page), [FAILED + zh['receipt.restore'], NEEDS + KEEP + AGAIN]);
+});
+
+test('a save is followed an hour: each second for ten seconds, every three for ten minutes, then every thirty', async (t) => {
+  const page = await home(t, { statuses: [status('processing', [item({ status: 'processing' })])] });
+  await page.type(ARTICLE);
+  await page.enter();
+  await page.wait(0);
+  for (let n = 0; n < 10; n += 1) await page.wait(POLL_FIRST_MS);
+  assert.equal(page.gets.length, 11, 'each second for ten seconds');
+  await page.wait(POLL_LATER_MS);
+  assert.equal(page.gets.length, 12, 'then every three');
+  await page.later(POLL_FAST_FOR_MS); // ten minutes on: the read due now, the next thirty seconds after it
+  await page.wait(0);
+  assert.equal(page.gets.length, 13);
+  await page.wait(POLL_SLOW_MS - 1);
+  assert.equal(page.gets.length, 13);
+  await page.wait(1);
+  assert.equal(page.gets.length, 14, 'every thirty');
+  await page.later(POLL_FOR_MS); // past its hour
+  await page.wait(POLL_SLOW_MS);
+  assert.equal(page.gets.length, 14, 'its hour over: read no more');
 });
