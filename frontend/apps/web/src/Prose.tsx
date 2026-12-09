@@ -2,6 +2,7 @@
 // components, never HTML of its own. Marks nest as their ranges do; one that crosses another's boundary is left out (its
 // text kept), as the Markdown export does (ADR-072).
 import { createContext, type ReactNode, useContext, useState } from 'react';
+import { type Painted, pieces } from './annotations.ts';
 import { useText } from './I18nProvider.tsx';
 import { Button } from './ui/Button.tsx';
 import { Dialog } from './ui/Dialog.tsx';
@@ -37,6 +38,16 @@ export interface ImagesRetry {
 /** Where the text is an item's, the reader gives the retry; elsewhere there is none, and no button. */
 export const Retry = createContext<ImagesRetry | null>(null);
 
+/**
+ * The highlights the reader paints (T027, ADR-079 point 2): by block id, the stretches of its text. Elsewhere (search
+ * snippets, the answer's citations) there are none.
+ */
+export interface Highlighting {
+  byBlock: ReadonlyMap<string, readonly Painted[]>;
+}
+export const Highlights = createContext<Highlighting | null>(null);
+type Paint = { list: readonly Painted[] } | null;
+
 /** Whether an image can be fetched again (ADR-071): missing, with its address (the images job's own test). */
 export const retryable = (block: Block) =>
   block.type === 'image' && block.attrs.image_state === 'missing' && typeof block.attrs.src === 'string';
@@ -60,8 +71,29 @@ function lines(text: string, key: string): ReactNode[] {
   return text.split('\n').flatMap((line, n) => (n === 0 ? [line] : [<br key={`${key}-${n}`} />, line]));
 }
 
+/**
+ * text[from, to) with its line breaks kept, a highlight's pieces in `<mark>`: a highlight that crosses a mark's edge is
+ * painted in pieces, one on each side, all of it the same annotation's.
+ */
+function leaves(text: string, from: number, to: number, paint: Paint): ReactNode[] {
+  if (paint === null) return lines(text.slice(from, to), `t${from}`);
+  return pieces(from, to, paint.list).flatMap(([start, end, over]) => {
+    const shown = lines(text.slice(start, end), `t${start}`);
+    if (over === null) return shown;
+    return (
+      <mark
+        key={`h${start}`}
+        className={`hl hl--${over.color}${over.noted ? ' hl--noted' : ''}`}
+        data-annotation={over.id}
+      >
+        {shown}
+      </mark>
+    );
+  });
+}
+
 /** text[lo, hi) with the marks within it, each nested in the one before it that holds it. */
-function marked(text: string, lo: number, hi: number, marks: Mark[], linked: boolean): ReactNode[] {
+function marked(text: string, lo: number, hi: number, marks: Mark[], linked: boolean, paint: Paint): ReactNode[] {
   const out: ReactNode[] = [];
   let pos = lo;
   let rest = marks;
@@ -69,20 +101,19 @@ function marked(text: string, lo: number, hi: number, marks: Mark[], linked: boo
     const [mark, ...others] = rest as [Mark, ...Mark[]];
     const inside = others.filter((other) => other.start < mark.end && other.end <= mark.end);
     rest = others.filter((other) => other.start >= mark.end);
-    out.push(...lines(text.slice(pos, mark.start), `t${pos}`));
-    out.push(span(mark, text, inside, linked));
+    out.push(...leaves(text, pos, mark.start, paint));
+    out.push(span(mark, text, inside, linked, paint));
     pos = mark.end;
   }
-  out.push(...lines(text.slice(pos, hi), `t${pos}`));
+  out.push(...leaves(text, pos, hi, paint));
   return out;
 }
 
-function span(mark: Mark, text: string, inner: Mark[], linked: boolean): ReactNode {
+function span(mark: Mark, text: string, inner: Mark[], linked: boolean, paint: Paint): ReactNode {
   const key = `m${mark.start}-${mark.end}-${mark.type}`;
-  const raw = text.slice(mark.start, mark.end);
-  if (mark.type === 'code') return <code key={key}>{raw}</code>;
+  if (mark.type === 'code') return <code key={key}>{leaves(text, mark.start, mark.end, paint)}</code>;
   const href = mark.type === 'link' && !linked && typeof mark.href === 'string' && SCHEMES.test(mark.href);
-  const shown = marked(text, mark.start, mark.end, inner, linked || href);
+  const shown = marked(text, mark.start, mark.end, inner, linked || href, paint);
   if (href)
     return (
       <a key={key} href={mark.href as string} target="_blank" rel="noopener noreferrer">
@@ -101,9 +132,15 @@ function span(mark: Mark, text: string, inner: Mark[], linked: boolean): ReactNo
   return <span key={key}>{shown}</span>;
 }
 
-export function Inline({ text, marks }: { text: string; marks?: unknown }) {
-  return <>{marked(text, 0, text.length, marksOf(marks, text.length), false)}</>;
+export function Inline({ text, marks, paint = null }: { text: string; marks?: unknown; paint?: Paint }) {
+  return <>{marked(text, 0, text.length, marksOf(marks, text.length), false, paint)}</>;
 }
+
+/** The highlights of a block, from the reader's (none elsewhere). */
+const paintOf = (highlights: Highlighting | null, id: string): Paint => {
+  const list = highlights?.byBlock.get(id);
+  return list ? { list } : null;
+};
 
 /** Each block, in order: a list's items, a heading's anchor (`h-` and its id) for the contents. */
 export function Blocks({ blocks }: { blocks: Block[] }) {
@@ -132,7 +169,9 @@ function One({ block }: { block: Block }) {
 
 function Shown({ block }: { block: Block }) {
   const { type, attrs } = block;
-  const inline = <Inline text={block.text} marks={attrs.marks} />;
+  const highlights = useContext(Highlights);
+  const paint = paintOf(highlights, block.id);
+  const inline = <Inline text={block.text} marks={attrs.marks} paint={paint} />;
   const children = block.children.length > 0 && <Blocks blocks={block.children} />;
   switch (type) {
     case 'heading': {
@@ -146,7 +185,7 @@ function Shown({ block }: { block: Block }) {
         <li key={item.id}>
           {item.type === 'list_item' ? (
             <>
-              <Inline text={item.text} marks={item.attrs.marks} />
+              <Inline text={item.text} marks={item.attrs.marks} paint={paintOf(highlights, item.id)} />
               <Blocks blocks={item.children} />
             </>
           ) : (
@@ -165,13 +204,21 @@ function Shown({ block }: { block: Block }) {
         </blockquote>
       );
     case 'code':
-      return <Code code={typeof attrs.raw_code === 'string' ? attrs.raw_code : block.text} language={attrs.language} />;
-    case 'math':
-      return attrs.notation === 'tex' ? (
-        <pre className="math math--block">{block.text}</pre>
-      ) : (
-        <p className="math math--block">{block.text}</p>
+      return (
+        <Code
+          code={typeof attrs.raw_code === 'string' ? attrs.raw_code : block.text}
+          language={attrs.language}
+          paint={paint}
+        />
       );
+    case 'math': {
+      const shown = leaves(block.text, 0, block.text.length, paint);
+      return attrs.notation === 'tex' ? (
+        <pre className="math math--block">{shown}</pre>
+      ) : (
+        <p className="math math--block">{shown}</p>
+      );
+    }
     case 'table':
       return <Table attrs={attrs} text={block.text} />;
     case 'image':
@@ -196,7 +243,7 @@ function Shown({ block }: { block: Block }) {
 }
 
 /** docs/36 §5: monospaced, indentation kept, scrolled across rather than wrapped, copied as written. */
-function Code({ code, language }: { code: string; language: unknown }) {
+function Code({ code, language, paint }: { code: string; language: unknown; paint: Paint }) {
   const text = useText();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
@@ -218,7 +265,7 @@ function Code({ code, language }: { code: string; language: unknown }) {
         </Button>
       </div>
       <pre tabIndex={0}>
-        <code>{code}</code>
+        <code>{paint === null ? code : leaves(code, 0, code.length, paint)}</code>
       </pre>
     </div>
   );

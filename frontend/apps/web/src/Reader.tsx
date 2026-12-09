@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { type Annotation, type Painted, painted } from './annotations.ts';
 import { ApiFailure } from './api.ts';
 import { useText } from './I18nProvider.tsx';
 import type { MessageKey } from './i18n.ts';
 import { followed, jobOf } from './probes.ts';
-import { type Block, Blocks, Inline, Retry } from './Prose.tsx';
+import { type Block, Blocks, Highlights, Inline, Retry } from './Prose.tsx';
 import { navigate } from './router.ts';
 import { useApi } from './session.tsx';
 import { Button } from './ui/Button.tsx';
@@ -43,7 +44,8 @@ type Loaded =
   | { state: 'loading' }
   | { state: 'missing' } // not found: none, another workspace's, or gone meanwhile
   | { state: 'failed' }
-  | { state: 'ready'; resource: Resource; content: Content | null };
+  | Ready;
+type Ready = { state: 'ready'; resource: Resource; content: Content | null; notes: Annotation[] };
 
 /** The headings of the contents (levels 1–3), in document order, folded ones too, excluded ones not. */
 function headings(blocks: Block[], into: Block[] = []): Block[] {
@@ -74,24 +76,38 @@ export function Reader({ id }: { id: string }) {
     left.current = over;
     return () => over.abort();
   }, []);
+  // The item, its current text and the notes on it, read together: a new current version (an images retry makes one)
+  // has its own id, and the notes moved to it (ADR-078) name it.
+  const item = useCallback(
+    async (signal: AbortSignal): Promise<Ready> => {
+      const resource = await call<Resource>('GET', `/resources/${id}`, undefined, { signal });
+      const [content, notes] =
+        resource.current_version_id === null || resource.is_encrypted
+          ? [null, []]
+          : await Promise.all([
+              call<Content>('GET', `/resources/${id}/content`, undefined, { signal }),
+              call<{ items: Annotation[] }>('GET', `/resources/${id}/annotations`, undefined, { signal }).then(
+                (list) => list.items,
+              ),
+            ]);
+      return { state: 'ready', resource, content, notes };
+    },
+    [call, id],
+  );
   useEffect(() => {
     const stop = new AbortController();
     setLoaded({ state: 'loading' });
     (async () => {
       try {
-        const resource = await call<Resource>('GET', `/resources/${id}`, undefined, { signal: stop.signal });
-        const content =
-          resource.current_version_id === null || resource.is_encrypted
-            ? null
-            : await call<Content>('GET', `/resources/${id}/content`, undefined, { signal: stop.signal });
-        if (!stop.signal.aborted) setLoaded({ state: 'ready', resource, content });
+        const ready = await item(stop.signal);
+        if (!stop.signal.aborted) setLoaded(ready);
       } catch (failure) {
         if (stop.signal.aborted) return;
         setLoaded({ state: failure instanceof ApiFailure && failure.status === 404 ? 'missing' : 'failed' });
       }
     })();
     return () => stop.abort();
-  }, [call, id, attempt]);
+  }, [item, attempt]);
 
   // ADR-076: the contents follow the reading. The current section is the last heading listed whose top has passed the
   // upper third of the window; at the end of a page scrolled down, the last one.
@@ -171,9 +187,10 @@ export function Reader({ id }: { id: string }) {
         )}
       </main>
     );
-  const { resource, content } = loaded;
+  const { resource, content, notes } = loaded;
   // ADR-075: the images not fetched are fetched again (refreshResource, ADR-071), the job followed to its end (or a
-  // 409: one under way already, or none left), then the text read again. Those still missing can be retried again.
+  // 409: one under way already, or none left), then the item read again (its text, a new version, and the notes moved to
+  // it). Those still missing can be retried again.
   const retryImages = async () => {
     const over = left.current;
     if (!over) return;
@@ -196,14 +213,17 @@ export function Reader({ id }: { id: string }) {
         (await followed((signal) => call('GET', job.path, undefined, { signal }), job.id, over.signal)) === null
       )
         return; // the page left
-      const fresh = await call<Content>('GET', `/resources/${id}/content`, undefined, { signal: over.signal });
+      const fresh = await item(over.signal);
       if (over.signal.aborted) return;
-      setLoaded({ state: 'ready', resource, content: fresh });
+      setLoaded(fresh);
       setImages('tried');
     } catch {
       if (!over.signal.aborted) setImages('tried');
     }
   };
+  const version = resource.current_version_id ?? '';
+  // ADR-079 point 2: the notes on the version shown, painted where their quotes are.
+  const paint = content ? painted(content.blocks, notes, version) : new Map<string, Painted[]>();
   const toc = view === 'clean' && content ? headings(content.blocks) : [];
   const mark = markFor(resource.type, resource.subtype);
   return (
@@ -270,7 +290,9 @@ export function Reader({ id }: { id: string }) {
             <Retry.Provider
               value={{ busy: images === 'busy', tried: images === 'tried', retry: () => void retryImages() }}
             >
-              <Blocks blocks={content.blocks} />
+              <Highlights.Provider value={{ byBlock: paint }}>
+                <Blocks blocks={content.blocks} />
+              </Highlights.Provider>
             </Retry.Provider>
           ) : (
             <p className="muted">

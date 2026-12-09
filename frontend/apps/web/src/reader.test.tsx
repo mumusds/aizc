@@ -137,6 +137,7 @@ async function reader(path = `/item/${ID}`, answers: Answers = {}) {
     if (at === '/settings/preferences') return json(200, {});
     if (at === `/resources/${ID}`) return answers.resource?.() ?? json(200, RESOURCE);
     if (at === `/resources/${ID}/content`) return answers.content?.() ?? json(200, CONTENT);
+    if (at === `/resources/${ID}/annotations`) return json(200, { items: [] }); // the notes' own tests: highlights.test.tsx
     if (at === `/resources/${ID}/refresh` && answers.refresh) return answers.refresh();
     if (at === `/jobs/${JOB}` && answers.job) return answers.job();
     throw new Error(`unexpected ${url}`);
@@ -176,7 +177,7 @@ test('the item comes with its title, type, source and the model summary, its tex
   const { container, asked } = await reader();
   assert.deepEqual(
     asked.filter((each) => each.includes('/resources/')),
-    [`GET /resources/${ID}`, `GET /resources/${ID}/content`],
+    [`GET /resources/${ID}`, `GET /resources/${ID}/content`, `GET /resources/${ID}/annotations`],
   );
   assert.equal(container.querySelector('h1.article__title')?.textContent, '向量检索入门');
   const meta = container.querySelector('.article__meta') as HTMLElement;
@@ -468,6 +469,8 @@ const job = (state: string) => json(200, { id: JOB, type: 'images', state, attem
 const REFRESH = `POST /resources/${ID}/refresh {"target":"content"}`;
 const CONTENT_READ = `GET /resources/${ID}/content`;
 const JOB_READ = `GET /jobs/${JOB}`;
+// After a retry the item is read again: the images job makes a new version, and the notes on it name it (ADR-079).
+const READ_AGAIN = [`GET /resources/${ID}`, CONTENT_READ, `GET /resources/${ID}/annotations`];
 
 test('an image not fetched is fetched again on request: its job followed to the end, then the text read again', async (t) => {
   let reads = 0;
@@ -504,7 +507,7 @@ test('an image not fetched is fetched again on request: its job followed to the 
   assert.equal(buttons().length, 2);
   await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
   await flush();
-  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, JOB_READ, CONTENT_READ]);
+  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, JOB_READ, ...READ_AGAIN]);
   const text = prose(container);
   assert.equal(text.querySelector('figure img')?.getAttribute('src'), `/api/v1/assets/${ARTIFACT}`);
   // The one left has no address now: it cannot be fetched again, and is said to be missing, with no button.
@@ -531,7 +534,7 @@ test('a retry that leaves images missing says so, and can be asked again; a 409 
   await click(button());
   await act(async () => t.mock.timers.tick(FOLLOW_FIRST_MS));
   await flush();
-  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, CONTENT_READ]); // the job failed: the text as it is now
+  assert.deepEqual(asked.slice(before), [REFRESH, JOB_READ, ...READ_AGAIN]); // the job failed: the text as it is now
   assert.deepEqual(
     [said(), button()?.disabled, button()?.textContent],
     [zh['reader.image_still_missing'], false, zh['error.retry']],
@@ -540,7 +543,7 @@ test('a retry that leaves images missing says so, and can be asked again; a 409 
   before = asked.length;
   await click(button());
   await flush();
-  assert.deepEqual(asked.slice(before), [REFRESH, CONTENT_READ]);
+  assert.deepEqual(asked.slice(before), [REFRESH, ...READ_AGAIN]);
   assert.equal(said(), zh['reader.image_still_missing']);
   // Not sent, or not known sent: said the same, nothing followed, the text not read.
   for (const answered of ['503', '200']) {

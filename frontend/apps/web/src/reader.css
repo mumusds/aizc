@@ -289,6 +289,28 @@
     min-height: var(--s-7);
   }
 }
+/* Highlights (ADR-079 point 2): the prototype's mark, 34% of the colour's hue under the text, the text's own colour. */
+.hl {
+  background: color-mix(in srgb, var(--hue-amber) 34%, transparent);
+  color: inherit;
+  padding: 0;
+}
+.hl--green {
+  background: color-mix(in srgb, var(--hue-green) 34%, transparent);
+}
+.hl--blue {
+  background: color-mix(in srgb, var(--hue-blue) 34%, transparent);
+}
+.hl--pink {
+  background: color-mix(in srgb, var(--hue-rose) 34%, transparent);
+}
+.hl--none {
+  background: none;
+}
+.hl--none.hl--noted {
+  text-decoration: underline dotted var(--text-3);
+  text-underline-offset: 0.2em;
+}
 @media (max-width: 1100px) {
   .reader {
     grid-template-columns: minmax(0, var(--reader-max));
