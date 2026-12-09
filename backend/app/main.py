@@ -13,7 +13,7 @@ from sqlalchemy import Engine
 
 from app import commands, errors
 from app.ai.fake import Fake
-from app.api import ai_probe, ai_settings, assets, auth, ingestions, preferences, search, tokens
+from app.api import ai_probe, ai_settings, assets, auth, ingestions, preferences, resources, search, tokens
 from app.api import commands as commands_api
 from app.api import jobs as jobs_api
 from app.config import AppConfig, load_app_config
@@ -61,6 +61,7 @@ def create_app(config: AppConfig | None = None, *, engine: Engine | None = None,
             *ingestions.router.routes,
             *jobs_api.router.routes,
             *assets.router.routes,
+            *resources.router.routes,
         ],
     )
     app.state.config = config

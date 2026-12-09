@@ -1,0 +1,410 @@
+"""refreshResource's content target (ADR-052), against the live database and a local site the test controls: an
+article whose fetch was blocked, or failed for good, has its latest fetch job queued again within retryJob's bound
+(ADR-040); getIngestion shows its item processing at once, and the worker ends it as the first time (ADR-050). Anything
+else is 409 invalid_state, with nothing changed."""
+
+import json
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+import httpx2 as httpx
+import pytest
+from conftest import Account, LiveDatabase, browser, sign_in, writes
+from fastapi import FastAPI
+from jsonschema import Draft202012Validator, FormatChecker
+from sqlalchemy import Engine
+from test_cancel_retry_api import Background, blockers, cancel, end, issue, waiting
+from test_fetch import Site, reply
+from test_fetch_job import (
+    HTML,
+    PAGE,
+    alone,
+    config,
+    dns,
+    engine,
+    fail_three_times,
+    fetch_count,
+    fetch_job_id,
+    fetch_jobs,
+    link,
+    resource_of,
+    run,
+    saver,
+    site,
+    sites,
+)
+from test_ingestions_api import Saver
+
+from app.api.jobs import ATTEMPTS_MAX
+
+__all__ = ["alone", "config", "dns", "engine", "run", "saver", "site", "sites"]  # fixtures
+PATH = "/api/v1/resources/{id}/refresh"
+CONTENT = {"target": "content"}
+
+
+def refresh(
+    saver: Saver, resource: Any, body: Any = None, headers: dict[str, str] | None = None, *, valid: bool = True
+) -> httpx.Response:
+    """refreshResource at the contract's path, its request body checked against RefreshRequest (or found not to
+    match it, when `valid` is False), its answer always."""
+    sent = CONTENT if body is None else body
+    _, _, op = saver.contract.operations["refreshResource"]
+    schema = op["requestBody"]["content"]["application/json"]["schema"]
+    checker = Draft202012Validator(
+        {"$ref": "urn:techvault:openapi" + schema["$ref"]},
+        registry=saver.contract.registry,
+        format_checker=FormatChecker(),
+    )
+    assert checker.is_valid(sent) == valid, sent
+    response = saver.page.post(
+        PATH.replace("{id}", str(resource)),
+        content=json.dumps(sent),
+        headers=(writes(saver.csrf) if headers is None else headers) | {"Content-Type": "application/json"},
+    )
+    saver.contract.check("refreshResource", response)
+    return response
+
+
+def blocked(saver: Saver, site: Site, run: Callable[..., None], path: str = "/a") -> tuple[dict[str, Any], str, Any]:
+    """A saved article whose page was not found: its fetch job blocked (http_404), its item needing action."""
+    url = link(site, path)
+    receipt = saver.save(url)
+    run()
+    assert fetch_jobs(saver)[0][:3] == ("blocked", 1, "http_404")
+    return receipt, url, resource_of(saver, url)[0]
+
+
+def job_row(saver: Saver) -> tuple[Any, ...]:
+    """The workspace's one fetch job: state, attempt, max_attempts, error code, lease token, whether it is due."""
+    (row,) = saver.rows(
+        """SELECT state, attempt, max_attempts, error_code, lease_token, next_run_at <= clock_timestamp()
+           FROM jobs WHERE workspace_id = %s AND type = 'fetch'""",
+        saver.account.workspace_id,
+    )
+    return row
+
+
+def code(response: httpx.Response) -> tuple[int, str]:
+    """The status, and the error's code when it is an error ("" for a success)."""
+    return response.status_code, response.json()["error"]["code"] if response.status_code >= 400 else ""
+
+
+def item_of(saver: Saver, receipt: dict[str, Any]) -> tuple[str, str, list[str]]:
+    status = saver.status(receipt["ingestion_id"])
+    (item,) = status["items"]
+    return status["status"], item["status"], item["warnings"]
+
+
+# ---------------------------------------------------------------- fetched again
+
+
+def test_a_blocked_article_is_fetched_again_shown_at_once_and_kept_once_its_page_is_there(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    receipt, url, resource = blocked(saver, site, run)
+    site.routes["/a"] = reply(200, PAGE, HTML)  # the page is there now
+    response = refresh(saver, resource)
+    assert response.status_code == 202
+    job = fetch_job_id(saver)
+    assert response.json() == {"job_id": str(job), "status_url": f"/api/v1/jobs/{job}"}
+    # queued, due now, one round more on top of the attempt it made, its error and lease gone
+    assert job_row(saver) == ("queued", 1, 4, None, None, True)
+    assert item_of(saver, receipt) == ("processing", "processing", [])  # before the worker takes it
+    assert resource_of(saver, url)[1:3] == ("needs_action", None)  # the rows wait for the worker
+    run()
+    assert item_of(saver, receipt) == ("completed", "succeeded", [])
+    _, processing, artifact, _, _ = resource_of(saver, url)
+    assert processing == "partial" and artifact is not None
+    assert fetch_jobs(saver)[0][:3] == ("succeeded", 2, None)
+    assert fetch_count(saver) == 2  # each attempt counted
+
+
+def test_a_fetch_that_failed_for_good_is_fetched_again(
+    saver: Saver, site: Site, engine: Engine, config: Any, run: Callable[..., None]
+) -> None:
+    site.routes["/a"] = reply(200, PAGE, HTML)
+    url = link(site, "/a")
+    receipt = saver.save(url)
+    run(fetches=0)
+    fail_three_times(saver, engine, config)  # no object store: each write-back raised
+    assert job_row(saver)[:4] == ("failed", 3, 3, "handler_error")
+    assert refresh(saver, resource_of(saver, url)[0]).status_code == 202
+    assert job_row(saver) == ("queued", 3, 6, None, None, True)
+    assert item_of(saver, receipt) == ("processing", "processing", [])
+    run()
+    assert item_of(saver, receipt) == ("completed", "succeeded", [])
+    assert resource_of(saver, url)[2] is not None
+
+
+def test_a_page_still_not_there_blocks_the_job_again(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    receipt, url, resource = blocked(saver, site, run)
+    assert refresh(saver, resource).status_code == 202
+    run()
+    assert fetch_jobs(saver)[0][:3] == ("blocked", 2, "http_404")
+    assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
+    assert resource_of(saver, url)[1:3] == ("needs_action", None)
+    assert refresh(saver, resource).status_code == 202  # and again, while attempts are left
+    assert job_row(saver)[:3] == ("queued", 2, 5)
+
+
+def test_an_address_the_fetcher_refuses_is_refused_again_without_a_request(
+    saver: Saver, site: Site, run: Callable[..., None], dns: dict[str, list[list[str]]]
+) -> None:
+    dns["elsewhere.test"] = [["127.0.0.2"]]  # loopback, not listed
+    url = f"http://elsewhere.test:{site.port}/a"
+    receipt = saver.save(url)
+    run()
+    assert job_row(saver)[:4] == ("blocked", 1, 3, "address_not_allowed")
+    assert refresh(saver, resource_of(saver, url)[0]).status_code == 202
+    assert item_of(saver, receipt) == ("processing", "processing", [])
+    run()
+    assert job_row(saver)[:4] == ("blocked", 2, 4, "address_not_allowed")
+    assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
+    assert site.requests == []
+
+
+def test_a_job_runs_at_most_twelve_times_however_often_it_is_fetched_again(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    receipt, _, resource = blocked(saver, site, run)
+    with saver.db.admin() as su:
+        su.execute("UPDATE jobs SET attempt = 11, max_attempts = 11 WHERE id = %s", (fetch_job_id(saver),))
+    assert refresh(saver, resource).status_code == 202
+    assert job_row(saver)[:3] == ("queued", 11, ATTEMPTS_MAX)  # 11 + 3, cut to 12: one try left
+    run()
+    assert job_row(saver)[:4] == ("blocked", ATTEMPTS_MAX, ATTEMPTS_MAX, "http_404")
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert job_row(saver)[:3] == ("blocked", ATTEMPTS_MAX, ATTEMPTS_MAX)
+    assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
+
+
+def test_the_save_fetched_again_can_be_cancelled_before_the_worker_takes_it(
+    saver: Saver, site: Site, run: Callable[..., None]
+) -> None:
+    receipt, _, resource = blocked(saver, site, run)
+    assert refresh(saver, resource).status_code == 202
+    sent = len(site.requests)
+    assert cancel(saver, receipt["ingestion_id"]).status_code == 200  # in progress, as getIngestion shows it
+    run()
+    assert len(site.requests) == sent
+    assert item_of(saver, receipt)[:2] == ("cancelled", "cancelled")
+    assert fetch_jobs(saver)[0][0] == "cancelled"
+
+
+# ---------------------------------------------------------------- nothing to fetch again
+
+
+def trash(saver: Saver, resource: Any) -> None:
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s", (resource,))
+
+
+def no_article(saver: Saver, resource: Any) -> None:
+    with saver.db.admin() as su:
+        su.execute("UPDATE resources SET type = 'website', subtype = 'bookmark' WHERE id = %s", (resource,))
+
+
+def an_original(saver: Saver, resource: Any) -> None:
+    with saver.db.admin() as su:
+        made = su.execute(
+            """INSERT INTO artifacts(workspace_id, object_key, sha256, size_bytes, media_type, state)
+               SELECT workspace_id, workspace_id || '/ab/' || repeat('ab', 32), repeat('ab', 32), 1, 'text/html',
+                      'available'
+               FROM resources WHERE id = %s RETURNING id""",
+            (resource,),
+        ).fetchone()
+        assert made is not None
+        su.execute("UPDATE resources SET source_artifact_id = %s WHERE id = %s", (made[0], resource))
+
+
+def job_state(state: str) -> Callable[[Saver, Any], None]:
+    def change(saver: Saver, _resource: Any) -> None:
+        held = state == "running"  # a running job holds a lease (the table's CHECK)
+        with saver.db.admin() as su:
+            su.execute(
+                "UPDATE jobs SET state = %s,"
+                " lease_token = CASE WHEN %s THEN gen_random_uuid() END,"
+                " lease_expires_at = CASE WHEN %s THEN now() + interval '1 minute' END WHERE id = %s",
+                (state, held, held, fetch_job_id(saver)),
+            )
+
+    change.__name__ = f"job_{state}"
+    return change
+
+
+def no_job(saver: Saver, _resource: Any) -> None:
+    """Its row cleared after its retention (docs/16)."""
+    with saver.db.admin() as su:
+        su.execute("DELETE FROM jobs WHERE id = %s", (fetch_job_id(saver),))
+
+
+def a_later_job(saver: Saver, resource: Any) -> None:
+    """A later fetch job of the resource's, one that succeeded: the latest is the one that counts."""
+    later = uuid.uuid4()
+    with saver.db.admin() as su:
+        su.execute(
+            """INSERT INTO jobs(id, workspace_id, type, payload, dedupe_key, state, attempt, created_at)
+               SELECT %s, workspace_id, 'fetch', payload, %s, 'succeeded', 1, created_at + interval '1 second'
+               FROM jobs WHERE id = %s""",
+            (later, f"fetch:later:{later}", fetch_job_id(saver)),
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        trash,
+        no_article,
+        an_original,
+        *(job_state(state) for state in ("queued", "retry_wait", "running", "succeeded", "cancelled")),
+        a_later_job,
+    ],
+    ids=lambda change: change.__name__,
+)
+def test_an_article_with_nothing_to_fetch_again_is_invalid_state_and_left_as_it_is(
+    saver: Saver, site: Site, run: Callable[..., None], change: Callable[[Saver, Any], None]
+) -> None:
+    _, url, resource = blocked(saver, site, run)
+    change(saver, resource)
+    jobs_before, resource_before = fetch_jobs(saver), resource_of(saver, url)
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert (fetch_jobs(saver), resource_of(saver, url)) == (jobs_before, resource_before)
+
+
+def test_an_article_whose_job_is_gone_is_invalid_state(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    receipt, _, resource = blocked(saver, site, run)
+    no_job(saver, resource)
+    assert code(refresh(saver, resource)) == (409, "invalid_state")
+    assert fetch_jobs(saver) == []
+    assert item_of(saver, receipt) == ("partial", "needs_action", ["FETCH_BLOCKED"])
+
+
+@pytest.mark.parametrize("text", ["一条笔记，没有链接", "https://github.com/acme/tool", "https://e.org/x 只要链接"])
+def test_a_resource_that_was_never_fetched_is_invalid_state(saver: Saver, run: Callable[..., None], text: str) -> None:
+    """A note, a repository, and a link saved as its link only (fetch_content false): no fetch job of their own."""
+    receipt = saver.save(text, options={"fetch_content": False}) if "只要链接" in text else saver.save(text)
+    run()
+    (item,) = saver.status(receipt["ingestion_id"])["items"]
+    assert item["status"] == "succeeded" and fetch_jobs(saver) == []
+    assert code(refresh(saver, item["resource_id"])) == (409, "invalid_state")
+    assert fetch_jobs(saver) == []
+
+
+@pytest.mark.parametrize("target", ["metadata", "ai", "index"])
+def test_another_target_is_invalid_state_for_now(
+    saver: Saver, site: Site, run: Callable[..., None], target: str
+) -> None:
+    _, _, resource = blocked(saver, site, run)
+    before = fetch_jobs(saver)
+    assert code(refresh(saver, resource, {"target": target})) == (409, "invalid_state")
+    assert fetch_jobs(saver) == before
+
+
+# ---------------------------------------------------------------- who may, and what is refused
+
+
+def test_another_workspace_s_resource_is_as_unknown_as_none_at_all(
+    saver: Saver,
+    site: Site,
+    run: Callable[..., None],
+    live_app: FastAPI,
+    live_db: LiveDatabase,
+    make_account: Callable[..., Account],
+) -> None:
+    _, _, resource = blocked(saver, site, run)
+    other = make_account()
+    page = browser(live_app)
+    stranger = Saver(page, sign_in(page, other), other, live_db, saver.contract)
+    theirs = refresh(stranger, resource)
+    unknown = refresh(stranger, uuid.uuid4())
+    assert code(theirs) == code(unknown) == (404, "not_found")
+    assert theirs.json()["error"]["message"] == unknown.json()["error"]["message"]
+    assert job_row(saver)[0] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "body", [{}, {"target": "page"}, {"target": "content", "force": True}, {"target": None}, [], "content"]
+)
+def test_a_body_that_is_no_refresh_request_is_refused(
+    saver: Saver, site: Site, run: Callable[..., None], body: Any
+) -> None:
+    _, _, resource = blocked(saver, site, run)
+    assert code(refresh(saver, resource, body, valid=False))[0] == 422
+    assert job_row(saver)[0] == "blocked"
+
+
+def test_an_id_that_is_no_uuid_is_refused(saver: Saver) -> None:
+    assert code(refresh(saver, "not-a-uuid"))[0] == 422
+
+
+def test_a_token_needs_resource_write(saver: Saver, site: Site, run: Callable[..., None]) -> None:
+    _, _, resource = blocked(saver, site, run)
+    _, reader = issue(saver, ["resource:read", "ingest:write", "jobs:read"])
+    assert code(refresh(saver, resource, headers=reader)) == (403, "insufficient_scope")
+    assert job_row(saver)[0] == "blocked"
+    _, writer = issue(saver, ["resource:write"])
+    assert refresh(saver, resource, headers=writer).status_code == 202
+
+
+def test_no_credentials_is_unauthenticated(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI
+) -> None:
+    _, _, resource = blocked(saver, site, run)
+    nobody = Saver(browser(live_app), "", saver.account, saver.db, saver.contract)
+    assert code(refresh(nobody, resource, headers={}))[0] == 401
+    assert job_row(saver)[0] == "blocked"
+
+
+def behind(saver: Saver, holder_pid: int) -> int:
+    """The backends waiting on the holder's lock, directly or behind another that waits on it (a row's second waiter
+    waits on the first one's place in the queue)."""
+    stuck, pids = {holder_pid}, waiting(saver)
+    while more := {pid for pid in pids if pid not in stuck and set(blockers(saver, pid)) & stuck}:
+        stuck |= more
+    return len(stuck) - 1
+
+
+def held(saver: Saver, holder: Any, calls: list[Callable[[], Any]]) -> list[Background]:
+    """The calls, each in a thread of its own, once every one of them waits on a lock the holder's connection has."""
+    holder_pid = int(holder.execute("SELECT pg_backend_pid()").fetchone()[0])
+    asked = [Background(call) for call in calls]
+    deadline = time.monotonic() + 10
+    while behind(saver, holder_pid) < len(asked):
+        assert time.monotonic() < deadline, "the requests never waited"
+        time.sleep(0.05)
+    return asked
+
+
+def test_two_refreshes_at_once_queue_the_job_once(
+    saver: Saver, site: Site, run: Callable[..., None], live_app: FastAPI
+) -> None:
+    """Two sessions of the user's both wait on the job's row; the first to take it queues the job, the second then
+    finds it queued."""
+    _, _, resource = blocked(saver, site, run)
+    page = browser(live_app)
+    other = Saver(page, sign_in(page, saver.account), saver.account, saver.db, saver.contract)
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (fetch_job_id(saver),))
+        asked = held(saver, holder, [lambda: refresh(saver, resource), lambda: refresh(other, resource)])
+        holder.commit()
+    assert sorted(code(call.finish()) for call in asked) == [(202, ""), (409, "invalid_state")]
+    assert job_row(saver)[:3] == ("queued", 1, 4)  # one round added, not two
+
+
+@pytest.mark.parametrize("via", ["session", "token"])
+def test_a_credential_ended_while_its_request_waited_for_the_job_s_row_changes_nothing(
+    saver: Saver, site: Site, run: Callable[..., None], via: str
+) -> None:
+    _, _, resource = blocked(saver, site, run)
+    headers = issue(saver, ["resource:write"])[1] if via == "token" else None
+    with saver.db.admin() as holder:
+        holder.autocommit = False
+        holder.execute("SELECT 1 FROM jobs WHERE id = %s FOR UPDATE", (fetch_job_id(saver),))
+        (asked,) = held(saver, holder, [lambda: refresh(saver, resource, headers=headers)])
+        end(saver, via)
+        holder.commit()
+    assert code(asked.finish()) == (401, "unauthenticated")
+    assert job_row(saver)[:4] == ("blocked", 1, 3, "http_404")

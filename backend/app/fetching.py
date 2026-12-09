@@ -76,7 +76,7 @@ COUNT = text(
 )
 
 
-def _fetchable(row: Any) -> bool:
+def fetchable(row: Any) -> bool:
     """Whether the resource is there, still an article, not deleted, with no original yet: worth a request."""
     return (
         row is not None
@@ -157,7 +157,7 @@ def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes
 
     def write(w: jobs.Writes) -> None:
         pipeline.lock_save(w, ws, item)
-        if _fetchable(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
+        if fetchable(w.execute(LOCK_RESOURCE, {"ws": ws, "id": resource}).one_or_none()):
             stored = storage.put(w, config, ws, record, WARC)
             w.execute(ATTACH, {"ws": ws, "id": resource, "artifact": stored.id})
         pipeline.end_fetch(w, ws, item, resource, blocked=False)
@@ -182,7 +182,7 @@ def run(
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource, "item": item}).one_or_none()
-    if row is None or row.saved == "cancelled" or row.input_url is None or not _fetchable(row):
+    if row is None or row.saved == "cancelled" or row.input_url is None or not fetchable(row):
         return worker.Done(write=_ended(ws, item, resource))
     if not _counted(engine, job, item, resource) or lost.is_set():
         return worker.Drop("lease lost before the request")
