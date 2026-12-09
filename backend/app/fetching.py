@@ -3,13 +3,16 @@
 The ingest job queues one fetch job (pipeline.FETCH) for each article it makes from a link, and leaves the item
 processing. An attempt:
 
-1. reads the resource: one gone, deleted, no longer an article, with an original already, or whose save was
-   cancelled, is not fetched; its item ends succeeded (the link is there, as the save made it);
+1. reads the resource and its item: one gone, deleted, no longer an article, with an original already, or whose save
+   was cancelled, is not fetched; its item ends succeeded (the link is there, as the save made it);
 2. counts the request (usage_counters fetch_requests, this month) in a transaction of its own, before anything is sent,
    so attempts that fail count too; after the count (which may wait for another's), with the save's row locked, it
    checks the job still holds its lease, so a cancel committed meanwhile sends nothing and counts nothing; a job an
    administrator queued again after it failed for good takes its item back there (pipeline.reopen_fetch);
-3. fetches the resource's original_url (app.fetch, through the egress proxy when one is set), within TIMEOUT;
+3. fetches the item's link as written (ingestion_items.input_url, not the resource's original_url, which is rewritten
+   for browsers: the fetcher judges an address as it was given, ADR-047 point 2) through app.fetch (and the egress
+   proxy when one is set), within TIMEOUT; a final reply that is a video is not read (D09) and the item ends as when
+   nothing was fetched;
 4. ends. A page is kept as one WARC 1.1 resource record (warc_record) and the resource points at it, its item
    succeeded, in the transaction that ends the job. A transient failure (TRANSIENT, TRANSIENT_STATUSES) waits for
    another attempt while attempts are left, at least as long as a 429 or 503's Retry-After asks. Any other failure,
@@ -46,7 +49,7 @@ SPREAD = 0.5  # a retry's wait is its backoff times 1 to 1 + SPREAD
 spread: Callable[[], float] = random.random  # in [0, 1): where in that range (a test sets it)
 
 READ = text(
-    """SELECT r.type, r.original_url, r.source_artifact_id, r.deleted_at, r.library_state, g.state AS saved
+    """SELECT r.type, i.input_url, r.source_artifact_id, r.deleted_at, r.library_state, g.state AS saved
        FROM resources r
        JOIN ingestion_items i ON i.workspace_id = r.workspace_id AND i.id = :item
        JOIN ingestions g ON g.workspace_id = i.workspace_id AND g.id = i.ingestion_id
@@ -60,10 +63,11 @@ ATTACH = text(
     """UPDATE resources SET source_artifact_id = :artifact, updated_at = now()
        WHERE workspace_id = :ws AND id = :id AND source_artifact_id IS NULL"""
 )
-HELD = text(
-    """SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id AND state = 'running' AND lease_token = :token
-         AND lease_expires_at > clock_timestamp() FOR SHARE"""
-)  # still this attempt's: a cancel (which takes the row FOR UPDATE) has not cleared its lease, and waits for this
+# The job's row, held until the count's transaction ends: a cancel (which takes it FOR UPDATE to clear the lease)
+# waits for it. The lease is checked after it, in a statement of its own (jobs.STILL_HELD), so the time a wait for
+# the row took is counted: as the worker's write-back does it (jobs.LOCK, then the check).
+LOCK_JOB = text("SELECT 1 FROM jobs WHERE workspace_id = :ws AND id = :id FOR SHARE")
+UNWANTED = ("video/",)  # D09: a video's link is kept, its body not downloaded
 COUNT = text(
     """INSERT INTO usage_counters(workspace_id, period, metric, value)
        VALUES (:ws, date_trunc('month', now())::date, 'fetch_requests', 1)
@@ -108,7 +112,14 @@ def _scope(conn: Connection, ws: UUID) -> None:
 
 
 def _ended(ws: UUID, item: UUID, resource: UUID) -> jobs.WriteBack:
-    return lambda w: pipeline.end_fetch(w, ws, item, resource, blocked=False)
+    """The item ended with no page kept: succeeded, the link there as the save made it; one a failed job had left
+    needing action, queued again by an administrator, taken back first (pipeline.reopen_fetch)."""
+
+    def write(w: jobs.Writes) -> None:
+        pipeline.reopen_fetch(w, ws, item, resource)
+        pipeline.end_fetch(w, ws, item, resource, blocked=False)
+
+    return write
 
 
 def _blocked(ws: UUID, item: UUID, resource: UUID, code: str) -> worker.Block:
@@ -117,18 +128,19 @@ def _blocked(ws: UUID, item: UUID, resource: UUID, code: str) -> worker.Block:
 
 def _counted(engine: Engine, job: jobs.Claimed, item: UUID, resource: UUID) -> bool:
     """The attempt counted, and its item taken back when the job runs again after failing for good, in one
-    transaction, once the job is found still to hold its lease (HELD, after the save's row: the order a cancel takes);
-    False, with nothing written, when it does not."""
+    transaction, kept only when the job is found still to hold its lease at its end; False, with nothing written,
+    when it does not. The save's row first, then the item and resource, then the job's row (the order a write-back
+    takes them in), and the lease checked last, once every wait is over."""
     ws = job.workspace_id
     try:
         with engine.begin() as conn:
             _scope(conn, ws)
             conn.execute(COUNT, {"ws": ws})
             w = jobs.Writes(conn)
-            pipeline.lock_save(w, ws, item)
-            if conn.execute(HELD, {"ws": ws, "id": job.id, "token": job.lease_token}).one_or_none() is None:
+            pipeline.reopen_fetch(w, ws, item, resource)  # the save's row locked first, whether or not it reopens
+            conn.execute(LOCK_JOB, {"ws": ws, "id": job.id})
+            if conn.execute(jobs.STILL_HELD, {"ws": ws, "id": job.id, "token": job.lease_token}).one_or_none() is None:
                 raise jobs.LeaseLost  # the transaction rolled back as it leaves
-            pipeline.reopen_fetch(w, ws, item, resource)
     except jobs.LeaseLost:
         return False
     return True
@@ -153,7 +165,7 @@ def _kept(config: AppConfig, ws: UUID, item: UUID, resource: UUID, record: bytes
     return write
 
 
-Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust)
+Get = Callable[..., fetch.Page]  # fetch.fetch's signature: (config, url, *, accept, timeout, trust, unwanted)
 
 
 def run(
@@ -170,16 +182,18 @@ def run(
     with engine.begin() as conn:
         _scope(conn, ws)
         row = conn.execute(READ, {"ws": ws, "id": resource, "item": item}).one_or_none()
-    if row is None or row.saved == "cancelled" or row.original_url is None or not _fetchable(row):
+    if row is None or row.saved == "cancelled" or row.input_url is None or not _fetchable(row):
         return worker.Done(write=_ended(ws, item, resource))
-    if not _counted(engine, job, item, resource):
+    if not _counted(engine, job, item, resource) or lost.is_set():
         return worker.Drop("lease lost before the request")
     started = datetime.now(UTC)
-    try:
-        page = get(config, row.original_url, accept=ACCEPT, timeout=TIMEOUT, trust=trust)
+    try:  # the link as written: the fetcher judges an address as it was given (ADR-047 point 2)
+        page = get(config, row.input_url, accept=ACCEPT, timeout=TIMEOUT, trust=trust, unwanted=UNWANTED)
     except fetch.Refused as refused:
         return _blocked(ws, item, resource, refused.reason)
     except fetch.Failed as failed:
+        if failed.reason == "unwanted_media":
+            return worker.Done(write=_ended(ws, item, resource))  # a video: its link only (D09)
         code = f"http_{failed.status}" if failed.reason == "http_status" else failed.reason
         transient = failed.reason in TRANSIENT or (
             failed.reason == "http_status" and failed.status in TRANSIENT_STATUSES

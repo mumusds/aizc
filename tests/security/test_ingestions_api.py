@@ -414,7 +414,10 @@ def test_a_link_keeps_the_brackets_it_opened_and_a_bad_item_fails_alone(
     run_jobs()
     status = saver.status(receipt["ingestion_id"])
     assert status["status"] == "partial"
-    assert [(i["status"], i["warnings"]) for i in status["items"]] == [("failed", ["ITEM_FAILED"]), ("succeeded", [])]
+    assert [(i["status"], i["warnings"]) for i in status["items"]] == [
+        ("failed", ["ITEM_FAILED"]),
+        ("needs_action", ["FETCH_BLOCKED"]),  # made; its page not fetched: 2001:db8::/32 is no public address
+    ]
     assert saver.rows("SELECT input_url FROM ingestion_items WHERE ingestion_id = %s ORDER BY ordinal",
                       receipt["ingestion_id"]) == [(wiki,), (ipv6,)]  # fmt: skip
     assert saver.rows("SELECT original_url FROM resources WHERE workspace_id = %s", saver.account.workspace_id) == [

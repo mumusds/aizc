@@ -28,7 +28,6 @@ carry a fixed reason code, safe to record, that the fetching job maps to error c
 """
 
 import datetime
-import email.utils
 import functools
 import http.client
 import ipaddress
@@ -113,13 +112,49 @@ def _retry_after(response: http.client.HTTPResponse) -> float | None:
     if value.isascii() and value.isdigit():
         digits = value.lstrip("0") or "0"
         return float(RETRY_AFTER_MAX if len(digits) > RETRY_AFTER_DIGITS else min(int(digits), RETRY_AFTER_MAX))
-    try:
-        when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
-        return None
-    if when.tzinfo is None:  # asctime's form names no zone: an HTTP date is in GMT whatever its form
-        when = when.replace(tzinfo=datetime.UTC)
-    return max(0.0, (when - datetime.datetime.now(datetime.UTC)).total_seconds())
+    now = datetime.datetime.now(datetime.UTC)
+    when = http_date(value, now)
+    return None if when is None else max(0.0, (when - now).total_seconds())
+
+
+_DAY = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+_WEEKDAY = "(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTH = f"({'|'.join(_MONTHS)})"
+_TIME = r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
+# RFC 9110 section 5.6.7, case-sensitive, ASCII digits only: each form's pattern, and its groups of day, month, year,
+# hour, minute, second
+HTTP_DATES = (
+    (re.compile(rf"{_DAY}, ([0-9]{{2}}) {_MONTH} ([0-9]{{4}}) {_TIME} GMT"), (1, 2, 3, 4, 5, 6)),  # IMF-fixdate
+    (re.compile(rf"{_WEEKDAY}, ([0-9]{{2}})-{_MONTH}-([0-9]{{2}}) {_TIME} GMT"), (1, 2, 3, 4, 5, 6)),  # rfc850-date
+    (re.compile(rf"{_DAY} {_MONTH} ( [0-9]|[0-9]{{2}}) {_TIME} ([0-9]{{4}})"), (2, 1, 6, 3, 4, 5)),  # asctime-date
+)
+
+
+def http_date(value: str, now: datetime.datetime) -> datetime.datetime | None:
+    """An HTTP date in one of its three forms (RFC 9110 section 5.6.7), in GMT; None for anything else, a day that
+    does not exist included. A two-digit year makes the latest date that is not more than 50 years after `now` (one
+    that would be is the century before's); a second of 60 is a leap second's."""
+    for pattern, order in HTTP_DATES:
+        found = pattern.fullmatch(value)
+        if found is None:
+            continue
+        day, month, year, hour, minute, second = (found.group(index) for index in order)
+        number, months, days = int(year), _MONTHS.index(month) + 1, int(day)
+        hours, minutes, seconds = int(hour), int(minute), int(second)
+        if hours > 23 or minutes > 59 or seconds > 60:
+            return None
+        if len(year) == 2:
+            number = now.year + 50 - (now.year + 50 - number) % 100
+            limit = (now.year + 50, now.month, now.day, now.hour, now.minute, now.second)
+            if (number, months, days, hours, minutes, seconds) > limit:
+                number -= 100
+        try:
+            start = datetime.datetime(number, months, days, hours, minutes, tzinfo=datetime.UTC)
+        except ValueError:
+            return None
+        return start + datetime.timedelta(seconds=seconds)
+    return None
 
 
 @dataclass(frozen=True)
@@ -616,7 +651,9 @@ def _redirect(url: str, response: http.client.HTTPResponse) -> str:
     return _resolve(url, location)  # the next hop's _target refuses what is no address it reaches
 
 
-def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path | None) -> Page | str:
+def _exchange(
+    config: AppConfig, url: str, end: float, accept: str, trust: Path | None, unwanted: tuple[str, ...]
+) -> Page | str:
     """One hop: the page, or where a redirect points."""
     scheme, host, port, path = _target(config, url)
     try:
@@ -663,6 +700,8 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
                 redirect = response.status in REDIRECTS
                 if not redirect and not 200 <= response.status < 300:
                     raise Failed("http_status", response.status, _retry_after(response))
+                if not redirect and unwanted and _media_type(response).startswith(unwanted):
+                    raise Failed("unwanted_media", response.status)  # its body is not read
                 body = _body(response)  # a redirect's too, then dropped: one cut off or framed wrongly is not followed
                 if cast(outbound._BoundedResponse, response).cut_off():  # a chunked body's trailer cut off
                     raise Failed("incomplete_reply", response.status)
@@ -689,14 +728,21 @@ def _exchange(config: AppConfig, url: str, end: float, accept: str, trust: Path 
 
 
 def fetch(
-    config: AppConfig, url: str, *, accept: str = "*/*", timeout: float = 30.0, trust: Path | None = None
+    config: AppConfig,
+    url: str,
+    *,
+    accept: str = "*/*",
+    timeout: float = 30.0,
+    trust: Path | None = None,
+    unwanted: tuple[str, ...] = (),
 ) -> Page:
     """GETs a public address, following redirects. Raises Refused for an address the fetcher does not reach (the
-    first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds. `trust` is a PEM file of
-    the certificates a test trusts, in place of the system's."""
+    first hop's or a redirect's) and Failed when no usable reply came in `timeout` seconds, or when the final reply's
+    media type starts with one of `unwanted` ("unwanted_media": its body is not read). `trust` is a PEM file of the
+    certificates a test trusts, in place of the system's."""
     end = time.monotonic() + timeout
     for _ in range(MAX_REDIRECTS + 1):
-        got = _exchange(config, url, end, accept, trust)
+        got = _exchange(config, url, end, accept, trust, unwanted)
         if isinstance(got, Page):
             return got
         url = got

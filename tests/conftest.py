@@ -6,6 +6,7 @@ They need TECHVAULT_TEST_DATABASE_URL, a superuser connection to PostgreSQL 17 w
 Without it they fail rather than skip: quality/gates.json counts a skipped isolation test as not passed.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +31,7 @@ from referencing.jsonschema import DRAFT202012
 from sqlalchemy import Engine
 
 from app import fetch, fetching, migrate, pipeline, worker
+from app.ai import outbound
 from app.config import AppConfig
 from app.main import create_app
 from app.security.passwords import hash_password
@@ -271,9 +273,19 @@ PAGE = b"<!doctype html><html><head><title>page</title></head><body><p>page</p><
 
 def page_double(config: AppConfig, url: str, **_how: Any) -> fetch.Page:
     """The tests' stand-in for the web (ADR-050 point 7): an address the fetcher refuses before it sends anything is
-    refused as it refuses it (fetch.Refused); any other link's page is this one, and nothing is sent. The fetch itself
-    is tested against local servers (tests/security/test_fetch*.py)."""
-    fetch.request_uri(config, url)
+    refused as it refuses it (fetch.Refused): its form (fetch._target), and an IP address it does not reach
+    (fetch._allowed: one written as an address is its own answer, outbound.resolve looking nothing up). A host name is
+    taken as a public site's and looked up nowhere. Any other link's page is this one, and nothing is sent. The fetch
+    itself is tested against local servers (tests/security/test_fetch*.py)."""
+    scheme, host, port, _ = fetch._target(config, url)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass  # a name
+    else:
+        answers = outbound.resolve(host, port, 0.0, "fetch")
+        if not all(fetch._allowed(config, answer, scheme, port) for answer in answers):
+            raise fetch.Refused("address_not_allowed")
     return fetch.Page(url=url, status=200, media_type="text/html", charset="utf-8", body=PAGE)
 
 

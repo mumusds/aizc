@@ -277,7 +277,7 @@ READ_STATUS = """
                 ELSE g.raw_payload->>'input_text' END AS input_text,
            COALESCE((SELECT json_agg(json_build_array(i.id, i.state, i.resource_id, i.warnings, i.error_code,
                                                       i.input_url,
-                                                      (SELECT j.state FROM jobs j
+                                                      (SELECT json_build_array(j.state, j.error_code) FROM jobs j
                                                        WHERE j.workspace_id = i.workspace_id
                                                          AND j.dedupe_key = :fetch_head || i.id::text || ':'
                                                              || encode(sha256(convert_to(i.input_url, 'UTF8')), 'hex')
@@ -338,7 +338,7 @@ def get_ingestion(
     shown_states, caught_up = [], True
     for item_id, stored, resource_id, warnings, error_code, link, fetch_job, *made in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        state = fetching_now(stored, error_code, fetch_job)
+        state = fetching_now(stored, error_code, *(fetch_job or (None, None)))
         caught_up = caught_up and state == stored
         notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
@@ -365,21 +365,27 @@ def get_ingestion(
     return schemas.IngestionStatus(id=ingestion_id, status=status, items=items, total=len(items))
 
 
-def fetching_now(state: str, error_code: str | None, fetch_job: str | None) -> str:
-    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050): an
-    administrator cancelled the job while the item waited for its page (admin_job_action): cancelled; or queued it
-    again after it failed for good, and the worker has not taken it back yet (pipeline.reopen_fetch): processing."""
+def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_code: str | None) -> str:
+    """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's
+    state and error code given. An administrator (admin_job_action) cancelled the job while the item waited for its
+    page: cancelled. Or queued it again after it failed for good, and the worker has not taken it back yet
+    (pipeline.reopen_fetch): processing; and cancelled it then, before the worker did: cancelled (a retry clears the
+    job's error code, which a cancel leaves as it is; a job that blocked and was cancelled keeps its own code, and its
+    item, which had ended, keeps its state)."""
     if state == "processing" and fetch_job == "cancelled":
         return "cancelled"
-    if state == "needs_action" and error_code == FETCH_BLOCKED and fetch_job in AGAIN:
-        return "processing"
+    if state == "needs_action" and error_code == FETCH_BLOCKED:
+        if fetch_job in AGAIN:
+            return "processing"
+        if fetch_job == "cancelled" and job_code is None:
+            return "cancelled"
     return state
 
 
 AGAIN = ("queued", "retry_wait", "running")  # the first job queued again after a failure, as getIngestion shows it
 LOCK_SAVE = text("SELECT state FROM ingestions WHERE workspace_id = :ws AND id = :id FOR UPDATE")
 LOCK_JOBS = text(
-    """SELECT id, state, type, item_id FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
+    """SELECT id, state, type, item_id, error_code FROM jobs WHERE workspace_id = :ws AND ingestion_id = :id
        ORDER BY id FOR UPDATE"""
 )  # every job of the save, whatever its state: one a retry is queuing is waited for, then seen queued
 # Its items as they stand, read under the save's row, which every writer of them takes first.
@@ -405,12 +411,20 @@ CANCEL_ITEMS = text(
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
 # resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
 # one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
+# Their rows are locked first, in id order (MADE), and looked at again by a statement of its own (TRASH): a writer that
+# gives one another source (a save merged into it, pipeline._merge) locks its row before it writes, so the trash's
+# statement sees what such a writer committed while the cancel waited for the row.
+MADE = text(
+    """SELECT r.id FROM resources r
+       WHERE r.workspace_id = :ws
+         AND r.id IN (SELECT i.resource_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
+                      AND i.resource_id IS NOT NULL AND i.state <> 'duplicate')
+       ORDER BY r.id FOR UPDATE"""
+)
 TRASH = text(
     """UPDATE resources r SET library_state = 'deleted', deleted_at = clock_timestamp(),
                               updated_at = clock_timestamp(), revision = r.revision + 1
-       WHERE r.workspace_id = :ws AND r.deleted_at IS NULL AND r.user_revision = 1
-         AND r.id IN (SELECT i.resource_id FROM ingestion_items i WHERE i.workspace_id = :ws AND i.ingestion_id = :id
-                      AND i.resource_id IS NOT NULL AND i.state <> 'duplicate')
+       WHERE r.workspace_id = :ws AND r.id = ANY(:made) AND r.deleted_at IS NULL AND r.user_revision = 1
          AND NOT EXISTS (SELECT 1 FROM resource_sources s WHERE s.workspace_id = r.workspace_id
                          AND s.resource_id = r.id AND s.ingestion_id IS DISTINCT FROM :id)
          AND NOT EXISTS (SELECT 1 FROM annotations a WHERE a.workspace_id = r.workspace_id AND a.resource_id = r.id)"""
@@ -445,9 +459,9 @@ def cancel_ingestion(
     if save.state == "cancelled":
         return schemas.OK(ok=True)  # cancelled already (a repeat whose answer was lost)
     states = {row.id: row.state for row in held}
-    fetches = {row.item_id: row.state for row in held if row.type == FETCH}
+    fetches = {row.item_id: (row.state, row.error_code) for row in held if row.type == FETCH}
     items = conn.execute(ITEMS, params).all()
-    now = [fetching_now(item.state, item.error_code, fetches.get(item.id)) for item in items]
+    now = [fetching_now(item.state, item.error_code, *fetches.get(item.id, (None, None))) for item in items]
     shown = save.state
     if save.state in ("processing", "partial") and now != [item.state for item in items]:
         shown = state_of(now)  # as getIngestion shows it
@@ -463,5 +477,7 @@ def cancel_ingestion(
     conn.execute(CANCEL_JOBS, params)
     conn.execute(CANCEL_ITEMS, params | {"own": ITEM_FAILED, "again": again})
     if DELETE_SCOPE in p.scopes:  # a caller that may only save leaves what was made (ADR-040)
-        conn.execute(TRASH, params)
+        made = list(conn.execute(MADE, params).scalars())
+        if made:
+            conn.execute(TRASH, params | {"made": made})
     return schemas.OK(ok=True)
