@@ -51,7 +51,7 @@ from app.content.canonical import Invalid
 from app.db import WORKSPACE_SETTING
 
 CONVERT = pipeline.CONVERT
-CONVERT_VERSION = 1
+CONVERT_VERSION = pipeline.CONVERT_VERSION  # the producers' convert/<n>, the one its jobs' dedupe key has (R6-03)
 BS4 = f"bs4/{version('beautifulsoup4')}"
 # Each kind the child converts: its entry (child.ENTRIES) and the version's parser (the converter and its version).
 ENTRIES: Mapping[str, tuple[str, str]] = {
