@@ -4,8 +4,10 @@ available originals are found, all else is the same 404; a corrupt original send
 
 import asyncio
 import hashlib
+import json
 import os
 import secrets
+import threading
 import tracemalloc
 import uuid
 from collections.abc import Callable, Iterator, MutableMapping
@@ -404,8 +406,8 @@ def test_a_client_gone_away_stops_the_reply_and_its_file_is_closed(
 def test_one_piece_of_an_original_is_in_memory_at_a_time(
     user: User, stash: Callable[..., storage.Stored], engine: Engine, app: FastAPI
 ) -> None:
-    """Checked, then sent: the piece read before is let go before the next is read (the peak of what Python holds,
-    tracemalloc's, stays under a piece and a half)."""
+    """Opened, then checked and sent by the reply: the piece read before is let go before the next is read (the peak
+    of what Python holds, tracemalloc's, stays under a piece and a half)."""
     stored = stash(user.account, secrets.token_bytes(4 * storage.CHUNK), "application/octet-stream")
     lengths: list[int] = []
 
@@ -450,8 +452,10 @@ def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
     async def run() -> None:
         reading, gone = asyncio.Event(), asyncio.Event()
 
-        async def in_a_thread(read: Callable[..., bytes], *args: Any) -> bytes:
+        async def in_a_thread(read: Callable[..., Any], *args: Any) -> Any:
             nonlocal reads
+            if read is not os.read:  # a step of the check (storage.checked), before the reply began
+                return read(*args)
             reads += 1
             if reads == 2:
                 reading.set()
@@ -479,6 +483,146 @@ def test_a_client_gone_while_a_piece_is_read_is_sent_nothing_more(
     assert held(found.fd) != kept
 
 
+def asgi_get(user: User, stored: storage.Stored) -> dict[str, Any]:
+    """The scope of getAsset's request for the original, with an access token, as a server gives it (ASGI 2.3)."""
+    authorization = user.token(["resource:read"])["Authorization"]
+    path = f"/api/v1/assets/{stored.id}"
+    return {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver"), (b"authorization", authorization.encode())],
+        "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+    }  # fmt: skip
+
+
+class Reads:
+    """os.read, counted and stepped in on for one file (by its inode): the n-th read of it, and those after, call
+    `on`, which may wait, raise, or let the read be."""
+
+    def __init__(self, path: Path, on: Callable[[int], None]) -> None:
+        self.inode, self.on, self.count, self.real = path.stat().st_ino, on, 0, os.read
+
+    def __call__(self, fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == self.inode:
+            self.count += 1
+            self.on(self.count)
+        return self.real(fd, n)
+
+
+def unreadable_in(error: BaseException) -> bool:
+    """Whether the error is the read's EIO, or a group (a task group's) that holds it."""
+    if isinstance(error, BaseExceptionGroup):
+        return any(unreadable_in(inner) for inner in error.exceptions)
+    return isinstance(error, OSError) and error.errno == 5
+
+
+@pytest.mark.parametrize("unreadable", ["the first piece", "the second piece"])
+def test_a_piece_that_cannot_be_read_is_the_operation_s_error_before_the_reply_begins_and_ends_it_short_after(
+    user: User,
+    stash: Callable[..., storage.Stored],
+    store: Path,
+    app: FastAPI,
+    contract: Contract,
+    monkeypatch: pytest.MonkeyPatch,
+    unreadable: str,
+) -> None:
+    """The file checked whole, then a piece cannot be read (EIO): the first piece is read before the reply begins, so
+    that is 503 unavailable, not a 200 with nothing after it; once a piece has been sent the status is given, and the
+    reply ends short of its Content-Length (no last message), the error raised for the server to drop the connection."""
+    data = secrets.token_bytes(2 * storage.CHUNK)
+    stored = stash(user.account, data, "application/octet-stream")
+    scope = asgi_get(user, stored)
+    failing = 4 if unreadable == "the first piece" else 5  # the check reads both pieces and finds nothing past them
+
+    def on(count: int) -> None:
+        if count == failing:
+            raise OSError(5, "Input/output error")
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def run() -> None:
+        asked = 0
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+
+        async def receive() -> MutableMapping[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()  # the client stays
+            raise AssertionError("never")
+
+        await app(scope, receive, send)
+
+    monkeypatch.setattr(os, "read", Reads(path_of(store, user.account, stored), on))
+    if unreadable == "the first piece":
+        asyncio.run(run())
+        start, body = sent
+        assert start["status"] == 503
+        error = json.loads(body["body"])
+        contract.validator(contract.schema("Error")).validate(error)
+        assert error["error"]["code"] == "unavailable"
+        assert (b"cache-control", b"private, no-store") in start["headers"]
+        assert not body.get("more_body", False)
+    else:
+        with pytest.raises(BaseException) as raised:  # the server's to handle: it drops the connection
+            asyncio.run(run())
+        assert unreadable_in(raised.value), raised.value
+        start, body = sent
+        assert start["status"] == 200
+        assert (body["body"], body["more_body"]) == (data[: storage.CHUNK], True)
+
+
+def test_a_client_gone_while_the_original_is_checked_stops_the_check_and_holds_no_database_connection(
+    user: User, stash: Callable[..., storage.Stored], store: Path, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check is the reply's, which listens for the client from its start: one gone while the second piece is read
+    for it stops the check there (nothing more read, nothing sent, the file closed); the request's transaction ended
+    before the check began (no connection of the application's pool held meanwhile)."""
+    stored = stash(user.account, secrets.token_bytes(4 * storage.CHUNK), "application/octet-stream")
+    scope = asgi_get(user, stored)
+    reading, gone = threading.Event(), threading.Event()
+    held: list[int] = []
+
+    def on(count: int) -> None:
+        if count == 2:  # in a worker thread: waits for the client to have gone (or long enough to fail)
+            held.append(app.state.engine.pool.checkedout())
+            reading.set()
+            gone.wait(10)
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def run() -> None:
+        asked = 0
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            sent.append(message)
+
+        async def receive() -> MutableMapping[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            while not reading.is_set():
+                await asyncio.sleep(0.01)
+            gone.set()
+            return {"type": "http.disconnect"}
+
+        await app(scope, receive, send)
+
+    reads = Reads(path_of(store, user.account, stored), on)
+    monkeypatch.setattr(os, "read", reads)
+    before = open_files()
+    asyncio.run(run())
+    assert gone.is_set()
+    assert reads.count == 2  # of five: four pieces and the read that finds nothing past them
+    assert sent == []
+    assert held == [0]
+    assert open_files() == before
+
+
 def test_a_slow_client_has_one_piece_in_memory_through_the_whole_application(
     user: User, stash: Callable[..., storage.Stored], app: FastAPI
 ) -> None:
@@ -486,14 +630,7 @@ def test_a_slow_client_has_one_piece_in_memory_through_the_whole_application(
     take the first piece: nothing reads the next one ahead meanwhile (what Python holds grows by less than half a
     piece while the first one waits, tracemalloc's peak)."""
     stored = stash(user.account, secrets.token_bytes(4 * storage.CHUNK), "application/octet-stream")
-    authorization = user.token(["resource:read"])["Authorization"]
-    path = f"/api/v1/assets/{stored.id}"
-    scope = {
-        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "GET",
-        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "",
-        "headers": [(b"host", b"testserver"), (b"authorization", authorization.encode())],
-        "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
-    }  # fmt: skip
+    scope = asgi_get(user, stored)
     grew: list[int] = []
     lengths: list[int] = []
 

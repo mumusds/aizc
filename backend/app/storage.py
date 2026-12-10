@@ -28,8 +28,9 @@
   (ADR-048 point 5).
 - `read` checks the row (row-level security keeps it to the workspace set on the connection, and its key must be
   the one its workspace and hash give), its state, and the bytes against the row's size and hash. `opened` checks the
-  same, reading the file a piece at a time, and gives the file open at its start, for a caller that sends it on in
-  pieces (getAsset, ADR-051): what it sends is what was checked, as the store never rewrites a file in place.
+  row and gives the file open at its start, for a caller that sends it on in pieces (getAsset, ADR-051); `checked`
+  then reads it once, a piece at a time, and finds it to hold the row's bytes, before any of them is used: what is
+  sent is what was checked, as the store never rewrites a file in place.
 """
 
 import contextlib
@@ -38,7 +39,7 @@ import hashlib
 import os
 import secrets
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 from uuid import UUID
@@ -86,8 +87,8 @@ class Stored:
 
 @dataclass(frozen=True)
 class Opened:
-    """An artifact whose file was found to hold its bytes, and that file, open for reading at its start. Whoever has
-    it closes `fd`."""
+    """An artifact and its file, open for reading at its start: a regular file of the artifact's size, its bytes not
+    yet checked (`checked`). Whoever has it closes `fd`."""
 
     artifact: Stored
     original_filename: str | None
@@ -324,23 +325,30 @@ def read(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUI
     return Stored(row.id, row.sha256, row.size_bytes, row.media_type), data
 
 
-def _digest(fd: int, size: int) -> str | None:
-    """The SHA-256 of the open file's bytes, read a piece at a time, when there are exactly `size` of them; None
-    otherwise (at most one byte past `size` is read)."""
-    digest, read = hashlib.sha256(), 0
-    while read <= size:
-        piece = os.read(fd, min(CHUNK, size + 1 - read))
-        if not piece:
-            break
-        digest.update(piece)
-        read += len(piece)
-        del piece  # one piece in memory at a time (ADR-051 point 2): not still held while the next is read
-    return digest.hexdigest() if read == size else None
+def checked(found: Opened) -> Generator[bool, None, None]:
+    """Reads the open file once, a piece at a time, one step each (a caller may stop between steps), and finds it to
+    hold exactly the artifact's bytes (at most one byte past its size is read); then leaves it at its start. Raises
+    Corrupt when it does not hold them, StorageUnavailable when it cannot be read."""
+    digest, read, size = hashlib.sha256(), 0, found.artifact.size_bytes
+    try:
+        while read <= size:
+            piece = os.read(found.fd, min(CHUNK, size + 1 - read))
+            if not piece:
+                break
+            digest.update(piece)
+            read += len(piece)
+            del piece  # one piece in memory at a time (ADR-051 point 2): not still held while the next is read
+            yield True
+        if read != size or digest.hexdigest() != found.artifact.sha256:
+            raise Corrupt(str(found.artifact.id))
+        os.lseek(found.fd, 0, os.SEEK_SET)
+    except OSError as error:
+        raise StorageUnavailable(type(error).__name__) from None
 
 
 def opened(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: UUID) -> Opened:
-    """The artifact, and its file open at its start once the whole of it has been read and found to be the
-    artifact's bytes (its size and hash). Raises as `read` does; nothing is left open then."""
+    """The artifact, and its file open at its start: a regular file at the artifact's key, of its size. Its bytes are
+    `checked` next, before any is used. Raises as `read` does; nothing is left open then."""
     row = conn.execute(
         text(
             """SELECT id, object_key, sha256, size_bytes, media_type, original_filename FROM artifacts
@@ -358,9 +366,8 @@ def opened(conn: Executes, config: AppConfig, workspace_id: UUID, artifact_id: U
             fd = _regular(shard, row.sha256)
         if fd is None:
             raise Corrupt(str(artifact_id))
-        if os.fstat(fd).st_size != row.size_bytes or _digest(fd, row.size_bytes) != row.sha256:
+        if os.fstat(fd).st_size != row.size_bytes:
             raise Corrupt(str(artifact_id))
-        os.lseek(fd, 0, os.SEEK_SET)
     except BaseException as error:
         if fd is not None:
             os.close(fd)
