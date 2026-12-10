@@ -109,7 +109,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 ### 9.3 存入请求的新字段
 
-`hints.type_hint` 与 `hints.subtype`（斜杠命令或扩展动作指定的类型）、`options.read_later`（放进待看，不带提醒）、`options.link_extract`（把输入当链接清单）、`options.fetch_content`（false 表示只存网址）、`command`（触发的命令，用于审计）、`client`。密文不走存入接口，`type_hint` 不接受 secret。
+`hints.type_hint` 与 `hints.subtype`（斜杠命令或扩展动作指定的类型）、`options.read_later`（放进待看，不带提醒）、`options.link_extract`（把输入当链接清单）、`options.fetch_content`（false 表示只存网址）、`command`（触发的命令，用于审计；`open_source`、`web` 的附件是链接清单，这两个命令带 `asset_ids` 的 422，ADR-083 第 2 条）、`client`。密文不走存入接口，`type_hint` 不接受 secret。
 
 ### 9.4 操作清单
 
