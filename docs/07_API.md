@@ -31,7 +31,9 @@ Scopes：`ingest:write`、`resource:read`、`resource:write`、`resource:delete`
 
 返回 202：`ingestion_id`、`job_id`、`status=accepted`、`status_url`。同 key 同规范化 payload 在保留期返回同一收据；同 key 不同 payload 为 409。幂等记录至少保留 30 天；URL/仓库身份去重长期独立存在。`createVaultItem`、`createReminder`、`createImport` 同样要求 Idempotency-Key：键与请求体哈希记在新建的那条记录上（`idempotency_key`、`payload_hash` 列），同键同体返回同一条，同键异体 409；记录被删除后键可以再用。202 表示保存原输入与持久任务，不是提取完成。输入文字里的 #标签（例子里的 `#记忆`）与 `hints.tags` 一起存为每一项的用户标签，链接与 #标签之外的文字作为备注，接着 `hints.note`（ADR-044 第 1 条）；`getIngestion` 的每一项带 `tags`：建成以后是它的资源的用户标签，之前为 null，与 `title` 一样只给浏览器会话（ADR-044 第 2 条）。
 
-`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源，只回退本次存入新建、没有其他来源指向、使用者也没有动过的产物，而且调用方要有 `resource:delete`（M1 里没有已提交的，ADR-040）。
+`POST /ingestions/preview`（ADR-082）：与创建同样的请求体与检查，只读，逐项说会新增、合并进已有的还是与前面的项重复；命令栏多于 20 项的存入先预览。超过 200 个链接时预览与创建都回 422，`details.limit` 为 `batch_max_items`。
+
+`GET /ingestions/{id}`：逐项状态、resource_id（有时为空）、这一项写的链接（只给浏览器会话）、用户可理解的警告和计数。`POST /ingestions/{id}/cancel`：停止后续工作；不删除已存在或多来源复用资源，只回退本次存入新建、没有其他来源指向、使用者也没有动过的产物，而且调用方要有 `resource:delete`（M1 里没有已提交的，ADR-040）。
 
 ## 3. 文件上传与媒体
 
@@ -89,7 +91,7 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 
 <!-- 2.0 增补 -->
 
-## 9. 2.0 增补：112 个操作
+## 9. 2.0 增补：113 个操作
 
 ### 9.1 三种认证
 
@@ -114,11 +116,12 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 下表由 `contracts/openapi.json` 生成。
 
 <!-- BEGIN:operations -->
-**ingestions**（3）
+**ingestions**（4）
 
 | 操作 | 方法与路径 | 权限 | 认证 | 说明 |
 |---|---|---|---|---|
 | `createIngestion` | POST `/api/v1/ingestions` | `ingest:write` | 令牌或会话 | 统一收藏与AI文章写入 |
+| `previewIngestion` | POST `/api/v1/ingestions/preview` | `ingest:write` | 令牌或会话 | 存入前预览 |
 | `getIngestion` | GET `/api/v1/ingestions/{id}` | `jobs:read` | 令牌或会话 | 查看入库进度 |
 | `cancelIngestion` | POST `/api/v1/ingestions/{id}/cancel` | `ingest:write` | 令牌或会话 | 取消尚未完成的入库任务 |
 
@@ -351,5 +354,5 @@ SearchHit 至少含 resource_id、title、resource_type、original_url、snippet
 | `adminGetSettings` | GET `/api/v1/admin/settings` | `instance:admin` | 仅会话 | 读取实例设置 |
 | `adminSetSettings` | PUT `/api/v1/admin/settings` | `instance:admin` | 仅会话 | 修改实例设置 |
 
-共 112 个操作。
+共 113 个操作。
 <!-- END:operations -->

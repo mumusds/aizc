@@ -1,11 +1,11 @@
 {
   "format_version": "2.0",
   "spec_version": "2.1",
-  "created_at": "2026-12-10T04:47:23Z",
+  "created_at": "2026-12-10T06:26:18Z",
   "root": "techvault-devkit",
   "self_hash_excluded": true,
   "file_count": 288,
-  "total_bytes": 14989052,
+  "total_bytes": 15019435,
   "files": [
     {
       "path": ".gitignore",
@@ -30,7 +30,7 @@
     {
       "path": "README.md",
       "bytes": 4203,
-      "sha256": "3c708c06cf5cf3d155ca3088dd47c2ddc783d9d7d77263d23fd4e5fe67d4c920"
+      "sha256": "72b3263c3cf6b793403aecd77fc08f515e574d00dbbe941d5ccbbbb15b9448f9"
     },
     {
       "path": "START_HERE.md",
@@ -74,13 +74,13 @@
     },
     {
       "path": "contracts/examples.json",
-      "bytes": 28636,
-      "sha256": "41faa44f51f8dc3a15fbe84ecf2e646a04e704f414cd65f23ce92e2e7598eb73"
+      "bytes": 29930,
+      "sha256": "272b6122278e9055ea587937aef2058a1a4750f8cb5132c6cd1c7eeb29edbd07"
     },
     {
       "path": "contracts/i18n/en.json",
-      "bytes": 29567,
-      "sha256": "91fb1db9767a8d642a50c3bc6c07b7b25fc3c2da404c68c9234f15f6eb0ca695"
+      "bytes": 30623,
+      "sha256": "a36559a9c11749d76d86249ede6718606fddfff2f2ecbe7ffcc182170086b2f9"
     },
     {
       "path": "contracts/i18n/prototype-strings.json",
@@ -89,8 +89,8 @@
     },
     {
       "path": "contracts/i18n/zh-CN.json",
-      "bytes": 29206,
-      "sha256": "0c50b828d8c054389cd8c5ebb2a1498d5a0920d85c73603e8efe7858ec91eb1c"
+      "bytes": 30196,
+      "sha256": "760fadaa74e6e7921a35d42a286c5a7d944962a067260a1e50b5cc232067966b"
     },
     {
       "path": "contracts/intent.schema.json",
@@ -104,18 +104,18 @@
     },
     {
       "path": "contracts/openapi.json",
-      "bytes": 497524,
-      "sha256": "a8b28e4fb2818e02fa26ac3ca0a1243557897dd9bfd3f4f49ecd462db04bf973"
+      "bytes": 505492,
+      "sha256": "70020fbd492a01bfc96acfcdf53c46c85cec641643741dbbef2717d1fbe9bc73"
     },
     {
       "path": "contracts/openapi.yaml",
-      "bytes": 312667,
-      "sha256": "aa9d4bc3deb0bbf332ddbb6a8cf79564b544663886177fa85fb3dc28dbc67905"
+      "bytes": 318196,
+      "sha256": "adaaac2d878330e13878e2ef15dde9a9d3dce37ea41377588f5f91d4862a8ee0"
     },
     {
       "path": "contracts/requirements.json",
-      "bytes": 53647,
-      "sha256": "9c4e96524517a33153b19c0834517758f0aafb60710b387085d1a54a0a9b32eb"
+      "bytes": 53673,
+      "sha256": "4f2b45bd0916a33e1bf3aaa30a0294b5a7b1d98f4423d07841d6bf881812c6b2"
     },
     {
       "path": "contracts/structure_ops.schema.json",
@@ -649,8 +649,8 @@
     },
     {
       "path": "docs/07_API.md",
-      "bytes": 27465,
-      "sha256": "1dbef196c4633e395bc7d062a6a54595fcbb67a6bcde65aeb82f6ab4a03690a0"
+      "bytes": 27923,
+      "sha256": "0c6cf30852470ddea8e2838f56d1f0d26ae325aad87a6caab3947677cef8ee0f"
     },
     {
       "path": "docs/08_MCP_INTEGRATION.md",
@@ -735,7 +735,7 @@
     {
       "path": "docs/24_REQUIREMENTS_TRACEABILITY.md",
       "bytes": 6548,
-      "sha256": "aee20d500ef3a3e14743cad75b0be4e039f3c625baaddb30ca6968405f73a4fe"
+      "sha256": "e1680dcd45b799240a4dc35922a4e746c20d38a56427f022553d5935b42ce9b1"
     },
     {
       "path": "docs/25_RISKS_ASSUMPTIONS.md",
@@ -744,8 +744,8 @@
     },
     {
       "path": "docs/26_ADR.md",
-      "bytes": 535925,
-      "sha256": "ce3b65db0998ae04198345c8acce9f9038da5ce1147b1dd62abd4643414f6000"
+      "bytes": 548190,
+      "sha256": "296ebbb14cf622d2107ae9fa14edc27b326c242ba16b1d753897529a9ae6b92a"
     },
     {
       "path": "docs/27_RELEASE_CHECKLIST.md",
@@ -759,8 +759,8 @@
     },
     {
       "path": "docs/29_REVIEW_CHANGELOG.md",
-      "bytes": 50693,
-      "sha256": "1c45e96cd6300f920ff261dd41645a3d018330aa0e82748952c5af1b450c39db"
+      "bytes": 51490,
+      "sha256": "c7676e3c32acafc74c10b0adf5c13b8e159f476088043ca395953cbbd8187d9c"
     },
     {
       "path": "docs/30_SOURCES.md",
@@ -1395,7 +1395,7 @@
     {
       "path": "validation/test_contracts.py",
       "bytes": 34123,
-      "sha256": "4b974a904d7d801222686896e7d46163095c96b3dbbc661830bf89266d5b7ecb"
+      "sha256": "84d86ec814ee3cc08fda1bceea0c889c7becce000eb6f6a8b0ae6555aa8d85dc"
     },
     {
       "path": "validation/test_database_live.py",
@@ -1410,7 +1410,7 @@
     {
       "path": "validation/test_drift.py",
       "bytes": 8465,
-      "sha256": "01fe140e3f423a3383f88935776b65ad99350abe9c14b82313ac667777173757"
+      "sha256": "0845ad7f6d9ddca318166e30f88e57ef97a86445a92c28024781eb2621df5599"
     },
     {
       "path": "validation/test_guardrails.py",

@@ -62,6 +62,7 @@
     "document": "docs/09_INGESTION_PIPELINE.md",
     "operation_ids": [
       "uploadAsset",
+      "previewIngestion",
       "createIngestion",
       "getIngestion"
     ],

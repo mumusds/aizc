@@ -155,6 +155,111 @@
         }
       }
     },
+    "/api/v1/ingestions/preview": {
+      "post": {
+        "operationId": "previewIngestion",
+        "summary": "存入前预览",
+        "description": "与 createIngestion 同样的请求体、同样的检查与拒绝，只读（ADR-082）：不写任何东西、不排任务、不取页、不调用模型，逐项说这次存入会新增、合并进已有的还是与前面的项重复。",
+        "tags": [
+          "ingestions"
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestionPreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "安全错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未认证",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "权限不足",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求或文件超限",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "请求或业务校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "配额或调用频率限制",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "依赖暂不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-required-scopes": [
+          "ingest:write"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IngestionRequest"
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ingestions/{id}": {
       "get": {
         "operationId": "getIngestion",
@@ -12929,6 +13034,13 @@
             "maxLength": 500,
             "description": "回执这一行的标题（ADR-037）。资源建好以后是资源的标题；之前，链接项是它的链接，文字项是输入文字的第一个非空行，没有非空行时是“…”，超过 500 个字符的截断并以省略号结尾。标题来自收藏的内容，只给浏览器会话；调用方是令牌（扩展、命令行、MCP）时为 null。"
           },
+          "link": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "这一项的链接，按输入里写的样子（ADR-082）；没有链接的项为 null。与 title 一样只给浏览器会话；调用方是令牌时为 null。"
+          },
           "tags": {
             "type": [
               "array",
@@ -12950,6 +13062,7 @@
           "resource_type",
           "resource_subtype",
           "title",
+          "link",
           "tags"
         ],
         "additionalProperties": false,
@@ -13021,6 +13134,166 @@
               "properties": {
                 "resource_type": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "IngestionPreview": {
+        "type": "object",
+        "description": "previewIngestion 的回答（ADR-082）：只说读的那一刻；之后到存入之间别处存了同一个链接，存入照它自己的规则合并。",
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/IngestionPreviewItem"
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "IngestionPreviewItem": {
+        "type": "object",
+        "description": "createIngestion 这时会建的一项，次序相同（每个链接一项；没有链接的文字一项；生成的内容一项）。",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "new",
+              "existing",
+              "repeated"
+            ],
+            "description": "repeated：同一次请求里前面已有身份相同的项；否则 existing：链接的身份在工作区已有资源（不论在资料库、归档、回收站还是只是发现的，存入会合并进它）；否则 new。没有身份的链接、没有链接的项总是 new。"
+          },
+          "resource_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "存入会合并进的已有资源（existing，以及身份已有资源的 repeated），否则 null。"
+          },
+          "resource_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "project",
+              "article",
+              "website",
+              "document",
+              "note",
+              "image",
+              "secret",
+              null
+            ],
+            "description": "有 resource_id 的是那个资源现在的类型；否则与 IngestionItem 在资源建好以前的规则相同。"
+          },
+          "resource_subtype": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "memo",
+              "snippet",
+              "bookmark",
+              "video",
+              null
+            ],
+            "description": "与 resource_type 同一来源；类型没有子类型时为 null。"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 500,
+            "description": "有 resource_id 的是那个资源的标题；否则与 IngestionItem 在资源建好以前的规则相同。只给浏览器会话；调用方是令牌时为 null。"
+          }
+        },
+        "required": [
+          "status",
+          "resource_id",
+          "resource_type",
+          "resource_subtype",
+          "title"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "new"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_id": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "existing"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_id": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "resource_subtype": {
+                  "enum": [
+                    "memo",
+                    "snippet"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_type": {
+                  "const": "note"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "resource_subtype": {
+                  "enum": [
+                    "bookmark",
+                    "video"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "resource_type": {
+                  "const": "website"
                 }
               }
             }

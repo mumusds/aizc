@@ -1165,6 +1165,7 @@
       "resource_type": "project",
       "resource_subtype": null,
       "title": "xxx/xxx",
+      "link": "https://github.com/xxx/xxx",
       "tags": [
         "ai"
       ]
@@ -1182,6 +1183,7 @@
       "resource_type": "project",
       "resource_subtype": null,
       "title": "https://github.com/xxx/xxx",
+      "link": "https://github.com/xxx/xxx",
       "tags": null
     }
   },
@@ -1197,8 +1199,55 @@
       "resource_type": "project",
       "resource_subtype": null,
       "title": "https://github.com/xxx/xxx",
+      "link": "https://github.com/xxx/xxx",
       "tags": [
         "ai"
+      ]
+    }
+  },
+  {
+    "name": "ingestion_preview",
+    "schema": "IngestionPreview",
+    "valid": true,
+    "value": {
+      "items": [
+        {
+          "status": "new",
+          "resource_id": null,
+          "resource_type": "website",
+          "resource_subtype": "bookmark",
+          "title": "https://regex-tester.example.org/"
+        },
+        {
+          "status": "existing",
+          "resource_id": "11111111-1111-4111-8111-111111111111",
+          "resource_type": "project",
+          "resource_subtype": null,
+          "title": "xxx/xxx"
+        },
+        {
+          "status": "repeated",
+          "resource_id": null,
+          "resource_type": "website",
+          "resource_subtype": "bookmark",
+          "title": "https://regex-tester.example.org/"
+        }
+      ]
+    }
+  },
+  {
+    "name": "ingestion_preview_existing_without_resource",
+    "schema": "IngestionPreview",
+    "valid": false,
+    "value": {
+      "items": [
+        {
+          "status": "existing",
+          "resource_id": null,
+          "resource_type": "article",
+          "resource_subtype": null,
+          "title": "https://example.org/a"
+        }
       ]
     }
   }

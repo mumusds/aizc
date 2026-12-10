@@ -3270,3 +3270,92 @@ T001 第 3 片的分支（`agent/t001-e2e`，从 `60c0710` 起，`tests/e2e/back
 **影响的文件。**
 - 合同：`database/001_initial.sql`、`validation/test_database_live.py`、`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`；`tasks/IDEAS.md`。不新增接口、命令、枚举值、令牌。
 - 实现：`backend/app/` 下的存入、新的元数据任务、清洗（结果多一项简介）、资源接口与迁移 0003 及其测试；`frontend/apps/web/src/` 下的网址页（新）、`Root.tsx`、`App.tsx` 及其测试；`tests/e2e/`。
+
+## ADR-082｜T003：批量链接的预览、逐项结果与只重试失败项｜接受
+
+**背景。**
+- T003（R003）的验收：一次输入多条链接或拖入多个文件时逐项给出结果；超过 20 项先预览再确认；单批上限 200 项；重试只处理失败项。步骤：按 `contracts/enums.json` 的 limits 执行限额并给出明确提示；预览页区分新增、已存在、不支持；E2E 用 100 条链接，含重复与无效项。设计 `w03-receipts`，旅程 J04（“逐项结果可查看；已有资源不会重建，失败仅重试失败项，不重做已成功 AI 请求”）。
+- 已经有的：
+  - 存入（T001、ADR-044）：文字里的每个链接是一项，按写的顺序；超过 200 个链接整次 422（`invalid_request`，字段 `body.input_text`），什么都不写。链接按它的身份（`pipeline.identity`，docs/11 A02、A03）合并：身份已有资源的合并进去（`duplicate`），同一次存入里身份相同的后一项合并进前一项建的资源；没有身份的链接每次建一份，不会因此失败。
+  - `getIngestion` 逐项给出状态；回执一项一行，最多显示 12 行（原型的条数），等使用者处理的行排在前面。
+  - 补救（ADR-040、ADR-053）：首个任务失败到底时“重试”（`retryJob`，M1 的存入在一个事务里建全部项，任务失败时没有建成的项，重试就是只做失败的项）；没取到正文的项（`FETCH_BLOCKED`）各有“重试”（`refreshResource`）与“只留链接”；因数据本身失败的项（`ITEM_FAILED`）再做一次结果相同，补救是“放回命令栏”，放回的是整次存入的原文，ADR-040 写明“部分成功的存入，使用者应先从原文里删去已经建成的那几个链接再存”，“逐项重试归 M2 的分阶段管线（J04）”。
+- 缺的：
+  - 合同里没有预览：“已存在”只有服务器按身份规则才知道，`createIngestion` 一调用就存了。
+  - 一次存 100 个链接，回执只看得到 12 行。
+  - 部分失败时只能放回整次的原文；没取到正文的项只能一个一个重试。
+  - 拖入文件：`uploadAsset` 没有实现，`asset_ids` 不为空时 422；文件转成正文是 T033 的（MD、HTML、TXT、DOCX、PDF），图片是 T048 的（M4）。按行拆链接清单、每行的备注（`link_extract`）是 T049 的（M4）。
+
+**决定。**
+
+1. **预览接口 `previewIngestion`（新）。**
+   - `POST /api/v1/ingestions/preview`，权限 `ingest:write`，令牌或会话，请求体是 `IngestionRequest`。检查与拒绝与 `createIngestion` 完全相同、次序相同（请求体上限、字段校验、明文密钥 422 `secret_in_plaintext`、生成内容的 422、`asset_ids` 不为空的 422、超过 200 个链接的 422），引用资源的检查（ADR-039）也照做。
+   - 只读：不写任何行，不排任务，不取页，不调用模型，不要 `Idempotency-Key`，不在日志里留输入。
+   - 200 回 `IngestionPreview`：`items` 与 `createIngestion` 这时会建的项一一对应、次序相同（每个链接一项；没有链接的文字一项；生成的内容一项）。每项：
+     - `status`：同一次请求里前面已有身份相同的项，是 `repeated`；否则身份在工作区已有资源（`resource_aliases`，不论它在资料库、归档、回收站还是只是发现的：存入会合并进它并放回资料库），是 `existing`；否则 `new`。没有身份的链接、没有链接的项总是 `new`。
+     - `resource_id`：存入会合并进的已有资源（`existing`，以及身份已有资源的 `repeated`），否则 null。
+     - `resource_type`、`resource_subtype`：有 `resource_id` 的是那个资源现在的；否则与 `IngestionItem` 在资源建好以前的规则相同（ADR-037）。
+     - `title`：有 `resource_id` 的是那个资源的标题；否则与 `IngestionItem` 在资源建好以前的规则相同。与 `IngestionItem.title` 一样只给浏览器会话，令牌为 null。
+   - 预览只说读的那一刻：之后到存入之间别处存了同一个链接，存入照它自己的规则合并（预览说 `new` 的项可以存成 `duplicate`）。这是已知边界，存入的结果以 `getIngestion` 为准。
+   - 超过 200 个链接的 422（预览与存入都是）在 `details` 里另写 `limit: "batch_max_items"`（`contracts/enums.json` 的名字），让客户端说清是哪个上限；字段照旧是 `body.input_text`。
+
+2. **命令栏：超过 20 项先预览。**
+   - 存入模式下回车：输入里可能开始一个链接的地方（与存入拆链接的起点相同：不分大小写的 `http://`、`https://`，以及 `git@主机:`）多于 20 处时，先用要存的同一个请求体调 `previewIngestion`。存入的每个链接都从这样一处开始，所以多于 20 项的存入一定先预览。
+   - 预览的项多于 20（`batch_preview_threshold`）时显示预览：新增、已存在、重复三个数，下面是每一项（类型标记、标题、状态），按钮“取消”与“存入 N 项”。不多于 20 项时不显示，直接存入。
+   - 确认：用同一个请求体存入（新的幂等键，与任何一次存入一样）。取消：什么都不存，输入留在命令栏。
+   - 预览被拒绝时照存入被拒绝时一样：输入留在命令栏，说明原因；超过 200 个链接的说“一次最多存 200 项”。预览没有回答（断网、5xx）时输入也留在命令栏，说明没能预览，可以再按回车。
+   - 输入的 UTF-8 字节数超过 `request_text_max_bytes`（2 MiB）时不发请求，提示输入太长；输入留在命令栏。
+   - 预览里的“不支持”只出现在文件上（第 4 条）：链接没有存不了的（没有身份的链接也建一份），只有链接的预览没有这一类。
+
+3. **回执：多于 20 项的一次存入。**
+   - 一次存入的项多于 20 时，回执先是一行汇总：这次存了多少项，按状态的条数（已存入 `succeeded`、已存在 `duplicate`、待处理 `needs_action`、失败 `failed`、处理中 `queued` 与 `processing`、已取消 `cancelled`；为 0 的不显示；各数相加等于项数，docs/09 第 2 节），“展开全部 N 项”在这一行下面列出每一项的行（与现在一项一行相同，带各自的补救），再按“收起”。汇总这一行在 12 行里算一行，展开的各行属于它，不再受 12 行的限制。
+   - 不多于 20 项的存入照旧一项一行。
+   - 只重试失败的项：
+     - 首个任务失败到底：照旧“重试”（`retryJob`），M1 的存入任务失败时没有建成的项，重试做的就是失败的项。
+     - 没取到正文的项（`FETCH_BLOCKED`，可以重试的，ADR-053）多于一项时，汇总行上有“重试没取到正文的 N 项”：逐个对它们调 `refreshResource`（一个回答了再发下一个），别的项不动。每项自己的“重试”“只留链接”在展开的行里照旧。
+     - 因数据本身失败的项（`ITEM_FAILED`）：“放回命令栏”放回的原文在这次存入有项建成或合并了时，只是这些失败项的链接，每行一个，按原来的顺序（原文里别的文字与 #标签已经随建成的项存好；要给这几项也加上，改的时候自己写）；没有一项建成或合并时照旧放回整次的原文。放回的规则在别的方面与 ADR-040 相同。
+   - 为此 `IngestionItem` 加 `link`：这一项的链接，按输入里写的样子（`ingestion_items.input_url`）；没有链接的项为 null。与 `title` 一样只给浏览器会话，令牌为 null。
+   - 这些都不重发已经建成或合并的项，不重做它们的模型请求（J04）。
+
+4. **拖入文件不在这一片。** 上传（`uploadAsset`）、文件项（`asset_ids`）、预览里的“不支持”（类型不认、超过 25 MiB）、一批 20 个文件与合计 100 MiB 的上限，等 T033 的上传与转换以后，由那时写的 ADR 定，T003 的文件部分随它验收。在那之前命令栏照旧说附件暂时不能存（`command.hint.files`），T003 保持进行中。
+
+5. **文案。** 新加的键（中文、英文）：
+
+   | 键 | 中文 | English |
+   | --- | --- | --- |
+   | `batch.preview.title` | 存入前看一眼 | Check before saving |
+   | `batch.preview.lead` | 这次要存 {count} 项。 | This save has {count} items. |
+   | `batch.preview.new` | 新增 | New |
+   | `batch.preview.existing` | 已存在 | Already saved |
+   | `batch.preview.repeated` | 重复 | Repeated |
+   | `batch.preview.confirm` | 存入 {count} 项 | Save {count} items |
+   | `batch.preview.failed` | 没能预览，你的输入还在，可以再按回车。 | The preview failed. Your input is still here; press Enter to try again. |
+   | `batch.too_many` | 一次最多存 {max} 项。你的输入还在，分几次存吧。 | At most {max} items can be saved at once. Your input is still here; save it in parts. |
+   | `batch.too_long` | 输入超过 {limit}，存不了。你的输入还在。 | The input is over {limit} and cannot be saved. Your input is still here. |
+   | `batch.summary` | 一次存入 {count} 项 | Saved {count} items at once |
+   | `batch.count.saved` | 已存入 {count} | Saved: {count} |
+   | `batch.count.existing` | 已存在 {count} | Already saved: {count} |
+   | `batch.count.needs_action` | 待处理 {count} | Needs attention: {count} |
+   | `batch.count.failed` | 失败 {count} | Failed: {count} |
+   | `batch.count.processing` | 处理中 {count} | In progress: {count} |
+   | `batch.count.cancelled` | 已取消 {count} | Cancelled: {count} |
+   | `batch.expand` | 展开全部 {count} 项 | Show all {count} |
+   | `batch.collapse` | 收起 | Show less |
+   | `batch.retry_blocked` | 重试没取到正文的 {count} 项 | Retry the {count} without their pages |
+
+**代价。**
+- 一个新接口与两处字段（`IngestionPreview`；`IngestionItem.link`）；`details.limit` 是 `Error.details` 里新写明的一个键。
+- 多于 20 处链接起点的输入，回车多一次请求；预览与存入之间的变化由存入决定（第 1 条的已知边界）。
+- 因数据本身失败的项放回的只是链接，原文里的备注与 #标签要使用者自己再写。
+- R003 的文件部分推迟到 T033 以后，T003 在那之前不能算完成。
+
+**验收。**
+- `previewIngestion`（按 OpenAPI 校验）：新增、已存在（含回收站里的）、重复的判定与资源号、次序与 `createIngestion` 建的项相同；同样的拒绝与同样的次序；什么都不写（行数与任务不变）；令牌拿不到标题；别的工作区的资源不算已存在；超过 200 个链接的 `details.limit`。
+- `getIngestion` 的 `link`：链接项是写的样子，文字项为 null，令牌为 null。
+- 网页（jsdom）：多于 20 处起点才请求预览，多于 20 项才显示；确认与取消；被拒绝与没回答；输入过长不发请求；汇总行的条数、展开与收起；批量重试只对没取到正文的项发请求；放回只放失败项的链接。
+- 端到端（J04）：100 个链接，其中有重复、已存在、取不到页面的，预览的三个数对；确认后汇总与逐项结果对；“重试没取到正文的”只重新取那几个。
+
+变更测试：去掉上面每一条规则，都有测试失败。
+
+**影响的文件。**
+- 合同：`contracts/openapi.yaml`、`contracts/openapi.json`、`contracts/examples.json`（`IngestionItem` 的示例加 `link`，预览的两个示例）、`contracts/requirements.json`（R003 的接口加 `previewIngestion`）、`contracts/i18n/zh-CN.json`、`contracts/i18n/en.json`、`validation/test_contracts.py` 与 `validation/test_drift.py`（操作数 112 → 113）、`README.md` 与 `docs/07_API.md`（操作数，生成的接口表）、`docs/24_REQUIREMENTS_TRACEABILITY.md`（生成）、`docs/29_REVIEW_CHANGELOG.md`、`MANIFEST.json`。不新增表、列、命令、枚举值、令牌权限。
+- 实现：`backend/app/api/ingestions.py` 与它的测试；`frontend/apps/web/src/` 下的命令栏、回执与新的预览对话框及其测试；`tests/e2e/`。

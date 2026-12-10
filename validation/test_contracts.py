@@ -79,7 +79,7 @@ def test_operation_count_ids_and_path_parameters():
                 assert any(x.get('name') == name and x.get('in') == 'path' and x.get('required') for x in params), (path, name)
             assert op.get('responses') and op.get('summary') and len(op.get('tags', [])) == 1, path
             assert 'x-required-scopes' in op, path
-    assert len(ids) == len(set(ids)) == 112
+    assert len(ids) == len(set(ids)) == 113
 
 
 def test_every_object_schema_is_closed():

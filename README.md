@@ -19,7 +19,7 @@
 |---|---|
 | `goal.md`、`AGENTS.md` | 给代理的目标与规则：完成标准、安全边界、防走偏 |
 | `contracts/decisions.json` | 28 条锁定的决定 |
-| `contracts/openapi.yaml` | 接口合同，112 个操作 |
+| `contracts/openapi.yaml` | 接口合同，113 个操作 |
 | `contracts/commands.json`、`enums.json` | 15 个斜杠命令；类型、状态、权限、限额 |
 | `contracts/requirements.json` | 62 条需求，各自对应任务、文档、接口、门禁 |
 | `contracts/vectors/` | 10 个规则测试向量文件：命令匹配、模式识别、敏感检测、提醒解析、链接清单、链接分类、混合输入的拆分、代码块、Obsidian、保险箱信封 |
