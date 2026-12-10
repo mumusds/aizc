@@ -23,6 +23,7 @@ from test_ingestion_preview import preview
 from test_ingestions_api import Saver
 
 from app import jobs, pipeline, storage, uploads, worker
+from app.api.ingestions import LINK_LISTS
 from app.config import AppConfig
 from app.db import WORKSPACE_SETTING, create_db_engine
 from app.main import create_app
@@ -152,6 +153,7 @@ def test_a_file_saved_before_is_merged_into_its_document_wherever_it_is(saver: S
     save(saver, [file], "第一次")
     run()
     ((document, *_),) = documents(saver)
+    with_body(saver, document)  # converted (the convert job is the next slice's): a merge and no more
     saver.rows(
         "UPDATE resources SET library_state = 'deleted', deleted_at = now() WHERE id = %s RETURNING id", document
     )  # in the trash
@@ -185,7 +187,8 @@ def test_a_file_merged_into_its_document_still_without_a_body_queues_its_own_con
     saver: Saver, run: Callable[[], None]
 ) -> None:
     """ADR-083 point 2: the save that made the document may be cancelled, its convert job with it (ADR-040, R1-01);
-    the later save's item has its own job, so the document still gets its body. The item stays duplicate."""
+    the later save's item has its own job, so the document still gets its body. The item waits for that job, which
+    ends it, marked merged (R2-04: what the conversion finds is on this save's receipt)."""
     data = b"# shared"
     file = uploaded(saver, data, "a.md")
     first = save(saver, [file], "第一次").json()["ingestion_id"]
@@ -197,23 +200,26 @@ def test_a_file_merged_into_its_document_still_without_a_body_queues_its_own_con
     sha = hashlib.sha256(data).hexdigest()
     assert [row[:4] for row in converts(saver)] == [
         (uuid.UUID(first), mine, {"resource_id": str(document), "item_id": str(mine)}, f"convert:{mine}:{sha}"),
-        (uuid.UUID(second), theirs, {"resource_id": str(document), "item_id": str(theirs)}, f"convert:{theirs}:{sha}"),
-    ]
+        (uuid.UUID(second), theirs, {"resource_id": str(document), "item_id": str(theirs), "merged": "yes"},
+         f"convert:{theirs}:{sha}"),
+    ]  # fmt: skip
     (item,) = saver.status(second)["items"]
-    assert (item["status"], item["resource_id"]) == ("duplicate", str(document))
+    assert (item["status"], item["resource_id"]) == ("processing", str(document))
+    assert saver.status(second)["status"] == "processing"
+    assert [row[4:] for row in documents(saver)] == [("第一次\n\n第二次", "inherit", False)]  # merged already
     assert cancel(saver, first).status_code == 200
     assert [row[4] for row in converts(saver)] == ["cancelled", "queued"]  # the second's job stays
     assert [row[0] for row in documents(saver)] == [document]  # kept: the second save has it (ADR-040)
 
 
 def test_a_file_merged_into_its_document_with_a_body_queues_no_conversion(
-    saver: Saver, run: Callable[[], None], app: FastAPI
+    saver: Saver, run: Callable[[], None]
 ) -> None:
     file = uploaded(saver, b"# shared", "a.md")
     save(saver, [file])
     run()
     ((document, *_),) = documents(saver)
-    with_body(saver, app, document)
+    with_body(saver, document)
     again = save(saver, [file]).json()["ingestion_id"]
     run()
     assert [row[0] for row in converts(saver)] == [uuid.UUID(save_of(saver, document))]
@@ -228,7 +234,7 @@ def save_of(saver: Saver, document: uuid.UUID) -> str:
     return str(ingestion)
 
 
-def with_body(saver: Saver, app: FastAPI, document: uuid.UUID) -> None:
+def with_body(saver: Saver, document: uuid.UUID) -> None:
     """The document given a current content version, as the convert job gives it one (a later slice's)."""
     with saver.db.admin() as su:
         su.execute(
@@ -351,8 +357,31 @@ def test_files_with_a_link_list_are_refused_until_t049(saver: Saver, extract: st
     text_only = {key: value for key, value in asked.items() if key != "asset_ids"} | {"input_text": REPO}
     assert preview(saver, text_only).status_code == 200  # a link list in the text alone: taken, as before
     assert saver.post(text_only).status_code == 202
-    plain = {**asked, "options": {**asked["options"], "link_extract": "none"}}
-    assert saver.post(plain).status_code == 202
+    plain = {key: value for key, value in asked.items() if key != "command"}
+    plain["options"] = {**asked["options"], "link_extract": "none"}
+    assert saver.post(plain).status_code == 202  # no link list asked for: the file is a note
+
+
+@pytest.mark.parametrize("command", sorted(LINK_LISTS))
+def test_files_with_the_bar_s_link_list_command_are_refused_until_t049(
+    saver: Saver, run: Callable[[], None], command: str
+) -> None:
+    """ADR-083 point 2 (R2-02): the command bar sends /开源's and /网页's command, with the hints and options
+    contracts/commands.json gives it (App.saveOf), and no link_extract; their files are link lists all the same. The
+    request as the bar builds it is refused, naming body.asset_ids, and no document is made."""
+    commands = json.loads((ROOT / "contracts/commands.json").read_text(encoding="utf-8"))["commands"]
+    (entry,) = [each for each in commands if each["id"] == command]
+    assert "link_extract" not in entry["options"]
+    file = uploaded(saver, b"https://github.com/acme/tool\n", "links.txt")
+    asked = {"source_kind": "manual", "client": "web", "command": command, "hints": {**entry["hints"]},
+             "options": {**entry["options"]}, "asset_ids": [file]}  # fmt: skip
+    for answered in (preview(saver, asked), saver.post(asked)):
+        assert answered.status_code == 422
+        assert answered.json()["error"]["details"] == {"fields": ["body.asset_ids"]}
+    run()
+    assert documents(saver) == []
+    assert saver.counts() == (0, 0, 0)
+    assert file_state(saver, file) == "staged"
 
 
 def test_files_together_at_most_100_mib(saver: Saver) -> None:
@@ -396,7 +425,8 @@ def first_job(engine: Engine, job: jobs.Claimed) -> None:
 
 def test_two_saves_of_one_file_at_once_make_one_document(saver: Saver, engine: Engine) -> None:
     """Each save's first job holds the file's row while it looks for its document and makes one: the second waits,
-    then finds the first's and merges into it."""
+    then finds the first's and merges into it; that one has no body yet, so the merged item waits for its own
+    conversion too (R2-04)."""
     file = uploaded(saver, PDF, "a.pdf")
     first, second = (save(saver, [file], note).json()["ingestion_id"] for note in ("一", "二"))
     made = []
@@ -417,4 +447,4 @@ def test_two_saves_of_one_file_at_once_make_one_document(saver: Saver, engine: E
         call.finish()
     assert [row[4] for row in documents(saver)] == ["一\n\n二"]
     states = sorted(i["status"] for key in (first, second) for i in saver.status(key)["items"])
-    assert states == ["duplicate", "processing"]
+    assert states == ["processing", "processing"]

@@ -16,8 +16,10 @@ the items become is the worker's (app.pipeline).
   type an upload is (a fetched page's original is not), none twice, together at most batch_files_max_bytes; else 422
   naming body.asset_ids (and the limit, for the total). The save makes them available. A request of more items than
   a batch may hold (200, the text's links and the files together: docs/09 section 5, ADR-082, ADR-083 point 2) is
-  422, its details naming the limit, before any other check of the files. Files with a link list (link_extract other
-  than none: a text file's lines as links, T049's) are 422 naming body.asset_ids: not saved as notes meanwhile.
+  422, its details naming the limit, before any other check of the files. Files that are link lists (link_extract
+  other than none, or the command /开源 or /网页, whose files contracts/commands.json says are lists of links and
+  which the command bar sends as its command, not as link_extract: a text file's lines as links, T049's) are 422
+  naming body.asset_ids: not saved as notes meanwhile (R1-07, R2-02).
 
 Items: each link in the text is an item, in the order written, then each file, in the order of asset_ids; text with
 no link and no file is one item. The text around the links is kept as the note of each, a file's too (docs/02 section
@@ -52,6 +54,7 @@ from app.errors import ApiError, error_response
 from app.extracting import EXTRACT, EXTRACT_KEY_HEAD, EXTRACT_KEY_TAIL
 from app.links import links_in
 from app.pipeline import (
+    CONVERT,
     FETCH,
     FETCH_BLOCKED,
     FETCH_KEY_HEAD,
@@ -74,6 +77,7 @@ CANCEL = policy("cancelIngestion", scopes=("ingest:write",))
 PREVIEW = policy("previewIngestion", scopes=("ingest:write",))
 DELETE_SCOPE = "resource:delete"  # a cancel by a caller that has it takes back what the save made (ADR-040)
 LINKS_MAX = 200  # top-level links in one request (docs/09 section 5)
+LINK_LISTS = frozenset({"open_source", "web"})  # the commands whose files are lists of links (contracts/commands.json)
 REQUEST_BYTES_MAX = detect.LIMITS["request_text_max_bytes"]  # contracts/enums.json
 PATH = "/api/v1/ingestions"
 PREVIEW_PATH = f"{PATH}/preview"
@@ -113,7 +117,8 @@ def _check(body: schemas.IngestionRequest) -> list[str]:
             f"一次至多存 {LINKS_MAX} 项（链接与文件一起算）。",
             details={"fields": written, "limit": "batch_max_items"},  # contracts/enums.json (ADR-082)
         )
-    if files and body.options.link_extract != "none":  # a text file's lines as links are T049's (ADR-082)
+    listed = body.options.link_extract != "none" or ("command" in given and body.command in LINK_LISTS)
+    if files and listed:  # a text file's lines as links are T049's (ADR-082)
         raise ApiError("invalid_request", "按行拆链接的命令还不能带文件。", details={"fields": ["body.asset_ids"]})
     return links
 
@@ -430,6 +435,12 @@ READ_STATUS = """
                                                                            || a.sha256 || :extract_tail
                                                        WHERE a.workspace_id = r.workspace_id
                                                          AND a.id = r.source_artifact_id),
+                                                      (SELECT json_build_array(j.state, j.error_code)
+                                                       FROM artifacts a
+                                                       JOIN jobs j ON j.workspace_id = a.workspace_id
+                                                        AND j.dedupe_key = :convert_head || i.id::text || ':'
+                                                                           || a.sha256
+                                                       WHERE a.workspace_id = i.workspace_id AND a.id = i.asset_id),
                                                       (SELECT json_build_array(f.original_filename, f.media_type)
                                                        FROM artifacts f
                                                        WHERE i.resource_id IS NULL AND f.workspace_id = i.workspace_id
@@ -453,7 +464,7 @@ READ_STATUS = """
 
 # READ_STATUS's, around an item's (and its original's hash)
 KEY_ENDS = {"fetch_head": FETCH_KEY_HEAD, "fetch_tail": FETCH_KEY_TAIL, "extract_head": EXTRACT_KEY_HEAD,
-            "extract_tail": EXTRACT_KEY_TAIL}  # fmt: skip
+            "extract_tail": EXTRACT_KEY_TAIL, "convert_head": f"{CONVERT}:"}  # fmt: skip
 
 
 @router.get("/api/v1/ingestions/{id}", operation_id="getIngestion")
@@ -490,9 +501,22 @@ def get_ingestion(
     else:
         follows = None
     shown_states, caught_up = [], True
-    for item_id, stored, resource_id, warnings, error_code, link, fetch_job, extract_job, file, *made in row.items:
+    for (
+        item_id,
+        stored,
+        resource_id,
+        warnings,
+        error_code,
+        link,
+        fetch_job,
+        extract_job,
+        convert_job,
+        file,
+        *made,
+    ) in row.items:
         made_type, made_subtype, made_title, made_tags = made  # the resource's, once made
-        state = fetching_now(stored, error_code, *(extract_job or fetch_job or (None, None)))  # the latest stage's
+        # the latest stage's: a file's conversion (ADR-083, R2-07), a page's extraction, or its fetch
+        state = fetching_now(stored, error_code, *(convert_job or extract_job or fetch_job or (None, None)))
         caught_up = caught_up and state == stored
         notes = list(warnings) + ([error_code] if error_code and state == stored else [])  # its code is its warning
         if (
@@ -527,7 +551,8 @@ def get_ingestion(
 def fetching_now(state: str, error_code: str | None, fetch_job: str | None, job_code: str | None) -> str:
     """An item's state as its fetch job has it now, when the item has not caught up with it (ADR-050), the job's
     state and error code given; once its page is kept, its extract job's (ADR-058), which ends it in turn, the fetch
-    having succeeded. An administrator (admin_job_action) cancelled the job while the item waited for it: cancelled.
+    having succeeded; a file's, its convert job's (ADR-083 point 3, R2-07). An administrator (admin_job_action)
+    cancelled the job while the item waited for it: cancelled.
     Or queued it again after it failed for good, and the worker has not taken it back yet (pipeline.reopen_fetch):
     processing; and cancelled it then, before the worker did: cancelled (a retry clears the job's error code, which a
     cancel leaves as it is; a job that blocked and was cancelled keeps its own code, and its item, which had ended,
@@ -569,8 +594,10 @@ CANCEL_ITEMS = text(
               OR (resource_id IS NULL AND state = 'failed' AND error_code IS DISTINCT FROM :own))"""
 )
 # What the save made goes to the trash, as a user's delete puts it there (ADR-040 point 1, ADR-050 point 5): each
-# resource one of its items made (not one it was merged into), whatever that item's state, only when this save is its
-# one source, no user has changed it (user_revision is still its first), and it has no annotation. Anything else stays.
+# resource one of its items made (not one it was merged into: a file merged into its document, its item waiting for its
+# own conversion, is no duplicate yet, R2-04, but the merge gave that document another source and a user revision),
+# whatever that item's state, only when this save is its one source, no user has changed it (user_revision is still
+# its first), and it has no annotation. Anything else stays.
 # Their rows are locked first, in id order (MADE), and looked at again by a statement of its own (TRASH): a writer that
 # gives one another source (a save merged into it, pipeline._merge) locks its row before it writes, so the trash's
 # statement sees what such a writer committed while the cancel waited for the row.
