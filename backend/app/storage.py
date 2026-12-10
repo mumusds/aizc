@@ -87,8 +87,8 @@ class Stored:
 
 @dataclass(frozen=True)
 class Opened:
-    """An artifact and its file, open for reading at its start: a regular file of the artifact's size, its bytes not
-    yet checked (`checked`). Whoever has it closes `fd`."""
+    """An artifact and its file, open for reading at its start: a regular file, neither its size nor its bytes yet
+    checked (`checked` checks both, before any is used). Whoever has it closes `fd`."""
 
     artifact: Stored
     original_filename: str | None
